@@ -6,7 +6,6 @@
 
 use super::*;
 use crate::distributed::storage::ReplayPage;
-
 #[test]
 fn a_replay_from_a_batch_end_starts_at_the_group_that_contains_it() {
     // One group frame holds two batches, and the coordinator's stored front is
@@ -15,12 +14,16 @@ fn a_replay_from_a_batch_end_starts_at_the_group_that_contains_it() {
     // front reader returns the whole group so no batch below the front is lost.
     let (temp, config, log) = fixture();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (group, frame) = encoded(&config, vec![batch(&config, 0), batch(&config, 1)]);
+    let (group, frame) = encoded(
+        &config,
+        vec![batch(&config, 0), batch(&config, 1)],
+        extent.start,
+    );
     write(&extent, extent.start, &frame);
     let end = extent.start + frame.len() as u64;
     log.adopt_live_extent(authority(&config), extent.token, end, false)
         .unwrap();
-    log.persist_live_progress().unwrap();
+    log.sync_for_frontier().unwrap();
     let image = crash_image(&temp, "group-front-image");
     let recovered =
         PartitionLog::recover_live_sealed(&image, &config, metrics(), || Ok(())).unwrap();
@@ -39,7 +42,7 @@ fn a_replay_from_a_batch_end_starts_at_the_group_that_contains_it() {
         "the strict reader refuses the mid-group cursor: {error}"
     );
     let page = recovered
-        .replay_page_from_front(inside, 4, usize::MAX, 0, None)
+        .replay_page_from_front(inside, 4, usize::MAX, 0)
         .expect("a stored front replays from its group");
     assert_eq!(
         page.groups.len(),
@@ -96,13 +99,7 @@ fn recovery_keeps_the_contiguous_prefix_and_stops_at_a_hole() {
     let mut frame_at = Vec::new();
     let mut at = extent.start;
     for sequence in 0..3 {
-        let (_group, frame) = encoded(&config, vec![batch(&config, sequence)]);
-        assert_eq!(
-            frame.len(),
-            4096,
-            "the fixture assumes one block per frame, got {} for sequence {sequence}",
-            frame.len()
-        );
+        let (_group, frame) = encoded(&config, vec![batch(&config, sequence)], at);
         write(&extent, at, &frame);
         frame_at.push(at);
         at += frame.len() as u64;
@@ -124,7 +121,8 @@ fn recovery_keeps_the_contiguous_prefix_and_stops_at_a_hole() {
     // third CRC-valid. A second crash image then holds a hole below a valid
     // frame.
     let middle = frame_at[1];
-    write(&extent, middle + 100, &[0x5a; 16]);
+    // Inside the middle frame's first record.
+    write(&extent, middle + 40, &[0x5a; 16]);
     let damaged = crash_image(&temp, "native-hole-image");
     let recovered =
         PartitionLog::recover_live_sealed(&damaged, &config, metrics(), || Ok(())).unwrap();

@@ -1,16 +1,18 @@
 use super::super::{
-    AppendByteBudget, Client, LeasedSealPolicy, LocalDbError, PartitionConfig, ReferenceDirectory,
-    WorkerItem,
+    AppendByteBudget, Client, LeasedSealPolicy, LocalDbError, PartitionConfig, WorkerItem,
+    check_frame_capacity,
 };
 use super::completion::{AppendCompletion, DrainStop, GroupCompletion, WorkerAccounting};
 use super::owner_queue::{HeadStop, OwnerQueue};
-use crate::distributed::group::{CompleteGroup, GROUP_HEADER_LEN};
+use crate::distributed::group::{CompleteGroup, FrameBatches};
+use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 pub(in crate::distributed::remote_db) struct WorkerPolicy {
     pub storage: PartitionConfig,
-    pub max_pending_batches: usize,
+    /// Unfinished batches of this owner: the owner queue capacity.
+    pub window: usize,
     pub append_occupancy: usize,
     pub append_bytes: AppendByteBudget,
     /// `RemoteDatabaseConfig::leased_submit_redrain`; only leased live writes
@@ -26,7 +28,7 @@ pub(in crate::distributed::remote_db) struct WorkerPolicy {
 impl WorkerPolicy {
     pub(in crate::distributed::remote_db) fn new(
         storage: PartitionConfig,
-        max_pending_batches: usize,
+        window: usize,
         append_occupancy: usize,
         leased_submit_redrain: bool,
         seal: LeasedSealPolicy,
@@ -45,7 +47,7 @@ impl WorkerPolicy {
         .map_err(LocalDbError::new)?;
         Ok(Self {
             storage,
-            max_pending_batches,
+            window,
             append_occupancy,
             append_bytes,
             leased_submit_redrain,
@@ -83,11 +85,11 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
     let outstanding_bytes = accounting.bytes.load(Ordering::Relaxed);
     let limits = policy.storage.group_limits;
     let mut count = 0;
-    let mut payload = GROUP_HEADER_LEN;
+    let mut payload = 0usize;
     let mut records = 0usize;
     let mut charge = 64usize;
-    let mut batches = Vec::new();
-    let mut sequences = Vec::new();
+    let mut batches = FrameBatches::new();
+    let mut sequences = SmallVec::<[u64; 1]>::new();
     let mut sampled = false;
     let mut rejected = false;
     let mut credit_blocked = false;
@@ -117,7 +119,7 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
                 return false;
             };
             if next_payload > limits.max_encoded_bytes
-                || ReferenceDirectory::check_fresh_total_capacity(
+                || check_frame_capacity(
                     policy.storage.max_batches.min(1024),
                     policy.storage.max_reference_metadata_bytes,
                     count + 1,

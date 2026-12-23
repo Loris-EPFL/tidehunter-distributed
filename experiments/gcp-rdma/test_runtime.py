@@ -215,9 +215,9 @@ class SelectedBackendRuntimeTests(unittest.TestCase):
                         binary_sha256='c'*64, binary_blake2b512='d'*128,
                         features=[],
                         files={'source/experiments/kv-comparison/nvme_campaign_owner.py': {}})
-        for selection, expected in (
-                (device_tier_campaign.DIST, 108 * 1024),
-                (device_tier_campaign.NATIVE, 101 * 1024)):
+        for selection, server_expected, client_expected in (
+                (device_tier_campaign.DIST, 108 * 1024, 101 * 1024),
+                (device_tier_campaign.NATIVE, 101 * 1024, 101 * 1024)):
             spec = device_tier_campaign.cloud_spec(selection)
             config = dict(package_root='/package', package={'source_revision': 'b'*40},
                           source_sha256='a'*64, spec=spec, fleet=fleet(),
@@ -226,8 +226,8 @@ class SelectedBackendRuntimeTests(unittest.TestCase):
             with self.subTest(selection=selection), \
                     patch.object(Path, 'read_text', return_value=json.dumps(manifest)):
                 controller = runtime._controller_config(config)
-            self.assertEqual(controller['fleet']['client_memory_mib'], expected)
-            self.assertEqual(controller['fleet']['server_memory_mib'], expected)
+            self.assertEqual(controller['fleet']['client_memory_mib'], client_expected)
+            self.assertEqual(controller['fleet']['server_memory_mib'], server_expected)
         # Reservation math with the wide host's measured MemTotal and 2 MiB
         # hugepages: normal memory left is cache + measured process reserve +
         # 4 GiB kernel + the owner kswapd free floor.
@@ -715,6 +715,68 @@ class MailboxTests(unittest.TestCase):
             with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'active RDMA'):
                 runtime.admit_fabrics(config, 0, {}, '/tmp')
 
+    def test_the_coordinator_is_admitted_only_without_foreign_controllers(self):
+        config = {'spec': {'backends': ['tidehunter_nvme_rdma']},
+                  'platform': {'runtime': {'fleet': fleet()}}}
+        addresses = json.dumps([{'ifname': 'eth1', 'addr_info': [{'local': '10.1.0.1'}]}])
+        with tempfile.TemporaryDirectory() as temp:
+            controllers = Path(temp)
+            for name, nqn in (('nvme0', 'nqn.2019-10.com.google:local-ssd'),
+                              ('nvme1', 'nqn.2026-01.local.tidehunter:db-07-p00000000-e01')):
+                (controllers / name).mkdir()
+                (controllers / name / 'subsysnqn').write_text(nqn + '\n')
+
+            def admit():
+                with patch('shutil.which', return_value='/usr/bin/nvme'), \
+                     patch.object(Path, 'is_dir', return_value=True), \
+                     patch.object(Path, 'is_char_device', return_value=True), \
+                     patch('subprocess.run',
+                           return_value=SimpleNamespace(returncode=0, stdout='configfs')), \
+                     patch('subprocess.check_output',
+                           side_effect=['link rdma0/1 state ACTIVE netdev eth1', addresses]), \
+                     patch.object(runtime, 'NVME_CONTROLLERS', controllers), \
+                     patch.object(runtime, 'nvme_multipath', return_value='Y'), \
+                     patch.object(runtime, 'block_autoconnect', return_value={'stafd': 'absent'}):
+                    return runtime.admit_fabrics(config, -1, {}, '/tmp')
+
+            with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'nvme1 nqn.2026-01'):
+                admit()
+            (controllers / 'nvme1' / 'subsysnqn').unlink()
+            # Native multipath is recorded, never refused.
+            proof = admit()
+        self.assertEqual((proof['nvme_core_multipath'], proof['autoconnect']),
+                         ('Y', {'stafd': 'absent'}))
+
+    def test_automatic_connectors_are_masked_and_proved(self):
+        units = {'nvmf-autoconnect.service': ('loaded', 'inactive'),
+                 'stafd.service': ('loaded', 'active')}
+        stubborn = set()
+
+        def run(argv, **options):
+            unit = argv[2] if argv[1] == 'show' else argv[-1]
+            if argv[:2] == ['systemctl', 'mask'] and unit not in stubborn:
+                units[unit] = ('masked', 'inactive')
+            load, active = units.get(unit, ('not-found', 'inactive'))
+            return SimpleNamespace(returncode=0,
+                                   stdout=f'LoadState={load}\nActiveState={active}\n')
+
+        with tempfile.TemporaryDirectory() as temp:
+            etc, lib = Path(temp) / 'etc', Path(temp) / 'lib'
+            lib.mkdir()
+            (lib / '70-nvmf-autoconnect.rules').write_text('ACTION=="change"\n')
+            with patch.object(runtime, 'UDEV_RULE_DIRS', (etc, lib)), \
+                 patch('subprocess.run', run):
+                self.assertEqual(runtime.block_autoconnect(), {
+                    'nvmf-autoconnect.service': 'masked',
+                    'nvmefc-boot-connections.service': 'absent',
+                    'stafd.service': 'masked', 'stacd.service': 'absent',
+                    '70-nvmf-autoconnect.rules': 'masked'})
+                self.assertEqual(os.readlink(etc / '70-nvmf-autoconnect.rules'), os.devnull)
+                units['stafd.service'] = ('loaded', 'active')
+                stubborn.add('stafd.service')
+                with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'stafd.service still runs'):
+                    runtime.block_autoconnect()
+
     def test_live_rdma_also_loads_tcp_for_private_commissioning(self):
         config = {'spec': {'mode': 'standard-with-live-nvmeof',
                            'backends': ['tidehunter_nvme_rdma']},
@@ -743,26 +805,6 @@ class MailboxTests(unittest.TestCase):
              patch.object(Path, 'is_dir', return_value=False), \
              self.assertRaisesRegex(runtime.RuntimeSafetyError, 'configfs or initiator'):
             runtime.admit_fabrics(config, 0, {}, '/tmp')
-
-    def test_verbs_binds_each_host_without_mutating_case_defaults(self):
-        transport = {'kind': 'ofi', 'fabric': {'backend': 'verbs'}, 'security': 'trusted'}
-        config = {'fleet': {'coordinator': {'rdma_address': '10.1.0.1'},
-                            'nodes': [{'address': f'10.0.0.{i+2}', 'rdma_address': f'10.1.0.{i+2}'} for i in range(5)]}}
-        prepared = runtime.prepare_transport(config, {'transport': transport})
-        self.assertEqual(prepared['transport']['fabric']['source_address'], '10.1.0.1')
-        self.assertEqual([value['fabric']['source_address'] for value in prepared['owner_transports']],
-                         [f'10.1.0.{i+2}' for i in range(5)])
-        single = runtime.prepare_transport(config, {'transport': transport, 'addresses': ['10.0.0.2:9400']})
-        self.assertEqual([value['fabric']['source_address'] for value in single['owner_transports']],
-                         ['10.1.0.2'])
-        colocated = runtime.prepare_transport(config, {'transport': transport,
-            'addresses': ['10.0.0.2:' + str(9400 + i) for i in range(16)]})
-        self.assertEqual(len(colocated['owner_transports']), 16)
-        self.assertEqual({owner['fabric']['source_address'] for owner in colocated['owner_transports']}, {'10.1.0.2'})
-        self.assertEqual(transport, {'kind': 'ofi', 'fabric': {'backend': 'verbs'}, 'security': 'trusted'})
-        self.assertEqual(runtime.prepare_transport(config, {'transport': {'kind': 'tcp'}}),
-                         {'transport': {'kind': 'tcp'}})
-
 
     def test_valkey_rdma_requires_cm_and_its_admitted_nic(self):
         config = {'spec': {'backends': ['valkey_tcp', 'valkey_rdma']},
@@ -918,6 +960,7 @@ class MailboxTests(unittest.TestCase):
         import cloud_controller
         config = {'prefix': 'bench-0123456789abcdef',
                   'repository_root': '/tmp/source',
+                  'spec': {'backends': ['tidehunter_nvme_tcp']},
                   'fleet': {'client_cpus': 1, 'server_cpus': 1,
                             'client_memory_mib': 512, 'server_memory_mib': 512}}
         valid = {'executable': runtime.GUEST_PYTHON, 'yaml': '6.0.2',
@@ -943,6 +986,21 @@ class MailboxTests(unittest.TestCase):
                         runtime.admit_guest_unit(config, -1)
                 self.assertEqual(run.call_args.args[0], ['systemctl', 'stop',
                     cloud_controller.unit_name(config, 'startup-runtime-admission', 'client')])
+            # An RDMA campaign records each host's card limits and refuses a host
+            # whose owner unit cannot read them.
+            config['spec']['backends'] = ['tidehunter_nvme_rdma']
+            limits = 'hca_id:\tirdma0\n\tmax_qp:\t\t2044\n\tmax_mr:\t\t16383\n'
+            for devinfo, error in (([0, limits, ''], None), (None, 'owner service PATH'),
+                                   ([1, '', 'No IB devices found'], 'No IB devices'),
+                                   ([0, 'hca_id:\tirdma0\n\tmax_qp:\t\t2044\n', ''], 'max_mr')):
+                with self.subTest(devinfo=devinfo), patch.object(
+                        Path, 'read_text', return_value=json.dumps({**valid, 'ibv_devinfo': devinfo})):
+                    if error is None:
+                        proof = runtime.admit_guest_unit(config, 0)['process']
+                        self.assertEqual(proof['rdma_limits'], {'irdma0': {'max_qp': 2044, 'max_mr': 16383}})
+                    else:
+                        with self.assertRaisesRegex(runtime.RuntimeSafetyError, error):
+                            runtime.admit_guest_unit(config, 0)
 
 
 

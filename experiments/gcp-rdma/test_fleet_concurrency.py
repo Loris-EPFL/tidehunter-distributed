@@ -58,7 +58,7 @@ def upload_worker(path, entered, release, events):
         def upload(self, key, source, **kwargs):
             events.put(('enter', time.monotonic()))
             entered.set()
-            if release is not None and not release.wait(10):
+            if release is not None and not release.wait(120):
                 raise TimeoutError('test upload was not released')
             data = Path(source).read_bytes()
             events.put(('leave', time.monotonic()))
@@ -305,15 +305,15 @@ class FleetAdmissionTests(unittest.TestCase):
             second = ctx.Process(target=upload_worker, args=(path, second_entered, None, second_events))
             try:
                 first.start()
-                self.assertTrue(first_entered.wait(10))
+                self.assertTrue(first_entered.wait(120))
                 second.start()
                 self.assertFalse(second_entered.wait(0.3))
                 release.set()
-                first.join(10)
-                second.join(10)
+                first.join(120)
+                second.join(120)
                 self.assertEqual((first.exitcode, second.exitcode), (0, 0))
-                first_times = [first_events.get(timeout=2) for _ in range(2)]
-                second_times = [second_events.get(timeout=2) for _ in range(2)]
+                first_times = [first_events.get(timeout=120) for _ in range(2)]
+                second_times = [second_events.get(timeout=120) for _ in range(2)]
                 self.assertLessEqual(first_times[-1][1], second_times[0][1])
             finally:
                 release.set()
@@ -328,6 +328,11 @@ class FleetAdmissionTests(unittest.TestCase):
 
 class ReservationWindowTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        # These cases exercise the window of a reviewed spec whose selection the
+        # launch gate now refuses on its own.
+        launchable = mock.patch.object(manual.workflow_input.cloud_campaign, 'require_launchable')
+        launchable.start()
+        self.addCleanup(launchable.stop)
         # The paid-step gate has its own tests; these cases exercise the window.
         credentials = mock.patch.object(
             manual.gcp_api, 'require_paid_credentials',

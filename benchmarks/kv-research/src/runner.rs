@@ -829,7 +829,7 @@ pub async fn run<B: KvBackend>(
             "Measured API latency ends when response bytes are materialized; byte verification is outside the API timer. The released_ns column and manifest worker_release aggregate carry the worker-release time that includes oracle cost.".to_owned(),
             "Batch latency is one complete backend API call; logical key counts are reported separately and no per-key latency is inferred.".to_owned(),
             read_oracle_limitation.to_owned(),
-            "Synchronous adapters run on fixed dedicated workers, or on a single-flight shard's own dispatch thread when the adapter completes a call on its caller; Tokio timeouts cannot preempt blocking calls, so overruns are retained and the process supervisor supplies the hard wall-clock bound.".to_owned(),
+            "Blocking adapters run on fixed dedicated workers, or on a single-flight shard's own dispatch thread when the adapter completes a call on its caller; Tokio timeouts cannot preempt blocking calls, so overruns are retained and the process supervisor supplies the hard wall-clock bound.".to_owned(),
         ],
     };
     let mut manifest_extra = serde_json::json!({
@@ -965,7 +965,7 @@ fn durability_receipt(config: &RunConfig, info: &BackendInfo) -> serde_json::Val
     let (tier, cohort) = if info.name.starts_with("valkey") {
         (
             "appendfsync_always",
-            DurabilityTier::Synchronous.comparison_cohort(),
+            "value_wal_barrier_and_valkey_appendfsync_always",
         )
     } else {
         match info
@@ -976,11 +976,11 @@ fn durability_receipt(config: &RunConfig, info: &BackendInfo) -> serde_json::Val
             Some("page_cache") => ("page_cache", DurabilityTier::Native.comparison_cohort()),
             Some("value_wal_barrier") => (
                 "value_wal_barrier",
-                DurabilityTier::Synchronous.comparison_cohort(),
+                "value_wal_barrier_and_valkey_appendfsync_always",
             ),
             Some("value_wal_group_barrier") => (
                 "value_wal_group_barrier",
-                DurabilityTier::Synchronous.comparison_cohort(),
+                "value_wal_barrier_and_valkey_appendfsync_always",
             ),
             _ => ("unclassified", "none"),
         }
@@ -1099,20 +1099,10 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "cq_samples",
     "control_ns",
     "control_samples",
-    "validation_ns",
-    "validation_samples",
-    "publication_ns",
-    "publication_samples",
     "namespace_setup_ns",
     "namespace_setup_samples",
-    "grant_resolve_ns",
-    "grant_resolve_samples",
-    "read_io_ns",
-    "read_io_samples",
     // M2 inline stage: one inline read flight from its submission to its CQE
     // harvest. It never shares the lane route's `read_io` population.
-    "read_io_inline_ns",
-    "read_io_inline_samples",
     // Leased-write worker progress: a poll that found work instead of waiting,
     // and a wait whose spin the expected-completion gate turned off.
     "leased_worker_spin_hits",
@@ -1128,16 +1118,10 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "write_eio_exhausted",
     "route_evidence_dropped",
     "fence_evidence_dropped",
-    "lane_inflight_samples",
-    "lane_inflight_request_sum",
-    "lane_inflight_op_sum",
-    "delivery_ns",
-    "delivery_samples",
     "controller_connect_ns",
     "controller_connect_samples",
     "controller_disconnect_ns",
     "controller_disconnect_samples",
-    "grant_hits",
     "grant_misses",
     "grant_evictions",
     "copy_bytes_avoided",
@@ -1164,11 +1148,6 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "leased_worker_wait_timeouts",
     // Poll slices one parked acknowledgement wait spent (one syscall each).
     "leased_worker_wait_polls",
-    "leased_flushes",
-    "leased_flush_ns",
-    "leased_flush_samples",
-    "leased_flush_covered_frames",
-    "leased_flush_bytes",
     // Packed layout: bytes submitted in whole-page writes to the owner
     // namespace and the page count they took (write amplification, distinct
     // from `leased_bytes`' released file bytes). Neither is the owner
@@ -1181,12 +1160,6 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits",
     "leased_packed_page_overlap_wait_ns",
-    // Member copies taken by a copy lane versus copied inline by the ordering
-    // thread; the ratio is the copy-lane hit rate. Monotonic `fetch_add`.
-    "leased_copy_lane_jobs",
-    "leased_copy_inline",
-    "read_lane_pin_failures",
-    "lane_poll_unsupported_grants",
     "leased_bytes",
     "leased_frame_encoded_bytes",
     "leased_payload_bytes",
@@ -1199,7 +1172,6 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "adoption_settle_ns",
     "adoption_settle_samples",
     "adoption_history_full_settles",
-    "fua_writes",
     "leased_write_ns",
     "leased_write_samples",
     // The five stages of one sampled leased put (caller admission, frame
@@ -1219,7 +1191,6 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "extent_switch_ns",
     "extent_switch_samples",
     "lease_reserve_ns",
-    "lease_namespace_sync_ns",
     "lease_publish_ns",
     "lease_profile_samples",
     "adopt_owner_ns",
@@ -1235,12 +1206,10 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "failed_write_ops",
     "short_write_ops",
     "short_write_bytes",
-    // W1 write resume: attempts past the decision checks, attempts that rewrote
-    // at least one frame, the frames they rewrote, and refused attempts. All are
-    // monotonic event counts (`fetch_add` in live_metrics.rs), not gauges.
+    // W1 write resume: attempts past the decision checks and refused attempts.
+    // Both are monotonic event counts (`fetch_add` in live_metrics.rs), not
+    // gauges.
     "resume_attempts",
-    "resume_rewrites",
-    "resume_frames",
     "resume_refused",
     // Failed resume attempts by the step that failed (stall diagnostics).
     "resume_failed_step_session",
@@ -1257,9 +1226,7 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "actor_busy_ns",
     "actor_busy_samples",
     "actor_passes",
-    // Pre-park spin hits and park fallbacks, and the inline fast path's
-    // installs.
-    "actor_spin_hits",
+    // The actor's parks and the inline fast path's installs.
     "actor_parks",
     "inline_installs",
     "leased_seal_members",
@@ -1273,55 +1240,10 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "adoption_frontier_samples",
     "control_adoption_waits",
     "control_adoption_wait_ns",
-    // Always-on lock evidence (lock_metrics.rs): acquisitions, contended
+    // Lock evidence of the armed profiles (lock_metrics.rs): acquisitions, contended
     // acquisitions, their blocking wait and the sampled hold of every
     // instrumented lock class. Monotonic `fetch_add` counters, so they are
     // measurement deltas like the publisher split above.
-    "lock_lane_driver_acquisitions",
-    "lock_lane_driver_contended",
-    "lock_lane_driver_wait_ns",
-    "lock_lane_driver_hold_ns",
-    "lock_lane_driver_hold_samples",
-    "lock_lane_ring_acquisitions",
-    "lock_lane_ring_contended",
-    "lock_lane_ring_wait_ns",
-    "lock_lane_ring_hold_ns",
-    "lock_lane_ring_hold_samples",
-    "lock_flight_registry_acquisitions",
-    "lock_flight_registry_contended",
-    "lock_flight_registry_wait_ns",
-    "lock_flight_registry_hold_ns",
-    "lock_flight_registry_hold_samples",
-    "lock_lane_client_acquisitions",
-    "lock_lane_client_contended",
-    "lock_lane_client_wait_ns",
-    "lock_lane_client_hold_ns",
-    "lock_lane_client_hold_samples",
-    "lock_lanes_acquisitions",
-    "lock_lanes_contended",
-    "lock_lanes_wait_ns",
-    "lock_lanes_hold_ns",
-    "lock_lanes_hold_samples",
-    "lock_inline_waker_acquisitions",
-    "lock_inline_waker_contended",
-    "lock_inline_waker_wait_ns",
-    "lock_inline_waker_hold_ns",
-    "lock_inline_waker_hold_samples",
-    "lock_batch_signal_acquisitions",
-    "lock_batch_signal_contended",
-    "lock_batch_signal_wait_ns",
-    "lock_batch_signal_hold_ns",
-    "lock_batch_signal_hold_samples",
-    "lock_flight_signal_acquisitions",
-    "lock_flight_signal_contended",
-    "lock_flight_signal_wait_ns",
-    "lock_flight_signal_hold_ns",
-    "lock_flight_signal_hold_samples",
-    "lock_inline_signal_acquisitions",
-    "lock_inline_signal_contended",
-    "lock_inline_signal_wait_ns",
-    "lock_inline_signal_hold_ns",
-    "lock_inline_signal_hold_samples",
     "lock_index_row_acquisitions",
     "lock_index_row_contended",
     "lock_index_row_wait_ns",
@@ -1358,17 +1280,11 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
 ];
 /// Lifetime maxima of `LiveNvmeCounts`: gauge peaks recorded at both boundaries, never deltas.
 const LIVE_NVMEOF_PEAK_FIELDS: &[&str] = &[
-    "lane_inflight_request_max",
-    "lane_inflight_op_max",
-    "max_leased_flush_covered_frames",
     "max_leased_in_flight",
     "max_leased_seal_members",
     "max_leased_slots_in_flight",
     // Deepest per-slot dependent mailbox observed at a gate registration
     // (parallel publication), peak.
-    "max_parallel_dependents",
-    // Most batches inside `insert_published` at once, peak.
-    "max_native_commits_in_flight",
 ];
 /// Component groups this binary no longer samples. Readers admit a listed group
 /// as explicitly unavailable and still reject an absent group that is not listed,
@@ -1394,77 +1310,18 @@ pub(crate) const MEASUREMENT_COORDINATOR_COUNTERS: &[&str] = &[
     "bypass_eviction_limit",
     "admitted_bytes",
     "served_bytes",
-    "read_profile_live_inline",
-    // Wave-2 read bookkeeping: admission parks, batched-page waves, the
-    // per-owner byte share, decode handoffs, and inline multi-flight shape.
+    // Direct read bookkeeping: admission, batched pages, owner prefetch and
+    // the counters the engine updates on every read path.
     "read_profile_admission_parks",
+    "read_profile_admission_wakes",
     "read_profile_batch_pages",
-    "read_profile_batch_waves",
-    "read_profile_admission_retry_owner_bytes",
-    "read_profile_decode_pool_batches",
-    "read_profile_decode_inline_batches",
-    "read_profile_decode_pool_queue_wait_ns",
-    "read_profile_live_inline_max_per_lane",
-    "read_profile_live_inline_reap_handoffs",
-    "read_profile_live_inline_reap_contentions",
+    "read_profile_completed",
     "write_authority_prepare_ns",
     "write_authority_admit_ns",
     "write_authority_windows",
     "write_authority_batches",
-    "read_profile_live_inline_fallback_drain",
-    "read_profile_live_inline_fallback_busy",
-    "read_profile_live_inline_fallback_ring",
-    "read_profile_live_inline_fallback_grant",
-    "read_profile_live_inline_fallback_credit",
-    "read_profile_live_inline_fallback_paused",
-    "read_profile_live_inline_fallback_coalesced",
-    // Read-profile aggregates and operator counters. The engine maintains them
-    // in every run: `select` gates only the finite latency sample.
-    "read_profile_actor_completed",
-    "read_profile_admission_retry_credit",
-    "read_profile_admission_retry_flight",
-    "read_profile_admission_retry_lane",
-    "read_profile_admission_retry_paused",
-    "read_profile_admission_wakes",
-    "read_profile_completed",
-    "read_profile_completion_batches",
-    "read_profile_completion_wakes",
-    "read_profile_errors",
-    "read_profile_failed_owner_profile_not_applicable",
-    "read_profile_inline_completed",
-    "read_profile_inline_ns",
     "read_profile_live_exports_prefetch_failures",
     "read_profile_live_exports_prefetched",
-    "read_profile_live_lane_depth_max",
-    "read_profile_live_lane_full",
-    "read_profile_live_lane_pending_max",
-    "read_profile_live_pending_wait_ns",
-    "read_profile_nvme_completed",
-    "read_profile_nvme_flight_count",
-    "read_profile_nvme_flight_max_ns",
-    "read_profile_nvme_flight_ns",
-    // The per-owner-request completion histogram (E2d): cumulative counts
-    // strictly below each bound in µs, plus the total over every bucket.
-    // Every completed owner read request is recorded, sampled or not, so the
-    // engine maintains them in every run like the aggregates above.
-    "read_profile_owner_request_le_1_us",
-    "read_profile_owner_request_le_2_us",
-    "read_profile_owner_request_le_4_us",
-    "read_profile_owner_request_le_8_us",
-    "read_profile_owner_request_le_16_us",
-    "read_profile_owner_request_le_32_us",
-    "read_profile_owner_request_le_64_us",
-    "read_profile_owner_request_le_128_us",
-    "read_profile_owner_request_le_256_us",
-    "read_profile_owner_request_le_512_us",
-    "read_profile_owner_request_le_1024_us",
-    "read_profile_owner_request_le_2048_us",
-    "read_profile_owner_request_le_4096_us",
-    "read_profile_owner_request_le_8192_us",
-    "read_profile_owner_request_le_16384_us",
-    "read_profile_owner_request_le_32768_us",
-    "read_profile_owner_request_le_65536_us",
-    "read_profile_owner_request_count",
     "read_profile_read_retries",
     "read_profile_read_timeouts",
     "read_profile_selected",

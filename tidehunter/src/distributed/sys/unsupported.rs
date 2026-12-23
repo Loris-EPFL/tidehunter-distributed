@@ -25,11 +25,6 @@ pub(crate) fn direct_io_flag() -> io::Result<libc::c_int> {
     Err(unsupported())
 }
 
-/// No CPU can be pinned.
-pub(crate) fn affinity_cpu_limit() -> usize {
-    0
-}
-
 pub(crate) fn eventfd() -> io::Result<OwnedFd> {
     Err(unsupported())
 }
@@ -48,20 +43,12 @@ pub(crate) fn timed_wait_supported() -> bool {
     false
 }
 
-pub(crate) fn set_thread_affinity(_cpu: usize) -> io::Result<()> {
-    Err(unsupported())
-}
-
 /// Empty: never equal to a sysfs `major:minor` value.
 pub(crate) fn device_number(_rdev: u64) -> String {
     String::new()
 }
 
 pub(crate) fn allocate(_file: &File, _len: u64) -> io::Result<()> {
-    Err(unsupported())
-}
-
-pub(crate) fn drop_page_cache(_file: &File, _offset: u64, _len: u64) -> io::Result<()> {
     Err(unsupported())
 }
 
@@ -107,18 +94,6 @@ impl Ring {
         match *self {}
     }
 
-    /// # Safety
-    /// Same contract as the Linux ring; this method cannot run.
-    #[expect(dead_code, reason = "fixed-buffer submissions await the Main decision")]
-    pub(crate) unsafe fn register_buffers(&self, _bufs: &[libc::iovec]) -> io::Result<()> {
-        match *self {}
-    }
-
-    #[expect(dead_code, reason = "pairs with `register_buffers`")]
-    pub(crate) fn unregister_buffers(&self) -> io::Result<()> {
-        match *self {}
-    }
-
     pub(crate) fn register_eventfd(&self, _fd: RawFd) -> io::Result<()> {
         match *self {}
     }
@@ -142,6 +117,19 @@ impl Ring {
     }
 
     pub(crate) fn submit_and_wait_timeout(&mut self, _timeout: Duration) -> io::Result<usize> {
+        match *self {}
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_first(&mut self, _count: u32) -> io::Result<usize> {
+        match *self {}
+    }
+
+    pub(crate) fn submit_and_wait_n_timeout(
+        &mut self,
+        _wait_nr: u32,
+        _timeout: Duration,
+    ) -> io::Result<usize> {
         match *self {}
     }
 

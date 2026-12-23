@@ -104,9 +104,10 @@ macro_rules! counter_fields {
         }
 
         impl LiveNvmeCounters {
-            /// Copy of every counter of this producer. Evidence readers and
-            /// tests take deltas from it; the snapshot is not a barrier.
-            pub fn counts(&self) -> LiveNvmeCounts {
+            /// Copy of every counter of this producer, for test deltas; the
+            /// snapshot is not a barrier.
+            #[cfg(test)]
+            pub(crate) fn counts(&self) -> LiveNvmeCounts {
                 self.snapshot()
             }
 
@@ -193,21 +194,9 @@ counter_fields!(
     /// zero unless the inbox spin budget opts in.
     leased_inbox_spin_hits,
     leased_inbox_spin_skips,
-    leased_flushes,
-    /// Flush submission to local CQE harvest; includes worker wake delay.
-    leased_flush_ns,
-    leased_flush_samples,
-    leased_flush_covered_frames,
-    /// Leased frame bytes made durable by submitted namespace flushes.
-    leased_flush_bytes,
-    read_lane_pin_failures,
-    /// Lane grants whose opened block device has queue/io_poll=0, so the grant
-    /// used an interrupt ring instead of IOPOLL. Expected 0 on a GCP owner.
-    lane_poll_unsupported_grants,
-    /// Reads that survived a verified controller loss: the lane requeued the
+    /// Reads that survived a verified controller loss: the read requeued the
     /// members, evicted the dead lease and re-issued the same bytes on a new
-    /// controller (completion requeue, reconnect after a lost namespace open,
-    /// or an inline decline handed to the lane).
+    /// controller (completion requeue or reconnect after a lost namespace open).
     read_controller_resumes,
     leased_bytes,
     /// Exact encoded length of released leased frames before block rounding:
@@ -251,7 +240,6 @@ counter_fields!(
     adoption_async_samples,
     adoption_settle_ns,
     adoption_settle_samples,
-    fua_writes,
     /// Submission return to local CQE harvest; includes worker wake delay; not device time.
     leased_write_ns,
     /// Samples of submission return to local CQE harvest; includes worker wake delay; not device time.
@@ -281,7 +269,6 @@ counter_fields!(
     extent_switch_ns,
     extent_switch_samples,
     lease_reserve_ns,
-    lease_namespace_sync_ns,
     lease_publish_ns,
     lease_profile_samples,
     adopt_owner_ns,
@@ -308,29 +295,8 @@ counter_fields!(
     cq_samples,
     control_ns,
     control_samples,
-    validation_ns,
-    validation_samples,
-    publication_ns,
-    publication_samples,
     namespace_setup_ns,
     namespace_setup_samples,
-    /// Residual WAL grant resolves: ResolveLiveRecords for a miss before a
-    /// subsystem grant or a file pin exists. Count and time only those.
-    grant_resolve_ns,
-    grant_resolve_samples,
-    read_io_ns,
-    read_io_samples,
-    /// Inline read flight: submission to its terminal CQE harvest.
-    read_io_inline_ns,
-    read_io_inline_samples,
-    // Lane in-flight occupancy, sampled at every flight submission: requests
-    // and member operations in flight right after the submission.
-    lane_inflight_samples,
-    lane_inflight_request_sum,
-    lane_inflight_op_sum,
-    // CQE observed to result delivered to the caller (validation included).
-    delivery_ns,
-    delivery_samples,
     // Blocking controller connect (kernel fabrics create and verification) and
     // idle-controller eviction (delete), excluding pool waits.
     controller_connect_ns,
@@ -338,7 +304,6 @@ counter_fields!(
     controller_disconnect_ns,
     controller_disconnect_samples,
     // Lane file-grant cache.
-    grant_hits,
     grant_misses,
     grant_evictions,
     // Member bytes delivered as slices of the I/O block instead of a copy.
@@ -385,11 +350,9 @@ counter_fields!(
     /// attempts that rewrote at least one frame, the frames they rewrote, and
     /// the attempts a decision check refused.
     resume_attempts,
-    resume_rewrites,
-    resume_frames,
     resume_refused,
     /// Refused or failed resume attempts by the step that observed the cause:
-    /// session rebuild, extent probe, data rewrite, declaration, queue reopen,
+    /// session rebuild, extent probe, data step, declaration, queue reopen,
     /// and the final bound check. The infallible retain reset has no slot.
     resume_failed_step_session,
     resume_failed_step_probe,
@@ -408,10 +371,7 @@ counter_fields!(
     actor_busy_samples,
     /// Publication passes the actor ran.
     actor_passes,
-    /// Control messages the actor took during its pre-park spin.
-    actor_spin_hits,
-    /// Pre-park spins that found nothing and fell back to the blocking control
-    /// receive.
+    /// Blocking control receives of the actor after its linger window.
     actor_parks,
     /// Frames the owner worker published on its own thread.
     inline_installs,
@@ -431,11 +391,6 @@ counter_fields!(
     leased_slots_in_flight,
     leased_slots_in_flight_samples,
     max_leased_slots_in_flight,
-    /// Member copies handed to a copy lane, and members the ordering thread
-    /// copied itself because its lane was full, stopped, absent, or could not
-    /// finish before the frame had to be sealed.
-    leased_copy_lane_jobs,
-    leased_copy_inline,
     /// Asynchronous adoption requests that waited before submission: first
     /// refused intent (an in-flight round or a busy control slot) to the
     /// submitted request.
@@ -454,8 +409,8 @@ counter_fields!(
     /// Parallel publication: bounded claim CAS losses — a harvester found
     /// the generation already claimed or resolved and did nothing.
     parallel_claim_contentions,
-    /// One harvested frame's `publish_one` wall time (sum and sample count;
-    /// the ratio is the mean per-frame publication cost on the harvester).
+    /// Wall time of the sampled publications, every 64th sequence (sum and
+    /// sample count; the ratio is the mean publication cost).
     parallel_publish_one_ns,
     parallel_publish_one_samples,
     /// One tracker pass's lag: the sequencer window above the cursor at the
@@ -464,16 +419,7 @@ counter_fields!(
     parallel_tracker_lag_samples;
     max:
     // Peak over each producer's lifetime; aggregation keeps the largest peak.
-    max_leased_in_flight,
-    // Most leased frames one namespace flush covered: frames per flush, peak.
-    max_leased_flush_covered_frames,
-    lane_inflight_request_max,
-    lane_inflight_op_max,
-    // Deepest per-slot dependent mailbox observed at a gate registration
-    // (parallel publication), peak.
-    max_parallel_dependents,
-    // Most batches inside `insert_published` at once (Relaxed gauge peak).
-    max_native_commits_in_flight;
+    max_leased_in_flight;
     hist:
     // Shape of released leased frames, one increment per frame (no allocation,
     // fixed buckets). Bucket boundaries are documented on the mapping
@@ -494,7 +440,7 @@ counter_fields!(
 pub struct LiveNvmeStats {
     #[serde(flatten)]
     pub counts: LiveNvmeCounts,
-    /// Always-on lock evidence of the whole process (see `lock_metrics`): the
+    /// Lock evidence of the whole process (see `lock_metrics`): the
     /// same five numbers per lock class as the publisher split, flattened so a
     /// boundary snapshot, a measurement delta and a scrape read one shape.
     #[serde(flatten)]
@@ -511,14 +457,7 @@ pub enum LiveTimingStage {
     Submit,
     Completion,
     Control,
-    Validation,
-    Publication,
     NamespaceSetup,
-    GrantResolve,
-    ReadIo,
-    /// An inline read flight, timed from its submission to its CQE harvest.
-    ReadIoInline,
-    Delivery,
     ControllerConnect,
     ControllerDisconnect,
     LeasedWrite,
@@ -565,8 +504,6 @@ impl LiveNvmeCounters {
         // Relaxed: owner-local timing evidence publishes no stream state.
         self.lease_reserve_ns
             .fetch_add(profile.reserve_ns, Ordering::Relaxed);
-        self.lease_namespace_sync_ns
-            .fetch_add(profile.namespace_sync_ns, Ordering::Relaxed);
         self.lease_publish_ns
             .fetch_add(profile.publish_ns, Ordering::Relaxed);
         self.lease_profile_samples.fetch_add(1, Ordering::Relaxed);
@@ -746,15 +683,12 @@ impl LiveNvmeCounters {
             .fetch_add(1, Ordering::Relaxed);
     }
     /// The worker inbox spin found a READY owner-queue entry: it drained
-    /// without parking. The opt-in inbox spin path lands with the cell that
-    /// uses it; the exported counter stays zero otherwise.
-    #[allow(dead_code)] // The counter is exported now, the spin path lands next.
+    /// without parking.
     pub(crate) fn record_leased_inbox_spin_hit(&self) {
         // Relaxed: independent wait evidence, not inbox-state publication.
         self.leased_inbox_spin_hits.fetch_add(1, Ordering::Relaxed);
     }
     /// The worker inbox spin budget expired with nothing ready: it parked.
-    #[allow(dead_code)] // The counter is exported now, the spin path lands next.
     pub(crate) fn record_leased_inbox_spin_skip(&self) {
         // Relaxed: independent wait evidence, not inbox-state publication.
         self.leased_inbox_spin_skips.fetch_add(1, Ordering::Relaxed);
@@ -765,30 +699,6 @@ impl LiveNvmeCounters {
         // Relaxed: independent wait evidence, not queue-state publication.
         self.leased_worker_wait_polls
             .fetch_add(polls, Ordering::Relaxed);
-    }
-    pub(crate) fn record_leased_flush(&self, covered_frames: u64, covered_bytes: u64) {
-        // Relaxed: evidence counters publish no durability state.
-        self.leased_flushes.fetch_add(1, Ordering::Relaxed);
-        self.leased_flush_covered_frames
-            .fetch_add(covered_frames, Ordering::Relaxed);
-        self.leased_flush_bytes
-            .fetch_add(covered_bytes, Ordering::Relaxed);
-        self.max_leased_flush_covered_frames
-            .fetch_max(covered_frames, Ordering::Relaxed);
-    }
-    pub(crate) fn record_leased_flush_completion(&self, ns: u64) {
-        // Relaxed: local observation times do not publish the durable prefix.
-        self.leased_flush_ns.fetch_add(ns, Ordering::Relaxed);
-        self.leased_flush_samples.fetch_add(1, Ordering::Relaxed);
-    }
-    pub(crate) fn record_read_lane_pin_failure(&self) {
-        // Relaxed: diagnostic evidence, not lane-state publication.
-        self.read_lane_pin_failures.fetch_add(1, Ordering::Relaxed);
-    }
-    pub(crate) fn record_lane_poll_unsupported_grant(&self) {
-        // Relaxed: capability evidence from one opened block device.
-        self.lane_poll_unsupported_grants
-            .fetch_add(1, Ordering::Relaxed);
     }
     /// One packed page write: `bytes` is the range submitted to the owner
     /// namespace, a whole number of exported blocks. It is not a device delta.
@@ -835,12 +745,6 @@ impl LiveNvmeCounters {
         // Relaxed: evidence only, not a stream ordering barrier.
         self.resume_attempts.fetch_add(1, Ordering::Relaxed);
     }
-    /// One resume that rewrote `frames` retained frames.
-    pub(crate) fn record_resume_rewrite(&self, frames: u64) {
-        // Relaxed: evidence only; the CQEs establish completion.
-        self.resume_rewrites.fetch_add(1, Ordering::Relaxed);
-        self.resume_frames.fetch_add(frames, Ordering::Relaxed);
-    }
     /// One resume refused by a decision check or by its budget.
     pub(crate) fn record_resume_refused(&self) {
         // Relaxed: evidence only, not a failure publication.
@@ -883,10 +787,6 @@ impl LiveNvmeCounters {
         self.adoption_history_full_settles
             .fetch_add(1, Ordering::Relaxed);
     }
-    pub fn record_fua_write(&self) {
-        // Relaxed: evidence only; the CQE establishes completion.
-        self.fua_writes.fetch_add(1, Ordering::Relaxed);
-    }
     pub fn record_read(&self, operations: u64, bytes: u64) {
         self.completed_read_ops
             .fetch_add(operations, Ordering::Relaxed);
@@ -925,22 +825,6 @@ impl LiveNvmeCounters {
     }
     pub fn record_error(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
-    }
-    /// One flight submission: requests and member operations in flight right
-    /// after it. Sum and sample count give the mean; the peaks are gauges.
-    pub fn record_lane_inflight(&self, requests: u64, operations: u64) {
-        self.lane_inflight_samples.fetch_add(1, Ordering::Relaxed);
-        self.lane_inflight_request_sum
-            .fetch_add(requests, Ordering::Relaxed);
-        self.lane_inflight_op_sum
-            .fetch_add(operations, Ordering::Relaxed);
-        self.lane_inflight_request_max
-            .fetch_max(requests, Ordering::Relaxed);
-        self.lane_inflight_op_max
-            .fetch_max(operations, Ordering::Relaxed);
-    }
-    pub fn record_grant_hit(&self) {
-        self.grant_hits.fetch_add(1, Ordering::Relaxed);
     }
     pub fn record_grant_miss(&self) {
         self.grant_misses.fetch_add(1, Ordering::Relaxed);
@@ -1000,17 +884,9 @@ impl LiveNvmeCounters {
             LiveTimingStage::Submit => (&self.submit_ns, &self.submit_samples),
             LiveTimingStage::Completion => (&self.cq_ns, &self.cq_samples),
             LiveTimingStage::Control => (&self.control_ns, &self.control_samples),
-            LiveTimingStage::Validation => (&self.validation_ns, &self.validation_samples),
-            LiveTimingStage::Publication => (&self.publication_ns, &self.publication_samples),
             LiveTimingStage::NamespaceSetup => {
                 (&self.namespace_setup_ns, &self.namespace_setup_samples)
             }
-            LiveTimingStage::GrantResolve => (&self.grant_resolve_ns, &self.grant_resolve_samples),
-            LiveTimingStage::ReadIo => (&self.read_io_ns, &self.read_io_samples),
-            LiveTimingStage::ReadIoInline => {
-                (&self.read_io_inline_ns, &self.read_io_inline_samples)
-            }
-            LiveTimingStage::Delivery => (&self.delivery_ns, &self.delivery_samples),
             LiveTimingStage::ControllerConnect => (
                 &self.controller_connect_ns,
                 &self.controller_connect_samples,
@@ -1058,38 +934,18 @@ impl LiveNvmeCounters {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// One dependent-mailbox depth: the per-slot dependent list a gate
-    /// registration grew (gauge peak; a delta is the largest depth in the
-    /// window, not a sum).
-    pub(crate) fn record_dependent_mailbox(&self, depth: u64) {
-        // Relaxed: a gauge peak, not an event sum.
-        self.max_parallel_dependents
-            .fetch_max(depth, Ordering::Relaxed);
-    }
-
-    /// The caller ack spin found the slot outcome installed: no park. The
-    /// opt-in ack spin path lands with the cell that uses it; the exported
-    /// counter stays zero otherwise.
-    #[allow(dead_code)] // The counter is exported now, the spin path lands next.
+    /// The caller ack spin found the slot outcome installed: no park.
     pub(crate) fn record_leased_ack_spin_hit(&self) {
         // Relaxed: independent wait evidence, not slot-state publication.
         self.leased_ack_spin_hits.fetch_add(1, Ordering::Relaxed);
     }
     /// The caller ack spin budget expired: it parked on the slot.
-    #[allow(dead_code)] // The counter is exported now, the spin path lands next.
     pub(crate) fn record_leased_ack_spin_skip(&self) {
         // Relaxed: independent wait evidence, not slot-state publication.
         self.leased_ack_spin_skips.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// One control message the actor took during its pre-park spin.
-    pub(crate) fn record_actor_spin_hit(&self) {
-        // Relaxed: evidence only.
-        self.actor_spin_hits.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One pre-park spin that found nothing and fell back to the blocking
-    /// control receive.
+    /// One blocking control receive of the actor after its linger window.
     pub(crate) fn record_actor_park(&self) {
         // Relaxed: evidence only.
         self.actor_parks.fetch_add(1, Ordering::Relaxed);
@@ -1118,16 +974,6 @@ impl LiveNvmeCounters {
             .fetch_add(1, Ordering::Relaxed);
         self.max_leased_slots_in_flight
             .fetch_max(flights, Ordering::Relaxed);
-    }
-
-    /// One frame's member copies: how many a lane took and how many the
-    /// ordering thread filled inline. The ratio is the copy-lane hit rate.
-    pub(crate) fn record_leased_copy_jobs(&self, lane_jobs: u64, inline_jobs: u64) {
-        // Relaxed: worker-local evidence, no payload ordering.
-        self.leased_copy_lane_jobs
-            .fetch_add(lane_jobs, Ordering::Relaxed);
-        self.leased_copy_inline
-            .fetch_add(inline_jobs, Ordering::Relaxed);
     }
 
     /// One asynchronous adoption request that waited for the exclusive control
@@ -1166,13 +1012,6 @@ impl LiveNvmeCounters {
         self.control_adoption_waits.fetch_add(1, Ordering::Relaxed);
         self.control_adoption_wait_ns
             .fetch_add(waited_ns, Ordering::Relaxed);
-    }
-
-    /// One batch entered the index-apply window with `count` batches in it.
-    pub(crate) fn record_native_commits_in_flight(&self, count: u64) {
-        // Relaxed: gauge peak, not an event sum or a visibility barrier.
-        self.max_native_commits_in_flight
-            .fetch_max(count, Ordering::Relaxed);
     }
 }
 

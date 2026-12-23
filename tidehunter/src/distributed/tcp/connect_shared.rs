@@ -65,11 +65,11 @@ pub(super) fn connect(
     )
 }
 
-/// Connect with the storage-free resume handshake.
+/// Connect with the storage-free handshake.
 ///
-/// Only a write resume's session rebuild uses this: its first request is a
-/// `SessionProbe`, answered inline by the reactor, so it never waits for the
-/// owner's control queue. The tag ships with a
+/// The sessions a write depends on use this (resume, lease renewal, durable-cut
+/// poll): the first request is a `SessionProbe`, answered inline by the
+/// reactor, so it never waits for the owner's control queue. The tag ships with a
 /// protocol bump; a peer that predates it refuses at the preface, so the resume
 /// fails closed before any request.
 pub(super) fn connect_probe(
@@ -133,8 +133,7 @@ fn connect_session(
         session,
         connect_ns,
         tls_ns,
-        fabric_ns,
-    } = listener::open_client_session(endpoint, tls, client_config, deadline, progress.is_some())?;
+    } = listener::open_client_session(endpoint, tls, client_config, deadline)?;
     let shape = shape.clone();
     let mut client = Client {
         stream: session,
@@ -151,10 +150,7 @@ fn connect_session(
         connect_profile: ClientConnectProfile {
             connect_ns,
             tls_ns,
-            fabric_ns,
             status_ns: 0,
-            #[cfg(feature = "experimental-fabric")]
-            fabric_open: None,
         },
         polling: PollingPolicy::Adaptive,
         route,
@@ -169,12 +165,13 @@ fn connect_session(
         test_replies: std::collections::VecDeque::new(),
         #[cfg(test)]
         test_requests: Vec::new(),
+        #[cfg(test)]
+        fault: None,
         live_pool: None,
         live_writer: None,
         live_writer_closing: false,
         live_leased: live_client::LeasedWriter::default(),
         live_write_failed: false,
-        frame_packing: crate::distributed::remote_db::FramePacking::Off,
         packed_page_inflight: crate::distributed::remote_db::PACKED_PAGE_INFLIGHT_DEFAULT,
         #[cfg(any(test, feature = "test-utils"))]
         live_write_local_fixture: false,
@@ -184,8 +181,6 @@ fn connect_session(
         lease_validity: None,
         resume_writes: false,
         resume_reaper: None,
-        #[cfg(test)]
-        lifecycle_retries: 0,
         #[cfg(test)]
         late_namespace_wait: None,
     };
@@ -209,16 +204,5 @@ fn connect_session(
     client.reactor.control_cap = None;
     client.connected_status = Some(status?);
     client.connect_profile.status_ns = elapsed_ns(began);
-    #[cfg(feature = "experimental-fabric")]
-    {
-        // Provider setup may defer bounded resources until its first CQ
-        // progress, inside status rather than endpoint creation.
-        client.connect_profile.fabric_open = client
-            .stream
-            .sock
-            .fabric
-            .as_ref()
-            .map(tidehunter_fabric::Endpoint::open_profile);
-    }
     Ok(client)
 }

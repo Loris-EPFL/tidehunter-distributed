@@ -33,6 +33,7 @@ import gcp_bootstrap
 import gcp_budget
 import gcp_lease
 import gcp_manual_preflight
+import gcp_runtime
 import mailbox_exec
 from gcp_campaign import (BOOT_DISK_GIB, GUEST_SERVICE_ACCOUNT, MACHINE_RATES,
                           campaign_mark, campaign_identity, has_delete_expiry,
@@ -115,8 +116,20 @@ def admit_initiator(remote, host, *, live_transport, release):
     missing = sorted(set(modules) - set(observed))
     if missing:
         raise ComputeError(f'{host}: the initiator report lacks ' + ', '.join(missing))
-    return {'live_transport': live_transport, 'device': INITIATOR_DEVICE,
-            'char_device': True, 'modules': observed}
+    admission = {'live_transport': live_transport, 'device': INITIATOR_DEVICE,
+                 'char_device': True, 'modules': observed}
+    if live_transport == 'rdma':
+        # The owners start from this same shell, and an RDMA owner does not
+        # start when it cannot read its card's limits.
+        code, out, err = remote.shell(host, 'ibv_devinfo -v', check=False)
+        if code != 0:
+            detail = (err or out).decode('utf-8', 'replace').strip()[-500:]
+            raise ComputeError(f'{host}: ibv_devinfo -v failed: ' + (detail or f'exit {code}'))
+        try:
+            admission['rdma_limits'] = gcp_runtime.rdma_device_limits(out.decode('utf-8', 'replace'))
+        except (gcp_runtime.RuntimeSafetyError, ValueError) as error:
+            raise ComputeError(f'{host}: {error}') from None
+    return admission
 
 
 def require_initiator(admission, *, live_transport=None):
@@ -149,6 +162,8 @@ def require_initiator(admission, *, live_transport=None):
             if not fields.get('srcversion') or not fields.get('vermagic'):
                 raise ComputeError(f'{name}: kernel-admission.json has no '
                                    f'{module} initiator record; run ready')
+        if 'nvme_rdma' in required and not record.get('rdma_limits'):
+            raise ComputeError(f'{name}: kernel-admission.json has no RDMA card limits; run ready')
     return admission
 
 

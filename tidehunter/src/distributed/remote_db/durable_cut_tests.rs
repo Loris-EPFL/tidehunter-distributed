@@ -4,12 +4,11 @@
 
 use super::durable_cut::RECORD;
 use super::pipeline_tests::Fixture;
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
+use crate::distributed::tcp::HeldWrite;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::KeyType;
-
-/// No nudge can fire during a test: the cut moves only by flush or report.
-const QUIET_LAG_MS: u64 = 3_600_000;
 
 /// Simulates an owner power loss that keeps only bytes below `synced`: zeroes
 /// the rest of the epoch's first WAL file, like dropped dirty pages of a
@@ -32,24 +31,16 @@ fn lose_wal_bytes_above(fixture: &Fixture, owner: usize, epoch: u64, synced: u64
     std::os::unix::fs::FileExt::write_all_at(&file, &zeros, start).expect("zero unsynced WAL tail");
 }
 
-fn fixture(owners: usize, durable_cut: DurableCutConfig) -> Fixture {
-    Fixture::new_with_root(
-        tempdir::TempDir::new("durable-cut").unwrap(),
-        owners,
-        128,
-        KeyShape::new_single(4, 1, KeyType::uniform(1)),
-        2,
-        |config| config.durable_cut = durable_cut,
-        |_| {},
-    )
-}
-
-/// `fixture` with 64 KiB fragments in 1 MiB WAL files. A leased frame is at
+/// 64 KiB fragments in 1 MiB WAL files. A leased frame is at
 /// least one 4 KiB block, so with the default 4 KiB fragments every write
 /// fills its extent and the extent close requests a sync. Here a frame stays
 /// far below a fragment: no close, no new WAL file, so after the first lease
-/// only a nudge or an explicit flush syncs the owner.
-fn wide_fixture(owners: usize, durable_cut: DurableCutConfig) -> Fixture {
+/// only a store or an explicit flush syncs the owner.
+fn wide_fixture(owners: usize) -> Fixture {
+    wide_fixture_with_batch_limit(owners, 2048)
+}
+
+fn wide_fixture_with_batch_limit(owners: usize, max_encoded_bytes: usize) -> Fixture {
     Fixture::new_with_root(
         tempdir::TempDir::new("durable-cut").unwrap(),
         owners,
@@ -57,19 +48,12 @@ fn wide_fixture(owners: usize, durable_cut: DurableCutConfig) -> Fixture {
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
         |config| {
-            config.durable_cut = durable_cut;
+            config.storage.batch_limits.max_encoded_bytes = max_encoded_bytes;
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 1024 * 1024;
         },
         |_| {},
     )
-}
-
-fn quiet() -> DurableCutConfig {
-    DurableCutConfig {
-        lag_ms: QUIET_LAG_MS,
-        ..DurableCutConfig::default()
-    }
 }
 
 fn put(key: u32, value: u8) -> Mutation {
@@ -93,30 +77,23 @@ fn value(db: &mut RemoteDatabase, key: u32) -> Option<u8> {
 /// still in the surviving prefix.
 #[test]
 fn an_unsynced_drop_cells_clear_never_reaches_the_stored_region() {
-    let mut fixture = wide_fixture(1, quiet());
+    let mut fixture = wide_fixture(1);
     let db = fixture.open();
     let epoch = db.epoch();
-    let baseline = db
-        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
-    db.core
-        .await_copies_durable(baseline)
-        .expect("sync the baseline batch");
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
+    db.core.flush_durable().expect("sync the baseline batch");
     let log = fixture.nodes[0].log_for_test(epoch);
     let durable_end = log.durable_progress().synced_end;
     let ks = fixture.shape.iter_ks().next().expect("one keyspace");
     let cell = ks.cell_id(&10u32.to_be_bytes());
-    let dropped = db
-        .core
-        .write_drop_cells(
-            fixture.operation(0, 2),
-            Mutation::DropCells {
-                keyspace: ks.id(),
-                first_cell: cell.clone(),
-                last_cell: cell,
-            },
-        )
-        .unwrap();
+    let dropped = on_owner(0, || {
+        db.core.write_drop_cells(Mutation::DropCells {
+            keyspace: ks.id(),
+            first_cell: cell.clone(),
+            last_cell: cell,
+        })
+    })
+    .unwrap();
     let drop_end = {
         let address = db
             .core
@@ -131,9 +108,9 @@ fn an_unsynced_drop_cells_clear_never_reaches_the_stored_region() {
         "premise: the drop frame is above the synced end"
     );
     log.fail_next_persist();
-    // The pass must defer and sync through the drop floor. The injected owner
-    // failure turns that sync into an error and leaves the previous region
-    // untouched; the defective path stores the cleared cells here.
+    // The store waits for the owners before it stores the clear. The injected
+    // owner failure turns that wait into an error and leaves the previous
+    // region untouched; the defective path stores the cleared cells here.
     let _ = db.core.snapshot_table();
     drop(log);
     super::tests::fail_stop_without_checkpoint(db);
@@ -160,7 +137,6 @@ fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
         |config| {
-            config.durable_cut = quiet();
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 1024 * 1024;
         },
@@ -168,26 +144,18 @@ fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
     );
     let db = fixture.open();
     let epoch = db.epoch();
-    let baseline = db
-        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
-    db.core
-        .await_copies_durable(baseline)
-        .expect("sync the baseline batch");
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
     db.core.flush_index().expect("store the initial region");
     let ks = fixture.shape.iter_ks().next().expect("one keyspace");
     let cell = ks.cell_id(&10u32.to_be_bytes());
-    let dropped = db
-        .core
-        .write_drop_cells(
-            fixture.operation(0, 2),
-            Mutation::DropCells {
-                keyspace: ks.id(),
-                first_cell: cell.clone(),
-                last_cell: cell,
-            },
-        )
-        .unwrap();
+    let dropped = on_owner(0, || {
+        db.core.write_drop_cells(Mutation::DropCells {
+            keyspace: ks.id(),
+            first_cell: cell.clone(),
+            last_cell: cell,
+        })
+    })
+    .unwrap();
     let drop_end = {
         let address = db
             .core
@@ -207,13 +175,9 @@ fn a_slow_owner_defers_the_drop_snapshot_without_failing_the_database() {
         !deferred.stored,
         "a timed-out owner sync must not store the pass: {deferred:?}"
     );
-    assert_eq!(
-        deferred.deferred_sync,
-        Some(BatchVersion {
-            epoch: dropped.epoch,
-            sequence: dropped.sequence.saturating_add(1),
-        }),
-        "the deferred pass reports the drop floor"
+    assert!(
+        db.core.table.stored_cut() <= dropped,
+        "the stored region must not cover the unsynced drop"
     );
     assert!(
         entered.try_recv().is_ok(),
@@ -244,148 +208,769 @@ fn record_path(fixture: &Fixture) -> PathBuf {
     fixture.temp.path().join("authority").join(RECORD)
 }
 
-/// v0 (owner 0) and v1 (owner 1) are flushed; v2 (owner 0) is acknowledged
-/// but above the persisted cut when the coordinator crashes.
-fn write_flushed_prefix_and_unsynced_tail(fixture: &Fixture) {
-    let db = fixture.open();
-    assert!(db.durable_cut_stats().enabled);
-    db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-        .unwrap();
-    db.write_batch(fixture.operation(1, 2), vec![put(2, 2)])
-        .unwrap();
-    db.core.flush_durable().unwrap();
-    let stats = db.durable_cut_stats();
-    assert_eq!((stats.persisted_next, stats.certifications), (2, 1));
-    let tail = db
-        .write_batch(fixture.operation(0, 3), vec![put(3, 3)])
-        .unwrap();
-    assert_eq!(
-        tail,
-        BatchVersion {
-            epoch: 1,
-            sequence: 2
-        }
-    );
-    assert_eq!(db.durable_cut_stats().persisted_next, 2);
-    crash(db);
+fn record_entries(fixture: &Fixture) -> Vec<(u64, u64)> {
+    let path = record_path(fixture);
+    if !path.exists() {
+        return Vec::new();
+    }
+    let value: serde_yaml::Value = read_metadata(&path).expect("read cut record");
+    value
+        .get("truncations")
+        .and_then(serde_yaml::Value::as_sequence)
+        .map_or_else(Vec::new, |entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry["epoch"].as_u64().expect("epoch"),
+                        entry["next"].as_u64().expect("next"),
+                    )
+                })
+                .collect()
+        })
 }
 
-#[test]
-fn extend_keeps_the_surviving_run_after_a_coordinator_crash() {
-    let fixture = fixture(2, quiet());
-    write_flushed_prefix_and_unsynced_tail(&fixture);
-    let mut db = fixture.open();
-    let stats = db.recovery_stats();
-    assert_eq!(
-        (stats.cut_discarded_batches, stats.cut_extended_batches),
-        (0, 1)
+fn receipt_range(db: &RemoteDatabase, sequence: u64) -> (u64, u64) {
+    let address = db
+        .core
+        .durable_receipt(sequence)
+        .expect("durable receipt")
+        .appended()
+        .address();
+    (address.offset, u64::from(address.len))
+}
+
+fn zero_wal_range(fixture: &Fixture, owner: usize, epoch: u64, offset: u64, len: u64) {
+    let wal = fixture
+        .owner_database_root(owner)
+        .join(format!("epoch_{epoch:016x}/wal_0000000000000000"));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .expect("open owner WAL for the crash image");
+    let file_len = file.metadata().expect("owner WAL metadata").len();
+    assert!(
+        offset + len <= file_len,
+        "frame [{offset}, {}) exceeds the WAL file length {file_len}",
+        offset + len
     );
-    assert_eq!(
-        stats.recovered_cut,
-        Some(RecoveredCut { epoch: 1, next: 3 })
-    );
-    assert_eq!(
-        [1, 2, 3].map(|key| value(&mut db, key)),
-        [Some(1), Some(2), Some(3)]
-    );
-    // OWNER-ACCEPTED WEAKENING (remote_db.rs `recent: ReceiptWindow::new()`):
-    // the retry window is empty after every open, so a retry of an
-    // acknowledged operation is applied again as a new batch at the new epoch
-    // (the old design answered it with the original version {1, 2}). The put
-    // is idempotent: key 3 still reads 3, and keys 1 and 2 are unchanged.
-    let retried = db
-        .write_batch(fixture.operation(0, 3), vec![put(3, 3)])
-        .unwrap();
-    assert_eq!(
-        retried,
-        BatchVersion {
-            epoch: db.epoch(),
-            sequence: 0
-        },
-        "the retry is re-applied at the new epoch"
-    );
-    assert_eq!(db.epoch(), 2);
-    // The new epoch's window must still deduplicate the operation it just
-    // published, even though the prior epoch's window was not recovered.
-    let repeated = db
-        .write_batch(fixture.operation(0, 3), vec![put(3, 3)])
-        .expect("retry in the new epoch");
-    assert_eq!(repeated, retried, "the new epoch retains its own receipt");
-    assert_eq!(
-        [1, 2, 3].map(|key| value(&mut db, key)),
-        [Some(1), Some(2), Some(3)]
+    let zeros = vec![0u8; usize::try_from(len).expect("frame fits usize")];
+    std::os::unix::fs::FileExt::write_all_at(&file, &zeros, offset).expect("zero WAL frame");
+}
+
+fn arm_owner_persist_failure(fixture: &Fixture, owner: usize, epoch: u64) {
+    fixture.nodes[owner].log_for_test(epoch).fail_next_persist();
+}
+
+fn assert_owner_persist_failure(fixture: &Fixture, owner: usize, epoch: u64) {
+    let log = fixture.nodes[owner].log_for_test(epoch);
+    // Leased frames enter the log frontier only when the extent is adopted.
+    log.self_adopt_live_extent()
+        .expect("adopt the unsynced live extent");
+    let frontier = log.frontier().expect("live owner frontier").clone();
+    let failed = crate::distributed::durability::frontier::flush_all(&[frontier], None)
+        .into_synced()
+        .is_err();
+    assert!(
+        failed,
+        "the injected owner persist failure must fire before the unsynced frames are lost"
     );
 }
 
-/// Same boot, new owner process. Owner 1 acknowledged v1 above the persisted
-/// cut and lost it: a failed fsync drops dirty pages without a reboot, and the
-/// owner stops and restarts. Owner 0 keeps v2. The restarted owner recovers
-/// without a hole, but its incarnation changed, so Extend stops at the lost v1
-/// and discards v2, and a later open keeps that truncation.
+fn write_record(fixture: &Fixture, entries: &[(u64, u64)]) {
+    let mut document = serde_yaml::Mapping::new();
+    document.insert("format".into(), 3u32.into());
+    document.insert(
+        "database".into(),
+        serde_yaml::to_value(fixture.config.storage.database).expect("database value"),
+    );
+    let truncations = entries
+        .iter()
+        .map(|&(epoch, next)| {
+            let mut entry = serde_yaml::Mapping::new();
+            entry.insert("epoch".into(), epoch.into());
+            entry.insert("next".into(), next.into());
+            serde_yaml::Value::Mapping(entry)
+        })
+        .collect::<Vec<_>>();
+    document.insert("truncations".into(), truncations.into());
+    let bytes = crate::distributed::storage::encode_metadata(&serde_yaml::Value::Mapping(document))
+        .expect("cut record encode");
+    crate::distributed::storage::install_metadata(&fixture.authority(), RECORD, &bytes)
+        .expect("install cut record");
+}
+
+fn recovered_epoch(stats: &RecoveryStats, epoch: u64) -> RecoveredCut {
+    stats
+        .recovered_epochs
+        .iter()
+        .copied()
+        .find(|recovered| recovered.epoch == epoch)
+        .expect("reported epoch")
+}
+
+/// v0 on owner 0 is flushed; v1 on owner `lost` and v2 on the other owner are
+/// acknowledged. The crash zeroes owner `lost` above the synced offset.
 #[test]
-fn restarted_owner_process_stops_extend_at_its_lost_version() {
-    // Wide fragments: v1 must stay acknowledged but unsynced (no extent close).
-    let mut fixture = wide_fixture(2, quiet());
+fn lost_owner_tail_stops_at_the_first_missing_batch() {
+    for lost in [0usize, 1] {
+        let mut fixture = wide_fixture(2);
+        let db = fixture.open();
+        let epoch = db.epoch();
+        let v0 = on_owner(0, || db.write_batch(vec![put(1, 1)])).unwrap();
+        assert_eq!(v0.sequence, 0);
+        db.core.flush_durable().unwrap();
+        db.core.wait_settled().unwrap();
+        let synced = fixture.nodes[lost]
+            .log_for_test(epoch)
+            .durable_progress()
+            .synced_end;
+        arm_owner_persist_failure(&fixture, lost, epoch);
+        let v1 = on_owner(lost as u32, || db.write_batch(vec![put(2, 2)])).unwrap();
+        assert_eq!(v1.sequence, 1);
+        let ahead = on_owner((1 - lost) as u32, || db.write_batch(vec![put(3, 3)])).unwrap();
+        assert_eq!(ahead.sequence, 2);
+        assert_owner_persist_failure(&fixture, lost, epoch);
+        super::tests::fail_stop_without_checkpoint(db);
+        fixture.stop_owners();
+        lose_wal_bytes_above(&fixture, lost, epoch, synced);
+        fixture.restart_owners().unwrap();
+        let mut db = fixture.open();
+        let stats = db.recovery_stats();
+        assert_eq!(stats.cut_discarded_batches, 1, "lost={lost}");
+        assert_eq!(
+            recovered_epoch(&stats, epoch),
+            RecoveredCut {
+                epoch,
+                recovered_end: 1,
+                last_persisted_cut: None,
+                recovered_below_last: false,
+                reason: RecoveryReason::Gap,
+            },
+            "lost={lost}"
+        );
+        assert_eq!(record_entries(&fixture), [(epoch, 1)]);
+        assert_eq!(
+            [1, 2, 3].map(|key| value(&mut db, key)),
+            [Some(1), None, None],
+            "lost={lost}"
+        );
+        crash(db);
+        let mut db = fixture.open();
+        assert_eq!(
+            [1, 2, 3].map(|key| value(&mut db, key)),
+            [Some(1), None, None],
+            "lost={lost}: reopen resurrected the suffix"
+        );
+        assert_eq!(record_entries(&fixture), [(epoch, 1)]);
+        db.shutdown().unwrap();
+    }
+}
+
+/// Three owners each hold batches; owner 1 loses v1. Both later batches on
+/// the other owners are dropped and the one prefix is recorded.
+#[test]
+fn a_missing_batch_drops_later_batches_on_several_owners() {
+    let mut fixture = wide_fixture(3);
     let db = fixture.open();
     let epoch = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(1, 1)])).unwrap();
     db.core.flush_durable().unwrap();
-    let lost = db
-        .write_batch(fixture.operation(1, 2), vec![put(2, 2)])
-        .unwrap();
-    let kept = db
-        .write_batch(fixture.operation(0, 3), vec![put(3, 3)])
-        .unwrap();
-    assert_eq!((lost.sequence, kept.sequence), (1, 2));
-    assert_eq!(db.durable_cut_stats().persisted_next, 1);
-    // Owner 1's syncer fsync fails: the failure is sticky, so its log never
-    // seals and the owner must restart. As the owner's own flush and nudge
-    // paths do, adopt the leased frame first, so the frontier covers v1.
-    let log = fixture.nodes[1].log_for_test(epoch);
-    log.self_adopt_live_extent().unwrap();
-    assert!(log.frontier().unwrap().synced() < log.frontier().unwrap().appended());
-    log.fail_next_persist();
-    let frontier = log.frontier().unwrap().clone();
-    drop(log);
-    assert!(
-        crate::distributed::durability::frontier::flush_all(&[frontier], None)
-            .into_synced()
-            .is_err()
-    );
-    // The coordinator fails too.
+    db.core.wait_settled().unwrap();
+    let synced = fixture.nodes[1]
+        .log_for_test(epoch)
+        .durable_progress()
+        .synced_end;
+    arm_owner_persist_failure(&fixture, 1, epoch);
+    on_owner(1, || db.write_batch(vec![put(2, 2)])).unwrap();
+    on_owner(2, || db.write_batch(vec![put(3, 3)])).unwrap();
+    on_owner(0, || db.write_batch(vec![put(4, 4)])).unwrap();
+    assert_owner_persist_failure(&fixture, 1, epoch);
     super::tests::fail_stop_without_checkpoint(db);
     fixture.stop_owners();
-    // v1 is owner 1's only frame of the epoch: the failed fsync dropped its
-    // dirty pages. The leased WAL file is preallocated and bound to the live
-    // target by inode, size and allocation, so the dropped pages read back as
-    // the zeros of its never-synced blocks: zero the contents, keep the file.
-    let wal = fixture
-        .owner_database_root(1)
-        .join(format!("epoch_{epoch:016x}/wal_0000000000000000"));
-    let file = std::fs::OpenOptions::new().write(true).open(wal).unwrap();
-    let len = file.metadata().unwrap().len();
-    std::os::unix::fs::FileExt::write_all_at(&file, &vec![0; len as usize], 0).unwrap();
-    drop(file);
+    lose_wal_bytes_above(&fixture, 1, epoch, synced);
     fixture.restart_owners().unwrap();
     let mut db = fixture.open();
     let stats = db.recovery_stats();
-    // Both owners restarted; owner 1's mark has nothing synced.
-    assert_eq!(stats.cut_continuity_bound, Some(0));
-    assert_eq!(stats.recovered_cut, Some(RecoveredCut { epoch, next: 1 }));
+    assert_eq!(stats.cut_discarded_batches, 2);
     assert_eq!(
-        (stats.cut_discarded_batches, stats.cut_skipped_versions),
-        (1, 0)
+        recovered_epoch(&stats, epoch),
+        RecoveredCut {
+            epoch,
+            recovered_end: 1,
+            last_persisted_cut: None,
+            recovered_below_last: false,
+            reason: RecoveryReason::Gap,
+        }
     );
+    assert_eq!(record_entries(&fixture), [(epoch, 1)]);
+    assert_eq!(
+        [1, 2, 3, 4].map(|key| value(&mut db, key)),
+        [Some(1), None, None, None]
+    );
+    db.shutdown().unwrap();
+}
+
+/// A damaged frame in the middle of one owner's WAL stops its stream at that
+/// frame; a later valid frame on the same owner is not replayed.
+#[test]
+fn same_owner_middle_frame_gap_stops_at_the_missing_batch() {
+    let mut fixture = wide_fixture(1);
+    let db = fixture.open();
+    let epoch = db.epoch();
+    on_owner(0, || db.write_batch(vec![put(1, 1)])).unwrap();
+    db.core.flush_durable().unwrap();
+    arm_owner_persist_failure(&fixture, 0, epoch);
+    on_owner(0, || db.write_batch(vec![put(2, 2)])).unwrap();
+    let damaged = receipt_range(&db, 1);
+    let later = on_owner(0, || db.write_batch(vec![put(3, 3)])).unwrap();
+    assert_eq!(later.sequence, 2);
+    assert_owner_persist_failure(&fixture, 0, epoch);
+    super::tests::fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    zero_wal_range(&fixture, 0, epoch, damaged.0, damaged.1);
+    fixture.restart_owners().unwrap();
+    let mut db = fixture.open();
+    let stats = db.recovery_stats();
+    assert_eq!(
+        recovered_epoch(&stats, epoch),
+        RecoveredCut {
+            epoch,
+            recovered_end: 1,
+            last_persisted_cut: None,
+            recovered_below_last: false,
+            reason: RecoveryReason::None,
+        }
+    );
+    assert_eq!(record_entries(&fixture), [(epoch, 1)]);
     assert_eq!(
         [1, 2, 3].map(|key| value(&mut db, key)),
         [Some(1), None, None]
+    );
+    db.shutdown().unwrap();
+}
+
+struct EpochChain {
+    fixture: Fixture,
+    first: u64,
+    second: u64,
+    third: u64,
+}
+
+/// Three served epochs with recorded ends: epoch 1 kept four batches (or none
+/// when `empty_first`), epoch 2 kept two, epoch 3 kept one. The record claims
+/// a longer prior epoch-1 end (`claim_first`), the crash image after a prior
+/// open whose epoch-1 tail is missing from the WAL.
+fn epoch_chain(empty_first: bool, claim_first: u64) -> EpochChain {
+    let fixture = wide_fixture(2);
+    let db = fixture.open();
+    let first = db.epoch();
+    if !empty_first {
+        on_owner(0, || db.write_batch(vec![put(1, 1)])).unwrap();
+        on_owner(1, || db.write_batch(vec![put(2, 2)])).unwrap();
+        on_owner(0, || db.write_batch(vec![put(3, 3)])).unwrap();
+        on_owner(1, || db.write_batch(vec![put(4, 4)])).unwrap();
+    }
+    crash(db);
+
+    let mut db = fixture.open();
+    let second = db.epoch();
+    assert_eq!(second, first + 1);
+    if !empty_first {
+        assert_eq!(
+            [1, 2, 3, 4].map(|key| value(&mut db, key)),
+            [Some(1), Some(2), Some(3), Some(4)],
+            "premise: epoch 1 replays fully before epoch 2"
+        );
+    }
+    on_owner(0, || db.write_batch(vec![put(5, 5)])).unwrap();
+    on_owner(1, || db.write_batch(vec![put(6, 6)])).unwrap();
+    crash(db);
+
+    let mut db = fixture.open();
+    let third = db.epoch();
+    assert_eq!(third, second + 1);
+    assert_eq!(
+        [5, 6].map(|key| value(&mut db, key)),
+        [Some(5), Some(6)],
+        "premise: epoch 2 replays fully before epoch 3"
+    );
+    on_owner(0, || db.write_batch(vec![put(7, 7)])).unwrap();
+    crash(db);
+    write_record(&fixture, &[(first, claim_first), (second, 2)]);
+    EpochChain {
+        fixture,
+        first,
+        second,
+        third,
+    }
+}
+
+#[test]
+fn an_older_epoch_tail_loss_rejects_all_newer_epochs() {
+    for (empty_first, claim_first, first_end) in [(false, 6, 4), (true, 4, 0)] {
+        let EpochChain {
+            fixture,
+            first,
+            second,
+            third,
+        } = epoch_chain(empty_first, claim_first);
+        let mut db = fixture.open();
+        let stats = db.recovery_stats();
+        assert_eq!(
+            recovered_epoch(&stats, first),
+            RecoveredCut {
+                epoch: first,
+                recovered_end: first_end,
+                last_persisted_cut: Some(claim_first),
+                recovered_below_last: true,
+                reason: RecoveryReason::Gap,
+            },
+            "empty_first={empty_first}"
+        );
+        assert_eq!(
+            recovered_epoch(&stats, second),
+            RecoveredCut {
+                epoch: second,
+                recovered_end: 0,
+                last_persisted_cut: Some(2),
+                recovered_below_last: true,
+                reason: RecoveryReason::OlderEpoch,
+            }
+        );
+        assert_eq!(
+            recovered_epoch(&stats, third),
+            RecoveredCut {
+                epoch: third,
+                recovered_end: 0,
+                last_persisted_cut: None,
+                recovered_below_last: false,
+                reason: RecoveryReason::OlderEpoch,
+            }
+        );
+        assert_eq!(stats.recovered_below_persisted_total, 2);
+        assert_eq!(stats.epochs_stopped_by_older_total, 2);
+        assert_eq!(
+            record_entries(&fixture),
+            [(first, first_end), (second, 0), (third, 0)]
+        );
+        let expected = if empty_first {
+            [None, None, None, None, None, None, None]
+        } else {
+            [Some(1), Some(2), Some(3), Some(4), None, None, None]
+        };
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 7].map(|key| value(&mut db, key)),
+            expected,
+            "empty_first={empty_first}"
+        );
+        assert!(stats.cut_discarded_batches >= 3);
+        db.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn crash_during_recovery_repeats_the_same_prefix() {
+    let EpochChain {
+        fixture,
+        first,
+        second,
+        third,
+    } = epoch_chain(false, 6);
+    let root = fixture.temp.path().join("authority");
+    assert_eq!(record_entries(&fixture), [(first, 6), (second, 2)]);
+    let error = RemoteDatabase::open_inner_local_fixture(
+        &root,
+        &fixture.shape,
+        fixture.config.clone(),
+        Some(OpenInterruption::DuringReplay),
+    )
+    .err()
+    .unwrap();
+    assert!(error.message().contains("during WAL replay"), "{error}");
+    assert_eq!(
+        record_entries(&fixture),
+        [(first, 6), (second, 2)],
+        "a replay interruption writes no record"
+    );
+    let error = RemoteDatabase::open_inner_local_fixture(
+        &root,
+        &fixture.shape,
+        fixture.config.clone(),
+        Some(OpenInterruption::AfterCutRecord),
+    )
+    .err()
+    .unwrap();
+    assert!(error.message().contains("after cut record"), "{error}");
+    assert_eq!(
+        record_entries(&fixture),
+        [(first, 4), (second, 0), (third, 0)]
+    );
+    let mut db = fixture.open();
+    let stats = db.recovery_stats();
+    assert_eq!(recovered_epoch(&stats, first).reason, RecoveryReason::None);
+    assert_eq!(
+        [1, 2, 3, 4, 5, 6, 7].map(|key| value(&mut db, key)),
+        [Some(1), Some(2), Some(3), Some(4), None, None, None]
+    );
+    assert_eq!(
+        record_entries(&fixture),
+        [(first, 4), (second, 0), (third, 0)]
     );
     crash(db);
     let mut db = fixture.open();
     assert_eq!(
-        [1, 2, 3].map(|key| value(&mut db, key)),
-        [Some(1), None, None]
+        [1, 2, 3, 4, 5, 6, 7].map(|key| value(&mut db, key)),
+        [Some(1), Some(2), Some(3), Some(4), None, None, None]
+    );
+    assert_eq!(
+        record_entries(&fixture),
+        [(first, 4), (second, 0), (third, 0)]
+    );
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn a_range_drop_above_the_first_missing_batch_does_not_apply() {
+    let mut fixture = wide_fixture(2);
+    let db = fixture.open();
+    let epoch = db.epoch();
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
+    db.core.flush_durable().unwrap();
+    db.core.wait_settled().unwrap();
+    let synced = fixture.nodes[1]
+        .log_for_test(epoch)
+        .durable_progress()
+        .synced_end;
+    arm_owner_persist_failure(&fixture, 1, epoch);
+    on_owner(1, || db.write_batch(vec![put(20, 2)])).unwrap();
+    let ks = fixture.shape.iter_ks().next().expect("one keyspace");
+    let keyspace = ks.id();
+    let cell = ks.cell_id(&10u32.to_be_bytes());
+    let dropped = on_owner(0, || {
+        db.core.write_drop_cells(Mutation::DropCells {
+            keyspace,
+            first_cell: cell.clone(),
+            last_cell: cell,
+        })
+    })
+    .unwrap();
+    assert_eq!(dropped.sequence, 2);
+    assert_owner_persist_failure(&fixture, 1, epoch);
+    super::tests::fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    lose_wal_bytes_above(&fixture, 1, epoch, synced);
+    fixture.restart_owners().unwrap();
+    let mut db = fixture.open();
+    let stats = db.recovery_stats();
+    assert_eq!(stats.cut_discarded_batches, 1);
+    assert_eq!(
+        recovered_epoch(&stats, epoch),
+        RecoveredCut {
+            epoch,
+            recovered_end: 1,
+            last_persisted_cut: None,
+            recovered_below_last: false,
+            reason: RecoveryReason::Gap,
+        }
+    );
+    assert_eq!(record_entries(&fixture), [(epoch, 1)]);
+    assert_eq!(
+        value(&mut db, 10),
+        Some(1),
+        "the drop above the gap is rejected"
+    );
+    assert_eq!(value(&mut db, 20), None);
+    db.shutdown().unwrap();
+}
+
+/// Stores a region, then acknowledges `keys[1]` on owner `lost` and `keys[2]`
+/// on the other owner, and loses `lost`'s unsynced bytes with the coordinator.
+fn lose_tail_after_a_stored_region(
+    fixture: &mut Fixture,
+    db: RemoteDatabase,
+    lost: usize,
+    keys: [u8; 3],
+) {
+    let epoch = db.epoch();
+    let other = (1 - lost) as u32;
+    let lost_u32 = lost as u32;
+    on_owner(0, || db.write_batch(vec![put(keys[0].into(), keys[0])])).unwrap();
+    db.core.flush_durable().unwrap();
+    db.core.flush_index().unwrap();
+    let synced = fixture.nodes[lost]
+        .log_for_test(epoch)
+        .durable_progress()
+        .synced_end;
+    arm_owner_persist_failure(fixture, lost, epoch);
+    on_owner(lost_u32, || {
+        db.write_batch(vec![put(keys[1].into(), keys[1])])
+    })
+    .unwrap();
+    on_owner(other, || db.write_batch(vec![put(keys[2].into(), keys[2])])).unwrap();
+    assert_owner_persist_failure(fixture, lost, epoch);
+    // A pass may defer or fail; it must not store the unsynced rows.
+    let _ = db.core.snapshot_table();
+    super::tests::fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    lose_wal_bytes_above(fixture, lost, epoch, synced);
+    fixture.restart_owners().unwrap();
+}
+
+/// A loss before each of two opens, each after a stored region: every open
+/// serves one prefix, and no stored head refuses it.
+#[test]
+fn two_lost_tails_over_two_opens_keep_one_prefix() {
+    let mut fixture = wide_fixture(2);
+    let db = fixture.open();
+    let first = db.epoch();
+    lose_tail_after_a_stored_region(&mut fixture, db, 1, [1, 2, 3]);
+    let db = fixture.open();
+    let second = db.epoch();
+    lose_tail_after_a_stored_region(&mut fixture, db, 0, [4, 5, 6]);
+    let expected = [Some(1), None, None, Some(4), None, None];
+    let mut db = fixture.open();
+    assert_eq!([1, 2, 3, 4, 5, 6].map(|key| value(&mut db, key)), expected);
+    assert_eq!(record_entries(&fixture), [(first, 1), (second, 1)]);
+    crash(db);
+    let mut db = fixture.open();
+    assert_eq!([1, 2, 3, 4, 5, 6].map(|key| value(&mut db, key)), expected);
+    db.shutdown().unwrap();
+}
+
+/// A crash at any step of the open after a lost owner tail keeps the same
+/// prefix, also after the new epoch stored its first region.
+#[test]
+fn a_crash_at_any_open_step_after_a_lost_tail_keeps_the_same_prefix() {
+    for interruption in [
+        OpenInterruption::AfterReservation,
+        OpenInterruption::AfterFences(1),
+        OpenInterruption::DuringReplay,
+        OpenInterruption::AfterReadSetup,
+        OpenInterruption::AfterCutRecord,
+        OpenInterruption::AfterServed,
+    ] {
+        let mut fixture = wide_fixture(2);
+        let db = fixture.open();
+        let first = db.epoch();
+        lose_tail_after_a_stored_region(&mut fixture, db, 1, [1, 2, 3]);
+        let root = fixture.temp.path().join("authority");
+        RemoteDatabase::open_inner_local_fixture(
+            &root,
+            &fixture.shape,
+            fixture.config.clone(),
+            Some(interruption),
+        )
+        .err()
+        .expect("the injected interruption fails the open");
+        let mut db = fixture.open();
+        let expected = [Some(1), None, None];
+        assert_eq!([1, 2, 3].map(|key| value(&mut db, key)), expected);
+        assert_eq!(record_entries(&fixture).first(), Some(&(first, 1)));
+        db.core.flush_index().unwrap();
+        crash(db);
+        let mut db = fixture.open();
+        assert_eq!([1, 2, 3].map(|key| value(&mut db, key)), expected);
+        db.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn stored_index_above_the_recovered_end_refuses_the_open() {
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("durable-cut-stored-head").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            config.index.snapshot_unload_threshold = u64::MAX;
+            config.index.snapshot_written_bytes = u64::MAX;
+            config.storage.fragment_bytes = 64 * 1024;
+            config.storage.wal_file_bytes = 1024 * 1024;
+        },
+        |_| {},
+    );
+    let db = fixture.open();
+    let epoch = db.epoch();
+    for key in 0..5u32 {
+        on_owner(0, || db.write_batch(vec![put(key, key as u8 + 1)])).unwrap();
+    }
+    db.core.flush_durable().unwrap();
+    db.core.wait_settled().unwrap();
+    let stored = db.core.snapshot_table().unwrap();
+    assert!(stored.stored, "the snapshot must store: {stored:?}");
+    let cut = db.core.table.stored_cut();
+    let head = db.core.table.region().lock().stored_head();
+    assert!(
+        cut < head,
+        "premise: a dirty cell holds the region cut {cut:?} below stored_head {head:?}"
+    );
+    assert_eq!(head, BatchVersion { epoch, sequence: 5 });
+    assert!(cut < head);
+    write_record(&fixture, &[(epoch, 4)]);
+    crash(db);
+    let error = match fixture.try_open_with(fixture.config.clone()) {
+        Ok(_) => panic!("stored_head above the recovered end must refuse"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .message()
+            .contains("stored index may reflect writes above the recovered end"),
+        "{error}"
+    );
+    assert!(
+        error
+            .message()
+            .contains(&format!("stored_head=({}, {})", head.epoch, head.sequence)),
+        "{error}"
+    );
+    assert_eq!(record_entries(&fixture), [(epoch, 4)]);
+}
+
+#[test]
+fn several_clients_in_sequence_share_the_recovered_prefix() {
+    let mut fixture = wide_fixture(2);
+    let first = {
+        let db = fixture.open();
+        let epoch = db.epoch();
+        on_owner(0, || db.write_batch(vec![put(1, 1)])).unwrap();
+        on_owner(1, || db.write_batch(vec![put(2, 2)])).unwrap();
+        crash(db);
+        epoch
+    };
+    let second = first + 1;
+    {
+        let mut db = fixture.open();
+        assert_eq!(db.epoch(), second);
+        assert_eq!(
+            [1, 2].map(|key| value(&mut db, key)),
+            [Some(1), Some(2)],
+            "client 2 sees client 1's prefix"
+        );
+        on_owner(0, || db.write_batch(vec![put(3, 3)])).unwrap();
+        on_owner(1, || db.write_batch(vec![put(4, 4)])).unwrap();
+        crash(db);
+    }
+    let third = second + 1;
+    let damaged = {
+        let mut db = fixture.open();
+        assert_eq!(db.epoch(), third);
+        assert_eq!(
+            [1, 2, 3, 4].map(|key| value(&mut db, key)),
+            [Some(1), Some(2), Some(3), Some(4)],
+            "client 3 sees the earlier clients' prefix"
+        );
+        arm_owner_persist_failure(&fixture, 0, third);
+        on_owner(0, || db.write_batch(vec![put(5, 5)])).unwrap();
+        on_owner(0, || db.write_batch(vec![put(6, 6)])).unwrap();
+        let range = receipt_range(&db, 1);
+        assert_owner_persist_failure(&fixture, 0, third);
+        super::tests::fail_stop_without_checkpoint(db);
+        range
+    };
+    fixture.stop_owners();
+    zero_wal_range(&fixture, 0, third, damaged.0, damaged.1);
+    fixture.restart_owners().unwrap();
+    let mut db = fixture.open();
+    let stats = db.recovery_stats();
+    assert_eq!(
+        recovered_epoch(&stats, first),
+        RecoveredCut {
+            epoch: first,
+            recovered_end: 2,
+            last_persisted_cut: Some(2),
+            recovered_below_last: false,
+            reason: RecoveryReason::None,
+        }
+    );
+    assert_eq!(
+        recovered_epoch(&stats, second),
+        RecoveredCut {
+            epoch: second,
+            recovered_end: 2,
+            last_persisted_cut: Some(2),
+            recovered_below_last: false,
+            reason: RecoveryReason::None,
+        }
+    );
+    assert_eq!(
+        recovered_epoch(&stats, third),
+        RecoveredCut {
+            epoch: third,
+            recovered_end: 1,
+            last_persisted_cut: None,
+            recovered_below_last: false,
+            reason: RecoveryReason::None,
+        }
+    );
+    assert_eq!(
+        record_entries(&fixture),
+        [(first, 2), (second, 2), (third, 1)]
+    );
+    assert_eq!(
+        [1, 2, 3, 4, 5, 6].map(|key| value(&mut db, key)),
+        [Some(1), Some(2), Some(3), Some(4), Some(5), None]
+    );
+    crash(db);
+    let mut db = fixture.open();
+    assert_eq!(
+        [1, 2, 3, 4, 5, 6].map(|key| value(&mut db, key)),
+        [Some(1), Some(2), Some(3), Some(4), Some(5), None]
+    );
+    assert_eq!(
+        record_entries(&fixture),
+        [(first, 2), (second, 2), (third, 1)]
+    );
+    db.shutdown().unwrap();
+}
+
+#[test]
+fn old_cut_formats_are_refused_before_replay() {
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("durable-cut-old-format").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |_| {},
+        |_| {},
+    );
+    let authority = fixture.authority();
+    let store = |value: serde_yaml::Value| {
+        let bytes = crate::distributed::storage::encode_metadata(&value).unwrap();
+        crate::distributed::storage::install_metadata(&authority, RECORD, &bytes).unwrap();
+    };
+    let mut old = serde_yaml::Mapping::new();
+    old.insert("format".into(), 2.into());
+    old.insert("live".into(), serde_yaml::Value::Null);
+    store(serde_yaml::Value::Mapping(old));
+    let error = match fixture.try_open_with(fixture.config.clone()) {
+        Ok(_) => panic!("format 2 must be refused"),
+        Err(error) => error,
+    };
+    assert!(
+        error.message().contains("has format 2")
+            && error.message().contains("b3dbcdaf")
+            && error
+                .message()
+                .contains("Load the database again into a new directory"),
+        "{error}"
+    );
+    let mut future = serde_yaml::Mapping::new();
+    future.insert("format".into(), 99.into());
+    future.insert("shape".into(), "different".into());
+    store(serde_yaml::Value::Mapping(future));
+    let error = match fixture.try_open_with(fixture.config.clone()) {
+        Ok(_) => panic!("format 99 must be refused"),
+        Err(error) => error,
+    };
+    assert!(
+        error.message().contains("has unsupported format 99")
+            && error.message().contains("requires format 3")
+            && !error.message().contains("differs from the authority"),
+        "{error}"
     );
 }
 
@@ -405,7 +990,6 @@ fn reopened_byte_counter_restores_the_quiet_counter_across_four_reopens() {
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
         |config| {
-            config.durable_cut = quiet();
             config.index.snapshot_unload_threshold = 0;
             config.index.snapshot_written_bytes = u64::MAX;
             config.index.unload_jitter_pct = 0;
@@ -420,20 +1004,14 @@ fn reopened_byte_counter_restores_the_quiet_counter_across_four_reopens() {
     let mut db = fixture.open();
     let mut observed = Vec::new();
     for phase in 0..4u32 {
-        let first = db
-            .write_batch(
-                fixture.operation(0, u64::from(phase) * 2 + 1),
-                vec![put_value(phase * 2 + 1, (phase + 1) as u8)],
-            )
-            .unwrap();
-        db.core
-            .await_copies_durable(first)
-            .expect("sync the first batch");
+        on_owner(0, || {
+            db.write_batch(vec![put_value(phase * 2 + 1, (phase + 1) as u8)])
+        })
+        .unwrap();
         db.core.flush_index().expect("store the region pair");
-        db.write_batch(
-            fixture.operation(0, u64::from(phase) * 2 + 2),
-            vec![put_value(phase * 2 + 2, (phase + 11) as u8)],
-        )
+        on_owner(0, || {
+            db.write_batch(vec![put_value(phase * 2 + 2, (phase + 11) as u8)])
+        })
         .unwrap();
         let before_close = db.core.table.index_value_bytes();
         crash(db);
@@ -453,85 +1031,25 @@ fn reopened_byte_counter_restores_the_quiet_counter_across_four_reopens() {
     db.shutdown().unwrap();
 }
 
+/// As native, writes alone ask no owner to sync: only a control-region store or
+/// an explicit flush does, and an idle owner does not pin the cut then.
 #[test]
-fn synchronous_recovery_is_unchanged() {
-    let fixture = fixture(2, quiet()).synchronous();
+fn writes_without_a_store_or_flush_ask_no_owner_to_sync() {
+    let fixture = wide_fixture(2);
     let db = fixture.open();
-    assert_eq!(db.durable_cut_stats(), DurableCutStats::default());
-    db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-        .unwrap();
-    db.write_batch(fixture.operation(1, 2), vec![put(2, 2)])
-        .unwrap();
+    for sequence in 1..=8 {
+        on_owner(0, || db.write_batch(vec![put(1, sequence as u8)])).unwrap();
+    }
+    db.core.wait_settled().unwrap();
+    // An age bound of the order of the removed 1 s default would have asked by
+    // now; a slow machine can only let a regression pass, never fail this.
+    std::thread::sleep(Duration::from_millis(1_200));
+    let idle = db.durable_cut_stats();
+    assert_eq!((idle.targeted_syncs, idle.nudges, idle.reports), (0, 0, 0));
     db.core.flush_durable().unwrap();
-    db.write_batch(fixture.operation(0, 3), vec![put(3, 3)])
-        .unwrap();
-    crash(db);
-    let mut db = fixture.open();
-    let stats = db.recovery_stats();
-    assert_eq!(
-        (
-            stats.cut_discarded_batches,
-            stats.cut_extended_batches,
-            stats.recovered_cut
-        ),
-        (0, 0, None)
-    );
-    assert_eq!(
-        [1, 2, 3].map(|key| value(&mut db, key)),
-        [Some(1), Some(2), Some(3)]
-    );
-    assert!(!record_path(&fixture).exists());
-}
-
-/// Owner 1 never receives a batch and stays idle; owner 0 lags until the actor
-/// nudges it. The nudge is the only sync trigger here (Native, frames far
-/// below a fragment), so the paused sync proves it, and the cut moves past the
-/// idle owner once the sync completes.
-///
-/// Leased route: the first write of the epoch takes owner 0's first lease,
-/// whose WAL file and directory-entry durability step is the same owner
-/// persist hook. A warm-up write therefore takes that lease and is itself
-/// carried by a nudge before the hook is armed; the measured write then uses
-/// the open extent, so the hook can only catch the nudge's sync.
-#[test]
-fn lagging_owner_is_nudged_and_idle_owner_does_not_pin_the_cut() {
-    let fixture = wide_fixture(
-        2,
-        DurableCutConfig {
-            lag_ms: 20,
-            ..DurableCutConfig::default()
-        },
-    );
-    let db = fixture.open();
-    let cut = db.core.durable_cut.get().unwrap();
-    let persisted = cut.persisted_events();
-    db.write_batch(fixture.operation(0, 1), vec![put(1, 1)])
-        .unwrap();
-    // Parallel publication advances the published floor only on tracker
-    // passes, and the durable cut is the minimum of that floor and the
-    // synced ends: settle so the crossing feeds the cut before the event
-    // is observed.
-    db.core.wait_settled().unwrap();
-    assert_eq!(persisted.recv_timeout(PROGRESS_CAP).unwrap(), 1);
-    let warm = db.durable_cut_stats();
-    assert_eq!(warm.persisted_next, 1);
-    assert!(warm.nudges >= 1);
-    let (entered, resume) = fixture.nodes[0]
-        .log_for_test(db.epoch())
-        .pause_next_persist();
-    db.write_batch(fixture.operation(0, 2), vec![put(2, 2)])
-        .unwrap();
-    entered.recv_timeout(PROGRESS_CAP).unwrap();
-    assert!(persisted.try_recv().is_err(), "cut moved before the sync");
-    assert!(db.durable_cut_stats().nudges > warm.nudges);
-    resume.send(()).unwrap();
-    // The resumed sync lifts the synced ends; settle so the second
-    // batch's floor crossing feeds the cut as well.
-    db.core.wait_settled().unwrap();
-    assert_eq!(persisted.recv_timeout(PROGRESS_CAP).unwrap(), 2);
-    let stats = db.durable_cut_stats();
-    assert_eq!(stats.persisted_next, 2);
-    assert!(stats.reports > warm.reports);
+    let flushed = db.durable_cut_stats();
+    assert_eq!(flushed.persisted_next, 8, "{flushed:?}");
+    assert_eq!(db.core.durable_cut_owner_nudges(1), 0, "owner 1 is idle");
     db.shutdown().unwrap();
 }
 
@@ -651,15 +1169,12 @@ fn native_sharding_option_controls_hybrid_promotion_and_reopen() {
 /// until the persist resumes.
 #[test]
 fn flush_waits_for_owner_sync_before_returning() {
-    let fixture = wide_fixture(1, quiet());
+    let fixture = wide_fixture(1);
     let db = fixture.open();
     let epoch = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
     db.core.flush_durable().expect("warm up the epoch lease");
-    let version = db
-        .write_batch(fixture.operation(0, 2), vec![put(11, 2)])
-        .unwrap();
+    let version = on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     let acknowledged_end = {
         let address = db
@@ -740,21 +1255,17 @@ fn flush_waits_for_owner_sync_before_returning() {
 /// and does not issue a nudge to an owner whose receipts are already synced.
 #[test]
 fn flush_nudges_only_the_lagging_owner() {
-    let fixture = wide_fixture(2, quiet());
+    let fixture = wide_fixture(2);
     let db = fixture.open();
     let epoch = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
-    db.write_batch(fixture.operation(1, 1), vec![put(11, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
+    on_owner(1, || db.write_batch(vec![put(11, 1)])).unwrap();
     db.core.flush_durable().expect("warm up both owners");
     let before = [
         db.core.durable_cut_owner_nudges(0),
         db.core.durable_cut_owner_nudges(1),
     ];
-    let version = db
-        .write_batch(fixture.operation(0, 2), vec![put(12, 2)])
-        .unwrap();
+    let version = on_owner(0, || db.write_batch(vec![put(12, 2)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     let acknowledged_end = {
         let address = db
@@ -809,18 +1320,14 @@ fn flush_waiting_when_the_cut_stops_returns_the_stopped_error() {
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
         |config| {
-            config.durable_cut = quiet();
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 1024 * 1024;
-            config.timeout = Duration::from_secs(20);
         },
         |_| {},
     );
     let db = fixture.open();
     let epoch = db.epoch();
-    let version = db
-        .write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
+    let version = on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     let acknowledged_end = {
         let address = db
@@ -850,7 +1357,9 @@ fn flush_waiting_when_the_cut_stops_returns_the_stopped_error() {
         "expected the stopped error, not a timeout: {error}"
     );
     assert!(!error.is_durable_cut_failed());
-    db.shutdown().unwrap();
+    // The final region store cannot wait for a stopped cut, and shutdown says so.
+    let error = db.shutdown().expect_err("the final store did not happen");
+    assert!(error.to_string().contains("durable cut stopped"), "{error}");
 }
 
 /// A wedged owner persist bounds `flush_durable` by the configured timeout and
@@ -864,7 +1373,6 @@ fn flush_times_out_with_a_wedged_owner() {
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
         |config| {
-            config.durable_cut = quiet();
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 1024 * 1024;
             config.timeout = Duration::from_secs(20);
@@ -873,12 +1381,9 @@ fn flush_times_out_with_a_wedged_owner() {
     );
     let db = fixture.open();
     let epoch = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
     db.core.flush_durable().expect("warm up the epoch lease");
-    let version = db
-        .write_batch(fixture.operation(0, 2), vec![put(11, 2)])
-        .unwrap();
+    let version = on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     let acknowledged_end = {
         let address = db
@@ -920,14 +1425,12 @@ fn flush_times_out_with_a_wedged_owner() {
 /// typed durable-cut failure, not a timeout.
 #[test]
 fn flush_reports_a_terminal_owner_failure() {
-    let mut fixture = wide_fixture(1, quiet());
+    let mut fixture = wide_fixture(1);
     let db = fixture.open();
     let epoch = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
     db.core.flush_durable().expect("warm up the epoch lease");
-    db.write_batch(fixture.operation(0, 2), vec![put(11, 2)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     log.fail_next_persist();
     let error = db
@@ -942,6 +1445,29 @@ fn flush_reports_a_terminal_owner_failure() {
     fixture.stop_owners();
 }
 
+/// A poller that cannot wait for its owner's progress can never certify that
+/// owner's writes: the cut fails as for a stopped owner, not as a timeout.
+#[test]
+fn flush_reports_a_lost_progress_wait() {
+    let mut fixture = wide_fixture(1);
+    let db = fixture.open();
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
+    db.core.flush_durable().expect("warm up the epoch lease");
+    on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
+    db.core.lose_next_durable_poll_wait(0);
+    let error = db
+        .core
+        .flush_durable()
+        .expect_err("a lost progress wait must fail the flush");
+    assert!(
+        error.is_durable_cut_failed(),
+        "expected the typed durable-cut failure: {error}"
+    );
+    assert!(error.to_string().contains("injected lost wait"), "{error}");
+    super::tests::fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+}
+
 /// A snapshot stored after a flush must never name a batch the owner has not
 /// synced. With the owner persist withheld, the correct path makes the flush
 /// wait; the defective path returns Ok and lets the snapshot name the unsynced
@@ -949,15 +1475,12 @@ fn flush_reports_a_terminal_owner_failure() {
 /// the exact synced prefix with no index entry pointing into missing data.
 #[test]
 fn stored_snapshot_never_names_owner_bytes_unsynced_at_flush() {
-    let mut fixture = wide_fixture(1, quiet());
+    let mut fixture = wide_fixture(1);
     let db = fixture.open();
     let epoch = db.epoch();
-    db.write_batch(fixture.operation(0, 1), vec![put(10, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![put(10, 1)])).unwrap();
     db.core.flush_durable().expect("warm up the epoch lease");
-    let version = db
-        .write_batch(fixture.operation(0, 2), vec![put(11, 2)])
-        .unwrap();
+    let version = on_owner(0, || db.write_batch(vec![put(11, 2)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     let acknowledged_end = {
         let address = db
@@ -1039,9 +1562,7 @@ fn stored_snapshot_never_names_owner_bytes_unsynced_at_flush() {
         "the durable cut advanced so the snapshot stores a region"
     );
     // A tail batch above the stored snapshot stays unsynced.
-    let tail = db
-        .write_batch(fixture.operation(0, 3), vec![put(12, 3)])
-        .unwrap();
+    let tail = on_owner(0, || db.write_batch(vec![put(12, 3)])).unwrap();
     let durable_end = log.durable_progress().synced_end;
     let tail_end = {
         let address = db
@@ -1073,6 +1594,101 @@ fn stored_snapshot_never_names_owner_bytes_unsynced_at_flush() {
         assert_eq!(
             actual, expected,
             "key {key}: recovery must keep only the flushed prefix"
+        );
+    }
+    db.shutdown().unwrap();
+}
+
+fn wait_frames_written(db: &RemoteDatabase, owner: usize, before: u64, frames: u64) -> bool {
+    let deadline = std::time::Instant::now() + PROGRESS_CAP;
+    loop {
+        if db.core.clients[owner]
+            .client
+            .lock()
+            .leased_test_reaped_writes()
+            >= before + frames
+        {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// A confirmed frame above a held front frame must not survive a crash that
+/// loses the front frame: recovery keeps the contiguous valid prefix only.
+#[test]
+fn confirmed_frame_above_a_missing_held_frame_is_not_recovered() {
+    let mut fixture = wide_fixture_with_batch_limit(2, 4088);
+    let mut db = fixture.open();
+    let epoch = db.epoch();
+    let (_hold, reaped) = {
+        let mut client = db.core.clients[0].client.lock();
+        let hold = client.leased_test_hold(HeldWrite::Frame(0));
+        (hold, client.leased_test_reaped_writes())
+    };
+    // The held frame fills its page exactly (8 frame, 12 batch, 8 record and 8
+    // entry header bytes), so the later frames start in pages of their own.
+    let page_value = 4096 - 8 - 12 - 8 - 8;
+    on_owner(0, || {
+        db.submit(vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: 10u32.to_be_bytes().to_vec().into(),
+            value: vec![1; page_value].into(),
+        }])
+    })
+    .unwrap();
+    assert!(
+        wait_frames_written(&db, 0, reaped, 1),
+        "the held front frame must reach the owner WAL"
+    );
+    let (extent_start, cursor, written, _adopted) = db.core.clients[0]
+        .client
+        .lock()
+        .leased_test_extent_ends()
+        .expect("a live extent after the held frame");
+    assert_eq!(
+        written, extent_start,
+        "the held frame is the first written frame in its extent"
+    );
+    let frame_offset = extent_start % fixture.config.storage.wal_file_bytes;
+    let frame_len = cursor - extent_start;
+    on_owner(0, || db.submit(vec![put(11, 2)])).unwrap();
+    on_owner(1, || db.submit(vec![put(20, 3)])).unwrap();
+    let deadline = std::time::Instant::now() + PROGRESS_CAP;
+    while value(&mut db, 11) != Some(2) || value(&mut db, 20) != Some(3) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "later confirmed writes did not become readable"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        value(&mut db, 10),
+        None,
+        "the held front frame is not confirmed"
+    );
+    super::tests::fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    let wal = fixture
+        .owner_database_root(0)
+        .join(format!("epoch_{epoch:016x}/wal_0000000000000000"));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .expect("open owner WAL for the crash image");
+    let zeros = vec![0u8; usize::try_from(frame_len).expect("frame fits usize")];
+    std::os::unix::fs::FileExt::write_all_at(&file, &zeros, frame_offset)
+        .expect("zero the held front frame");
+    fixture.restart_owners().unwrap();
+    let mut db = fixture.open();
+    for key in [10u32, 11, 20] {
+        assert_eq!(
+            value(&mut db, key),
+            None,
+            "key {key}: recovery must stop at the missing held frame"
         );
     }
     db.shutdown().unwrap();

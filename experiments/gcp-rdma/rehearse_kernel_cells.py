@@ -37,9 +37,6 @@ rehearsal image, which carries fio, nvme-cli and the guest Python:
 
     docker run --rm -i --name th-kernel-cells-<tag> \
         --privileged --network host --pid host --cgroupns host \
-        --cpuset-cpus 0-4,6-12,16-20,22-28 \
-        --device-write-bps /dev/nvme0n1:200mb \
-        --memory 8g --memory-swap 8g \
         --entrypoint nice \
         -v /sys/kernel/config:/sys/kernel/config \
         -v /sys/class/nvme:/sys/class/nvme \

@@ -53,15 +53,8 @@ macro_rules! event_kinds {
 }
 event_kinds! {
     PrepareEnsureStart => "prepare_ensure_start", PrepareEnsureEnd => "prepare_ensure_end",
-    PrepareFileSyncStart => "prepare_file_sync_start", PrepareFileSyncEnd => "prepare_file_sync_end",
-    PrepareWitnessStart => "prepare_witness_start", PrepareWitnessEnd => "prepare_witness_end",
     PreparePublished => "prepare_published",
-    ProofStart => "proof_start", ProofEnd => "proof_end",
-    ProofFileSyncStart => "proof_file_sync_start", ProofFileSyncEnd => "proof_file_sync_end",
-    ProofNamespaceSyncStart => "proof_namespace_sync_start", ProofNamespaceSyncEnd => "proof_namespace_sync_end",
-    FrontierSyncStart => "frontier_sync_start", FrontierSyncEnd => "frontier_sync_end",
     LeaseGrantStart => "lease_grant_start", LeaseGrantEnd => "lease_grant_end",
-    LeaseNamespaceSyncStart => "lease_namespace_sync_start", LeaseNamespaceSyncEnd => "lease_namespace_sync_end",
     ExportStart => "export_start", ExportEnd => "export_end",
     RevokeStart => "revoke_start", RevokeEnd => "revoke_end",
     AdoptionRoundStart => "adoption_round_start", AdoptionRoundEnd => "adoption_round_end",

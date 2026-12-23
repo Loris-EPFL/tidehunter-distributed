@@ -2,8 +2,8 @@
 
 use super::super::location::StreamLocation;
 use super::{
-    HybridControlRegion, HybridRegionStore, MAX_CONTROL_REGION_BYTES, MAX_REGION_STREAMS,
-    OlderStream, StreamFront, max_region_cells, older_replay_from, snapshot_due, stale_threshold,
+    HybridControlRegion, HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront,
+    max_region_cells, older_replay_from, snapshot_due, stale_threshold,
 };
 use crate::cell::CellId;
 use crate::container::LargeTableContainer;
@@ -32,11 +32,13 @@ fn streams() -> Vec<StreamFront> {
             partition: 0,
             generation: 4,
             replay_from: 1_024,
+            synced_end: 4_096,
         },
         StreamFront {
             partition: 1,
             generation: 9,
             replay_from: 2_048,
+            synced_end: 8_192,
         },
     ]
 }
@@ -72,6 +74,7 @@ fn region(cut: BatchVersion) -> HybridControlRegion {
         locations(),
         0,
         cut,
+        v(0, 0),
     )
 }
 
@@ -79,6 +82,26 @@ fn path() -> (tempdir::TempDir, PathBuf) {
     let dir = tempdir::TempDir::new("hybrid-region").expect("temp dir");
     let path = dir.path().join(CONTROL_REGION_FILE);
     (dir, path)
+}
+
+#[test]
+fn an_older_hybrid_region_version_is_refused_with_the_load_again_error() {
+    for version in [6u32, 7, 8] {
+        let (_dir, path) = path();
+        let mut bytes = super::SENTINEL.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.resize(super::HEADER_LEN, 0);
+        fs::write(&path, bytes).expect("write an old region header");
+        let error = HybridRegionStore::open(path, &shape()).expect_err("refused");
+        assert!(
+            error.message().contains(&format!("has version {version}"))
+                && error
+                    .message()
+                    .contains("an older hybrid format is refused without migration")
+                && error.message().contains("load the database again"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -126,7 +149,7 @@ fn native_v3_is_refused_with_a_named_error() {
     let error = HybridRegionStore::read(&path).expect_err("must refuse V3");
     let message = error.to_string();
     assert!(message.contains("version 3"), "{message}");
-    assert!(message.contains("requires version 6"), "{message}");
+    assert!(message.contains("requires version 9"), "{message}");
 }
 
 #[test]
@@ -140,7 +163,7 @@ fn newer_versions_are_refused() {
     fs::write(&path, bytes).expect("write");
 
     let error = HybridRegionStore::read(&path).expect_err("must refuse newer");
-    assert!(error.to_string().contains("version 7"), "{error}");
+    assert!(error.to_string().contains("requires version 9"), "{error}");
 }
 
 #[test]
@@ -152,13 +175,19 @@ fn the_native_v3_reader_refuses_v6() {
     let mut store = HybridRegionStore::new(path.clone());
     store.store(region(v(1, 1))).expect("store");
     let error = ControlRegion::<crate::wal::position::LastProcessed>::read(&path, &shape())
-        .expect_err("native must refuse V6");
+        .expect_err("native must refuse the hybrid version");
     let message = error.to_string();
     assert!(
         message.contains(crate::control::CONTROL_REGION_VERSION_MISMATCH),
         "{message}"
     );
-    assert!(message.contains("file has version 6"), "{message}");
+    assert!(
+        message.contains(&format!(
+            "file has version {}",
+            <BatchVersion as IndexCut>::CONTROL_REGION_VERSION
+        )),
+        "{message}"
+    );
 }
 
 #[test]
@@ -234,6 +263,7 @@ fn verify_shape_rejects_a_different_keyspace_name() {
         locations(),
         0,
         v(1, 1),
+        v(0, 0),
     );
     let mut builder = crate::key_shape::KeyShapeBuilder::new();
     builder.add_key_space("other", 8, 1, KeyType::Uniform(UniformKeyConfig::new(1)));
@@ -258,6 +288,7 @@ fn open_extends_a_region_for_newly_declared_keyspaces() {
             locations(),
             0,
             v(1, 1),
+            v(0, 0),
         ))
         .expect("store");
 
@@ -297,6 +328,7 @@ fn open_refuses_a_region_from_a_different_keyspace() {
             locations(),
             0,
             v(1, 1),
+            v(0, 0),
         ))
         .expect("store");
 
@@ -317,6 +349,23 @@ fn validate_bounds_rejects_streams_and_cells() {
     assert!(error.to_string().contains("cells"), "{error}");
 }
 
+#[test]
+fn a_region_file_above_64_mib_is_read() {
+    let (_dir, path) = path();
+    let mut store = HybridRegionStore::new(path.clone());
+    store.store(region(v(1, 1))).expect("store");
+    // Trailing bytes stand in for the cells of a large region.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open the file")
+        .set_len(64 * 1024 * 1024 + 1)
+        .expect("sparse length");
+    HybridRegionStore::read(&path)
+        .expect("a large region is read")
+        .expect("the region exists");
+}
+
 fn region_with_streams(count: usize) -> HybridControlRegion {
     let mut over = region(v(1, 1));
     over.streams = (0..count)
@@ -324,6 +373,7 @@ fn region_with_streams(count: usize) -> HybridControlRegion {
             partition: 0,
             generation: 1 + index as u64,
             replay_from: 0,
+            synced_end: 0,
         })
         .collect();
     over
@@ -362,16 +412,6 @@ fn max_region_cells_counts_uniform_cells_and_leaves_prefixed_keyspaces_open() {
     assert_eq!(max_region_cells(&builder.build()), usize::MAX);
 }
 
-#[test]
-fn an_oversized_region_file_is_rejected_before_reading() {
-    let (_dir, path) = path();
-    let file = fs::File::create(&path).expect("create");
-    file.set_len(MAX_CONTROL_REGION_BYTES + 1)
-        .expect("sparse len");
-    let error = HybridRegionStore::read(&path).expect_err("too large");
-    assert!(error.to_string().contains("above the"), "{error}");
-}
-
 /// F2, open side: `HybridRegionStore::store` refuses an over-bound region, so a
 /// file that names more than [`MAX_REGION_STREAMS`] streams can only be
 /// hand-crafted (a different binary, a corrupted disk). The table must refuse
@@ -383,7 +423,6 @@ fn an_oversized_region_file_is_rejected_before_reading() {
 /// succeeds.
 #[test]
 fn a_hand_crafted_over_bound_region_file_is_refused_when_the_table_opens() {
-    use crate::distributed::durability::DurabilityTier;
     use crate::distributed::hybrid::config::HybridIndexConfig;
     use crate::distributed::hybrid::loader::CutSources;
     use crate::distributed::hybrid::table::HybridTable;
@@ -403,7 +442,7 @@ fn a_hand_crafted_over_bound_region_file_is_refused_when_the_table_opens() {
         dir.path(),
         Arc::new(shape()),
         &HybridIndexConfig::default(),
-        CutSources::new(2, DurabilityTier::Native),
+        CutSources::new(2),
         Metrics::new(),
         &[],
     );
@@ -491,7 +530,7 @@ fn a_v4_region_is_refused_without_modifying_the_file() {
     let error = HybridRegionStore::read(&path).expect_err("V4 must be refused");
     let message = error.to_string();
     assert!(message.contains("version 4"), "{message}");
-    assert!(message.contains("requires version 6"), "{message}");
+    assert!(message.contains("requires version 9"), "{message}");
     assert_eq!(
         fs::read(&path).expect("the file is still there"),
         bytes,
@@ -511,8 +550,8 @@ fn a_v5_hybrid_region_is_refused_without_migration() {
     let message = error.to_string();
     assert!(message.contains("version 5"), "{message}");
     assert!(message.contains("older hybrid format"), "{message}");
-    assert!(message.contains("load the database new"), "{message}");
-    assert!(message.contains("requires version 6"), "{message}");
+    assert!(message.contains("load the database again"), "{message}");
+    assert!(message.contains("requires version 9"), "{message}");
     assert_eq!(
         fs::read(&path).expect("the file is still there"),
         bytes,
@@ -538,6 +577,7 @@ fn a_location_table_store_must_be_an_append_only_prefix() {
             locations,
             0,
             v(1, 1),
+            v(0, 0),
         )
     };
 
@@ -604,11 +644,13 @@ fn trimming_a_generation_keeps_its_location_row() {
             partition: 1,
             generation: 9,
             replay_from: 2_048,
+            synced_end: 4_096,
         }],
         cell_bytes(),
         next_locations.clone(),
         0,
         v(2, 1),
+        v(0, 0),
     );
     store.store(next).expect("store trimmed region");
     let (_, loaded) = HybridRegionStore::open(path, &shape()).expect("open");

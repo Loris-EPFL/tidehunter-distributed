@@ -7,7 +7,6 @@
 //! ordered flush queue.
 
 use super::super::durability::DurabilityConfig;
-use super::super::durability::DurabilityTier;
 use super::super::durability::frontier::{Frontier, Syncer, flush_all};
 use super::super::storage::LogDurableProgress;
 use super::archive_retirement_wait;
@@ -43,6 +42,9 @@ mod storage_node;
 #[path = "control_tests.rs"]
 mod tests;
 
+/// Namespaces the deferred teardown removes per hold of the lifecycle gate;
+/// one takes about 10 ms on the CI kernel.
+const ARCHIVE_TEARDOWN_STEP: usize = 16;
 const MAX_COMMANDS: usize = 64;
 const MAX_COMMAND_BYTES: usize = 256 * 1024 * 1024;
 // See `Shared::flush` for the capacity bound.
@@ -60,11 +62,13 @@ enum BarrierEnqueue {
 // partition's state lock orders their state changes, not this pool.
 const CONTROL_WORKERS: usize = 4;
 // Bound of one control's flush barrier. The barrier runs `flush_logs`, which
-// syncs every log, so a loaded disk can take seconds. For a lifecycle-class
-// control it stays below the 34.5 s deadline and the owner answers first; a
-// data-path control's shorter budget can expire first (peer timeout, not a
-// lost reply). A timeout fails only that control: no metadata was touched,
-// nothing is poisoned, and the flusher may still complete the barrier.
+// syncs every log, so a loaded disk can take seconds. A fence adds the time to
+// write back the bytes it reports (`fence_write_back`), as its deadline does.
+// For a lifecycle-class control the limit stays below the deadline and the
+// owner answers first; a data-path control's shorter budget can expire first
+// (peer timeout, not a lost reply). A timeout fails only that control: no
+// metadata was touched, nothing is poisoned, and the flusher may still
+// complete the barrier.
 const FLUSH_BARRIER_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A control request whose queue wait plus handling passed this many
@@ -102,6 +106,13 @@ pub(super) type ControlLogSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 pub(super) type ArchiveRevokeResult = Result<(), (Vec<String>, TcpError)>;
 pub(super) type ArchiveRevokerHandle = JoinHandle<ArchiveRevokeResult>;
 
+/// The extent grant a request asks for, with what makes its repeat the same
+/// grant.
+pub(super) enum LiveGrant {
+    Lease { request: [u8; 16] },
+    Prelease { after: [u8; 16] },
+}
+
 pub(super) struct ControlContext {
     pub(super) partition: PartitionConfig,
     pub(super) inventory: Arc<Mutex<NodeInventory>>,
@@ -109,6 +120,8 @@ pub(super) struct ControlContext {
     /// `inventory`, held across lifecycle and live target syncs.
     pub(super) lifecycle: inventory::LifecycleGate,
     pub(super) readers: Arc<parking_lot::RwLock<inventory::ReaderAuthority>>,
+    /// The active stream as the inventory publishes it; see [`Self::active_log`].
+    pub(super) active: inventory::ActiveStream,
     /// A lifecycle drop sets this under the live-control and lifecycle gates.
     /// Session sweeps acquire it; a queued fence rechecks under those gates.
     pub(super) closed: AtomicBool,
@@ -120,9 +133,6 @@ pub(super) struct ControlContext {
     pub(super) persistence_failed: Arc<AtomicBool>,
     pub(super) recoverable_live_failure: AtomicBool,
     pub(super) poison_gate: Mutex<()>,
-    /// Owner OFI transport counters, reported by `PartitionStats`. Sessions
-    /// write their own cache-line shard (relaxed); a snapshot is not atomic.
-    pub(super) transport: Arc<OwnerTransportCounters>,
     /// Data-free live-control gate. Lock order: this gate, then the lifecycle
     /// gate, then the inventory, then `readers`. Fence, seal, generation trim,
     /// older-stream retirement, live read publication, live pin release and
@@ -160,11 +170,6 @@ pub(super) struct ControlContext {
     /// kind code. Index 0 is an undecoded frame or a session that sent no
     /// `Status`.
     pub(super) deadline_closes: [std::sync::atomic::AtomicU64; DEADLINE_CLOSE_KINDS],
-    /// The configured write tier, as a lock-free code for the status and probe
-    /// replies. `set_durability` is the only mutator and runs before the first
-    /// stream frontier; a reply never takes the durability mutex, which
-    /// `frontier_for` may hold across storage I/O.
-    pub(super) durability_tier: std::sync::atomic::AtomicU8,
     /// Test hook: parks every admitted live-extent control (lease, prelease,
     /// adoption) before its handler reads the extent. The control worker is the
     /// owner path the design names as the stalled storage reader.
@@ -175,6 +180,12 @@ pub(super) struct ControlContext {
     /// Test hook: parks an admitted `OpenLiveExports` inside its handler.
     #[cfg(test)]
     pub(super) before_open_live_exports: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: the next `OpenLiveExports` fails.
+    #[cfg(test)]
+    pub(super) fail_next_live_exports: AtomicBool,
+    /// Test hook: the next coordinator lease renewal is refused.
+    #[cfg(test)]
+    pub(super) refuse_next_renewal: AtomicBool,
     /// Test hook: parks an admitted `OpenLiveArchive` inside its handler.
     #[cfg(test)]
     pub(super) before_open_live_archive: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -196,6 +207,9 @@ pub(super) struct ControlContext {
     /// a covering reply (see `StorageNode::live_exports_served`).
     #[cfg(test)]
     pub(super) live_exports_served: AtomicUsize,
+    /// Test-only: `OpenLiveArchive` requests this owner began serving.
+    #[cfg(test)]
+    pub(super) live_archives_served: AtomicUsize,
 }
 
 pub(super) struct ControlWork {
@@ -210,9 +224,9 @@ pub(super) struct ControlWork {
     pub(super) submitted: Option<Instant>,
     pub(super) charge: usize,
     pub(super) completed: mpsc::SyncSender<reactor::WorkCompletion>,
-    /// Durable-progress requests only: wakes the session once the reply is
-    /// published. Drops after `complete`/`deliver` on every path of `run`, or
-    /// moves into the parked hub waiter.
+    /// Wakes the session once the reply is published. Drops after
+    /// `complete`/`deliver` on every path of `run`, or moves into the parked
+    /// hub waiter. `None` for a submission that has no session.
     pub(super) progress: Option<super::progress_wait::CompletionNotify>,
 }
 
@@ -295,6 +309,10 @@ struct Shared {
     // storage lock. A test holds the append ticket without blocking the flusher.
     #[cfg(test)]
     before_stream_request: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: runs after a control enqueues its flush barrier and before it
+    /// waits for the barrier reply.
+    #[cfg(test)]
+    pub(super) barrier_enqueued: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test-only: owner-wide flush barriers this owner enqueued, so a test can
     /// see that a request took no flush instead of inferring it from a timing.
     #[cfg(test)]
@@ -322,23 +340,6 @@ struct Shared {
 
 /// Highest request kind code plus one, so every recorded close has a slot.
 pub(super) const DEADLINE_CLOSE_KINDS: usize = 64;
-
-/// Stable code of a write tier for [`ControlContext::durability_tier`].
-pub(super) const fn tier_code(tier: super::super::durability::DurabilityTier) -> u8 {
-    match tier {
-        super::super::durability::DurabilityTier::Native => 0,
-        super::super::durability::DurabilityTier::Synchronous => 1,
-    }
-}
-
-fn tier_from_code(code: u8) -> super::super::durability::DurabilityTier {
-    use super::super::durability::DurabilityTier;
-    if code == tier_code(DurabilityTier::Synchronous) {
-        DurabilityTier::Synchronous
-    } else {
-        DurabilityTier::Native
-    }
-}
 
 struct DurabilityState {
     config: DurabilityConfig,
@@ -373,7 +374,6 @@ struct TestGrantProfile {
     timing: super::super::storage::LiveTestLeaseTiming,
     prelog_inventory_ns: u64,
     prelog_frontier_ns: u64,
-    prelog_tier_ns: u64,
 }
 
 impl Shared {
@@ -409,19 +409,17 @@ impl Shared {
     ///
     /// Skipped on a sealing, poisoned or closed owner: the preparer would only
     /// fail, and `lease_live_extent_impl` keeps the inline path as the fallback.
-    /// No live root is published here; that stays with the frontier and the cut.
     fn prepare_fenced_epoch(&self, epoch: u64) {
         if self.context.terminal.load(Ordering::Acquire)
             || self.context.poison_pending.load(Ordering::Acquire)
         {
             return;
         }
-        // `active` also rejects a stale or sealed authority and an unhealthy
+        // `active_log` rejects a stale or sealed authority and an unhealthy
         // inventory, so a poisoned or closing owner is skipped cleanly. The
         // log handle is taken first: `trigger_file_preparation` takes the
         // preparer registry (a leaf lock) and must not run under the inventory.
-        let log = self.context.inventory.lock().active(epoch);
-        if let Ok(log) = log {
+        if let Ok(log) = self.context.active_log(epoch) {
             self.trigger_file_preparation(&log);
         }
     }
@@ -539,15 +537,8 @@ impl Shared {
             syncer,
         });
         durability.started = true;
-        let synchronous = durability.config.tier == DurabilityTier::Synchronous;
-        // Release the control locks before the preparer can run: the lookahead
-        // starts exactly when the tier is frozen, and the trigger must not park
-        // control work behind a fragment fill.
         drop(slots);
         drop(durability);
-        if synchronous {
-            self.trigger_file_preparation(log);
-        }
         Ok(frontier)
     }
 
@@ -574,17 +565,7 @@ impl Shared {
         report
             .into_synced()
             .map(|_| ())
-            .map_err(|error| TcpError::new(format!("log frontier flush failed: {error}")))?;
-        // An explicit flush also catches up a live root the syncer deferred. The
-        // catch-up publishes durable progress, so parked polls re-check.
-        {
-            for log in &logs {
-                log.persist_live_root()
-                    .map_err(|error| TcpError::new(format!("live root flush failed: {error}")))?;
-            }
-            self.progress.advanced();
-        }
-        Ok(())
+            .map_err(|error| TcpError::new(format!("log frontier flush failed: {error}")))
     }
 
     /// Called only by an exclusive, validated live fence after target revocation.
@@ -673,6 +654,8 @@ impl ControlOwner {
             ),
             #[cfg(test)]
             before_stream_request: Mutex::new(None),
+            #[cfg(test)]
+            barrier_enqueued: Mutex::new(None),
             durability: Mutex::new(DurabilityState {
                 config: DurabilityConfig::default(),
                 started: false,
@@ -770,17 +753,11 @@ impl ControlOwner {
                 Ok(())
             } else {
                 Err(TcpError::new(
-                    "durability tier cannot change after a stream frontier starts",
+                    "durability configuration cannot change after a stream frontier starts",
                 ))
             };
         }
         current.config = config;
-        // Release pairs with the Acquire load of a status or probe reply. The
-        // tier is frozen once a frontier starts, so this is the last write.
-        self.shared
-            .context
-            .durability_tier
-            .store(tier_code(config.tier), Ordering::Release);
         Ok(())
     }
 
@@ -886,7 +863,7 @@ impl ControlOwner {
         queue.requests += 1;
         queue.bytes += work.charge;
         queue.work.push_back(work);
-        self.shared.ready.notify_one();
+        queue.wake_for_front(&self.shared.ready);
         Submit::Accepted
     }
     /// Final process teardown: prevent new controls only after the session
@@ -956,6 +933,27 @@ impl ControlOwner {
     pub(super) fn flush_barriers_sent(&self) -> u64 {
         self.shared.flush_barriers_sent.load(Ordering::Relaxed)
     }
+
+    /// Test-only: whether an admitted fence is still queued behind earlier work.
+    pub(super) fn queued_fence_for_test(&self) -> bool {
+        self.shared
+            .queue
+            .lock()
+            .work
+            .iter()
+            .any(|work| matches!(&work.request, Request::Fence { .. }))
+    }
+
+    /// Test-only: whether an admitted live-export request is still queued
+    /// behind earlier work.
+    pub(super) fn queued_live_exports_for_test(&self) -> bool {
+        self.shared
+            .queue
+            .lock()
+            .work
+            .iter()
+            .any(|work| matches!(&work.request, Request::OpenLiveExports { .. }))
+    }
 }
 
 #[cfg(test)]
@@ -992,8 +990,8 @@ impl Drop for ControlOwner {
         {
             self.shared.context.poison_readers();
         }
-        // Shutdown drains each syncer, then catches up a deferred live root.
-        // The registry lock is released before any join or file sync.
+        // Shutdown drains each syncer. The registry lock is released before any
+        // join or file sync.
         let syncers = std::mem::take(&mut *self.shared.syncers.lock());
         for SyncerSlot { log, syncer } in syncers {
             // Retirement marks its transition before the frontier stops, so
@@ -1019,9 +1017,16 @@ impl ControlOwner {
     }
 }
 
-/// Holds the scheduling state of one running command. Dropping it (including on
-/// unwind) releases the slot and wakes every worker, so a waiting control or the
-/// appends queued behind a control can start.
+/// Holds the scheduling state of one running command and releases it on drop
+/// (also on unwind).
+///
+/// No wake is lost: workers check the queue under its lock and park only when
+/// the front cannot run. Each change that can make a front runnable leaves one
+/// worker that will check it: `try_submit` and a dequeue wake one when the
+/// front can run ([`Queue::wake_for_front`]), and the worker that drops a
+/// `Slot` checks the queue next itself. Only a worker that
+/// cannot check (unwinding) or a stopped owner, whose parked workers must see
+/// the queue drain and exit, wakes every worker.
 struct Slot<'a> {
     shared: &'a Shared,
     class: WorkClass,
@@ -1030,7 +1035,9 @@ impl Drop for Slot<'_> {
     fn drop(&mut self) {
         let mut queue = self.shared.queue.lock();
         self.class.leave(&mut queue);
-        self.shared.ready.notify_all();
+        if queue.stopped || std::thread::panicking() {
+            self.shared.ready.notify_all();
+        }
     }
 }
 
@@ -1078,13 +1085,15 @@ pub(super) fn is_maintenance_request(request: &Request) -> bool {
     is_retirement_request(request)
         || matches!(
             request,
-            Request::FileInventoryPage { .. } | Request::RelocationPage { .. }
+            Request::FileInventoryPage { .. }
+                | Request::RelocationPage { .. }
+                | Request::RetirementFiles { .. }
         )
 }
 
 /// Maintenance that revokes and unlinks files of the serving stream. Only this
-/// maintenance excludes live export creation; the read-only inventory and
-/// relocation pages overlap exports like any stream work.
+/// maintenance excludes live export creation; the read-only inventory,
+/// relocation and retirement file pages overlap exports like any stream work.
 fn is_retirement_request(request: &Request) -> bool {
     matches!(
         request,
@@ -1263,34 +1272,57 @@ impl ControlDiag {
     }
 }
 
-/// Stream requests overlap; the log orders their state changes. Exports
-/// overlap stream work and read-only file pages, but not a serving retirement,
-/// and that retirement waits for an export that has not started. Exclusive
-/// controls wait for all earlier stream, maintenance and export operations,
-/// including stream requests, and block later work until completion. Returns
-/// `None` once stopped and empty.
-fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>, ControlDiag)> {
-    let mut queue = shared.queue.lock();
-    loop {
-        let runnable = match queue.work.front() {
-            None if queue.stopped => return None,
+impl Queue {
+    /// How the front request would run now, or `None` if it must wait or the
+    /// queue is empty. Stream requests overlap; the log orders their state
+    /// changes. Exports overlap stream work and read-only file pages, but not a
+    /// serving retirement, and that retirement waits for an export that has not
+    /// started. Exclusive controls wait for all earlier stream, maintenance and
+    /// export operations, including stream requests, and block later work until
+    /// completion.
+    fn runnable(&self) -> Option<WorkClass> {
+        match self.work.front() {
             None => None,
-            Some(_) if queue.control_active => None,
+            Some(_) if self.control_active => None,
             Some(front) if is_stream_request(&front.request) => Some(WorkClass::Stream),
             Some(front) if is_maintenance_request(&front.request) => {
                 if is_retirement_request(&front.request) {
-                    (queue.active_exports == 0).then_some(WorkClass::Retirement)
+                    (self.active_exports == 0).then_some(WorkClass::Retirement)
                 } else {
                     Some(WorkClass::Maintenance)
                 }
             }
             Some(front) if is_export_request(&front.request) => {
-                (queue.active_retirements == 0).then_some(WorkClass::Export)
+                (self.active_retirements == 0).then_some(WorkClass::Export)
             }
             Some(front) if is_sealed_replay_page(&front.request) => Some(WorkClass::Control),
-            Some(_) => (queue.active_appends == 0).then_some(WorkClass::Control),
-        };
-        let Some(class) = runnable else {
+            Some(_) => (self.active_appends == 0).then_some(WorkClass::Control),
+        }
+    }
+
+    /// Wake one worker if the front can run. Otherwise remember what gates the
+    /// FIFO, so that a slow request can name its head-of-line blocker.
+    fn wake_for_front(&mut self, ready: &Condvar) {
+        if self.runnable().is_some() {
+            ready.notify_one();
+        } else if let Some(front) = self.work.front() {
+            self.last_blocker = Some(
+                self.active_control
+                    .unwrap_or_else(|| request_kind_name(&front.request)),
+            );
+        }
+    }
+}
+
+/// Dequeue the front request once it can run (see [`Queue::runnable`]).
+/// Returns `None` once stopped and empty.
+fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>, ControlDiag)> {
+    let mut queue = shared.queue.lock();
+    loop {
+        if queue.stopped && queue.work.is_empty() {
+            return None;
+        }
+        let Some(class) = queue.runnable() else {
             // Diagnostic: name what gates the FIFO — the executing exclusive
             // control, or the front request every later request waits behind —
             // so a slow request can report its head-of-line blocker.
@@ -1328,6 +1360,7 @@ fn next_work(shared: &Shared) -> Option<(ControlWork, Slot<'_>, ControlDiag)> {
         }
         let diag = ControlDiag::capture(&work, depth, blocker);
         class.enter(&mut queue);
+        queue.wake_for_front(&shared.ready);
         return Some((work, Slot { shared, class }, diag));
     }
 }
@@ -1436,7 +1469,7 @@ fn run(shared: &Shared) {
                     shared.context.pause_adopt_for_test(kind);
                 }
                 let epoch = match &request {
-                    Request::LeaseLiveExtent { epoch }
+                    Request::LeaseLiveExtent { epoch, .. }
                     | Request::PreleaseLiveExtent { epoch, .. }
                     | Request::AdoptLiveExtent { epoch, .. } => *epoch,
                     _ => unreachable!("matched live extent request"),
@@ -1447,32 +1480,26 @@ fn run(shared: &Shared) {
                     shared.context.coordinator_lease.check_writable(epoch)?;
                     #[cfg(test)]
                     let prelog_started = Instant::now();
-                    let log = shared.context.inventory.lock().active(epoch)?;
+                    let log = shared.context.active_log(epoch)?;
                     #[cfg(test)]
-                    let prelog_inventory_ns = prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    let prelog_inventory_ns =
+                        prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     #[cfg(test)]
                     let prelog_started = Instant::now();
                     let frontier = shared.frontier_for(&log)?;
                     #[cfg(test)]
-                    let prelog_frontier_ns = prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    let adoption = matches!(&request, Request::AdoptLiveExtent { ..
-});
+                    let prelog_frontier_ns =
+                        prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    let adoption = matches!(&request, Request::AdoptLiveExtent { .. });
                     let closes_extent =
-                        matches!(&request, Request::AdoptLiveExtent { close: true, ..
-});
+                        matches!(&request, Request::AdoptLiveExtent { close: true, .. });
                     // frontier_for freezes this authoritative policy before
                     // any extent can be returned to the coordinator.
-                    #[cfg(test)]
-                    let prelog_started = Instant::now();
-                    let tier = shared.durability.lock().config.tier;
-                    #[cfg(test)]
-                    let prelog_tier_ns = prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    let reply = shared.context.handle_live_extent(request, tier)?;
+                    let reply = shared.context.handle_live_extent(request)?;
                     #[cfg(test)]
                     {
                         let lease = match &reply {
                             Response::LiveLeased(leased) => Some(leased),
-                            Response::LiveAdopted(adopted) => adopted.next.as_ref(),
                             _ => None,
                         };
                         if let Some(leased) = lease {
@@ -1480,7 +1507,10 @@ fn run(shared: &Shared) {
                             let mut profiles = shared.grant_profiles.lock();
                             if profiles.0.len() < 64 {
                                 let file_index = leased.extent.segment.file_index;
-                                let new_file = profiles.0.last().is_none_or(|last| last.file_index != file_index);
+                                let new_file = profiles
+                                    .0
+                                    .last()
+                                    .is_none_or(|last| last.file_index != file_index);
                                 profiles.0.push(TestGrantProfile {
                                     envelope_id: id,
                                     file_index,
@@ -1491,29 +1521,18 @@ fn run(shared: &Shared) {
                                     timing: log.live_test_lease_timing(),
                                     prelog_inventory_ns,
                                     prelog_frontier_ns,
-                                    prelog_tier_ns,
                                 });
                             } else {
                                 profiles.1 += 1;
                             }
                         }
                     }
-                    if matches!(&reply, Response::LiveLeased(_))
-                        || matches!(&reply, Response::LiveAdopted(adopted) if adopted.next.is_some())
-                    {
+                    if matches!(&reply, Response::LiveLeased(_)) {
                         shared.trigger_file_preparation(&log);
                     }
-                    // Neither tier requests a per-frame sync on adoption.
-                    // Synchronous frames are already FUA- or flush-covered
-                    // before acknowledgement; synchronous owner reads of a
-                    // newer batch persist on demand. Extent close requests the
-                    // fragment-boundary sync (and root install) in both tiers.
-                    // The test-only baseline arm restores the pre-change
-                    // per-adoption synchronous sync request for measurement.
-                    let baseline = tier == DurabilityTier::Synchronous
-                        && crate::distributed::storage::baseline_write_path();
-                    if adoption && (closes_extent || baseline) {
-                        log.note_live_frontier_request();
+                    // Adoption itself requests no per-frame sync. Extent close
+                    // requests the fragment-boundary sync.
+                    if adoption && closes_extent {
                         frontier.request_sync().map_err(TcpError::component)?;
                     }
                     Ok(reply)
@@ -1673,12 +1692,12 @@ fn run(shared: &Shared) {
             request => request,
         };
 
-        // Position proofs and cold record grants establish their own covering
-        // data barriers. A grant must not join the flusher: that barrier may
+        // Cold record grants establish their own covering data barrier. A grant
+        // must not join the flusher: that barrier may
         // self-adopt an unrelated predecessor or wait for durable metadata.
         // Lifecycle controls other than pin release still drain the ordered flush queue.
         // File maintenance needs no flush: a sealed file's bytes are already
-        // covered by the durable position root.
+        // covered by the WAL root's synced end.
         // Live export creation reads file names and inodes and grants no
         // bytes: an owner-wide flush would only delay a read. So despite its
         // name, `read_owned_barrier` means "takes no owner-wide flush".
@@ -1753,9 +1772,22 @@ fn run(shared: &Shared) {
             }
             if matches!(enqueued, BarrierEnqueue::Sent) {
                 #[cfg(test)]
-                let timeout = Duration::from_millis(shared.barrier_cap_ms.load(Ordering::Relaxed));
+                {
+                    let hook = shared.barrier_enqueued.lock().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+                #[cfg(test)]
+                let limit = Duration::from_millis(shared.barrier_cap_ms.load(Ordering::Relaxed));
                 #[cfg(not(test))]
-                let timeout = FLUSH_BARRIER_TIMEOUT;
+                let limit = FLUSH_BARRIER_TIMEOUT;
+                let timeout = match &request {
+                    Request::Fence { unsynced_bytes, .. } => {
+                        limit.saturating_add(super::fence_write_back(*unsynced_bytes))
+                    }
+                    _ => limit,
+                };
                 let result = barrier_result.recv_timeout(timeout);
                 let wait = barrier_started.map_or(0, elapsed_ns);
                 if measured {
@@ -1818,7 +1850,7 @@ fn run(shared: &Shared) {
             shared.progress.retire_parked();
         }
         let fenced_epoch = match &request {
-            Request::Fence { epoch } => Some(*epoch),
+            Request::Fence { epoch, .. } => Some(*epoch),
             _ => None,
         };
         let retirement_status_changed = matches!(
@@ -1852,14 +1884,6 @@ fn run(shared: &Shared) {
             profile.control_execution_ns =
                 began.map_or(0, elapsed_ns).saturating_sub(barrier_wait_ns);
         }
-        // The tier lives here, not in the inventory that builds the status.
-        let response = response.map(|response| match response {
-            Response::Status(StatusReply::Database(mut status)) => {
-                status.durability_tier = shared.durability.lock().config.tier;
-                Response::Status(StatusReply::Database(status))
-            }
-            response => response,
-        });
         complete(
             shared, id, charge, completed, response, profile, measured, began, diag,
         );
@@ -1887,6 +1911,20 @@ pub(super) fn deliver(
 }
 
 impl ControlContext {
+    /// The active log of `epoch`. A published stream is read without the
+    /// inventory lock; every other case takes it and gets its error.
+    pub(super) fn active_log(
+        &self,
+        epoch: u64,
+    ) -> Result<Arc<super::super::storage::PartitionLog>, TcpError> {
+        if !self.terminal.load(Ordering::Acquire)
+            && let Some(active) = self.active.load().as_deref()
+            && active.0 == epoch
+        {
+            return Ok(Arc::clone(&active.1));
+        }
+        self.inventory.lock().active(epoch)
+    }
     /// Queue the deferred teardown of superseded archive shards. Does not
     /// join earlier workers, so ArchiveReady is never delayed by a previous
     /// teardown. A spawn failure keeps the NQNs for the next retirement retry.
@@ -1944,15 +1982,24 @@ impl ControlContext {
         let worker_pending = pending.clone();
         match thread::Builder::new()
             .name("archive-revoker".into())
+            // The gates are released after each step, so a grant or a
+            // publication of the new epoch waits for one step at most.
             .spawn(move || {
-                let mut lifecycle = lifecycle.lock();
-                let mut inventory = inventory.lock();
-                let Some(target) = lifecycle.as_mut() else {
-                    return Ok(());
-                };
-                match inventory.released(|| target.revoke_archive_subsystems(&worker_pending)) {
-                    Ok(()) => Ok(()),
-                    Err(error) => Err((worker_pending, TcpError::component(error))),
+                loop {
+                    let mut lifecycle = lifecycle.lock();
+                    let mut inventory = inventory.lock();
+                    let Some(target) = lifecycle.as_mut() else {
+                        return Ok(());
+                    };
+                    let step = inventory
+                        .released(|| target.teardown_step(&worker_pending, ARCHIVE_TEARDOWN_STEP));
+                    match step {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(error) => return Err((worker_pending, TcpError::component(error))),
+                    }
+                    drop(inventory);
+                    parking_lot::MutexGuard::unlock_fair(lifecycle);
                 }
             }) {
             Ok(handle) => self.archive_revoker.lock().push(handle),
@@ -2074,7 +2121,7 @@ impl ControlContext {
             let Some(target) = lifecycle.as_mut() else {
                 return Ok(());
             };
-            if let Err(error) = inventory.released(|| target.revoke_archive_subsystems(&failed)) {
+            if let Err(error) = inventory.released(|| target.revoke_subsystems(&failed)) {
                 self.failed_archive_revoke.lock().extend(failed);
                 return Err(TcpError::component(error));
             }
@@ -2156,7 +2203,6 @@ impl ControlContext {
             ));
         }
         let mut status = self.status()?;
-        status.durability_tier = tier_from_code(self.durability_tier.load(Ordering::Acquire));
         status.max_frame_bytes = limits.max_frame_bytes;
         status.max_reads = limits.max_reads;
         status.recovery_page_batches = limits.recovery_page_batches;
@@ -2347,7 +2393,6 @@ impl ControlContext {
             match result {
                 Ok((_, true)) => log.live_file_published(),
                 Ok((_, false)) => {}
-                Err(error) if error.is_current_file_cap_exhausted() => {}
                 Err(_) => {
                     log.poison_writer();
                     self.poison_readers();
@@ -2373,31 +2418,26 @@ impl ControlContext {
     pub(super) fn lease_live_published(
         &self,
         epoch: u64,
-        tier: DurabilityTier,
-        after: Option<[u8; 16]>,
+        grant: LiveGrant,
         kind: super::inventory::InlineExport,
     ) -> Result<LiveLeased, TcpError> {
         #[cfg(test)]
         let lookup_started = Instant::now();
-        let log = self.inventory.lock().active(epoch)?;
+        let log = self.active_log(epoch)?;
         #[cfg(test)]
         let lookup_inventory_wait_ns =
             lookup_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        // A prelease whose reply was lost is answered with the reservation it
-        // already made: the same grant, no second allocation and no second
-        // grant event. The repeat check and the grant share the owner's state
-        // lock, so two sessions cannot both pass the check before one grants.
-        let (extent, mut profile, granted) = match after {
-            Some(after) => log
-                .prelease_live_extent_or_repeated(RequestAuthority { epoch }, after)
-                .map_err(|error| self.map_lease_error(error))?,
-            None => {
-                let (extent, profile) = log
-                    .lease_live_extent(RequestAuthority { epoch })
-                    .map_err(|error| self.map_lease_error(error))?;
-                (extent, profile, true)
-            }
-        };
+        // A prelease or plain lease whose reply was lost is answered with the
+        // reservation it already made: the same grant, no second allocation and
+        // no second grant event. The repeat check and the grant share the
+        // owner's state lock, so two sessions cannot both pass the check before
+        // one grants.
+        let authority = RequestAuthority { epoch };
+        let (extent, mut profile, granted) = match grant {
+            LiveGrant::Lease { request } => log.lease_live_extent_or_repeated(authority, request),
+            LiveGrant::Prelease { after } => log.prelease_live_extent_or_repeated(authority, after),
+        }
+        .map_err(|error| self.map_lease_error(error))?;
         let publish_started = Instant::now();
         // Prepared file: answer from its published binding with only the
         // inventory mutex. No reap, no target work, no lifecycle gate, so a
@@ -2430,7 +2470,6 @@ impl ControlContext {
                     return Ok(LiveLeased {
                         extent,
                         binding,
-                        tier,
                         profile,
                     });
                 }
@@ -2512,16 +2551,11 @@ impl ControlContext {
         Ok(LiveLeased {
             extent,
             binding,
-            tier,
             profile,
         })
     }
 
-    fn handle_live_extent(
-        &self,
-        request: Request,
-        tier: DurabilityTier,
-    ) -> Result<Response, TcpError> {
+    fn handle_live_extent(&self, request: Request) -> Result<Response, TcpError> {
         // Acquire observes a terminal authority published after queue admission.
         if self.poison_pending.load(Ordering::Acquire) || self.terminal.load(Ordering::Acquire) {
             return Err(TcpError::new(
@@ -2529,14 +2563,17 @@ impl ControlContext {
             ));
         }
         match request {
-            Request::LeaseLiveExtent { epoch } => self
-                .lease_live_published(epoch, tier, None, super::inventory::InlineExport::Lease)
+            Request::LeaseLiveExtent { epoch, request } => self
+                .lease_live_published(
+                    epoch,
+                    LiveGrant::Lease { request },
+                    super::inventory::InlineExport::Lease,
+                )
                 .map(Response::LiveLeased),
             Request::PreleaseLiveExtent { epoch, after } => self
                 .lease_live_published(
                     epoch,
-                    tier,
-                    Some(after),
+                    LiveGrant::Prelease { after },
                     super::inventory::InlineExport::Prelease,
                 )
                 .map(Response::LiveLeased),
@@ -2545,30 +2582,8 @@ impl ControlContext {
                 token,
                 through,
                 close,
-                lease_next,
             } => {
-                if lease_next && !close {
-                    return Err(TcpError::new("next live extent requires close"));
-                }
-                let log = self.inventory.lock().active(epoch)?;
-                // A rollover that would start past the cap is refused before
-                // the adoption is applied, so the request is all or nothing.
-                if lease_next {
-                    let next_file = log
-                        .next_live_grant_file_index()
-                        .map_err(TcpError::component)?;
-                    if next_file >= super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
-                        let config = log.config();
-                        return Err(TcpError::current_file_cap(
-                            super::super::nvmeof::CurrentFileCapExhausted {
-                                database: config.inventory.database,
-                                partition: config.partition,
-                                current_files: next_file,
-                                cap: super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER,
-                            },
-                        ));
-                    }
-                }
+                let log = self.active_log(epoch)?;
                 let (adoption, profile) = log
                     .adopt_live_extent(RequestAuthority { epoch }, token, through, close)
                     .map_err(|error| {
@@ -2590,28 +2605,7 @@ impl ControlContext {
                         }
                         TcpError::component(error)
                     })?;
-                // A close-and-successor pair whose owner reply was lost is not
-                // replayed by resume; if the owner applied the close, probing
-                // Current as closed is refused as a mismatch before any second
-                // grant. If the owner had not applied it, the retried pair can
-                // overlap the old session and lose at live extent already open,
-                // which is a fail-stop, not a double grant. This pair is used
-                // only when lease_ahead is false; the campaign default is true.
-                let next = if lease_next {
-                    Some(self.lease_live_published(
-                        epoch,
-                        tier,
-                        None,
-                        super::inventory::InlineExport::Rollover,
-                    )?)
-                } else {
-                    None
-                };
-                Ok(Response::LiveAdopted(LiveAdopted {
-                    adoption,
-                    next,
-                    profile,
-                }))
+                Ok(Response::LiveAdopted(LiveAdopted { adoption, profile }))
             }
             _ => Err(TcpError::new("not a live extent control request")),
         }
@@ -2650,7 +2644,7 @@ impl ControlContext {
                         "unknown live epoch pin; outcome may be unknown",
                     ))
                 };
-                (result, !inventory.healthy)
+                (result, !inventory.healthy())
             };
             if failed {
                 self.poison_readers();
@@ -2675,6 +2669,10 @@ impl ControlContext {
                 archive_shards,
                 write_geometry,
             } => {
+                // Relaxed: a test-only counter of served exchanges. It is
+                // evidence, not a synchronization point.
+                #[cfg(test)]
+                self.live_archives_served.fetch_add(1, Ordering::Relaxed);
                 #[cfg(test)]
                 {
                     let before_archive = self.before_open_live_archive.lock().take();
@@ -2827,6 +2825,11 @@ impl ControlContext {
                         before_export();
                     }
                 }
+                // Relaxed: a test arms this before it starts the request.
+                #[cfg(test)]
+                if self.fail_next_live_exports.swap(false, Ordering::Relaxed) {
+                    return Err(TcpError::new("injected live export failure"));
+                }
                 let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
                 let log = inventory.active(authority_epoch)?;
@@ -2842,7 +2845,12 @@ impl ControlContext {
                 // place, once per file: no list is materialized.
                 let file_bytes = log.config().wal_file_bytes;
                 for file in 0..count {
-                    if log.is_pending_file_retirement(file * file_bytes) {
+                    // An exported file needs no new export and no file stat.
+                    if inventory
+                        .live_bindings
+                        .contains_key(&(authority_epoch, file))
+                        || log.is_pending_file_retirement(file * file_bytes)
+                    {
                         continue;
                     }
                     let segment = match log.live_segment(file) {
@@ -2860,9 +2868,6 @@ impl ControlContext {
                     ) {
                         drop(inventory);
                         drop(lifecycle);
-                        if error.is_current_file_cap_exhausted() {
-                            return Err(error);
-                        }
                         log.poison_writer();
                         self.poison_readers();
                         return Err(TcpError::new(format!(
@@ -2948,7 +2953,6 @@ impl ControlContext {
                 from,
                 limit,
                 require_end,
-                through,
             } => {
                 #[cfg(test)]
                 {
@@ -2964,77 +2968,35 @@ impl ControlContext {
                 if limit == 0 || limit > limits.recovery_page_batches || limit > 256 {
                     return Err(TcpError::new("live recovery page count exceeds bound"));
                 }
-                let (receipts, plans, next) = if let Some(log) = log {
+                let reply = if let Some(log) = log {
                     // The coordinator replays from a stored stream front (a
                     // member offset or a batch end) that can lie inside a
                     // group frame: start at the group boundary at or below it
                     // instead of flooring the whole fragment.
                     let page = log
                         .replay_page_from_front(
-                            from,
+                            from.offset,
                             limit,
                             limits.max_frame_bytes.saturating_sub(32),
                             require_end,
-                            through,
                         )
                         .map_err(TcpError::component)?;
-                    let mut receipts = Vec::new();
-                    let mut plans = Vec::new();
-                    for decoded in page.groups {
-                        for receipt in decoded.receipts {
-                            plans.push(
-                                log.resolve_live_batch(receipt)
-                                    .map_err(TcpError::component)?,
-                            );
-                            receipts.push(Receipt {
-                                id: receipt.id(),
-                                version: receipt.version(),
-                                digest: receipt.digest(),
-                                address: receipt.address(),
-                            });
-                        }
-                    }
-                    let next = page
-                        .next
-                        .map(usize::try_from)
-                        .transpose()
-                        .map_err(|_| TcpError::new("replay offset exceeds address space"))?;
-                    (receipts, plans, next)
+                    live_wire::LiveRecoveryWire::fill(
+                        page.groups,
+                        from,
+                        page.next,
+                        limits.max_frame_bytes,
+                    )?
                 } else {
-                    if from != 0 {
+                    if from != live_wire::ReplayCursor::at(0) {
                         return Err(TcpError::new("invalid abandoned epoch cursor"));
                     }
-                    (Vec::new(), Vec::new(), None)
+                    live_wire::LiveRecoveryWire {
+                        batches: Vec::new(),
+                        next: None,
+                    }
                 };
-                let (token, locations) = self.publish_live_leases(
-                    authority_epoch,
-                    session,
-                    plans,
-                    super::inventory::InlineExport::Replay,
-                )?;
-                let entries = receipts
-                    .into_iter()
-                    .zip(locations)
-                    .map(|(receipt, (segment, binding, offset, len))| {
-                        live_wire::LiveRecoveryEntryWire {
-                            receipt,
-                            segment,
-                            binding,
-                            offset,
-                            len,
-                        }
-                    })
-                    .collect();
-                self.bounded_live_response(
-                    authority_epoch,
-                    token,
-                    Response::LiveRecovery(live_wire::LiveRecoveryWire {
-                        entries,
-                        next,
-                        epoch_pin_token: token,
-                    }),
-                    limits.max_frame_bytes,
-                )
+                Ok(Response::LiveRecovery(reply))
             }
             Request::LiveTargetStats => {
                 // Stats verify configfs objects: file I/O, gate only.
@@ -3079,6 +3041,7 @@ impl ControlContext {
                 source_generation,
                 from,
                 end,
+                cut,
                 limit,
             } => NodeInventory::relocation_page(
                 &self.inventory,
@@ -3086,6 +3049,7 @@ impl ControlContext {
                 source_generation,
                 from,
                 end,
+                cut,
                 limit,
                 limits,
             )
@@ -3095,11 +3059,17 @@ impl ControlContext {
                 epoch,
                 after,
                 limit,
-            } => self
-                .inventory
-                .lock()
-                .retirement_files(authority_epoch, epoch, after, limit)
-                .map(Response::RetirementFiles),
+            } => {
+                // List the sealed stream outside the inventory lock: stream
+                // requests overlap this page.
+                let log = self
+                    .inventory
+                    .lock()
+                    .retirement_log(authority_epoch, epoch)?;
+                log.wal_file_page(after, limit)
+                    .map(Response::RetirementFiles)
+                    .map_err(TcpError::component)
+            }
             Request::RetireWalFiles {
                 authority_epoch,
                 epoch,
@@ -3150,7 +3120,7 @@ impl ControlContext {
             Request::Status { protocol, database } => Ok(Response::Status(StatusReply::Database(
                 self.session_status(protocol, database, limits)?,
             ))),
-            Request::Fence { epoch } => {
+            Request::Fence { epoch, starts, .. } => {
                 #[cfg(test)]
                 {
                     let before_fence = self.before_fence.lock().take();
@@ -3170,6 +3140,7 @@ impl ControlContext {
                         &mut self.inventory.lock(),
                         &mut lifecycle,
                         epoch,
+                        &starts,
                         _drain_log,
                     )?;
                     status.fence_prepare = Some(Box::new(
@@ -3191,6 +3162,7 @@ impl ControlContext {
                         &mut self.inventory.lock(),
                         &mut lifecycle,
                         epoch,
+                        &starts,
                         false,
                         _drain_log,
                     )?;
@@ -3242,9 +3214,6 @@ impl ControlContext {
                     groups: stats.appended_groups,
                     barriers: stats.persistence_barriers,
                     namespace_syncs: stats.namespace_syncs,
-                    inventory_witnesses: stats.inventory_witnesses,
-                    live_frontier_file_syncs: stats.live_frontier_file_syncs,
-                    live_frontier_namespace_syncs: stats.live_frontier_namespace_syncs,
                     records: stats.registered_records,
                     metadata: stats.reference_metadata_bytes,
                 })
@@ -3258,7 +3227,6 @@ impl ControlContext {
                 };
                 Ok(Response::PartitionStats(Box::new(PartitionStatsReply {
                     partition,
-                    transport: self.transport.snapshot(),
                     control: self.control_stats(),
                 })))
             }
@@ -3267,7 +3235,6 @@ impl ControlContext {
                 Ok(Response::Stats {
                     groups: stats.appended_groups,
                     barriers: stats.persistence_barriers,
-                    inventory_witnesses: stats.inventory_witnesses,
                     records: stats.registered_records,
                     metadata: stats.reference_metadata_bytes,
                 })

@@ -9,6 +9,19 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 use tempdir::TempDir;
 
+impl LiveTargetManager {
+    /// Seal and remove one export. The subsystem goes with its last namespace.
+    pub(crate) fn revoke(&mut self, binding: &LiveTargetBinding) -> io::Result<()> {
+        self.revoke_all(&[binding])
+    }
+
+    /// Test shorthand for the archive open's unpublish and deferred teardown.
+    fn revoke_except_subsystems(&mut self, keep_nqns: &[String]) -> io::Result<()> {
+        let old = self.owned_subsystem_nqns_except(keep_nqns)?;
+        self.revoke_subsystems(&old)
+    }
+}
+
 fn wal(database: [u8; 16], partition: u32) -> (LiveTargetConfig, PathBuf) {
     let state = PathBuf::from(format!("state-{}-{partition}", uuid(database)));
     (
@@ -1087,6 +1100,58 @@ fn write_protect_refuses_a_namespace_whose_identify_uuids_differ() {
     );
 }
 
+/// A power loss must not leave a marker whose file or file name is lost, so a
+/// marker is published only after both syncs: a failed one publishes nothing,
+/// also for the other files of its batch, and a retry succeeds.
+#[test]
+fn a_marker_is_published_only_after_its_file_and_directory_are_synced() {
+    for (batch, fail_directory) in [(false, false), (false, true), (true, false), (true, true)] {
+        let f = Fixture::new();
+        let manager = f.open().unwrap();
+        let directory = f._tmp.path().join("epoch");
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("wal");
+        fs::write(&path, [7u8; 4096]).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let second = LiveFileIdentity {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            ..f.file.clone()
+        };
+        let mut files = vec![&second];
+        if batch {
+            files.insert(0, &f.file);
+        }
+        let seal = || match batch {
+            true => manager.write_sealed_all(files.iter().copied()),
+            false => manager.write_sealed(&second),
+        };
+        FAIL_MARKED_SYNC.lock().push(if fail_directory {
+            directory.clone()
+        } else {
+            second.path.clone()
+        });
+
+        seal().unwrap_err();
+        for file in &files {
+            assert_eq!(manager.sealed_file(&file.path).unwrap(), None);
+        }
+        let pending = fs::read_dir(f.config.state_dir.join("sealed"))
+            .unwrap()
+            .count();
+        assert_eq!(pending, 0, "no staged marker is left");
+
+        seal().unwrap();
+        for file in &files {
+            assert_eq!(
+                manager.sealed_file(&file.path).unwrap().as_ref(),
+                Some(*file)
+            );
+        }
+    }
+}
+
 #[test]
 fn inode_reuse_on_different_wal_path_does_not_match_marker() {
     let f = Fixture::new();
@@ -1297,32 +1362,53 @@ fn crash_before_tombstone_release_is_durable_repeats_retirement() {
     reopened.shutdown().unwrap();
 }
 
-/// A file whose inventory witness is durable was preallocated before any byte
-/// was granted, so a restart must refuse it at any other length even when no
-/// durable end record survives (a Native leased acknowledgement releases on its
-/// target completion, before the owner's persistence barrier). An unwitnessed
-/// empty successor was never granted any byte and stays legal.
+/// The unlink of a retired file frees its inode, and a newer WAL file can take
+/// it before the cleanup runs. That file's export is not the retired file. A
+/// hard link puts the newer path on the inode here.
 #[test]
-fn a_witnessed_wal_file_must_keep_its_preallocated_size() {
-    let temp = tempdir::TempDir::new("witnessed-wal-geometry").unwrap();
+fn retirement_cleanup_ignores_a_newer_export_on_the_retired_inode() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    let binding = manager
+        .export_permanent(&f.name(0), f.file.clone(), false)
+        .unwrap();
+    manager.revoke(&binding).unwrap();
+    let newer = LiveFileIdentity {
+        path: f.file.path.with_file_name("wal_0000000000000009"),
+        ..f.file.clone()
+    };
+    fs::hard_link(&f.file.path, &newer.path).unwrap();
+    fs::remove_file(&f.file.path).unwrap();
+    manager.export_permanent(&f.name(1), newer, false).unwrap();
+    manager.retire_deleted_file(&f.file).unwrap();
+    assert!(manager.sealed_file(&f.file.path).unwrap().is_none());
+    assert!(
+        !manager
+            .finish_retired_file(&f.file.path, f.file.device, f.file.inode)
+            .unwrap()
+    );
+    manager.shutdown().unwrap();
+}
+
+/// A restart refuses a file shorter than the synced end requires; a file past
+/// it may be empty, as nothing in it was promised.
+#[test]
+fn a_synced_wal_file_must_keep_its_synced_bytes() {
+    let temp = tempdir::TempDir::new("synced-wal-geometry").unwrap();
     let epoch = temp.path().join("epoch_0000000000000001");
     fs::create_dir(&epoch).unwrap();
-    let first = epoch.join("wal_0000000000000000");
-    let successor = epoch.join("wal_0000000000000001");
-    fs::write(&first, []).unwrap();
-    fs::write(&successor, []).unwrap();
-    super::verify_live_epoch_sizes(&epoch, 4096, None, &[])
-        .expect("an unwitnessed empty successor is legal");
-    let error = super::verify_live_epoch_sizes(&epoch, 4096, None, &[0])
-        .expect_err("a witnessed file below its preallocated size is truncated");
+    fs::write(epoch.join("wal_0000000000000000"), [0u8; 4096]).unwrap();
+    fs::write(epoch.join("wal_0000000000000001"), []).unwrap();
+    super::verify_live_epoch_sizes(&epoch, 8192, Some(4096))
+        .expect("an empty file past the synced end is legal");
+    let error = super::verify_live_epoch_sizes(&epoch, 8192, Some(8192 + 1))
+        .expect_err("a file below the synced end is truncated");
     assert!(
         error
             .to_string()
             .contains("WAL backing file identity, size or allocation changed"),
         "{error}"
     );
-    fs::write(&first, [0u8; 4096]).unwrap();
-    super::verify_live_epoch_sizes(&epoch, 4096, None, &[0]).expect("the witnessed size is intact");
 }
 
 /// A client must never reach a subsystem that has no enabled namespace yet.
@@ -1916,7 +2002,7 @@ fn crash_at_every_configfs_step_of_deferred_archive_teardown_recovers() {
         let count = Arc::new(AtomicUsize::new(0));
         manager.set_configfs_hook(counting_hook(count.clone()));
         manager
-            .revoke_archive_subsystems(std::slice::from_ref(&old_nqn))
+            .revoke_subsystems(std::slice::from_ref(&old_nqn))
             .unwrap();
         count.load(AtomicOrdering::Relaxed)
     };
@@ -1933,13 +2019,13 @@ fn crash_at_every_configfs_step_of_deferred_archive_teardown_recovers() {
         manager.set_configfs_hook(fail_at(step));
         assert!(
             manager
-                .revoke_archive_subsystems(std::slice::from_ref(&old_nqn))
+                .revoke_subsystems(std::slice::from_ref(&old_nqn))
                 .is_err(),
             "teardown step {step} did not reach the injected crash"
         );
         manager.set_configfs_hook(Box::new(|_| Ok(())));
         manager
-            .revoke_archive_subsystems(std::slice::from_ref(&old_nqn))
+            .revoke_subsystems(std::slice::from_ref(&old_nqn))
             .unwrap();
         assert!(
             !f.configfs.join("subsystems").join(&old_nqn).exists(),
@@ -2032,7 +2118,7 @@ fn crash_at_every_configfs_step_of_archive_staging_recovers() {
 }
 
 #[test]
-fn archive_shard_commissions_readonly_and_reads_back() {
+fn archive_shard_exports_marked_files_without_commissioning() {
     let f = Fixture::new();
     let mut manager = f.open().unwrap();
     let items = archive_items(&f);
@@ -2048,41 +2134,10 @@ fn archive_shard_commissions_readonly_and_reads_back() {
             .all(|binding| binding.readonly && binding.permanent),
         "archive bindings must be read-only and permanent"
     );
-    let recorded = steps.lock().unwrap().clone();
-    assert_eq!(
-        recorded.first(),
-        Some(&AdminStep::Connect {
-            nqn: items[0].0.nqn.clone(),
-            host: format!("{}commission", f.scope()),
-        }),
-        "the archive shard must commission through one private controller"
+    assert!(
+        steps.lock().unwrap().is_empty(),
+        "sealed files need no commissioning controller"
     );
-    assert_eq!(
-        recorded.last(),
-        Some(&AdminStep::Disconnect),
-        "the commissioning controller must disconnect"
-    );
-    for (name, _) in &items {
-        assert!(
-            recorded.contains(&AdminStep::IdentifyDescriptors { nsid: name.nsid }),
-            "namespace {} must prove its UUID",
-            name.nsid
-        );
-        assert!(
-            recorded.contains(&AdminStep::SetFeatures {
-                nsid: name.nsid,
-                fid: 0x84,
-                value: 1,
-            }),
-            "namespace {} must be write-protected",
-            name.nsid
-        );
-        assert!(
-            recorded.contains(&AdminStep::IdentifyNamespace { nsid: name.nsid }),
-            "namespace {} must be read back read-only",
-            name.nsid
-        );
-    }
     for (_, file) in &items {
         assert_eq!(
             manager.sealed_file(&file.path).unwrap().as_ref(),
@@ -2100,6 +2155,60 @@ fn archive_shard_commissions_readonly_and_reads_back() {
                 .contains("fenced WAL cannot be exported writable again"),
         "a write attempt on an archived file must fail: {error}"
     );
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn a_file_is_retired_while_its_old_export_waits_for_teardown() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    let items = archive_items(&f);
+    let nqns = [items[0].0.nqn.clone()];
+    manager.export_archive_shard(&nqns[0], &items).unwrap();
+    manager.publish_archive_shard(&nqns[0]).unwrap();
+    manager.unpublish_subsystems(&nqns).unwrap();
+    assert!(
+        !manager.teardown_step(&nqns, 1).unwrap(),
+        "one step of one namespace leaves the other"
+    );
+    for (_, file) in &items {
+        fs::remove_file(&file.path).unwrap();
+        manager.retire_deleted_file(file).unwrap();
+    }
+    assert!(manager.teardown_step(&nqns, usize::MAX).unwrap());
+    assert!(manager.owned_subsystem_nqns_except(&[]).unwrap().is_empty());
+    // A marker a dead process staged is removed by the next open.
+    let staged = f.config.state_dir.join("sealed/.pending-left");
+    fs::write(&staged, b"partial").unwrap();
+    drop(manager);
+    let _manager = f.open().unwrap();
+    assert!(!staged.exists(), "a staged marker survived the open");
+}
+
+#[test]
+fn a_staged_shard_published_later_keeps_its_exports() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    let items = archive_items(&f);
+    let nqn = items[0].0.nqn.clone();
+    // As the stager leaves a shard, and as the next open publishes it.
+    manager.export_archive_shard(&nqn, &items).unwrap();
+    manager
+        .unpublish_subsystems(std::slice::from_ref(&nqn))
+        .unwrap();
+    manager.publish_archive_shard(&nqn).unwrap();
+    assert!(
+        manager
+            .export_permanent(&f.name(0), f.file.clone(), true)
+            .is_err(),
+        "the file is still exported by the published shard"
+    );
+    let namespace = f
+        .configfs
+        .join("subsystems")
+        .join(&nqn)
+        .join(format!("namespaces/{}", items[0].0.nsid));
+    assert!(namespace.exists(), "the live archive namespace was removed");
     manager.shutdown().unwrap();
 }
 

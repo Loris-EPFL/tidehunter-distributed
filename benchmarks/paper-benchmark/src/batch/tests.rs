@@ -203,16 +203,6 @@ fn phase_report_records_batch_sizes_rates_and_native_label() {
         leased_packed_page_overlap_wait_ns: 640,
         leased_write_ns: 9_000,
         leased_write_samples: 25,
-        read_inline_fallback_drain: 1,
-        read_inline_fallback_busy: 2,
-        read_inline_fallback_ring: 3,
-        read_inline_fallback_grant: 4,
-        read_inline_fallback_credit: 5,
-        read_inline_fallback_paused: 6,
-        read_inline_fallback_coalesced: 7,
-        read_inline_fallbacks: 28,
-        live_inline_reap_contentions: 11,
-        live_inline_reap_handoffs: 3,
     };
     let report = PhaseReport {
         phase: "mixed",
@@ -255,16 +245,6 @@ fn phase_report_records_batch_sizes_rates_and_native_label() {
         "leased_packed_page_overlap_wait_ns=640",
         "leased_write_ns=9000",
         "leased_write_samples=25",
-        "read_inline_fallback_drain=1",
-        "read_inline_fallback_busy=2",
-        "read_inline_fallback_ring=3",
-        "read_inline_fallback_grant=4",
-        "read_inline_fallback_credit=5",
-        "read_inline_fallback_paused=6",
-        "read_inline_fallback_coalesced=7",
-        "read_inline_fallbacks=28",
-        "live_inline_reap_contentions=11",
-        "live_inline_reap_handoffs=3",
     ] {
         assert!(line.contains(field), "missing {field} in {line}");
     }
@@ -416,13 +396,13 @@ fn frame_cap_and_max_batch_sizes_match_owner_geometry() {
     );
     assert_eq!(
         batch_encoded_bytes(64, 32, 16 * 1024),
-        96 + 64 * (12 + 32 + 16 * 1024),
+        12 + 64 * (12 + 32 + 16 * 1024),
         "batch byte formula matches codec header and member lengths"
     );
     assert_eq!(
-        group_encoded_bytes(1_051_488),
-        1_051_512,
-        "group byte formula aligns the batch frame to 8 bytes"
+        group_encoded_bytes(1_051_485),
+        1_051_488,
+        "group byte formula pads the batch to 8 bytes"
     );
 
     for (value_size, frame_max_k, effective_max_k) in

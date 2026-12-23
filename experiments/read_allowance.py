@@ -1,26 +1,24 @@
 """The engine's coordinator read memory charge, in one place.
 
-Mirrors `tidehunter/src/distributed/remote_db.rs` (`validate_lane_memory`,
-`read_lane_bytes`, `auto_read_lanes`) and `tcp/live_read.rs`
-(`LIVE_READ_CACHE_CAPACITY`). The KV harness plans its campaigns with these
-functions and the prepared layouts budget their documents with the same ones,
-so a change to the engine charge is a change to this module only.
+Mirrors `tidehunter/src/distributed/remote_db.rs` (`validate_read_memory`) and
+`tcp/live_read.rs`. Every calling thread reads on
+its own private ring; the engine charges the bounded ring pool, one owner-wide
+grant table and one owner-wide live-pin set, the value cache and the pending
+read byte budget.
 """
 
 MIB = 1024**2
 GIB = 1024**3
 
-# One lane keeps this many grant rings, each ring retains up to
-# `max_inflight_bytes`, and a poll queue adds a second ring per grant. The read
-# cache and the pending-read window are charged once, not per lane. A
-# coordinator that omits `read_lanes` takes half the host CPUs, at least one and
-# at most `MAX_AUTO_READ_LANES`, for every owner. The count is per owner and
-# does not divide by the owner count.
-LIVE_READ_CACHE_CAPACITY = 8
-MAX_AUTO_READ_LANES = 16
-# Engine default `max_inline_reads_per_lane`: inline flights one lane admits at
-# the same time. One is the exclusive-lane behavior.
-DEFAULT_MAX_INLINE_READS_PER_LANE = 8
+READ_GRANTS_PER_OWNER = 32
+LIVE_READ_PIN_CAPACITY = 16 * 1024
+NON_LANE_LIVE_PIN_RESERVE = 64
+OWNER_LIVE_PIN_CAPACITY = LIVE_READ_PIN_CAPACITY - NON_LANE_LIVE_PIN_RESERVE
+READ_GRANT_METADATA_BYTES = 8192 + 256
+READ_PIN_METADATA_BYTES = 128
+DIRECT_READ_RING_RETAIN_BYTES = 64 * 1024
+DIRECT_READ_RING_BYTES = 32 * 1024 + 2 * DIRECT_READ_RING_RETAIN_BYTES
+DEFAULT_MAX_PENDING_READS = 256
 READ_PENDING_BYTES = 64 * MIB
 MIN_COORDINATOR_READ_ALLOWANCE_BYTES = 512 * MIB
 MAX_COORDINATOR_READ_ALLOWANCE_BYTES = 16 * GIB
@@ -30,52 +28,43 @@ COORDINATOR_READ_ALLOWANCE_RAM = (3, 4)
 
 
 def live_inflight_bytes(requests):
-    """The engine's `max_inflight_bytes` for a live request bound."""
+    """Legacy live-controller request byte bound used by old plans."""
     if type(requests) is not int or not 1 <= requests <= 1024:
         raise ValueError("live_max_inflight_requests must be an integer in 1..1024")
     return min(1024**3, requests * 512 * 1024)
 
 
-def resolved_read_lanes(read_lanes, coordinator_cpus, owners):
-    """The engine's per-owner lane count; auto takes half the host CPUs.
+def coordinator_read_allowance_bytes(*, owners, cache_bytes=0,
+                                     max_pending_reads=DEFAULT_MAX_PENDING_READS,
+                                     read_grants_per_owner=READ_GRANTS_PER_OWNER,
+                                     pending_read_bytes=READ_PENDING_BYTES,
+                                     coordinator_memory_mib=None):
+    """The allowance that covers the engine's direct-read memory charge.
 
-    The result is per owner and independent of the owner count: keyed skew can
-    send most callers to one owner, so lanes must not shrink as the fleet grows.
-    `owners` is validated for its callers but does not scale the count.
+    The charge is `max_pending_reads * DIRECT_READ_RING_BYTES`, plus one owner
+    grant table and one owner live-pin set per owner, plus the value cache and
+    the pending read budget.
     """
     if type(owners) is not int or owners < 1:
-        raise ValueError("read lanes need a positive owner count")
-    if read_lanes is not None:
-        if type(read_lanes) is not int or not 1 <= read_lanes <= 1024:
-            raise ValueError("read_lanes must be an integer in 1..1024")
-        return read_lanes
-    if type(coordinator_cpus) is not int or coordinator_cpus < 1:
-        raise ValueError("automatic read lanes need the coordinator host CPU count")
-    return max(1, min(MAX_AUTO_READ_LANES, coordinator_cpus // 2))
-
-
-def coordinator_read_allowance_bytes(*, owners, read_lanes, coordinator_cpus,
-                                     requests, poll_queues, cache_bytes,
-                                     coordinator_memory_mib=None, ring_bytes=None):
-    """The allowance that covers the engine's worst-case lane charge.
-
-    The charge is `lanes x owners x LIVE_READ_CACHE_CAPACITY grants x one or two
-    rings x max_inflight_bytes`, plus the cache and the pending window.
-    `ring_bytes` names the document's own `max_inflight_bytes` when the caller
-    prepares one; without it the charge uses the `requests` bound. The result is
-    at least the reviewed minimum and never above the coordinator host memory
-    cap, which a plan must refuse rather than prepare.
-    """
-    lanes = resolved_read_lanes(read_lanes, coordinator_cpus, owners)
-    rings = 2 if poll_queues else 1
-    if ring_bytes is None:
-        ring = live_inflight_bytes(requests)
-    elif type(ring_bytes) is not int or ring_bytes < 1:
-        raise ValueError("ring_bytes must be a positive integer")
-    else:
-        ring = ring_bytes
-    need = (lanes * owners * LIVE_READ_CACHE_CAPACITY * rings * ring
-            + cache_bytes + READ_PENDING_BYTES)
+        raise ValueError("owners must be a positive integer")
+    if type(cache_bytes) is not int or cache_bytes < 0:
+        raise ValueError("cache_bytes must be a nonnegative integer")
+    if type(max_pending_reads) is not int or max_pending_reads < 1:
+        raise ValueError("max_pending_reads must be a positive integer")
+    if type(read_grants_per_owner) is not int or not 1 <= read_grants_per_owner <= 256:
+        raise ValueError("read_grants_per_owner must be an integer in 1..256")
+    if type(pending_read_bytes) is not int or pending_read_bytes < 1:
+        raise ValueError("pending_read_bytes must be a positive integer")
+    owner_metadata = (
+        read_grants_per_owner * READ_GRANT_METADATA_BYTES
+        + OWNER_LIVE_PIN_CAPACITY * READ_PIN_METADATA_BYTES
+    )
+    need = (
+        max_pending_reads * DIRECT_READ_RING_BYTES
+        + owners * owner_metadata
+        + cache_bytes
+        + pending_read_bytes
+    )
     allowance = max(MIN_COORDINATOR_READ_ALLOWANCE_BYTES, need)
     if allowance > MAX_COORDINATOR_READ_ALLOWANCE_BYTES:
         raise ValueError(

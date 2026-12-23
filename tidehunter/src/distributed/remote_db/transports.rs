@@ -99,7 +99,6 @@ pub(super) fn connect(
             if let Some(buffered) = local_fixture {
                 client.bench_local_live_fixture(buffered);
             }
-            client.set_frame_packing(config.effective_frame_packing());
             client.set_packed_page_inflight(
                 config
                     .target_inflight
@@ -141,7 +140,7 @@ impl ReadSetup {
                     &config,
                     &shape,
                     &tls_config,
-                    config.effective_read_lanes() + 1,
+                    super::RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER,
                     pool,
                     metrics,
                     #[cfg(any(test, feature = "test-utils"))]

@@ -2,14 +2,15 @@
 //! client and owner session loops over loopback mTLS, instrumented by test-only
 //! wait hooks, plus scripted CQ-arm fixtures. Every assertion follows an issued
 //! event; the watchdog only detects a hang.
+use super::inventory::NodeInventory;
 use super::progress_wait::{
     HookEvent, SPIN_LIMIT, ScriptStep, WAIT_UNAVAILABLE, WaitHook, WaitSet, WakeFd, Woke,
 };
-#[cfg(feature = "experimental-fabric")]
-use super::tests::software_transport;
 use super::tests::{batch, certificates, config, metrics};
 use super::*;
+use crate::distributed::storage::live_append::append_frame;
 use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 /// The owner hub never ends a parked poll by time in these tests (except where a
@@ -19,6 +20,36 @@ const LONG_CAP: Duration = Duration::from_secs(3600);
 const WATCHDOG: Duration = Duration::from_secs(120);
 /// Data timeout of both ends; above the watchdog, so a hang is reported by it.
 const IO_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// Point `config` at a journal-only live target under `root` and return its
+/// configfs tree. The logs an owner fences with it are live.
+pub(super) fn live_fixture(config: &mut NodeConfig, root: &Path) -> PathBuf {
+    let configfs = root.join("configfs");
+    for name in ["hosts", "ports", "subsystems"] {
+        std::fs::create_dir_all(configfs.join(name)).unwrap();
+    }
+    let state_dir = root.join("target");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    config.live_target = Some(super::tests::live_fixture_target_config(
+        &config.partition,
+        state_dir,
+    ));
+    configfs
+}
+
+/// An owner with the live target of [`live_fixture`].
+pub(super) fn open_live_node(config: &mut NodeConfig, root: &Path) -> Arc<StorageNode> {
+    let configfs = live_fixture(config, root);
+    StorageNode::bench_open_live_fixture(config.clone(), metrics(), configfs).unwrap()
+}
+
+/// Fence a live owner through its lifecycle gate.
+pub(super) fn fence_live(node: &StorageNode, epoch: u64) {
+    node.with_lifecycle(|inventory, slot| {
+        NodeInventory::fence(inventory, slot, epoch, &[], false, |_| Ok(()))
+    })
+    .unwrap();
+}
 
 fn submit(
     node: &StorageNode,
@@ -59,7 +90,16 @@ fn receive(
 /// failed (and therefore published and woke) every parked poll.
 fn fence(node: &StorageNode, epoch: u64) {
     let (completed, completions) = mpsc::sync_channel(4);
-    submit(node, u64::MAX - 1, Request::Fence { epoch }, &completed);
+    submit(
+        node,
+        u64::MAX - 1,
+        Request::Fence {
+            epoch,
+            starts: Vec::new(),
+            unsynced_bytes: 0,
+        },
+        &completed,
+    );
     assert!(matches!(
         receive(&completions, u64::MAX - 1),
         Ok(Response::Status(_))
@@ -152,20 +192,12 @@ struct ProgressClient {
 impl Lane {
     /// A Native-tier owner with active stream 1 at a nonzero generation.
     fn start(name: &str) -> Self {
-        Self::start_with(name, None)
-    }
-
-    /// `start` over `transport` instead of the mutual-TLS TCP default.
-    fn start_with(name: &str, transport: Option<Transport>) -> Self {
         let temp = tempdir::TempDir::new(name).unwrap();
-        let mut tls = certificates(temp.path());
-        if let Some(transport) = transport {
-            tls.transport = transport;
-        }
-        let config = config(&temp.path().join("node"));
-        let node = StorageNode::open(config.clone(), metrics()).unwrap();
+        let tls = certificates(temp.path());
+        let mut config = config(&temp.path().join("node"));
+        let node = open_live_node(&mut config, temp.path());
         node.set_durable_progress_cap_for_test(LONG_CAP);
-        node.inventory.lock().fence_to(1).unwrap();
+        fence_live(&node, 1);
         let (owner, owner_events) = WaitHook::new();
         *node.progress_wait_hook.lock() = Some(owner.clone());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -208,6 +240,7 @@ impl Lane {
             &self.tls,
             self.tls.client_config_with_identity().unwrap(),
             IO_TIMEOUT,
+            IO_TIMEOUT,
             self.config.partition.clone(),
             &shape,
             stop.clone(),
@@ -235,13 +268,12 @@ impl Lane {
     fn advance(&mut self) {
         let sequence = self.next_sequence;
         self.next_sequence += 1;
-        self.node
-            .stream_log_for_test(1)
-            .append_complete_batch(
-                crate::distributed::types::RequestAuthority { epoch: 1 },
-                &batch(&self.config, 1, sequence),
-            )
-            .unwrap();
+        append_frame(
+            &self.node.stream_log_for_test(1),
+            crate::distributed::types::RequestAuthority { epoch: 1 },
+            vec![batch(&self.config, 1, sequence)],
+        )
+        .unwrap();
         let nudge = Request::DurableProgress {
             authority_epoch: 1,
             epoch: 1,
@@ -732,111 +764,6 @@ fn sixteen_parked_lanes_and_one_immediate_reply() {
     assert_eq!((immediate, failed), (1, LANES - 1));
 }
 
-/// Hardware qualification before a fleet comparison: the same lane over OFI
-/// verbs with mutual TLS. Both ends park on the armed CQ wait fd, the owner's
-/// hub completion wakes its session, the reply's CQ notification wakes the
-/// client, and a local-only stop wake ends a parked client. A local TCP result
-/// proves neither of these.
-#[cfg(feature = "experimental-fabric")]
-#[test]
-#[ignore = "requires an RDMA device with the libfabric verbs provider"]
-fn verbs_lane_parks_on_the_cq_wait_fd() {
-    let mut lane = Lane::start_with(
-        "progress-wait-verbs",
-        Some(Transport::ofi(
-            FabricBackend::Verbs,
-            FabricSecurity::MutualTls,
-        )),
-    );
-    let ProgressClient {
-        client,
-        stop,
-        hook,
-        events,
-    } = lane.connect();
-    let g = lane.generation();
-    let owner_script = lane.owner.script();
-    let client_script = hook.script();
-    let exchange = park(client, g);
-    let (_, _, id) = both_parked(&lane, &events);
-    assert_eq!(lane.owner.entries(), 1);
-    assert_eq!(hook.entries(), 1);
-    assert_eq!(lane.owner.repeated_empty_sweeps(), 0);
-    assert_eq!(lane.generation(), g);
-    // Sweeps before the first client wait can wait for the request's local
-    // send completion (conservative CQ quiescence); none follow a wait.
-    let client_before = hook.repeated_empty_sweeps();
-    owner_script
-        .send(ScriptStep::Finish(Woke::Spurious))
-        .unwrap();
-    client_script
-        .send(ScriptStep::Finish(Woke::Spurious))
-        .unwrap();
-    until(&lane.owner_events, |seen| waiting(seen, 2).is_some());
-    until(&events, |seen| waiting(seen, 2).is_some());
-    lane.advance();
-    let (client, response) = exchange.join().unwrap();
-    assert_eq!(report(response).generation, g + 1);
-    let owner_seen = until(&lane.owner_events, |seen| {
-        seen.contains(&HookEvent::Completed(id))
-    });
-    assert!(owner_seen.contains(&HookEvent::Woke(Woke::Completion)));
-    assert_eq!(lane.owner.repeated_empty_sweeps(), 0);
-    assert_eq!(hook.repeated_empty_sweeps(), client_before);
-    let entries = hook.entries();
-    let exchange = park(client, g + 1);
-    until(&events, |seen| waiting(seen, entries + 1).is_some());
-    stop.signal().unwrap();
-    let (_client, response) = exchange.join().unwrap();
-    let error = response.err().expect("stop error");
-    assert!(error.to_string().contains("stopped"), "{error}");
-    fence(&lane.node, 2);
-}
-
-/// An OFI route without a CQ wait fd (software RxM parks in `fi_cq_sread`):
-/// the coordinator's progress lane fails at connect, before Status, and an
-/// owner refuses a poll from an ordinary client with a correlated named error
-/// and keeps the session open, so the refusal is not peer loss.
-#[cfg(feature = "experimental-fabric")]
-#[test]
-fn route_without_a_cq_wait_fd_is_refused_with_a_named_error() {
-    let lane = Lane::start_with(
-        "progress-wait-software",
-        Some(software_transport(FabricSecurity::MutualTls)),
-    );
-    let shape = KeyShape::from_yaml(&lane.config.shape_yaml).unwrap();
-    let error = Client::connect_progress_shared(
-        &lane.endpoint,
-        &lane.tls,
-        lane.tls.client_config_with_identity().unwrap(),
-        IO_TIMEOUT,
-        lane.config.partition.clone(),
-        &shape,
-        Arc::new(WakeFd::new().unwrap()),
-    )
-    .err()
-    .expect("software RxM has no CQ wait fd");
-    assert!(error.is_wait_unavailable(), "{error}");
-    let mut client = Client::connect(
-        &lane.endpoint,
-        &lane.tls,
-        IO_TIMEOUT,
-        lane.config.partition.clone(),
-        &shape,
-    )
-    .unwrap();
-    let g = lane.generation();
-    let error = client
-        .request(parked_poll(g))
-        .err()
-        .expect("owner refuses the poll");
-    assert!(error.is_wait_unavailable(), "{error}");
-    assert!(error.to_string().starts_with(WAIT_UNAVAILABLE), "{error}");
-    // The refusal kept the session: the next request on it succeeds.
-    client.status().unwrap();
-    assert_eq!(lane.owner.entries(), 0);
-}
-
 fn loopback_pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -848,65 +775,27 @@ fn far() -> Instant {
     Instant::now() + WATCHDOG
 }
 
-/// Scripted CQ fixture: `fi_trywait` reports queued work (`-FI_EAGAIN`). The
-/// caller progresses at once instead of blocking or sleeping.
+/// A local wake ends a wait that also watches the socket, and stop wins.
 #[test]
-fn scripted_cq_with_queued_work_returns_to_progress() {
-    let (liveness, _peer) = loopback_pair();
-    let mut set = WaitSet::new(far());
-    assert!(!set.armed_cq(Ok(None), &liveness).unwrap());
-}
-
-/// Scripted CQ fixture: a completion that arrives after `fi_trywait` armed the
-/// wait fd and before `poll` is not lost.
-#[test]
-fn scripted_cqe_after_arm_before_poll_is_not_lost() {
-    let (liveness, _peer) = loopback_pair();
-    let cq = WakeFd::new().unwrap();
-    let mut set = WaitSet::new(far());
-    assert!(set.armed_cq(Ok(Some(cq.raw())), &liveness).unwrap());
-    cq.signal().unwrap();
-    assert_eq!(set.wait().unwrap(), Woke::Transport);
-}
-
-/// With the CQ armed, a local-only wake ends the wait, and stop wins.
-#[test]
-fn scripted_cq_local_wakes_and_stop_priority() {
-    let (liveness, _peer) = loopback_pair();
-    let cq = WakeFd::new().unwrap();
+fn local_wakes_end_a_socket_wait_and_stop_wins() {
+    let (socket, _peer) = loopback_pair();
     let completion = WakeFd::new().unwrap();
     let stop = WakeFd::new().unwrap();
-    let armed = |set: &mut WaitSet| {
-        assert!(set.armed_cq(Ok(Some(cq.raw())), &liveness).unwrap());
+    let watched = |set: &mut WaitSet| {
+        set.socket(&socket).unwrap();
         set.completion(&completion).unwrap();
         set.stop(&stop).unwrap();
     };
     let mut set = WaitSet::new(far());
-    armed(&mut set);
+    watched(&mut set);
     completion.signal().unwrap();
     assert_eq!(set.wait().unwrap(), Woke::Completion);
     assert!(completion.consume().unwrap());
     let mut set = WaitSet::new(far());
-    armed(&mut set);
+    watched(&mut set);
     completion.signal().unwrap();
-    cq.signal().unwrap();
     stop.signal().unwrap();
     assert_eq!(set.wait().unwrap(), Woke::Stop);
-}
-
-/// A fatal arm result is a named transport error, never an active loop.
-#[test]
-fn failed_cq_arm_is_a_named_wait_error() {
-    let (liveness, _peer) = loopback_pair();
-    let mut set = WaitSet::new(far());
-    let error = set
-        .armed_cq(
-            Err(io::Error::other("arm completion queue wait: EIO")),
-            &liveness,
-        )
-        .unwrap_err();
-    assert!(error.is_wait_unavailable());
-    assert!(error.to_string().starts_with(WAIT_UNAVAILABLE), "{error}");
 }
 
 /// A failed eventfd allocation (EMFILE) of a lane wake (owner completion,
@@ -931,10 +820,9 @@ fn failed_wake_allocation_is_a_named_wait_error() {
 /// which the lanes report as the named wait error; it never times out or spins.
 #[test]
 fn invalid_wait_descriptor_fails_the_wait_at_once() {
-    let (liveness, _peer) = loopback_pair();
     let mut set = WaitSet::new(far());
     // No process has this descriptor open, so poll reports POLLNVAL.
-    assert!(set.armed_cq(Ok(Some(libc::c_int::MAX)), &liveness).unwrap());
+    set.wake_fd(libc::c_int::MAX).unwrap();
     let error = set.wait().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
     assert!(TcpError::wait_unavailable(error).is_wait_unavailable());
@@ -964,10 +852,14 @@ fn wake_fd_coalesces_and_close_notices_classify_the_route() {
     wake.signal().unwrap();
     assert!(wake.consume().unwrap());
     assert!(!wake.consume().unwrap());
-    let notice = format!("{WAIT_UNAVAILABLE}: provider verbs has no completion queue wait fd");
+    let notice = format!("{WAIT_UNAVAILABLE}: poll: invalid argument");
     assert!(TcpError::owner_closed(&notice).is_wait_unavailable());
     assert!(!TcpError::owner_closed("owner node is shutting down").is_wait_unavailable());
     assert!(!TcpError::new("peer closed the connection").is_wait_unavailable());
+    let deadline = TcpError::owner_closed(
+        "owner request deadline expired: request 7 (kind 29) was still executing",
+    );
+    assert_eq!(deadline.kind(), std::io::ErrorKind::TimedOut);
 }
 
 /// The client-visible nudge contract over a real lane: the owner caps the wait,
@@ -987,9 +879,10 @@ fn nudged_barrier_outliving_the_cap_then_reports_the_synced_target() {
     // One appended batch, unsynced: the nudge below has a lag to cover.
     let sequence = lane.next_sequence;
     lane.next_sequence += 1;
-    log.append_complete_batch(
+    append_frame(
+        &log,
         crate::distributed::types::RequestAuthority { epoch: 1 },
-        &batch(&lane.config, 1, sequence),
+        vec![batch(&lane.config, 1, sequence)],
     )
     .unwrap();
     lane.node.set_durable_progress_cap_for_test(CAP);

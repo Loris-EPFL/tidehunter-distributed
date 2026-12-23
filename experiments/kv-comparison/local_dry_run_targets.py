@@ -454,7 +454,7 @@ class LiveSpdkDaemon:
 
 def qualify_kernel_live(fixture, binary, *, transport="rdma",
                         deadline_seconds=600, library_path=None):
-    """Run both real single-owner durability tiers in a root-owned private fixture.
+    """Run the real single-owner qualification in a root-owned private fixture.
 
     Output and temporary WALs are under the owned fixture; WALs are
     removed only after admitted shutdown.
@@ -614,11 +614,6 @@ def _admit_kernel_geometry(record, lifecycles, geometry, io_timeout_ms):
     record["controller_records"] = admitted
 
 
-def _admit_kernel_durability(remote, tier):
-    if (remote.get("live_nvme") or {}).get("leased_durability") != tier:
-        raise TargetError("prepared kernel qualification durability differs from the requested tier")
-
-
 def _kernel_public_identity(host_nqn, subsystem):
     import cloud_campaign as campaign
 
@@ -725,12 +720,12 @@ def _admit_kernel_reuse(proof, remote, address, service, transport, endpoint):
     return reuse, lifecycles
 
 
-def _kernel_live_prepare_input(guest, control_endpoint, transport, addr, service, port_id, tier,
+def _kernel_live_prepare_input(guest, control_endpoint, transport, addr, service, port_id,
                                owner_wal_file_bytes=None):
     prep = {"guest_root": str(guest), "addresses": [control_endpoint],
-        "transport": {"kind": "tcp"}, "durability_tier": tier,
+        "transport": {"kind": "tcp"},
         "owner_wal_geometry": "research",
-        "max_batches_per_partition": 16384, "max_admitted_batches": 16384,
+        "max_batches_per_partition": 16384,
         "coordinator_cache_bytes": 4 * 1024**2,
         "owner_wal_member_read": "async", "polling": "adaptive",
         # One host slot: drop -> reprovision must reuse it.
@@ -774,7 +769,7 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
     out.mkdir(mode=0o700)
     overall = {"scope": "single owner kernel live NVMe-oF qualification, not performance",
                "root": str(root), "transport": transport, "binary_sha256": binary_sha256,
-               "tiers": {}, "complete": False}
+               "complete": False}
 
     def run(argv, timeout, log=None):
         argv = list(map(str, argv))
@@ -794,10 +789,10 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
         return result.stdout
 
 
-    def tier_run(tier):
-        directory = root / tier
+    def owner_run():
+        directory = root / "native"
         directory.mkdir(mode=0o700)
-        evidence = out / tier
+        evidence = out / "native"
         evidence.mkdir(mode=0o700)
         guest, prepared = directory / "guest", directory / "prepared"
         node = guest / "node-0"
@@ -808,9 +803,9 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
             addr, commissioning_address=control_address, control_address=control_address,
             state=KERNEL_PORT_STATE, evidence=evidence, deadline=deadline)
         port_id = service
-        unit = "tidehunter-local-kernel-" + token + "-" + tier
-        description = "Tidehunter local kernel " + token + " " + tier
-        record = {"tier": tier, "unit": unit, "cleanup_complete": False, "errors": [],
+        unit = "tidehunter-local-kernel-" + token
+        description = "Tidehunter local kernel " + token
+        record = {"unit": unit, "cleanup_complete": False, "errors": [],
                   "port_claim": str(claim), "public_service": service, "commissioning_service": commissioning}
         attempted = captured = False
         client = None
@@ -844,7 +839,7 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
 
         try:
             prep = _kernel_live_prepare_input(
-                guest, f"{control_address}:{control}", transport, addr, service, port_id, tier,
+                guest, f"{control_address}:{control}", transport, addr, service, port_id,
                 owner_wal_file_bytes)
             prep_path = evidence / "prepare.json"
             prep_path.write_text(json.dumps(prep))
@@ -858,7 +853,6 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
                 raise TargetError("prepared qualification WAL member size differs from request")
             host = launch["host"]
             target = host["live_target_pool"]
-            _admit_kernel_durability(remote, tier)
             if (launch["listen"] != f"{control_address}:{control}" or target["address"] != addr
                     or target["transport"] != transport or host["max_databases"] != 1
                     or target["public_port_base"] != port_id
@@ -922,7 +916,7 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
                 raise TargetError("owner readiness mismatch")
             receipt = cloud_campaign.read_owner_receipt(launch)
             boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-            if (receipt["durability"] != launch["durability"] or receipt["durability"]["tier"] != tier
+            if (receipt["durability"] != launch["durability"]
                     or receipt["pid"] != record["owner_identity"]["process_id"]
                     or receipt["boot_id"] != boot_id):
                 raise TargetError("owner durability receipt mismatch")
@@ -930,7 +924,7 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
             input_path = directory / "qualification.json"
             input_path.write_text(json.dumps({"remote_config": remote, "coordinator_path": str(directory / "database"),
                 "namespace": list(uuid.uuid4().bytes), "expected_route": transport,
-                "durability_tier": tier, "value_bytes": 1024,
+                "value_bytes": 1024,
                 "controller_loss": controller_loss}))
             budget = remaining(seconds) - 75
             if budget <= 0:
@@ -964,7 +958,6 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
                         "abrupt_tail_recovery", "fence_write_protect", "target_reuse")
             if (proof.get("kind") != "live_nvmeof_qualification" or proof.get("schema_version") != 2
                     or proof.get("expected_route") != transport
-                    or proof.get("durability_tier") != receipt["durability"]["tier"]
                     or any(checks.get(k) is not True for k in required)):
                 raise TargetError("kernel qualification proof incomplete")
             reuse, lifecycles = _admit_kernel_reuse(proof, remote, addr, service, transport, launch["listen"])
@@ -1050,15 +1043,10 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
         return record
 
     try:
-        for tier in ("native", "synchronous"):
-            record = tier_run(tier)
-            overall["tiers"][tier] = record
-            if not record["cleanup_complete"]:
-                break
-        overall["complete"] = len(overall["tiers"]) == 2 and all(
-            r.get("qualified") and r["cleanup_complete"] for r in overall["tiers"].values())
+        overall["run"] = record = owner_run()
+        overall["complete"] = bool(record.get("qualified") and record["cleanup_complete"])
     finally:
-        if overall["tiers"] and all(r["cleanup_complete"] for r in overall["tiers"].values()):
+        if "run" in overall and overall["run"]["cleanup_complete"]:
             stat = root.lstat()
             if (stat.st_dev, stat.st_ino) != root_id or root.is_symlink():
                 raise TargetError("root fixture identity changed; retained")

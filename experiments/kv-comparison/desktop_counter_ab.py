@@ -37,6 +37,7 @@ for path in (HERE, REPO / "experiments/gcp-rdma",
 import cloud_campaign
 import cloud_controller
 import cold_device_trace
+import fabric_counters
 import device_ra_campaign
 import paper_campaign
 
@@ -149,7 +150,9 @@ def _sha256(path):
 class Api:
     cloud_campaign = cloud_campaign
     SafetyError = cloud_controller.SafetyError
+    InfrastructureError = cloud_controller.InfrastructureError
     DeadlineError = cloud_controller.DeadlineError
+    guarded = staticmethod(cloud_controller.guarded)
 
     @staticmethod
     def digest(path):
@@ -223,13 +226,73 @@ def _load_rehearsal_helpers():
     return module, proof
 
 
+def local_prepare_input(job, *, guest_root, address, service):
+    """The owner-preparation input document for one local rehearsal case."""
+    prep = {
+        "guest_root": str(guest_root),
+        "addresses": [address],
+        "transport": {"kind": "tcp"},
+        "owner_wal_geometry": job.get("owner_wal_geometry", "research"),
+        "max_batches_per_partition": 16384,
+        "coordinator_cache_bytes": job.get("coordinator_cache_bytes", 0),
+        "owner_wal_member_read": "async",
+        "polling": "adaptive",
+        "batch_limits": job.get(
+            "batch_limits", {"max_operations": 256,
+                             "max_encoded_bytes": 3 * 1024 ** 2}),
+        "live_nvmeof": {
+            "transport": "tcp",
+            "addresses": ["127.0.0.1"],
+            "service": service, "port_id": service,
+            "max_databases": 1, "max_inflight_requests": 32,
+            "queue_geometry": {"io_queues": 4, "queue_size": 128,
+                               "poll_queues": 0},
+            "max_inflight_bytes": 16 * 1024 * 1024,
+            "connect_timeout_ms": 30000, "io_timeout_ms": 30000,
+        },
+    }
+    if job.get("owner_wal_file_bytes") is not None:
+        prep["owner_wal_file_bytes"] = job["owner_wal_file_bytes"]
+    if job.get("coordinator_read_memory_allowance_bytes") is not None:
+        prep["coordinator_read_memory_allowance_bytes"] = (
+            job["coordinator_read_memory_allowance_bytes"])
+    return prep
+
+
+def local_prepare_options(job, *, coordinator, remote, receipt_path):
+    """The prepared-case options document the local paper client reads."""
+    return {
+        "transport": {"kind": "tcp"},
+        "path": str(coordinator),
+        "external_owner_durability_receipts": [str(receipt_path)],
+        "owners": 1,
+        "coordinator_read_cache_bytes": job.get("coordinator_cache_bytes", 0),
+        "external_remote_config": remote,
+    }
+
+
+def _owner_process_sample(pid):
+    """The fields of the guest's owner sample, read from the local owner process."""
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    ticks = int(fields[11]) + int(fields[12])
+    anon = next((int(line.split()[1]) * 1024 for line
+                 in Path(f"/proc/{pid}/status").read_text().splitlines()
+                 if line.startswith("RssAnon:")), None)
+    return {"cpu_usage_nsec": ticks * 10**9 // os.sysconf("SC_CLK_TCK"),
+            "rss_anon_bytes": anon, "fabric": fabric_counters.sample()}
+
+
 class LocalHarnessController:
     """One-owner TCP local harness controller like the desktop rehearsal."""
 
     def __init__(self, work_root, owner_binary):
         self.work_root = Path(work_root)
+        self.root = self.work_root
         self.owner_binary = Path(owner_binary)
         self.config = {}
+        self.active_tide = None
+        self.active_backend = None
+        self.monitoring_attempted = False
         self.data_path = self.work_root
         self.owner = None
         self.service = None
@@ -247,6 +310,18 @@ class LocalHarnessController:
     def apply_case_read_ahead(self, job, directory):
         raise RuntimeError("the desktop counter A/B driver never writes sysfs")
 
+    def guard(self):
+        return {"scope": "desktop local harness"}
+
+    def select_monitoring(self, job, directory):
+        del job, directory
+
+    def finish_monitoring(self, job, directory, receipt):
+        del job, directory, receipt
+
+    def remaining(self):
+        return 10**9
+
     def prepare_tide(self, job, directory):
         directory = Path(directory)
         self.dist_root = self.work_root / "dist-data" / str(job["case_id"])
@@ -261,39 +336,8 @@ class LocalHarnessController:
         self.proof.preflight()
         self.service, self.commission, self.claim = self.proof.claim_services(deadline)
         control = f"127.0.0.1:{self.proof.free_control_port()}"
-        prep = {
-            "guest_root": str(guest_root),
-            "addresses": [control],
-            "transport": {"kind": "tcp"},
-            "durability_tier": "native",
-            "owner_wal_geometry": job.get("owner_wal_geometry", "research"),
-            "max_batches_per_partition": 16384,
-            "max_admitted_batches": 16384,
-            "coordinator_cache_bytes": job.get("coordinator_cache_bytes", 0),
-            "owner_wal_member_read": "async",
-            "polling": "adaptive",
-            "frame_packing": job.get("frame_packing", "off"),
-            "batch_limits": job.get(
-                "batch_limits", {"max_operations": 256,
-                                 "max_encoded_bytes": 3 * 1024 ** 2}),
-            "live_nvmeof": {
-                "transport": "tcp",
-                "addresses": ["127.0.0.1"],
-                "service": self.service, "port_id": self.service,
-                "max_databases": 1, "max_inflight_requests": 32,
-                "queue_geometry": {"io_queues": 4, "queue_size": 128,
-                                   "poll_queues": 0},
-                "max_inflight_bytes": 16 * 1024 * 1024,
-                "connect_timeout_ms": 30000, "io_timeout_ms": 30000,
-            },
-        }
-        if job.get("owner_wal_file_bytes") is not None:
-            prep["owner_wal_file_bytes"] = job["owner_wal_file_bytes"]
-        if job.get("coordinator_read_memory_allowance_bytes") is not None:
-            prep["coordinator_read_memory_allowance_bytes"] = (
-                job["coordinator_read_memory_allowance_bytes"])
-        if job.get("read_lanes") is not None:
-            prep["read_lanes"] = job["read_lanes"]
+        prep = local_prepare_input(
+            job, guest_root=guest_root, address=control, service=self.service)
         prep_path = run_root / "prepare.json"
         self.proof.dump(prep_path, prep)
         self.proof.run([self.owner_binary, "--prepare-external-case", prep_path,
@@ -324,15 +368,9 @@ class LocalHarnessController:
         for endpoint in remote.get("endpoints", ()):
             if endpoint.get("partition") == receipt.get("partition"):
                 endpoint["address"] = receipt["address"]
-        return {
-            "transport": {"kind": "tcp"},
-            "path": str(coordinator),
-            "external_owner_durability_receipts": [str(receipt_path)],
-            "owners": 1,
-            "durability_tier": "native",
-            "coordinator_read_cache_bytes": job.get("coordinator_cache_bytes", 0),
-            "external_remote_config": remote,
-        }
+        return local_prepare_options(
+            job, coordinator=coordinator, remote=remote,
+            receipt_path=receipt_path)
 
     def stop_tide(self):
         if self.guest_root is not None and Path(self.guest_root).exists():
@@ -385,7 +423,7 @@ class LocalHarnessController:
         if action == "case_telemetry":
             return _device_snapshot(self.data_path)
         if action == "owner_anon_sample":
-            return {"rss_anon_bytes": 0}
+            return _owner_process_sample(self.owner.pid)
         raise RuntimeError("unsupported local request: " + str(request))
 
     def count_wal_files(self):
@@ -410,11 +448,11 @@ def verify_rows(case, job, rows, phases):
         raise RuntimeError(f"{case}: post-write plain read missing")
     checks = {"row_order": True, "rows": []}
     for row, phase in zip(rows, phases):
-        for name in ("grant_hits", "grant_misses", "grant_evictions",
+        for name in ("grant_misses", "grant_evictions",
                      "submit_samples", "read_enters", "lane_cpu_share"):
             if name not in row:
                 raise RuntimeError(f"{case}/{row['workload']}: missing {name}")
-        if row.get("grant_hits") is None or row.get("submit_samples") is None:
+        if row.get("grant_misses") is None or row.get("submit_samples") is None:
             raise RuntimeError(f"{case}/{row['workload']}: counter bracket missing")
         snapshots = phase.get("read_counters")
         if not isinstance(snapshots, dict) or "before" not in snapshots \

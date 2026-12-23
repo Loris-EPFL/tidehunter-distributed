@@ -6,11 +6,13 @@
 //!
 //! One pass:
 //! 1. Freeze the scan cut `Q` = `Loader::last_processed()` (`min` of the
-//!    Version B durable cut, the contiguous index-applied cut and any held
-//!    checkpoint latch) and, per retained stream `(partition, fencing
-//!    generation)`, the scan interval `[callback start, durable end)`.
+//!    contiguous index-applied cut and any held checkpoint latch) and, per
+//!    retained stream `(partition, fencing generation)`, the scan interval
+//!    `[callback start, durable end)`.
 //! 2. Page each stream's original batches from its owner (`RelocationPage`,
-//!    metadata only) and merge them in global
+//!    metadata only). Without a relocation filter no callback runs, and each
+//!    owner is asked only where its stream reaches `Q`. With a filter, merge
+//!    the batches in global
 //!    `(generation, batch sequence, member)` order with one page and one head
 //!    per stream. Every authenticated put of a filtered keyspace is read
 //!    through the ordinary position read and passed to the filter once,
@@ -39,9 +41,11 @@
 //!    stripe ends with the covering store, the adopted callback starts and
 //!    retirement, then the next stripe runs until every stream reaches its
 //!    target. A crash between stripes keeps the completed stripes stored and
-//!    retired; the next pass resumes from the adopted starts. When retirement
-//!    leaves a file below an adopted start (a pin or owner refusal), the pass
-//!    ends `deferred` before another stripe copies.
+//!    retired; the next pass resumes from the adopted starts. Retirement
+//!    deletes what it can, as native's gc: a file it cannot delete yet (a pin,
+//!    a seal in progress, an unstable page) does not stop the stripes; every
+//!    later retirement takes it (the next stripe, the next pass, the snapshot
+//!    cadence, close and open).
 //! 5. `DidWork`: a filtered keyspace copies nothing and drops every entry
 //!    below its stream's TERMINAL unread, as native's cutoff
 //!    (`relocation/mod.rs` `relocate_stripe`, `RelocationFlush::Cutoff`) does;
@@ -52,49 +56,65 @@
 //!    dropped, I4b). A copy keeps the logical version and operation index of
 //!    the position it re-points and gets a new address and payload CRC, so the
 //!    winner never changes by version.
-//! 6. Make it durable after each stripe: one snapshot stores the re-pointed
-//!    index and the control region (per-stream `replay_from`), one manifest
-//!    replacement raises the callback starts monotonically, then retirement
-//!    runs under the advanced watermark. Bytes below both terms hold no live
-//!    value, so no `Keep` survivor is ever unreachable and no reference walk
-//!    is needed.
+//! 6. Make it durable after each stripe: one snapshot waits until every version
+//!    allocated before it is synced on its owner, so also its copies and every
+//!    write that hid a value, then stores the re-pointed index and the control
+//!    region (per-stream `replay_from`). One manifest replacement raises the
+//!    callback starts monotonically, then retirement runs under the advanced
+//!    watermark. Bytes below both terms hold no live value, so no `Keep`
+//!    survivor is ever unreachable and no reference walk is needed. A store
+//!    that is not usable (its wait timed out, or its cut does not cover `Q`)
+//!    defers the pass: no start moves and nothing is retired. A failed owner
+//!    ends the pass with an error.
 //!
 //! A `NoWork` pass copies nothing, stores nothing and moves no start; only its
 //! retirement retry can delete retired files. Offsets of different streams are
 //! never compared: every target and every watermark term is per `(partition,
 //! generation)`, because independent owner WALs have no shared byte order.
 
-use super::concurrent::RelocatedCopies;
 use super::dead_wal_files::core_retire_dead_wal_files;
 use super::file_inventory::{OwnerSpan, span_budget_end};
+use super::owner_sessions::{OwnerSessions, owner_error};
+use super::pending_read::{PositionHashBuilder, member_read_is_retired};
 use super::*;
 use crate::cell::CellId;
 use crate::distributed::hybrid::RelocationApply;
+use crate::distributed::hybrid::RelocationTargets;
 use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::position::VersionPosition;
-use crate::distributed::storage::RelocationBatch;
+use crate::distributed::hybrid::read::MAX_PAGE_RECORDS;
+use crate::distributed::storage::{RelocationBatch, RelocationPut};
+use crate::distributed::types::OwnerPosition;
 use crate::wal::position::IndexCut;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Batches requested per owner page; one page per stream is the merge state.
 const PAGE_BATCHES: u16 = 256;
-/// Pause between polls of an owner whose adoption is behind the required end.
-const BEHIND_POLL: Duration = Duration::from_millis(2);
 
-/// Keeps the snapshot thread's byte trigger off while one relocation pass
-/// runs, as native `PeriodicSnapshotPause` (`relocation/mod.rs:78-93` and
-/// `db.rs:801-824`): the pass's own copies advance the owner tails and would
-/// otherwise store a region every `snapshot_written_bytes`. Only the timed
-/// root runs meanwhile.
+/// Held by the one relocation pass that runs. It keeps the snapshot thread's
+/// byte trigger off, as native `PeriodicSnapshotPause`
+/// (`relocation/mod.rs:78-93` and `db.rs:801-824`): the pass's own copies
+/// advance the owner tails and would otherwise store a region every
+/// `snapshot_written_bytes`. Only the timed root runs meanwhile.
+///
+/// A second pass is refused, and deferred, not fail-stop. A re-point is in no
+/// WAL, so no replay position covers it: the pass stores the re-points itself,
+/// after it applies them and before it retires a file. A second pass could
+/// retire originals that the re-points of the first still replace only in
+/// memory.
 struct RelocationRunning<'a>(&'a AtomicBool);
 
 impl<'a> RelocationRunning<'a> {
-    fn new(flag: &'a AtomicBool) -> Self {
-        // Release pairs with the snapshot thread's Acquire load; the flag
-        // only selects the cadence and orders no data.
-        flag.store(true, Ordering::Release);
-        Self(flag)
+    fn new(flag: &'a AtomicBool) -> Result<Self, LocalDbError> {
+        // AcqRel: the release pairs with the snapshot thread's Acquire load,
+        // the acquire with the Release of the previous pass.
+        if flag.swap(true, Ordering::AcqRel) {
+            let refused = LocalDbError::new("a relocation pass is already running");
+            return Err(refused.defer_relocation());
+        }
+        Ok(Self(flag))
     }
 }
 
@@ -165,8 +185,9 @@ pub(crate) struct RelocationReport {
     pub callbacks: Vec<CallbackRecord>,
     /// Survivors copied to the serving generation and re-pointed.
     pub copied_survivors: u64,
-    /// Survivors whose bytes failed the indexed CRC. They keep their old
-    /// position and their stream's start does not advance this pass.
+    /// Survivors whose record failed its checks, or whose copy differed from
+    /// it. They keep their old position and their stream's start does not
+    /// advance this pass.
     pub rejected_survivors: u64,
     /// The scan cut `Q` this pass copied against.
     pub scan_cut: BatchVersion,
@@ -181,18 +202,20 @@ pub(crate) struct RelocationReport {
     /// was rewritten at the previous target after the dirty re-pointed cells
     /// were flushed and the index WAL synced.
     pub stored_forced: bool,
-    /// The flush frontier the attempted store actually used (for a forced store
-    /// the promotion clamp, for a non-forced one its own cut), or `None` when no
-    /// store was attempted. Evidence for why a pass deferred.
+    /// The flush frontier the attempted store actually used (the promotion
+    /// clamp, or the new cut when the store moved it), or `None` when no store
+    /// was attempted. Evidence for why a pass deferred.
     pub promotion_cut: Option<BatchVersion>,
     /// The final stripe may have mutated the index (its copies, and its drops,
     /// since `relocation_apply` returns no drop count) and did not persist that
-    /// mutation, or it stored and adopted its starts while retirement left one
-    /// of its files behind (a pin or owner refusal). Earlier stripes of the
-    /// same pass may already have stored and retired. Together with `NoWork`
-    /// and `DidWork` without `deferred`, this receipts the pass outcomes
-    /// without a third gate value.
+    /// mutation: no store covered it. Earlier stripes of the same pass may
+    /// already have stored and retired. A shutdown or a failed owner ends a
+    /// pass with an error instead.
     pub deferred: bool,
+    /// Files below an adopted start that the last retirement could not delete
+    /// (a pin, a seal in progress, an unstable page); a later retirement takes
+    /// them. An unstable page counts as one.
+    pub files_left: u64,
 }
 
 /// Raise the adopted starts by the proposals of one pass. Every proposal names
@@ -202,7 +225,7 @@ pub(super) fn merge_callback_starts(
     adopted: &BTreeMap<(u32, u64), u64>,
     proposed: &BTreeMap<(u32, u64), u64>,
     retained_epochs: &[Vec<u64>],
-    partition_indexes: &HashMap<u32, usize>,
+    partition_indexes: &HashMap<u32, usize, PositionHashBuilder>,
     wal_file_bytes: u64,
 ) -> Result<BTreeMap<(u32, u64), u64>, LocalDbError> {
     let mut merged = adopted.clone();
@@ -236,6 +259,10 @@ struct Cursor {
     scan: StreamScan,
     next: Option<u64>,
     buffer: VecDeque<RelocationBatch>,
+    /// Members read ahead for the next filtered puts of the stream, each with
+    /// its put's position; `None` when the page read failed or the record is
+    /// not a put.
+    members: VecDeque<(OwnerPosition, Option<(Bytes, Bytes)>)>,
     /// First unretired offset at or after `from`, from the first page.
     start: Option<u64>,
     /// Set once nothing more will be fetched.
@@ -276,17 +303,6 @@ pub(super) fn usable_after_snapshot(
     q: BatchVersion,
 ) -> bool {
     stored && cut >= q && (!forced || promotion_cut >= q)
-}
-
-/// Whether `position` lies below the exclusive byte target of its own stream.
-/// `targets` are `(location_id, exclusive byte end)` resolved once per chunk;
-/// offsets of different owner WALs have no shared order.
-fn below_target(position: &VersionPosition, targets: &[(u32, u64)]) -> bool {
-    let location_id = position.location_id();
-    let offset = position.offset();
-    targets
-        .iter()
-        .any(|&(target_id, end)| location_id == target_id && offset < end)
 }
 
 /// Bytes one relocation stripe covers: `stripe_bytes` rounded down to whole
@@ -337,19 +353,24 @@ pub(super) fn stripe_plan(spans: &[StripeSpan], range: u64) -> Vec<(u32, u64, u6
 }
 
 impl ConcurrentRemoteDatabase {
-    /// One production pass. Native panics its relocator on a pass error and
-    /// its background health then fails every later operation; the leased
-    /// pass fail-stops the authority the same way. A shutdown cancellation is
-    /// not a failure.
+    /// Ends every durable wait of a relocation pass whose cancel flag is set.
+    pub(crate) fn wake_relocation_waits(&self) {
+        if let Some(cut) = self.write_core().durable_cut.get() {
+            cut.wake_waiters();
+        }
+    }
+
+    /// One production pass, and the one verdict on its failure. A failure that
+    /// a later pass can heal is marked where it arose (an owner exchange, a
+    /// copy write, a wait for an owner): the pass is deferred, counted and
+    /// logged. Every other failure, and any failure that stopped the write
+    /// core, fail-stops the database, as native's relocator panics on a pass
+    /// error. A shutdown cancellation is not a failure.
     pub(crate) fn background_relocation_pass(&self, cancel: &AtomicBool) {
         if let Err(error) = self.relocation_pass(false, cancel) {
-            // A pass whose copies did not become durable in time applied
-            // nothing; it is retried, never a database failure. Counted, so a
-            // persistently failing owner sync is visible.
-            if error.is_copies_not_durable() {
-                self.write_core()
-                    .copy_deferrals
-                    .fetch_add(1, Ordering::Relaxed);
+            if error.defers_relocation() && self.ensure_healthy().is_ok() {
+                self.value_reader().note_relocation_deferral();
+                eprintln!("relocation pass deferred: {error}");
                 return;
             }
             // Relaxed: the flag only selects the outcome; no data is handed off.
@@ -369,8 +390,10 @@ impl ConcurrentRemoteDatabase {
     ) -> Result<RelocationReport, LocalDbError> {
         self.ensure_healthy()?;
         let core = self.write_core();
-        let _running = RelocationRunning::new(&core.relocation_running);
-        let (cut, streams, any_adopted_start) = self.freeze_relocation_scan()?;
+        let _running = RelocationRunning::new(&core.relocation_running)?;
+        // Relaxed: it only limits the log.
+        core.retirement_warned.store(false, Ordering::Relaxed);
+        let (cut, streams, any_adopted_start) = self.freeze_relocation_scan(cancel)?;
         let file = core.config.storage.wal_file_bytes;
         let pct = core.config.index.relocation_max_reclaim_pct;
         // Native reports the callbacks its filters produced even when the
@@ -392,6 +415,8 @@ impl ConcurrentRemoteDatabase {
                     stored_forced: false,
                     promotion_cut: None,
                     deferred: false,
+                    // Relaxed: a count of the latest retirement.
+                    files_left: core.retirement_left.load(Ordering::Relaxed),
                 }
             };
         let Some(q) = cut else {
@@ -403,17 +428,28 @@ impl ConcurrentRemoteDatabase {
                 next: Some(scan.from),
                 scan,
                 buffer: VecDeque::new(),
+                members: VecDeque::new(),
                 start: None,
                 upper: None,
                 above_cut: false,
             })
             .collect();
-        let mut clients = self.relocation_clients()?;
+        // Relocation pages and the pass's retirements share one session per
+        // owner; neither uses the owner worker's control lane.
+        let mut sessions = OwnerSessions::new(core.as_ref());
+        // Without a filter no callback runs: each owner only tells where its
+        // stream reaches `q`, and names no batch below it.
+        let filtered = self
+            .shape
+            .iter_ks()
+            .any(|ks| !ks.destroyed() && ks.relocation_filter().is_some());
+        let probe = (!filtered).then_some(q);
         // One page per stream first: the per-owner budget needs the stream's
         // current oldest unretired offset, and a kept survivor must never fall
         // outside a budget the pass later reclaims against.
         for cursor in &mut cursors {
-            self.fill_cursor(&mut clients[cursor.scan.node], cursor, q, cancel)?;
+            let client = sessions.get(cursor.scan.node)?;
+            self.fill_cursor(client, cursor, q, probe, cancel)?;
         }
         let mut callbacks = Vec::new();
         let mut stop: Option<(usize, BatchVersion, u64)> = None;
@@ -423,7 +459,8 @@ impl ConcurrentRemoteDatabase {
                 return Err(cancelled());
             }
             for cursor in &mut cursors {
-                self.fill_cursor(&mut clients[cursor.scan.node], cursor, q, cancel)?;
+                let client = sessions.get(cursor.scan.node)?;
+                self.fill_cursor(client, cursor, q, probe, cancel)?;
             }
             let Some(index) = (0..cursors.len())
                 .filter(|&index| !cursors[index].buffer.is_empty())
@@ -435,7 +472,7 @@ impl ConcurrentRemoteDatabase {
                 .buffer
                 .pop_front()
                 .ok_or_else(|| LocalDbError::new("relocation merge head vanished"))?;
-            for put in &batch.puts {
+            for (at, put) in batch.puts.iter().enumerate() {
                 let keyspace = KeySpace(put.keyspace);
                 let descriptor = self.shape.ks(keyspace);
                 if descriptor.destroyed() {
@@ -444,8 +481,31 @@ impl ConcurrentRemoteDatabase {
                 let Some(filter) = descriptor.relocation_filter() else {
                     continue;
                 };
-                let (key, value) =
-                    self.relocation_member(descriptor, &put.reduced_key, put.position)?;
+                let cursor = &mut cursors[index];
+                if cursor
+                    .members
+                    .front()
+                    .is_none_or(|(position, _)| *position != put.position)
+                {
+                    cursor.members = self.read_members(keyspace, &batch.puts[at..], &cursor.buffer);
+                }
+                let (key, value) = match cursor.members.pop_front() {
+                    Some((_, Some(member))) => member,
+                    // The page read failed: read this record alone, so only
+                    // its own error ends the pass. As in single-node, a device
+                    // or checksum error stops the database. A deadline or a
+                    // refused request only defers the pass.
+                    _ => self
+                        .relocation_member(descriptor, &put.reduced_key, put.position)
+                        .map_err(|error| {
+                            let device = io::Error::from_raw_os_error(libc::EIO).kind();
+                            match error.kind() {
+                                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => error,
+                                kind if kind == device => error,
+                                _ => error.defer_relocation(),
+                            }
+                        })?,
+                };
                 let decision = match filter(&key, &value) {
                     crate::Decision::Keep => CallbackDecision::Keep,
                     crate::Decision::Remove => CallbackDecision::Remove,
@@ -513,7 +573,7 @@ impl ConcurrentRemoteDatabase {
             // is copied, dropped or stored.
             if reports.iter().any(|stream| stream.rounded_target > 0) || any_adopted_start {
                 let _retirement = core.retirement.lock();
-                let _ = core_retire_dead_wal_files(core)?;
+                core_retire_dead_wal_files(core, &mut sessions)?;
             }
             return Ok(empty(reports, callbacks, q));
         }
@@ -571,23 +631,8 @@ impl ConcurrentRemoteDatabase {
             .map(|span| (span.partition, span.generation))
             .collect();
         let range = stripe_range(core.config.index.relocation_stripe_bytes, file);
-        // A retained stream with an adopted start already moved old files
-        // below it, including a finished stream with no target this pass. Do
-        // not copy another stripe while that retirement is incomplete: a
-        // pinned or unsealed file below an adopted start would otherwise grow
-        // extra copies on every pass.
-        if any_adopted_start {
-            let retired = {
-                let _retirement = core.retirement.lock();
-                core_retire_dead_wal_files(core)?
-            };
-            if !retired {
-                return Ok(empty(reports, callbacks, q));
-            }
-        }
         let mut copied = 0u64;
         let mut rejected = 0u64;
-        let mut retirement_incomplete = false;
         let mut last_store: Option<(BatchVersion, bool, BatchVersion)> = None;
         loop {
             // Relaxed: a cancellation hint; shutdown joins the worker.
@@ -629,54 +674,28 @@ impl ConcurrentRemoteDatabase {
                 .map(|&(partition, generation, end)| ((partition, generation), end))
                 .collect();
             // The durable index, the control-region fronts and the allocation
-            // view the watermark reads, in one native snapshot. Under
-            // Amendment 11 the store is a no-op when its target does not
-            // advance, and the re-points of this stripe live only in the
-            // overlay until a store covers them: a re-point keeps the old
-            // version, so nothing else persists it and recovery rebuilds
-            // every position from the batch's own address.
-            // A no-op store is the routine case for this pass: it re-points
-            // and drops *old* versions, while a held checkpoint latch freezes
-            // the target. The returned cut alone cannot tell a real store from
-            // a no-op (a no-op returns the previous target, wherever it sits
-            // relative to `Q`), so the store reports itself.
-            // `relocation_apply` returns no drop count, so a stripe that
-            // copied nothing still counts as mutating when it had a target to
-            // drop against: deferring costs one pass and changes no state,
-            // while adopting early can lose data.
-            let first = core.snapshot_table()?;
-            // A real store needs its target to advance, but relocation
-            // re-points *old* versions: on an idle database or under a held
-            // latch the normal store is a no-op forever and nothing would
-            // ever be reclaimed. The forced path therefore runs whenever the
-            // normal store did not cover the scan cut. It is unconditional on
-            // mutation, which is unknowable until `relocation_apply` returns
-            // a drop count; a stripe with a target may always have dropped. It
-            // force-flushes the dirty re-pointed cells, syncs the index WAL
-            // and rewrites the region at the previous cut, which is native's
-            // `rebuild_control_region_from(target)` before `wal.gc`.
+            // view the watermark reads, in one native snapshot. The re-points
+            // of this stripe live only in memory until a store writes their
+            // cells: a re-point keeps the old version, so no WAL holds it and
+            // recovery rebuilds every position from the batch's own address.
+            // The store therefore flushes every dirty cell, and rewrites the
+            // region even when its cut does not move, as on an idle database
+            // or under a held checkpoint latch: native's
+            // `rebuild_control_region_from(target)` before `wal.gc`. A stripe
+            // that copied nothing may still have dropped entries
+            // (`relocation_apply` returns no count), so the store runs for it
+            // too.
             let StoredSnapshot {
                 cut,
                 stored,
                 forced,
                 promotion_cut,
                 ..
-            } = if first.stored && first.cut >= q {
-                first
-            } else {
-                core.snapshot_table_for_relocation(q)?
-            };
-            // A forced store keeps the previous target and is bounded by its
-            // flush frontier instead: it returns `stored = true` only when
-            // `Q <= last_processed_at_capture`, so `retain_processed` kept
-            // nothing of `[Q, capture)` in the overlay. A non-forced store
-            // must actually cover the scan cut (Amendment 13a). Every
-            // re-pointed version is below `Q` (exclusive as-of view), so
-            // `cut >= Q` covers all of them. The forced branch's safety lives
-            // in the store's flush frontier, so the precondition is checked
-            // here instead of trusted: a forced store is usable only when the
-            // frontier it used reaches `Q`; a non-forced store must cover the
-            // scan cut itself (Amendment 13a).
+            } = core.snapshot_table_for_relocation(q, cancel)?;
+            // The store is usable only when its cut covers the scan cut
+            // (Amendment 13a) and every re-point is in a blob it names; a write
+            // of another cell during the store does not count. The
+            // precondition is checked here instead of trusted.
             let usable = usable_after_snapshot(stored, forced, cut, promotion_cut, q);
             if !usable {
                 // The copies and in-memory re-points stay, unreferenced but
@@ -694,6 +713,7 @@ impl ConcurrentRemoteDatabase {
                     stored_forced: false,
                     promotion_cut: Some(promotion_cut),
                     deferred: true,
+                    files_left: core.retirement_left.load(Ordering::Relaxed),
                 });
             }
             // Starts rise monotonically; a crash before this repeats the
@@ -710,14 +730,14 @@ impl ConcurrentRemoteDatabase {
             }
             // Retirement under the advanced watermark. Like native, a held
             // checkpoint does not keep owner WAL files: the watermark is the
-            // two stored terms alone (`dead_wal_files::take_snapshot`). A
-            // file below an adopted start left on its owner (Busy, a pin, an
-            // unsealed or moved file) ends the pass before another stripe
-            // copies, so extra disk stays within one stripe.
-            let retired_all = {
+            // two stored terms alone (`dead_wal_files::take_snapshot`). Like
+            // native's gc, it deletes what it can and the run goes on: a file
+            // it cannot delete yet (a pin, a seal in progress, an unstable
+            // page) is taken by a later retirement.
+            {
                 let _retirement = core.retirement.lock();
-                core_retire_dead_wal_files(core)?
-            };
+                core_retire_dead_wal_files(core, &mut sessions)?;
+            }
             core.table.metrics().relocation_stripes.inc();
             for &(partition, generation, end) in &plan {
                 if blocked.contains(&(partition, generation)) {
@@ -741,10 +761,6 @@ impl ConcurrentRemoteDatabase {
             if std::mem::take(&mut core.test_hooks.lock().relocation_stripe_interruption) {
                 return Err(LocalDbError::new("injected relocation stripe interruption"));
             }
-            if !retired_all {
-                retirement_incomplete = true;
-                break;
-            }
         }
         let Some((cut, forced, promotion_cut)) = last_store else {
             return Err(LocalDbError::new("relocation stripe loop made no progress"));
@@ -759,7 +775,10 @@ impl ConcurrentRemoteDatabase {
             stored_target: Some(cut),
             stored_forced: forced,
             promotion_cut: Some(promotion_cut),
-            deferred: retirement_incomplete,
+            deferred: false,
+            // Relaxed: a count of the latest retirement, of this pass or the
+            // snapshot thread.
+            files_left: core.retirement_left.load(Ordering::Relaxed),
         })
     }
 
@@ -844,8 +863,8 @@ impl ConcurrentRemoteDatabase {
     }
 
     /// One cell: copy its live survivors in bounded chunks and re-point each
-    /// chunk before the next. The view holds a cut latch, so promotion cannot
-    /// pass `Q` while its positions are still being copied (I6).
+    /// chunk before the next. No latch or lock is held while the copies are
+    /// read, written and made durable: each re-point compares the position.
     #[allow(
         clippy::too_many_arguments,
         reason = "one internal call site; the accumulators are the pass's own outputs"
@@ -862,72 +881,103 @@ impl ConcurrentRemoteDatabase {
         rejected: &mut u64,
         blocked: &mut BTreeSet<(u32, u64)>,
     ) -> Result<u64, LocalDbError> {
-        let (view, latch) = self.write_core().table.relocation_view(keyspace, cell, q)?;
+        let view = self.write_core().table.relocation_view(keyspace, cell, q)?;
         let locations = self.write_core().table.locations();
-        // A target stream with no location row cannot hold any indexed
-        // position, so it matches nothing and is skipped.
-        let resolved_targets: Vec<(u32, u64)> = targets
-            .iter()
-            .filter_map(|&(partition, generation, end)| {
-                locations
-                    .location_id(partition, generation)
-                    .map(|id| (id, end))
-            })
-            .collect();
+        let resolved_targets = RelocationTargets::resolve(locations, targets);
         let mut chunk: Vec<RelocatedValue> = Vec::new();
-        let mut expected: Vec<(Bytes, VersionPosition)> = Vec::new();
+        let mut expected: Vec<(Bytes, VersionPosition, u32)> = Vec::new();
         let mut bytes = 0usize;
         let mut copied = 0u64;
-        for (reduced_key, position) in view.iter() {
+        // Below its own stream's target only: offsets of other streams are
+        // never comparable.
+        let mut survivors = view
+            .iter()
+            .filter(|(_, position)| resolved_targets.below(position));
+        let mut page: Vec<(Bytes, VersionPosition)> = Vec::new();
+        loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(cancelled());
             }
-            // Below its own stream's target only: offsets of other streams are
-            // never comparable.
-            if !below_target(&position, &resolved_targets) {
-                continue;
+            let mut page_bytes = 0usize;
+            for row in survivors.by_ref() {
+                page_bytes = page_bytes.saturating_add(row.1.len() as usize);
+                page.push(row);
+                if page.len() == MAX_PAGE_RECORDS || page_bytes >= limit {
+                    break;
+                }
             }
-            // A survivor whose bytes do not verify against the indexed CRC is
-            // not copied: the entry keeps its old position, the rejection is
-            // counted, and its stream's start will not advance this pass.
-            let value = match self
-                .value_reader()
-                .read_indexed(descriptor, &reduced_key, position)
-            {
-                Ok(Some((key, value))) => Some((key, value)),
-                Ok(None) => None,
+            if page.is_empty() {
+                break;
+            }
+            // One read per owner for the page. A failed page is read again
+            // row by row, so only a failing row is rejected.
+            let members: Vec<_> = match self.value_reader().read_source_records(keyspace, &page) {
+                Ok(members) => members.into_iter().map(Ok).collect(),
                 Err(_) => {
-                    *rejected += 1;
-                    let entry = locations.resolve(position.location_id()).ok_or_else(|| {
-                        LocalDbError::new(format!(
-                            "relocation position names location {} outside the table",
-                            position.location_id()
-                        ))
-                    })?;
-                    blocked.insert((entry.partition, entry.generation));
-                    continue;
+                    let mut members = Vec::with_capacity(page.len());
+                    for (reduced_key, position) in &page {
+                        // Each read of a hung owner can take a whole deadline,
+                        // and close joins the pass.
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(cancelled());
+                        }
+                        members.push(self.value_reader().read_source_record(
+                            descriptor,
+                            reduced_key,
+                            *position,
+                        ));
+                    }
+                    members
                 }
             };
-            let Some((key, value)) = value else {
-                // A tombstone has no value to copy. A filtered keyspace never
-                // reaches here; another keyspace keeps the tombstone's entry,
-                // and native copies nothing for it either.
-                continue;
-            };
-            bytes = bytes.saturating_add(value.len());
-            chunk.push((key, value, position.batch()));
-            expected.push((reduced_key, position));
-            if bytes >= limit {
-                copied += self.flush_relocated(
-                    keyspace,
-                    cell,
-                    &mut chunk,
-                    &mut expected,
-                    targets,
-                    rejected,
-                    blocked,
-                )?;
-                bytes = 0;
+            for ((reduced_key, position), member) in page.drain(..).zip(members) {
+                // A survivor whose record does not verify is not copied: the
+                // entry keeps its old position, the rejection is counted, and
+                // its stream's start will not advance this pass.
+                let (member, source_crc) = match member {
+                    Ok(member) => member,
+                    // An entry whose record an earlier pass reclaimed is stale:
+                    // there is nothing to copy, as in native.
+                    Err(error)
+                        if member_read_is_retired(&error)
+                            && self.value_reader().may_be_reclaimed(position) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        *rejected += 1;
+                        let entry = locations.resolve(position.location_id()).ok_or_else(|| {
+                            LocalDbError::new(format!(
+                                "relocation position names location {} outside the table",
+                                position.location_id()
+                            ))
+                        })?;
+                        blocked.insert((entry.partition, entry.generation));
+                        continue;
+                    }
+                };
+                let Some((key, value)) = member else {
+                    // A tombstone has no value to copy. A filtered keyspace
+                    // never reaches here; another keyspace keeps the
+                    // tombstone's entry, and native copies nothing for it
+                    // either.
+                    continue;
+                };
+                bytes = bytes.saturating_add(value.len());
+                chunk.push((key, value, position.batch()));
+                expected.push((reduced_key, position, source_crc));
+                if bytes >= limit {
+                    copied += self.flush_relocated(
+                        keyspace,
+                        cell,
+                        &mut chunk,
+                        &mut expected,
+                        targets,
+                        rejected,
+                        blocked,
+                    )?;
+                    bytes = 0;
+                }
             }
         }
         // A stream that lost a survivor anywhere in this cell keeps no target
@@ -947,7 +997,6 @@ impl ConcurrentRemoteDatabase {
             rejected,
             blocked,
         )?;
-        drop(latch);
         Ok(copied)
     }
 
@@ -963,7 +1012,7 @@ impl ConcurrentRemoteDatabase {
         keyspace: KeySpace,
         cell: &CellId,
         chunk: &mut Vec<RelocatedValue>,
-        expected: &mut Vec<(Bytes, VersionPosition)>,
+        expected: &mut Vec<(Bytes, VersionPosition, u32)>,
         targets: &[(u32, u64, u64)],
         rejected: &mut u64,
         blocked: &mut BTreeSet<(u32, u64)>,
@@ -971,17 +1020,26 @@ impl ConcurrentRemoteDatabase {
         if chunk.is_empty() {
             return Ok(0);
         }
-        let RelocatedCopies {
-            members,
-            last_version,
-        } = self.write_relocated_batch(keyspace, cell, chunk.as_slice())?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.write_core().test_hooks.lock().relocation_damage_copy)
+            && let Some((_, value, _)) = chunk.first_mut()
+        {
+            let mut damaged = value.to_vec();
+            damaged[0] ^= 0xFF;
+            *value = damaged.into();
+        }
+        // A failed write leaves its copies unreferenced, and a write core that
+        // cannot continue has stopped itself: the pass can be retried.
+        let (members, copied_through) = self
+            .write_relocated_batch(keyspace, cell, chunk.as_slice())
+            .map_err(LocalDbError::defer_relocation)?;
         let locations = self.write_core().table.locations();
-        // The invariant: an index entry never names a position that is not
-        // durable-proven. A re-point keeps its entry's old version, so no cut
-        // check on the index covers the copy; on the native tier the copy is
-        // only in the owner's page cache until this returns. On error nothing is
-        // applied: the copies stay unreferenced and the next pass retries.
-        self.write_core().await_copies_durable(last_version)?;
+        // The copy is only in the owner's page cache, and a re-point is only in
+        // memory: any store that captures the re-point waits for the copies
+        // first.
+        self.write_core()
+            .table
+            .raise_relocation_floor(copied_through);
         #[cfg(test)]
         {
             let pause = self
@@ -991,7 +1049,7 @@ impl ConcurrentRemoteDatabase {
                 .relocation_copy_pause
                 .take();
             if let Some((entered, resume)) = pause {
-                let _ = entered.try_send((keyspace, expected.first().map(|(key, _)| key.clone())));
+                let _ = entered.try_send((keyspace, expected.first().map(|(key, ..)| key.clone())));
                 let _ = resume.recv();
             }
         }
@@ -1005,12 +1063,12 @@ impl ConcurrentRemoteDatabase {
         // The reverse stream lookup is once per distinct (partition, generation)
         // in the chunk, not once per member.
         let mut last_stream: Option<(u32, u64, u32)> = None;
-        for ((key, expected_position), member) in expected.drain(..).zip(members) {
-            // The owner's CRC verifies the transfer. It is never stored: a
-            // write that differs from the indexed bytes is rejected, keeps its
-            // old position and withdraws its stream's target, so a later read
-            // can never succeed on corrupted bytes.
-            if member.payload_crc != expected_position.payload_crc() {
+        for ((key, expected_position, source_crc), member) in expected.drain(..).zip(members) {
+            // The copy must carry the record the source read verified, else
+            // damage between that read and the encode of the copy would become
+            // a valid record. A copy that differs is rejected: its entry keeps
+            // the old position and its stream's target is withdrawn.
+            if member.payload_crc != source_crc {
                 *rejected += 1;
                 let entry = locations
                     .resolve(expected_position.location_id())
@@ -1063,9 +1121,12 @@ impl ConcurrentRemoteDatabase {
     }
 
     /// `Q` and the retained streams' scan intervals, frozen together in one
-    /// publication-actor capture.
+    /// publication-actor capture. It returns after every batch published at
+    /// that capture is synced, so each owner serves its pages up to the frozen
+    /// end: an owner adopts written bytes when it syncs them.
     fn freeze_relocation_scan(
         &self,
+        cancel: &AtomicBool,
     ) -> Result<(Option<BatchVersion>, Vec<StreamScan>, bool), LocalDbError> {
         let core = self.write_core();
         let q = core.table.last_processed();
@@ -1120,52 +1181,37 @@ impl ConcurrentRemoteDatabase {
             }
         }
         streams.sort_by_key(|stream| (stream.partition, stream.generation));
+        if let Some(durable) = core.durable_cut.get()
+            && q.is_some()
+        {
+            durable
+                .wait_through(published_next, self.config.timeout, || {
+                    // Relaxed: the canceller sets the flag, then wakes this wait.
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(cancelled());
+                    }
+                    core.ensure_healthy()
+                })
+                // A slow owner only defers the pass, as it defers a store.
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::TimedOut => error.defer_relocation(),
+                    _ => error,
+                })?;
+        }
         Ok((q, streams, any_adopted_start))
     }
 
-    /// One dedicated authenticated session per owner: relocation pages never
-    /// use the owner worker's control lane.
-    fn relocation_clients(&self) -> Result<Vec<Client>, LocalDbError> {
-        let config = &self.write_core().config;
-        let tls_config = config
-            .tls
-            .client_config_with_identity()
-            .map_err(LocalDbError::component)?;
-        config
-            .endpoints
-            .iter()
-            .map(|endpoint| {
-                let mut tls = config.tls.clone();
-                tls.server_name = endpoint.server_name.clone();
-                Client::connect_shared(
-                    &endpoint.address,
-                    &tls,
-                    tls_config.clone(),
-                    config.timeout,
-                    config.partition_config(1, endpoint.partition),
-                    &self.shape,
-                )
-                .map_err(|error| {
-                    LocalDbError::new(format!(
-                        "relocation session to partition {} failed: {error}",
-                        endpoint.partition
-                    ))
-                })
-            })
-            .collect()
-    }
-
     /// Give `cursor` a head batch or mark it ended. Batches above `Q` end
-    /// the stream at their offset. Waits, bounded by the configured timeout,
-    /// while the owner has not adopted the required end.
+    /// the stream at their offset. The owner adopted the required end before
+    /// the scan started (see [`Self::freeze_relocation_scan`]).
     fn fill_cursor(
         &self,
         client: &mut Client,
         cursor: &mut Cursor,
         q: BatchVersion,
+        probe: Option<BatchVersion>,
         cancel: &AtomicBool,
     ) -> Result<(), LocalDbError> {
-        let deadline = Instant::now() + self.config.timeout;
         while cursor.buffer.is_empty() && cursor.upper.is_none() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(cancelled());
@@ -1180,23 +1226,22 @@ impl ConcurrentRemoteDatabase {
                     cursor.scan.generation,
                     from,
                     cursor.scan.required_end,
+                    probe,
                     PAGE_BATCHES,
                 )
                 .map_err(|error| {
-                    LocalDbError::new(format!(
-                        "relocation page of partition {} generation {} failed: {error}",
+                    let what = format!(
+                        "relocation page of partition {} generation {}",
                         cursor.scan.partition, cursor.scan.generation
-                    ))
+                    );
+                    owner_error(what, Some(client), &error)
                 })?;
             cursor.start.get_or_insert(page.start);
             if page.available_end < cursor.scan.required_end {
-                if Instant::now() >= deadline {
-                    return Err(LocalDbError::new(
-                        "relocation scan: owner adoption stays below the published cut",
-                    ));
-                }
-                std::thread::sleep(BEHIND_POLL);
-                continue;
+                return Err(LocalDbError::new(format!(
+                    "relocation scan: partition {} generation {} ends below its synced end",
+                    cursor.scan.partition, cursor.scan.generation
+                )));
             }
             for batch in page.batches {
                 if at_or_above_cut(batch.version, q) {
@@ -1206,25 +1251,80 @@ impl ConcurrentRemoteDatabase {
                 }
                 cursor.buffer.push_back(batch);
             }
-            cursor.next = page.next;
+            // The client reassembles split replies: a page ends at a frame.
+            cursor.next = page.next.map(|next| next.offset);
         }
         Ok(())
     }
 
+    /// The members of the next filtered puts of `keyspace` in scan order,
+    /// `first` and then the batches of `later`, with one page read per owner,
+    /// bounded by the page length and the copy batch bytes. A failed page
+    /// keeps its rows without members, so the caller reads each of them alone
+    /// and does not read the page again.
+    fn read_members(
+        &self,
+        keyspace: KeySpace,
+        first: &[RelocationPut],
+        later: &VecDeque<RelocationBatch>,
+    ) -> VecDeque<(OwnerPosition, Option<(Bytes, Bytes)>)> {
+        let limit = self.relocation_batch_max_bytes();
+        let locations = self.write_core().table.locations();
+        let mut positions = Vec::new();
+        let mut rows = Vec::new();
+        let mut bytes = 0usize;
+        for put in first
+            .iter()
+            .chain(later.iter().flat_map(|batch| &batch.puts))
+        {
+            let descriptor = self.shape.ks(KeySpace(put.keyspace));
+            if descriptor.destroyed() || descriptor.relocation_filter().is_none() {
+                continue;
+            }
+            if KeySpace(put.keyspace) != keyspace
+                || rows.len() == MAX_PAGE_RECORDS
+                || bytes >= limit
+            {
+                break;
+            }
+            let Ok(position) = VersionPosition::from_owner(put.position, locations) else {
+                break;
+            };
+            bytes = bytes.saturating_add(position.len() as usize);
+            positions.push(put.position);
+            rows.push((put.reduced_key.clone(), position));
+        }
+        let members = self
+            .value_reader()
+            .read_many_entries(keyspace, &rows)
+            .unwrap_or_else(|_| vec![None; rows.len()]);
+        positions.into_iter().zip(members).collect()
+    }
+
     /// The member value of one exact position through the native decode
-    /// helper. The scan's `payload_crc` covers the bytes the owner just read,
-    /// so a corrupt frame fails here and never reaches a copy; the copy ladder
-    /// re-points from the index view, whose own CRC is the authority.
+    /// helper, which checks the record's CRC and length, so a corrupt record
+    /// fails here; the copy ladder re-points from the index view.
     fn relocation_member(
         &self,
         descriptor: &crate::key_shape::KeySpaceDesc,
         reduced_key: &[u8],
         position: crate::distributed::types::OwnerPosition,
     ) -> Result<(Bytes, Bytes), LocalDbError> {
-        let position = VersionPosition::from_owner(position, self.write_core().table.locations())?;
+        // Our own scan and location table: a position they cannot express is
+        // a defect, never a deferral.
+        let position = VersionPosition::from_owner(position, self.write_core().table.locations())
+            .map_err(|error| {
+            LocalDbError::with_kind(io::ErrorKind::InvalidData, error.message())
+        })?;
         self.value_reader()
             .read_indexed(descriptor, reduced_key, position)?
-            .ok_or_else(|| LocalDbError::new("relocation member is not a put"))
+            .ok_or_else(|| {
+                // Our own index named it: a defect, never a deferral.
+                LocalDbError::with_kind(
+                    io::ErrorKind::InvalidData,
+                    "relocation member is not a put",
+                )
+            })
     }
 }
 

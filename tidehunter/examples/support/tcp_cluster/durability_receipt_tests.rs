@@ -2,8 +2,6 @@ use super::{
     DurabilityConfig, OwnerReceipt, ReceiptDurability, durability_file, publish_synced,
     read_owner_receipt,
 };
-use tidehunter::distributed::durability::DurabilityTier;
-
 fn scratch(name: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
         "tcp-cluster-{name}-{}-{:?}",
@@ -17,7 +15,7 @@ fn scratch(name: &str) -> std::path::PathBuf {
     path
 }
 
-fn receipt(partition: u32, tier: DurabilityTier) -> OwnerReceipt {
+fn receipt(partition: u32) -> OwnerReceipt {
     OwnerReceipt {
         partition,
         address: "127.0.0.1:9400".to_owned(),
@@ -25,7 +23,7 @@ fn receipt(partition: u32, tier: DurabilityTier) -> OwnerReceipt {
         pid: 1,
         boot_id: "boot".to_owned(),
         started_unix_ns: 5,
-        durability: ReceiptDurability::of(DurabilityConfig::with_tier(tier)),
+        durability: ReceiptDurability::of(DurabilityConfig::default()),
     }
 }
 
@@ -34,7 +32,7 @@ fn owner_receipt_round_trips_and_a_missing_file_fails_closed() {
     let directory = scratch("receipt");
     let receipt_path = durability_file(&directory.join("ready"));
     assert!(read_owner_receipt(&receipt_path).is_err());
-    let written = receipt(2, DurabilityTier::Synchronous);
+    let written = receipt(2);
     publish_synced(&receipt_path, &serde_json::to_vec(&written).unwrap()).unwrap();
     assert_eq!(read_owner_receipt(&receipt_path).unwrap(), written);
     // The temporary name is gone: a reader sees only complete receipts.
@@ -46,21 +44,16 @@ fn owner_receipt_round_trips_and_a_missing_file_fails_closed() {
 fn an_incomplete_receipt_is_never_read_as_the_native_default() {
     let directory = scratch("incomplete");
     let path = durability_file(&directory.join("ready"));
-    let mut value = serde_json::to_value(receipt(0, DurabilityTier::Synchronous)).unwrap();
+    let mut value = serde_json::to_value(receipt(0)).unwrap();
     let cases = [
         serde_json::json!({}),
         {
-            let mut missing_tier = value.clone();
-            missing_tier["durability"] = serde_json::json!({});
-            missing_tier
-        },
-        {
-            let mut missing_age = value.clone();
-            missing_age["durability"]
+            let mut missing_bound = value.clone();
+            missing_bound["durability"]
                 .as_object_mut()
                 .unwrap()
-                .remove("max_unsynced_age_ms");
-            missing_age
+                .remove("max_pending_completions");
+            missing_bound
         },
         {
             let mut missing_identity = value.clone();

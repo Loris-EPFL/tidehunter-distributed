@@ -1,7 +1,7 @@
 use super::*;
 use crate::distributed::codec::{BatchLimits, Mutation};
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::distributed::types::{BatchId, BatchVersion};
+use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
 use minibytes::Bytes;
 use std::sync::{Barrier, mpsc};
@@ -11,10 +11,7 @@ use std::time::{Duration, Instant};
 fn batch() -> CompleteBatch {
     CompleteBatch::new(
         &KeyShape::new_single(8, 1, KeyType::uniform(1)),
-        BatchId {
-            database: [1; 16],
-            operation: [2; 16],
-        },
+        [1; 16],
         BatchVersion {
             epoch: 1,
             sequence: 1,
@@ -53,7 +50,10 @@ fn owner_queue_wake_never_lost() {
                     let (owner_sequence, sequence) =
                         queue.reserve(|| next.fetch_add(1, Ordering::AcqRel));
                     assert_eq!(owner_sequence, sequence);
-                    if queue.ready(owner_sequence, sequence, template.clone(), false) {
+                    if queue
+                        .ready(owner_sequence, sequence, template.clone(), false)
+                        .is_some()
+                    {
                         match wake.try_send(()) {
                             Ok(()) | Err(mpsc::TrySendError::Full(())) => {}
                             Err(mpsc::TrySendError::Disconnected(())) => {
@@ -72,7 +72,7 @@ fn owner_queue_wake_never_lost() {
                     break;
                 }
                 assert!(attempt + 1 < ENTRIES * 2, "queue drain exceeded its bound");
-                if queue.park() {
+                if queue.park(WaitAt::Thread) {
                     pending.recv_timeout(PROGRESS_CAP).unwrap();
                     queue.unpark();
                 }
@@ -89,7 +89,11 @@ fn allocated_head_and_group_budget_block_later_entries() {
     let (second, _) = queue.reserve(|| 2);
     queue.ready(second, 2, batch(), false);
     assert!(queue.take_ready(|_| true).is_none());
-    assert!(queue.park());
+    assert!(queue.park(WaitAt::Io));
+    // The head entry wakes the place the worker published, once.
+    assert_eq!(queue.ready(1, 1, batch(), false), Some(WaitAt::Io));
+    assert_eq!(queue.ready(1, 1, batch(), false), None);
+    assert!(!queue.park(WaitAt::Thread));
 }
 
 #[test]
@@ -150,10 +154,12 @@ fn spin_ready_observes_a_batch_published_while_it_spins() {
             let (owner_sequence, sequence) = queue.reserve(|| 1);
             queue.ready(owner_sequence, sequence, template, false);
         });
-        assert!(
-            queue.spin_ready(Duration::from_secs(5)),
-            "the head became READY inside the spin"
-        );
+        // One call stops at its iteration cap, which a loaded host can use up
+        // before the producer runs, so spin again until it published.
+        let deadline = Instant::now() + PROGRESS_CAP;
+        while !queue.spin_ready(Duration::from_secs(5)) {
+            assert!(Instant::now() < deadline, "the head never became READY");
+        }
     });
     assert!(queue.ready_head(), "the ready head is still there to drain");
 }

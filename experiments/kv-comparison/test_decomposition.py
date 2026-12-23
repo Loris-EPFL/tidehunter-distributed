@@ -231,8 +231,9 @@ class DecompositionTests(unittest.TestCase):
 
     def test_owner_timeline_partial_missing_and_unmatched_records(self):
         timeline = {'owner_records': [
+            # Old evidence records an unmeasured stage as null.
             {'owner': 1, 'envelope_id': 7, 'batch_count': 1,
-             'handler_ns': 1000, 'append_wal_ns': 0},
+             'handler_ns': 1000, 'append_wal_ns': 0, 'append_persist_ns': None},
             {'owner': 2, 'envelope_id': 7, 'batch_count': 1,
              'handler_ns': 999999},
             {'owner': 1, 'envelope_id': 8, 'batch_count': 1,
@@ -263,6 +264,8 @@ class DecompositionTests(unittest.TestCase):
         self.assertEqual(rows['owner_append_wal_ns']['mean_us'], 0)
         self.assertEqual(rows['owner_append_persist_ns']['count'], 0)
         self.assertIsNone(rows['owner_append_persist_ns']['mean_us'])
+        # A stage no record carries gets no row.
+        self.assertNotIn('owner_flusher_queue_ns', rows)
         residual = rows['exchange minus owner handler (wire, both network stacks, TLS, dispatch)']
         self.assertEqual(residual['count'], 1)
         self.assertEqual(residual['mean_us'], (15000 - 10000 - 1000) / 1000)

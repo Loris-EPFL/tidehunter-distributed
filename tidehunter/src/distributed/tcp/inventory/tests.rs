@@ -1,22 +1,44 @@
 use super::*;
+use crate::distributed::storage::live_append::append_frame;
+use crate::distributed::tcp::progress_wait_tests::live_fixture;
 use crate::distributed::tcp::tests::{config, metrics};
+
+/// An inventory with the journal-only live target under `root`.
+fn open_live_inventory(config: &mut NodeConfig, root: &Path) -> Result<NodeInventory, TcpError> {
+    let configfs = live_fixture(config, root);
+    with_live_target_fixture(configfs, || NodeInventory::open(config.clone(), metrics()))
+}
+
+/// Fence through the lifecycle gate the inventory owns, as a live target
+/// requires.
+fn fence(inventory: &mut NodeInventory, epoch: u64) -> Result<NodeStatus, TcpError> {
+    let lifecycle = inventory.lifecycle.clone();
+    let mut slot = lifecycle.lock();
+    NodeInventory::fence(&mut &mut *inventory, &mut slot, epoch, &[], false, |_| {
+        Ok(())
+    })
+}
+
+fn seal(inventory: &mut NodeInventory, epoch: u64) -> Result<(), TcpError> {
+    let lifecycle = inventory.lifecycle.clone();
+    let mut slot = lifecycle.lock();
+    NodeInventory::seal_epoch(&mut &mut *inventory, &mut slot, epoch, |_| Ok(()))
+}
 
 #[cfg(all(target_os = "linux", feature = "test-utils"))]
 #[test]
 fn benchmark_eviction_includes_sealed_source_epochs() {
     let temporary = tempdir::TempDir::new("node-evict-retained").unwrap();
-    let config = config(&temporary.path().join("node"));
-    let mut inventory = NodeInventory::open(config.clone(), metrics()).unwrap();
-    inventory.fence_to(1).unwrap();
+    let mut config = config(&temporary.path().join("node"));
+    let mut inventory = open_live_inventory(&mut config, temporary.path()).unwrap();
+    fence(&mut inventory, 1).unwrap();
     let batch = crate::distributed::tcp::tests::batch(&config, 1, 0);
     let source = inventory.active(1).unwrap();
-    let receipt = source
-        .append_complete_batch(RequestAuthority { epoch: 1 }, &batch)
-        .unwrap();
+    let receipt = append_frame(&source, RequestAuthority { epoch: 1 }, vec![batch]).unwrap()[0];
     source.persist_through(receipt).unwrap();
     drop(source);
-    inventory.seal(1).unwrap();
-    inventory.fence_to(2).unwrap();
+    seal(&mut inventory, 1).unwrap();
+    fence(&mut inventory, 2).unwrap();
     let source_bytes = inventory.logs[&1]
         .read_evidence_for_benchmark(false)
         .unwrap()
@@ -171,6 +193,52 @@ fn interrupted_preparing_epoch_is_retained_and_never_activated() {
     assert!(inventory.fence_to(2).is_err());
     inventory.fence_to(3).unwrap();
     assert!(epoch_path(&config.root, 2).is_dir());
+}
+
+#[test]
+fn a_restarted_owner_serves_an_unsealed_epoch_only_after_a_fence() {
+    let temporary = tempdir::TempDir::new("node-deferred-scan").unwrap();
+    let mut config = config(&temporary.path().join("node"));
+    let mut inventory = open_live_inventory(&mut config, temporary.path()).unwrap();
+    fence(&mut inventory, 1).unwrap();
+    let batch = crate::distributed::tcp::tests::batch(&config, 1, 0);
+    let source = inventory.active(1).unwrap();
+    let receipt = append_frame(&source, RequestAuthority { epoch: 1 }, vec![batch]).unwrap()[0];
+    source.persist_through(receipt).unwrap();
+    drop(source);
+    drop(inventory);
+
+    let mut inventory = open_live_inventory(&mut config, temporary.path()).unwrap();
+    assert_eq!(inventory.status().unwrap().active_epoch, None);
+    assert!(inventory.active(1).is_err(), "not scanned yet");
+    assert!(seal(&mut inventory, 1).is_err(), "not scanned yet");
+    assert!(fence(&mut inventory, 1).is_err(), "not an idempotent fence");
+
+    // A coordinator that saw more synced than the stream holds gets no SEAL.
+    let lost = ScanStart {
+        replay_from: 0,
+        synced_end: 1 << 30,
+    };
+    let lifecycle = inventory.lifecycle.clone();
+    let refused = NodeInventory::fence(
+        &mut &mut inventory,
+        &mut lifecycle.lock(),
+        2,
+        &[(1, lost)],
+        false,
+        |_| Ok(()),
+    );
+    assert!(refused.is_err());
+    assert!(inventory.active(1).is_err());
+    // A refused live recovery fence leaves the owner unhealthy until restart.
+    assert!(fence(&mut inventory, 2).is_err());
+    // The live target stays locked until its lifecycle handle drops too.
+    drop(lifecycle);
+    drop(inventory);
+
+    let mut inventory = open_live_inventory(&mut config, temporary.path()).unwrap();
+    fence(&mut inventory, 2).unwrap();
+    assert!(inventory.logs[&1].read_batch(receipt).is_ok());
 }
 
 #[test]

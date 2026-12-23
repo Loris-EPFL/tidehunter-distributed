@@ -42,7 +42,6 @@
 #   SEAL_CONTAINER_HOME  existing container HOME cache, reused and never deleted
 #   SEAL_MIN_FREE_BYTES  free-space floor (default 100000000000)
 #   SEAL_KEEP_INTERMEDIATES=1  keep build/, snapshot/ and the worktree
-#   SEAL_DROP_FABRIC=1   remove fabric/ (fetch_seal.py then cannot rerun the gate)
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -224,19 +223,14 @@ if (( AFTER_BUILD_BYTES < MIN_FREE_BYTES )); then
 fi
 
 # 3b. Full-profile gate in the guest-ABI container.
-if [[ -f $OUT/fabric/lib/libfabric.so.1 ]]; then
-    docker run --rm --user 0:0 \
-        --memory 10g --memory-swap 10g \
-        --mount "type=bind,src=$OUT,dst=$OUT" \
-        --mount "type=bind,src=$SEAL_ROOT,dst=$SEAL_ROOT,readonly" \
-        --workdir "$OUT" --env PYTHONDONTWRITEBYTECODE=1 \
-        "$BUILD_IMAGE" bash "$SEAL_ROOT/full_gate.sh" \
-        "$OUT/package" "$OUT/fabric" "$OUT/full-profile-gate.json" \
-        "$OUT/full-profile-ldd.txt" 2>&1 | tee -a "$LOG"
-else
-    echo "full-profile gate cannot run: $OUT/fabric/lib/libfabric.so.1 is missing" | tee -a "$LOG" >&2
-    exit 1
-fi
+docker run --rm --user 0:0 \
+    --memory 10g --memory-swap 10g \
+    --mount "type=bind,src=$OUT,dst=$OUT" \
+    --mount "type=bind,src=$SEAL_ROOT,dst=$SEAL_ROOT,readonly" \
+    --workdir "$OUT" --env PYTHONDONTWRITEBYTECODE=1 \
+    "$BUILD_IMAGE" bash "$SEAL_ROOT/full_gate.sh" \
+    "$OUT/package" "$OUT/full-profile-gate.json" \
+    "$OUT/full-profile-ldd.txt" 2>&1 | tee -a "$LOG"
 python3 - "$OUT" <<'PYGATE'
 import json
 import sys
@@ -469,7 +463,7 @@ document = {
         'base_image': 'projects/mysten-research/global/images/bench-img-3012611b9ce24218-image',
         'base_image_id': '1937849582956621267',
         'build_guest_required': False,
-        'reason': ('KV-only cells need the admitted guest kernel, libfabric 2.6.0 and the '
+        'reason': ('KV-only cells need the admitted guest kernel and the '
                    'guest worker already in this image; run() mints a fresh pair image '
                    'receipt for the new package at launch. No Sui fixture or guest bundle is used.'),
     },
@@ -504,8 +498,8 @@ print(json.dumps(summary, indent=2, sort_keys=True))
 PY
 
 # 6. Drop build intermediates. The sealed package, receipts, dry runs, manifest,
-#    same-build qualification evidence, preparation wheels and the fabric prefix
-#    stay, because fetch_seal.py reruns the full-profile gate from them.
+#    same-build qualification evidence and preparation wheels stay, because
+#    fetch_seal.py reruns the full-profile gate from them.
 cd /
 if [[ ${SEAL_KEEP_INTERMEDIATES:-0} != 1 ]]; then
     rm -rf "$OUT/build" "$OUT/snapshot" "$OUT/fdb-client" \
@@ -522,10 +516,6 @@ if [[ ${SEAL_KEEP_INTERMEDIATES:-0} != 1 ]]; then
         rm -rf "$STATE"
     fi
 fi
-if [[ ${SEAL_DROP_FABRIC:-0} == 1 ]]; then
-    rm -rf "$OUT/fabric"
-fi
-
 AFTER_BYTES=$(free_bytes)
 echo "disk_after_bytes=$AFTER_BYTES" | tee -a "$LOG"
 echo "seal_complete out=$OUT" | tee -a "$LOG"

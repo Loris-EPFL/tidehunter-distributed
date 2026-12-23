@@ -1119,7 +1119,7 @@ def run(args):
 
 
 def qualify(args):
-    """Run the single-owner native and synchronous WAL-replay proofs."""
+    """Run the single-owner WAL-replay proof with its write and read controller loss."""
     sys.path.insert(0, str(ROOT / "experiments/kv-comparison"))
     from local_dry_run_targets import _kernel_live_worker
 
@@ -1143,7 +1143,7 @@ def qualify(args):
                 output, args.binary, "tcp", seconds, time.time() + seconds,
                 owner_wal_file_bytes=8 * 1024**2, controller_loss=True)
         except BaseException:
-            # Capture while the buffer still holds the failing tier's events,
+            # Capture while the buffer still holds the failing run's events,
             # then let the proof's own exception carry the verdict.
             trace.disarm()
             trace.capture_failure(root / "failure-trace")
@@ -1155,14 +1155,24 @@ def qualify(args):
         if supervisor.error is not None:
             raise RuntimeError(f"controller-loss supervision failed: {supervisor.error!r}")
         if not supervisor.records or not all(row["injected"] for row in supervisor.records):
-            raise RuntimeError("controller-loss injection was not confirmed for every tier")
+            raise RuntimeError("controller-loss injection was not confirmed")
         qualifications = sorted(output.rglob("qualification.json"))
         for proof_path in qualifications:
-            tier_proof = json.loads(proof_path.read_text())
-            loss = tier_proof.get("controller_loss") or {}
-            if (tier_proof.get("checks", {}).get("w1_controller_loss") is not True
-                    or loss.get("resumed", {}).get("sysfs_inode") in (None, loss.get("deleted", {}).get("sysfs_inode"))):
-                raise RuntimeError(f"controller-loss resume unproven in {proof_path}")
+            qualification = json.loads(proof_path.read_text())
+            loss = qualification.get("controller_loss") or {}
+            # A lost write controller stops the database; a reopen serves every
+            # confirmed write.
+            stop = loss.get("fail_stop") or {}
+            reopened = loss.get("reopened") or {}
+            if (qualification.get("checks", {}).get("w1_controller_loss") is not True
+                    or "reopen required" not in stop.get("cause", "")
+                    or stop.get("resume_refused", 0) < 1
+                    or stop.get("writes_before_stop", 0) < 1
+                    or stop.get("unknown_writes", 0) < 1
+                    or stop.get("writes_acknowledged_after_stop") != 0
+                    or reopened.get("confirmed_keys", 0) < 1
+                    or reopened.get("sysfs_inode") in (None, loss.get("deleted", {}).get("sysfs_inode"))):
+                raise RuntimeError(f"controller-loss fail-stop unproven in {proof_path}")
             read = loss.get("read") or {}
             read_deleted = read.get("deleted") or {}
             read_resumed = read.get("resumed") or {}
@@ -1186,13 +1196,13 @@ def qualify(args):
             for message in ("read authority is poisoned", "write core requires recovery"):
                 if message in text:
                     raise RuntimeError(f"{message!r} recorded in {evidence_path}")
-        proofs_complete = len(qualifications) == 2
+        proofs_complete = len(qualifications) == 1
         after = inventory()
         dump(output / "after.json", after)
         result = {"complete": proof["complete"], "fixture_removed": proof["fixture_removed"],
                   "inventory_restored": before == after, "evidence": str(evidence.relative_to(root)),
                   "controller_loss": {"injections": len(supervisor.records),
-                                      "tiers": len(qualifications)},
+                                      "proofs": len(qualifications)},
                   "elapsed_seconds": round(time.monotonic() - started, 3),
                   "nvmet_trace": "armed" if trace.root is not None else "unavailable"}
         dump(root / "summary.json", {"wal_replay": result})

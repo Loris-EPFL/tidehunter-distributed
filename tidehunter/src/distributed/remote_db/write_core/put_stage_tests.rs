@@ -5,10 +5,11 @@
 //! so every assertion is an exact count, never a timing.
 
 use super::core::WriteCore;
+use super::write::owner_pin::on_owner;
 use crate::distributed::codec::Mutation;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounts;
+use crate::distributed::remote_db::RemoteDatabase;
 use crate::distributed::remote_db::pipeline_tests::Fixture;
-use crate::distributed::remote_db::{FramePacking, RemoteDatabase};
 use crate::key_shape::KeySpace;
 use std::sync::{Arc, Barrier};
 
@@ -57,14 +58,6 @@ fn delta(before: [(u64, u64); 5], after: [(u64, u64); 5]) -> [(u64, u64); 5] {
     })
 }
 
-/// These tests pin the block-layout put stage accounting. Native frames default
-/// to packed pages, whose submissions are covered by the packed tests.
-fn fixture() -> Fixture {
-    let mut fixture = Fixture::new();
-    fixture.config.frame_packing = Some(FramePacking::Off);
-    fixture
-}
-
 fn put(key: u32, value: u8) -> Mutation {
     Mutation::Put {
         keyspace: KeySpace(0),
@@ -73,12 +66,8 @@ fn put(key: u32, value: u8) -> Mutation {
     }
 }
 
-fn write_once(db: &RemoteDatabase, fixture: &Fixture, key: u32) {
-    db.write_batch(
-        fixture.operation(0, u64::from(key)),
-        vec![put(key, key as u8)],
-    )
-    .unwrap();
+fn write_once(db: &RemoteDatabase, key: u32) {
+    on_owner(0, || db.write_batch(vec![put(key, key as u8)])).unwrap();
 }
 
 /// A sampled put splits into the caller's admission and ack and the owner
@@ -86,12 +75,12 @@ fn write_once(db: &RemoteDatabase, fixture: &Fixture, key: u32) {
 /// non-zero.
 #[test]
 fn a_sampled_put_records_each_stage_once() {
-    let mut fixture = fixture();
+    let mut fixture = Fixture::new();
     // Arming the write profile arms the leased put stage budget at open.
     fixture.config.write_profile_limit = 4;
     let db = fixture.open();
     let before = stages(&counts(&db.core));
-    write_once(&db, &fixture, 1);
+    write_once(&db, 1);
     let recorded = delta(before, stages(&counts(&db.core)));
     for (index, name) in STAGES.iter().enumerate() {
         assert_eq!(
@@ -110,14 +99,14 @@ fn a_sampled_put_records_each_stage_once() {
 /// per stage check and records nothing.
 #[test]
 fn a_disarmed_budget_records_no_stage() {
-    let fixture = fixture();
+    let fixture = Fixture::new();
     assert_eq!(
         fixture.config.write_profile_limit, 0,
         "the fixture opens with the stage budget disarmed"
     );
     let db = fixture.open();
     let before = stages(&counts(&db.core));
-    write_once(&db, &fixture, 1);
+    write_once(&db, 1);
     assert_eq!(
         stages(&counts(&db.core)),
         before,
@@ -130,12 +119,12 @@ fn a_disarmed_budget_records_no_stage() {
 /// record no stage even though they are written.
 #[test]
 fn a_spent_budget_stops_sampling() {
-    let mut fixture = fixture();
+    let mut fixture = Fixture::new();
     fixture.config.write_profile_limit = 1;
     let db = fixture.open();
     let before = stages(&counts(&db.core));
     for key in 1..=3u32 {
-        write_once(&db, &fixture, key);
+        write_once(&db, key);
     }
     let recorded = delta(before, stages(&counts(&db.core)));
     for (index, name) in STAGES.iter().enumerate() {
@@ -153,23 +142,18 @@ fn a_spent_budget_stops_sampling() {
 #[test]
 fn a_concurrent_budget_of_one_samples_exactly_one_put() {
     const WRITERS: u32 = 4;
-    let mut fixture = fixture();
+    let mut fixture = Fixture::new();
     fixture.config.write_profile_limit = 1;
     let db = Arc::new(fixture.open());
     let before = stages(&counts(&db.core));
-    let operations = (0..WRITERS)
-        .map(|writer| fixture.operation(0, u64::from(writer) + 10))
-        .collect::<Vec<_>>();
     let barrier = Arc::new(Barrier::new(WRITERS as usize));
     let writers = (0..WRITERS)
         .map(|writer| {
             let db = Arc::clone(&db);
             let barrier = Arc::clone(&barrier);
-            let operation = operations[writer as usize];
             std::thread::spawn(move || {
                 barrier.wait();
-                db.write_batch(operation, vec![put(writer, writer as u8)])
-                    .unwrap();
+                on_owner(0, || db.write_batch(vec![put(writer, writer as u8)])).unwrap();
             })
         })
         .collect::<Vec<_>>();
@@ -194,14 +178,14 @@ fn a_concurrent_budget_of_one_samples_exactly_one_put() {
 /// spent, so a later case cannot pay for a stage it does not report.
 #[test]
 fn finishing_the_write_profile_disarms_the_stage_timers() {
-    let fixture = fixture();
+    let fixture = Fixture::new();
     let db = fixture.open();
     db.arm_write_profile(4).unwrap();
     let before = stages(&counts(&db.core));
-    write_once(&db, &fixture, 1);
+    write_once(&db, 1);
     db.finish_write_profile().unwrap();
     let sampled = delta(before, stages(&counts(&db.core)));
-    write_once(&db, &fixture, 2);
+    write_once(&db, 2);
     let recorded = delta(before, stages(&counts(&db.core)));
     assert_eq!(
         sampled, recorded,

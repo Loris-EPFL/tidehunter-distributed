@@ -251,11 +251,6 @@ STAGE1_CASES = [
                                'tip watermark and commit nothing']),
     _fault_row('coordinator crash', 'S1-2', 32),
     _fault_row('owner process crash', 'S1-3', 16),
-    _manual_row('W1 resume after controller loss', 'S1-4', 30,
-                points=3, driver='manual_sui.py --controller-loss',
-                note=('three points x two tiers, less S1-4-during-flush-native: native '
-                      'forces durable_at_completion, so that point is refused at parse and '
-                      'is not applicable')),
     _fault_row('leases and fencing', 'S1-5', 30,
                note='also the plan M8 view; M8 is this S1-5S fence set, never a rerun'),
     _fault_row('retirement and relocation', 'S1-6', 16),
@@ -289,40 +284,34 @@ def _m6_row():
 
 
 STAGE2_CASES = [
-    dict(id='M1', case='real Sui replay baseline, catch-up and paced', cells=7,
+    dict(id='M1', case='real Sui replay baseline, catch-up and paced', cells=6,
          driver='manual_sui.py -- --driver-concurrency N [--pacing-ms 245]',
-         driver_concurrency=[1, 2, 4, 8, 16], tiers=['native', 'synchronous'],
+         driver_concurrency=[1, 2, 4, 8, 16], tiers=['native'],
          est_minutes=58),
-    dict(id='M2', case='value cache', cells=4, driver='manual_sui.py',
-         arms=['1000 native', '128 native', '0 native', '1000 synchronous'],
+    dict(id='M2', case='value cache', cells=3, driver='manual_sui.py',
+         arms=['1000 native', '128 native', '0 native'],
          driver_concurrency=[4], est_minutes=20),
-    dict(id='M3', case='flush mechanism, forced', cells=2, synthetic=True,
+    dict(id='M3', case='flush mechanism, forced', cells=1, synthetic=True,
          driver='manual_sui.py -- --max-dirty-keys 16 --max-maps 3 --fragment-mib 64',
          forced=dict(max_dirty_keys=16, max_maps=3, fragment_mib=64),
-         tiers=['native', 'synchronous'], est_minutes=10),
-    dict(id='M4', case='blob-cache mechanism, forced', cells=2, synthetic=True,
+         tiers=['native'], est_minutes=10),
+    dict(id='M4', case='blob-cache mechanism, forced', cells=1, synthetic=True,
          driver='manual_sui.py -- --index-blob-cache-mib N --index-blob-cache-min-bytes 0',
          forced=dict(index_blob_cache_min_bytes=0, fragment_mib=64,
                      index_blob_cache_mib=[0, 1024]),
-         tiers=['native', 'synchronous'], est_minutes=10),
+         tiers=['native'], est_minutes=10),
     dict(id='M5', case='coordinator disk use', cells=1, hold_minutes=30,
          driver='manual_sui.py',
          note='one 30 min coordinator hold with disk sampling (M5 hold mode)',
          est_minutes=30),
     _m6_row(),
-    dict(id='M7', case='W1 resume after controller loss', cells=5,
-         points=3, driver='manual_sui.py --controller-loss',
-         tiers=['native', 'synchronous'], driver_concurrency=[4], est_minutes=30,
-         note='as S1-4: during-flush at native is not applicable'),
     dict(id='M8', case='fencing latency', cells=0, cases=4, driver='fault_cells.py',
-         alias_of='S1-5S', alias_stage='stage1', tiers=['native', 'synchronous'],
+         alias_of='S1-5S', alias_stage='stage1', tiers=['native'],
          est_minutes=0,
-         note='the plan view of stage-1 S1-5S; the eight fence runs are recorded once, '
+         note='the plan view of stage-1 S1-5S; the fence runs are recorded once, '
               'under stage 1, never rerun in stage 2'),
     dict(_mechanism_row('M9', 'retirement and relocation, forced', 16),
          forced=dict(fragment_mib=64), driver_concurrency=[4]),
-    dict(_mechanism_row('M13', '132 KB-batch Synchronous threshold', 5),
-         driver_concurrency=[4]),
 ]
 
 STAGE3_CASES = dict(

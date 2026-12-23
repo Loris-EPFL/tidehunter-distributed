@@ -197,10 +197,7 @@ pub(super) fn reservation(
                 .collect::<BackendResult<Vec<_>>>()?;
             let batch = CompleteBatch::new(
                 &shape,
-                BatchId {
-                    database: [0; 16],
-                    operation: [0; 16],
-                },
+                [0; 16],
                 BatchVersion {
                     epoch: 1,
                     sequence: 0,

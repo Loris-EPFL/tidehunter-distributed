@@ -1,10 +1,10 @@
 //! Isolated codec CPU probe: no WAL, network, persistence, or cloud resources.
 //! Reports whole codec calls and per-record normalization; integrity timings
-//! exercise the production v3 CRC implementation without a duplicate probe hash.
+//! exercise the production record CRC without a duplicate probe hash.
 use minibytes::Bytes;
 use std::hint::black_box;
 use std::time::Instant;
-use tidehunter::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
+use tidehunter::distributed::codec::{BatchLimits, CompleteBatch, Mutation, Stream};
 use tidehunter::distributed::types::{BatchId, BatchVersion, PhysicalValueAddress};
 use tidehunter::key_shape::{KeyShape, KeyType};
 
@@ -37,15 +37,17 @@ fn main() {
         max_operations: 128,
         max_encoded_bytes: 2 * 1024 * 1024,
     };
-    let id = BatchId {
-        database: [1; 16],
-        operation: [2; 16],
-    };
     let version = BatchVersion {
         epoch: 3,
         sequence: 4,
     };
-    eprintln!("member_integrity=canonical_crc32_v3");
+    let id = BatchId::of_version([1; 16], version);
+    let stream = Stream {
+        database: id.database,
+        partition: 0,
+        epoch: version.epoch,
+    };
+    eprintln!("member_integrity=record_crc32");
     println!("stage,value_bytes,batch_ops,round,iterations,total_ns,ns_per_call,ns_per_record");
     for value_bytes in [1024usize, 8192] {
         for operations in [1usize, 32] {
@@ -56,12 +58,13 @@ fn main() {
                     value: vec![n as u8; value_bytes].into(),
                 })
                 .collect();
-            let batch = CompleteBatch::new(&shape, id, version, mutations.clone(), limits).unwrap();
+            let batch = CompleteBatch::new(&shape, id.database, version, mutations.clone(), limits)
+                .unwrap();
             let address = PhysicalValueAddress {
                 partition: 0,
                 segment_generation: 3,
                 offset: 4096,
-                len: batch.encoded().len() as u32 + 8,
+                len: batch.encoded().len() as u32,
             };
             let refs: Vec<_> = (0..operations)
                 .map(|n| batch.record_reference(address, n).unwrap())
@@ -94,7 +97,7 @@ fn main() {
                         black_box(
                             CompleteBatch::new(
                                 black_box(&shape),
-                                id,
+                                id.database,
                                 version,
                                 black_box(mutations.clone()),
                                 limits,
@@ -113,6 +116,7 @@ fn main() {
                         black_box(
                             CompleteBatch::decode_owned(
                                 black_box(&shape),
+                                black_box(&stream),
                                 black_box(batch.encoded().to_vec()),
                                 limits,
                             )

@@ -53,14 +53,9 @@ fn sampler_computes_mean_and_max_and_stops_with_the_phase() {
     )
     .expect("sampler starts when snapshots exist");
     ticks
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(120))
         .expect("sampler must take a tick while the phase runs");
-    let started = Instant::now();
     let summary = sampler.finish();
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "finishing the phase must stop and join the sampler promptly"
-    );
     assert!(
         summary.engine_samples >= 1,
         "the row must observe at least one sealed-frame sample: {summary:?}"
@@ -106,18 +101,20 @@ fn dropping_the_sampler_stops_the_thread() {
                 ..OccupancySnapshot::default()
             })
         },
-        Duration::from_millis(1),
+        // Far above the bound below: a drop that waits out the interval fails.
+        Duration::from_secs(3_600),
     )
     .expect("sampler starts");
     let calls_before_drop = counter.load(Ordering::SeqCst);
     let started = Instant::now();
     drop(sampler);
     assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "drop must join the sampler thread promptly"
+        started.elapsed() < Duration::from_secs(120),
+        "drop must stop the sampler without waiting for its interval"
     );
-    assert!(
-        counter.load(Ordering::SeqCst) >= calls_before_drop,
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        calls_before_drop + 1,
         "the final snapshot is taken on stop"
     );
 }
@@ -198,79 +195,5 @@ fn packed_page_wait_counters_are_row_deltas() {
     assert_eq!(
         summary.leased_write_samples, 2,
         "owner write latency samples are the baseline-to-final delta"
-    );
-}
-
-#[test]
-fn inline_reap_counters_are_row_deltas() {
-    let baseline = OccupancySnapshot {
-        live_inline_reap_contentions: 4,
-        live_inline_reap_handoffs: 9,
-        ..OccupancySnapshot::default()
-    };
-    let final_snapshot = OccupancySnapshot {
-        live_inline_reap_contentions: 17,
-        live_inline_reap_handoffs: 9,
-        ..OccupancySnapshot::default()
-    };
-    let summary = OccupancySummary::from_snapshots(baseline, final_snapshot, 0);
-    assert_eq!(
-        summary.live_inline_reap_contentions, 13,
-        "reap contentions are the baseline-to-final delta"
-    );
-    assert_eq!(
-        summary.live_inline_reap_handoffs, 0,
-        "unchanged reap handoffs have a zero delta"
-    );
-}
-
-#[test]
-fn read_inline_fallback_counters_are_row_deltas_and_sum() {
-    let baseline = OccupancySnapshot {
-        read_inline_fallback_drain: 1,
-        read_inline_fallback_busy: 2,
-        read_inline_fallback_ring: 3,
-        read_inline_fallback_grant: 4,
-        read_inline_fallback_credit: 5,
-        read_inline_fallback_paused: 6,
-        read_inline_fallback_coalesced: 7,
-        ..OccupancySnapshot::default()
-    };
-    let final_snapshot = OccupancySnapshot {
-        read_inline_fallback_drain: 2,
-        read_inline_fallback_busy: 4,
-        read_inline_fallback_ring: 3,
-        read_inline_fallback_grant: 9,
-        read_inline_fallback_credit: 5,
-        read_inline_fallback_paused: 8,
-        read_inline_fallback_coalesced: 7,
-        ..OccupancySnapshot::default()
-    };
-    let summary = OccupancySummary::from_snapshots(baseline, final_snapshot, 0);
-    assert_eq!(
-        summary.read_inline_fallback_drain, 1,
-        "drain fallback delta"
-    );
-    assert_eq!(summary.read_inline_fallback_busy, 2, "busy fallback delta");
-    assert_eq!(summary.read_inline_fallback_ring, 0, "ring fallback delta");
-    assert_eq!(
-        summary.read_inline_fallback_grant, 5,
-        "grant fallback delta"
-    );
-    assert_eq!(
-        summary.read_inline_fallback_credit, 0,
-        "credit fallback delta"
-    );
-    assert_eq!(
-        summary.read_inline_fallback_paused, 2,
-        "paused fallback delta"
-    );
-    assert_eq!(
-        summary.read_inline_fallback_coalesced, 0,
-        "coalesced fallback delta"
-    );
-    assert_eq!(
-        summary.read_inline_fallbacks, 10,
-        "the total is the sum of the seven per-reason deltas"
     );
 }

@@ -2,7 +2,8 @@ name: Rust Tests
 
 on:
   push:
-    branches: ["main", "feat/nvmeof-only"]
+    # Every merge to the default branch tests the merge commit.
+    branches: [w4/e2a-measurement]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
@@ -24,7 +25,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: "2"
   RUST_BACKTRACE: "1"
-  RUST_TEST_THREADS: "1"
+  # Two cases at a time: the checks.py default on the four-core runner.
+  RUST_TEST_THREADS: "2"
   # Keep panic diagnostics visible if a detached worker aborts libtest.
   RUST_TEST_NOCAPTURE: "1"
 
@@ -104,7 +106,7 @@ jobs:
     name: Mainnet replay
     needs: mainnet-fixture
     runs-on: ubuntu-24.04
-    # Bound cold native compilation, correctness, informational replay and upload.
+    # Bound cold native compilation, correctness and upload.
     timeout-minutes: 15
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/mainnet-replay
@@ -154,21 +156,6 @@ jobs:
           python3 -B .github/scripts/mainnet_replay_ci.py correctness \
             --binary "$CARGO_TARGET_DIR/release/kv-research" \
             --output "$RUNNER_TEMP/mainnet-replay/correctness"
-
-      - name: Informational finite replay (not sustained/30 s, not decision data)
-        continue-on-error: true
-        # 120-second case deadline + 10-second grace; 180-second supervisor also
-        # bounds cold admission/preload. No performance value gates correctness.
-        timeout-minutes: 4
-        # R=512/native_default keeps production table shapes and geometry checks.
-        # Measured admission: 1,702,560,768 B disk (1.586 GiB) and 473,329,664 B
-        # RAM (0.441 GiB), within ~14-GB disk/16-GB RAM runner resources.
-        # Disk model: empirical 2x key/value payload + six open WAL fragments;
-        # not a universal amplification bound. Runtime checks actual free space.
-        run: |
-          python3 -B .github/scripts/mainnet_replay_ci.py benchmark \
-            --binary "$CARGO_TARGET_DIR/release/kv-research" \
-            --output "$RUNNER_TEMP/mainnet-replay/benchmark"
 
       - name: Retain replay summaries and diagnostics
         if: always()
@@ -223,11 +210,12 @@ jobs:
       - name: Build shared kernel TCP proof binary
         timeout-minutes: 10
         run: cargo +1.90 build --locked --offline -p kv-research --bin kv-research
-      - name: Gate single-owner recovery and write+read controller-loss resume in both durability tiers
+      - name: Gate single-owner recovery and read and write controller loss
         # CI uses 8 MiB WAL members with 4 MiB fragments, crossing both boundaries.
-        # Cloud qualification keeps its 1 GiB members. Each tier loses its write
-        # controller and then its read controller; the read cells must resume on
-        # a new controller and must never poison the authority the writer shares.
+        # Cloud qualification keeps its 1 GiB members. The run loses its read
+        # controller, which must resume on a new one without poisoning the
+        # authority the writer shares, and then its write controller, which must
+        # stop the database; a reopen serves every confirmed write.
         timeout-minutes: 7
         run: |
           set -euo pipefail
@@ -336,8 +324,8 @@ jobs:
           {
             echo "### Kernel NVMe/TCP recovery proofs"
             echo "Kernel: $(uname -r)"
-            echo "Single-owner abrupt-crash recovery (gating): both history modes, both tiers."
-            echo "Single-owner controller loss (gating): the active write controller is deleted and the next write must resume through a new controller."
+            echo "Single-owner abrupt-crash recovery (gating)."
+            echo "Single-owner controller loss (gating): a lost read controller resumes; a lost write controller stops the database and a reopen serves every confirmed write."
             if [ -f "$RUNNER_TEMP/kernel-nvme-tcp$KERNEL_TCP_STATE/single-owner/summary.json" ]; then
               echo '```json'
               cat "$RUNNER_TEMP/kernel-nvme-tcp$KERNEL_TCP_STATE/single-owner/summary.json"
@@ -385,14 +373,14 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     # Each profile carries its own cap. The leased profiles split their test
-    # suites into four name shards: the measured longest shard is 19 minutes
-    # against 72 minutes for the whole profile. The old 120-minute wall killed
-    # both jobs with every test passing (runs 45472973711 and 45478909841,
-    # attempt 1).
+    # suites into name shards: the distributed profile into four (the longest
+    # measured 38 minutes against 72 for the whole profile). The old 120-minute
+    # wall killed leased jobs with every test passing (runs 45472973711 and
+    # 45478909841, attempt 1).
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 10
       matrix:
         include:
           - profile: format
@@ -437,36 +425,6 @@ jobs:
             shard: 3
             shards: 4
             timeout: 75
-          - profile: fabric
-            name: Leased OFI Tests shard 0
-            setup: fabric
-            shard: 0
-            shards: 4
-            timeout: 75
-          - profile: fabric
-            name: Leased OFI Tests shard 1
-            setup: fabric
-            shard: 1
-            shards: 4
-            timeout: 75
-          - profile: fabric
-            name: Leased OFI Tests shard 2
-            setup: fabric
-            shard: 2
-            shards: 4
-            timeout: 75
-          - profile: fabric
-            name: Leased OFI Tests shard 3
-            setup: fabric
-            shard: 3
-            shards: 4
-            timeout: 75
-          - profile: software-fabric
-            name: Software OFI Tests
-            setup: fabric
-            shard: 0
-            shards: 1
-            timeout: 20
           - profile: harness
             name: Harness Tests
             shard: 0
@@ -489,10 +447,6 @@ jobs:
           toolchain: "1.90"
           components: rustfmt, clippy
 
-      - name: Select isolated software provider prefix
-        if: matrix.setup == 'fabric'
-        run: echo "TIDEHUNTER_LIBFABRIC_PREFIX=$RUNNER_TEMP/tidehunter-libfabric-2.6.0" >> "$GITHUB_ENV"
-
       - name: Cache Cargo dependencies
         if: matrix.profile != 'harness'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -510,13 +464,6 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-rust-1.90-${{ matrix.profile }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('**/*.rs', '**/Cargo.toml', 'rust-toolchain.toml', '.cargo/**', '.github/scripts/**') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-rust-1.90-${{ matrix.profile }}-${{ hashFiles('Cargo.lock') }}-
-
-      - name: Cache pinned software libfabric
-        if: matrix.setup == 'fabric'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.TIDEHUNTER_LIBFABRIC_PREFIX }}
-          key: ${{ runner.os }}-${{ runner.arch }}-libfabric-2.6.0-${{ hashFiles('.github/scripts/setup.sh') }}
 
       - name: Prepare selected profile
         if: matrix.profile != 'harness'
@@ -548,8 +495,8 @@ jobs:
       # Software providers and deterministic fixtures are correctness checks,
       # not evidence of RDMA hardware activity or network performance.
       - name: Run selected profile
-        # The longest measured shard is 19 minutes and the rest stay under 13;
-        # the cap covers runner contention, not a slow suite.
+        # The longest measured shard is 38 minutes with a cold build cache; the
+        # cap covers runner contention, not a slow suite.
         timeout-minutes: 55
         run: >-
           python3 .github/scripts/checks.py "${{ matrix.profile }}"
@@ -624,7 +571,7 @@ jobs:
           retention-days: 7
 
       - name: Report hardware-only exclusions
-        if: always() && matrix.shard == 0 && (matrix.profile == 'distributed' || matrix.profile == 'fabric')
+        if: always() && matrix.shard == 0 && matrix.profile == 'distributed'
         run: |
           echo "::notice::Kernel NVMe-oF/RDMA campaigns are excluded: they need an owned nvmet target, initiator modules and RDMA hardware."
           echo "Local-file LiveIo and write_model exercise leased I/O; no kernel target is needed." >> "$GITHUB_STEP_SUMMARY"

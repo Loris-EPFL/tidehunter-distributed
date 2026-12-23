@@ -28,6 +28,10 @@ def initiator_report(live_transport, *, release=gcp_manual_compute.KERNEL_RELEAS
         for module in gcp_manual_compute.initiator_modules(live_transport)).encode()
 
 
+IBV_DEVINFO = (b'hca_id:\tirdma0\n\tfw_ver:\t\t\t1.63\n\tmax_mr_size:\t\t\t0x20000000000\n'
+               b'\tmax_qp:\t\t\t\t2044\n\tmax_qp_wr:\t\t\t4063\n\tmax_mr:\t\t\t\t16383\n')
+
+
 def pinned_kernel(host, command, **_):
     """The identity reads and the initiator proof `ready` makes on every host."""
     if command == 'uname -r':
@@ -36,6 +40,8 @@ def pinned_kernel(host, command, **_):
         return 0, gcp_manual_compute.NVMET_SRCVERSION.encode(), b''
     if command == gcp_manual_compute.initiator_script('rdma'):
         return 0, initiator_report('rdma'), b''
+    if command == 'ibv_devinfo -v':
+        return 0, IBV_DEVINFO, b''
     raise AssertionError('unexpected ready command: ' + str(command))
 
 
@@ -1251,7 +1257,8 @@ class OperatorFleetTests(unittest.TestCase):
         remote.shell.side_effect = [
             (0, observed.encode(), b''),
             (0, (srcversion or gcp_manual_compute.NVMET_SRCVERSION).encode(), b''),
-            (0 if initiator_ok else 1, report, b'')]
+            (0 if initiator_ok else 1, report, b''),
+            (0, IBV_DEVINFO, b'')]
         return gcp_manual_compute.kernel_admission(
             remote, prepared, live_transport=live_transport)
 
@@ -1279,12 +1286,14 @@ class OperatorFleetTests(unittest.TestCase):
 
     def test_the_initiator_gate_modprobes_every_module_with_rdma(self):
         remote = mock.Mock()
-        remote.shell.return_value = (0, initiator_report(
-            'rdma', release=gcp_manual_compute.KERNEL_RELEASE), b'')
+        remote.shell.side_effect = [(0, initiator_report(
+            'rdma', release=gcp_manual_compute.KERNEL_RELEASE), b''), (0, IBV_DEVINFO, b'')]
         record = gcp_manual_compute.admit_initiator(
             remote, 'h', live_transport='rdma', release=gcp_manual_compute.KERNEL_RELEASE)
-        script = remote.shell.call_args.args[1]
-        self.assertEqual(remote.shell.call_args.kwargs, {'check': False})
+        self.assertEqual(remote.shell.call_args.args[1], 'ibv_devinfo -v')
+        self.assertEqual(record['rdma_limits'], {'irdma0': {'max_qp': 2044, 'max_mr': 16383}})
+        script = remote.shell.call_args_list[0].args[1]
+        self.assertEqual(remote.shell.call_args_list[0].kwargs, {'check': False})
         self.assertIn('test "$(id -u)" = 0', script)
         self.assertIn(f'test -c {gcp_manual_compute.INITIATOR_DEVICE}', script)
         for module in gcp_manual_compute.INITIATOR_MODULES + \
@@ -1294,6 +1303,17 @@ class OperatorFleetTests(unittest.TestCase):
         self.assertEqual(sorted(record['modules']),
                          sorted(gcp_manual_compute.INITIATOR_MODULES
                                 + gcp_manual_compute.INITIATOR_RDMA_MODULES))
+
+    def test_the_initiator_gate_refuses_a_host_without_card_limits(self):
+        for reply in ((127, b'', b'ibv_devinfo: command not found'),
+                      (0, b'hca_id:\tirdma0\n\tmax_qp:\t\t2044\n', b'')):
+            remote = mock.Mock()
+            remote.shell.side_effect = [(0, initiator_report(
+                'rdma', release=gcp_manual_compute.KERNEL_RELEASE), b''), reply]
+            with self.subTest(reply=reply), self.assertRaisesRegex(ComputeError, 'h: '):
+                gcp_manual_compute.admit_initiator(
+                    remote, 'h', live_transport='rdma',
+                    release=gcp_manual_compute.KERNEL_RELEASE)
 
     def test_the_initiator_gate_refuses_a_missing_fabrics_device(self):
         remote = mock.Mock()

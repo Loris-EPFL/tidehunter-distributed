@@ -3,27 +3,19 @@
 //! These messages are not authorization or durability proofs. The owner must
 //! validate them under the partition lock before allocating any bytes.
 //!
-//! Leased writes acknowledge page-cache completion in the native tier; an owner
-//! kernel or power failure can lose its unsynced suffix. Synchronous leased
-//! writes acknowledge a successful Data/FUA completion on the final WAL inode,
-//! after the lease made its preallocation, name and inventory witness durable.
-//! Neither completion implies that the owner's frontier root has caught up.
-//! Adoption publishes only APPENDED authority and requests no per-frame sync
-//! in either tier. A synchronous owner read beyond the durable prefix syncs the
-//! WAL on demand. Extent close requests the fragment-boundary sync; the live
-//! root is installed there and at explicit barriers (flush, seal, fence,
-//! retirement, shutdown).
-//! Synchronous cold record grants require a covering owner barrier on the pinned
-//! inode; its scoped proof never advances the adopted or durable prefix.
-//! Checkpoint proofs still require the contiguous owner barrier. Recovery scans
-//! the complete valid prefix beyond the root: it cannot
-//! distinguish corruption of acknowledged data there from a torn tail. A live
-//! coordinator must fail stop on a receipt mismatch or adopted-prefix shortfall.
+//! Leased writes acknowledge page-cache completion; an owner kernel or power
+//! failure can lose its unsynced suffix. A completion does not imply that the
+//! owner has synced it. Adoption publishes only APPENDED authority and requests
+//! no per-frame sync. Extent close requests the fragment-boundary sync; flush,
+//! seal, fence, retirement and shutdown sync explicitly. Recovery scans the
+//! complete valid prefix: beyond the stored synced end it cannot distinguish
+//! corruption of acknowledged data from a torn tail. A live coordinator must
+//! fail stop on a receipt mismatch or adopted-prefix shortfall.
 //! Alignment is not a power-fail atomicity guarantee.
 
+use crate::distributed::frame::Stream;
 use crate::distributed::group::{CompleteGroup, GroupError};
-use crate::distributed::storage::AppendedBatch;
-use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest};
+use crate::distributed::types::{BatchId, BatchVersion};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,8 +24,10 @@ use std::sync::Arc;
 /// 1024 files of an epoch, one namespace each.
 pub const FILES_PER_SUBSYSTEM: u64 = 1024;
 
-/// Hard owner-side cap on live epoch pins (`NodeInventory::live_pins`).
-pub(crate) const LIVE_PIN_CAPACITY: usize = 1024;
+/// Hard owner-side cap on live epoch pins (`NodeInventory::live_pins`). A read
+/// pins each WAL file it has attached, so this bounds the files per owner that
+/// stay attached without eviction; a pin costs a few hundred bytes.
+pub(crate) const LIVE_PIN_CAPACITY: usize = 16 * 1024;
 
 /// Pins kept below [`LIVE_PIN_CAPACITY`] for non-lane publication: recovery
 /// replay pages (`ReplayLiveWal`) and other transient coordinator sessions or
@@ -185,7 +179,6 @@ pub fn wal_export_name(
 pub struct LiveBatchSummary {
     pub id: BatchId,
     pub version: BatchVersion,
-    pub digest: PayloadDigest,
     pub encoded_len: u32,
     pub descriptor_count: u32,
 }
@@ -201,8 +194,13 @@ pub struct LiveGroupDescriptor {
 
 impl LiveGroupDescriptor {
     /// Construct metadata and exact bytes together so their CRC cannot diverge.
-    pub fn from_group(group: &CompleteGroup) -> Result<(Self, Vec<u8>), GroupError> {
-        let frame = group.live_frame()?;
+    pub fn from_group(
+        group: &CompleteGroup,
+        stream: &Stream,
+        offset: u64,
+    ) -> Result<(Self, Vec<u8>), GroupError> {
+        let mut frame = vec![0; group.len()];
+        group.encode_into(stream, offset, &mut frame)?;
         let batches = group
             .batches()
             .iter()
@@ -210,7 +208,6 @@ impl LiveGroupDescriptor {
                 Ok(LiveBatchSummary {
                     id: batch.id(),
                     version: batch.version(),
-                    digest: batch.digest(),
                     encoded_len: u32::try_from(batch.encoded().len())
                         .map_err(|_| GroupError::TooLarge)?,
                     descriptor_count: u32::try_from(batch.record_descriptors().len())
@@ -220,7 +217,7 @@ impl LiveGroupDescriptor {
             .collect::<Result<Vec<_>, GroupError>>()?;
         let descriptor = Self {
             frame_len: u32::try_from(frame.len()).map_err(|_| GroupError::TooLarge)?,
-            frame_crc: u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]),
+            frame_crc: crate::distributed::frame::header_crc(&frame),
             batches,
         };
         Ok((descriptor, frame))
@@ -369,27 +366,18 @@ pub struct LiveAdoption {
     pub token: [u8; 16],
     pub adopted_end: u64,
     pub receipt_count: u64,
-    pub receipt_digest: [u8; 32],
+    pub receipt_digest: u32,
     pub closed: bool,
 }
 
-/// Extend the bounded I5 proof in physical receipt order. The fixed-width
-/// fields below are exactly AppendedBatch's little-endian bincode encoding.
-pub fn extend_live_receipt_digest(previous: [u8; 32], receipt: AppendedBatch) -> [u8; 32] {
-    use blake2::{Blake2b, Digest, digest::consts::U32};
-    let mut hash = Blake2b::<U32>::new();
-    hash.update(b"tidehunter-live-extent-receipt-v1");
-    hash.update(previous);
-    hash.update(receipt.id().database);
-    hash.update(receipt.id().operation);
-    hash.update(receipt.version().epoch.to_le_bytes());
-    hash.update(receipt.version().sequence.to_le_bytes());
-    hash.update(receipt.digest().0);
-    hash.update(receipt.address().partition.to_le_bytes());
-    hash.update(receipt.address().segment_generation.to_le_bytes());
-    hash.update(receipt.address().offset.to_le_bytes());
-    hash.update(receipt.address().len.to_le_bytes());
-    hash.finalize().into()
+/// Extend the bounded I5 proof in physical frame order: a running CRC-32 over
+/// each frame's CRC, little-endian. That CRC covers the frame's identity,
+/// offset, headers and record CRCs, so it names every batch and no value byte
+/// is hashed here.
+pub fn extend_live_receipt_digest(previous: u32, frame_crc: u32) -> u32 {
+    let mut chain = crc32fast::Hasher::new_with_initial(previous);
+    chain.update(&frame_crc.to_le_bytes());
+    chain.finalize()
 }
 
 #[cfg(test)]

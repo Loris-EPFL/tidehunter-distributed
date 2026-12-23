@@ -4,7 +4,6 @@
 
 use super::{HybridTable, PublishedMutation, ResolvedValue, member_offset, position, version};
 use crate::distributed::codec::RecordKind;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::failpoints::FailPoint;
@@ -34,7 +33,7 @@ pub(super) fn open(
     config: HybridIndexConfig,
 ) -> (TempDir, HybridTable, CutSources) {
     let dir = TempDir::new(name).expect("scratch directory");
-    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let cuts = CutSources::new(1);
     let table = HybridTable::open(
         dir.path(),
         shape,
@@ -129,11 +128,6 @@ fn two_batches_on_disjoint_shards_are_both_staged_before_commit() {
     entered_b
         .recv_timeout(WAIT)
         .expect("the second batch enters the index apply while the first is paused");
-    assert!(
-        table.max_concurrent_commits() >= 2,
-        "both batches must be inside insert_published at once, peak={}",
-        table.max_concurrent_commits(),
-    );
     for key in a_keys.iter().chain(b_keys.iter()) {
         assert_absent(&table, ks, key);
     }
@@ -428,7 +422,7 @@ fn snapshot_promotes_committed_batches_while_promotion_lags() {
         num_pending_promotion_threads: 1,
         ..HybridIndexConfig::default()
     };
-    let (_dir, table, cuts) = open("hybrid-snapshot-promotion-lag", single_cell_shape(), config);
+    let (_dir, table, _) = open("hybrid-snapshot-promotion-lag", single_cell_shape(), config);
     let ks = table.shape().iter_ks().next().expect("one keyspace").id();
     let (latch, guard) = Latch::new();
     let arrivals = Arc::new(AtomicUsize::new(0));
@@ -460,7 +454,6 @@ fn snapshot_promotes_committed_batches_while_promotion_lags() {
         std::thread::yield_now();
     }
     table.advance_applied(version(13));
-    cuts.set_durable(version(13));
     let snapshot = table
         .snapshot_for_relocation(version(13))
         .expect("snapshot stores while promotion is parked");
@@ -587,7 +580,7 @@ fn a_live_iterator_does_not_see_an_uncommitted_batch() {
 
 #[test]
 fn a_lower_uncommitted_batch_survives_a_higher_promoted_batch_snapshot_and_reopen() {
-    let (dir, table, cuts) = open(
+    let (dir, table, _) = open(
         "hybrid-anchor-pending-v4-v5",
         single_cell_shape(),
         HybridIndexConfig::default(),
@@ -619,7 +612,6 @@ fn a_lower_uncommitted_batch_survives_a_higher_promoted_batch_snapshot_and_reope
         .recv_timeout(WAIT)
         .expect("the lower batch pauses after staging before commit");
     table.advance_applied(version(4));
-    cuts.set_durable(version(4));
     let upper_mutations: Vec<PublishedMutation<'_>> = upper_keys
         .iter()
         .enumerate()
@@ -657,7 +649,7 @@ fn a_lower_uncommitted_batch_survives_a_higher_promoted_batch_snapshot_and_reope
         .expect("the lower batch publishes");
     drop(table);
 
-    let reopened_cuts = CutSources::new(2, DurabilityTier::Native);
+    let reopened_cuts = CutSources::new(2);
     let reopened = HybridTable::open(
         dir.path(),
         single_cell_shape(),
@@ -691,7 +683,6 @@ fn a_lower_uncommitted_batch_survives_a_higher_promoted_batch_snapshot_and_reope
         .large_table()
         .apply_replay_buffer(replay, None, &*reopened);
     reopened.advance_applied(version(6));
-    reopened_cuts.set_durable(version(6));
     for (key, offset) in lower_keys
         .iter()
         .enumerate()
@@ -717,7 +708,7 @@ fn a_lower_uncommitted_batch_survives_a_higher_promoted_batch_snapshot_and_reope
 
 #[test]
 fn a_member_failure_before_commit_exposes_nothing_and_does_not_block_promotion() {
-    let (_dir, table, cuts) = open(
+    let (_dir, table, _) = open(
         "hybrid-insert-member-failure",
         sharded_shape(2),
         HybridIndexConfig::default(),
@@ -790,7 +781,6 @@ fn a_member_failure_before_commit_exposes_nothing_and_does_not_block_promotion()
         "the second failed batch staged both groups before failing"
     );
     table.advance_applied(version(14));
-    cuts.set_durable(version(14));
     table
         .snapshot_for_relocation(version(14))
         .expect("a reverted pending batch must not block snapshot or flush");

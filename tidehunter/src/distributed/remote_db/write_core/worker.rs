@@ -3,6 +3,7 @@
 use super::super::*;
 use super::allocation::ExtentQueue;
 use crate::distributed::hybrid::loader::AllocationView;
+use tidehunter_sync_core::wake::WaitAt;
 
 /// Move every per-batch extent the leased writer allocated since the last call
 /// into this stream's allocation queue, in WAL offset order.
@@ -10,7 +11,7 @@ use crate::distributed::hybrid::loader::AllocationView;
 /// A frame is written contiguously by one worker, so reservation order is
 /// offset order. A frame whose reservation is not yet recorded only makes the
 /// next snapshot's `replay_from` over-wide (its `tail` is the end of the last
-/// recorded extent, which is where the unrecorded frame starts), never narrow;
+/// recorded extent, which is at or below the unrecorded frame), never narrow;
 /// a reservation is what lets the queue drop an extent the snapshot's stored
 /// cut already covers.
 ///
@@ -23,7 +24,13 @@ fn record_lease_reservations(
     accounting: &WorkerAccounting,
 ) {
     client.take_lease_reservations(|version, address| {
-        let end = address.offset.saturating_add(u64::from(address.len));
+        // The next member starts on the frame grid, so the tail rounded up to
+        // it skips no batch. A tail at the raw member end is below the sealed
+        // stream end and off the grid, which replays the whole fragment.
+        let end = address
+            .offset
+            .saturating_add(u64::from(address.len))
+            .next_multiple_of(8);
         queue.reserve(version, address.offset, end);
     });
     accounting.record_allocation_cap_hits(queue.cap_hits());
@@ -91,25 +98,18 @@ impl ClientWorker {
             before_submit,
         } = diagnostics;
         client.trace_controls(Arc::clone(&write_timeline), partition);
-        // Start this owner's bounded copy lanes before the first frame, so the
-        // worker's shutdown joins them by name. They only copy member blocks:
-        // every ordering decision stays on this worker. A database without the
-        // live writer starts no thread, and a direct client starts them on its
-        // first frame.
-        if client.live_nvme_configured() {
-            client.spawn_leased_copy_lanes();
-        }
         let worker_wake = Arc::new(crate::distributed::sys::eventfd()?);
         client.set_worker_wake(std::os::fd::AsRawFd::as_raw_fd(&*worker_wake));
         // The hybrid index needs every owner allocation (position and replay
         // start); recording is opt-in so no other route retains an entry, and the
         // worker drains it after each submission.
         client.enable_lease_reservations();
+        let granted_end = client.granted_end();
         let thread_wake = Arc::clone(&worker_wake);
         let leased_write_window = client.leased_write_window();
         let client = Arc::new(Mutex::new(client));
         let worker_client = Arc::clone(&client);
-        let queue = Arc::new(OwnerQueue::new(policy.max_pending_batches));
+        let queue = Arc::new(OwnerQueue::new(policy.window));
         let (sender, receiver) = OwnerSender::channel(queue_capacity, Arc::clone(&queue), timeout);
         sender.set_worker_wake(Arc::clone(&worker_wake));
         let worker_queue = Arc::clone(&queue);
@@ -145,7 +145,7 @@ impl ClientWorker {
                 let mut controls: VecDeque<OrderedCommand> =
                     VecDeque::with_capacity(queue_capacity);
                 let mut disconnected = false;
-                let mut deferred: Option<(u64, Vec<CompleteBatch>, LeasedMembers)> = None;
+                let mut deferred: Option<(u64, FrameBatches, LeasedMembers)> = None;
                 // First turn a ready stage found no free flight below
                 // `K_target`. Read only when `max_wait_us` is non-zero.
                 let mut seal_wait_since: Option<Instant> = None;
@@ -153,7 +153,7 @@ impl ClientWorker {
                 let prepare_leased_command =
                     |client: &mut Client,
                      command: &WorkerItem,
-                     released: &mut Vec<(u64, Vec<DurableBatch>)>| {
+                     released: &mut Vec<(u64, Receipts)>| {
                         if !client.live_nvme_configured() {
                             return true;
                         }
@@ -174,21 +174,22 @@ impl ClientWorker {
                                     Some(&write_timeline),
                                 )
                             }
-                            WorkerItem::Control(Command::Stats(_))
-                            | WorkerItem::Control(Command::ArmProfile(..))
+                            WorkerItem::Control(Command::ArmProfile(..))
                             | WorkerItem::Control(Command::OwnerTimelineArm(..))
-                            | WorkerItem::Control(Command::DrainTo(..))
                             | WorkerItem::Control(Command::FinishProfile(_)) => {
                                 client.wait_leased_control(released, Some(&write_timeline))
                             }
-                            WorkerItem::Append(..) | WorkerItem::Control(Command::QueueReady) => {
-                                Ok(())
-                            }
+                            // A save's drain needs only the reservations this
+                            // worker recorded at each submission: the frames in
+                            // flight and their adoption need no wait.
+                            WorkerItem::Append(..)
+                            | WorkerItem::Control(Command::QueueReady)
+                            | WorkerItem::Control(Command::DrainTo(..)) => Ok(()),
                         };
                         let result = result.and_then(|()| {
                             release_leased_replies(
                                 released,
-                                client.take_released_members(),
+                                client.drain_released_members(),
                                 &write_timeline,
                             )
                         });
@@ -483,15 +484,20 @@ impl ClientWorker {
                             // plus the members of every frame still in
                             // flight: the caller occupancy the coalescing
                             // bound divides by `p_min`. The bound is
-                            // structural, not a timer.
-                            let unresolved = queued
-                                .iter()
-                                .map(|item| match item {
-                                    WorkerItem::Append(batches, _) => batches.len(),
-                                    WorkerItem::Control(_) => 0,
-                                })
-                                .sum::<usize>()
-                                .saturating_add(client.leased_members_in_flight());
+                            // structural, not a timer. Only the adaptive rule
+                            // reads it, so the default does not walk the
+                            // queue.
+                            let unresolved = match policy.seal.mode {
+                                LeasedSealMode::Adaptive => queued
+                                    .iter()
+                                    .map(|item| match item {
+                                        WorkerItem::Append(batches, _) => batches.len(),
+                                        WorkerItem::Control(_) => 0,
+                                    })
+                                    .sum::<usize>()
+                                    .saturating_add(client.leased_members_in_flight()),
+                                LeasedSealMode::WorkConserving => 0,
+                            };
                             let k_target =
                                 policy.seal.k_target(unresolved, client.leased_seal_limit());
                             // `max_wait_us == 0` keeps the default path free
@@ -526,8 +532,8 @@ impl ClientWorker {
                                 seal_wait_since = None;
                             }
                             if seal_now {
-                                let mut merged = Vec::new();
-                                let mut members: LeasedMembers = Vec::with_capacity(take);
+                                let mut merged = FrameBatches::new();
+                                let mut members = LeasedMembers::with_capacity(take);
                                 for _ in 0..take {
                                     let Some(WorkerItem::Append(batches, reply)) =
                                         queued.pop_front()
@@ -585,8 +591,8 @@ impl ClientWorker {
                                         // The frame's caller handles live in its
                                         // slot from here until the release walk
                                         // exports them with its receipts.
-                                        if let Err((members, error)) =
-                                            client.attach_leased_members(id, members)
+                                        if let Err(error) =
+                                            client.attach_leased_members(id, &mut members)
                                         {
                                             let message = error.to_string();
                                             for (version, _, reply) in members {
@@ -614,7 +620,7 @@ impl ClientWorker {
                                         deferred = Some((epoch, batches, members));
                                     }
                                     Err(error) => {
-                                        deferred = Some((epoch, Vec::new(), members));
+                                        deferred = Some((epoch, FrameBatches::new(), members));
                                         client.record_live_write_error();
                                         let stage = leased_failure_stage(&mut client, "live_group");
                                         record_first_failure(
@@ -634,7 +640,7 @@ impl ClientWorker {
                         // F1a moved in front of it.
                         if let Err(error) = release_leased_replies(
                             &mut released,
-                            client.take_released_members(),
+                            client.drain_released_members(),
                             &write_timeline,
                         ) {
                             record_first_failure(
@@ -704,62 +710,62 @@ impl ClientWorker {
                             && client.leased_flights_in_flight() == 0
                             && !matches!(queued.front(), Some(WorkerItem::Append(..)))
                         {
-                            // The control slot progresses only on this thread. Do
-                            // not park forever on the command channel or spin on
-                            // an adoption: wake within 1 ms to drive its deadline.
+                            // The control slot progresses only on this thread:
+                            // wait for its reply or its deadline on the session
+                            // socket, and for a queue entry, a command or a
+                            // close on the eventfd they signal. The next turn
+                            // takes what woke it. The client stays locked: no
+                            // other exchange can start while the slot is taken.
                             // A guard regression would wait here with a frame in flight.
                             #[cfg(test)]
                             if client.leased_flights_in_flight() != 0 {
                                 client.leased_test_note_flight_adoption_wait();
                             }
-                            if !worker_queue.park() && !queue_credit_blocked {
+                            // With credit blocked a READY entry cannot be taken
+                            // either, so waiting without its wake is correct.
+                            if !worker_queue.park(WaitAt::Io) && !queue_credit_blocked {
                                 continue;
                             }
-                            if deferred.is_some() {
-                                // A ready frame is waiting on this adoption;
-                                // park on the control exchange's reply or a
-                                // worker wake instead of a polling timer.
-                                let waited = client.wait_session_reply_or_wake(worker_wake_fd);
-                                worker_queue.unpark();
-                                if let Err(error) = waited {
-                                    client.record_live_write_error();
-                                    record_first_failure(
-                                        &first_failure,
-                                        Some(partition),
-                                        first_unresolved_leased(&client, None),
-                                        "leased_adoption_wait",
-                                        &error,
-                                    );
-                                    failure.store(true, std::sync::atomic::Ordering::Release);
-                                    break;
-                                }
-                                continue;
-                            }
-                            drop(client);
                             if controls.len() == queue_capacity {
-                                // Receive no more controls while local metadata
-                                // is full, but keep the 1 ms cadence: no reply
-                                // wakes this thread, and this thread alone
-                                // drives and harvests the adoption and its
-                                // deadline.
-                                receiver.park_full_timeout(Duration::from_millis(1));
-                                worker_queue.unpark();
-                                continue;
+                                receiver.note_full_park();
+                            } else if !disconnected
+                                && queued.len() + controls.len() < queue_capacity
+                            {
+                                // A ring progress pass may have consumed the
+                                // signal of a command sent since this turn's
+                                // poll: look at the channel before sleeping.
+                                match receiver.try_recv() {
+                                    Ok(ordered) => {
+                                        if !matches!(ordered.command, Command::QueueReady) {
+                                            controls.push_back(ordered);
+                                        }
+                                        worker_queue.unpark();
+                                        continue;
+                                    }
+                                    Err(mpsc::TryRecvError::Empty) => {}
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        disconnected = true;
+                                        worker_queue.unpark();
+                                        continue;
+                                    }
+                                }
                             }
-                            if disconnected || queued.len() + controls.len() >= queue_capacity {
-                                // Keep the bounded FIFO intact while a command
-                                // waits for the adoption slot, without a CQ spin.
-                                thread::park_timeout(Duration::from_millis(1));
-                                worker_queue.unpark();
-                                continue;
-                            }
-                            match receiver.recv_timeout(Duration::from_millis(1)) {
-                                Ok(ordered) if matches!(ordered.command, Command::QueueReady) => {}
-                                Ok(ordered) => controls.push_back(ordered),
-                                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                                Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
-                            }
+                            // Nothing between the channel check and this wait
+                            // reads the eventfd.
+                            let waited = client.wait_session_reply_or_wake(worker_wake_fd);
                             worker_queue.unpark();
+                            if let Err(error) = waited {
+                                client.record_live_write_error();
+                                record_first_failure(
+                                    &first_failure,
+                                    Some(partition),
+                                    first_unresolved_leased(&client, None),
+                                    "leased_adoption_wait",
+                                    &error,
+                                );
+                                failure.store(true, std::sync::atomic::Ordering::Release);
+                                break;
+                            }
                             continue;
                         }
                     }
@@ -792,39 +798,41 @@ impl ClientWorker {
                             if let Some(counters) = &counters {
                                 counters.record_leased_inbox_spin_skip();
                             }
-                            if !worker_queue.park() {
+                            if !worker_queue.park(WaitAt::Thread) {
                                 continue;
                             }
                             if controls.len() == queue_capacity {
                                 receiver.park_full();
                             } else {
-                                match receiver.recv() {
+                                match receiver.park_recv() {
                                     Ok(ordered)
                                         if matches!(ordered.command, Command::QueueReady) => {}
                                     Ok(ordered) => controls.push_back(ordered),
-                                    Err(_) => disconnected = true,
+                                    Err(mpsc::TryRecvError::Empty) => {}
+                                    Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
                                 }
                             }
                             worker_queue.unpark();
                             continue;
                         }
-                        if !worker_queue.park() {
+                        if !worker_queue.park(WaitAt::Thread) {
                             continue;
                         }
                         drop(client);
                         if controls.len() == queue_capacity {
                             receiver.park_full();
                         } else {
-                            match receiver.recv() {
+                            match receiver.park_recv() {
                                 Ok(ordered) if matches!(ordered.command, Command::QueueReady) => {}
                                 Ok(ordered) => controls.push_back(ordered),
-                                Err(_) => disconnected = true,
+                                Err(mpsc::TryRecvError::Empty) => {}
+                                Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
                             }
                         }
                         worker_queue.unpark();
                         continue;
                     }
-                    if let Some((epoch, batches, members)) = deferred.take() {
+                    if let Some((epoch, batches, mut members)) = deferred.take() {
                         let sampled = members
                             .iter()
                             .any(|(_, _, completion)| completion.sampled());
@@ -849,9 +857,7 @@ impl ClientWorker {
                                     profile_requests += 1;
                                     write_profile.lock().sampled_requests += 1;
                                 }
-                                if let Err((members, error)) =
-                                    client.attach_leased_members(id, members)
-                                {
+                                if let Err(error) = client.attach_leased_members(id, &mut members) {
                                     let message = error.to_string();
                                     for (version, _, reply) in members {
                                         let _ = reply
@@ -874,7 +880,7 @@ impl ClientWorker {
                                 deferred = Some((epoch, batches, members));
                             }
                             Err(error) => {
-                                deferred = Some((epoch, Vec::new(), members));
+                                deferred = Some((epoch, FrameBatches::new(), members));
                                 client.record_live_write_error();
                                 let stage = leased_failure_stage(&mut client, "live_group");
                                 record_first_failure(
@@ -899,7 +905,7 @@ impl ClientWorker {
                             || client.leased_flights_in_flight() >= client.leased_write_window()
                             || !matches!(queued.front(), Some(WorkerItem::Control(_))))
                     {
-                        if !worker_queue.park() && !queue_credit_blocked {
+                        if !worker_queue.park(WaitAt::Io) && !queue_credit_blocked {
                             continue;
                         }
                         let waited = client.wait_leased_flights();
@@ -936,9 +942,6 @@ impl ClientWorker {
                                 WorkerItem::Append(batches, reply) => {
                                     let first = batches[0].version();
                                     let _ = reply.send(Err(LocalDbError::unknown(first, &message)));
-                                }
-                                WorkerItem::Control(Command::Stats(reply)) => {
-                                    let _ = reply.send(Err(LocalDbError::new(&message)));
                                 }
                                 WorkerItem::Control(Command::ArmProfile(_, reply))
                                 | WorkerItem::Control(Command::OwnerTimelineArm(_, reply))
@@ -992,8 +995,7 @@ impl ClientWorker {
                     }
 
                     match queued.front() {
-                        Some(WorkerItem::Control(Command::Stats(_)))
-                        | Some(WorkerItem::Control(Command::OwnerTimelineArm(_, _)))
+                        Some(WorkerItem::Control(Command::OwnerTimelineArm(_, _)))
                         | Some(WorkerItem::Control(Command::Seal(_, _)))
                         | Some(WorkerItem::Control(Command::ArmProfile(_, _)))
                         | Some(WorkerItem::Control(Command::FinishProfile(_)))
@@ -1024,16 +1026,12 @@ impl ClientWorker {
                                     allocations.drain_to(target);
                                     let _ = ack.send(Ok(()));
                                 }
-                                Command::Stats(reply) => {
-                                    let _ =
-                                        reply.send(client.stats().map_err(LocalDbError::component));
-                                }
                                 Command::OwnerTimelineArm(limit, reply) => {
-                                    let _ = reply.send(
-                                        client
-                                            .owner_timeline_arm(limit)
-                                            .map_err(LocalDbError::component),
-                                    );
+                                    let result = client
+                                        .owner_timeline_arm(limit)
+                                        .map(|()| client.leased_tail_arm(limit))
+                                        .map_err(LocalDbError::component);
+                                    let _ = reply.send(result);
                                 }
                                 Command::Seal(epoch, reply) => {
                                     let _ = reply
@@ -1148,11 +1146,6 @@ impl ClientWorker {
                     );
                     completion.failed(partition, &[], LocalDbError::new(message));
                 }
-                // Close the copy lanes after the last frame and join them. A
-                // lane owns at most one member block when its channel closes,
-                // so the join is bounded; a lane parked on the ready channel is
-                // released by the closed receiver.
-                worker_client.lock().shutdown_leased_copy_lanes();
                 // Acquire keeps profile control off a failed authority.
                 if profile_enabled && !failure.load(std::sync::atomic::Ordering::Acquire) {
                     let mut client = worker_client.lock();
@@ -1165,6 +1158,7 @@ impl ClientWorker {
         sender.set_worker(thread.thread().clone());
         Ok(Self {
             client,
+            granted_end,
             sender: Some(Arc::new(sender)),
             worker_wake,
             thread: Mutex::new(Some(thread)),

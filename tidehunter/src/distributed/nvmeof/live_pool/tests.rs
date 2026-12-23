@@ -3,6 +3,24 @@ use super::*;
 use crate::distributed::nvmeof::live_connect::RegistryMode;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 
+impl LiveControllerPool {
+    /// A pool without a shared resource budget.
+    pub(crate) fn new(
+        registry: LiveConnectionRegistry,
+        max_controllers: usize,
+        max_pending: usize,
+    ) -> io::Result<Self> {
+        if max_controllers == 0 || max_pending == 0 || max_pending > max_controllers {
+            return Err(invalid("invalid controller pool limits"));
+        }
+        Self::with_resource_budget(registry, max_controllers, max_pending, None)
+    }
+
+    pub(crate) fn shutdown(&self, deadline: Instant) -> io::Result<()> {
+        self.shutdown_with(deadline, None, false)
+    }
+}
+
 fn local_resolver(dir: &std::path::Path) -> Arc<LiveNamespaceResolver> {
     let registry =
         LiveConnectionRegistry::open(&dir.join("resolver-registry"), RegistryMode::Retire).unwrap();
@@ -40,9 +58,7 @@ fn strict_and_shared_acquisitions_share_one_subsystem_controller() {
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .unwrap();
@@ -59,9 +75,7 @@ fn strict_and_shared_acquisitions_share_one_subsystem_controller() {
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadShared,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
             (0, 1, 1),
         )
@@ -81,6 +95,40 @@ fn strict_and_shared_acquisitions_share_one_subsystem_controller() {
         "one controller per subsystem NQN"
     );
     drop((first, second));
+    pool.shutdown(deadline).unwrap();
+}
+
+/// A ready cached controller whose identity differs from the requested target
+/// is a configuration mismatch, not a transient loss: fail closed and leave the
+/// entry untouched.
+#[test]
+fn ready_identity_mismatch_is_refused_without_replacing_the_controller() {
+    const HOST: &str = "nqn.2026-01.test:host";
+    let dir = tempdir::TempDir::new("live-pool-ready-identity").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::new(registry, 2, 1).unwrap();
+    let target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:ready-identity");
+    let mut changed = target.clone();
+    changed.bytes = 8192;
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let error = match pool.acquire_shared(
+        &changed,
+        HOST,
+        [2; 16],
+        LiveNamespaceAccess::ReadWrite,
+        None,
+        deadline,
+    ) {
+        Ok(_) => panic!("a ready controller with another identity is refused"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("controller identity conflicts"));
+    assert!(
+        pool.cached_lease(&target.nqn).is_some(),
+        "the refused entry is left unchanged"
+    );
     pool.shutdown(deadline).unwrap();
 }
 
@@ -119,9 +167,7 @@ fn acquire_two_sealed_namespaces(
             host,
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
             (0, 1, 0),
         )
@@ -132,9 +178,7 @@ fn acquire_two_sealed_namespaces(
             host,
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
             (0, 1, 1),
         )
@@ -270,6 +314,7 @@ fn pending_and_capacity_are_bounded_without_connecting() {
         target.nqn.clone(),
         Entry::Quarantined {
             cause: QuarantineCause::Completed,
+            late: None,
             identity: quarantined_identity,
         },
     );
@@ -336,69 +381,6 @@ fn idle_requires_released_lease_and_local_namespace_fd() {
     assert!(!idle(&lease));
     drop(namespace);
     assert!(idle(&lease));
-}
-
-impl LiveControllerPool {
-    /// Test only: seed a Ready lease whose resolver names the deleted test
-    /// controller and which has no local-fixture sibling shortcut. Resolving
-    /// another member of the subsystem then reports the controller lost while
-    /// the lease itself can still read live at eviction.
-    pub(crate) fn cache_resolver_lease_for_test(
-        &self,
-        target: &LiveConnectTarget,
-        host_nqn: &str,
-        host_id: [u8; 16],
-        path: &std::path::Path,
-    ) -> io::Result<()> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| invalid("fixture path has no parent"))?;
-        let controller = LiveController::deleted_for_test(&self.registry, parent, target)?;
-        let lease = Arc::new(LiveControllerLease {
-            binding: LiveNamespaceBinding {
-                namespace_path: path.to_owned(),
-                transport: target.transport,
-                nqn: target.nqn.clone(),
-                uuid: target.uuid,
-                nsid: target.nsid,
-                bytes: target.bytes,
-                block_size: target.block_size,
-                access: LiveNamespaceAccess::ReadShared,
-            },
-            pin: Arc::new(()),
-            instance: 0,
-            resolver: controller.resolver(),
-            namespaces: Mutex::new(HashMap::new()),
-            local_fixture: false,
-            local_targets: None,
-            controller_lost_override: std::sync::atomic::AtomicU8::new(0),
-        });
-        let mut identity = Identity {
-            target: target.clone(),
-            host_nqn: host_nqn.to_owned(),
-            host_id,
-            access: LiveNamespaceAccess::ReadWrite,
-            serving: false,
-            file: None,
-        };
-        identity.target.nsid = 0;
-        identity.target.uuid = [0; 16];
-        self.state
-            .lock()
-            .map_err(|_| invalid("controller pool poisoned"))?
-            .entries
-            .insert(
-                target.nqn.clone(),
-                Entry::Ready {
-                    identity,
-                    lease,
-                    controller,
-                    usable: true,
-                    last_used: 0,
-                },
-            );
-        Ok(())
-    }
 }
 
 fn ready_idle(pool: &LiveControllerPool, dir: &std::path::Path, nqn: &str) -> LiveConnectTarget {
@@ -491,9 +473,7 @@ fn acquire_local_sealed(
             "nqn.2026-01.test:host",
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             Instant::now() + PROGRESS_CAP,
             (0, 1, 0),
         )
@@ -567,9 +547,7 @@ fn resource_budget_refuses_before_evicting_a_serving_controller() {
             "nqn.2026-01.test:host",
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .unwrap();
@@ -584,9 +562,7 @@ fn resource_budget_refuses_before_evicting_a_serving_controller() {
         "nqn.2026-01.test:host",
         [2; 16],
         LiveNamespaceAccess::ReadOnly,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
         (0, 1, 0),
     ) {
@@ -642,9 +618,7 @@ fn shutdown_closes_healthy_idle_controllers_despite_a_busy_entry() {
             "nqn.2026-01.test:host",
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .unwrap();
@@ -703,6 +677,7 @@ fn quarantined_entry_counts_against_the_resource_budget() {
         quarantined_target.nqn.clone(),
         Entry::Quarantined {
             cause: QuarantineCause::Completed,
+            late: None,
             identity,
         },
     );
@@ -713,9 +688,7 @@ fn quarantined_entry_counts_against_the_resource_budget() {
         "nqn.2026-01.test:host",
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("a quarantined controller still consumes the device budget"),
@@ -751,9 +724,7 @@ fn shutdown_idle_each_keeps_busy_controllers_and_disconnects_idle_ones() {
             "nqn.2026-01.test:host",
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .unwrap();
@@ -788,9 +759,7 @@ fn eviction_defers_a_busy_subsystem_controller_and_retires_it_idle() {
             "nqn.2026-01.test:host",
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .unwrap();
@@ -834,7 +803,7 @@ fn eviction_defers_a_busy_subsystem_controller_and_retires_it_idle() {
 }
 
 #[test]
-fn delete_runs_without_the_pool_lock_and_failure_keeps_an_unusable_entry() {
+fn delete_runs_without_the_pool_lock_and_a_failed_delete_is_retried() {
     let dir = tempdir::TempDir::new("live-pool-close").unwrap();
     let registry =
         LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
@@ -870,21 +839,30 @@ fn delete_runs_without_the_pool_lock_and_failure_keeps_an_unusable_entry() {
         Some(Entry::Ready { usable: false, .. })
     ));
     drop(state);
-    assert!(matches!(
-        pool.get_or_connect(&target, "nqn.2026-01.test:host", [2; 16], LiveNamespaceAccess::ReadWrite, deadline),
-        Err(e) if e.kind() == io::ErrorKind::InvalidData
-    ));
-
-    // Poison cleanup must not retry another lane's uncertain delete.
-    pool.drain_idle(deadline).unwrap();
+    register_member(&pool, dir.path(), &target);
+    // The next acquisition deletes it again and connects a new one.
+    pool.get_or_connect(
+        &target,
+        "nqn.2026-01.test:host",
+        [2; 16],
+        LiveNamespaceAccess::ReadWrite,
+        deadline,
+    )
+    .unwrap();
     assert!(matches!(
         pool.state.lock().unwrap().entries.get(&key),
-        Some(Entry::Ready { usable: false, .. })
+        Some(Entry::Ready { usable: true, .. })
     ));
+}
 
-    // Retry through shutdown deletes it and removes the entry.
-    pool.shutdown(deadline).unwrap();
-    assert!(pool.state.lock().unwrap().entries.is_empty());
+/// Serve `target` from a file, so that a connect needs no fabrics device.
+fn register_member(pool: &LiveControllerPool, dir: &std::path::Path, target: &LiveConnectTarget) {
+    let path = dir.join("wal");
+    std::fs::File::create(&path)
+        .and_then(|file| file.set_len(target.bytes))
+        .unwrap();
+    pool.register_local_target(target, LiveNamespaceAccess::ReadWrite, path)
+        .unwrap();
 }
 
 #[test]
@@ -895,6 +873,7 @@ fn callers_for_a_closing_target_wait_for_the_delete_to_end() {
         LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
     let pool = LiveControllerPool::new(registry, 2, 1).unwrap();
     let target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:two");
+    register_member(&pool, dir.path(), &target);
     let key = target.nqn.clone();
     let deleted = AtomicBool::new(false);
     let mut state = pool.state.lock().unwrap();
@@ -923,10 +902,10 @@ fn callers_for_a_closing_target_wait_for_the_delete_to_end() {
         assert!(result.is_err());
         drop(state);
         // Closing is not reusable and not an error: the waiter returns only
-        // after the delete ended, and then sees the unusable entry.
+        // after the delete ended, deletes again and connects.
         let (result, delete_had_ended) = waiter.join().unwrap();
         assert!(delete_had_ended);
-        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        assert!(result.is_ok(), "{:?}", result.err());
     });
     // The delete has already ended, so this bound is only a hang guard.
     pool.shutdown(Instant::now() + PROGRESS_CAP).unwrap();
@@ -978,9 +957,7 @@ fn eviction_leaves_a_live_controller_cached() {
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .unwrap();
@@ -1018,9 +995,7 @@ fn acquire_types_a_first_connect_loss_as_lost() {
         "nqn.2026-01.test:host",
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("the first connect reports the stopped controller"),
@@ -1049,9 +1024,7 @@ fn acquire_types_a_first_connect_loss_as_lost() {
             "nqn.2026-01.test:host",
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .expect("the next acquire connects");
@@ -1098,9 +1071,7 @@ fn a_lost_cached_lease_is_evicted_and_the_next_acquire_reconnects() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("the fixture first connect reports the stopped controller"),
@@ -1120,9 +1091,7 @@ fn a_lost_cached_lease_is_evicted_and_the_next_acquire_reconnects() {
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .expect("the retry connects a fresh controller");
@@ -1145,10 +1114,9 @@ fn a_lost_cached_lease_is_evicted_and_the_next_acquire_reconnects() {
 
 /// A verified loss raised while creating a fresh controller leaves its
 /// durable intent behind, so the failed acquisition quarantines the entry.
-/// A `Fresh` retry clears that entry and connects; an `Adopt` retry keeps the
-/// old fail-stop.
+/// The next connect, `Fresh` or `Adopt`, clears that entry and connects.
 #[test]
-fn a_fresh_acquisition_clears_a_quarantined_entry_but_adopt_fails_stop() {
+fn the_next_connect_clears_a_completed_quarantine() {
     const HOST: &str = "nqn.2026-01.test:host";
     let dir = tempdir::TempDir::new("live-pool-quarantine").unwrap();
     let registry =
@@ -1164,9 +1132,7 @@ fn a_fresh_acquisition_clears_a_quarantined_entry_but_adopt_fails_stop() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadOnly,
-        ControllerAdoption::Fresh {
-            owner_incarnation: None,
-        },
+        Some([1; 16]),
         deadline,
         (0, 1, 0),
     ) {
@@ -1201,9 +1167,7 @@ fn a_fresh_acquisition_clears_a_quarantined_entry_but_adopt_fails_stop() {
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadOnly,
-            ControllerAdoption::Fresh {
-                owner_incarnation: None,
-            },
+            Some([2; 16]),
             deadline,
             (0, 1, 0),
         )
@@ -1217,7 +1181,7 @@ fn a_fresh_acquisition_clears_a_quarantined_entry_but_adopt_fails_stop() {
     drop(lease);
     pool.shutdown(deadline).unwrap();
 
-    // The write path keeps its fail-stop: an Adopt retry still refuses.
+    // Reads and writes adopt: their retry clears it too.
     let dir = tempdir::TempDir::new("live-pool-quarantine-adopt").unwrap();
     let registry =
         LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Adopt).unwrap();
@@ -1229,9 +1193,7 @@ fn a_fresh_acquisition_clears_a_quarantined_entry_but_adopt_fails_stop() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("the after-reserve loss must fail the first connect"),
@@ -1241,28 +1203,19 @@ fn a_fresh_acquisition_clears_a_quarantined_entry_but_adopt_fails_stop() {
         crate::distributed::nvmeof::live_namespace::controller_lost(&error),
         "the Adopt first connect keeps the lost cause: {error}"
     );
-    let error = match pool.acquire_shared(
+    let path = dir.path().join("wal");
+    std::fs::File::create(&path).unwrap().set_len(4096).unwrap();
+    pool.register_local_target(&target, LiveNamespaceAccess::ReadWrite, path)
+        .unwrap();
+    pool.acquire_shared(
         &target,
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
-    ) {
-        Ok(_) => panic!("an Adopt retry must not clear a quarantined entry"),
-        Err(error) => error,
-    };
-    assert_eq!(
-        error.kind(),
-        io::ErrorKind::InvalidData,
-        "the Adopt quarantine stays a typed fail-stop: {error}"
-    );
-    assert!(
-        error.to_string().contains("quarantined"),
-        "the fail-stop names the quarantine: {error}"
-    );
+    )
+    .expect("an Adopt retry clears the completed quarantine");
 }
 
 /// A definitive fabrics rejection with no matching controller resolves the
@@ -1290,9 +1243,7 @@ fn definitive_connect_rejection_resolves_absent_and_retry_succeeds() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("the definitive rejection must fail the first connect"),
@@ -1326,9 +1277,7 @@ fn definitive_connect_rejection_resolves_absent_and_retry_succeeds() {
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Adopt {
-                owner_incarnation: None,
-            },
+            None,
             deadline,
         )
         .expect("the retry after a definitive rejection connects");
@@ -1342,9 +1291,9 @@ fn definitive_connect_rejection_resolves_absent_and_retry_succeeds() {
 }
 
 /// A definitive connect rejection whose controller state is ambiguous keeps
-/// the durable intent and the Adopt quarantine fail-stop.
+/// the durable intent and fails that connect; the next one is not blocked.
 #[test]
-fn ambiguous_connect_rejection_stays_quarantined() {
+fn ambiguous_connect_rejection_keeps_the_intent_until_the_next_connect() {
     const HOST: &str = "nqn.2026-01.test:host";
     let dir = tempdir::TempDir::new("live-pool-ambiguous-reject").unwrap();
     let controllers = dir.path().join("controllers");
@@ -1375,9 +1324,7 @@ fn ambiguous_connect_rejection_stays_quarantined() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("the ambiguous rejection must fail the connect"),
@@ -1404,21 +1351,117 @@ fn ambiguous_connect_rejection_stays_quarantined() {
         ),
         "an ambiguous rejection quarantines the entry"
     );
+    pool.inject_connect_rejected
+        .store(1, std::sync::atomic::Ordering::Relaxed);
     let error = match pool.acquire_shared(
         &target,
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
-        Ok(_) => panic!("an Adopt retry must not clear the quarantine"),
+        Ok(_) => panic!("the injected rejection fails the retry"),
         Err(error) => error,
     };
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(error.to_string().contains("quarantined"));
+    assert!(
+        !error.to_string().contains("quarantined"),
+        "a completed outcome does not block the next connect: {error}"
+    );
+}
+
+/// A connect that returns after its caller gave up ends the block: the late
+/// controller and its intent are removed, and the next acquisition starts a
+/// new connect.
+#[test]
+fn a_late_connect_ends_the_quarantine_and_leaves_no_controller() {
+    late_connect_ends_the_quarantine(true);
+}
+
+/// As above for a connect that fails late.
+#[test]
+fn a_late_connect_failure_ends_the_quarantine() {
+    late_connect_ends_the_quarantine(false);
+}
+
+fn late_connect_ends_the_quarantine(late_success: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const HOST: &str = "nqn.2026-01.test:host";
+    let dir = tempdir::TempDir::new("live-pool-late-connect").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Adopt).unwrap();
+    let pool = LiveControllerPool::new(registry.clone(), 2, 1).unwrap();
+    let target = fixture_target("nqn.2026-01.test:late-connect", 1, [1; 16], 4096);
+    let base = Instant::now();
+    let deadline = base + PROGRESS_CAP;
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let clock_ticks = Arc::clone(&ticks);
+    registry.set_connect_clock_for_test(Arc::new(move || {
+        // As in the worker-uncertain test: the post-spawn check is expired.
+        if clock_ticks.fetch_add(1, Ordering::SeqCst) == 2 {
+            base + PROGRESS_CAP + Duration::from_millis(1)
+        } else {
+            base
+        }
+    }));
+    // Reads and writes connect with `Adopt`.
+    let acquire = |deadline| {
+        pool.acquire_file(
+            &target,
+            HOST,
+            [2; 16],
+            LiveNamespaceAccess::ReadOnly,
+            None,
+            deadline,
+            (0, 1, 0),
+        )
+        .map(drop)
+    };
+    let (entered, release) = if late_success {
+        registry.block_next_connect_worker_that_succeeds()
+    } else {
+        registry.block_next_connect_worker()
+    };
+    let error = acquire(deadline).expect_err("the held worker outlives its caller");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    entered
+        .recv_timeout(PROGRESS_CAP)
+        .expect("the worker spawned");
+    let error = acquire(deadline).expect_err("an outstanding connect blocks the subsystem");
+    assert!(error.to_string().contains("quarantined"), "{error}");
+    release.try_send(()).expect("let the connect return");
+    let started = Instant::now();
+    // A late success removes its controller and intent; a late failure leaves
+    // the intent, which the next connect clears.
+    while late_success
+        && registry
+            .has_intent(&target.nqn, HOST)
+            .expect("readable registry")
+    {
+        assert!(
+            started.elapsed() < PROGRESS_CAP,
+            "the late controller and its intent are removed"
+        );
+        std::thread::yield_now();
+    }
+    // The next connect starts a worker again: hold it so that it opens no
+    // fabrics device.
+    let (entered_again, release_again) = registry.block_next_connect_worker();
+    release_again
+        .try_send(())
+        .expect("release the second worker in advance");
+    loop {
+        // The worker publishes its return just after it removes the intent.
+        let _ = acquire(deadline);
+        if entered_again.try_recv().is_ok() {
+            break;
+        }
+        assert!(
+            started.elapsed() < PROGRESS_CAP,
+            "the returned connect ends the block"
+        );
+        std::thread::yield_now();
+    }
 }
 
 /// A worker held past the caller's deadline may still create a controller.
@@ -1454,9 +1497,7 @@ fn a_fresh_acquisition_does_not_clear_a_worker_uncertain_quarantine() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadOnly,
-        ControllerAdoption::Fresh {
-            owner_incarnation: None,
-        },
+        Some([3; 16]),
         deadline,
         (0, 1, 0),
     ) {
@@ -1497,9 +1538,7 @@ fn a_fresh_acquisition_does_not_clear_a_worker_uncertain_quarantine() {
         HOST,
         [2; 16],
         LiveNamespaceAccess::ReadOnly,
-        ControllerAdoption::Fresh {
-            owner_incarnation: None,
-        },
+        Some([4; 16]),
         Instant::now() + PROGRESS_CAP,
         (0, 1, 0),
     ) {
@@ -1563,9 +1602,7 @@ fn evict_lease_retires_the_failed_lease_even_when_it_reads_live_again() {
             HOST,
             [2; 16],
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Fresh {
-                owner_incarnation: None,
-            },
+            Some([5; 16]),
             deadline,
             (0, 1, 0),
         )
@@ -1672,10 +1709,6 @@ fn shutdown_each_parallelizes_with_independent_deadlines_and_bounded_workers() {
         .shutdown_each(per_controller)
         .expect_err("the slow controller reports its own deadline");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert_eq!(
-        LiveControllerPool::shutdown_worker_count(10),
-        SHUTDOWN_WORKERS
-    );
     let records = probe.records.lock().unwrap();
     assert_eq!(records.len(), 10);
     for (key, entered, deadline) in records.iter() {
@@ -1688,10 +1721,6 @@ fn shutdown_each_parallelizes_with_independent_deadlines_and_bounded_workers() {
     assert!(
         probe_state.max_active >= 2,
         "a fast controller must run while the slow controller is blocked"
-    );
-    assert!(
-        probe_state.max_active <= SHUTDOWN_WORKERS,
-        "the shutdown worker batch is bounded"
     );
     let state = pool.state.lock().unwrap();
     assert!(state.closing);

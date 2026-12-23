@@ -4,6 +4,7 @@ use crate::workload::{key_bytes, value_bytes};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tidehunter::distributed::nvmeof::live_storage::{
     FILES_PER_SUBSYSTEM, parse_archive_shard_epoch, wal_export_name,
@@ -17,11 +18,10 @@ struct Input {
     coordinator_path: PathBuf,
     namespace: [u8; 16],
     expected_route: String,
-    durability_tier: String,
     value_bytes: usize,
-    /// Ask the external kernel supervisor to delete the active write
-    /// controller and require a W1 resume. Off for every caller that does not
-    /// supervise the injection.
+    /// Ask the external kernel supervisor to delete the active read and write
+    /// controllers, and prove the read resume and the write fail-stop. Off for
+    /// every caller that does not supervise the injection.
     #[serde(default)]
     controller_loss: bool,
 }
@@ -729,136 +729,6 @@ fn read_expected_live(
         "member sentinel read did not complete live namespace I/O",
     )
 }
-fn run_local_file(input: &Input, output: &Path) -> BackendResult<()> {
-    use std::os::unix::fs::FileExt;
-    use tidehunter::distributed::{
-        codec::{BatchLimits, CompleteBatch, Mutation},
-        group::{CompleteGroup, GroupLimits},
-        nvmeof::live_storage::LiveGroupDescriptor,
-        storage::{PartitionConfig, PartitionLog, StaticInventory},
-        types::{BatchId, BatchVersion, RequestAuthority},
-    };
-    let shape = KeyShape::new_single(32, 16, KeyType::uniform(64));
-    let ks = shape.iter_ks().next().ok_or("missing keyspace")?.id();
-    let config = PartitionConfig {
-        inventory: StaticInventory {
-            database: input.namespace,
-            epoch: 1,
-            segment_generation: 1,
-            partitions: vec![0],
-        },
-        partition: 0,
-        batch_limits: BatchLimits {
-            max_operations: 4,
-            max_encoded_bytes: 512 * 1024,
-        },
-        group_limits: GroupLimits {
-            max_batches: 4,
-            max_encoded_bytes: 1024 * 1024 - 8,
-        },
-        fragment_bytes: 1024 * 1024,
-        wal_file_bytes: 2 * 1024 * 1024,
-        max_batches: 64,
-        max_reference_metadata_bytes: 1024 * 1024,
-    };
-    let metrics =
-        || tidehunter::metrics::Metrics::new_in_enabled(&prometheus::Registry::new(), false);
-    let log =
-        PartitionLog::create_live(&input.coordinator_path, config.clone(), &shape, metrics())?;
-    let authority = RequestAuthority { epoch: 1 };
-    let mut receipts = Vec::new();
-    let mut batches = Vec::new();
-    for n in 0..3u64 {
-        let key = key_bytes(&input.namespace, 17, n);
-        let value = value_bytes(&input.namespace, 29, n, input.value_bytes, 1.0);
-        let mut operation = [0; 16];
-        operation[..8].copy_from_slice(&(n + 1).to_be_bytes());
-        let batch = CompleteBatch::new(
-            &shape,
-            BatchId {
-                database: input.namespace,
-                operation,
-            },
-            BatchVersion {
-                epoch: 1,
-                sequence: n + 1,
-            },
-            vec![
-                Mutation::Put {
-                    keyspace: ks,
-                    key,
-                    value,
-                },
-                Mutation::Delete {
-                    keyspace: ks,
-                    key: key_bytes(&input.namespace, 31, n),
-                },
-            ],
-            config.batch_limits,
-        )?;
-        let group = CompleteGroup::new_live(
-            &shape,
-            vec![batch.clone()],
-            config.batch_limits,
-            config.group_limits,
-        )?;
-        let (_, frame) = LiveGroupDescriptor::from_group(&group)?;
-        let (extent, _) = log.lease_live_extent(authority)?;
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .open(&extent.segment.path)?;
-        file.write_all_at(&frame, extent.start % extent.segment.bytes)?;
-        let through = extent.start + frame.len() as u64;
-        // Close the extent behind a skip marker unless the frame fills it.
-        if through < extent.end {
-            let mut skip = [0; 4096];
-            skip[..8].copy_from_slice(tidehunter::crc::CrcFrame::skip_marker().as_ref());
-            file.write_all_at(&skip, through % extent.segment.bytes)?;
-        }
-        let (adoption, _) = log.adopt_live_extent(authority, extent.token, through, true)?;
-        check(
-            adoption.closed && adoption.receipt_count == 1,
-            "local leased frame adoption mismatch",
-        )?;
-        let appended = log.receipt_page(log.receipt_count() - 1, 1)?;
-        log.persist_many(&appended)?;
-        check(
-            log.adopt_live_extent(authority, extent.token, through, true)?
-                .0
-                == adoption,
-            "local adoption retry mismatch",
-        )?;
-        check(
-            log.read_batch(appended[0])?.encoded() == batch.encoded(),
-            "local persisted batch mismatch",
-        )?;
-        receipts.push(appended[0]);
-        batches.push(batch);
-    }
-    drop(log);
-    // No target or initiator namespace was created by this positional-file path.
-    let recovered =
-        PartitionLog::recover_live_sealed(&input.coordinator_path, &config, metrics(), || Ok(()))?;
-    for (receipt, batch) in receipts.iter().zip(&batches) {
-        check(
-            recovered.read_batch(*receipt)?.encoded() == batch.encoded(),
-            "local recovered batch mismatch",
-        )?;
-    }
-    drop(recovered);
-    let proof = serde_json::json!({
-        "schema_version": 1, "kind": "live_nvmeof_file_component_qualification",
-        "durability_tier": input.durability_tier,
-        "scope": "local positional file protocol on the leased route; not kernel NVMe-oF, RDMA, or hardware performance",
-        "frame_count": receipts.len(), "mixed_put_delete": true,
-        "owner_validate_persist_retry_recovery": true
-    });
-    fs::write(
-        output.join("qualification.json"),
-        serde_json::to_vec_pretty(&proof)?,
-    )?;
-    Ok(())
-}
 fn read_input(input_path: &Path) -> BackendResult<(Input, Vec<u8>)> {
     use std::io::Read;
     const MAX_INPUT_BYTES: usize = 1024 * 1024;
@@ -872,17 +742,10 @@ fn read_input(input_path: &Path) -> BackendResult<(Input, Vec<u8>)> {
     )?;
     Ok((serde_json::from_slice(&bytes)?, bytes))
 }
-fn validate_tier(input: &Input) -> BackendResult<()> {
-    check(
-        matches!(input.durability_tier.as_str(), "native" | "synchronous"),
-        "durability_tier must be native or synchronous",
-    )
-}
 
 pub(super) fn run_abrupt_child(input_path: &Path, ready: &Path) -> BackendResult<()> {
     use std::io::Write;
     let (input, _) = read_input(input_path)?;
-    validate_tier(&input)?;
     let remote = input
         .remote_config
         .ok_or("child requires remote configuration")?;
@@ -1505,40 +1368,73 @@ fn resumed_read_route(
         .ok_or_else(|| "the read path appended no read route after the loss".into())
 }
 
+/// The keys the read-loss phase reads, written by the database before the one
+/// that runs the phase.
+///
+/// Reads and writes of one owner share a controller, so deleting the read
+/// controller under an open write queue stops the database like any write
+/// controller loss. A reopened database opens no write queue before its first
+/// write.
+struct ReadLossSet {
+    keys: Vec<Bytes>,
+    values: Vec<Bytes>,
+    /// Its read creates the read route the supervisor deletes.
+    sentinel: Bytes,
+    sentinel_value: Bytes,
+}
+
+impl ReadLossSet {
+    fn write(
+        namespace: &[u8; 16],
+        db: &std::sync::Arc<sui::Db>,
+        ks: tidehunter::key_shape::KeySpace,
+    ) -> BackendResult<Self> {
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        for id in 0..READ_LOSS_KEYS {
+            let key = key_bytes(namespace, 47, id);
+            let value = value_bytes(namespace, 53, id, 1024, 1.0);
+            db.insert(ks, key.clone(), value.clone())
+                .map_err(native_error)?;
+            keys.push(key);
+            values.push(value);
+        }
+        let sentinel = key_bytes(namespace, 59, 1);
+        let sentinel_value = value_bytes(namespace, 61, 1, 1024, 1.0);
+        db.insert(ks, sentinel.clone(), sentinel_value.clone())
+            .map_err(native_error)?;
+        Ok(Self {
+            keys,
+            values,
+            sentinel,
+            sentinel_value,
+        })
+    }
+}
+
 /// Delete the controller that serves the read route and require the read path
 /// to resume on a new one.
 ///
-/// The warm set is written before the loss and its values are known, so the
-/// post-loss reads are the first reads of those keys. Every value must match,
-/// the engine must count a read controller resume, no data-plane error may
-/// appear, the read route must come back on the same NQN with a different
-/// sysfs inode in a route appended after the loss, and a following put and get
-/// must still work.
+/// `db` has written nothing since its open, and the post-loss reads are its
+/// first reads of the set. Every value must match, the engine must count a read
+/// controller resume, no data-plane error may appear, the read route must come
+/// back on the same NQN with a different sysfs inode in a route appended after
+/// the loss, and the first put and get must then work.
 fn qualify_read_controller_loss(
     input: &Input,
     db: &std::sync::Arc<sui::Db>,
     ks: tidehunter::key_shape::KeySpace,
+    set: &ReadLossSet,
     output: &Path,
     progress: &mut QualificationProgress,
 ) -> BackendResult<serde_json::Value> {
-    let mut keys = Vec::with_capacity(usize::try_from(READ_LOSS_KEYS).unwrap_or(0));
-    let mut values = Vec::with_capacity(keys.capacity());
-    let mut digests = Vec::with_capacity(keys.capacity());
-    for id in 0..READ_LOSS_KEYS {
-        let key = key_bytes(&input.namespace, 47, id);
-        let value = value_bytes(&input.namespace, 53, id, 1024, 1.0);
-        db.insert(ks, key.clone(), value.clone())
-            .map_err(native_error)?;
-        digests.push(read_digest(&value));
-        keys.push(key);
-        values.push(value);
-    }
-    // One read of a sentinel creates the read route the supervisor deletes.
-    let sentinel = key_bytes(&input.namespace, 59, 1);
-    let sentinel_value = value_bytes(&input.namespace, 61, 1, 1024, 1.0);
-    db.insert(ks, sentinel.clone(), sentinel_value.clone())
-        .map_err(native_error)?;
-    read_expected(db, ks, &sentinel, Some(&sentinel_value))?;
+    let ReadLossSet {
+        keys,
+        values,
+        sentinel,
+        sentinel_value,
+    } = set;
+    read_expected(db, ks, sentinel, Some(sentinel_value))?;
     let before = stats(db)?;
     let prior_routes = before["routes"].as_array().map_or(0, Vec::len);
     let route = current_read_route(&before)?;
@@ -1582,7 +1478,7 @@ fn qualify_read_controller_loss(
     }
     progress.mark("read_controller_loss_observed", Some(db));
     // The warm set, read for the first time inside one local deadline.
-    for (key, value) in keys.iter().zip(&values) {
+    for (key, value) in keys.iter().zip(values) {
         read_expected(db, ks, key, Some(value))?;
     }
     let mut pages = 0u64;
@@ -1632,6 +1528,7 @@ fn qualify_read_controller_loss(
     )?;
     verify_routes(&after, &input.expected_route)?;
     // The authority must still acknowledge a write after the healed read.
+    // This write opens the database's first write queue.
     let after_key = key_bytes(&input.namespace, 67, 1);
     let after_value = value_bytes(&input.namespace, 71, 1, 4096, 1.0);
     db.insert(ks, after_key.clone(), after_value.clone())
@@ -1650,29 +1547,135 @@ fn qualify_read_controller_loss(
         },
         "reads": keys.len(),
         "pages": pages,
-        "digest": read_digest(digests.join("\n").as_bytes()),
+        "digest": read_digest(
+            values
+                .iter()
+                .map(|value| read_digest(value))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .as_bytes(),
+        ),
         "after": after,
     }))
 }
 
-/// Delete the active write controller from outside and require a W1 resume.
+/// Writers, keys per writer, value size and per-writer write bound of the load
+/// that runs while the write controller is deleted.
+const LOSS_WRITERS: u64 = 4;
+const LOSS_KEYS: u64 = 8;
+const LOSS_VALUE_BYTES: usize = 4096;
+const LOSS_WRITES: u64 = 16 * 1024;
+
+/// What the writers of the write-loss load share.
+struct LossLoad<'a> {
+    namespace: &'a [u8; 16],
+    db: &'a std::sync::Arc<sui::Db>,
+    ks: tidehunter::key_shape::KeySpace,
+    /// Set by the first writer that sees an error.
+    stopped: AtomicBool,
+    /// Writes confirmed so far.
+    written: AtomicU64,
+    deadline: Instant,
+}
+
+/// What one writer of the write-loss load saw.
+struct LossWriter {
+    keys: Vec<Bytes>,
+    /// The last confirmed value of each key.
+    confirmed: Vec<Bytes>,
+    writes: u64,
+    /// The one write whose outcome is unknown: key slot and value.
+    unknown: Option<(usize, Bytes)>,
+    /// Writes that started after a writer saw an error and still succeeded.
+    acknowledged_after_stop: u64,
+}
+
+impl LossWriter {
+    /// Confirm the first value of every key, before the loss.
+    fn prepare(
+        namespace: &[u8; 16],
+        writer: u64,
+        db: &std::sync::Arc<sui::Db>,
+        ks: tidehunter::key_shape::KeySpace,
+    ) -> BackendResult<Self> {
+        let mut keys = Vec::new();
+        let mut confirmed = Vec::new();
+        for slot in 0..LOSS_KEYS {
+            let id = writer * LOSS_KEYS + slot;
+            let key = key_bytes(namespace, 41, id);
+            let value = value_bytes(namespace, 43, id, LOSS_VALUE_BYTES, 1.0);
+            db.insert(ks, key.clone(), value.clone())
+                .map_err(native_error)?;
+            keys.push(key);
+            confirmed.push(value);
+        }
+        Ok(Self {
+            keys,
+            confirmed,
+            writes: 0,
+            unknown: None,
+            acknowledged_after_stop: 0,
+        })
+    }
+
+    /// Overwrite the keys in turn until the first error.
+    fn run(&mut self, load: &LossLoad<'_>, writer: u64) {
+        for (number, slot) in (0..LOSS_WRITES).zip((0..self.keys.len()).cycle()) {
+            if Instant::now() >= load.deadline {
+                return;
+            }
+            let after_stop = load.stopped.load(Ordering::SeqCst);
+            // Unique per writer and write, above the prepared values.
+            let id = (writer + 1) * LOSS_WRITES + number;
+            let value = value_bytes(load.namespace, 43, id, LOSS_VALUE_BYTES, 1.0);
+            match load
+                .db
+                .insert(load.ks, self.keys[slot].clone(), value.clone())
+            {
+                Ok(()) => {
+                    self.confirmed[slot] = value;
+                    self.writes += 1;
+                    self.acknowledged_after_stop += u64::from(after_stop);
+                    load.written.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    load.stopped.store(true, Ordering::SeqCst);
+                    self.unknown = Some((slot, value));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Delete the active write controller while writes are in flight and require
+/// the fail-stop of a data break, then prove the read controller loss on the
+/// reopened database.
 ///
 /// The request file names the controller, its sysfs inode, its namespace and
 /// this process, so an external supervisor deletes exactly the controller that
 /// serves the writes. This proof asserts the pre-delete facts itself: the pin
 /// is `live`, its sysfs inode matches the route evidence, and this process
-/// holds an open descriptor on the namespace. After the deletion the next write
-/// must resume through a new verified controller for the same NQN, with a new
-/// sysfs inode and no data-plane error.
+/// holds an open descriptor on the namespace. Writes the lost queue admitted
+/// may still land, so the engine must not resume: the database stops with an
+/// error that asks for a reopen, no write succeeds after that, and a reopen
+/// serves every confirmed value. A write with an unknown outcome reads as its
+/// old or its new value. Returns the reopened database.
 fn qualify_controller_loss(
     input: &Input,
-    db: &std::sync::Arc<sui::Db>,
-    ks: tidehunter::key_shape::KeySpace,
+    db: std::sync::Arc<sui::Db>,
+    remote: &RemoteDatabaseConfig,
+    shape: &KeyShape,
     output: &Path,
     progress: &mut QualificationProgress,
-    clean: &serde_json::Value,
-) -> BackendResult<serde_json::Value> {
-    let route = current_write_route(clean)?;
+) -> BackendResult<(std::sync::Arc<sui::Db>, serde_json::Value)> {
+    let ks = db.ks("root");
+    let read_set = ReadLossSet::write(&input.namespace, &db, ks)?;
+    let mut writers = (0..LOSS_WRITERS)
+        .map(|writer| LossWriter::prepare(&input.namespace, writer, &db, ks))
+        .collect::<BackendResult<Vec<_>>>()?;
+    let before = stats(&db)?;
+    let route = current_write_route(&before)?;
     let controller = ActiveWriteController::from_route(&route)?;
     check(
         controller.state().as_deref() == Some("live"),
@@ -1695,75 +1698,154 @@ fn qualify_controller_loss(
         "service": route["service"],
         "target": controller.evidence(),
     });
-    let request_path = output.join("controller-loss-ready.json");
-    fs::write(&request_path, serde_json::to_vec_pretty(&request)?)?;
-    fs::File::open(output)?.sync_all()?;
-    progress.mark("controller_loss_requested", Some(db));
-    // The supervisor deletes the controller it was told about. The kernel's own
-    // sysfs state is the signal: the pinned entry is gone, or no longer live.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let state = controller.state();
-        if !controller.sysfs_matches() || state.as_deref().is_some_and(|state| state != "live") {
-            break;
+    let load = LossLoad {
+        namespace: &input.namespace,
+        db: &db,
+        ks,
+        stopped: AtomicBool::new(false),
+        written: AtomicU64::new(0),
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
+    std::thread::scope(|scope| -> BackendResult<()> {
+        for (number, writer) in (0u64..).zip(&mut writers) {
+            let load = &load;
+            scope.spawn(move || writer.run(load, number));
         }
-        check(
-            Instant::now() < deadline,
-            "the active write controller was not deleted before the deadline",
+        // Ask for the deletion only once the load runs.
+        while load.written.load(Ordering::Relaxed) < LOSS_WRITERS * LOSS_KEYS {
+            check(
+                !load.stopped.load(Ordering::SeqCst) && Instant::now() < load.deadline,
+                "the write load did not start before the controller loss",
+            )?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        fs::write(
+            output.join("controller-loss-ready.json"),
+            serde_json::to_vec_pretty(&request)?,
         )?;
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    progress.mark("controller_loss_observed", Some(db));
-    let lost_key = key_bytes(&input.namespace, 41, 1);
-    let lost_value = value_bytes(&input.namespace, 43, 1, 65536, 1.0);
-    db.insert(ks, lost_key.clone(), lost_value.clone())
+        fs::File::open(output)?.sync_all()?;
+        progress.mark("controller_loss_requested", Some(&db));
+        // The supervisor deletes the controller it was told about. The kernel's
+        // own sysfs state is the signal: the pinned entry is gone, or no longer
+        // live.
+        loop {
+            let state = controller.state();
+            if !controller.sysfs_matches() || state.as_deref().is_some_and(|state| state != "live")
+            {
+                return Ok(());
+            }
+            check(
+                Instant::now() < load.deadline,
+                "the active write controller was not deleted before the deadline",
+            )?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })?;
+    progress.mark("controller_loss_observed", Some(&db));
+    check(
+        writers.iter().all(|writer| writer.unknown.is_some()),
+        "the write controller loss did not stop every writer",
+    )?;
+    let acknowledged_after_stop: u64 = writers
+        .iter()
+        .map(|writer| writer.acknowledged_after_stop)
+        .sum();
+    check(
+        acknowledged_after_stop == 0,
+        format!("{acknowledged_after_stop} writes succeeded after the stop"),
+    )?;
+    let rejected_key = key_bytes(&input.namespace, 67, 2);
+    let rejected_value = value_bytes(&input.namespace, 71, 2, LOSS_VALUE_BYTES, 1.0);
+    let stop_error = match db.insert(ks, rejected_key.clone(), rejected_value) {
+        Ok(()) => return Err("a write succeeded on the stopped database".into()),
+        Err(error) => native_error(error).to_string(),
+    };
+    // Every later write names the first cause of the stop.
+    let cause = stop_error
+        .split_once("first causal failure: ")
+        .map_or(stop_error.as_str(), |(_, cause)| cause);
+    check(
+        cause.contains("reopen required"),
+        format!("the stop does not ask for a reopen: {stop_error}"),
+    )?;
+    let after_loss = stats(&db)?;
+    let resume_refused = delta(&before, &after_loss, "resume_refused")?;
+    check(
+        resume_refused >= 1,
+        "the engine refused no resume of the lost write queue",
+    )?;
+    // The close of a stopped database reports the stop.
+    check(
+        db.wait_for_background_threads_to_finish().is_err(),
+        "the stopped database closed cleanly",
+    )?;
+    progress.mark("controller_loss_reopen", None);
+    let db = sui::Db::open_remote(&input.coordinator_path, shape.clone(), remote.clone())
         .map_err(native_error)?;
-    read_expected(db, ks, &lost_key, Some(&lost_value))?;
-    let after = stats(db)?;
+    progress.mark("controller_loss_reopen_complete", Some(&db));
+    let ks = db.ks("root");
+    let (mut unknown_old, mut unknown_new) = (0u64, 0u64);
+    for writer in &writers {
+        for (slot, (key, confirmed)) in writer.keys.iter().zip(&writer.confirmed).enumerate() {
+            let actual = db.get(ks, key).map_err(native_error)?;
+            match &writer.unknown {
+                Some((unknown, value)) if *unknown == slot => {
+                    if actual.as_ref() == Some(value) {
+                        unknown_new += 1;
+                    } else {
+                        check(
+                            actual.as_ref() == Some(confirmed),
+                            "an unknown write reads as neither its old nor its new value",
+                        )?;
+                        unknown_old += 1;
+                    }
+                }
+                _ => check(
+                    actual.as_ref() == Some(confirmed),
+                    "a confirmed write was lost by the controller loss",
+                )?,
+            }
+        }
+    }
+    read_expected(&db, ks, &rejected_key, None)?;
+    // Its write installs the writer route of the reopened database.
+    let read = qualify_read_controller_loss(input, &db, ks, &read_set, output, progress)?;
+    let after = stats(&db)?;
     check(
-        delta(clean, &after, "resume_attempts")? >= 1,
-        "the controller loss did not start a write-resume episode",
-    )?;
-    check(
-        delta(clean, &after, "namespace_connects")? >= 1,
-        "the controller loss did not connect a new verified controller",
-    )?;
-    check(
-        delta(clean, &after, "errors")? == 0,
-        "the controller-loss resume recorded a data-plane error",
-    )?;
-    let identities = controller_identities(&after)?;
-    let (instance, inode) = identities
-        .get(&controller.nqn)
-        .copied()
-        .ok_or("the resumed write path recorded no controller for the lost NQN")?;
-    check(
-        inode != controller.sysfs_inode,
-        "the resumed write path reused the deleted controller's sysfs inode",
+        count(&after, "errors")? == 0,
+        "the reopened database recorded a data-plane error",
     )?;
     verify_routes(&after, &input.expected_route)?;
-    // The read path has its own controller loss: a short read of a deleted
-    // controller must resume, not poison the authority the writer needs.
-    let read = qualify_read_controller_loss(input, db, ks, output, progress)?;
-    Ok(serde_json::json!({
+    let reopened = ActiveWriteController::from_route(&current_write_route(&after)?)?;
+    check(
+        reopened.sysfs_inode != controller.sysfs_inode,
+        "the reopened write path reused the deleted controller's sysfs inode",
+    )?;
+    let evidence = serde_json::json!({
         "kind": "w1_controller_loss",
         "deleted": controller.evidence(),
-        "resumed": {
-            "controller_instance": instance,
-            "sysfs_inode": inode,
-            "resume_attempts": delta(clean, &after, "resume_attempts")?,
-            "resume_rewrites": delta(clean, &after, "resume_rewrites")?,
-            "resume_frames": delta(clean, &after, "resume_frames")?,
-            "namespace_connects": delta(clean, &after, "namespace_connects")?,
+        "fail_stop": {
+            "cause": cause,
+            "resume_refused": resume_refused,
+            "writes_before_stop": writers.iter().map(|writer| writer.writes).sum::<u64>(),
+            "unknown_writes": writers.len(),
+            "writes_acknowledged_after_stop": acknowledged_after_stop,
+        },
+        "reopened": {
+            "controller_instance": reopened.instance,
+            "sysfs_inode": reopened.sysfs_inode,
+            "confirmed_keys": LOSS_WRITERS * LOSS_KEYS - unknown_new,
+            "unknown_old": unknown_old,
+            "unknown_new": unknown_new,
         },
         "read": read,
         "after": after,
-    }))
+    });
+    Ok((db, evidence))
 }
 
 pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     let (input, input_bytes) = read_input(input_path)?;
-    validate_tier(&input)?;
     check(
         input.coordinator_path.is_absolute() && !input.coordinator_path.exists(),
         "coordinator_path must be an absolute fresh path",
@@ -1772,14 +1854,6 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         input.namespace != [0; 16] && (1..=65536).contains(&input.value_bytes),
         "invalid bounded qualification data",
     )?;
-    if input.expected_route == "local_file" {
-        check(
-            input.remote_config.is_none(),
-            "local file qualification must not configure a remote backend",
-        )?;
-        fs::create_dir(output)?;
-        return run_local_file(&input, output);
-    }
     check(
         matches!(input.expected_route.as_str(), "tcp" | "rdma"),
         "live Linux initiator qualification requires tcp or rdma",
@@ -1938,20 +2012,16 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         "live I/O errors or unknown writes",
     )?;
     verify_routes(&before_close, &input.expected_route)?;
-    // The external supervisor deletes the controller the engine's own writer
-    // route names, and the next write must resume through a new one. It runs
-    // after every clean-state check and before the graceful close.
-    let controller_loss = if input.controller_loss {
-        Some(qualify_controller_loss(
-            &input,
-            &db,
-            ks,
-            output,
-            &mut progress,
-            &before_close,
-        )?)
+    // The external supervisor deletes the controllers the engine's own routes
+    // name. The write loss stops the database, so the run goes on with the
+    // database it reopens. It runs after every clean-state check and before
+    // the graceful close.
+    let (db, controller_loss) = if input.controller_loss {
+        let (db, evidence) =
+            qualify_controller_loss(&input, db, remote, &shape, output, &mut progress)?;
+        (db, Some(evidence))
     } else {
-        None
+        (db, None)
     };
     progress.mark("before_graceful_close", Some(&db));
     db.wait_for_background_threads_to_finish()
@@ -2031,8 +2101,25 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     let crash_reopened =
         sui::Db::open_remote(&input.coordinator_path, shape.clone(), remote.clone())
             .map_err(native_error)?;
-    let crash_recovery = stats(&crash_reopened)?;
     progress.mark("abrupt_recovery_open_complete", Some(&crash_reopened));
+    // Replay reads no value, so the reopen connects a namespace at its first
+    // read. Read every row and write once before counting the controllers.
+    let crash_ks = crash_reopened.ks("root");
+    read_expected(&crash_reopened, crash_ks, &keys[3], None)?;
+    read_expected(&crash_reopened, crash_ks, &keys[5], Some(&values[5]))?;
+    read_expected(&crash_reopened, crash_ks, &keys[2], Some(&values[4]))?;
+    read_expected_live(&crash_reopened, crash_ks, &before_key, &before_value)?;
+    read_expected_live(&crash_reopened, crash_ks, &after_key, &after_value)?;
+    read_expected(&crash_reopened, crash_ks, &delete_key, None)?;
+    read_expected(&crash_reopened, crash_ks, &keys[0], Some(&values[0]))?;
+    // Reads never open a leased writer queue, so one live write after the
+    // abrupt reopen installs the writer route that the drop check compares.
+    let recovered_key = key_bytes(&input.namespace, 23, 2);
+    let recovered_value = value_bytes(&input.namespace, 31, 2, 65536, 1.0);
+    crash_reopened
+        .insert(crash_ks, recovered_key, recovered_value)
+        .map_err(native_error)?;
+    let crash_recovery = stats(&crash_reopened)?;
     let recovery_controllers = controller_identities(&crash_recovery)?;
     check(
         !recovery_controllers.is_empty(),
@@ -2107,32 +2194,16 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         ),
     )?;
     verify_fences(&crash_recovery, partitions)?;
+    let replayed = crash_reopened
+        .remote_recovery_stats()
+        .ok_or("reopen recovery statistics unavailable")?;
     check(
-        count(&crash_recovery, "recovery_read_ops")? > 0
-            && count(&crash_recovery, "recovery_read_bytes")? > 0
-            && count(&crash_recovery, "errors")? == 0,
-        "abrupt reopen did not prove live payload recovery",
+        replayed.tail_batches > 0,
+        "abrupt reopen did not replay the acknowledged tail",
     )?;
     verify_routes(&crash_recovery, &input.expected_route)?;
-    let crash_ks = crash_reopened.ks("root");
-    read_expected(&crash_reopened, crash_ks, &keys[3], None)?;
-    read_expected(&crash_reopened, crash_ks, &keys[5], Some(&values[5]))?;
-    read_expected(&crash_reopened, crash_ks, &keys[2], Some(&values[4]))?;
-    read_expected_live(&crash_reopened, crash_ks, &before_key, &before_value)?;
-    read_expected_live(&crash_reopened, crash_ks, &after_key, &after_value)?;
-    read_expected(&crash_reopened, crash_ks, &delete_key, None)?;
-    read_expected(&crash_reopened, crash_ks, &keys[0], Some(&values[0]))?;
-    // Reads never open a leased writer queue, so one live write after the
-    // abrupt reopen installs the writer route that the drop check compares.
-    let recovered_key = key_bytes(&input.namespace, 23, 2);
-    let recovered_value = value_bytes(&input.namespace, 31, 2, 65536, 1.0);
-    crash_reopened
-        .insert(crash_ks, recovered_key, recovered_value)
-        .map_err(native_error)?;
-    let after_crash_reads = stats(&crash_reopened)?;
-    verify_routes(&after_crash_reads, &input.expected_route)?;
     check(
-        count(&after_crash_reads, "errors")? == 0,
+        count(&crash_recovery, "errors")? == 0,
         "crash-reopened live reads failed",
     )?;
     progress.mark("abrupt_recovery_checks_complete", Some(&crash_reopened));
@@ -2148,7 +2219,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
         remote,
         &shape,
         first_database,
-        &after_crash_reads,
+        &crash_recovery,
         &mut progress,
     )?;
     progress.mark("target_shutdown", None);
@@ -2157,7 +2228,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
     let scope = "verified_kernel_namespace_not_physical_media_performance";
     let proof = serde_json::json!({
         "schema_version": 2, "kind": "live_nvmeof_qualification",
-        "expected_route": input.expected_route, "durability_tier": input.durability_tier,
+        "expected_route": input.expected_route,
         "scope": scope, "start": start, "before_close": before_close,
         "member_transition": member_transition, "recovery": recovery,
         "after_miss": after_miss, "after_hit": after_hit, "after_reopen_reads": after_reopen_reads,
@@ -2177,7 +2248,7 @@ pub(super) fn run(input_path: &Path, output: &Path) -> BackendResult<()> {
                 "created": created,
             },
         },
-        "after_crash_reads": after_crash_reads, "target_reuse": target_reuse,
+        "target_reuse": target_reuse,
         "target_shutdown": target_shutdown,
         "controller_loss": controller_loss,
         "controller_loss_requested": input.controller_loss,

@@ -103,7 +103,14 @@ class TimingPopulations(unittest.TestCase):
         means = analyze.adapter_means(stats)
         self.assertEqual(means['scalar_read']['mean_us'], 2)
         self.assertEqual(means['bulk_read']['mean_us'], 5)
+        unarmed = analyze.adapter_means(stats | {'bulk_read_ns_available': 0})
+        self.assertIsNone(unarmed['bulk_read']['mean_us'])
         self.assertEqual(means['write_commit']['mean_us'], 3)
+        # Only commits under an armed write sample add to write_commit_ns.
+        stats.update(write_commit_calls=10, write_commit_timed_calls=3)
+        self.assertEqual(analyze.adapter_means(stats)['write_commit']['mean_us'], 3)
+        stats.update(write_commit_ns=0, write_commit_timed_calls=0)
+        self.assertIsNone(analyze.adapter_means(stats)['write_commit']['mean_us'])
         self.assertIsNone(analyze.adapter_means({'remote_timing_available': 0})['scalar_read']['mean_us'])
 
     def test_missing_availability_does_not_preserve_stale_diagnostics(self):
@@ -139,24 +146,14 @@ class TimingPopulations(unittest.TestCase):
                      write_profile_storage_file_persist_calls=4,
                      write_profile_storage_persist_wal_file_ns=40000,
                      write_profile_storage_namespace_persist_calls=1,
-                     write_profile_storage_persist_namespace_ns=30000,
-                     write_profile_storage_inventory_file_persist_calls=2,
-                     write_profile_storage_persist_inventory_file_ns=14000,
-                     write_profile_storage_inventory_namespace_persist_calls=1,
-                     write_profile_storage_persist_inventory_namespace_ns=11000,
-                     write_durable_receipt_publication_blocked_batches=2,
-                     write_durable_receipt_publication_blocked_ns=12000,
-                     write_checkpoint_count=3, write_checkpoint_ns=21000)
+                     write_profile_storage_persist_namespace_ns=30000)
         means = analyze.adapter_means(stats)
         for stage, expected in (
                 ('write_profile_connection_append_inventory_wait', 2),
                 ('write_profile_storage_append_total', 5),
                 ('write_profile_storage_persist_total', 10),
                 ('write_profile_storage_persist_wal_file', 10),
-                ('write_profile_storage_persist_namespace', 30),
-                ('write_profile_storage_persist_inventory_file', 7),
-                ('write_profile_storage_persist_inventory_namespace', 11),
-                ('write_durable_receipt_publication_blocked', 6), ('write_checkpoint', 7)):
+                ('write_profile_storage_persist_namespace', 30)):
             self.assertEqual(means[stage]['mean_us'], expected)
         stats['write_profile_available'] = 0
         self.assertIsNone(analyze.adapter_means(stats)['write_profile_storage_append_total']['mean_us'])
@@ -487,7 +484,7 @@ class CoordinatorPerDatabase(unittest.TestCase):
 
 class AggregateReplacement(unittest.TestCase):
     def test_aggregate_families_are_the_current_evidence(self):
-        for name in ('live_nvmeof_stats', 'live_nvmeof_deltas', 'coordinator_stats',
+        for name in ('live_nvmeof_stats', 'coordinator_stats',
                      'metric_cut', 'metric_cut_progressed'):
             self.assertTrue(callable(getattr(analyze, name)), name)
         for name in ('shard_read_stats', 'shard_read_deltas', 'operational_read_io_stats',
@@ -580,7 +577,7 @@ class PerCellCriteria(unittest.TestCase):
                                    checkpoint_count=checkpoint_count)
 
     def test_the_admission_cell_proves_the_rdma_live_path_and_lists_the_rest(self):
-        for cell_id in ('S1-0-native', 'S1-0-synchronous'):
+        for cell_id in ('S1-0-native',):
             with self.subTest(cell=cell_id):
                 checks = self.checks(cell_id, scrape())
                 self.assertEqual(checks['failures'], [])
@@ -602,7 +599,7 @@ class PerCellCriteria(unittest.TestCase):
     def test_a_fixture_target_never_passes_an_admission_cell(self):
         values = scrape()
         values['tidehunter_nvmeof_live_target_fixture_partitions'] = 2
-        checks = self.checks('S1-0-synchronous', values)
+        checks = self.checks('S1-0-native', values)
         self.assertTrue(any('fixture target' in item for item in checks['failures']))
         self.assertEqual(checks['checks']['admission']['rdma_live_path']['state'], 'fail')
 

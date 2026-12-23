@@ -32,7 +32,7 @@ fn largest_research_batch_fits_native_group_and_fragment() {
     use tidehunter::distributed::{
         codec::{BatchLimits, CompleteBatch, Mutation},
         group::{CompleteGroup, GroupLimits},
-        types::{BatchId, BatchVersion},
+        types::BatchVersion,
     };
     let shape = KeyShape::new_single(32, 16, KeyType::uniform(64));
     let keyspace = shape.iter_ks().next().unwrap().id();
@@ -53,10 +53,7 @@ fn largest_research_batch_fits_native_group_and_fragment() {
         .collect();
     let batch = CompleteBatch::new(
         &shape,
-        BatchId {
-            database: [1; 16],
-            operation: [2; 16],
-        },
+        [1; 16],
         BatchVersion {
             epoch: 1,
             sequence: 1,
@@ -71,20 +68,14 @@ fn largest_research_batch_fits_native_group_and_fragment() {
 }
 
 #[test]
-fn external_live_options_default_inline_and_reject_unknown_fields() {
-    let mut input = serde_json::json!({
+fn external_live_options_default_and_reject_unknown_fields() {
+    let input = serde_json::json!({
         "addresses": ["10.1.0.1"], "transport": "rdma", "service": 4420, "port_id": 4420,
         "max_inflight_requests": 8, "max_inflight_bytes": 8388608,
         "connect_timeout_ms": 10000, "io_timeout_ms": 10000
     });
     let parsed: ExternalLiveNvmeof = serde_json::from_value(input.clone()).unwrap();
-    assert!(parsed.inline_reads);
     assert_eq!(parsed.max_databases, 1);
-    assert_eq!(
-        parsed.leased_sync,
-        tidehunter::distributed::tcp::LeasedSync::GroupFlush
-    );
-    assert_eq!(parsed.leased_flush_min_frame_bytes, 65536);
     let mut removed = input.clone();
     removed["export_mode"] = serde_json::json!("per_owner");
     assert!(serde_json::from_value::<ExternalLiveNvmeof>(removed).is_err());
@@ -92,21 +83,35 @@ fn external_live_options_default_inline_and_reject_unknown_fields() {
         serde_json::to_value(parsed.queue_geometry).unwrap(),
         serde_json::json!({"io_queues": 4, "queue_size": 128, "poll_queues": 0})
     );
-    input["leased_flush_min_frame_bytes"] = serde_json::json!(0);
-    assert_eq!(
-        serde_json::from_value::<ExternalLiveNvmeof>(input.clone())
-            .unwrap()
-            .leased_flush_min_frame_bytes,
-        0
-    );
-    input["inline_reads"] = serde_json::json!(false);
+    let mut native = input.clone();
+    native["leased_durability"] = serde_json::json!("native");
+    assert!(serde_json::from_value::<ExternalLiveNvmeof>(native).is_ok());
+    for (key, value) in [
+        ("leased_flush_min_frame_bytes", serde_json::json!(0)),
+        ("leased_sync", serde_json::json!("group_flush")),
+        ("leased_durability", serde_json::json!("synchronous")),
+    ] {
+        let mut stale = input.clone();
+        stale[key] = value;
+        let error = serde_json::from_value::<ExternalLiveNvmeof>(stale)
+            .expect_err("a removed durability key must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("live_nvmeof.{key} was removed from the main line")),
+            "{key}: {error}"
+        );
+    }
+    let mut stale = input.clone();
+    stale["inline_reads"] = serde_json::json!(false);
+    let error = serde_json::from_value::<ExternalLiveNvmeof>(stale)
+        .expect_err("the removed inline route selector must be refused");
     assert!(
-        !serde_json::from_value::<ExternalLiveNvmeof>(input.clone())
-            .unwrap()
-            .inline_reads
+        error
+            .to_string()
+            .contains("live_nvmeof.inline_reads was removed"),
+        "{error}"
     );
-    input["leased_durability"] = serde_json::json!("native");
-    assert!(serde_json::from_value::<ExternalLiveNvmeof>(input).is_err());
 }
 
 #[test]
@@ -145,7 +150,6 @@ fn external_preparation_launches_leased_owners_and_rejects_removed_keys() {
     let config = serde_json::json!({
         "guest_root": root.join("guest"), "addresses": ["127.0.0.1:44000"],
         "transport": {"kind": "tcp"}, "max_batches_per_partition": 16384,
-        "max_admitted_batches": 16384,
         "coordinator_cache_bytes": 0,
         "owner_wal_member_read": "async", "polling": "adaptive",
         "live_nvmeof": test_live_nvmeof(1)
@@ -209,7 +213,7 @@ fn external_preparation_selects_owner_wal_geometry() {
         "guest_root": root.join("guest"),
         "addresses": ["127.0.0.1:44000", "127.0.0.1:44001"],
         "transport": {"kind": "tcp"},
-        "max_batches_per_partition": 16384, "max_admitted_batches": 16384,
+        "max_batches_per_partition": 16384,
         "coordinator_cache_bytes": 0,
         "owner_wal_member_read": "async",
         "polling": "adaptive",
@@ -304,76 +308,65 @@ fn controller_live_preparation_input() -> serde_json::Value {
         "live_nvmeof": {
             "addresses": ["10.20.15.197"],
             "connect_timeout_ms": 30000,
-            "inline_reads": true, "io_timeout_ms": 30000,
+            "io_timeout_ms": 30000,
             "max_inflight_bytes": 16777216, "max_inflight_requests": 32,
             "port_id": 1000,
             "queue_geometry": {"io_queues": 1, "poll_queues": 0, "queue_size": 32},
             "service": 4420, "transport": "rdma",
-            "lease_ahead": true, "polled_writes": false
+            "polled_writes": false
         },
-        "max_admitted_batches": 1000000, "max_batches_per_partition": 16384,
-        "owner_transports": [{
-            "fabric": {"backend": "verbs", "source_address": "10.20.15.197"},
-            "kind": "ofi", "security": "trusted"
-        }],
+        "max_batches_per_partition": 16384,
+        "owner_transports": [{"kind": "tcp-trusted"}],
         "owner_wal_geometry": "native_default", "owner_wal_member_read": "async",
         "polling": "adaptive",
-        "transport": {
-            "fabric": {"backend": "verbs", "source_address": "10.20.15.196"},
-            "kind": "ofi", "security": "trusted"
-        }
+        "transport": {"kind": "tcp-trusted"}
     })
+}
+
+#[test]
+fn external_preparation_rejects_synchronous_tier_with_a_named_error() {
+    let mut value = controller_live_preparation_input();
+    value["durability_tier"] = serde_json::json!("synchronous");
+    let error = serde_json::from_value::<ExternalPreparationInput>(value)
+        .expect_err("the removed tier must be refused");
+    assert!(
+        error
+            .to_string()
+            .contains("durability_tier 'synchronous' was removed from the main line"),
+        "{error}"
+    );
 }
 
 #[test]
 fn external_live_input_accepts_explicit_write_settings() {
     let mut value = controller_live_preparation_input();
-    value["live_nvmeof"]["lease_ahead"] = serde_json::json!(false);
     value["live_nvmeof"]["polled_writes"] = serde_json::json!(true);
     value["live_nvmeof"]["leased_write_window"] = serde_json::json!(8);
-    value["live_nvmeof"]["leased_sync"] = serde_json::json!("per_frame_fua");
-    value["live_nvmeof"]["leased_flush_min_frame_bytes"] = serde_json::json!(8192);
     let input: ExternalPreparationInput = serde_json::from_value(value).unwrap();
     let live = input.live_nvmeof;
-    assert!(!live.lease_ahead);
     assert!(live.polled_writes);
     assert_eq!(live.leased_write_window, Some(8));
-    assert_eq!(
-        live.leased_sync,
-        tidehunter::distributed::tcp::LeasedSync::PerFrameFua
-    );
-    assert_eq!(live.leased_flush_min_frame_bytes, 8192);
 }
 
 #[test]
 fn external_live_input_defaults_write_settings_when_absent() {
     let mut value = controller_live_preparation_input();
     let live = value["live_nvmeof"].as_object_mut().unwrap();
-    live.remove("lease_ahead");
     live.remove("polled_writes");
     let input: ExternalPreparationInput = serde_json::from_value(value).unwrap();
     let live = input.live_nvmeof;
-    assert!(live.lease_ahead);
     assert!(!live.polled_writes);
     assert_eq!(live.leased_write_window, None);
-    assert_eq!(
-        live.leased_sync,
-        tidehunter::distributed::tcp::LeasedSync::GroupFlush
-    );
-    assert_eq!(live.leased_flush_min_frame_bytes, 65536);
 }
 
-#[cfg(feature = "fabric")]
 #[test]
 fn controller_live_input_preserves_write_settings_and_owner_documents() {
     let guard = tempfile::TempDir::with_prefix("kv-controller-live-settings-").expect("test tree");
     let root = guard.path().to_path_buf();
     let input = root.join("input.json");
-    for (name, ahead, polled) in [("controller", true, false), ("polled", false, true)] {
+    for (name, polled) in [("controller", false), ("polled", true)] {
         let mut value = controller_live_preparation_input();
-        value["live_nvmeof"]["lease_ahead"] = serde_json::json!(ahead);
         value["live_nvmeof"]["polled_writes"] = serde_json::json!(polled);
-        value["live_nvmeof"]["leased_flush_min_frame_bytes"] = serde_json::json!(8192);
         value["live_nvmeof"]["queue_geometry"]["poll_queues"] = serde_json::json!(u8::from(polled));
         fs::write(&input, serde_json::to_vec(&value).unwrap()).unwrap();
         let output = root.join(name);
@@ -381,9 +374,7 @@ fn controller_live_input_preserves_write_settings_and_owner_documents() {
         let remote: serde_json::Value =
             serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
         assert!(remote.get("history_persistence").is_none());
-        assert_eq!(remote["live_nvme"]["lease_ahead"], ahead);
         assert_eq!(remote["live_nvme"]["polled_writes"], polled);
-        assert_eq!(remote["live_nvme"]["leased_flush_min_frame_bytes"], 8192);
         assert_eq!(
             remote["live_nvme"]["queue_geometry"],
             value["live_nvmeof"]["queue_geometry"]
@@ -410,7 +401,7 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
         "addresses": (0..5).map(|i| format!("127.0.0.1:{}", 44000 + i)).collect::<Vec<_>>(),
         "transport": {"kind": "tcp"},
         "owner_wal_geometry": "research",
-        "max_batches_per_partition": 16384, "max_admitted_batches": 16384,
+        "max_batches_per_partition": 16384,
         "coordinator_cache_bytes": 1024_u64 * 1024 * 1024,
         "owner_wal_member_read": "async",
         "polling": "adaptive",
@@ -426,13 +417,14 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
     prepare_external_case_file(&input, &derived_output).unwrap();
     let derived: serde_json::Value =
         serde_json::from_slice(&fs::read(derived_output.join("remote.json")).unwrap()).unwrap();
-    // Five owners, automatic lanes budget the 16-lane cap, 8 MiB rings: the
-    // grant cache, the cache and the pending window.
-    let per_lane = 8_u64 * 8 * 1024 * 1024;
-    let expected = 5 * 16 * per_lane + 1024 * 1024 * 1024 + 64 * 1024 * 1024;
+    // 256 rings of 160 KiB, then 32 grants and 16,320 pins of metadata for each
+    // of the five owners, the cache and the pending window.
+    let rings = 256_u64 * 160 * 1024;
+    let owners = 5 * (32 * 8448 + 16_320 * 128);
+    let expected = rings + owners + 1024 * 1024 * 1024 + 64 * 1024 * 1024;
     assert_eq!(
         derived["read_memory_allowance_bytes"], expected,
-        "the derived allowance covers the grant-cache charge"
+        "the derived allowance covers the rings and the owner metadata"
     );
     // A declared allowance that cannot hold the cache and the pending window
     // is refused before any file is written.
@@ -466,14 +458,10 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
         prepare_external_case_file(&input, &output).unwrap();
         let remote: serde_json::Value =
             serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
-        assert_eq!(remote["live_nvme"]["leased_durability"], "native");
-        assert_eq!(remote["pin_read_lanes"], false);
+        assert_eq!(remote["read_grants_per_owner"], 32);
         assert!(remote.get("read_lanes").is_none());
-        assert_eq!(remote["live_nvme"]["inline_reads"], true);
-        assert_eq!(remote["live_nvme"]["lease_ahead"], true);
+        assert!(remote["live_nvme"].get("inline_reads").is_none());
         assert_eq!(remote["live_nvme"]["polled_writes"], false);
-        assert_eq!(remote["live_nvme"]["leased_sync"], "group_flush");
-        assert_eq!(remote["live_nvme"]["leased_flush_min_frame_bytes"], 65536);
         assert_eq!(
             remote["live_nvme"]["queue_geometry"],
             serde_json::json!({"io_queues": 4, "queue_size": 128, "poll_queues": 0})
@@ -500,11 +488,6 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
                 Some(4421 + 2 * partition)
             );
         }
-        // The automatic lane count is per owner, so the 16-owner colocated
-        // shape would outgrow the reviewed 8 GiB declaration on a wide
-        // coordinator. Pin it: this loop proves the colocated owner identities
-        // and port bases, not lane sizing.
-        config["read_lanes"] = serde_json::json!(2);
         for count in [1, 2, 4, 16] {
             config["addresses"] = serde_json::json!(
                 (0..count)
@@ -553,31 +536,22 @@ fn external_coordinator_allowance_derives_the_grant_cache_and_keeps_a_declared_v
             serde_json::json!(["10.1.0.1", "10.1.0.2", "10.1.0.3", "10.1.0.4", "10.1.0.5"]);
         config["live_nvmeof"]["queue_geometry"] =
             serde_json::json!({"io_queues": 4, "queue_size": 32, "poll_queues": 0});
-        config["pin_read_lanes"] = serde_json::json!(true);
-        config["read_lanes"] = serde_json::json!(4);
-        for tier in ["native", "synchronous"] {
-            for inline_reads in [true, false] {
-                config["live_nvmeof"]["inline_reads"] = serde_json::json!(inline_reads);
-                config["durability_tier"] = serde_json::json!(tier);
-                write_input(&config);
-                let output = root.join(format!("live-{tier}-{inline_reads}"));
-                prepare_external_case_file(&input, &output).unwrap();
-                let remote: serde_json::Value =
-                    serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
-                assert_eq!(remote["live_nvme"]["leased_durability"], tier);
-                assert_eq!(remote["pin_read_lanes"], true);
-                assert_eq!(remote["read_lanes"], 4);
-                assert_eq!(remote["live_nvme"]["inline_reads"], inline_reads);
-                assert_eq!(
-                    remote["live_nvme"]["queue_geometry"],
-                    config["live_nvmeof"]["queue_geometry"]
-                );
-                let client: tidehunter::distributed::tcp::LiveClientConfig =
-                    serde_json::from_value(remote["live_nvme"].clone()).unwrap();
-                assert_eq!(client.queue_geometry.io_queues, 4);
-                assert_eq!(client.queue_geometry.queue_size, 32);
-                assert_eq!(client.queue_geometry.poll_queues, 0);
-            }
+        {
+            write_input(&config);
+            let output = root.join("live-native");
+            prepare_external_case_file(&input, &output).unwrap();
+            let remote: serde_json::Value =
+                serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
+            assert!(remote["live_nvme"].get("inline_reads").is_none());
+            assert_eq!(
+                remote["live_nvme"]["queue_geometry"],
+                config["live_nvmeof"]["queue_geometry"]
+            );
+            let client: tidehunter::distributed::tcp::LiveClientConfig =
+                serde_json::from_value(remote["live_nvme"].clone()).unwrap();
+            assert_eq!(client.queue_geometry.io_queues, 4);
+            assert_eq!(client.queue_geometry.queue_size, 32);
+            assert_eq!(client.queue_geometry.poll_queues, 0);
         }
         config["addresses"][1] = config["addresses"][0].clone();
         write_input(&config);
@@ -625,8 +599,7 @@ fn rejects_authority_limit_above_engine_bound_before_emitting_launch_files() {
         "guest_root": root.join("guest"),
         "addresses": (0..5).map(|i| format!("127.0.0.1:{}", 44000 + i)).collect::<Vec<_>>(),
         "transport": {"kind":"tcp"},
-        "max_batches_per_partition": 16384,
-        "max_admitted_batches": 1_048_576,
+        "max_batches_per_partition": 1_048_576,
         "coordinator_cache_bytes": 0,
         "owner_wal_member_read": "async",
         "polling": "adaptive",
@@ -639,7 +612,7 @@ fn rejects_authority_limit_above_engine_bound_before_emitting_launch_files() {
     assert!(!output_exists);
 }
 
-fn receipt(partition: u32, address: &str, tier: DurabilityTier) -> tcp_cluster::OwnerReceipt {
+fn receipt(partition: u32, address: &str) -> tcp_cluster::OwnerReceipt {
     tcp_cluster::OwnerReceipt {
         partition,
         address: address.to_owned(),
@@ -648,8 +621,6 @@ fn receipt(partition: u32, address: &str, tier: DurabilityTier) -> tcp_cluster::
         boot_id: "b".to_owned(),
         started_unix_ns: 1,
         durability: tcp_cluster::ReceiptDurability {
-            tier,
-            max_unsynced_age_ms: None,
             max_pending_completions: 8,
         },
     }
@@ -661,86 +632,32 @@ fn one_owner_receipt_cannot_confirm_several_partitions_or_foreign_identities() {
         (0, "10.0.0.1:9400".to_owned()),
         (1, "10.0.0.2:9400".to_owned()),
     ];
-    let good = [
-        receipt(0, "10.0.0.1:9400", DurabilityTier::Synchronous),
-        receipt(1, "10.0.0.2:9400", DurabilityTier::Synchronous),
-    ];
-    let confirm = |receipts: &[tcp_cluster::OwnerReceipt], tier| {
-        confirm_owner_receipts(receipts, &[0, 1], &endpoints, tier)
+    let good = [receipt(0, "10.0.0.1:9400"), receipt(1, "10.0.0.2:9400")];
+    let confirm = |receipts: &[tcp_cluster::OwnerReceipt]| {
+        confirm_owner_receipts(receipts, &[0, 1], &endpoints)
     };
-    assert!(confirm(&good, DurabilityTier::Synchronous).is_ok());
+    assert!(confirm(&good).is_ok());
     // The same receipt listed for both partitions.
     let copied = [good[0].clone(), good[0].clone()];
-    assert!(confirm(&copied, DurabilityTier::Synchronous).is_err());
-    // A receipt from another endpoint or another tier.
-    let foreign = [
-        good[0].clone(),
-        receipt(1, "10.0.0.9:9400", DurabilityTier::Synchronous),
-    ];
-    assert!(confirm(&foreign, DurabilityTier::Synchronous).is_err());
-    assert!(confirm(&good, DurabilityTier::Native).is_err());
+    assert!(confirm(&copied).is_err());
+    // A receipt from another endpoint.
+    let foreign = [good[0].clone(), receipt(1, "10.0.0.9:9400")];
+    assert!(confirm(&foreign).is_err());
     // A missing receipt, and a receipt with no launch nonce.
-    assert!(confirm(&good[..1], DurabilityTier::Synchronous).is_err());
+    assert!(confirm(&good[..1]).is_err());
     let mut unlaunched = good;
     unlaunched[1].launch_nonce.clear();
-    assert!(confirm(&unlaunched, DurabilityTier::Synchronous).is_err());
+    assert!(confirm(&unlaunched).is_err());
 }
 
 #[test]
-fn owner_transport_selection_never_reuses_a_bound_coordinator_source() {
-    let coordinator = Transport::Ofi {
-        fabric: tidehunter::distributed::tcp::FabricConfig {
-            backend: tidehunter::distributed::tcp::FabricBackend::Verbs,
-            domain: Some("mlx5_0".into()),
-            source_address: Some(std::net::IpAddr::from([10, 0, 0, 1])),
-            slots: None,
-        },
-        security: FabricSecurity::Trusted,
-    };
-    assert!(select_owner_transports(&coordinator, None, 2).is_err());
+fn owner_transport_selection_requires_one_matching_transport_per_owner() {
     assert!(select_owner_transports(&Transport::Tcp, Some(vec![Transport::Tcp]), 2).is_err());
+    let mixed = vec![Transport::Tcp, Transport::TcpTrusted];
+    assert!(select_owner_transports(&Transport::Tcp, Some(mixed), 2).is_err());
 
     let tcp = select_owner_transports(&Transport::Tcp, None, 2).unwrap();
     assert_eq!(tcp, [Transport::Tcp, Transport::Tcp]);
-}
-
-#[cfg(feature = "fabric")]
-#[test]
-fn owner_transport_selection_preserves_host_local_bindings() {
-    use tidehunter::distributed::tcp::{FabricBackend, FabricConfig};
-
-    let coordinator = Transport::Ofi {
-        fabric: FabricConfig {
-            backend: FabricBackend::Verbs,
-            domain: Some("coordinator0".into()),
-            source_address: Some(std::net::IpAddr::from([10, 0, 0, 1])),
-            slots: None,
-        },
-        security: FabricSecurity::Trusted,
-    };
-    let owner_transports = vec![
-        Transport::Ofi {
-            fabric: FabricConfig {
-                backend: FabricBackend::Verbs,
-                domain: Some("owner0".into()),
-                source_address: Some(std::net::IpAddr::from([10, 1, 0, 1])),
-                slots: None,
-            },
-            security: FabricSecurity::Trusted,
-        },
-        Transport::Ofi {
-            fabric: FabricConfig {
-                backend: FabricBackend::Verbs,
-                domain: Some("owner1".into()),
-                source_address: Some(std::net::IpAddr::from([10, 2, 0, 1])),
-                slots: None,
-            },
-            security: FabricSecurity::Trusted,
-        },
-    ];
-    let selected =
-        select_owner_transports(&coordinator, Some(owner_transports.clone()), 2).unwrap();
-    assert_eq!(selected, owner_transports);
 }
 
 #[test]
@@ -774,26 +691,6 @@ fn coordinator_interval_requires_monotone_complete_boundary_snapshots() {
     assert!(coordinator_interval_delta(&baseline, &reset).is_err());
 }
 
-#[cfg(not(feature = "fabric"))]
-#[test]
-fn rejects_selected_ofi_before_services_when_feature_is_disabled() {
-    // parse_options rejects a missing external_remote_config (and, without
-    // nvmeof, the whole backend) before it reaches the transport, so check
-    // the transport guard it then applies directly.
-    let transport: Transport = serde_json::from_value(serde_json::json!({
-        "kind": "ofi",
-        "fabric": {"backend": "verbs", "domain": "mlx5_0"},
-        "security": "mutual-tls"
-    }))
-    .unwrap();
-    let error = transport.validate().unwrap_err().to_string();
-    assert!(
-        error.contains("OFI transport requires experimental-fabric"),
-        "{error}"
-    );
-    assert!(Transport::Tcp.validate().is_ok());
-}
-
 #[test]
 fn value_cache_size_reaches_the_synthetic_shape() {
     for cache in [0, 1_000] {
@@ -825,7 +722,6 @@ fn external_remote_options() -> serde_json::Value {
             "ca": "", "cert": "", "key": "", "server_name": "node-0"
         },
         "timeout": {"secs": 30, "nanos": 0},
-        "max_admitted_batches": 1_000,
         "max_pending_batches": 8,
         "max_pending_bytes": 67_108_864,
         "read_cache_bytes": 8_388_608,
@@ -838,8 +734,7 @@ fn external_remote_options() -> serde_json::Value {
             "max_inflight_requests": 32,
             "max_inflight_bytes": 16_777_216,
             "connect_timeout_ms": 30_000,
-            "io_timeout_ms": 30_000,
-            "leased_durability": "native"
+            "io_timeout_ms": 30_000
         }
     })
 }
@@ -991,7 +886,6 @@ fn external_preparation_omits_removed_contract_mode_keys() {
     let base = serde_json::json!({
         "guest_root": root.join("guest"), "addresses": ["127.0.0.1:44000"],
         "transport": {"kind": "tcp"}, "max_batches_per_partition": 16384,
-        "max_admitted_batches": 16384,
         "coordinator_cache_bytes": 0,
         "owner_wal_member_read": "async", "polling": "adaptive",
         "live_nvmeof": test_live_nvmeof(1)
@@ -1006,78 +900,4 @@ fn external_preparation_omits_removed_contract_mode_keys() {
         "the prepared document must not name removed modes: {raw}"
     );
     let _: RemoteDatabaseConfig = serde_json::from_value(raw).unwrap();
-}
-
-/// The prepared coordinator document carries the requested frame layout. An
-/// input that omits the key still selects the block layout and names it
-/// explicitly, because the engine resolves an absent key to `pack` at the
-/// native tier.
-#[test]
-fn external_preparation_records_frame_packing_and_names_the_block_default() {
-    use tidehunter::distributed::remote_db::FramePacking;
-    let guard = tempfile::TempDir::with_prefix("kv-frame-packing-").expect("test tree");
-    let root = guard.path().to_path_buf();
-    let input = root.join("input.json");
-    let base = serde_json::json!({
-        "guest_root": root.join("guest"), "addresses": ["127.0.0.1:44000"],
-        "transport": {"kind": "tcp"}, "max_batches_per_partition": 16384,
-        "max_admitted_batches": 16384,
-        "coordinator_cache_bytes": 0,
-        "owner_wal_member_read": "async", "polling": "adaptive",
-        "live_nvmeof": test_live_nvmeof(1)
-    });
-    let default: ExternalPreparationInput = serde_json::from_value(base.clone()).unwrap();
-    assert_eq!(
-        default.frame_packing, None,
-        "an omitted frame_packing key must leave the prepare input layout unset"
-    );
-    fs::write(&input, serde_json::to_vec(&base).unwrap()).unwrap();
-    let default_output = root.join("default");
-    prepare_external_case_file(&input, &default_output).unwrap();
-    let default_remote: RemoteDatabaseConfig =
-        serde_json::from_slice(&fs::read(default_output.join("remote.json")).unwrap()).unwrap();
-    assert_eq!(
-        default_remote.frame_packing,
-        Some(FramePacking::Off),
-        "the block layout must reach the prepared document explicitly"
-    );
-    assert_eq!(
-        default_remote.effective_frame_packing(),
-        FramePacking::Off,
-        "the prepared document must open with the block layout"
-    );
-    let raw: serde_json::Value =
-        serde_json::from_slice(&fs::read(default_output.join("remote.json")).unwrap()).unwrap();
-    assert_eq!(
-        raw.get("frame_packing"),
-        Some(&serde_json::json!("off")),
-        "the block default must name itself in the prepared document: {raw}"
-    );
-
-    let mut packed = base.clone();
-    packed["frame_packing"] = serde_json::json!("pack");
-    fs::write(&input, serde_json::to_vec(&packed).unwrap()).unwrap();
-    let packed_output = root.join("pack");
-    prepare_external_case_file(&input, &packed_output).unwrap();
-    let packed_remote: RemoteDatabaseConfig =
-        serde_json::from_slice(&fs::read(packed_output.join("remote.json")).unwrap()).unwrap();
-    assert_eq!(
-        packed_remote.frame_packing,
-        Some(FramePacking::Pack),
-        "the requested layout must reach the prepared document"
-    );
-
-    let mut unknown = base;
-    unknown["frame_packing"] = serde_json::json!("blocked");
-    fs::write(&input, serde_json::to_vec(&unknown).unwrap()).unwrap();
-    let rejected = root.join("rejected");
-    let error = refusal(&input, &rejected);
-    assert!(
-        error.contains("blocked") && error.contains("pack"),
-        "the refusal names the refused layout: {error}"
-    );
-    assert!(
-        !rejected.exists(),
-        "an unknown layout must not produce a prepared case"
-    );
 }

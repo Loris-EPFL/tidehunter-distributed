@@ -19,11 +19,10 @@ impl Db {
 /// Cumulative; a window is a difference of two visits.
 pub(super) fn visit_coordinator_io(set: &mut impl FnMut(&'static str, u64)) {
     let io = coordinator_io_snapshot();
-    let mut category = |names: [&'static str; 4], value: FileIo| {
+    let mut category = |names: [&'static str; 3], value: FileIo| {
         set(names[0], value.bytes);
         set(names[1], value.file_syncs);
         set(names[2], value.dir_syncs);
-        set(names[3], value.allocated_bytes);
     };
     macro_rules! categories {
         ($($field:ident),+ $(,)?) => {
@@ -32,12 +31,10 @@ pub(super) fn visit_coordinator_io(set: &mut impl FnMut(&'static str, u64)) {
                     concat!("coordinator_io_", stringify!($field), "_bytes"),
                     concat!("coordinator_io_", stringify!($field), "_file_syncs"),
                     concat!("coordinator_io_", stringify!($field), "_dir_syncs"),
-                    concat!("coordinator_io_", stringify!($field), "_allocated_bytes"),
                 ],
                 io.$field,
             );)+
         };
     }
     categories!(manifest_adopt, open, durable_cut);
-    set("coordinator_io_allocation_errors", io.allocation_errors);
 }

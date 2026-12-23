@@ -156,8 +156,6 @@ REVIEWED_SPEC = {
     'max_cases': 2000, 'offered_rates': [1000, 10000, 50000],
     'offered_seconds': 8, 'case_deadline_seconds': 600, 'hard_deadline_seconds': FLEET_SECONDS,
     'export_reserve_seconds': 900,
-    # Reviewed with the earlier synchronous matrix default; explicit since native became default.
-    'durability_tier': 'synchronous',
     'diagnostics': {'write_profile_limit': 256, 'read_profile_limit': 256, 'write_timeline_limit': 8192,
                     'valkey_profile_limit': 256},
 }
@@ -541,13 +539,13 @@ PERF_SPEC = {
     'perf_variant': workflow_input.cloud_campaign.PERF_VARIANT,
     'perf_diagnostics': True, 'owner_hosts': 5,
 }
-PERF_MATRIX_SHA256 = '516fc4c7e104c2a628ef6b8503dcf441e3f428ff9c5ce28b5958941f8bde68c9'
+PERF_MATRIX_SHA256 = 'e0efe6d215dde78e5e128ac1d6d21eaaac9b48b664ad2f2b7b8cf36f4a4c0976'
 
 # Matrix digests bind the exact reviewed job order and content.
 FOCUSED_MATRIX_SHA256 = {
     'nvmeof_path_compact': 'd830e7c32fd715a794328445a26c2d9e62a76188d5dbd12a9471712a90212772',
     'nvmeof_path_core': 'f59942def5dc313b09c41dffa0df4d604f57e110f359dd12b2af75f5deea121c',
-    'nvmeof_path_fix': 'a6c9f07e1d9b60c3145e261014250fb61e655517268c6755585100078303f9ae',
+    'nvmeof_path_fix': '0945ea33732adc6b701b2e437ac379111afbcd8bed423662fe0047091335f2c3',
     'nvmeof_first_put': 'bc17406e8712b9ad7f49662554bcca316cff7c87774216c39c5cc42aebe1efdc',
     'nvmeof_contracts': 'cb960b1bcddd75fe950d5648b79644b217f3243e1fa6e45b3b427c5964ea699a',
     'nvmeof_contracts_crossing': 'df39156bd7680bb8702a4270f87ea98a68af9321564e2634f54a7d09170db150',
@@ -1867,6 +1865,7 @@ def offline_preflight(go):
     _check_config(config, spec, args['surcharge_cents'])
     spec = copy.deepcopy(spec)
     reviewed_jobs = _reviewed_jobs(spec)
+    workflow_input.cloud_campaign.require_launchable(spec.get('selection'))
     expected_cases = expected_case_count(spec)
     config = dict(config, machine_type=config.get('machine_type', 'z4m-highmem-16'))
     if spec.get('native_twin') is not None:
@@ -2100,24 +2099,24 @@ def _admit_live_pair(records, hosts, spec, rdma_device, run_id=None):
         raise ValueError('two-host live NVMe qualification proof missing')
     for transport in sorted(required):
         tiers = proofs[transport]
-        if not isinstance(tiers, dict) or set(tiers) != {'native', 'synchronous'}:
-            raise ValueError('live NVMe qualification requires both durability tiers')
-        for tier, result in tiers.items():
-            if not isinstance(result, dict):
-                raise ValueError('invalid live NVMe qualification proof')
-            remote_config = gcp_live_qualification.admit_prepared_live_client(result)
-            address = 'rdma_ip' if transport == 'rdma' else 'internal_ip'
-            if transport == 'rdma' and any(
-                    not isinstance(result.get(key), dict)
-                    or not isinstance(result[key].get('before'), dict)
-                    or result[key]['before'].get('device') != rdma_device
-                    for key in ('coordinator_counters', 'owner_counters')):
-                raise ValueError('physical RDMA evidence does not match the admitted device')
-            gcp_live_qualification.admit(result.get('proof'), transport, owner[address], coordinator[address],
-                                         owner['internal_ip'], result.get('coordinator_counters'),
-                                         result.get('owner_counters'), target='kernel', tier=tier,
-                                         owner_launch=result.get('owner_launch'), owner_receipt=result.get('owner_receipt'),
-                                         remote_config=remote_config)
+        if not isinstance(tiers, dict) or set(tiers) != {'native'}:
+            raise ValueError('live NVMe qualification requires the native durability contract')
+        result = tiers['native']
+        if not isinstance(result, dict):
+            raise ValueError('invalid live NVMe qualification proof')
+        remote_config = gcp_live_qualification.admit_prepared_live_client(result)
+        address = 'rdma_ip' if transport == 'rdma' else 'internal_ip'
+        if transport == 'rdma' and any(
+                not isinstance(result.get(key), dict)
+                or not isinstance(result[key].get('before'), dict)
+                or result[key]['before'].get('device') != rdma_device
+                for key in ('coordinator_counters', 'owner_counters')):
+            raise ValueError('physical RDMA evidence does not match the admitted device')
+        gcp_live_qualification.admit(result.get('proof'), transport, owner[address], coordinator[address],
+                                     owner['internal_ip'], result.get('coordinator_counters'),
+                                     result.get('owner_counters'), target='kernel', tier='native',
+                                     owner_launch=result.get('owner_launch'), owner_receipt=result.get('owner_receipt'),
+                                     remote_config=remote_config)
 
 
 
@@ -3112,6 +3111,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     # The reviewed jobs are admitted before the window fields below are
     # normalized; the image trace admission uses this exact list.
     reviewed_jobs = _reviewed_jobs(spec)
+    workflow_input.cloud_campaign.require_launchable(spec.get('selection'))
     expected_cases = expected_case_count(spec)
     host_count = spec.get('owner_hosts', 5) + 1
     config = dict(config, machine_type=config.get('machine_type', 'z4m-highmem-16'))

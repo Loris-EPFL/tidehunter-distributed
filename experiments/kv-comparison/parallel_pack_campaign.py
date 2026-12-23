@@ -15,6 +15,10 @@ c1/c16/c64, one overwrite put at c64 and one mix50 at c16. The native window
 mirrors the two larger sizes without a packing arm (a native host has no
 leased frame path).
 
+The engine now has only the packed layout, so a run of these windows cannot
+measure packing OFF again; the cells and their labels stay for the sealed
+evidence.
+
 The window reservations are two hours on the priced fleets. The plan applies
 the reviewed drop order (16 KiB native, then 4 KiB pack OFF, then the c1
 reads) when the full set does not fit the remaining budget or a reservation,

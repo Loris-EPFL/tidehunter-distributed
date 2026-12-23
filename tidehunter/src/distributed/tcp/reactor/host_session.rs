@@ -5,35 +5,22 @@
 //! Some(id) }` hands the session, with that first request, to the database's
 //! ordinary loop; `Status { database: None }` keeps it at host scope, where
 //! only Status, ProvisionDatabase and DropDatabase are served, one at a time.
-//! A `SessionProbe` is never host-scoped: the write resume always binds one
-//! database. The binding never changes afterwards.
+//! A `SessionProbe` is never host-scoped: every caller binds one database. The
+//! binding never changes afterwards.
 
 use super::super::host::actor::{ActorHandle, DropRequest, ProvisionRequest, Reply};
 use super::super::host::{DatabaseProvisionSpec, HostCore, HostStatus};
 use super::super::progress_wait::{WaitSet, Woke};
 use super::*;
 
-/// Bound of one fallback sleep when the fabric provider does not park.
-const HOST_FABRIC_WAIT: Duration = Duration::from_millis(1);
-
-/// Wait for host-session I/O readiness or shutdown. TCP arms the socket and the
-/// stop wake. A fabric session uses the provider's bounded CQ wait; without a
-/// provider wait capability it keeps the short host sleep.
+/// Wait for host-session I/O readiness or shutdown: the socket and the stop
+/// wake.
 fn wait_host_io(
     stream: &mut Session,
     deadline: Option<Instant>,
     shutdown: Option<&ServeShutdown>,
     write: bool,
 ) -> Result<(), TcpError> {
-    if stream.is_fabric() {
-        let wait_deadline =
-            deadline.unwrap_or_else(|| Instant::now() + IDLE_SHUTDOWN_CHECK_INTERVAL);
-        let (progressed, waited) = stream.progress(Some(wait_deadline))?;
-        if !progressed && waited.is_none() && !shutdown.is_some_and(ServeShutdown::is_stopped) {
-            thread::sleep(HOST_FABRIC_WAIT);
-        }
-        return Ok(());
-    }
     let mut set = WaitSet::new_until(deadline);
     if write {
         set.socket_write(&stream.sock.socket)?;
@@ -81,7 +68,7 @@ fn receive_request(
                 "owner I/O deadline expired: a request frame stayed incomplete",
             ));
         }
-        let (progressed, _) = stream.progress(None)?;
+        let progressed = stream.progress()?;
         match stream.receive(limits.max_frame_bytes) {
             Ok(Some((frame, frame_len))) => {
                 let envelope = stream.decode(&frame[..frame_len], limits.max_frame_bytes)?;
@@ -123,7 +110,7 @@ fn send_response(
                 "owner I/O deadline expired while sending a host response",
             ));
         }
-        let (progressed, _) = stream.progress(None)?;
+        let progressed = stream.progress()?;
         if !progressed {
             wait_host_io(stream, Some(deadline), Some(shutdown), true)?;
             if shutdown.is_stopped() {
@@ -182,6 +169,17 @@ pub(in super::super) fn serve_host_session(
     }
     let bound = first_request_binding(&first.body)?;
     if let Some(database) = bound {
+        if let Some(error) = core.legacy_synchronous_error(&database) {
+            send_response(
+                &mut stream,
+                first.id,
+                Response::Error(error.into()),
+                limits,
+                shutdown,
+            )?;
+            stream.abort();
+            return Ok(());
+        }
         let Some((node, lease)) = core.route_for_session(&database) else {
             // Typed absence for the coordinator, then close the session.
             let error = kind_error(
@@ -256,7 +254,7 @@ pub(in super::super) fn serve_host_session(
                 partition,
                 shape_yaml,
                 live_target,
-            } => core.serving().and_then(|(limits, principal)| {
+            } => core.serving().and_then(|(_, principal)| {
                 let reply = actor.submit_provision(
                     ProvisionRequest {
                         database,
@@ -266,13 +264,11 @@ pub(in super::super) fn serve_host_session(
                             live_target,
                         },
                     },
-                    limits,
                     principal,
                 )?;
                 wait_reply(&reply, deadline, shutdown).map(|ack| Response::ProvisionDatabase {
                     database: ack.database,
                     partition: ack.partition,
-                    durability_tier: ack.durability_tier,
                 })
             }),
             Request::DropDatabase {
@@ -386,7 +382,6 @@ impl HostClient {
             tls,
             client_config,
             Instant::now() + timeout,
-            false,
         )?
         .session;
         let mut client = Self {
@@ -423,13 +418,13 @@ impl HostClient {
         self.status.as_ref()
     }
 
-    /// Provision (or confirm) one database. The echoed identity, partition
-    /// and tier are checked before the success is used.
+    /// Provision (or confirm) one database. The echoed identity and partition
+    /// are checked before the success is used.
     pub(crate) fn provision(
         &mut self,
         database: [u8; 16],
         spec: &DatabaseProvisionSpec,
-    ) -> Result<crate::distributed::durability::DurabilityTier, TcpError> {
+    ) -> Result<(), TcpError> {
         let response = self.exchange(&Request::ProvisionDatabase {
             database,
             partition: spec.partition.clone(),
@@ -440,17 +435,11 @@ impl HostClient {
             Response::ProvisionDatabase {
                 database: echoed,
                 partition,
-                durability_tier,
-            } if echoed == database
-                && partition == spec.partition.partition
-                && durability_tier == spec.live_target.durability_tier =>
-            {
-                Ok(durability_tier)
-            }
+            } if echoed == database && partition == spec.partition.partition => Ok(()),
             Response::ProvisionDatabase { .. } => Err(kind_error(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "owner {} echoed a different provision identity or tier",
+                    "owner {} echoed a different provision identity",
                     self.endpoint
                 ),
             )),
@@ -510,7 +499,7 @@ impl HostClient {
                     ),
                 ));
             }
-            let (progressed, _) = self.stream.progress(None)?;
+            let progressed = self.stream.progress()?;
             let Some((frame, frame_len)) = self.stream.receive(self.frame_limit)? else {
                 if !progressed {
                     let writable = !self.stream.output.is_empty();

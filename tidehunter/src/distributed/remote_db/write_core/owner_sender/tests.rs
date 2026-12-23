@@ -1,7 +1,7 @@
 use super::*;
 use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
 use crate::distributed::test_bounds::PROGRESS_CAP;
-use crate::distributed::types::{BatchId, BatchVersion};
+use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
 use minibytes::Bytes;
 use std::thread;
@@ -9,10 +9,7 @@ use std::thread;
 fn batch() -> CompleteBatch {
     CompleteBatch::new(
         &KeyShape::new_single(8, 1, KeyType::uniform(1)),
-        BatchId {
-            database: [1; 16],
-            operation: [2; 16],
-        },
+        [1; 16],
         BatchVersion {
             epoch: 1,
             sequence: 1,
@@ -40,7 +37,7 @@ fn full_control_wait_releases_order_and_recaptures_its_fence() {
     *sender.waiting.lock() = Some(waiting);
     let (reply, pending) = mpsc::sync_channel(1);
     let sending = Arc::clone(&sender);
-    let send = thread::spawn(move || sending.send(Command::Stats(reply)));
+    let send = thread::spawn(move || sending.send(Command::FinishProfile(reply)));
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     // Full admission has no effect and must not retain owner.order.
     assert!(matches!(pending.try_recv(), Err(mpsc::TryRecvError::Empty)));
@@ -69,8 +66,8 @@ fn full_control_wait_releases_order_and_recaptures_its_fence() {
         1
     );
     assert_eq!(queue.head(), control.before_owner_seq);
-    let Command::Stats(reply) = control.command else {
-        panic!("expected ordered stats control");
+    let Command::FinishProfile(reply) = control.command else {
+        panic!("expected ordered profile control");
     };
     drop(reply);
     assert!(matches!(
@@ -88,7 +85,7 @@ fn expired_full_control_has_no_effect_and_receiver_drop_wakes_waiters() {
     let (reply, pending) = mpsc::sync_channel(1);
     assert!(
         sender
-            .send_until(Command::Stats(reply), Instant::now())
+            .send_until(Command::FinishProfile(reply), Instant::now())
             .is_err()
     );
     assert!(matches!(
@@ -114,7 +111,7 @@ fn explicit_close_wakes_full_sender_and_retains_only_admitted_commands() {
     *sender.waiting.lock() = Some(waiting);
     let sending = Arc::clone(&sender);
     let (reply, pending) = mpsc::sync_channel(1);
-    let send = thread::spawn(move || sending.send(Command::Stats(reply)));
+    let send = thread::spawn(move || sending.send(Command::FinishProfile(reply)));
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     sender.close();
     sender.close();
@@ -188,4 +185,61 @@ fn control_handles_preserve_closed_and_deadline_admission_errors() {
     assert!(!invoked.load(Ordering::Relaxed));
     assert!(receiver.recv().is_err());
     database.shutdown().unwrap();
+}
+
+/// A worker with a full local queue takes no entry, with a control pending or
+/// not.
+#[test]
+fn a_poll_without_budget_takes_no_entry() {
+    let queue = Arc::new(OwnerQueue::new(4));
+    let (sender, receiver) = OwnerSender::channel(1, Arc::clone(&queue), Duration::from_secs(5));
+    let (owner_sequence, _) = queue.reserve(|| 1);
+    let head = queue.head();
+    let bound = |budget| receiver.poll(&queue, budget, |_| {}).0;
+    assert_eq!(bound(0), head);
+    assert_eq!(bound(1), owner_sequence + 1);
+    sender.send(Command::QueueReady).unwrap();
+    assert_eq!(bound(0), head);
+}
+
+#[test]
+fn a_dropped_receiver_stops_the_sender() {
+    let queue = Arc::new(OwnerQueue::new(4));
+    let (sender, receiver) = OwnerSender::channel(1, queue, Duration::from_secs(5));
+    assert!(!sender.stopped(), "the worker holds its receiver");
+    drop(receiver);
+    assert!(sender.stopped(), "a gone worker is seen without a send");
+}
+
+/// The worker's wait returns on every wake: a control whose token another park
+/// consumed first, a READY unpark and the close of the sender.
+#[test]
+fn park_recv_loses_no_wake() {
+    let (done, finished) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let queue = Arc::new(OwnerQueue::new(4));
+        let (sender, receiver) = OwnerSender::channel(2, queue, Duration::from_secs(5));
+        sender.set_worker(thread::current());
+        sender.send(Command::QueueReady).unwrap();
+        // Consumes the send's token, as a park between the worker's poll and
+        // its wait would.
+        thread::park();
+        let control = receiver.park_recv().expect("the queued control");
+        assert!(matches!(control.command, Command::QueueReady));
+        sender.unpark_worker();
+        assert!(matches!(
+            receiver.park_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        sender.close();
+        thread::park();
+        assert!(matches!(
+            receiver.park_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(PROGRESS_CAP)
+        .expect("every wake returns from park_recv");
 }

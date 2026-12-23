@@ -57,7 +57,10 @@ const PREFIXES: u8 = 4;
 const KEYS_PER_PREFIX: u8 = 16;
 const SENTINELS: u8 = 4;
 const SENTINEL_PREFIX: u8 = 0xee;
-const VALUE_BYTES: usize = 160;
+/// Large enough that the dead prefix of a hybrid stream passes one owner WAL
+/// file: the pass cuts only whole files, and each of the five owners holds
+/// about a fifth of the puts.
+const VALUE_BYTES: usize = 320;
 /// Completion deadline of one observed relocation pass. The wait ends on the
 /// worker's completion signal; the deadline only bounds a stuck worker (TST-9).
 pub(super) const PASS_DEADLINE: Duration = Duration::from_secs(120);

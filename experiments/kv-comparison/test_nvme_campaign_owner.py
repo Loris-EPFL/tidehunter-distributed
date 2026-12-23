@@ -21,7 +21,8 @@ class OwnerLifecycleTests(unittest.TestCase):
         (self.node / 'storage').mkdir(parents=True)
         self.launch = {
             'listen': '10.0.0.1:9400', 'ready_file': str(self.node / 'ready'),
-            'launch_nonce': 'nonce-0', 'durability': {'tier': 'synchronous'},
+            'launch_nonce': 'nonce-0',
+            'durability': {'max_pending_completions': 8},
             'node': {'partition': {'partition': 0, 'inventory': {'database': [7] * 16}}}}
         (self.node / 'launch.yaml').write_text(yaml.safe_dump(self.launch))
         (self.node / 'launch.yaml').chmod(0o600)
@@ -56,8 +57,7 @@ class OwnerLifecycleTests(unittest.TestCase):
     def publish_receipt(self, **changes):
         receipt = {'partition': 0, 'database': [7] * 16, 'address': '10.0.0.1:9400',
                    'launch_nonce': 'nonce-0', 'pid': 456, 'boot_id': 'boot', 'started_unix_ns': 2,
-                   'durability': {'tier': 'synchronous', 'max_unsynced_age_ms': None,
-                                  'max_pending_completions': 8}} | changes
+                   'durability': {'max_pending_completions': 8}} | changes
         (self.node / 'ready.durability.json').write_text(json.dumps(receipt))
 
     def command(self, argv, *, timeout):
@@ -409,27 +409,6 @@ class OwnerLifecycleTests(unittest.TestCase):
         args = self.calls[-1][0]
         self.assertIn('--property=RuntimeMaxSec=3600', args)
         self.assertFalse((self.node / 'stop').exists())
-
-    def test_local_restart_preserves_soft_roce_environment(self):
-        self.prove_stop()
-        def start(argv, *, timeout):
-            self.calls.append(([str(x) for x in argv], timeout))
-            if argv[0] == 'systemd-run':
-                self.status = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': '456'}
-                (self.node / 'ready').write_text('10.0.0.1:9400')
-                self.publish_receipt()
-            return ''
-        with patch.dict(os.environ, {'FI_LOG_LEVEL': 'info'}):
-            result = owner.execute(
-                self.config, {'action': 'nvme_owner_restart', 'case_id': 'case', 'index': 0,
-                              'timeout': 10, 'runtime_seconds': 3600},
-                command=start, validate_launch=lambda *args: None,
-                unit_status=lambda name: self.status, unit_name=lambda *args: 'owned-unit',
-                local_qualification=True)
-        self.assertTrue(result['complete'])
-        args = self.calls[-1][0]
-        self.assertIn('--setenv=FI_UNIVERSE_SIZE=6', args)
-        self.assertIn('--setenv=FI_LOG_LEVEL=info', args)
 
     def test_restart_returns_the_new_process_receipt_and_never_a_stale_or_foreign_one(self):
         def restart(publish):

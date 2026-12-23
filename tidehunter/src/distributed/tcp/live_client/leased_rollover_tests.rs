@@ -1,18 +1,18 @@
 use super::*;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::write_timeline::WriteTimeline;
 
 #[test]
 fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let fixture = leased_tests::Fixture::new(tier, 16384);
+    {
+        let fixture = leased_tests::Fixture::new(16384);
         let mut client = fixture.writer();
         client.leased_test_set_window(4);
         let mut released = Vec::with_capacity(9);
         let mut first_binding = None;
         let timeline = WriteTimeline::default();
         for sequence in 0..9 {
-            let mut batches = vec![fixture.batch(sequence)];
+            let mut batches: crate::distributed::group::FrameBatches =
+                smallvec::smallvec![std::sync::Arc::new(fixture.page_batch(sequence, 1))];
             loop {
                 match client
                     .submit_leased_group(1, batches, &timeline, 2, true, false)
@@ -31,10 +31,19 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
             }
         }
         client.drain_leased_flights(&mut released, None).unwrap();
-        let receipts: Vec<_> = released
+        let mut receipts: Vec<_> = released
             .into_iter()
             .map(|(_, receipts)| receipts[0])
             .collect();
+        // Each frame releases on its own completion, so pair by version.
+        receipts.sort_unstable_by_key(|receipt| receipt.appended().version().sequence);
+        assert!(
+            receipts
+                .iter()
+                .map(|receipt| receipt.appended().version().sequence)
+                .eq(0..9),
+            "each frame releases once"
+        );
         assert_eq!(fixture.metrics.snapshot().counts.max_leased_in_flight, 4);
         let current = client.live_leased.current.as_ref().unwrap();
         assert_eq!(current.lease.extent.segment.file_index, 1);
@@ -71,12 +80,12 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
         let adopted = owner.receipt_page(0, 16).unwrap();
         assert!(
             matches!(adopted.len(), 8 | 9),
-            "{tier:?}: owner adopted {} frames",
+            "owner adopted {} frames",
             adopted.len()
         );
-        assert_eq!(adopted[..], appended[..adopted.len()], "{tier:?}");
+        assert_eq!(adopted[..], appended[..adopted.len()]);
         for (sequence, receipt) in receipts.into_iter().enumerate() {
-            let batch = fixture.batch(sequence as u64);
+            let batch = fixture.page_batch(sequence as u64, 1);
             let reference = batch
                 .record_reference(receipt.appended().address(), 0)
                 .unwrap();
@@ -89,8 +98,8 @@ fn lease_ahead_switch_into_a_new_wal_file_rebinds_the_writer_queue() {
         // Closing the new-file extent adopts its frame if the syncer or the
         // reads above did not, and never adopts it a second time.
         let owner = fixture.node.log_for_test(1);
-        assert_eq!(owner.receipt_count(), 9, "{tier:?}");
-        assert_eq!(owner.receipt_page(0, 16).unwrap(), appended, "{tier:?}");
+        assert_eq!(owner.receipt_count(), 9);
+        assert_eq!(owner.receipt_page(0, 16).unwrap(), appended);
     }
 }
 
@@ -102,7 +111,7 @@ fn per_owner_rebind_route_names_the_opened_member() {
     use crate::distributed::nvmeof::live_connect::{LiveConnectTarget, LiveConnectionRegistry};
     use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
     use crate::distributed::nvmeof::live_pool::LiveControllerPool;
-    let fixture = leased_tests::Fixture::single_partition(DurabilityTier::Native, 16384);
+    let fixture = leased_tests::Fixture::single_partition(16384);
     let mut client = fixture.writer();
     client.leased_test_set_window(4);
     let pool_dir = tempdir::TempDir::new("per-owner-route-pool").unwrap();
@@ -124,7 +133,8 @@ fn per_owner_rebind_route_names_the_opened_member() {
     let timeline = WriteTimeline::default();
     let mut released = Vec::new();
     for sequence in 0..9 {
-        let mut batches = vec![fixture.batch(sequence)];
+        let mut batches: crate::distributed::group::FrameBatches =
+            smallvec::smallvec![std::sync::Arc::new(fixture.page_batch(sequence, 1))];
         loop {
             match client
                 .submit_leased_group(1, batches, &timeline, 2, true, false)
@@ -182,11 +192,11 @@ fn per_owner_rebind_route_names_the_opened_member() {
 
 #[test]
 fn leased_full_extents_roll_into_a_new_file_without_skip_or_stale_binding() {
-    let fixture = leased_tests::Fixture::new(DurabilityTier::Synchronous, 16384);
-    let mut client = fixture.writer_without_ahead();
+    let fixture = leased_tests::Fixture::new(16384);
+    let mut client = fixture.writer();
     let mut receipts = Vec::with_capacity(9);
     for sequence in 0..9 {
-        let batch = fixture.batch(sequence);
+        let batch = fixture.page_batch(sequence, 1);
         receipts.push(
             client
                 .submit_and_drain_leased_group(1, vec![batch], &WriteTimeline::default(), 2)
@@ -204,9 +214,10 @@ fn leased_full_extents_roll_into_a_new_file_without_skip_or_stale_binding() {
             .matches(&current.lease.binding)
     );
     assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 0);
-    assert_eq!(fixture.metrics.snapshot().counts.adoption_sync_exchanges, 2);
+    // Each switch used a pre-leased successor.
+    assert_eq!(fixture.metrics.snapshot().counts.adoption_sync_exchanges, 0);
     for (sequence, receipt) in receipts.into_iter().enumerate() {
-        let batch = fixture.batch(sequence as u64);
+        let batch = fixture.page_batch(sequence as u64, 1);
         let reference = batch
             .record_reference(receipt.appended().address(), 0)
             .unwrap();
@@ -220,14 +231,14 @@ fn leased_full_extents_roll_into_a_new_file_without_skip_or_stale_binding() {
 
 #[test]
 fn leased_receipts_use_new_epoch_generation_after_clean_close_and_fence() {
-    let fixture = leased_tests::Fixture::new(DurabilityTier::Native, 16384);
+    let fixture = leased_tests::Fixture::new(16384);
     let mut client = fixture.writer();
-    let first = fixture.batch(0);
+    let first = fixture.page_batch(0, 1);
     client
         .submit_and_drain_leased_group(1, vec![first], &WriteTimeline::default(), 2)
         .unwrap();
     client.close_leased_extent(&mut Vec::new(), None).unwrap();
-    client.fence_to(2).unwrap();
+    client.fence_to(2, Vec::new()).unwrap();
     let batch = super::super::tests::batch(&fixture.config, 2, 0);
     let receipts = client
         .submit_and_drain_leased_group(2, vec![batch.clone()], &WriteTimeline::default(), 2)

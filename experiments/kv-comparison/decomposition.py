@@ -301,6 +301,8 @@ def owner_timeline(timeline):
     rows = []
     for field in ("handler_ns", "append_persist_ns", "append_wal_ns",
                   "control_queue_ns", "appender_queue_ns", "flusher_queue_ns"):
+        if not any(field in record for record in owners.values()):
+            continue
         values = [owners[key][field] for key in linked
                   if key in owners and owners[key].get(field) is not None]
         row = _row("owner_" + field, sum(values), len(values),
@@ -313,7 +315,9 @@ def owner_timeline(timeline):
     residuals = []
     for key, calls in linked.items():
         owner = owners.get(key)
-        if owner is None or key in shared or owner.get("batch_count") != 1 or owner.get("handler_ns") is None:
+        # Only old evidence counts batches; a current record is one request.
+        if (owner is None or key in shared or ("batch_count" in owner and owner["batch_count"] != 1)
+                or owner.get("handler_ns") is None):
             continue
         events = calls[0].get("events", [])
         queued = [event for event in events if event.get("stage") == "tx_queued"]
@@ -328,7 +332,7 @@ def owner_timeline(timeline):
             continue
         residuals.append(last["elapsed_ns"] - first["elapsed_ns"] - owner["handler_ns"])
     row = _row("exchange minus owner handler (wire, both network stacks, TLS, dispatch)", sum(residuals), len(residuals),
-               "one retained caller and batch_count=1 per linked owner envelope",
+               "one retained caller per linked owner envelope, with batch_count=1 where recorded",
                "difference of local durations; assumes handler is inside exchange; not pure wire time",
                "tx_queued → completion_harvested", exactness="derived_duration_difference")
     row["excluded_shared"] = sum(len(linked[key]) for key in shared)

@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import threading
@@ -14,6 +15,16 @@ import analyze
 import cloud_campaign
 import next_fleet_campaign
 import sui_restore_case as sui
+
+
+
+def _write_native_stores(restore_root):
+    """The store directories a native formal-snapshot restore creates."""
+    for name in sui.RESTORE_OPENS:
+        store = Path(restore_root) / name
+        store.mkdir(parents=True, exist_ok=True)
+        (store / "config.yaml").write_text("{}\n")
+        (store / "shape_v2.yaml").write_text("key_spaces: []\n")
 
 
 class SuiRestoreParsingTest(unittest.TestCase):
@@ -191,8 +202,10 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
                 "sui_tool_sha256": digest, "metrics_port": 19189,
             }
             config = {"repository_root": str(source)}
-            tool, argv, env = sui._restore_command(
-                config, base_job, deploy_root, input_root, restore_root)
+            with mock.patch.dict(os.environ, {"TH_SYNC_WRITES": "true"}):
+                tool, argv, env = sui._restore_command(
+                    config, base_job, deploy_root, input_root, restore_root)
+            self.assertNotIn("TH_SYNC_WRITES", env)
             self.assertEqual(tool, binary)
             self.assertIn("--num-verify-threads", argv)
             self.assertEqual(argv[argv.index("--num-verify-threads") + 1], "16")
@@ -536,6 +549,7 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
 
             def fake_restore(*args, **kwargs):
                 restore_calls.append((args, kwargs))
+                _write_native_stores(args[5])
                 receipt = args[10]
                 receipt["restore"] = {"strict_verify": {"guard": {"triggered": False}},
                                       "timed_out": False, "watchdog_triggered": False}
@@ -597,6 +611,7 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
                 input_root.mkdir(parents=True, exist_ok=True)
                 return input_root, 1, 10
             def fake_restore(*args, **kwargs):
+                _write_native_stores(args[5])
                 receipt = args[10]
                 receipt["restore"] = {"strict_verify": {"guard": {"triggered": False}},
                                       "timed_out": False, "watchdog_triggered": False}
@@ -735,6 +750,104 @@ class SuiRestoreGuestLifecycleTest(unittest.TestCase):
             self.assertIsNotNone(sample["owners"][0]["process"])
             stopped = sui.guest_operation(config, {**request, "action": "sui_restore_stop_owners"}, {})
             self.assertEqual(len(stopped["stopped"]), 1)
+
+
+class SuiEffectiveSettingsCollectionTest(unittest.TestCase):
+    def test_collects_engine_files_for_distributed_and_native_databases(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            restore_root = root / "restore_root"
+            directory = root / "case"
+            directory.mkdir()
+            distributed_dir = restore_root / "live/store/perpetual"
+            distributed_dir.mkdir(parents=True)
+            (distributed_dir / "effective-settings.json").write_text(json.dumps({
+                "schema_version": 1,
+                "remote_database_config": {"storage": {}, "index": {}},
+                "hybrid_index_config": {},
+                "key_shape_yaml": "key_spaces: []\n",
+                "owners": [],
+            }))
+            native_dir = restore_root / "live/checkpoints"
+            native_dir.mkdir(parents=True)
+            (native_dir / "config.yaml").write_text("{}\n")
+            (native_dir / "shape_v2.yaml").write_text("key_spaces: []\n")
+            job = {
+                "databases": ["live/store/perpetual", "live/checkpoints"],
+                "epoch": 1287, "network": "mainnet", "verify": "strict",
+                "sui_tool_sha256": "a" * 64,
+            }
+            receipt = {"effective_environment": {"TH_SETTING": "1"}}
+            result = sui._collect_effective_settings(job, restore_root, directory, receipt)
+            self.assertEqual(
+                sorted(result["databases"]),
+                ["live__checkpoints.json", "live__store__perpetual.json"])
+            self.assertEqual(result["missing"], [])
+            self.assertEqual(result["errors"], [])
+            distributed = json.loads(
+                (directory / "effective-settings/live__store__perpetual.json").read_text())
+            native = json.loads(
+                (directory / "effective-settings/live__checkpoints.json").read_text())
+            self.assertEqual(distributed["database"], "live/store/perpetual")
+            self.assertEqual(distributed["environment"], {"TH_SETTING": "1"})
+            self.assertEqual(native["kind"], "native")
+            self.assertEqual(native["database"], "live/checkpoints")
+
+
+class StoreUseEvidenceTest(unittest.TestCase):
+    JOB = {"databases": ["live/store/perpetual", "live/checkpoints", "live/store/epoch_1"],
+           "epoch": 1, "network": "testnet", "verify": "strict", "sui_tool_sha256": "a" * 64}
+
+    def collect(self, temp, stores, unused_rows):
+        root = Path(temp)
+        _write_native_stores(root / "restore_root")
+        for name in sui.RESTORE_OPENS:
+            if name not in stores:
+                shutil.rmtree(root / "restore_root" / name)
+        receipt = {"teardown": {"owners": [{"host_index": 0, "unused": unused_rows}]}}
+        return sui._collect_effective_settings(
+            self.JOB, root / "restore_root", root, receipt, owner_hosts=1)
+
+    def owner_row(self, temp, events=(), write=False):
+        node = Path(temp) / "node"
+        store = node / "storage"
+        store.mkdir(parents=True)
+        (store / "identity").write_text("unused")
+        entry = {"namespace": "live/store/epoch_1", "role": "storage-0",
+                 "launch": str(node / "launch.yaml"), "root": str(store),
+                 "ready_state": sui._root_state(store)}
+        (node / "launch.owner-events.json").write_text(
+            json.dumps({"dropped": 0, "events": [{"kind": kind} for kind in events]}))
+        if write:
+            (store / "wal_0").write_bytes(b"x")
+        return sui._unused_owner_use(entry)
+
+    def test_used_stores_with_settings_and_an_untouched_unused_store_pass(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.collect(temp, sui.RESTORE_OPENS, [self.owner_row(temp)])
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["opened"], ["live/store/perpetual", "live/checkpoints"])
+        self.assertEqual(result["unused"], ["live/store/epoch_1"])
+
+    def test_a_used_store_without_evidence_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.collect(temp, ("live/store/perpetual",), [self.owner_row(temp)])
+        self.assertEqual(result["missing"], ["live/checkpoints"])
+        self.assertTrue(result["errors"])
+
+    def test_an_unused_store_with_a_request_or_a_write_fails(self):
+        for events, write in ((["control_received"], False), ([], True)):
+            with self.subTest(events=events, write=write), \
+                    tempfile.TemporaryDirectory() as temp:
+                result = self.collect(temp, sui.RESTORE_OPENS,
+                                      [self.owner_row(temp, events, write)])
+                self.assertEqual(len(result["errors"]), 1)
+                self.assertIn("declared unused", result["errors"][0])
+
+    def test_an_unused_store_without_an_owner_report_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = self.collect(temp, sui.RESTORE_OPENS, [])
+        self.assertIn("0 of 1 owners", result["errors"][0])
 
 
 if __name__ == "__main__":

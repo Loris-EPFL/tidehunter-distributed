@@ -10,11 +10,10 @@
 //! (plan invariant I1/I4b): the physical address is payload, so a relocation
 //! that re-points an entry, or an owner compaction that repacks members into
 //! different frames, cannot change which write wins. Two positions that differ
-//! only in their address or payload CRC compare equal and hash equal; the
-//! compare-and-set that installs a relocation therefore keeps the first
-//! winner.
+//! only in their address compare equal and hash equal; the compare-and-set
+//! that installs a relocation therefore keeps the first winner.
 //!
-//! The encoded (flat-row) layout is exactly [`VersionPosition::LENGTH`] = 28
+//! The encoded (flat-row) layout is exactly [`VersionPosition::LENGTH`] = 24
 //! bytes:
 //!
 //! ```text
@@ -23,8 +22,11 @@
 //! [epoch: u32]                                               4 B
 //! [sequence: u40]                                            5 B
 //! [operation_index:20 (4 spare bits) : 3 bytes]              3 B
-//! [payload_crc: u32]                                         4 B
 //! ```
+//!
+//! A position carries no checksum: a read checks the record CRC in the frame,
+//! the record length against the position and the key, as native. That relies
+//! on an address naming one record: location IDs and offsets are never reused.
 //!
 //! The location ID names an owner stream in the frozen V5 location table; the
 //! offset is the member frame's byte offset in that stream. The three field
@@ -56,13 +58,8 @@ const MAX_SEQUENCE: u64 = (1u64 << 40) - 1;
 /// are spare and must be zero).
 const MAX_OPERATION_INDEX: u32 = (1u32 << 20) - 1;
 
-// CRCs are stored next to the identity but are not part of it.
-
 /// A value position in the hybrid index: logical version plus member address.
 ///
-/// `payload_crc` is the CRC-32 of the member payload after its native 8-byte
-/// frame header. It is carried in the index so a replayed or relocated entry
-/// can be checked against the member it names without re-deriving the batch.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub struct VersionPosition {
@@ -76,12 +73,6 @@ pub struct VersionPosition {
     sequence: u64,
     /// The member's logical index inside its batch; orders repeated keys.
     operation_index: u32,
-    /// CRC-32 of the member payload (after the native frame header).
-    ///
-    /// `0` marks a non-member cutoff (`batch_start`) or the flusher's
-    /// placeholder (`tombstone`); a stored member's CRC is always compared,
-    /// never used as a marker, so a member whose real CRC is 0 is still valid.
-    payload_crc: u32,
 }
 
 impl VersionPosition {
@@ -114,7 +105,6 @@ impl VersionPosition {
     }
 
     /// The member frame length.
-    #[cfg(test)]
     pub(crate) fn len(&self) -> u32 {
         self.len
     }
@@ -135,12 +125,6 @@ impl VersionPosition {
     #[inline]
     pub fn operation_index(&self) -> u32 {
         self.operation_index
-    }
-
-    /// CRC-32 of the member payload.
-    #[inline]
-    pub fn payload_crc(&self) -> u32 {
-        self.payload_crc
     }
 
     /// The logical batch version.
@@ -193,7 +177,6 @@ impl VersionPosition {
         offset: u64,
         len: u32,
         operation_index: u32,
-        payload_crc: u32,
     ) -> Result<Self, LocalDbError> {
         if batch.epoch > MAX_EPOCH {
             return Err(LocalDbError::new(format!(
@@ -224,7 +207,6 @@ impl VersionPosition {
             epoch: batch.epoch as u32,
             sequence: batch.sequence,
             operation_index,
-            payload_crc,
         })
     }
 
@@ -241,7 +223,6 @@ impl VersionPosition {
         batch_address: PhysicalValueAddress,
         operation_index: u32,
         descriptor: RecordDescriptor,
-        payload_crc: u32,
     ) -> Result<Self, LocalDbError> {
         let address =
             OwnerPosition::member_address(batch_address, descriptor).ok_or_else(|| {
@@ -256,7 +237,6 @@ impl VersionPosition {
             address.offset,
             address.len,
             operation_index,
-            payload_crc,
         )
     }
 
@@ -272,7 +252,6 @@ impl VersionPosition {
         batch_address: PhysicalValueAddress,
         operation_index: u32,
         descriptor: RecordDescriptor,
-        payload_crc: u32,
     ) -> Result<Self, LocalDbError> {
         Self::member(
             batch,
@@ -280,7 +259,6 @@ impl VersionPosition {
             batch_address,
             operation_index,
             descriptor,
-            payload_crc,
         )
     }
 
@@ -304,13 +282,12 @@ impl VersionPosition {
             owner.address.offset,
             owner.address.len,
             owner.operation_index,
-            owner.payload_crc,
         )
     }
 
     /// Re-points `expected` at a relocated copy whose location ID the caller
     /// already resolved once for the stream, keeping its logical version,
-    /// operation index and payload CRC.
+    /// and operation index.
     #[inline]
     pub fn repointed_to(
         &self,
@@ -352,29 +329,16 @@ impl VersionPosition {
             batch_address.offset,
             batch_address.len,
             0,
-            0,
         )
     }
 
-    /// Physical identity: the same write at the same address with the same
-    /// payload. Every compare-and-set uses this, never `==`, because logical
-    /// equality deliberately ignores the address (I4b). Address, length and
-    /// CRC suffice: location IDs and member offsets are never reused, so a
-    /// newer write always has a different address.
+    /// Physical identity: the same address. Every compare-and-set uses this,
+    /// never `==`, because logical equality deliberately ignores the address
+    /// (I4b). Location IDs and member offsets are never reused, so a newer
+    /// write always has a different address.
     #[inline]
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
-        self.packed == other.packed
-            && self.len == other.len
-            && self.payload_crc == other.payload_crc
-    }
-
-    /// Test-only: replaces the payload CRC to simulate a corrupted member.
-    #[cfg(test)]
-    pub(crate) fn with_payload_crc(self, payload_crc: u32) -> Self {
-        Self {
-            payload_crc,
-            ..self
-        }
+        self.packed == other.packed && self.len == other.len
     }
 
     /// The same logical write re-pointed at a relocated member copy.
@@ -418,7 +382,6 @@ impl VersionPosition {
             epoch: cut.epoch as u32,
             sequence: cut.sequence,
             operation_index: MAX_OPERATION_INDEX,
-            payload_crc: 0,
         }
     }
 
@@ -475,7 +438,7 @@ impl Hash for VersionPosition {
 
 /// A value position plus the index entry kind, the flat-row unit.
 ///
-/// The address and payload CRC are payload; ordering and equality use
+/// The address is payload; ordering and equality use
 /// `(batch, operation_index, kind)` so the tagged value agrees with
 /// [`VersionPosition`] and only distinguishes the entry state.
 #[doc(hidden)]
@@ -541,7 +504,7 @@ impl IndexPosition for VersionPosition {
     type Cut = BatchVersion;
     type Tagged = TaggedVersionPosition;
     type Rows<V: Send> = crate::lock_metrics::EvidenceShardedMutex<V>;
-    type Extra = crate::wal::position::CadenceEntryExtra;
+    type Extra = crate::wal::position::CadenceEntryExtra<BatchVersion>;
     type RequestCut = BatchVersion;
 
     #[inline]
@@ -555,7 +518,7 @@ impl IndexPosition for VersionPosition {
     }
     const SEPARATE_CADENCE: bool = true;
 
-    const LENGTH: usize = 28;
+    const LENGTH: usize = 24;
     /// The hybrid loader frontier can fall (a held latch caps it below an
     /// earlier commit), so a queued flush filters with its request-time cut.
     const REQUEST_CUT: bool = true;
@@ -570,7 +533,6 @@ impl IndexPosition for VersionPosition {
         epoch: 0,
         sequence: 0,
         operation_index: 0,
-        payload_crc: 0,
     };
 
     fn is_valid(self) -> bool {
@@ -627,7 +589,6 @@ impl IndexPosition for VersionPosition {
         // fixed little-endian u64 write is the same bytes without the
         // byte-wise `put_uint_le` loop.
         buf.put_u64_le(self.sequence | (u64::from(self.operation_index) << 40));
-        buf.put_u32(self.payload_crc);
     }
 
     #[inline]
@@ -636,7 +597,6 @@ impl IndexPosition for VersionPosition {
         let encoded = buf.get_u32();
         let epoch = buf.get_u32();
         let combined = buf.get_u64_le();
-        let payload_crc = buf.get_u32();
         let len = encoded & LEN_MASK;
         let kind = (encoded >> KIND_SHIFT) as u8;
         // The file CRC covers integrity; the hot decoder stays branch-free
@@ -649,7 +609,6 @@ impl IndexPosition for VersionPosition {
                 epoch,
                 sequence: combined & MAX_SEQUENCE,
                 operation_index: (combined >> 40) as u32,
-                payload_crc,
             },
             kind,
         )
@@ -664,7 +623,6 @@ impl IndexPosition for VersionPosition {
         let encoded = row.get_u32();
         let epoch = row.get_u32();
         let combined = row.get_u64_le();
-        let payload_crc = row.get_u32();
         TaggedVersionPosition::new(
             Self {
                 packed,
@@ -672,7 +630,6 @@ impl IndexPosition for VersionPosition {
                 epoch,
                 sequence: combined & MAX_SEQUENCE,
                 operation_index: (combined >> 40) as u32,
-                payload_crc,
             },
             IndexEntryKind::from_u8((encoded >> KIND_SHIFT) as u8),
         )
@@ -747,7 +704,6 @@ impl IndexPosition for VersionPosition {
             buf.put_u32(u32::MAX);
             buf.put_u32(self.epoch);
             buf.put_u64_le(self.sequence | (u64::from(self.operation_index) << 40));
-            buf.put_u32(self.payload_crc);
         } else {
             self.write_flat(0, buf);
         }
@@ -759,7 +715,6 @@ impl IndexPosition for VersionPosition {
         let encoded = buf.get_u32();
         let epoch = buf.get_u32();
         let combined = buf.get_u64_le();
-        let payload_crc = buf.get_u32();
         let operation_index = (combined >> 40) as u32;
         assert!(
             operation_index <= MAX_OPERATION_INDEX,
@@ -781,7 +736,6 @@ impl IndexPosition for VersionPosition {
             epoch,
             sequence: combined & MAX_SEQUENCE,
             operation_index,
-            payload_crc,
         }
     }
 }
@@ -804,8 +758,9 @@ impl IndexCut for BatchVersion {
         sequence: 0,
     };
 
-    /// Hybrid control-region format (native `LastProcessed` keeps 3).
-    const CONTROL_REGION_VERSION: u32 = 6;
+    /// Hybrid control-region format V9: index blob rows without a value CRC;
+    /// V8 added `StreamFront::synced_end` (native `LastProcessed` keeps 3).
+    const CONTROL_REGION_VERSION: u32 = 9;
 
     fn saturating_lag(self, _later: Self) -> u64 {
         // Metrics only. Sequences restart per fencing generation, so a

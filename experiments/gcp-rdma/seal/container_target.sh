@@ -19,9 +19,8 @@ export HOME="$output/container-home"
 export CARGO_HOME="$HOME/cargo" RUSTUP_HOME="$HOME/rustup"
 export PATH="$CARGO_HOME/bin:$PATH"
 export TIDEHUNTER_SETUP_SKIP_APT=1 TIDEHUNTER_SETUP_SKIP_AWS_SDK=1
-export TIDEHUNTER_LIBFABRIC_PREFIX="$output/fabric"
 mkdir -p "$HOME"
-bash "$engine/.github/scripts/setup.sh" fabric
+bash "$engine/.github/scripts/setup.sh" core
 args=()
 if [[ $paper_client == 1 ]]; then
     args+=(--paper-client)
@@ -37,5 +36,5 @@ if [[ $with_valkey == 1 ]]; then
 fi
 exec python3 "$engine/experiments/kv-comparison/cloud_package.py" build \
     --snapshot "$output/snapshot" --output "$output/build" \
-    --fdb-prefix "$output/fdb-client" --fabric-prefix "$output/fabric" \
+    --fdb-prefix "$output/fdb-client" \
     --timeout "$SEAL_BUILD_TIMEOUT" --target-dir "$SEAL_TARGET_DIR" "${args[@]}"

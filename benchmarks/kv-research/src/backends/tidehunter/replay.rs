@@ -7,7 +7,7 @@ use crate::mainnet_trace::{Row, Table, Trace};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use tidehunter::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
-use tidehunter::distributed::types::{BatchId, BatchVersion};
+use tidehunter::distributed::types::BatchVersion;
 use tidehunter::key_shape::{
     KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType,
 };
@@ -71,9 +71,7 @@ fn options(value: &serde_json::Value) -> BackendResult<Vec<(u16, serde_json::Val
     for (_, _, other) in &result[1..] {
         // Every node DB uses the leased live route (external_remote_config is required).
         let _other_remote = external_config(other)?;
-        if !first.transport.same_protocol(&other.transport)
-            || first.durability_tier != other.durability_tier
-        {
+        if first.transport != other.transport || first.durability_tier != other.durability_tier {
             return Err(
                 "distributed replay node DBs must use the same transport and durability tier"
                     .into(),
@@ -177,10 +175,7 @@ impl TidehunterReplayBackend {
                     .collect::<BackendResult<Vec<_>>>()?;
                 CompleteBatch::new(
                     &shape,
-                    BatchId {
-                        database: [0; 16],
-                        operation: [0; 16],
-                    },
+                    [0; 16],
                     BatchVersion {
                         epoch: 1,
                         sequence: 0,

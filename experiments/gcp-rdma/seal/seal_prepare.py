@@ -119,7 +119,7 @@ def main():
             prepare.remove_build_container(name, owner)
 
     prepare.container_build = container_build
-    receipt = prepare.prepare(worktree, args.output, args.revision, None, args.deadline,
+    receipt = prepare.prepare(worktree, args.output, args.revision, args.deadline,
                               spec_path=args.spec, build_container=args.image,
                               nvmet_fix_prefix=args.nvmet_fix, paper_client=args.paper_client)
     print(json.dumps(receipt, sort_keys=True))

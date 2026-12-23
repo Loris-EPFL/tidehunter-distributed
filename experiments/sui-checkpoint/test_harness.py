@@ -22,16 +22,6 @@ import run
 import stage3_specs
 
 
-class SoftwareFabricGeometry(unittest.TestCase):
-    def test_excessive_or_invalid_software_receive_geometry_is_rejected(self):
-        for value in ('', '4096', '0'):
-            for transport in deployment.SOFTWARE_TRANSPORTS:
-                with self.subTest(value=value, transport=transport):
-                    with self.assertRaises(ValueError):
-                        deployment.process_environment(
-                            {'FI_OFI_RXM_MSG_RX_SIZE': value}, transport=transport)
-
-
 class NativeProfileContract(unittest.TestCase):
     def test_capability_remains_available_with_zero_sampling_budget(self):
         clean = dict(native_profile_limit=0, native_profile_available=1,
@@ -55,17 +45,6 @@ class NativeProfileContract(unittest.TestCase):
                         {'native_profile_namespace_calls': 2}):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 run.validate_native_profiles({'live/checkpoints': sampled | changed}, 8)
-
-
-class DurabilityTierContract(unittest.TestCase):
-    def test_external_config_must_state_the_selected_tier(self):
-        config = {'databases': {'db': {'live_nvme': {'leased_durability': 'native'}}}}
-        self.assertIsNone(run.external_durability_error(config, 'native'))
-        self.assertIn("states 'native'", run.external_durability_error(config, 'synchronous'))
-        config['databases']['db']['live_nvme'] = {}
-        self.assertIsNone(run.external_durability_error(config, 'synchronous'))
-        with self.assertRaises(ValueError):
-            run.external_durability_error(config, 'eventual')
 
 
 class DeploymentContract(unittest.TestCase):
@@ -111,7 +90,7 @@ class DeploymentContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(deployment,'certificates',lambda path,owners:path.mkdir()):
             root=Path(tmp)
             config,nodes=deployment.prepare(root/'deployment',{'live/perpetual':{'key_spaces':[]}},root/'remote',
-                shape_yamls={'live/perpetual':'key_spaces: []\n'},hosts=['10.0.0.'+str(i) for i in range(1,6)],port=24000,transport='efa',
+                shape_yamls={'live/perpetual':'key_spaces: []\n'},hosts=['10.0.0.'+str(i) for i in range(1,6)],port=24000,transport='tcp',
                 coordinator_cache=8388608,shard_cache=8388608,guest_root=Path('/owned/remote'))
             self.assertTrue(config['databases']['live/perpetual']['tls']['key'].startswith(str(root)))
             self.assertTrue(nodes[0]['ready'].startswith('/owned/remote'))
@@ -154,23 +133,6 @@ class DeploymentContract(unittest.TestCase):
             with self.assertRaises(ValueError):
                 deployment.schemas(Path(tmp))
 
-    def test_hardware_transport_cannot_run_loopback(self):
-        for transport in ('efa', 'efa-direct', 'efa-native'):
-            with self.subTest(transport=transport), tempfile.TemporaryDirectory() as tmp:
-                with self.assertRaises(ValueError):
-                    deployment.prepare(Path(tmp)/'x',{},Path(tmp),shape_yamls={},hosts=['127.0.0.1']*5,
-                        port=24000,transport=transport,coordinator_cache=0,shard_cache=0)
-
-    def test_software_fabric_rejects_nonloopback_hosts(self):
-        for transport in ('fabric-tcp', 'fabric-tcp-native'):
-            with self.subTest(transport=transport), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp) / 'deployment'
-                with self.assertRaisesRegex(ValueError, 'loopback-only'):
-                    deployment.prepare(root, {}, Path(tmp), shape_yamls={},
-                        hosts=['127.0.0.1'] * 4 + ['10.0.0.1'], port=24000,
-                        transport=transport, coordinator_cache=0, shard_cache=0)
-                self.assertFalse(root.exists())
-
     def test_invalid_write_profile_budget_fails_before_deployment(self):
         for limit in (-1, 65537, True, 1.0, None):
             with self.subTest(limit=limit), tempfile.TemporaryDirectory() as tmp:
@@ -181,84 +143,22 @@ class DeploymentContract(unittest.TestCase):
                         coordinator_cache=0, shard_cache=0, write_profile_limit=limit)
                 self.assertFalse(root.exists())
 
-    def test_registered_reads_cannot_bypass_encrypted_transport_policy(self):
-        resident = dict(source_bytes=8192, source_regions=4, destination_bytes=8192,
-                        destination_slots=2, max_read_bytes=4096, max_handles=4,
-                        require_device_read=False)
-        for transport in ('tcp', 'fabric-tcp', 'efa', 'efa-direct'):
-            with self.subTest(transport=transport), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp) / 'deployment'
-                hardware = transport in deployment.HARDWARE_TRANSPORTS
-                with self.assertRaises(ValueError):
-                    deployment.prepare(root, {'db': {}}, Path(tmp) / 'remote',
-                        shape_yamls={'db': 'key_spaces: []\n'},
-                        hosts=['10.0.0.' + str(i) for i in range(1, 6)] if hardware else ['127.0.0.1'] * 5,
-                        port=24000, transport=transport, coordinator_cache=0, shard_cache=0,
-                        guest_root=Path('/owned') if hardware else None, resident_reads=resident)
-                self.assertFalse(root.exists())
-
-    def test_registered_destination_budgets_include_every_namespace(self):
-        for destination_bytes, destination_slots in ((128 * deployment.MIB, 64),
-                                                     (64 * deployment.MIB, 4096)):
-            with self.subTest(bytes=destination_bytes, slots=destination_slots), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp) / 'deployment'
-                schema = {f'db-{i}': {} for i in range(3)}
-                resident = dict(source_bytes=8192, source_regions=4,
-                    destination_bytes=destination_bytes, destination_slots=destination_slots,
-                    max_read_bytes=4096, max_handles=4, require_device_read=False)
-                with self.assertRaises(ValueError):
-                    deployment.prepare(root, schema, Path(tmp) / 'remote',
-                        shape_yamls={name: 'key_spaces: []\n' for name in schema},
-                        hosts=['127.0.0.1'] * 5, port=24000, transport='fabric-tcp-native',
-                        coordinator_cache=0, shard_cache=0, resident_reads=resident)
-                self.assertFalse(root.exists())
-
-    def test_registered_read_limit_must_fit_each_destination_not_just_total_bytes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / 'deployment'
-            resident = dict(source_bytes=8192, source_regions=4, destination_bytes=8192,
-                            destination_slots=2, max_read_bytes=4097, max_handles=4,
-                            require_device_read=False)
-            with self.assertRaises(ValueError):
-                deployment.prepare(root, {'db': {}}, Path(tmp) / 'remote',
-                    shape_yamls={'db': 'key_spaces: []\n'}, hosts=['127.0.0.1'] * 5,
-                    port=24000, transport='fabric-tcp-native', coordinator_cache=0,
-                    shard_cache=0, resident_reads=resident)
-            self.assertFalse(root.exists())
-
-    def test_cache_only_reads_do_not_require_invented_rpc_samples(self):
-        databases = {'db': dict(tls={'transport': 'tcp'}, endpoints=[{}])}
-        stats = dict(read_rpcs=0, read_profile_selected=0, read_profile_completed=0,
-                     read_profile_errors=0,
-                     write_profile_expected_connections=1, write_profile_captured_connections=0,
-                     write_profile_sampled_requests=0, write_profile_available=0)
-        run.validate_profiles({'db': stats}, databases, 4096, 0)
-        with self.assertRaisesRegex(ValueError, 'zero read-RPC population'):
-            run.validate_profiles({'db': stats | {'read_profile_selected': 1}}, databases, 4096, 0)
-        databases['db']['tls']['transport'] = 'fabric-tcp'
-        rpc_stats = stats | dict(read_rpcs=1, read_profile_selected=1,
-                                 read_profile_completed=1)
-        run.validate_profiles({'db': rpc_stats}, databases, 4096, 0)
-        with self.assertRaisesRegex(ValueError, 'bounded read profile'):
-            run.validate_profiles({'db': rpc_stats | {'read_profile_completed': 0}},
-                                  databases, 4096, 0)
-
     def test_write_profiles_reject_partial_errors_and_clean_population_contamination(self):
         databases = {'db': dict(tls={'transport': 'tcp'}, endpoints=[{}] * 5)}
         stats = dict(write_profile_expected_connections=5, write_profile_captured_connections=5,
                      write_profile_sampled_requests=640, write_profile_available=1,
-                     write_profile_storage_append_calls=640, write_profile_storage_persist_calls=640,
+                     write_profile_storage_persist_calls=640,
                      write_profile_storage_file_persist_calls=640,
-                     write_profile_storage_append_errors=0, write_profile_storage_persist_errors=0)
-        run.validate_profiles({'db': stats}, databases, 0, 128)
+                     write_profile_storage_persist_errors=0)
+        run.validate_profiles({'db': stats}, databases, 128)
         for change in (dict(write_profile_captured_connections=4, write_profile_available=0),
                        dict(write_profile_sampled_requests=641),
-                       dict(write_profile_storage_append_errors=1),
+                       dict(write_profile_storage_persist_errors=1),
                        dict(write_profile_storage_file_persist_calls=0)):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'write profile'):
-                run.validate_profiles({'db': stats | change}, databases, 0, 128)
+                run.validate_profiles({'db': stats | change}, databases, 128)
         with self.assertRaisesRegex(ValueError, 'clean population'):
-            run.validate_profiles({'db': stats}, databases, 0, 0)
+            run.validate_profiles({'db': stats}, databases, 0)
 
     def test_database_timings_survive_without_checkpoint_labels(self):
         total = 'rocksdb_write_batch_commit_latency_seconds_sum{db_name="epoch"}'
@@ -333,8 +233,6 @@ class CheckpointSourceBoundaries(unittest.TestCase):
                 (scripts / 'audit').mkdir()
                 for path in Path(run.__file__).resolve().parent.glob('*.py'):
                     shutil.copy2(path, scripts / path.name)
-                shutil.copy2(Path(deployment.__file__).resolve().parent.parent / 'resident_config.py',
-                             base / 'experiments/resident_config.py')
                 shutil.copy2(Path(deployment.__file__).resolve().parent.parent / 'portable_transport.py',
                              base / 'experiments/portable_transport.py')
                 shutil.copy2(Path(deployment.__file__).resolve().parent.parent / 'read_allowance.py',
@@ -369,25 +267,20 @@ class CheckpointSourceBoundaries(unittest.TestCase):
         sources = root / 'inputs/sources'
         engine = sources / 'tidehunter-sharded-wal'
         (engine / 'Cargo.toml').write_text(
-            '[workspace]\nresolver = "2"\nmembers = ["tidehunter", "tidehunter-fabric"]\n'
+            '[workspace]\nresolver = "2"\nmembers = ["tidehunter"]\n'
             'exclude = ["experiments/sui-checkpoint/audit"]\n')
-        for name in ('tidehunter', 'tidehunter-fabric'):
-            crate = engine / name
-            (crate / 'src').mkdir(parents=True)
-            (crate / 'src/lib.rs').write_text('pub const SOURCE: &str = "selected";\n')
-            manifest = f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
-            if name == 'tidehunter':
-                manifest += ('[dependencies]\ntidehunter-fabric = { path = "../tidehunter-fabric", optional = true }\n'
-                    '[features]\nexperimental-distributed = []\ntest-utils = []\n'
-                    'experimental-fabric = ["dep:tidehunter-fabric"]\n')
-            (crate / 'Cargo.toml').write_text(manifest)
+        crate = engine / 'tidehunter'
+        (crate / 'src').mkdir(parents=True)
+        (crate / 'src/lib.rs').write_text('pub const SOURCE: &str = "selected";\n')
+        (crate / 'Cargo.toml').write_text(
+            '[package]\nname = "tidehunter"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[features]\nexperimental-distributed = []\ntest-utils = []\n')
         audit = engine / 'experiments/sui-checkpoint/audit'
         (audit / 'src').mkdir()
         (audit / 'src/lib.rs').write_text('')
         (audit / 'Cargo.toml').write_text(
             '[workspace]\n[package]\nname = "sui-sharded-state-audit"\nversion = "0.1.0"\n'
-            '[dependencies]\ntidehunter = { path = "../../../tidehunter", features = ["experimental-distributed", "test-utils"] }\n'
-            '[features]\nfabric = ["tidehunter/experimental-fabric"]\n')
+            '[dependencies]\ntidehunter = { path = "../../../tidehunter", features = ["experimental-distributed", "test-utils"] }\n')
         published = root / 'published'
         shutil.copytree(engine, published)
         (published / 'tidehunter/src/lib.rs').write_text('pub const SOURCE: &str = "published";\n')
@@ -412,12 +305,10 @@ class CheckpointSourceBoundaries(unittest.TestCase):
             if name == 'typed-store':
                 manifest += ('[target.\'cfg(not(windows))\'.dependencies]\n'
                     f'tidehunter = {{ git = "{published.as_uri()}", rev = "{revision}", version = "=0.1.0", '
-                    'optional = true, features = ["experimental-distributed"] }\n'
-                    '[features]\nsharded-wal-fabric = ["tidehunter", "tidehunter/experimental-fabric"]\n')
+                    'optional = true, features = ["experimental-distributed"] }\n')
             else:
                 manifest += ('[dependencies]\ntyped-store = { path = "../typed-store" }\n'
-                    '[features]\nsharded-wal = ["typed-store/tidehunter"]\n'
-                    'sharded-wal-fabric = ["sharded-wal", "typed-store/sharded-wal-fabric"]\n')
+                    '[features]\nsharded-wal = ["typed-store/tidehunter"]\n')
             (crate / 'Cargo.toml').write_text(manifest)
         commit(sui)
         commit(engine)
@@ -425,58 +316,56 @@ class CheckpointSourceBoundaries(unittest.TestCase):
 
     @patch.dict(os.environ, {'CARGO_NET_OFFLINE': 'false'})
     def test_prepare_selects_staged_engine_over_portable_git_pin_and_hash_binds_inputs(self):
-        for fabric in (False, True):
-            with self.subTest(fabric=fabric), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                sources = self.cargo_sources(root)
-                sui, engine = sources / 'sui', sources / 'tidehunter-sharded-wal'
-                # The published dependency is independently resolvable without a sibling
-                # path patch. Cargo, not a mock, supplies this graph and the staged one.
-                standalone = root / 'standalone.json'
-                with standalone.open('w') as metadata, (root / 'standalone.log').open('w') as log:
-                    build.bounded(['cargo', 'metadata', '--format-version', '1', '--features',
-                        ','.join(build.metadata_features('sui', fabric))],
-                        cwd=sui, stdout=metadata, stderr=log, timeout=60)
-                git_packages = [p for p in json.loads(standalone.read_text())['packages']
-                                if p['name'] == 'tidehunter']
-                self.assertEqual(len(git_packages), 1)
-                self.assertTrue(git_packages[0]['source'].startswith('git+file:'))
-                before = {owner: build.source_files(sources / owner) for owner in ('sui', 'tidehunter-sharded-wal')}
-                output = root / 'prepared'
-                build.prepare(SimpleNamespace(sui=sui, engine=engine, output=output, jobs=2, fabric=fabric))
-                self.assertEqual(before, {owner: build.source_files(sources / owner) for owner in before})
-                manifest = run.read_json(output / 'source-manifest.json')
-                self.assertEqual(set(manifest), {'sui', 'tidehunter-sharded-wal'})
-                staged = output / 'sources'
-                support = staged / 'tidehunter-sharded-wal' / self.support_relative
-                self.assertEqual(manifest['tidehunter-sharded-wal']['files'][self.support_relative]['sha256'],
-                                 build.digest(support))
-                for relative in ('sui', 'tidehunter-sharded-wal', 'tidehunter-sharded-wal/experiments/sui-checkpoint/audit'):
-                    metadata = run.read_json(output / ('resolve-' + relative.replace('/', '-') + '.json'))
-                    packages = {p['name']: p for p in metadata['packages']}
-                    for name in ('tidehunter', 'tidehunter-fabric') if fabric else ('tidehunter',):
-                        self.assertIsNone(packages[name]['source'])
-                        self.assertEqual(Path(packages[name]['manifest_path']),
-                                         staged / 'tidehunter-sharded-wal' / name / 'Cargo.toml')
-                    lock = staged / relative / 'Cargo.lock'
-                    owner, _, subpath = relative.partition('/')
-                    self.assertEqual(manifest[owner]['files'][str(Path(subpath) / 'Cargo.lock')]['sha256'],
-                                     build.digest(lock))
-                    records = [p for p in tomllib.loads(lock.read_text())['package']
-                               if p['name'] in ('tidehunter', 'tidehunter-fabric')]
-                    self.assertTrue(records)
-                    self.assertTrue(all('source' not in p for p in records))
-                self.assertNotEqual(build.digest(sui / 'Cargo.toml'), build.digest(staged / 'sui/Cargo.toml'))
-                self.assertEqual(manifest['sui']['files']['Cargo.toml']['sha256'],
-                                 build.digest(staged / 'sui/Cargo.toml'))
-                build.verify_staged(output, manifest)
-                with tarfile.open(output / 'sources.tar.gz') as archive:
-                    owners = {Path(name).parts[1] for name in archive.getnames() if len(Path(name).parts) > 1}
-                    self.assertEqual(owners, {'sui', 'tidehunter-sharded-wal'})
-                    for owner, identity in manifest.items():
-                        for relative, record in identity['files'].items():
-                            archived = archive.extractfile(f'sources/{owner}/{relative}').read()
-                            self.assertEqual(hashlib.sha256(archived).hexdigest(), record['sha256'])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = self.cargo_sources(root)
+            sui, engine = sources / 'sui', sources / 'tidehunter-sharded-wal'
+            # The published dependency is independently resolvable without a sibling
+            # path patch. Cargo, not a mock, supplies this graph and the staged one.
+            standalone = root / 'standalone.json'
+            with standalone.open('w') as metadata, (root / 'standalone.log').open('w') as log:
+                build.bounded(['cargo', 'metadata', '--format-version', '1', '--features',
+                    ','.join(build.metadata_features('sui'))],
+                    cwd=sui, stdout=metadata, stderr=log, timeout=60)
+            git_packages = [p for p in json.loads(standalone.read_text())['packages']
+                            if p['name'] == 'tidehunter']
+            self.assertEqual(len(git_packages), 1)
+            self.assertTrue(git_packages[0]['source'].startswith('git+file:'))
+            before = {owner: build.source_files(sources / owner) for owner in ('sui', 'tidehunter-sharded-wal')}
+            output = root / 'prepared'
+            build.prepare(SimpleNamespace(sui=sui, engine=engine, output=output, jobs=2))
+            self.assertEqual(before, {owner: build.source_files(sources / owner) for owner in before})
+            manifest = run.read_json(output / 'source-manifest.json')
+            self.assertEqual(set(manifest), {'sui', 'tidehunter-sharded-wal'})
+            staged = output / 'sources'
+            support = staged / 'tidehunter-sharded-wal' / self.support_relative
+            self.assertEqual(manifest['tidehunter-sharded-wal']['files'][self.support_relative]['sha256'],
+                             build.digest(support))
+            for relative in ('sui', 'tidehunter-sharded-wal', 'tidehunter-sharded-wal/experiments/sui-checkpoint/audit'):
+                metadata = run.read_json(output / ('resolve-' + relative.replace('/', '-') + '.json'))
+                packages = {p['name']: p for p in metadata['packages']}
+                self.assertIsNone(packages['tidehunter']['source'])
+                self.assertEqual(Path(packages['tidehunter']['manifest_path']),
+                                 staged / 'tidehunter-sharded-wal/tidehunter/Cargo.toml')
+                lock = staged / relative / 'Cargo.lock'
+                owner, _, subpath = relative.partition('/')
+                self.assertEqual(manifest[owner]['files'][str(Path(subpath) / 'Cargo.lock')]['sha256'],
+                                 build.digest(lock))
+                records = [p for p in tomllib.loads(lock.read_text())['package']
+                           if p['name'] == 'tidehunter']
+                self.assertTrue(records)
+                self.assertTrue(all('source' not in p for p in records))
+            self.assertNotEqual(build.digest(sui / 'Cargo.toml'), build.digest(staged / 'sui/Cargo.toml'))
+            self.assertEqual(manifest['sui']['files']['Cargo.toml']['sha256'],
+                             build.digest(staged / 'sui/Cargo.toml'))
+            build.verify_staged(output, manifest)
+            with tarfile.open(output / 'sources.tar.gz') as archive:
+                owners = {Path(name).parts[1] for name in archive.getnames() if len(Path(name).parts) > 1}
+                self.assertEqual(owners, {'sui', 'tidehunter-sharded-wal'})
+                for owner, identity in manifest.items():
+                    for relative, record in identity['files'].items():
+                        archived = archive.extractfile(f'sources/{owner}/{relative}').read()
+                        self.assertEqual(hashlib.sha256(archived).hexdigest(), record['sha256'])
 
     @patch.dict(os.environ, {'CARGO_NET_OFFLINE': 'false'})
     def test_prepare_rejects_git_version_mismatch_resolved_by_real_cargo(self):
@@ -486,7 +375,7 @@ class CheckpointSourceBoundaries(unittest.TestCase):
             output = root / 'prepared'
             with self.assertRaisesRegex(ValueError, 'outside the selected staged source'):
                 build.prepare(SimpleNamespace(sui=sources / 'sui', engine=sources / 'tidehunter-sharded-wal',
-                    output=output, jobs=2, fabric=True))
+                    output=output, jobs=2))
             resolved = run.read_json(output / 'resolve-sui.json')
             package = next(p for p in resolved['packages'] if p['name'] == 'tidehunter')
             self.assertEqual(package['version'], '0.1.0')
@@ -506,7 +395,7 @@ class CheckpointSourceBoundaries(unittest.TestCase):
             before = build.source_files(sources / 'sui')
             output = root / 'prepared'
             build.prepare(SimpleNamespace(sui=sources / 'sui', engine=sources / 'tidehunter-sharded-wal',
-                output=output, jobs=2, fabric=True))
+                output=output, jobs=2))
             self.assertEqual(before, build.source_files(sources / 'sui'))
             self.assertEqual(build.digest(sources / 'sui/Cargo.toml'),
                              build.digest(output / 'sources/sui/Cargo.toml'))
@@ -534,7 +423,7 @@ class CheckpointSourceBoundaries(unittest.TestCase):
                 with patch.object(build, 'bounded') as cargo:
                     with self.assertRaises(ValueError):
                         build.prepare(SimpleNamespace(sui=sources / 'sui', engine=sources / 'tidehunter-sharded-wal',
-                            output=output, jobs=2, fabric=True))
+                            output=output, jobs=2))
                     cargo.assert_not_called()
                 self.assertFalse((output / 'plan.json').exists())
 
@@ -552,14 +441,14 @@ class CheckpointSourceBoundaries(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     build.prepare(SimpleNamespace(sui=root / 'inputs/sources/sui',
                         engine=root / 'inputs/sources/tidehunter-sharded-wal', output=root / 'prepared',
-                        jobs=2, fabric=False))
+                        jobs=2))
                 cargo.assert_not_called()
 
     def replay_binding(self, root):
         identities = self.source_tree(root)
         build.save(root / 'source-manifest.json', identities)
         (root / 'sources.tar.gz').write_bytes(b'bound archive')
-        manifest = dict(protocol=9, fabric=False,
+        manifest = dict(protocol=9,
             source_archive_sha256=build.digest(root / 'sources.tar.gz'),
             source_manifest_sha256=build.digest(root / 'source-manifest.json'),
             binaries={name: 'unused' for name in ('sui-node-native', 'sui-node-remote',
@@ -608,7 +497,7 @@ class CheckpointSourceBoundaries(unittest.TestCase):
 
 class RunnerKnobs(unittest.TestCase):
     def environment(self, **changes):
-        values = dict(tier='native', fragment_mib=8, driver_concurrency=4, pacing_ms=0,
+        values = dict(fragment_mib=8, driver_concurrency=4, pacing_ms=0,
                       value_cache_size=None, default_value_cache_size=1000,
                       max_dirty_keys=1024, snapshot_written_bytes=8 << 30, max_maps=3,
                       max_index_maps=3,
@@ -630,10 +519,9 @@ class RunnerKnobs(unittest.TestCase):
         self.assertEqual(env['SUI_CHECKPOINT_EXECUTION_MAX_CONCURRENCY'], '4')
         self.assertNotIn('TH_VALUE_CACHE_SIZE', env)
         self.assertNotIn('SUI_CHECKPOINT_EXECUTION_PACING_MS', env)
-        self.assertEqual(env['TH_SYNC_WRITES'], 'false')
+        self.assertNotIn('TH_SYNC_WRITES', env)
         self.assertEqual(env['TH_DEFAULT_MUTEX_COUNT'], '1',
                          'the frozen layout replaces an inherited fork default')
-        self.assertEqual(self.environment(tier='synchronous')['TH_SYNC_WRITES'], 'true')
         self.assertEqual(env['TH_SNAPSHOT_WRITTEN_BYTES'], str(8 << 30))
         self.assertNotIn('TH_INDEX_BLOB_CACHE_MIN_BYTES', env,
                          'the floor row stays at the engine 64 MiB default when unset')
@@ -647,7 +535,7 @@ class RunnerKnobs(unittest.TestCase):
 
     def test_unknown_inherited_th_knob_is_refused(self):
         with self.assertRaisesRegex(ValueError, 'TH_UNDOCUMENTED'):
-            run.runtime_environment({'TH_UNDOCUMENTED': '1'}, tier='native',
+            run.runtime_environment({'TH_UNDOCUMENTED': '1'},
                 fragment_mib=8, driver_concurrency=4, pacing_ms=0, value_cache_size=None,
                 default_value_cache_size=1000, max_dirty_keys=1024,
                 snapshot_written_bytes=8 << 30, max_maps=3, max_index_maps=3,
@@ -828,6 +716,10 @@ class LifecycleChecks(unittest.TestCase):
                   namespaces=frozenset({'live/checkpoints'})):
         output = Path(tmp) / 'out'
         output.mkdir()
+        for namespace in namespaces:
+            record_dir = Path(tmp) / 'remote' / namespace
+            record_dir.mkdir(parents=True, exist_ok=True)
+            (record_dir / 'durable-cut.v1').write_bytes(durable_cut_frame(True))
         (output / 'remote-final.prom').write_text(
             '\n'.join(db_op('checkpoint', 3551)) + '\n' if before is None else before)
         metrics = '\n'.join(db_op('checkpoint', 0)) + '\n' if after is None else after
@@ -842,19 +734,8 @@ class LifecycleChecks(unittest.TestCase):
                 remote_root=Path(tmp) / 'remote', namespaces=set(namespaces),
                 address='rpc', metrics_address='metrics', producer_address='producer',
                 tip=1775, digest='D', bound=1776, extra={}, schemas={},
-                native_root=Path(tmp), config_path=Path(tmp), env={}, tier=tier,
+                native_root=Path(tmp), config_path=Path(tmp), env={},
                 audit_before=dict(databases={}, rocksdb={}))
-
-    def test_a_synchronous_reopen_has_no_durable_cut_record(self):
-        # durable_cut.rs tracks Native-tier writes only; synchronous writes none.
-        with tempfile.TemporaryDirectory() as tmp:
-            result = self.lifecycle(tmp, 'synchronous')
-        self.assertFalse(result['durable_cut']['tracked'])
-        self.assertEqual(result['durable_cut']['namespaces'],
-                         {'live/checkpoints': dict(tracked=False, record=None)})
-        with tempfile.TemporaryDirectory() as tmp, \
-                self.assertRaisesRegex(ValueError, 'durable-cut record not found'):
-            self.lifecycle(tmp, 'native')
 
     AUDITED = frozenset({'live/checkpoints', 'live/store/epoch_0',
                          'live/store/perpetual'})
@@ -1012,7 +893,7 @@ class LifecycleChecks(unittest.TestCase):
         self.assertIsNone(run.index_blob_cache_floor_error((1 << 30) - 1, 1024))
 
     def test_index_blob_cache_is_an_explicit_off_by_default_knob(self):
-        environment = dict(tier='native', fragment_mib=8, driver_concurrency=4,
+        environment = dict(fragment_mib=8, driver_concurrency=4,
                            pacing_ms=0, value_cache_size=None,
                            default_value_cache_size=1000, max_dirty_keys=1024,
                            snapshot_written_bytes=8 << 30, max_maps=3,
@@ -1164,7 +1045,7 @@ class CampaignBuildTargets(unittest.TestCase):
                     'sha256': build.digest(path), 'mode': 0o644}
             build.save(root / 'source-manifest.json', identities)
             manifest['source_manifest_sha256'] = build.digest(root / 'source-manifest.json')
-            build.save(root / 'plan.json', dict(manifest, fabric=False, jobs=2,
+            build.save(root / 'plan.json', dict(manifest, jobs=2,
                 native_features=['typed-store/tidehunter'],
                 remote_features=['sui-node/sharded-wal']))
 
@@ -1308,8 +1189,6 @@ class AggregateMetricCut(unittest.TestCase):
             'tidehunter_adapter{namespace="live/store",stat="local_sampler_stopped"} 0',
             f'tidehunter_nvmeof_live_completed_read_ops_total {reads}',
             'tidehunter_nvmeof_live_completed_read_bytes_total 4096',
-            'tidehunter_nvmeof_live_read_io_samples_total 4',
-            'tidehunter_nvmeof_live_read_io_seconds_total 0.004',
             'tidehunter_nvmeof_live_errors_total 0',
             f'tidehunter_nvmeof_live_namespace_connects_total {connects}',
             'tidehunter_nvmeof_live_target_observed_partitions 2',
@@ -1808,14 +1687,6 @@ class EvidenceBoundaries(unittest.TestCase):
             with analyze.evidence_archive(root) as archive:
                 self.assertEqual(analyze.archived_json(archive, 'experiment/results.json'), {'complete':True})
 
-    def test_external_loopback_fabric_is_rejected_before_writing(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(ValueError, 'loopback'):
-                deployment.prepare(Path(tmp)/'deployment', {}, Path(tmp), shape_yamls={},
-                    hosts=['10.0.0.'+str(i) for i in range(5)], port=24000, transport='fabric-tcp',
-                    coordinator_cache=0, shard_cache=0, guest_root=Path('/owned'))
-            self.assertFalse((Path(tmp)/'deployment').exists())
-
     def test_audit_timeout_kills_owned_descendants(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2087,7 +1958,7 @@ class EngineDefaults(unittest.TestCase):
     """No cell pins a fork default unless its reviewed row declares it (F9)."""
 
     def environment(self, **changes):
-        values = dict(tier='native', fragment_mib=1024, driver_concurrency=4,
+        values = dict(fragment_mib=1024, driver_concurrency=4,
                       pacing_ms=0, value_cache_size=None,
                       default_value_cache_size=1000, max_dirty_keys=1024,
                       snapshot_written_bytes=8 << 30, max_maps=None,
@@ -2163,7 +2034,7 @@ class ReviewedCellAdmission(unittest.TestCase):
     """A reviewed cell id fixes the knobs the cell may carry (F8, F25)."""
 
     def namespace(self, cell_id, **overrides):
-        values = dict(cell_id=cell_id, durability_tier='native', fragment_mib=1024,
+        values = dict(cell_id=cell_id, fragment_mib=1024,
                       coordinator_cache_mib=0, max_maps=None, max_index_maps=None,
                       hold_seconds=0, checkpoints=None, lifecycle_checks=False,
                       tail_checkpoints=64, value_cache_size=None,
@@ -2176,7 +2047,6 @@ class ReviewedCellAdmission(unittest.TestCase):
     def test_each_reviewed_row_admits_its_own_knobs(self):
         rows = {
             'S1-0-native': dict(),
-            'S1-0-synchronous': dict(),
             'S1-1-native': dict(lifecycle_checks=True),
             'S1-7-cache0-native': dict(value_cache_size=0),
             'S1-7-blob1024-native': dict(index_blob_cache_mib=1024,
@@ -2185,15 +2055,11 @@ class ReviewedCellAdmission(unittest.TestCase):
             'M2-cache128-native': dict(default_value_cache_size=128),
             'M3-native': dict(fragment_mib=64, max_maps=3, max_index_maps=3,
                               max_dirty_keys=16),
-            'M4-synchronous': dict(fragment_mib=64, index_blob_cache_mib=1024,
-                                   index_blob_cache_min_bytes=0),
             'M5-hold': dict(hold_seconds=1800),
         }
         for cell_id, knobs in rows.items():
             with self.subTest(cell=cell_id):
-                tier = 'synchronous' if cell_id.endswith('-synchronous') else 'native'
-                row = run.cell_admission(self.namespace(cell_id, durability_tier=tier,
-                                                        **knobs))
+                row = run.cell_admission(self.namespace(cell_id, **knobs))
                 self.assertEqual(row['id'], cell_id)
         self.assertIsNone(run.cell_admission(self.namespace(None)))
 
@@ -2212,12 +2078,6 @@ class ReviewedCellAdmission(unittest.TestCase):
             with self.subTest(cell=cell_id, knob=needle):
                 with self.assertRaisesRegex(ValueError, needle):
                     run.cell_admission(self.namespace(cell_id, **knobs))
-
-    def test_a_wrong_tier_is_refused(self):
-        with self.assertRaisesRegex(ValueError, 'is a native cell, not synchronous'):
-            run.cell_admission(self.namespace('S1-1-native',
-                                              durability_tier='synchronous'))
-
 
 class HoldWindow(unittest.TestCase):
     """M5: the certified node stays resident while its disk is sampled (F6)."""

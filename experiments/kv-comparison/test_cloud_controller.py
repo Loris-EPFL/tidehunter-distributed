@@ -1163,6 +1163,10 @@ class OwnerCountTests(unittest.TestCase):
         config = config_fixture()
         config["fleet"]["nodes"] = config["fleet"]["nodes"][:1]
         config["spec"].update(mode="focused", selection="nvmeof_path_core")
+        # The dispatch checks under test; the selection itself no longer launches.
+        launchable = patch.object(controller.cloud_campaign, "require_launchable")
+        launchable.start()
+        self.addCleanup(launchable.stop)
         runtime = controller.Controller(config, clients_fixture(config))
         runtime.run_floor_case = Mock()
         runtime.run_fio_case = Mock()
@@ -1763,6 +1767,10 @@ class OwnerCountTests(unittest.TestCase):
         self.assertEqual(sorted(call.args[0] for call in runtime.request.call_args_list), [-1, 0])
 
     def test_compact_accepts_native_and_leased_cases_without_extra_hosts(self):
+        # The compact dispatch under test; the selection itself no longer launches.
+        launchable = patch.object(controller.cloud_campaign, "require_launchable")
+        launchable.start()
+        self.addCleanup(launchable.stop)
         config = config_fixture()
         config["fleet"]["nodes"] = config["fleet"]["nodes"][:1]
         config["spec"].update(mode="focused", selection="nvmeof_path_core")
@@ -1849,14 +1857,14 @@ class OwnerCountTests(unittest.TestCase):
                      patch.object(controller, "live_target_for_owner", return_value={}), \
                      patch.object(controller, "upload_object"), \
                      patch.object(controller, "confirm_owner_durability",
-                                  side_effect=lambda proof, tier, index, nonce: {"partition": index}):
+                                  side_effect=lambda proof, index, nonce: {"partition": index}):
                     options = runtime.prepare_tide(job, directory)
                 self.assertEqual(options, {
                     "path": str(directory / "database"), "evidence": str(directory / "read-evidence"),
                     "owners": count, "key_count": 1048576, "max_batches_per_partition": 16384,
                     "coordinator_read_cache_bytes": 0,
                     "external_remote_config": {"tls": {}, "live_nvme": {},
-                        "storage": {"fragment_bytes": 4194304, "wal_file_bytes": 1073741824}}, "durability_tier": "native",
+                        "storage": {"fragment_bytes": 4194304, "wal_file_bytes": 1073741824}},
                     "transport": {"kind": "tcp"},
                     "external_owner_durability_receipts": [
                         str((directory / "owner-durability" / f"node-{i}.durability.json").absolute())
@@ -2430,12 +2438,11 @@ class ConfigTests(unittest.TestCase):
         argv = controller.systemd_argv(config, "0000-test", "storage-0", 4, 8192, 60, [config["binary"], "launch.yaml"])
         for expected in ("--property=CPUQuota=400%", "--property=MemoryMax=8192M", "--property=MemorySwapMax=0",
                          "--property=LimitMEMLOCK=infinity", "--property=RuntimeMaxSec=60",
-                         "--setenv=LD_LIBRARY_PATH=" + config["fdb_library_dir"] + ":/opt/amazon/efa/lib",
+                         "--setenv=LD_LIBRARY_PATH=" + config["fdb_library_dir"],
                          "--property=IOAccounting=yes",
                          "--property=RemainAfterExit=yes", "--property=CPUAccounting=yes", "--property=MemoryAccounting=yes"):
             self.assertIn(expected, argv)
         self.assertNotIn("--scope", argv)  # The service manager, not SSM, is the long-lived parent.
-        self.assertFalse(any("FI_EFA_USE_DEVICE_RDMA" in item for item in argv))
         argv = controller.systemd_argv(config, "0000-test", "storage-0", 4, 8192, 60, ["node"],
                                       setenv={"TIDEHUNTER_HISTORY_DIAGNOSTICS": "1"})
         self.assertIn("--setenv=TIDEHUNTER_HISTORY_DIAGNOSTICS=1", argv)
@@ -2783,9 +2790,11 @@ class CommandSafetyTests(unittest.TestCase):
         def request(index, req, **kwargs):
             if index == -1:
                 slow_started.set()
-                release.wait(5)
+                # Held past the wait below, so a return that waited for this
+                # host fails on any machine.
+                release.wait(240)
             elif index == 0:
-                self.assertTrue(slow_started.wait(5))
+                self.assertTrue(slow_started.wait(120))
                 raise controller.SafetyError("bad binding")
             return {"index": index}
         def run():
@@ -2799,12 +2808,12 @@ class CommandSafetyTests(unittest.TestCase):
         thread = threading.Thread(target=run)
         thread.start()
         try:
-            self.assertTrue(returned.wait(2), "snapshot failure waited for unrelated host")
+            self.assertTrue(returned.wait(120), "snapshot failure waited for unrelated host")
             self.assertEqual(len(errors), 1)
             self.assertIsInstance(errors[0], controller.SafetyError)
         finally:
             release.set()
-            thread.join(5)
+            thread.join(120)
 
     def test_timed_out_read_snapshot_reconciles_exact_receipt(self):
         config = config_fixture()
@@ -3219,7 +3228,7 @@ class CommandSafetyTests(unittest.TestCase):
                 mock(controller.resource_accounting, "interval", return_value={})
                 mock(controller, "host_cpu_interval", return_value={})
                 if q0:
-                    b = {"owner_storage": {"available": True, "live_frontier_installs": 5},
+                    b = {"owner_storage": {"available": True},
                          "durable_cut": {"enabled": True, "epoch": 1, "nudges": 2}}
                     mock(controller.cloud_campaign, "qualify_live_nvme_route", return_value={"qualified": True})
                     mock(controller.cloud_campaign, "admit_live_write_contract")
@@ -3378,16 +3387,10 @@ class CapsuleAndExportTests(unittest.TestCase):
             mutation(broken)
             with self.assertRaises(controller.SafetyError):
                 controller.validate_launch(config, broken, case, 0)
-        trusted = copy.deepcopy(launch)
-        trusted["tls"].update(
-            transport=controller.cloud_campaign.CONTROL_TRANSPORTS[controller.cloud_campaign.OFI_CONTROL],
-            ca="", cert="", key="")
-        controller.validate_launch(config, trusted, case, 0)
-        for field in ("ca", "cert", "key"):
-            broken = copy.deepcopy(trusted)
-            broken["tls"][field] = str(root / "tls/ca.der")
-            with self.subTest(field=field), self.assertRaises(controller.SafetyError):
-                controller.validate_launch(config, broken, case, 0)
+        broken = copy.deepcopy(launch)
+        broken["tls"].update(transport={"kind": "tcp-trusted"}, ca="", cert="", key="")
+        with self.assertRaisesRegex(controller.SafetyError, "planned leased owner control protocol"):
+            controller.validate_launch(config, broken, case, 0)
 
     def test_live_launch_rejects_changed_target_identity_and_state(self):
         config = config_fixture()
@@ -3780,13 +3783,13 @@ class OwnerDurabilityReceiptTests(unittest.TestCase):
         self.ready = Path(self.directory.name) / "ready"
         self.launch = {
             "ready_file": str(self.ready), "listen": "10.0.0.3:9400", "launch_nonce": "nonce-3",
-            "durability": {"tier": "synchronous"},
+            "durability": {"max_pending_completions": 8},
             "node": {"partition": {"partition": 3, "inventory": {"database": list(range(16))}}}}
 
     def receipt(self, **changes):
         value = {"partition": 3, "database": list(range(16)), "address": "10.0.0.3:9400",
                  "launch_nonce": "nonce-3", "pid": 10, "boot_id": "boot", "started_unix_ns": 100,
-                 "durability": {"tier": "synchronous", "sync": {}, "max_pending_completions": 8}}
+                 "durability": {"max_pending_completions": 8}}
         return {**value, **changes}
 
     def publish(self, value):
@@ -3799,7 +3802,7 @@ class OwnerDurabilityReceiptTests(unittest.TestCase):
         foreign = (
             self.receipt(partition=2), self.receipt(database=[0] * 16),
             self.receipt(address="10.0.0.9:9400"), self.receipt(launch_nonce="old"),
-            self.receipt(durability={"tier": "native", "sync": {}, "max_pending_completions": 8}),
+            self.receipt(durability={"max_pending_completions": 9}),
             {k: v for k, v in self.receipt().items() if k != "boot_id"},
             {**self.receipt(), "extra": 1}, {}, {"durability": {}})
         for value in foreign:
@@ -3809,26 +3812,21 @@ class OwnerDurabilityReceiptTests(unittest.TestCase):
         self.publish(self.receipt())
         self.assertEqual(controller.owner_durability_receipt(self.launch), self.receipt())
 
-    def test_a_launch_without_a_tier_means_native_but_a_receipt_must_state_it(self):
+    def test_a_launch_without_durability_accepts_the_two_field_receipt(self):
         launch = {k: v for k, v in self.launch.items() if k != "durability"}
-        self.publish(self.receipt(durability={"tier": "native", "sync": {}, "max_pending_completions": 8}))
-        self.assertEqual(controller.owner_durability_receipt(launch)["durability"]["tier"], "native")
         self.publish(self.receipt())
-        with self.assertRaises(controller.SafetyError):
-            controller.owner_durability_receipt(launch)
+        self.assertEqual(controller.owner_durability_receipt(launch), self.receipt())
 
-    def test_the_start_proof_must_confirm_tier_partition_and_launch_nonce(self):
+    def test_the_start_proof_must_confirm_partition_and_launch_nonce(self):
         proof = {"durability_receipt": self.receipt()}
         self.assertEqual(
-            controller.confirm_owner_durability(proof, "synchronous", 3, "nonce-3"), self.receipt())
+            controller.confirm_owner_durability(proof, 3, "nonce-3"), self.receipt())
         bad = ({}, {"durability_receipt": "synchronous"}, {"durability_receipt": {}},
                {"durability_receipt": self.receipt(launch_nonce="x")},
                {"durability_receipt": self.receipt(partition=0)})
         for value in bad:
             with self.assertRaises(controller.SafetyError):
-                controller.confirm_owner_durability(value, "synchronous", 3, "nonce-3")
-        with self.assertRaises(controller.SafetyError):
-            controller.confirm_owner_durability(proof, "native", 3, "nonce-3")
+                controller.confirm_owner_durability(value, 3, "nonce-3")
 
     def test_a_restarted_owner_needs_its_own_later_receipt(self):
         previous = self.receipt()
@@ -3853,10 +3851,10 @@ class OwnerDurabilityReceiptTests(unittest.TestCase):
         stale = [fresh[0], {"durability_receipt": self.receipt(partition=1)}]
         shell = controller.Controller.__new__(controller.Controller)
         with self.assertRaises(controller.SafetyError):
-            shell.refresh_owner_receipts(options, stale, "synchronous")
+            shell.refresh_owner_receipts(options, stale)
         # A rejected refresh leaves every copy untouched.
         self.assertEqual(json.loads(Path(paths[0]).read_text())["pid"], 10)
-        shell.refresh_owner_receipts(options, fresh, "synchronous")
+        shell.refresh_owner_receipts(options, fresh)
         self.assertEqual([json.loads(Path(path).read_text())["pid"] for path in paths], [11, 11])
 
     def test_publish_leaves_no_temporary_file_and_never_overwrites_a_pending_one(self):
@@ -3868,28 +3866,11 @@ class OwnerDurabilityReceiptTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             controller.publish_synced(target, b"{}\n")
 
-    def test_a_job_planned_before_tiers_is_native_and_needs_no_synchronous_proof(self):
-        self.assertEqual(controller.cloud_campaign.durability_tier({"backend": "tidehunter_nvme_tcp"}), "native")
-        self.assertIsNone(controller.cloud_campaign.durability_tier({"backend": "native"}))
-
-    def test_admission_never_infers_an_executed_tier_from_the_plan(self):
+    def test_admission_needs_no_removed_tier_or_receipt(self):
         admit = controller.cloud_campaign.admit_durability_tier
         manifest = Path(self.directory.name) / "manifest.json"
         manifest.write_text(json.dumps({"durability": {"confirmed_by_backend_receipt": "synchronous"}}))
-        planned = {"backend": "tidehunter_nvme_tcp", "durability_tier": "synchronous"}
-        admit(planned, {"durability_tier": "synchronous"}, manifest)
-        # Missing executed option is native, so a synchronous plan is refused.
-        with self.assertRaisesRegex(ValueError, "differs from the planned"):
-            admit(planned, {}, manifest)
-        # Option present but no owner confirmation (or the wrong one) is refused too.
-        for evidence in ({}, {"durability": {}}, {"durability": {"confirmed_by_backend_receipt": "native"}}):
-            manifest.write_text(json.dumps(evidence))
-            with self.assertRaisesRegex(ValueError, "did not confirm"):
-                admit(planned, {"durability_tier": "synchronous"}, manifest)
-        # Historical artifact: no tier in the job, none executed, no manifest evidence required.
-        admit({"backend": "tidehunter_nvme_tcp"}, {}, Path(self.directory.name) / "absent.json")
-        with self.assertRaises(ValueError):
-            admit({"backend": "tidehunter_nvme_tcp"}, {"durability_tier": "synchronous"}, manifest)
+        admit({"backend": "tidehunter_nvme_tcp"}, {}, manifest)
         admit({"backend": "native"}, {}, manifest)
 
 

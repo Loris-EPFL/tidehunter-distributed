@@ -9,17 +9,23 @@ import yaml
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from resident_config import (resident_read_config, validate_destination_total,
-                             software_fabric_environment)
 from read_allowance import coordinator_read_allowance_bytes
-from portable_transport import (validate_transport, select_transports,
-                                is_trusted, is_software, is_fabric)
+from portable_transport import validate_transport, select_transports, is_trusted
 
 MIB = 1024 * 1024
-HARDWARE_TRANSPORTS = ('efa', 'efa-direct', 'efa-native')
-SOFTWARE_TRANSPORTS = ('fabric-tcp', 'fabric-tcp-native')
-TRUSTED_TRANSPORTS = ('efa-native', 'fabric-tcp-native')
-TRANSPORTS = ('tcp', *HARDWARE_TRANSPORTS, *SOFTWARE_TRANSPORTS)
+# Owner Value-WAL geometry that matches the native 1 GiB / 10 GiB layout with
+# the live-extent headroom used by the paper windows.
+PAPER_FRAGMENT_BYTES = 1024 * MIB - 4096
+PAPER_WAL_FILE_BYTES = 10 * PAPER_FRAGMENT_BYTES
+# Every value and batch native takes with its default 128 MiB fragment, with the
+# distributed batch and frame headers around it, fits one batch, one group and
+# one fragment.
+MAX_BATCH_BYTES = 128 * MIB + 4096
+MAX_GROUP_BYTES = MAX_BATCH_BYTES + 4096
+# Native takes up to 1,000,000 writes in a batch; the distributed format stops
+# one short of that.
+MAX_BATCH_OPERATIONS = 999_999
+VALUE_FRAGMENT_BYTES = 160 * MIB
 LIVE_TRANSPORTS = ('tcp', 'rdma')
 DEFAULT_QUEUE_GEOMETRY = dict(io_queues=4, queue_size=128, poll_queues=0)
 OWNER_MAX_PENDING_COMPLETIONS = 4096
@@ -33,27 +39,12 @@ LIVE_TARGET_STRIDE = 2
 MAX_DATABASES_PER_PARTITION = LIVE_TARGET_SLOTS // LIVE_TARGET_STRIDE
 POOL_FIELDS = ('public_port_base', 'public_service_base',
                'commissioning_port_base', 'commissioning_service_base')
-# The prepared coordinator pins its lanes, so the read budget below is the
-# engine's charge for these lanes and not a host-dependent automatic count.
-COORDINATOR_READ_LANES = 2
 COORDINATOR_MAX_INFLIGHT_REQUESTS = 32
 LABEL_TRANSPORTS = {
     'tcp': {'kind': 'tcp'},
     'tcp-trusted': {'kind': 'tcp-trusted'},
-    'efa': {'kind': 'ofi', 'fabric': {'backend': 'verbs'}, 'security': 'mutual-tls'},
-    'efa-direct': {'kind': 'ofi', 'fabric': {'backend': 'verbs'}, 'security': 'mutual-tls'},
-    'efa-native': {'kind': 'ofi', 'fabric': {'backend': 'verbs'}, 'security': 'trusted'},
-    'fabric-tcp': {'kind': 'ofi', 'fabric': {'backend': 'software-tcp'}, 'security': 'mutual-tls'},
-    'fabric-tcp-native': {'kind': 'ofi', 'fabric': {'backend': 'software-tcp'}, 'security': 'trusted'},
 }
 
-
-def coordinator_cpus():
-    """The coordinator host's own parallelism, the engine's lane-rule input."""
-    try:
-        return len(os.sched_getaffinity(0))
-    except AttributeError:
-        return os.cpu_count() or 1
 
 
 def canonical_transport(value):
@@ -66,11 +57,6 @@ def canonical_transport(value):
 def select_owner_transports(client, owner_transports, count):
     """Select host-local owner transports through the shared protocol validator."""
     return select_transports(canonical_transport(client), owner_transports, count)
-
-
-def process_environment(environment, *, transport):
-    transport = canonical_transport(transport)
-    return software_fabric_environment(environment, software=is_software(transport))
 
 
 def dump(path, value):
@@ -156,15 +142,13 @@ def live_deployment(live_nvme, geometry):
     return value
 
 
-def live_transport_for(transport, live_transport):
-    if live_transport is not None:
-        if live_transport not in LIVE_TRANSPORTS:
-            raise ValueError('live NVMe-oF transport must be tcp or rdma')
-        return live_transport
-    transport = canonical_transport(transport)
-    if transport['kind'] == 'ofi' and transport['fabric']['backend'] == 'verbs':
-        return 'rdma'
-    return 'tcp'
+def live_transport_for(live_transport):
+    """The NVMe-oF transport of the owner targets; TCP when none is chosen."""
+    if live_transport is None:
+        return 'tcp'
+    if live_transport not in LIVE_TRANSPORTS:
+        raise ValueError('live NVMe-oF transport must be tcp or rdma')
+    return live_transport
 
 
 def live_target_pool(address, transport, partition, database):
@@ -212,38 +196,13 @@ def check_live_target_pools(pools):
                         '64-port window')
 
 
-VISIBILITY_MODES = ('native', 'global_prefix')
-RECOVERY_CONTRACTS = ('native', 'committed_witness')
-
-
-def contract_modes(config):
-    """Contract modes one prepared coordinator document asks for.
-
-    Absent keys are the engine's native default, so a document written before
-    these keys existed reports native. Every database of one document must name
-    the same two modes.
-    """
-    modes = {(database.get('visibility', 'native'),
-              database.get('recovery', 'native'))
-             for database in (config.get('databases') or {}).values()}
-    if len(modes) > 1:
-        raise ValueError('prepared databases name different contract modes')
-    return modes.pop() if modes else ('native', 'native')
-
-
 def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, coordinator_cache,
-            shard_cache=0, guest_root=None, write_profile_limit=0, resident_reads=None,
-            owners=None, owner_transports=None, owner_tier=None, owner_wal='harness',
+            shard_cache=0, guest_root=None, write_profile_limit=0,
+            owners=None, owner_transports=None, owner_wal='harness',
             live_nvme=None, live_transport=None, live_geometry=None, live_addresses=None,
-            visibility='native', recovery='native', memory_gauge_interval_secs=None):
-    if owner_tier not in (None, 'native', 'synchronous'):
-        raise ValueError('owner tier must be native or synchronous')
-    if visibility not in VISIBILITY_MODES:
-        raise ValueError('visibility must be native or global_prefix')
-    if recovery not in RECOVERY_CONTRACTS:
-        raise ValueError('recovery must be native or committed_witness')
-    if owner_wal not in ('harness', 'engine_default'):
-        raise ValueError('owner WAL layout must be harness or engine_default')
+            memory_gauge_interval_secs=None):
+    if owner_wal not in ('harness', 'engine_default', 'paper'):
+        raise ValueError('owner WAL layout must be harness, engine_default or paper')
     if type(write_profile_limit) is not int or not 0 <= write_profile_limit <= 65536:
         raise ValueError('write profile limit must be an integer 0..65536')
     if memory_gauge_interval_secs is not None and (
@@ -262,10 +221,6 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
         raise ValueError('control port overlaps the live target port or service range')
     transport = canonical_transport(transport)
     owner_transports = select_owner_transports(transport, owner_transports, owners)
-    if is_software(transport) and (guest_root is not None or any(host != '127.0.0.1' for host in hosts)):
-        raise ValueError('software fabric is loopback-only in the native engine')
-    if is_fabric(transport) and not is_software(transport) and guest_root is None:
-        raise ValueError('hardware fabric needs explicit external mode')
     if (guest_root is not None or any(host != '127.0.0.1' for host in hosts)) and len(set(hosts)) != owners:
         raise ValueError(f'exactly {owners} distinct external hosts are required')
     # The control listen address and the live NVMe-oF target address are
@@ -283,15 +238,8 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
         raise ValueError(
             f'the 64-port partition window holds at most '
             f'{MAX_DATABASES_PER_PARTITION} databases at a two-port stride')
-    resident = resident_read_config(resident_reads)
-    if resident['destination_slots'] and not is_trusted(transport):
-        raise ValueError('resident_reads requires an explicit trusted-native transport')
-    if resident['require_device_read'] and is_software(transport):
-        raise ValueError('software fabric cannot qualify hardware device reads')
-    validate_destination_total(resident, len(schema))
     live = live_deployment(live_nvme, live_geometry)
-    live_transport = live_transport_for(transport, live_transport)
-    tier = owner_tier or 'native'
+    live_transport = live_transport_for(live_transport)
     directory.mkdir(mode=0o700)
     if not is_trusted(transport):
         certificates(directory / 'tls', owners)
@@ -317,11 +265,17 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
     for number, (namespace, shape) in enumerate(schema.items()):
         database = uuid.uuid4()
         slug = hashlib.sha256(namespace.encode()).hexdigest()[:16]
+        owner_geometry = {
+            'harness': (VALUE_FRAGMENT_BYTES, 2 * VALUE_FRAGMENT_BYTES),
+            'engine_default': (VALUE_FRAGMENT_BYTES, 10240 * MIB),
+            'paper': (PAPER_FRAGMENT_BYTES, PAPER_WAL_FILE_BYTES),
+        }[owner_wal]
         storage = dict(partitions=list(range(owners)),
-            batch_limits=dict(max_operations=65536, max_encoded_bytes=8*MIB),
-            group_limits=dict(max_batches=64, max_encoded_bytes=12*MIB),
-            fragment_bytes=(128 if owner_wal == 'engine_default' else 16)*MIB,
-            wal_file_bytes=(10240 if owner_wal == 'engine_default' else 256)*MIB,
+            batch_limits=dict(max_operations=MAX_BATCH_OPERATIONS,
+                              max_encoded_bytes=MAX_BATCH_BYTES),
+            group_limits=dict(max_batches=64, max_encoded_bytes=MAX_GROUP_BYTES),
+            fragment_bytes=owner_geometry[0],
+            wal_file_bytes=owner_geometry[1],
             max_batches_per_partition=1000000,
             max_reference_metadata_bytes=256*MIB)
         owner_identities = {partition: live_owner_identity(live, namespace, database, partition)
@@ -337,8 +291,7 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
                 live_target_pool=live_target_pool(
                     live_host, live_transport, partition, number),
                 wal_member_read_policy='async', wal_prewrite=True,
-                durability=dict(max_unsynced_age_ms=None,
-                                max_pending_completions=OWNER_MAX_PENDING_COMPLETIONS))
+                durability=dict(max_pending_completions=OWNER_MAX_PENDING_COMPLETIONS))
             if is_trusted(owner_transports[partition]):
                 # The trusted transports carry no client CA, so the owner names
                 # the one coordinator principal it admits.
@@ -348,8 +301,7 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
                 limits=dict(max_frame_bytes=16*MIB, max_connections=16, max_reads=256,
                     recovery_page_batches=128, io_timeout=dict(secs=60, nanos=0), polling='adaptive'),
                 listen=address, ready_file=str(runtime_node / 'ready'),
-                stop_file=str(runtime_node / 'stop'), launch_nonce=uuid.uuid4().hex,
-                durability=dict(tier=tier))
+                stop_file=str(runtime_node / 'stop'), launch_nonce=uuid.uuid4().hex)
             dump(node_dir / 'launch.yaml', launch)
             nodes.append(dict(namespace=namespace, partition=partition, host=host,
                 launch=str(node_dir / 'launch.yaml'), ready=str(runtime_node / 'ready'),
@@ -359,43 +311,28 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
             endpoints.append(dict(partition=partition, address=address,
                                   server_name=f'node-{partition}'))
         client_tls = tls('authority', directory / 'tls', transport)
-        if resident['destination_slots']:
-            client_tls['resident_reads'] = resident
         write_frame = (storage['group_limits']['max_encoded_bytes'] + 8 + 4095) & ~4095
         recovery_bytes = 2 * (storage['batch_limits']['max_encoded_bytes'] + 8) + 3 * 4095
         live_bytes = (max(write_frame + 4095, recovery_bytes) + 4095) & ~4095
-        # The engine refuses a lane count that does not fit the allowance, so
-        # budget the allowance from the harness's one formula with this
-        # document's own ring size: lanes x owners x grants x rings x live_bytes
-        # plus the cache and the pending window.
+        # The engine refuses a ring pool that does not fit the allowance; use
+        # the shared direct-read memory formula with the caller's cache.
         read_allowance = coordinator_read_allowance_bytes(
-            owners=owners, read_lanes=COORDINATOR_READ_LANES,
-            coordinator_cpus=coordinator_cpus(),
-            requests=COORDINATOR_MAX_INFLIGHT_REQUESTS,
-            poll_queues=live['queue_geometry']['poll_queues'],
-            cache_bytes=coordinator_cache, ring_bytes=live_bytes)
+            owners=owners, cache_bytes=coordinator_cache,
+            max_pending_reads=256, pending_read_bytes=64*MIB)
         database = dict(storage=storage, endpoints=endpoints, tls=client_tls,
-            timeout=dict(secs=30, nanos=0), max_admitted_batches=storage['max_batches_per_partition'],
-            max_pending_batches=128, max_pending_bytes=256*MIB, pipelined_writes=True,
+            timeout=dict(secs=30, nanos=0),
+            max_pending_batches=128, max_pending_bytes=256*MIB,
             write_profile_limit=write_profile_limit,
             read_cache_bytes=coordinator_cache,
             read_memory_allowance_bytes=read_allowance,
-            read_lanes=COORDINATOR_READ_LANES, max_pending_reads=256, max_pending_read_bytes=64*MIB,
+            max_pending_reads=256, max_pending_read_bytes=64*MIB,
             live_nvme=dict(host_nqn=live['host_nqn'], host_id=live['host_id'],
                 owner_identities=owner_identities,
                 max_inflight_requests=COORDINATOR_MAX_INFLIGHT_REQUESTS, max_inflight_bytes=live_bytes,
                 connect_timeout_ms=30000, io_timeout_ms=30000,
-                leased_durability=tier, inline_reads=True,
                 queue_geometry=live['queue_geometry']))
         if memory_gauge_interval_secs is not None:
             database['index'] = dict(memory_gauge_interval_secs=memory_gauge_interval_secs)
-        # Only an opt-in arm writes the key: a native run stays byte-identical
-        # to a document prepared before these keys existed, so a frozen binary
-        # from an older source revision still parses it.
-        if visibility != 'native':
-            database['visibility'] = visibility
-        if recovery != 'native':
-            database['recovery'] = recovery
         databases[namespace] = database
     config = dict(root=str(db_root), databases=databases)
     (directory / 'config.json').write_text(json.dumps(config, indent=2)+'\n')

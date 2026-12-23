@@ -25,7 +25,7 @@ def write_cleanup_state(state, proof, prewrite=None, before=None):
 
 
 def read_loss(read_resumed_inode=12, resumes=1):
-    """The read phase of one tier's controller-loss evidence."""
+    """The read phase of the controller-loss evidence."""
     return {
         "kind": "read_controller_loss",
         "role": "read",
@@ -41,25 +41,31 @@ def read_loss(read_resumed_inode=12, resumes=1):
     }
 
 
-def write_tier_proofs(output, *, resumed_inode=2, read=None):
-    """Write one qualification receipt per tier, as the worker does."""
+def write_proof(output, *, reopened_inode=2, acknowledged_after_stop=0, read=None):
+    """Write the qualification receipt, as the worker does."""
     if read is None:
         read = read_loss()
-    for tier in ("native", "synchronous"):
-        native = output / f"kernel-live-test-{tier}" / tier / "native"
-        native.mkdir(parents=True)
-        kernel.dump(native / "qualification.json", {
-            "controller_loss": {
-                "deleted": {"controller": "nvme1", "sysfs_inode": 1},
-                "resumed": {"controller_instance": 2, "sysfs_inode": resumed_inode},
-                "read": read,
+    native = output / "kernel-live-test" / "native" / "native"
+    native.mkdir(parents=True)
+    kernel.dump(native / "qualification.json", {
+        "controller_loss": {
+            "deleted": {"controller": "nvme1", "sysfs_inode": 1},
+            "fail_stop": {
+                "cause": "owner 0: the write queue broke; reopen required",
+                "resume_refused": 1,
+                "writes_before_stop": 64,
+                "unknown_writes": 4,
+                "writes_acknowledged_after_stop": acknowledged_after_stop,
             },
-            "checks": {"w1_controller_loss": True},
-        })
+            "reopened": {"controller_instance": 2, "sysfs_inode": reopened_inode, "confirmed_keys": 32},
+            "read": read,
+        },
+        "checks": {"w1_controller_loss": True},
+    })
 
 
 class InjectedSupervisor:
-    """A supervisor double: it answers one request per tier."""
+    """A supervisor double: it answers both requests of the run."""
 
     def __init__(self, root, deadline):
         self.records = []
@@ -71,9 +77,8 @@ class InjectedSupervisor:
         pass
 
     def join(self, timeout=None):
-        # Each tier asks for its write controller and its read controller.
-        self.records = [{"injected": True, "role": role}
-                        for _tier in range(2) for role in ("write", "read")]
+        # The run asks for its write controller and its read controller.
+        self.records = [{"injected": True, "role": role} for role in ("write", "read")]
 
     error = None
 
@@ -173,7 +178,7 @@ class ReplayCITests(unittest.TestCase):
                     self.assertTrue(controller_loss)
                     self.assertEqual(output.name, "wal_replay")
                     calls.append(output.name)
-                    write_tier_proofs(output)
+                    write_proof(output)
                     return ({"complete": complete, "fixture_removed": clean}, output / "evidence")
 
                 with patch.object(local_dry_run_targets, "_kernel_live_worker", side_effect=worker), \
@@ -191,25 +196,26 @@ class ReplayCITests(unittest.TestCase):
                 self.assertEqual(list(summary), expected)
                 self.assertEqual(summary["wal_replay"]["inventory_restored"], restored)
                 self.assertEqual(summary["wal_replay"]["controller_loss"],
-                                 {"injections": 4, "tiers": 2})
+                                 {"injections": 2, "proofs": 1})
 
-    def test_a_controller_loss_without_a_proven_resume_gates_the_qualification(self):
+    def test_a_controller_loss_without_a_proven_fail_stop_gates_the_qualification(self):
         import argparse
         import local_dry_run_targets
-        with tempfile.TemporaryDirectory() as temporary:
-            state = Path(temporary)
-            args = argparse.Namespace(state=state, binary=state / "binary")
+        for proof in ({"reopened_inode": 1}, {"acknowledged_after_stop": 1}):
+            with self.subTest(proof=proof), tempfile.TemporaryDirectory() as temporary:
+                state = Path(temporary)
+                args = argparse.Namespace(state=state, binary=state / "binary")
 
-            def worker(output, *_args, **_kwargs):
-                write_tier_proofs(output, resumed_inode=1)
-                return ({"complete": True, "fixture_removed": True}, output / "evidence")
+                def worker(output, *_args, **_kwargs):
+                    write_proof(output, **proof)
+                    return ({"complete": True, "fixture_removed": True}, output / "evidence")
 
-            with patch.object(local_dry_run_targets, "_kernel_live_worker", side_effect=worker), \
-                    patch.object(kernel, "ControllerLossSupervisor", InjectedSupervisor), \
-                    patch.object(kernel.signal, "signal"), \
-                    patch.object(kernel, "inventory", return_value={}):
-                with self.assertRaisesRegex(RuntimeError, "controller-loss resume unproven"):
-                    kernel.qualify(args)
+                with patch.object(local_dry_run_targets, "_kernel_live_worker", side_effect=worker), \
+                        patch.object(kernel, "ControllerLossSupervisor", InjectedSupervisor), \
+                        patch.object(kernel.signal, "signal"), \
+                        patch.object(kernel, "inventory", return_value={}):
+                    with self.assertRaisesRegex(RuntimeError, "controller-loss fail-stop unproven"):
+                        kernel.qualify(args)
 
     def test_an_uninjected_controller_loss_gates_the_qualification(self):
         import argparse
@@ -219,7 +225,7 @@ class ReplayCITests(unittest.TestCase):
             args = argparse.Namespace(state=state, binary=state / "binary")
 
             def worker(output, *_args, **_kwargs):
-                write_tier_proofs(output)
+                write_proof(output)
                 return ({"complete": True, "fixture_removed": True}, output / "evidence")
 
             with patch.object(local_dry_run_targets, "_kernel_live_worker", side_effect=worker), \
@@ -614,7 +620,7 @@ class ReplayCITests(unittest.TestCase):
                 args = argparse.Namespace(state=state, binary=state / "binary")
 
                 def worker(output, *_args, **_kwargs):
-                    write_tier_proofs(output, read=read)
+                    write_proof(output, read=read)
                     return ({"complete": True, "fixture_removed": True}, output / "evidence")
 
                 with patch.object(local_dry_run_targets, "_kernel_live_worker", side_effect=worker), \
@@ -633,12 +639,12 @@ class ReplayCITests(unittest.TestCase):
             args = argparse.Namespace(state=state, binary=state / "binary")
 
             def worker(output, *_args, **_kwargs):
-                write_tier_proofs(output)
+                write_proof(output)
                 return ({"complete": True, "fixture_removed": True}, output / "evidence")
 
             class WriteOnlySupervisor(InjectedSupervisor):
                 def join(self, timeout=None):
-                    self.records = [{"injected": True, "role": "write"} for _ in range(4)]
+                    self.records = [{"injected": True, "role": "write"} for _ in range(2)]
 
             with patch.object(local_dry_run_targets, "_kernel_live_worker", side_effect=worker), \
                     patch.object(kernel, "ControllerLossSupervisor", WriteOnlySupervisor), \
@@ -656,8 +662,8 @@ class ReplayCITests(unittest.TestCase):
                 args = argparse.Namespace(state=state, binary=state / "binary")
 
                 def worker(output, *_args, **_kwargs):
-                    write_tier_proofs(output)
-                    (output / "kernel-live-test-native" / "progress.json").write_text(
+                    write_proof(output)
+                    (output / "kernel-live-test" / "progress.json").write_text(
                         json.dumps({"detail": poisoned}))
                     return ({"complete": True, "fixture_removed": True}, output / "evidence")
 

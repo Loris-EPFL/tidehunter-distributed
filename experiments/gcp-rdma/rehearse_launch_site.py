@@ -12,7 +12,7 @@ Only the boundaries a container cannot own are replaced:
 * the systemd-managed Docker service's locked-memory limit (recorded);
 * the CIQ IRDMA RPM and its modules (soft-RoCE rxe0 carries the verbs path);
 * the cloud nvmet candidate (the local patched build is already loaded);
-* image-boot hardware probes (real rxe verbs, io_uring and libfabric run).
+* image-boot hardware probes (real rxe verbs and io_uring run).
 
 Every substitution is named in the gap declaration the qualification record
 carries, so `gcp_image.validate_pair` still enforces every reproducible proof.
@@ -59,37 +59,6 @@ def nvmet_srcversion():
 
 def _record(kind, detail):
     _substitutions.append({'kind': kind, 'detail': detail})
-
-
-def verbs_probe_gap():
-    """Why the sealed libfabric cannot answer the verbs provider, from its log.
-
-    The seal carries the CI software prefix built by `.github/scripts/setup.sh`
-    (`--enable-only --enable-tcp --enable-rxm`), so the verbs provider is
-    compiled out and `fi_info -p verbs` returns -61 (FI_ENODATA); the
-    production image builds libfabric with `--enable-verbs`. Re-run the probe
-    with FI_LOG_LEVEL=debug so the record carries the observed reason.
-    """
-    environment = dict(os.environ, FI_LOG_LEVEL='debug')
-    try:
-        probe = subprocess.run(['fi_info', '-p', 'verbs'], capture_output=True,
-                               text=True, timeout=30, env=environment)
-        log = probe.stdout + probe.stderr
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return ('sealed libfabric has no verbs provider: fi_info -p verbs could '
-                'not run: ' + type(error).__name__)
-    reasons = []
-    for line in log.splitlines():
-        if ('registering provider' in line or 'excluded' in line
-                or 'fi_getinfo' in line):
-            text = line.split('<info> ', 1)[-1].strip()
-            if text and text not in reasons:
-                reasons.append(text)
-    return ('sealed libfabric has no verbs provider: fi_info -p verbs -> '
-            + str(probe.returncode) + ' (FI_ENODATA); ' + '; '.join(reasons)
-            + '; the seal builds libfabric --enable-only --enable-tcp --enable-rxm, '
-              'the production image builds --enable-verbs; GCE launch #2 passed the '
-              'verbs probe on irdma')
 
 
 def install():
@@ -195,6 +164,17 @@ def install():
                 'rehearsal_gap': 'trace_ring'}
 
     gcp_runtime.qualify_physical_trace = qualify_physical_trace
+
+    def block_autoconnect():
+        _record('nvme_autoconnect', 'no udevd in the rehearsal guest; nothing is masked')
+        return {'rehearsal': 'not masked'}
+
+    def require_no_engine_controller():
+        # The guest sees the host's controllers, which other local runs may own.
+        _record('nvme_controllers', 'host controllers not checked')
+
+    gcp_runtime.block_autoconnect = block_autoconnect
+    gcp_runtime.require_no_engine_controller = require_no_engine_controller
 
     import cloud_controller
     import datetime
@@ -350,36 +330,11 @@ def install():
         if argv[:2] == ['nvme', 'id-ctrl']:
             _record('local_ssd', 'nvme id-ctrl recorded absent for ' + argv[2])
             return 'rehearsal-absent: no GCP local NVMe; ' + argv[2]
-        if argv[:2] == ['fi_info', '-p'] and str(argv[2]).startswith('verbs'):
-            try:
-                return original_command(argv, timeout)
-            except RuntimeError:
-                if not os.environ.get('TIDEHUNTER_REHEARSAL_API'):
-                    raise
-                reason = verbs_probe_gap()
-                _record('libfabric_verbs', reason)
-                # Keep the provider name the receipt validates; the substitution
-                # line and the recorded gap say this is a local probe only.
-                return 'provider: verbs;ofi_rxm\nrehearsal-substitution: ' + reason
         if argv[:1] == ['modprobe']:
             _record('nvme_modules', 'modprobe ' + ' '.join(argv[1:]) + ' not runnable in the rehearsal image')
             return 'rehearsal-absent ' + ' '.join(argv[1:])
         try:
             return original_command(argv, timeout)
-        except RuntimeError:
-            if argv[:1] == ['fi_info']:
-                import subprocess as _sp
-                for probe in (['ls', '-l', '/dev/infiniband'],
-                              ['rdma', 'link', 'show'],
-                              ['ibv_devices'],
-                              ['ibv_devinfo']):
-                    try:
-                        out = _sp.run(probe, capture_output=True, text=True, timeout=10)
-                        print('rehearsal probe', probe, out.returncode,
-                              out.stdout[-4000:], out.stderr[-4000:], flush=True)
-                    except Exception as exc:
-                        print('rehearsal probe', probe, repr(exc), flush=True)
-            raise
         except FileNotFoundError:
             _record('guest_tools', 'rehearsal image lacks ' + argv[0])
             return 'rehearsal-absent ' + argv[0]

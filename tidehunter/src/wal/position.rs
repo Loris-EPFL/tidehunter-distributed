@@ -468,7 +468,15 @@ impl<V: Send> RowMutex<V> for crate::lock_metrics::EvidenceShardedMutex<V> {
 /// Per-cell state that only a position with a separate byte cadence needs.
 /// Native positions use [`NativeEntryExtra`], a zero-sized type; the compiler
 /// removes its storage and methods from the native entry layout.
-pub trait EntryExtra: Default + Clone + Send + Sync {
+pub trait EntryExtra<C: IndexCut>: Default + Clone + Send + Sync {
+    /// The highest version a relocation re-pointed or dropped in the cell that
+    /// no blob holds yet, or [`IndexCut::NONE`].
+    #[cfg_attr(
+        not(feature = "experimental-distributed"),
+        allow(dead_code, reason = "only distributed relocation marks cells")
+    )]
+    fn unflushed_repoint(&self) -> C;
+    fn set_unflushed_repoint(&mut self, through: C);
     fn flushed_at(&self) -> u64;
     fn set_flushed_at(&mut self, bytes: u64);
     fn pending_flushed_at(&self) -> Option<u64>;
@@ -481,7 +489,13 @@ pub trait EntryExtra: Default + Clone + Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeEntryExtra;
 
-impl EntryExtra for NativeEntryExtra {
+impl<C: IndexCut> EntryExtra<C> for NativeEntryExtra {
+    #[inline]
+    fn unflushed_repoint(&self) -> C {
+        C::NONE
+    }
+    #[inline]
+    fn set_unflushed_repoint(&mut self, _through: C) {}
     #[inline]
     fn flushed_at(&self) -> u64 {
         0
@@ -503,17 +517,39 @@ impl EntryExtra for NativeEntryExtra {
 }
 
 /// Entry extra that stores the value-byte cadence and cache byte count
-/// separately from a cut that has no byte meaning.
+/// separately from a cut that has no byte meaning, and the unflushed
+/// relocation re-point.
 #[cfg(any(test, feature = "experimental-distributed"))]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct CadenceEntryExtra {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CadenceEntryExtra<C: IndexCut = LastProcessed> {
     flushed_at: u64,
     pending_flushed_at: Option<u64>,
     value_cache_bytes: usize,
+    unflushed_repoint: C,
 }
 
 #[cfg(any(test, feature = "experimental-distributed"))]
-impl EntryExtra for CadenceEntryExtra {
+impl<C: IndexCut> Default for CadenceEntryExtra<C> {
+    fn default() -> Self {
+        Self {
+            flushed_at: 0,
+            pending_flushed_at: None,
+            value_cache_bytes: 0,
+            unflushed_repoint: C::NONE,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "experimental-distributed"))]
+impl<C: IndexCut> EntryExtra<C> for CadenceEntryExtra<C> {
+    #[inline]
+    fn unflushed_repoint(&self) -> C {
+        self.unflushed_repoint
+    }
+    #[inline]
+    fn set_unflushed_repoint(&mut self, through: C) {
+        self.unflushed_repoint = through;
+    }
     #[inline]
     fn flushed_at(&self) -> u64 {
         self.flushed_at
@@ -547,7 +583,7 @@ pub trait IndexPosition:
     type Tagged: Copy + Eq + Ord + std::hash::Hash + std::fmt::Debug + Send + Sync + 'static;
     type Rows<V: Send>: RowMutex<V> + Send + Sync;
     /// Per-cell state beyond the upstream entry fields.
-    type Extra: EntryExtra;
+    type Extra: EntryExtra<Self::Cut>;
     /// The request-time cut a flush command carries. Native uses `()`, so the
     /// command keeps upstream's fields and reads the live frontier at execution.
     type RequestCut: Copy + Send + Sync;

@@ -4,7 +4,7 @@
 //! deadline, and the promoted cap bounds the lifecycle Status handshake.
 
 use super::*;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::storage::WalMemberReadPolicy;
 use crate::distributed::tcp::connect_shared::{self, SessionSetup};
 use crate::distributed::tcp::leased_tests::Fixture;
@@ -16,7 +16,7 @@ use std::path::PathBuf;
 /// forced failure; the second run serves on the replaced session.
 #[test]
 fn a_read_control_after_a_forced_failure_runs_on_the_new_session() {
-    let fixture = Fixture::single_partition(DurabilityTier::Native, 16384);
+    let fixture = Fixture::single_partition(16384);
     let mut client = fixture.writer();
     client
         .open_live_exports(1)
@@ -43,7 +43,7 @@ fn a_read_control_after_a_forced_failure_runs_on_the_new_session() {
 /// The archive snapshot opens once and survives a read-session replacement.
 #[test]
 fn a_read_archive_snapshot_survives_session_replacement() {
-    let fixture = Fixture::single_partition(DurabilityTier::Native, 16384);
+    let fixture = Fixture::single_partition(16384);
     let mut client = fixture.writer();
     let geometry = crate::distributed::nvmeof::LiveQueueGeometry {
         io_queues: 1,
@@ -51,6 +51,7 @@ fn a_read_archive_snapshot_survives_session_replacement() {
         poll_queues: 0,
     };
     client.set_archive_plan(crate::distributed::tcp::live_archive::ArchiveOpenPlan {
+        writer_subsystems: u64::MAX,
         geometry,
         archive_shards: 0,
         write_geometry: geometry,
@@ -221,49 +222,5 @@ fn a_parked_exchange_refuses_the_replacement_until_it_clears() {
         client.session_present(),
         Some(true),
         "the replacement installed a usable session"
-    );
-}
-
-/// A retry-safe lifecycle request whose exchange spent its budget is retried
-/// once on a replaced session. The zero-size control cap spends every exchange
-/// before its reply: the first attempt fails with a typed timeout, the retry
-/// replaces the session and re-sends, and the counter proves the single
-/// attempt. The replacement inherits the cap, so the retry fails too and
-/// returns its own named timeout.
-#[test]
-fn a_retry_safe_lifecycle_timeout_retries_once() {
-    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
-    let mut client = server.client();
-    client.timeout = Duration::from_secs(5);
-    client.reactor.control_cap = Some(Duration::ZERO);
-    let error = client.session_probe().unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(
-        error.to_string().contains("session_probe"),
-        "the error names the request: {error}"
-    );
-    assert_eq!(
-        client.lifecycle_retries, 1,
-        "exactly one lifecycle retry was attempted"
-    );
-}
-
-/// A request outside the retry-safe set is never retried, even on a typed
-/// timeout: the counter stays zero and the first named error surfaces.
-#[test]
-fn a_non_retryable_lifecycle_timeout_is_not_retried() {
-    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
-    let mut client = server.client();
-    client.timeout = Duration::from_secs(5);
-    client.reactor.control_cap = Some(Duration::ZERO);
-    let error = client.partition_stats().unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(
-        error.to_string().contains("partition_stats"),
-        "the error names the request: {error}"
-    );
-    assert_eq!(
-        client.lifecycle_retries, 0,
-        "a non-retry-safe request is never retried"
     );
 }

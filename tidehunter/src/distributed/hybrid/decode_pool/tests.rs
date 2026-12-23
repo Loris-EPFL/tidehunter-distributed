@@ -38,19 +38,13 @@ fn member_frame(shape: &KeyShape, key: &[u8], value: &[u8]) -> Bytes {
     Bytes::copy_from_slice(CrcFrame::new(&entry).as_ref())
 }
 
-/// The CRC a publisher stores for `frame`: the native entry after the member's
-/// own 8-byte header.
-fn frame_crc(frame: &[u8]) -> u32 {
-    crc32fast::hash(&frame[8..])
-}
-
 /// One task for member `index`, whose value is `value-{index}`.
 fn task(shape: &KeyShape, index: usize) -> DecodeTask {
     let key = format!("k{index}");
     let value = format!("value-{index}");
     let frame = member_frame(shape, key.as_bytes(), value.as_bytes());
     DecodeTask {
-        indexed_key: Bytes::from_owner(key.into_bytes()),
+        key: MemberKey::Indexed(Bytes::from_owner(key.into_bytes())),
         position: VersionPosition::from_parts(
             BatchVersion {
                 epoch: 1,
@@ -60,7 +54,6 @@ fn task(shape: &KeyShape, index: usize) -> DecodeTask {
             4096 * index as u64,
             u32::try_from(frame.len()).expect("the member frame fits an address length"),
             0,
-            frame_crc(&frame),
         )
         .expect("valid test position"),
         frame,
@@ -107,6 +100,52 @@ fn a_pooled_batch_decodes_every_member_in_task_order() {
     }
 }
 
+/// Batches narrower than the pool start at different workers, so one held
+/// worker does not stop them all.
+#[test]
+fn narrow_batches_spread_over_the_workers() {
+    let pool = DecodePool::with_workers(4);
+    let shape = shape();
+    let desc = shape.ks(keyspace(&shape));
+    pool.gate.hold();
+    let (shape, pool) = (&shape, &pool);
+    std::thread::scope(|scope| {
+        // Each two-member batch hands one member to a worker.
+        for batch in 0..2 {
+            scope.spawn(move || {
+                let tasks = vec![task(shape, batch * 2), task(shape, batch * 2 + 1)];
+                let (outcomes, _wait) = pool.decode(desc, tasks);
+                assert_eq!(outcomes.len(), 2, "batch {batch} decodes");
+            });
+        }
+        let deadline = Instant::now() + WAIT;
+        while pool.gate.entered() < 2 {
+            if Instant::now() >= deadline {
+                pool.gate.release();
+                panic!("two narrow batches queued behind one worker");
+            }
+            std::thread::yield_now();
+        }
+        pool.gate.release();
+    });
+}
+
+/// A late zeroed page is refused on the pool as on the caller's thread.
+#[test]
+fn a_zeroed_member_is_refused_on_the_pool() {
+    let shape = shape();
+    let desc = shape.ks(keyspace(&shape));
+    let pool = DecodePool::new();
+    let mut tasks: Vec<DecodeTask> = (0..4).map(|index| task(&shape, index)).collect();
+    tasks[2].frame = Bytes::from(vec![0u8; tasks[2].frame.len()]);
+    let (mut outcomes, _wait) = pool.decode(desc, tasks);
+    let error = outcomes
+        .remove(2)
+        .expect_err("a zeroed member cannot decode");
+    assert!(error.message().contains("length disagrees"), "{error}");
+    assert!(outcomes.iter().all(Result::is_ok), "the neighbours decode");
+}
+
 /// A corrupt member fails its own task only; the neighbour tasks still decode
 /// and the error names the position of the corrupted task.
 #[test]
@@ -128,7 +167,7 @@ fn a_decode_failure_is_attributed_to_its_slot() {
         if index == corrupt {
             let error = outcome.expect_err("the corrupted member cannot decode");
             assert!(
-                error.message().contains("member payload CRC mismatch"),
+                error.message().contains("member record CRC mismatch"),
                 "the error names the failed check: {error}"
             );
             assert!(
@@ -225,11 +264,12 @@ fn a_full_pool_queue_blocks_the_next_producer_until_a_worker_frees_a_slot() {
     let finished = &finished;
     std::thread::scope(|scope| {
         // One full-width batch takes one chunk into each worker, and the
-        // workers park there. The queue is now empty behind them.
+        // workers park there. The queue is now empty behind them. Each
+        // producer decodes one more member itself.
         scope.spawn(move || {
-            let tasks: Vec<DecodeTask> = (0..WORKERS).map(|member| task(shape, member)).collect();
+            let tasks: Vec<DecodeTask> = (0..=WORKERS).map(|member| task(shape, member)).collect();
             let (outcomes, _wait) = pool.decode(desc, tasks);
-            assert_eq!(outcomes.len(), WORKERS, "the first batch decodes");
+            assert_eq!(outcomes.len(), WORKERS + 1, "the first batch decodes");
             finished.fetch_add(1, Ordering::Release);
         });
         let deadline = Instant::now() + WAIT;
@@ -247,11 +287,11 @@ fn a_full_pool_queue_blocks_the_next_producer_until_a_worker_frees_a_slot() {
         for batch in 1..=QUEUED_BATCHES_PER_POOL_SIZE * WORKERS {
             scope.spawn(move || {
                 let base = 100 * batch;
-                let tasks: Vec<DecodeTask> = (0..WORKERS)
+                let tasks: Vec<DecodeTask> = (0..=WORKERS)
                     .map(|member| task(shape, base + member))
                     .collect();
                 let (outcomes, _wait) = pool.decode(desc, tasks);
-                assert_eq!(outcomes.len(), WORKERS, "batch {batch} decodes");
+                assert_eq!(outcomes.len(), WORKERS + 1, "batch {batch} decodes");
                 finished.fetch_add(1, Ordering::Release);
             });
         }
@@ -274,13 +314,13 @@ fn a_full_pool_queue_blocks_the_next_producer_until_a_worker_frees_a_slot() {
         );
         // The tenth batch finds every queue full and waits for a slot.
         scope.spawn(move || {
-            let tasks: Vec<DecodeTask> = (0..WORKERS)
+            let tasks: Vec<DecodeTask> = (0..=WORKERS)
                 .map(|member| task(shape, 10_000 + member))
                 .collect();
             let (outcomes, _wait) = pool.decode(desc, tasks);
             assert_eq!(
                 outcomes.len(),
-                WORKERS,
+                WORKERS + 1,
                 "the waiting producer's batch decodes"
             );
             finished.fetch_add(1, Ordering::Release);

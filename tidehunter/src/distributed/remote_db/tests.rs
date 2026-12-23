@@ -1,4 +1,5 @@
 use super::pipeline_tests::Fixture;
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use std::fs;
 
@@ -30,38 +31,6 @@ fn manifest(db: &RemoteDatabase) -> AuthorityManifest {
     db.core
         .with_publisher(|state| state.manifest.clone())
         .unwrap()
-}
-
-/// Waits until the persisted durable cut covers `version` and the index
-/// table's durable cut has advanced past it.
-///
-/// Native owners acknowledge before sync, so a native flush stores only the
-/// durable prefix (A25). The wait is the production relocation wait
-/// (`DurableCut::wait_through`): it nudges the owners and parks on the cut
-/// actor's advance notification, so it follows observed progress and never a
-/// sleep. The actor stores the persisted cut and wakes that wait before it
-/// advances the table's durable cut, so the wait alone does not order the two.
-/// The actor sends its persist event after the table advance; the event
-/// channel, armed before the wait, is the signal that closes the gap.
-fn await_durable(db: &RemoteDatabase, version: BatchVersion) {
-    let cut = db
-        .core
-        .durable_cut
-        .get()
-        .expect("a tracked native epoch has a durable cut");
-    let persisted = cut.persisted_events();
-    let next = version.sequence + 1;
-    cut.wait_through(next, Duration::from_secs(30), Duration::from_millis(20))
-        .expect("the owner syncs the acknowledged batch");
-    let covered = BatchVersion {
-        epoch: version.epoch,
-        sequence: next,
-    };
-    while db.core.table.cuts().durable() < covered {
-        persisted
-            .recv_timeout(Duration::from_secs(30))
-            .expect("the cut actor publishes the durable cut it persisted");
-    }
 }
 
 /// Config and named error of the off-Linux open tests. Those tests compile and
@@ -148,40 +117,47 @@ fn sui_open_remote_off_linux_child() {
 }
 
 #[test]
-fn read_lanes_default_to_parallelism_and_validate_bounds() {
+fn read_grants_per_owner_defaults_and_validates_bounds() {
     let fixture = Fixture::new();
     let mut serialized = serde_json::to_value(&fixture.config).unwrap();
-    serialized.as_object_mut().unwrap().remove("read_lanes");
+    serialized
+        .as_object_mut()
+        .unwrap()
+        .remove("read_grants_per_owner");
     let mut config: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
-    assert_eq!(config.read_lanes, None);
     assert_eq!(
-        config.effective_read_lanes(),
-        RemoteDatabaseConfig::auto_read_lanes(crate::parallelism::available()),
-        "an absent read_lanes takes half the host CPUs for every owner"
+        config.read_grants_per_owner,
+        RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER
     );
-    assert!(
-        serde_json::to_value(&config)
-            .unwrap()
-            .get("read_lanes")
-            .is_none()
-    );
-    // An explicit count wins over the automatic per-owner share. The allowance
-    // covers every lane so that this test covers the count bounds only.
     config.read_memory_allowance_bytes = usize::MAX;
-    config.read_pins_per_lane = 1;
-    for lanes in [1, 1024] {
-        config.read_lanes = Some(lanes);
-        assert_eq!(
-            config.effective_read_lanes(),
-            lanes,
-            "an explicit lane count is not shared between owners"
-        );
+    for grants in [1, 256] {
+        config.read_grants_per_owner = grants;
         config.validate().unwrap();
     }
-    for lanes in [0, 1025] {
-        config.read_lanes = Some(lanes);
-        assert!(config.validate().is_err());
+    for grants in [0, 257] {
+        config.read_grants_per_owner = grants;
+        let error = config
+            .validate()
+            .expect_err("an out-of-range grant table must refuse the open")
+            .to_string();
+        assert!(error.contains("read_grants_per_owner"), "{error}");
     }
+}
+
+#[test]
+fn the_removed_inline_route_selector_fails_at_parse() {
+    let fixture = Fixture::new();
+    let mut nested = serde_json::to_value(&fixture.config).unwrap();
+    nested["live_nvme"]["inline_reads"] = serde_json::json!(true);
+    let error = serde_json::from_value::<RemoteDatabaseConfig>(nested)
+        .expect_err("the removed inline route selector must fail at parse")
+        .to_string();
+    assert!(
+        error.contains("inline_reads") && error.contains("was removed"),
+        "{error}"
+    );
+    let serialized = serde_json::to_value(&fixture.config).unwrap();
+    assert!(serialized["live_nvme"].get("inline_reads").is_none());
 }
 
 #[test]
@@ -195,59 +171,6 @@ fn owner_live_pin_capacity_leaves_non_lane_reserve_below_owner_cap() {
         "the shared owner pin set counts distinct files below the owner cap"
     );
     config.validate().unwrap();
-}
-
-#[test]
-fn auto_read_lanes_take_half_the_host_cpus_for_every_owner() {
-    for (cores, lanes) in [
-        (1, 1),
-        (2, 1),
-        (3, 1),
-        (4, 2),
-        (16, 8),
-        (31, 15),
-        (32, 16),
-        (64, 16),
-        (128, 16),
-    ] {
-        assert_eq!(
-            RemoteDatabaseConfig::auto_read_lanes(cores),
-            lanes,
-            "{cores} cores"
-        );
-    }
-    // The count is per owner: a five-owner fleet keeps the same eight lanes
-    // per owner that a two-owner fleet gets on the same coordinator.
-    assert_eq!(RemoteDatabaseConfig::auto_read_lanes(16), 8);
-}
-
-#[test]
-fn inline_reads_per_lane_default_to_eight_and_validate_bounds() {
-    let fixture = Fixture::new();
-    let mut serialized = serde_json::to_value(&fixture.config).unwrap();
-    serialized
-        .as_object_mut()
-        .unwrap()
-        .remove("max_inline_reads_per_lane");
-    let mut config: RemoteDatabaseConfig = serde_json::from_value(serialized).unwrap();
-    assert_eq!(
-        config.max_inline_reads_per_lane,
-        RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
-        "an absent bound keeps the multi-flight default"
-    );
-    config.validate().unwrap();
-    for reads in [1, RemoteDatabaseConfig::MAX_INLINE_READS_PER_LANE] {
-        config.max_inline_reads_per_lane = reads;
-        config.validate().unwrap();
-    }
-    for reads in [0, RemoteDatabaseConfig::MAX_INLINE_READS_PER_LANE + 1] {
-        config.max_inline_reads_per_lane = reads;
-        let error = config
-            .validate()
-            .expect_err("an out-of-range inline bound must refuse the open")
-            .to_string();
-        assert!(error.contains("max_inline_reads_per_lane"), "{error}");
-    }
 }
 
 #[test]
@@ -314,8 +237,8 @@ fn leased_seal_policy_defaults_parse_and_validate() {
         assert!(error.contains("leased_min_batches_per_frame"), "{error}");
     }
 
-    // Two largest packed page writes fit the two-window resume budget; three
-    // do not, even though three largest frames alone would fit.
+    // Two largest page writes fit the two-window page write budget; three do
+    // not, even though three largest frames alone would fit.
     config.leased_min_batches_per_frame = 2.0;
     config.storage.batch_limits.max_encoded_bytes = 8 * 1024;
     config.storage.group_limits.max_encoded_bytes = 64 * 1024;
@@ -329,187 +252,55 @@ fn leased_seal_policy_defaults_parse_and_validate() {
         .validate()
         .expect_err("three largest packed writes must not fit the retention budget")
         .to_string();
-    assert!(error.contains("resume retention budget"), "{error}");
+    assert!(error.contains("page write budget"), "{error}");
 }
 
 #[test]
-fn owner_connection_budget_covers_the_automatic_lane_cap() {
-    let auto = RemoteDatabaseConfig::generated_owner_connection_limit(None).unwrap();
+fn owner_connection_budget_covers_two_read_connections() {
     assert_eq!(
-        auto,
-        2 * (RemoteDatabaseConfig::MAX_AUTO_READ_LANES
+        RemoteDatabaseConfig::generated_owner_connection_limit().unwrap(),
+        2 * (RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER
             + RemoteDatabaseConfig::NON_READ_CONNECTIONS
             + 1),
-        "an automatic coordinator must fit two session sets plus the owner pin-control session"
+        "each owner connection budget covers two session sets plus the pin-control session"
     );
-    assert_eq!(
-        RemoteDatabaseConfig::generated_owner_connection_limit(Some(
-            RemoteDatabaseConfig::MAX_AUTO_READ_LANES
-        ))
-        .unwrap(),
-        auto,
-        "an explicit count at the cap needs the same budget"
-    );
-    assert_eq!(
-        RemoteDatabaseConfig::generated_owner_connection_limit(Some(1)).unwrap(),
-        2 * (1 + RemoteDatabaseConfig::NON_READ_CONNECTIONS + 1),
-        "one lane still owns both session sets plus the pin-control session"
-    );
-    assert!(
-        RemoteDatabaseConfig::generated_owner_connection_limit(Some(124)).is_ok(),
-        "124 lanes keep two session sets plus the pin session within the owner ceiling"
-    );
-    let error = RemoteDatabaseConfig::generated_owner_connection_limit(Some(125))
-        .expect_err("125 lanes exceed the owner max_connections ceiling")
-        .to_string();
-    assert!(error.contains("ceiling 256"), "{error}");
 }
 
 #[test]
-fn read_lane_memory_charge_refuses_an_oversized_lane_count() {
+fn read_ring_memory_charge_refuses_an_oversized_ring_pool() {
     let fixture = Fixture::new();
     let mut config = fixture.config.clone();
     config.read_cache_bytes = 0;
+    config.max_pending_reads = 256;
     config.max_pending_read_bytes = 16 * 1024 * 1024;
-    config.live_nvme.max_inflight_bytes = 4 * 1024 * 1024;
-    config.read_lanes = Some(2);
+    config.read_grants_per_owner = RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER;
     let owners = config.endpoints.len();
-    let grant_meta = crate::distributed::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES;
-    let pin_meta = crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES;
-    let meta = config.read_grants_per_lane * grant_meta;
-    let lane_bytes = config.live_nvme.max_inflight_bytes + meta;
-    let owner_pin_bytes = config.owner_live_pin_capacity() * pin_meta;
-    let need = 2 * owners * lane_bytes + owners * owner_pin_bytes + config.max_pending_read_bytes;
+    let ring_bytes = 32 * 1024 + 2 * crate::distributed::nvmeof::live_io::READ_RING_RETAIN_BYTES;
+    let grants = config.read_grants_per_owner
+        * crate::distributed::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES;
+    let pins = config.owner_live_pin_capacity()
+        * crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES;
+    let need = config.max_pending_reads * ring_bytes
+        + owners * (grants + pins)
+        + config.max_pending_read_bytes;
     config.read_memory_allowance_bytes = need;
     assert!(
         config.validate().is_ok(),
-        "the exact shared-ring and metadata charge fits the allowance"
+        "the exact ring-pool and metadata charge fits the allowance"
     );
     config.read_memory_allowance_bytes = need - 1;
     let error = config
         .validate()
-        .expect_err("one byte less than the lane charge must refuse the open")
+        .expect_err("one byte less than the ring-pool charge must refuse the open")
         .to_string();
     assert!(
-        error.contains("read lanes exceed the coordinator read memory allowance"),
+        error.contains("read rings exceed the coordinator read memory allowance"),
         "{error}"
     );
-    assert!(
-        error.contains(&format!("2 lanes per owner x {owners} owners")),
-        "{error}"
-    );
-    assert!(
-        error.contains("x 1 shared rings per lane x 4194304 bytes per ring"),
-        "{error}"
-    );
-    config.read_lanes = Some(8);
-    config.read_memory_allowance_bytes = need;
-    let error = config
-        .validate()
-        .expect_err("a high explicit lane count must fail at open, not be clamped")
-        .to_string();
-    assert!(
-        error.contains(&format!("8 lanes per owner x {owners} owners")),
-        "{error}"
-    );
-    // A poll queue adds the dedicated inline ring, so the same lanes need
-    // one more ring per lane.
-    config.read_lanes = Some(2);
-    config.live_nvme.queue_geometry.poll_queues = 2;
-    let polled_lane = 2 * config.live_nvme.max_inflight_bytes + meta;
-    let polled_need =
-        2 * owners * polled_lane + owners * owner_pin_bytes + config.max_pending_read_bytes;
-    config.read_memory_allowance_bytes = polled_need;
-    assert!(
-        config.validate().is_ok(),
-        "the doubled ring count fits the doubled need"
-    );
-    config.read_memory_allowance_bytes = polled_need - 1;
-    let error = config
-        .validate()
-        .expect_err("a polled grant set must charge both rings")
-        .to_string();
-    assert!(error.contains("x 2 shared rings per lane"), "{error}");
-}
-
-#[test]
-fn campaign_lanes8_five_owner_cell_fits_its_planned_allowance() {
-    // The reviewed perf cell `lanes8`: five owners, eight lanes per owner, a
-    // 32-request live ring of 16 MiB and no read cache. The campaign plans
-    // 5 GiB + 64 MiB for it; the engine must accept exactly that budget.
-    let fixture = Fixture::new();
-    let mut config = fixture.config.clone();
-    config.read_cache_bytes = 0;
-    config.max_pending_read_bytes = 64 * 1024 * 1024;
-    config.live_nvme.max_inflight_bytes = 16 * 1024 * 1024;
-    config.read_lanes = Some(8);
-    let planned = 5 * 1024 * 1024 * 1024_u64 + 64 * 1024 * 1024;
-    assert_eq!(config.endpoints.len(), 5, "the perf cell has five owners");
-    let owner_pin_bytes = config.owner_live_pin_capacity()
-        * crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES;
-    let need = (8 * 5 * config.read_lane_bytes()
-        + 5 * owner_pin_bytes
-        + config.max_pending_read_bytes) as u64;
-    assert!(
-        need < planned,
-        "shared rings make the reviewed cell fit well inside its planned allowance"
-    );
-    config.read_memory_allowance_bytes = planned as usize;
-    assert!(
-        config.validate().is_ok(),
-        "the reviewed lanes8 cell opens at its planned allowance"
-    );
-    config.read_memory_allowance_bytes = need as usize;
-    assert!(
-        config.validate().is_ok(),
-        "the exact shared-ring charge opens"
-    );
-    config.read_memory_allowance_bytes = need as usize - 1;
-    assert!(
-        config.validate().is_err(),
-        "one byte below the shared-ring charge must refuse the cell"
-    );
-}
-
-#[test]
-fn open_refuses_an_oversized_lane_count_before_authority_mutation() {
-    let temp = tempdir::TempDir::new("remote-open-lane-budget").unwrap();
-    let path = temp.path().join("coordinator");
-    let mut config = super::pipeline_tests::coordinator_config(
-        1,
-        16,
-        2,
-        TlsFiles {
-            transport: Default::default(),
-            ca: std::path::PathBuf::new(),
-            cert: std::path::PathBuf::new(),
-            key: std::path::PathBuf::new(),
-            server_name: "lane-budget".into(),
-        },
-    );
-    config.endpoints.push(RemoteEndpoint {
-        partition: 0,
-        address: "127.0.0.1:1".into(),
-        server_name: "lane-budget".into(),
-    });
-    let shape = KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1));
-    // 900 lanes of one shared ring need well above the 512 MiB default;
-    // one pin per lane stays below the non-lane pin reserve so the memory
-    // validation is what refuses this configuration.
-    config.read_lanes = Some(900);
-    config.read_pins_per_lane = 1;
-    let Err(error) = RemoteDatabase::open(&path, &shape, config, recovery_metrics()) else {
-        panic!("an oversized lane count opened the database");
-    };
-    let error = error.to_string();
-    assert!(
-        error.contains("read lanes exceed the coordinator read memory allowance"),
-        "{error}"
-    );
-    assert!(
-        !path.exists(),
-        "the refused open must not create its directory"
-    );
+    assert!(error.contains("256 rings x"), "{error}");
+    assert!(error.contains("read_grants_per_owner"), "{error}");
+    let remedy = format!("raise read_memory_allowance_bytes to at least {need}");
+    assert!(error.contains(&remedy), "{error}");
 }
 
 /// Open keeps the caller's key shape: relocation filters and compactors are
@@ -628,52 +419,14 @@ fn empty_owner_identity_map_preserves_manifest_bytes() {
     drop(db);
 }
 
-#[cfg(all(target_os = "linux", feature = "test-utils"))]
 #[test]
-fn benchmark_owner_lookup_uses_authoritative_reference_and_reports_absence() {
+fn checkpoint_restores_overwrite_and_delete_tail() {
     let fixture = Fixture::new();
     let db = fixture.open();
-    let key = 11u32.to_be_bytes();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(11, 1)])
-        .unwrap();
-    db.drain().unwrap();
-    let partition = db
-        .partition_for_key_for_benchmark(KeySpace(0), &key)
-        .unwrap()
-        .unwrap();
-    assert!(fixture.config.storage.partitions.contains(&partition));
-    assert_eq!(
-        db.partition_for_key_for_benchmark(KeySpace(0), &12u32.to_be_bytes())
-            .unwrap(),
-        None
-    );
-
-    db.write_batch(
-        fixture.operation(1, 2),
-        vec![Mutation::Delete {
-            keyspace: KeySpace(0),
-            key: key.to_vec().into(),
-        }],
-    )
+    let version = on_owner(0, || {
+        db.write_batch(vec![checkpoint_put(1, 1), checkpoint_put(2, 2)])
+    })
     .unwrap();
-    db.drain().unwrap();
-    assert_eq!(
-        db.partition_for_key_for_benchmark(KeySpace(0), &key)
-            .unwrap(),
-        None
-    );
-    db.shutdown().unwrap();
-}
-
-#[test]
-fn checkpoint_restores_overwrite_delete_tail_and_original_retry_receipts() {
-    let fixture = Fixture::new();
-    let db = fixture.open();
-    let operation = fixture.operation(0, 1);
-    let original = checkpoint_put(1, 1);
-    let version = db
-        .write_batch(operation, vec![original.clone(), checkpoint_put(2, 2)])
-        .unwrap();
     let stored = db.core.flush_index().unwrap();
     assert!(stored.stored, "the first flush stores a control region");
     // A cadence pass heads the region at the lowest cell frontier: the batch
@@ -686,27 +439,15 @@ fn checkpoint_restores_overwrite_delete_tail_and_original_retry_receipts() {
     );
     let again = db.core.flush_index().unwrap();
     assert!(!again.stored, "an unchanged flush stores nothing");
-    // Inside one epoch the retry window answers the exact retry and rejects a
-    // changed payload for the same operation id.
-    assert_eq!(
-        db.write_batch(operation, vec![original.clone(), checkpoint_put(2, 2)])
-            .unwrap(),
-        version
-    );
-    assert!(
-        db.write_batch(operation, vec![checkpoint_put(1, 9)])
-            .is_err()
-    );
-    db.write_batch(
-        fixture.operation(1, 2),
-        vec![
+    on_owner(1, || {
+        db.write_batch(vec![
             checkpoint_put(1, 3),
             Mutation::Delete {
                 keyspace: KeySpace(0),
                 key: 2u32.to_be_bytes().to_vec().into(),
             },
-        ],
-    )
+        ])
+    })
     .unwrap();
     fail_stop_without_checkpoint(db);
 
@@ -754,8 +495,7 @@ fn checkpoint_restores_overwrite_delete_tail_and_original_retry_receipts() {
 fn checkpoint_is_not_adopted_until_every_required_shard_is_fenced() {
     let fixture = Fixture::new();
     let db = fixture.open();
-    db.write_batch(fixture.operation(4, 1), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    on_owner(4, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     db.shutdown().unwrap();
     drop(db);
     assert!(
@@ -794,8 +534,7 @@ fn a_damaged_referenced_value_is_never_served_as_absence() {
     use std::os::unix::fs::FileExt;
     let fixture = Fixture::new();
     let db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 1)])).unwrap();
     let cut = pipeline_tests::newest_cut();
     let position = db
         .core
@@ -842,84 +581,10 @@ fn a_damaged_referenced_value_is_never_served_as_absence() {
 }
 
 #[test]
-fn submit_many_answers_retries_and_deduplicates_the_window() {
-    // The hybrid admission has no receipt-identity cap: it charges each
-    // segment's batch and byte budget and splits a window by partition
-    // capacity (`WriteCore::partition_segments`), so a window of fresh
-    // identities is admitted instead of rejected as a whole.
+fn unchanged_checkpoint_is_a_noop_and_shutdown_joins_the_workers() {
     let fixture = Fixture::new();
     let db = fixture.open();
-    let known_id = fixture.operation(0, 1);
-    let active_id = fixture.operation(1, 2);
-    let new_id = fixture.operation(2, 3);
-    let known = checkpoint_put(1, 1);
-    let active = checkpoint_put(2, 2);
-    let new = checkpoint_put(3, 3);
-    let known_version = db.write_batch(known_id, vec![known.clone()]).unwrap();
-    // Hold the active batch's owner so its identity stays Active (allocated,
-    // unpublished); callers no longer wait for publication on submit.
-    let active_connection = Arc::clone(&db.core.clients[1].client);
-    let active_held = active_connection.lock();
-    let active_version = db.submit(active_id, vec![active.clone()]).unwrap();
-    let fresh = db
-        .submit_many(&[
-            (new_id, vec![new.clone()]),
-            (fixture.operation(3, 4), vec![checkpoint_put(4, 4)]),
-        ])
-        .unwrap();
-    assert_eq!(fresh[0].sequence, 2, "the window allocates in input order");
-    assert_eq!(fresh[1].sequence, 3, "the window allocates in input order");
-    assert_eq!(db.core.next_sequence(), 4);
-    assert!(
-        db.core.active_identities() >= 1,
-        "the held batch keeps its allocated identity"
-    );
-
-    // One published retry, one in-flight retry, one fresh identity and its
-    // duplicate: each retry answers with its original version and the
-    // duplicate consumes no second slot.
-    let versions = db
-        .submit_many(&[
-            (known_id, vec![known.clone()]),
-            (active_id, vec![active.clone()]),
-            (new_id, vec![new.clone()]),
-            (new_id, vec![new.clone()]),
-        ])
-        .unwrap();
-    assert_eq!(versions[0], known_version);
-    assert_eq!(versions[1], active_version);
-    assert_eq!(versions[2], fresh[0]);
-    assert_eq!(versions[3], fresh[0]);
-    assert_eq!(db.core.next_sequence(), 4);
-    drop(active_held);
-    db.drain().unwrap();
-    assert_eq!(
-        db.core.with_publisher(|state| state.recent.len()).unwrap(),
-        4
-    );
-    assert_eq!(
-        db.submit_many(&[
-            (known_id, vec![known]),
-            (active_id, vec![active]),
-            (new_id, vec![new]),
-        ])
-        .unwrap(),
-        [known_version, active_version, fresh[0]],
-    );
-    assert_eq!(
-        db.core.next_sequence(),
-        4,
-        "retries allocate no additional slot"
-    );
-}
-
-#[test]
-fn unchanged_checkpoint_is_a_noop_and_shutdown_clocks_are_retained() {
-    let fixture = Fixture::new();
-    let db = fixture.open();
-    let operation = fixture.operation(0, 200);
-    let mutation = checkpoint_put(7, 42);
-    let version = db.write_batch(operation, vec![mutation.clone()]).unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(7, 42)])).unwrap();
     let first = db.core.flush_index().unwrap();
     assert!(first.stored, "the first flush stores a control region");
     let region = db.core.table.region().lock().path().to_path_buf();
@@ -933,11 +598,7 @@ fn unchanged_checkpoint_is_a_noop_and_shutdown_clocks_are_retained() {
         "an unchanged flush leaves the control region byte-identical"
     );
     assert_eq!(db.storage_stats().unwrap().persistence_barriers, barriers);
-    assert_eq!(db.write_batch(operation, vec![mutation]).unwrap(), version);
     db.shutdown().unwrap();
-    let closed = db.shutdown_stats();
-    assert!(closed.seal_ns > 0);
-    assert!(closed.join_ns > 0);
     assert!(db.core.stopped.load(std::sync::atomic::Ordering::Acquire));
     assert!(
         db.core
@@ -952,7 +613,6 @@ fn unchanged_checkpoint_is_a_noop_and_shutdown_clocks_are_retained() {
         "shutdown of an unchanged database stores no root"
     );
     db.shutdown().unwrap();
-    assert_eq!(db.shutdown_stats().join_ns, closed.join_ns);
 }
 
 #[test]
@@ -1004,9 +664,7 @@ fn failed_setup_joins_owned_workers_and_next_open_reserves_a_new_epoch() {
     );
     let db = fixture.open();
     assert_eq!(db.epoch(), 2);
-    assert_eq!(db.recovery_stats().fabric_worker_ns, None);
-    db.write_batch(fixture.operation(4, 201), vec![checkpoint_put(8, 9)])
-        .unwrap();
+    on_owner(4, || db.write_batch(vec![checkpoint_put(8, 9)])).unwrap();
     db.shutdown().unwrap();
 }
 
@@ -1079,20 +737,15 @@ fn live_frame_can_fill_one_fragment() {
     config.storage.wal_file_bytes = 8192;
     config.storage.group_limits.max_encoded_bytes = 4088;
     config.live_nvme = super::super::tcp::LiveClientConfig {
-        lease_ahead: true,
         polled_writes: false,
         host_nqn: "nqn.2014-08.org.nvmexpress:uuid:11111111-1111-1111-1111-111111111111".into(),
         host_id: [1; 16],
         owner_identities: Default::default(),
         leased_write_window: Some(4),
-        leased_sync: Default::default(),
-        leased_flush_min_frame_bytes: 0,
         max_inflight_requests: 8,
         max_inflight_bytes: 64 * 1024,
         connect_timeout_ms: 1000,
         io_timeout_ms: 1000,
-        leased_durability: super::super::durability::DurabilityTier::Native,
-        inline_reads: true,
         queue_geometry: Default::default(),
         archive_io_queues: None,
         archive_queue_size: None,
@@ -1126,13 +779,12 @@ fn live_frame_can_fill_one_fragment() {
 fn unusable_read_capacity_is_rejected_before_authority_mutation() {
     let mut fixture = Fixture::new();
     fixture.config.max_pending_reads = 1;
-    fixture.config.max_pending_read_bytes = ReadService::MIN_FLIGHT_BYTES + 4096;
+    fixture.config.max_pending_read_bytes = super::pending_read::MIN_FLIGHT_BYTES + 4096;
     fixture.config.read_cache_bytes = 0;
     for existing in [false, true] {
         if existing {
             let db = fixture.open();
-            db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(0, 7)])
-                .unwrap();
+            on_owner(0, || db.write_batch(vec![checkpoint_put(0, 7)])).unwrap();
             db.shutdown().unwrap();
         }
         let root = if existing {
@@ -1143,7 +795,7 @@ fn unusable_read_capacity_is_rejected_before_authority_mutation() {
         let before = existing.then(|| fs::read(root.join(MANIFEST)).unwrap());
         for (requests, bytes) in [
             (0, fixture.config.max_pending_read_bytes),
-            (1, ReadService::MIN_FLIGHT_BYTES - 1),
+            (1, super::pending_read::MIN_FLIGHT_BYTES - 1),
         ] {
             let mut config = fixture.config.clone();
             config.max_pending_reads = requests;
@@ -1178,8 +830,7 @@ fn unusable_read_capacity_is_rejected_before_authority_mutation() {
 fn a_read_checkpoint_from_an_earlier_open_is_refused() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     let old = db.checkpoint().unwrap();
     // Counter-control: inside its own open the view answers.
     assert_eq!(
@@ -1210,12 +861,10 @@ fn a_read_checkpoint_from_an_earlier_open_is_refused() {
 }
 
 #[test]
-fn parallel_replay_refills_keep_one_bounded_ordered_merge_and_exact_retries() {
+fn parallel_replay_refills_keep_one_bounded_ordered_merge() {
     let fixture = Fixture::new_with_capacity(1024);
     let mut db = fixture.open();
-    let first = db
-        .write_batch(fixture.operation(0, 900), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    let first = on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     let old_cut = db.checkpoint().unwrap();
     db.flush_index().unwrap();
     // A cadence pass heads the region at the cell frontier below the first
@@ -1226,13 +875,10 @@ fn parallel_replay_refills_keep_one_bounded_ordered_merge_and_exact_retries() {
         db.core.table.stored_cut() <= first,
         "the stored region must not claim an unflushed batch"
     );
-    let mut acknowledged = Vec::new();
     for round in 0..70u64 {
         for node in 0..5 {
-            let operation = fixture.operation(node, 1000 + round * 5 + node as u64);
-            let mutation = checkpoint_put(1, (round * 5 + node as u64) as u8);
-            let version = db.write_batch(operation, vec![mutation.clone()]).unwrap();
-            acknowledged.push((operation, mutation, version));
+            let mutation = checkpoint_put(1, (round * 5 + u64::from(node)) as u8);
+            on_owner(node, || db.write_batch(vec![mutation])).unwrap();
         }
     }
     // The read view pinned before the tail still answers with the value of its
@@ -1244,25 +890,10 @@ fn parallel_replay_refills_keep_one_bounded_ordered_merge_and_exact_retries() {
             .as_ref(),
         &[7; 32]
     );
-    // Inside one epoch every retry is answered from the retry window with its
-    // recorded version and allocates nothing: the admission counter, which
-    // counts every batch written in this open, does not move.
-    let admitted = db.stats().admitted_batches;
-    assert_eq!(
-        admitted,
-        acknowledged.len() as u64 + 1,
-        "the first batch and every acknowledged round were admitted once"
-    );
-    for (operation, mutation, version) in &acknowledged {
-        assert_eq!(
-            db.write_batch(*operation, vec![mutation.clone()]).unwrap(),
-            *version
-        );
-    }
     assert_eq!(
         db.stats().admitted_batches,
-        admitted,
-        "every in-epoch retry is answered from the window, none is rewritten"
+        351,
+        "the first batch and every round were admitted once"
     );
     fail_stop_without_checkpoint(db);
     let mut db = fixture.open();
@@ -1286,8 +917,7 @@ fn parallel_replay_refills_keep_one_bounded_ordered_merge_and_exact_retries() {
 fn legacy_manifest_modes_fail_open_before_any_mutation() {
     let fixture = Fixture::new();
     let db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     db.shutdown().unwrap();
     drop(db);
     let root = fixture.temp.path().join("authority");
@@ -1371,6 +1001,43 @@ fn legacy_manifest_modes_fail_open_before_any_mutation() {
 }
 
 #[test]
+fn ready_authority_with_a_legacy_synchronous_entry_fails_open_before_fencing() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let fenced = fixture.nodes[0].status().unwrap().highest_fenced_generation;
+    db.shutdown().unwrap();
+    drop(db);
+    let root = fixture.temp.path().join("authority");
+    let mut manifest: serde_yaml::Value = read_metadata(&root.join(MANIFEST)).unwrap();
+    let targets = manifest
+        .get_mut("owner_control")
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .and_then(|control| control.get_mut("live_targets"))
+        .and_then(serde_yaml::Value::as_mapping_mut)
+        .expect("owner control live targets");
+    let (_, target) = targets.iter_mut().next().expect("one live target");
+    target
+        .as_mapping_mut()
+        .expect("live target mapping")
+        .insert("durability_tier".into(), "synchronous".into());
+    install_metadata(&root, MANIFEST, &encode_metadata(&manifest).unwrap()).unwrap();
+    let before = fs::read(root.join(MANIFEST)).unwrap();
+    let error = reopen_result(&fixture).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("durability_tier=synchronous; the synchronous tier was removed"),
+        "{error}"
+    );
+    assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), before);
+    assert_eq!(
+        fixture.nodes[0].status().unwrap().highest_fenced_generation,
+        fenced,
+        "the refused open did not fence the owner"
+    );
+}
+
+#[test]
 fn pre_generation_authority_manifest_is_rejected_without_rewrite() {
     let fixture = Fixture::new();
     fail_stop_without_checkpoint(fixture.open());
@@ -1393,15 +1060,13 @@ fn pre_generation_authority_manifest_is_rejected_without_rewrite() {
 
 #[test]
 fn native_checkpoint_commits_no_image_while_an_owner_sync_is_stalled() {
-    // Native owners acknowledge before sync. A stored control region is headed
-    // at the lowest cell frontier and never names a cut above the durable cut
-    // (A25), so it cannot cover a batch whose owner has not synced.
+    // Native owners acknowledge before sync. The store waits for every batch
+    // allocated before it, so no stored region covers a batch whose owner has
+    // not synced, and it stores once the owner synced.
     let fixture = Fixture::new();
     let db = fixture.open();
     let epoch = db.epoch();
-    let version = db
-        .write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    let version = on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     let log = fixture.nodes[0].log_for_test(epoch);
     // A leased owner learns frame positions at adoption, not at write; the
     // acknowledged prefix ends at the acknowledged frame.
@@ -1438,19 +1103,12 @@ fn native_checkpoint_commits_no_image_while_an_owner_sync_is_stalled() {
         "the stored region covered the batch before its owner synced"
     );
     assert!(still_unsynced, "the owner had already synced the batch");
-    // After the owner synced, the persisted durable cut covers the batch and
-    // the stored region never names a cut above it.
-    await_durable(&db, version);
     assert!(
-        db.core.table.cuts().durable() > version,
-        "the durable cut must cover the synced batch"
+        db.durable_cut_stats().persisted_next > version.sequence,
+        "the store waited until the batch was synced: {stored:?}"
     );
-    assert!(
-        db.core.table.stored_cut() <= db.core.table.cuts().durable(),
-        "the stored region must not name a cut above the durable cut"
-    );
-    // The owner reports its synced prefix through the strict live root: the
-    // durable cut can cover the batch only after the root covers it.
+    // The durable cut can cover the batch only after the owner reports it
+    // synced.
     assert!(
         log.durable_progress().synced_end >= acknowledged_end,
         "the owner's synced prefix must cover the synced batch"

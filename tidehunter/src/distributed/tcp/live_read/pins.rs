@@ -1,19 +1,19 @@
-//! One owner-wide set of live WAL file pins shared by every read lane.
+//! One owner-wide set of live WAL file pins shared by every direct reader.
 //!
 //! A pin token protects one owner WAL file from retirement. One token is
 //! resolved per distinct `(authority, partition, generation, file)` and is
-//! shared by all lanes; the owner cap therefore counts distinct files rather
-//! than lanes times files. Each lane holds a reference while its grant has
-//! that file's namespace slot attached. The hot inline read path only checks
-//! its lane's ready slot; it never takes this set's locks.
+//! shared by all readers; the owner cap therefore counts distinct files rather
+//! than readers times files. Each grant holds a reference while it has that
+//! file's namespace slot attached; direct reads only load the published slot
+//! snapshot and never take this set's locks.
 //!
-//! Capacity is the owner live-pin cap minus the explicit non-lane reserve.
+//! Capacity is the owner live-pin cap minus the explicit non-read reserve.
 //! A resolve acquires its reference while the entry is installed, so a ready
 //! lease cannot be evicted before its caller attaches the namespace. Insertion
 //! first evicts the least-recently-used unreferenced entry and only keeps the
 //! fresh token once the victim's release succeeded; if every entry is
-//! referenced, the set asks the other lanes once per episode to detach one
-//! idle namespace slot and returns `Wait` on the owner release eventfd.
+//! referenced, the set records one release request per episode and returns
+//! `Wait` on the owner release eventfd.
 
 use super::*;
 use crate::distributed::nvmeof::NvmeofTransport;
@@ -37,7 +37,7 @@ pub(crate) struct PinLocation {
     pub address: String,
     pub service: u16,
     pub transport: NvmeofTransport,
-    #[cfg_attr(not(any(test, feature = "test-utils")), allow(dead_code))]
+    #[cfg(any(test, feature = "test-utils"))]
     pub path: Option<std::path::PathBuf>,
 }
 
@@ -64,11 +64,6 @@ pub(crate) struct PinLease {
 }
 
 impl PinLease {
-    #[cfg(test)]
-    pub(crate) fn key(&self) -> PinKey {
-        self.key
-    }
-
     /// The reference now belongs to an attached namespace slot.
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
@@ -108,11 +103,6 @@ struct UnreleasedQueue {
     active: usize,
 }
 
-struct LaneCallback {
-    lane: usize,
-    callback: Arc<dyn Fn() + Send + Sync>,
-}
-
 pub(crate) struct OwnerPins {
     capacity: usize,
     shards: Box<[Mutex<HashMap<PinKey, PinEntry>>]>,
@@ -126,9 +116,10 @@ pub(crate) struct OwnerPins {
     /// Dedicated control session whose pins the cached entries belong to.
     /// Zero while that session is being replaced or after it was lost.
     active_session: AtomicU64,
-    /// A dedicated control session broke while lane namespace slots were
-    /// attached: its owner pins are gone, so the read authority must stop.
-    session_lost: AtomicBool,
+    /// Dedicated sessions that broke while namespace slots held their pins.
+    /// A slot attached before the last one has no owner pin any more: its
+    /// holder retires it and opens the file again.
+    lost_sessions: AtomicU64,
     /// Tokens whose release has not yet succeeded. Their owner reservations
     /// stay counted in `count` until release succeeds or their session dies.
     unreleased: Mutex<UnreleasedQueue>,
@@ -136,19 +127,9 @@ pub(crate) struct OwnerPins {
     /// Owner-held pin reservations: entries in `shards` plus queued releases.
     count: AtomicUsize,
     clock: AtomicU64,
-    release_waker: Option<LiveReadWaker>,
-    /// Dedicated wake source for the coordinator's retirement waiter. It is
-    /// signalled when a pin reference drops to zero and drained only by the
-    /// retirement waiter, never shared with a lane's wake.
-    retirement_waker: Option<LiveReadWaker>,
-    /// One full-set release broadcast per episode until an actual detach or
+    /// One full-set release request per episode until an actual detach or
     /// successful release re-arms it.
     release_requested: AtomicBool,
-    callbacks: Mutex<Vec<LaneCallback>>,
-    #[cfg(test)]
-    fixture_pins: Mutex<std::collections::VecDeque<[u8; 16]>>,
-    #[cfg(test)]
-    resolves: AtomicU64,
 }
 
 impl OwnerPins {
@@ -156,26 +137,14 @@ impl OwnerPins {
     /// session owns every shared token). `None` is the test/single-lane
     /// fallback that resolves through the calling lane's client.
     pub(crate) fn new(capacity: usize, client: Option<Client>) -> Result<Self, TcpError> {
-        Ok(Self::build(
-            capacity,
-            client,
-            Some(LiveReadWaker::new()?),
-            Some(LiveReadWaker::new()?),
-        ))
+        Ok(Self::build(capacity, client))
     }
 
-    /// Default cache construction before a lane installs its owner set: no
-    /// release waiter is needed until the real owner pin set is installed.
-    pub(crate) fn new_without_waker(capacity: usize) -> Self {
-        Self::build(capacity, None, None, None)
+    pub(crate) fn new_without_client(capacity: usize) -> Self {
+        Self::build(capacity, None)
     }
 
-    fn build(
-        capacity: usize,
-        client: Option<Client>,
-        release_waker: Option<LiveReadWaker>,
-        retirement_waker: Option<LiveReadWaker>,
-    ) -> Self {
+    fn build(capacity: usize, client: Option<Client>) -> Self {
         let active_session = client.as_ref().map_or(0, Client::read_session);
         let shards = (0..PIN_SHARDS)
             .map(|_| Mutex::new(HashMap::new()))
@@ -188,7 +157,7 @@ impl OwnerPins {
             dedicated: client.is_some(),
             control: Mutex::new(client),
             active_session: AtomicU64::new(active_session),
-            session_lost: AtomicBool::new(false),
+            lost_sessions: AtomicU64::new(0),
             unreleased: Mutex::new(UnreleasedQueue {
                 pins: Vec::new(),
                 active: 0,
@@ -196,20 +165,8 @@ impl OwnerPins {
             unreleased_pending: AtomicBool::new(false),
             count: AtomicUsize::new(0),
             clock: AtomicU64::new(1),
-            release_waker,
-            retirement_waker,
             release_requested: AtomicBool::new(false),
-            callbacks: Mutex::new(Vec::new()),
-            #[cfg(test)]
-            fixture_pins: Mutex::new(std::collections::VecDeque::new()),
-            #[cfg(test)]
-            resolves: AtomicU64::new(0),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn capacity(&self) -> usize {
-        self.capacity
     }
 
     /// Owner-held pin reservations: cached entries plus pending releases.
@@ -218,51 +175,45 @@ impl OwnerPins {
         self.count.load(Ordering::Acquire)
     }
 
-    pub(crate) fn wake_fd(&self) -> Option<std::os::unix::io::RawFd> {
-        use std::os::fd::AsRawFd;
-        self.release_waker.as_ref().map(|waker| waker.0.as_raw_fd())
+    /// Number of sessions that broke under attached slots. Acquire pairs with
+    /// the Release increment. A reader that misses a newer count uses a slot
+    /// as a read in flight does.
+    pub(crate) fn lost_sessions(&self) -> u64 {
+        self.lost_sessions.load(Ordering::Acquire)
     }
 
-    /// The dedicated retirement waiter's eventfd, if this pin set has one.
-    pub(crate) fn retirement_wake_fd(&self) -> Option<std::os::unix::io::RawFd> {
-        use std::os::fd::AsRawFd;
-        self.retirement_waker
-            .as_ref()
-            .map(|waker| waker.0.as_raw_fd())
+    /// Replace the dedicated pin-control session if it broke. A no-op without
+    /// one.
+    pub(crate) fn ensure_session(&self, deadline: Instant) -> Result<(), TcpError> {
+        if !self.dedicated {
+            return Ok(());
+        }
+        let mut control = self
+            .control
+            .lock()
+            .map_err(|_| TcpError::new("owner pin control client poisoned"))?;
+        let client = control
+            .as_mut()
+            .ok_or_else(|| TcpError::new("owner pin control client missing"))?;
+        self.ensure_dedicated_session_locked(client, deadline)
     }
 
-    /// Drain the retirement waiter's eventfd after it observed readability.
-    pub(crate) fn drain_retirement_wake(&self) {
-        if let Some(waker) = &self.retirement_waker {
-            let _ = waker.drain();
+    #[cfg(test)]
+    pub(crate) fn break_session_for_test(&self) {
+        if let Ok(mut control) = self.control.lock()
+            && let Some(client) = control.as_mut()
+        {
+            client.break_session_for_test();
         }
     }
 
-    fn wake_release_waiter(&self) {
-        if let Some(waker) = &self.release_waker {
-            let _ = waker.wake();
-        }
-    }
-
-    pub(crate) fn wake_retirement_waiter(&self) {
-        if let Some(waker) = &self.retirement_waker {
-            let _ = waker.wake();
-        }
-    }
-
-    pub(crate) fn session_lost(&self) -> bool {
-        self.session_lost.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn session_lost_error(&self) -> TcpError {
-        TcpError::new("owner pin control session lost with attached namespace slots")
-    }
-
-    /// Replaces a broken dedicated pin-control session. Without any attached
-    /// pin reference, cached entries belong only to the closed session and can
-    /// be discarded safely. With an attached slot, the owner already released
-    /// that slot's pin when the old session closed; fail stop instead of
-    /// serving reads against a released pin.
+    /// Replaces a broken dedicated pin-control session. The owner dropped the
+    /// old session's pins with it, and no late answer of that session can
+    /// reach the new connection. Unreferenced entries go. Referenced ones keep
+    /// their references for the slots that hold them, which retire after the
+    /// `lost_sessions` change; a new pin of the same file takes them over.
+    /// Reads already in flight finish: a file is revoked, drained and
+    /// tombstoned before it is unlinked, and they read their own descriptor.
     fn ensure_dedicated_session_locked(
         &self,
         client: &mut Client,
@@ -271,30 +222,27 @@ impl OwnerPins {
         if !client.broken {
             return Ok(());
         }
-        self.active_session.store(0, Ordering::Release);
-        let mut has_references = false;
-        for shard in self.shards.iter() {
-            if let Ok(entries) = shard.lock()
-                && entries.values().any(|entry| entry.refs > 0)
-            {
-                has_references = true;
-                break;
-            }
-        }
-        if has_references {
-            self.session_lost.store(true, Ordering::Release);
-            self.wake_release_waiter();
-            return Err(self.session_lost_error());
-        }
+        // Zero on a failed replacement too, so that no entry is served and a
+        // later call tries again. Only the first pass counts the loss.
+        let first = self.active_session.swap(0, Ordering::AcqRel) != 0;
         let mut removed = 0usize;
+        let mut referenced = false;
         for shard in self.shards.iter() {
             if let Ok(mut entries) = shard.lock() {
-                removed += entries.len();
-                entries.clear();
+                entries.retain(|_, entry| {
+                    let keep = entry.refs > 0;
+                    referenced |= keep;
+                    removed += usize::from(!keep);
+                    keep
+                });
             }
         }
         if removed > 0 {
             self.count.fetch_sub(removed, Ordering::AcqRel);
+        }
+        if first && referenced {
+            // Release: pairs with `lost_sessions`.
+            self.lost_sessions.fetch_add(1, Ordering::Release);
         }
         client.replace_read_session(deadline)?;
         let session = client.read_session();
@@ -309,18 +257,7 @@ impl OwnerPins {
             self.sync_unreleased_flag_locked(&queue);
         }
         self.release_requested.store(false, Ordering::Release);
-        self.wake_release_waiter();
         Ok(())
-    }
-
-    pub(crate) fn register_lane(&self, lane: usize, callback: Arc<dyn Fn() + Send + Sync>) {
-        if let Ok(mut callbacks) = self.callbacks.lock() {
-            callbacks.push(LaneCallback { lane, callback });
-        }
-    }
-
-    pub(crate) fn release_requested(&self) -> bool {
-        self.release_requested.load(Ordering::Acquire)
     }
 
     pub(crate) fn take_release_request(&self) -> bool {
@@ -364,7 +301,7 @@ impl OwnerPins {
         let entry = shard.get_mut(&key)?;
         if self.dedicated {
             let active_session = self.active_session.load(Ordering::Acquire);
-            if self.session_lost() || active_session == 0 || entry.session != active_session {
+            if active_session == 0 || entry.session != active_session {
                 return None;
             }
         }
@@ -439,7 +376,7 @@ impl OwnerPins {
     /// succeeds or asking other lanes to release one if the set is full.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the shared pin resolve carries the owner, file identity, requester lane and read deadline"
+        reason = "the shared pin resolve carries the owner, file identity and read deadline"
     )]
     pub(crate) fn resolve(
         self: &Arc<Self>,
@@ -449,12 +386,8 @@ impl OwnerPins {
         generation: u64,
         file: u64,
         address: crate::distributed::types::PhysicalValueAddress,
-        requester: Option<usize>,
         deadline: Instant,
     ) -> Result<PinAcquire, TcpError> {
-        if self.session_lost() {
-            return Err(self.session_lost_error());
-        }
         let key = (authority, partition, generation, file);
         if let Some((location, lease)) = self.acquire_existing(key) {
             return Ok(PinAcquire::Ready { location, lease });
@@ -466,111 +399,70 @@ impl OwnerPins {
         // Best-effort retry of earlier failed releases; a stale queued failure
         // does not hide a valid hit or block room that is still reserved.
         let _ = self.flush_unreleased_until(lane_client, deadline);
-        if self.session_lost() {
-            return Err(self.session_lost_error());
-        }
         if let Some((location, lease)) = self.acquire_existing(key) {
             return Ok(PinAcquire::Ready { location, lease });
         }
         if self.count.load(Ordering::Acquire) >= self.capacity && !self.has_unreferenced() {
-            self.request_lane_release(requester);
+            self.request_release();
             return Ok(PinAcquire::Wait);
         }
-        #[cfg(test)]
-        let fixture_token = self
-            .fixture_pins
-            .lock()
-            .ok()
-            .and_then(|mut pins| pins.pop_front());
-        #[cfg(not(test))]
-        let fixture_token: Option<[u8; 16]> = None;
-
-        let (token, location, session) = if let Some(token) = fixture_token {
-            #[cfg(test)]
-            {
-                self.resolves.fetch_add(1, Ordering::Relaxed);
-                let session = if self.dedicated {
-                    self.control
-                        .lock()
-                        .ok()
-                        .and_then(|control| control.as_ref().map(Client::read_session))
-                        .unwrap_or(0)
-                } else {
-                    lane_client.read_session()
-                };
-                let location = PinLocation {
-                    bytes: lane_client.expected.wal_file_bytes,
-                    block_size: 4096,
-                    address: "127.0.0.1".into(),
-                    service: 0,
-                    transport: NvmeofTransport::Tcp,
-                    path: None,
-                };
-                (token, location, session)
-            }
-            #[cfg(not(test))]
-            {
-                let _ = token;
-                unreachable!()
-            }
-        } else {
-            let (token, session, entry) = if self.dedicated {
-                let mut control = self
-                    .control
-                    .lock()
-                    .map_err(|_| TcpError::new("owner pin control client poisoned"))?;
-                let client = control
-                    .as_mut()
-                    .ok_or_else(|| TcpError::new("owner pin control client missing"))?;
-                self.ensure_dedicated_session_locked(client, deadline)?;
-                let locations = {
-                    let _timing =
-                        LiveReadTiming::start(&client.live_counters, LiveTimingStage::Control);
-                    client.resolve_live_records(authority, &[address])?
-                };
-                (
-                    locations.epoch_pin_token,
-                    client.read_session(),
-                    locations.entries.into_iter().next(),
-                )
-            } else {
-                let locations = {
-                    let _timing =
-                        LiveReadTiming::start(&lane_client.live_counters, LiveTimingStage::Control);
-                    lane_client.resolve_live_records(authority, &[address])?
-                };
-                (
-                    locations.epoch_pin_token,
-                    lane_client.read_session(),
-                    locations.entries.into_iter().next(),
-                )
+        let (token, session, entry) = if self.dedicated {
+            let mut control = self
+                .control
+                .lock()
+                .map_err(|_| TcpError::new("owner pin control client poisoned"))?;
+            let client = control
+                .as_mut()
+                .ok_or_else(|| TcpError::new("owner pin control client missing"))?;
+            self.ensure_dedicated_session_locked(client, deadline)?;
+            let locations = {
+                let _timing =
+                    LiveReadTiming::start(&client.live_counters, LiveTimingStage::Control);
+                client.resolve_live_records(authority, &[address])?
             };
-            if let Some(entry) = entry {
-                let location = PinLocation {
-                    bytes: entry.binding.bytes,
-                    block_size: entry.binding.block_size,
-                    address: entry.binding.address,
-                    service: entry.binding.service,
-                    transport: entry.binding.transport,
-                    path: Some(entry.segment.path),
-                };
-                (token, location, session)
-            } else {
-                self.count.fetch_add(1, Ordering::AcqRel);
-                self.enqueue_unreleased(UnreleasedPin {
-                    authority,
-                    session,
-                    token,
-                });
-                let _ = self.flush_unreleased_until(lane_client, deadline);
-                return Err(TcpError::new("missing live location"));
-            }
+            (
+                locations.epoch_pin_token,
+                client.read_session(),
+                locations.entries.into_iter().next(),
+            )
+        } else {
+            let locations = {
+                let _timing =
+                    LiveReadTiming::start(&lane_client.live_counters, LiveTimingStage::Control);
+                lane_client.resolve_live_records(authority, &[address])?
+            };
+            (
+                locations.epoch_pin_token,
+                lane_client.read_session(),
+                locations.entries.into_iter().next(),
+            )
+        };
+        let (token, location, session) = if let Some(entry) = entry {
+            let location = PinLocation {
+                bytes: entry.binding.bytes,
+                block_size: entry.binding.block_size,
+                address: entry.binding.address,
+                service: entry.binding.service,
+                transport: entry.binding.transport,
+                #[cfg(any(test, feature = "test-utils"))]
+                path: Some(entry.segment.path),
+            };
+            (token, location, session)
+        } else {
+            self.count.fetch_add(1, Ordering::AcqRel);
+            self.enqueue_unreleased(UnreleasedPin {
+                authority,
+                session,
+                token,
+            });
+            let _ = self.flush_unreleased_until(lane_client, deadline);
+            return Err(TcpError::new("missing live location"));
         };
         // The owner issued this token; reserve one capacity slot until it is
         // installed or successfully handed back.
         self.count.fetch_add(1, Ordering::AcqRel);
-        // Another lane can only insert while this call holds `resolve_lock` for
-        // the resolve, except a fixture test; release a duplicate.
+        // Another caller can only insert while this call holds `resolve_lock`
+        // for the resolve; release a duplicate.
         if let Some((existing, lease)) = self.acquire_existing(key) {
             self.hand_back_fresh(lane_client, authority, session, token, deadline);
             return Ok(PinAcquire::Ready {
@@ -583,7 +475,7 @@ impl OwnerPins {
                 Ok(true) => {}
                 Ok(false) => {
                     self.hand_back_fresh(lane_client, authority, session, token, deadline);
-                    self.request_lane_release(requester);
+                    self.request_release();
                     return Ok(PinAcquire::Wait);
                 }
                 Err(error) => {
@@ -594,12 +486,12 @@ impl OwnerPins {
         }
         if self.count.load(Ordering::Acquire) > self.capacity {
             // Older failed releases still hold owner reservations; return the
-            // fresh token rather than exceed the lane share of the owner cap.
+            // fresh token rather than exceed the read share of the owner cap.
             self.hand_back_fresh(lane_client, authority, session, token, deadline);
-            self.request_lane_release(requester);
+            self.request_release();
             return Ok(PinAcquire::Wait);
         }
-        let entry = PinEntry {
+        let mut entry = PinEntry {
             token,
             session,
             location: location.clone(),
@@ -611,6 +503,12 @@ impl OwnerPins {
                 .shard(key)
                 .lock()
                 .map_err(|_| TcpError::new("owner pin shard poisoned"))?;
+            // An entry of a lost session keeps the references of slots that
+            // are still retiring; this pin takes them and its reservation.
+            if let Some(stale) = shard.get(&key) {
+                entry.refs += stale.refs;
+                self.count.fetch_sub(1, Ordering::AcqRel);
+            }
             shard.insert(key, entry);
         }
         Ok(PinAcquire::Ready {
@@ -643,21 +541,6 @@ impl OwnerPins {
         let _ = self.flush_unreleased_until(lane_client, deadline);
     }
 
-    /// Take one reference for an attached namespace slot (unit fixtures only;
-    /// production callers take their reference atomically from `resolve`).
-    #[cfg(test)]
-    pub(crate) fn attach(&self, key: PinKey) -> bool {
-        let Ok(mut shard) = self.shard(key).lock() else {
-            return false;
-        };
-        let Some(entry) = shard.get_mut(&key) else {
-            return false;
-        };
-        entry.refs += 1;
-        entry.last_used = self.tick();
-        true
-    }
-
     /// Drop one attached-slot reference. A zero reference count makes the
     /// entry eligible, re-arms the full-set broadcast and wakes lanes on the
     /// actual release eventfd.
@@ -672,15 +555,8 @@ impl OwnerPins {
         }
         if became_free {
             self.release_requested.store(false, Ordering::Release);
-            self.wake_release_waiter();
-            self.wake_retirement_waiter();
         }
         became_free
-    }
-
-    /// Hot-path check used by inline admission: one atomic load, no lock.
-    pub(crate) fn has_unreleased(&self) -> bool {
-        self.unreleased_pending.load(Ordering::Acquire)
     }
 
     pub(crate) fn flush_unreleased(&self, lane_client: &mut Client) {
@@ -783,7 +659,6 @@ impl OwnerPins {
                 Ok(()) => {
                     self.count.fetch_sub(1, Ordering::AcqRel);
                     self.release_requested.store(false, Ordering::Release);
-                    self.wake_release_waiter();
                 }
                 Err(error) => {
                     let stop = matches!(
@@ -879,7 +754,6 @@ impl OwnerPins {
             Ok(()) => {
                 self.count.fetch_sub(1, Ordering::AcqRel);
                 self.release_requested.store(false, Ordering::Release);
-                self.wake_release_waiter();
                 Ok(true)
             }
             Err(error) => {
@@ -895,28 +769,9 @@ impl OwnerPins {
         }
     }
 
-    /// Broadcast one full-set release request per episode. The requester is
-    /// skipped: its wait observes only actual release/detach eventfd wakes.
-    fn request_lane_release(&self, requester: Option<usize>) {
-        if self.release_requested.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let callbacks = self
-            .callbacks
-            .lock()
-            .map(|callbacks| {
-                callbacks
-                    .iter()
-                    .map(|entry| (entry.lane, Arc::clone(&entry.callback)))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        for (lane, callback) in callbacks {
-            if Some(lane) == requester {
-                continue;
-            }
-            callback();
-        }
+    /// Record one full-set release request per episode.
+    fn request_release(&self) {
+        self.release_requested.store(true, Ordering::Release);
     }
 
     /// Release entries for files the owner is retiring when no lane has their
@@ -1028,99 +883,5 @@ impl OwnerPins {
             }
         }
         self.count.fetch_sub(removed, Ordering::AcqRel);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn push_fixture_pin(&self, token: [u8; 16]) {
-        if let Ok(mut pins) = self.fixture_pins.lock() {
-            pins.push_back(token);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn resolves(&self) -> u64 {
-        self.resolves.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn refs(&self, key: PinKey) -> usize {
-        self.shard(key)
-            .lock()
-            .ok()
-            .and_then(|entries| entries.get(&key).map(|entry| entry.refs))
-            .unwrap_or(0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn contains(&self, key: PinKey) -> bool {
-        self.shard(key)
-            .lock()
-            .ok()
-            .is_some_and(|entries| entries.contains_key(&key))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn install_test_pin(
-        &self,
-        key: PinKey,
-        token: [u8; 16],
-        location: PinLocation,
-        session: u64,
-    ) {
-        if let Ok(mut shard) = self.shard(key).lock() {
-            if let Some(entry) = shard.get_mut(&key) {
-                entry.token = token;
-                entry.location = location;
-                entry.session = session;
-                entry.last_used = self.tick();
-            } else {
-                shard.insert(
-                    key,
-                    PinEntry {
-                        token,
-                        session,
-                        location,
-                        refs: 0,
-                        last_used: self.tick(),
-                    },
-                );
-                self.count.fetch_add(1, Ordering::AcqRel);
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn push_unreleased(&self, authority: u64, session: u64, token: [u8; 16]) {
-        self.count.fetch_add(1, Ordering::AcqRel);
-        self.enqueue_unreleased(UnreleasedPin {
-            authority,
-            session,
-            token,
-        });
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retarget_unreleased(&self, index: usize, authority: u64) {
-        if let Ok(mut queue) = self.unreleased.lock()
-            && let Some(pin) = queue.pins.get_mut(index)
-        {
-            pin.authority = authority;
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn unreleased_len(&self) -> usize {
-        self.unreleased
-            .lock()
-            .map(|queue| queue.pins.len())
-            .unwrap_or(0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn unreleased_tokens(&self) -> Vec<[u8; 16]> {
-        self.unreleased
-            .lock()
-            .map(|queue| queue.pins.iter().map(|pin| pin.token).collect())
-            .unwrap_or_default()
     }
 }

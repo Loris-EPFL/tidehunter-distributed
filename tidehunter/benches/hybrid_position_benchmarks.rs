@@ -128,7 +128,7 @@ impl IndexPosition for V4Position {
     type Cut = BatchVersion;
     type Tagged = TaggedV4Position;
     type Rows<V: Send> = tidehunter::test_utils::ShardedMutex<V>;
-    type Extra = tidehunter::test_utils::CadenceEntryExtra;
+    type Extra = tidehunter::test_utils::CadenceEntryExtra<BatchVersion>;
     type RequestCut = BatchVersion;
     const SEPARATE_CADENCE: bool = true;
     const REQUEST_CUT: bool = true;
@@ -278,7 +278,6 @@ fn v5_position(i: usize) -> VersionPosition {
         (i as u64) * 64,
         64,
         0,
-        i as u32,
     )
     .expect("valid benchmark position")
 }
@@ -591,7 +590,6 @@ fn bench_read_cache(c: &mut Criterion) {
         0,
         0,
         64,
-        0,
         0,
     )
     .expect("valid miss position");

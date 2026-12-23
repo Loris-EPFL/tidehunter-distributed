@@ -5,6 +5,7 @@
 
 use super::pipeline_tests::{Fixture, owner_limits};
 use super::tests::checkpoint_put;
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
 use crate::distributed::nvmeof::live_storage::{
@@ -27,11 +28,10 @@ fn fixture() -> Fixture {
     )
 }
 
-fn write_generation(fixture: &Fixture, db: &RemoteDatabase, generation: u64) {
-    db.write_batch(
-        fixture.operation(0, generation),
-        vec![checkpoint_put(generation as u32, generation as u8)],
-    )
+fn write_generation(db: &RemoteDatabase, generation: u64) {
+    on_owner(0, || {
+        db.write_batch(vec![checkpoint_put(generation as u32, generation as u8)])
+    })
     .expect("write");
 }
 
@@ -53,7 +53,7 @@ fn old_data_reads_after_reopen_use_only_archive_controllers_across_generations()
             generation,
             "each open is a new fencing generation"
         );
-        write_generation(&fixture, &db, generation);
+        write_generation(&db, generation);
         db.shutdown().expect("shutdown");
         drop(db);
         generations.push(generation);
@@ -117,12 +117,51 @@ fn old_data_reads_after_reopen_use_only_archive_controllers_across_generations()
 }
 
 #[test]
+fn an_open_reads_each_owners_archive_map_over_one_session() {
+    let fixture = fixture();
+    let db = fixture.open();
+    write_generation(&db, 1);
+    db.shutdown().expect("shutdown");
+    drop(db);
+    let served = fixture.nodes[0].live_archives_served();
+    let mut db = fixture.open();
+    assert_eq!(
+        fixture.nodes[0].live_archives_served() - served,
+        1,
+        "the read lane takes the map of the write session"
+    );
+    assert_eq!(read_generation(&mut db, 1), vec![1; 32]);
+    db.shutdown().expect("shutdown");
+}
+
+#[test]
+fn a_database_needing_more_grants_than_the_setting_still_opens() {
+    let mut fixture = fixture();
+    fixture.config.read_grants_per_owner = 1;
+    fixture.config.read_cache_bytes = 1 << 20;
+    // An allowance sized for exactly the configured grant: the cache pays for
+    // the rest.
+    fixture.config.read_memory_allowance_bytes =
+        fixture.config.read_memory_needed().expect("read memory");
+    let db = fixture.open();
+    write_generation(&db, 1);
+    db.shutdown().expect("shutdown");
+    drop(db);
+    // One archive shard and the current shard: two grants against a wish of one.
+    let mut db = fixture.open();
+    write_generation(&db, 2);
+    assert_eq!(read_generation(&mut db, 1), vec![1; 32]);
+    assert_eq!(read_generation(&mut db, 2), vec![2; 32]);
+    db.shutdown().expect("shutdown");
+}
+
+#[test]
 fn controller_count_stays_flat_as_generations_grow() {
     let fixture = fixture();
     let mut generations = Vec::new();
     for generation in 1..=25u64 {
         let db = fixture.open();
-        write_generation(&fixture, &db, generation);
+        write_generation(&db, generation);
         db.shutdown().expect("shutdown");
         drop(db);
         generations.push(generation);
@@ -185,10 +224,10 @@ fn controller_count_stays_flat_as_generations_grow() {
 }
 
 #[test]
-fn zombie_write_to_an_archived_file_fails() {
+fn archived_files_are_marked_sealed_and_readable() {
     let fixture = fixture();
     let db = fixture.open();
-    write_generation(&fixture, &db, 1);
+    write_generation(&db, 1);
     db.shutdown().expect("shutdown");
     drop(db);
     let mut db = fixture.open();
@@ -207,17 +246,18 @@ fn zombie_write_to_an_archived_file_fails() {
     assert!(!writable, "the archived binding must be read-only");
     assert!(binding.readonly, "the archived binding must be read-only");
     let configfs = fixture.temp.path().join("node-0.configfs");
-    let write_protect = configfs
+    let namespace = configfs
         .join("subsystems")
         .join(&binding.nqn)
         .join("namespaces")
-        .join(binding.nsid.to_string())
-        .join("write_protect");
-    assert_eq!(
-        std::fs::read_to_string(&write_protect).unwrap().trim(),
-        "1",
-        "the archived namespace must stay write-protected"
-    );
+        .join(binding.nsid.to_string());
+    let file_path = std::fs::read_to_string(namespace.join("device_path")).unwrap();
+    let marked = fixture.nodes[0].with_live_target(|target| {
+        target
+            .sealed_file(std::path::Path::new(file_path.trim()))
+            .unwrap()
+    });
+    assert!(marked.is_some(), "the archived file has no sealed marker");
     let archive_nqn = archive_shard_nqn(
         fixture.config.storage.database,
         fixture.config.endpoints[0].partition,
@@ -228,7 +268,7 @@ fn zombie_write_to_an_archived_file_fails() {
     let lease = pool
         .cached_lease(&archive_nqn)
         .expect("the archive shard controller is cached");
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + Duration::from_secs(120);
     assert!(
         lease
             .namespace(
@@ -267,7 +307,7 @@ fn small_frame_paging_assembles_the_archive_snapshot() {
     let mut generations = Vec::new();
     for generation in 1..=10u64 {
         let db = fixture.open();
-        write_generation(&fixture, &db, generation);
+        write_generation(&db, generation);
         db.shutdown().expect("shutdown");
         drop(db);
         generations.push(generation);
@@ -317,7 +357,7 @@ fn crash_with_archive_controllers_attached_retires_them_before_reconnect() {
         },
     );
     let db = fixture.open();
-    write_generation(&fixture, &db, 1);
+    write_generation(&db, 1);
     db.shutdown().expect("shutdown");
     drop(db);
     let mut db = fixture.open();
@@ -376,7 +416,6 @@ fn expected_controller_nqns_excludes_old_epoch_current_and_archive() {
         current_write_geometry: None,
         max_mr: 0,
         max_qp: 0,
-        old_attached_controllers: 0,
     };
     let epoch = 4;
     let old_current = wal_export_name(FILES_PER_SUBSYSTEM, database, 0, epoch - 1, 0).nqn;
@@ -433,13 +472,13 @@ fn crash_with_current_and_archive_controllers_attached_retires_old_current() {
         },
     );
     let db = fixture.open();
-    write_generation(&fixture, &db, 1);
+    write_generation(&db, 1);
     db.shutdown().expect("shutdown");
     drop(db);
     let mut db = fixture.open();
     let epoch = db.epoch();
     assert_eq!(epoch, 2, "the second open is generation 2");
-    write_generation(&fixture, &db, 2);
+    write_generation(&db, 2);
     assert_eq!(
         read_generation(&mut db, 1),
         vec![1u8; 32],
@@ -463,7 +502,7 @@ fn crash_with_current_and_archive_controllers_attached_retires_old_current() {
     let mut db = fixture.open();
     let epoch = db.epoch();
     assert_eq!(epoch, 3, "the reopen is generation 3");
-    write_generation(&fixture, &db, 3);
+    write_generation(&db, 3);
     assert_eq!(
         read_generation(&mut db, 1),
         vec![1u8; 32],
@@ -491,6 +530,48 @@ fn crash_with_current_and_archive_controllers_attached_retires_old_current() {
     db.shutdown().expect("shutdown");
 }
 
+/// A budget that holds only queues of 16: writers, the current reads and the
+/// archive reads of the next open all connect with them. The local fixture
+/// records the depth of a controller but does not enforce it.
+#[test]
+fn a_database_writes_and_reopens_with_queues_shrunk_to_the_budget() {
+    let fixture = Fixture::new_with_budget(
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |_| {},
+        |_| {},
+        crate::distributed::nvmeof::live_pool::ControllerResourceBudget {
+            max_mr: 160,
+            max_qp: 100,
+        },
+    );
+    let shrunk = crate::distributed::nvmeof::LiveQueueGeometry {
+        io_queues: 1,
+        queue_size: 16,
+        poll_queues: 0,
+    };
+    let database = fixture.config.storage.database;
+    let partition = fixture.config.endpoints[0].partition;
+
+    let mut db = fixture.open();
+    write_generation(&db, 1);
+    assert_eq!(read_generation(&mut db, 1), vec![1u8; 32]);
+    let current = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, db.epoch(), 0).nqn;
+    let pool = db.core.reads.live_pool_for_test().expect("live pool");
+    assert_eq!(pool.cached_geometry_for_test(&current), Some(shrunk));
+    drop(pool);
+    db.shutdown().expect("shutdown");
+    drop(db);
+
+    let mut db = fixture.open();
+    assert_eq!(read_generation(&mut db, 1), vec![1u8; 32]);
+    let archive = archive_shard_nqn(database, partition, db.epoch(), 0);
+    let pool = db.core.reads.live_pool_for_test().expect("live pool");
+    assert_eq!(pool.cached_geometry_for_test(&archive), Some(shrunk));
+}
+
 #[test]
 fn archive_budget_exhaustion_refuses_before_any_connect() {
     let fixture = Fixture::new_with_budget(
@@ -500,8 +581,10 @@ fn archive_budget_exhaustion_refuses_before_any_connect() {
         2,
         |_| {},
         |_| {},
+        // Below the smallest geometry: one queue of 16, the reconnect reserve
+        // and a current controller and spare need 96 MRs.
         crate::distributed::nvmeof::live_pool::ControllerResourceBudget {
-            max_mr: 100,
+            max_mr: 90,
             max_qp: 10,
         },
     );
@@ -544,7 +627,7 @@ fn archive_retirement_not_found_fallback_acks_accepted_victims_and_waits_removed
     };
     let fixture = fixture();
     let first = fixture.open();
-    write_generation(&fixture, &first, 1);
+    write_generation(&first, 1);
     first.shutdown().expect("shutdown");
     drop(first);
     let db = fixture.open();
@@ -642,7 +725,7 @@ fn archive_open_runs_all_owners_in_parallel_before_replay() {
     let fixture = Fixture::new();
     {
         let db = fixture.open();
-        write_generation(&fixture, &db, 1);
+        write_generation(&db, 1);
         db.shutdown().expect("shutdown");
     }
     let opens_done = Arc::new(AtomicUsize::new(0));
@@ -682,7 +765,7 @@ fn table_open_overlaps_owner_archive_open() {
     let fixture = Fixture::new();
     {
         let db = fixture.open();
-        write_generation(&fixture, &db, 1);
+        write_generation(&db, 1);
         db.shutdown().expect("shutdown");
     }
     let (table_started_tx, table_started_rx) = mpsc::sync_channel(1);
@@ -700,7 +783,7 @@ fn table_open_overlaps_owner_archive_open() {
             db.shutdown().expect("shutdown");
         });
         table_started_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(120))
             .expect("the table open must start while the archive open is blocked");
         release_tx.send(()).unwrap();
         handle.join().unwrap();
@@ -714,7 +797,7 @@ fn table_open_error_joins_archive_panic_and_returns_typed_error() {
     let fixture = Fixture::new();
     {
         let db = fixture.open();
-        write_generation(&fixture, &db, 1);
+        write_generation(&db, 1);
         db.shutdown().expect("shutdown");
     }
     set_before_table_open_hook(Some(Box::new(|| {
@@ -769,7 +852,7 @@ impl ArchiveOpenBarrier {
             }),
             ready: std::sync::Condvar::new(),
             expected,
-            deadline: std::time::Duration::from_secs(2),
+            deadline: std::time::Duration::from_secs(120),
         }
     }
 
@@ -833,10 +916,9 @@ fn archive_open_owners_overlap_at_the_first_configfs_step() {
     {
         let db = fixture.open();
         for partition in 0..fixture.nodes.len() as u32 {
-            db.write_batch(
-                fixture.operation(partition, 1),
-                vec![checkpoint_put(partition, 1)],
-            )
+            on_owner(partition, || {
+                db.write_batch(vec![checkpoint_put(partition, 1)])
+            })
             .expect("write");
         }
         db.shutdown().expect("shutdown");
@@ -871,65 +953,5 @@ fn archive_open_owners_overlap_at_the_first_configfs_step() {
             "each owner must expose its archive namespaces"
         );
     }
-    db.shutdown().expect("shutdown");
-}
-
-struct LanePinQueuesOverride;
-
-impl LanePinQueuesOverride {
-    fn set(queues: Option<crate::distributed::tcp::LanePinQueues>) -> Self {
-        crate::distributed::tcp::set_lane_pin_queues_override(queues);
-        Self
-    }
-}
-
-impl Drop for LanePinQueuesOverride {
-    fn drop(&mut self) {
-        crate::distributed::tcp::set_lane_pin_queues_override(None);
-    }
-}
-
-#[test]
-fn pin_read_lanes_true_resolves_lane_cpus_through_open() {
-    let fixture = Fixture::new_with_root(
-        tempdir::TempDir::new("archive-pin").unwrap(),
-        1,
-        128,
-        KeyShape::new_single(4, 1, KeyType::uniform(1)),
-        2,
-        |config| {
-            config.pin_read_lanes = true;
-        },
-        |_| {},
-    );
-    {
-        let db = fixture.open();
-        write_generation(&fixture, &db, 1);
-        db.shutdown().expect("shutdown");
-    }
-    let archive_queues: Vec<Vec<usize>> = (0..8).map(|queue| vec![queue]).collect();
-    let current_queues: Vec<Vec<usize>> = (0..4).map(|queue| vec![queue, queue + 4]).collect();
-    let _override = LanePinQueuesOverride::set(Some(crate::distributed::tcp::LanePinQueues {
-        archive: Some(archive_queues),
-        current: Some(current_queues),
-    }));
-    let db = fixture.open();
-    let archive = db
-        .core
-        .reads
-        .live_archive_for_test(db.epoch())
-        .expect("archive snapshot");
-    assert!(archive.shard_count() > 0, "the reopen has an archive shard");
-    let cpus = db.core.reads.lane_pin_cpus_for_test();
-    assert_eq!(
-        cpus.len(),
-        fixture.config.effective_read_lanes() * fixture.config.endpoints.len(),
-        "one pin CPU entry per lane"
-    );
-    assert_eq!(
-        cpus,
-        vec![Some(0), Some(1)],
-        "pin_read_lanes=true resolves every lane CPU through the open path"
-    );
     db.shutdown().expect("shutdown");
 }

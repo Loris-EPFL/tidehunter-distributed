@@ -3,11 +3,25 @@ use std::path::{Path, PathBuf};
 
 use crate::backend::BackendResult;
 
-/// Engine acknowledgement tier, re-used so the harness cannot drift from the engine. Comparisons
-/// never mix tiers: `Synchronous` matches native `value_wal_barrier`,
-/// `value_wal_group_barrier` and Valkey `appendfsync always`;
-/// `Native` matches only the native `page_cache` cohort.
-pub use tidehunter::distributed::durability::DurabilityTier;
+/// The only remaining acknowledgement tier: native Tidehunter.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DurabilityTier {
+    #[default]
+    Native,
+}
+
+impl DurabilityTier {
+    pub const fn as_str(self) -> &'static str {
+        "native"
+    }
+
+    pub const fn comparison_cohort(self) -> &'static str {
+        "native_pagecache"
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -533,7 +547,7 @@ impl RunConfig {
         }
         if self.durability_tier().is_err() {
             return invalid(
-                "backend.options.durability_tier must be \"native\" or \"synchronous\"",
+                "backend.options.durability_tier was removed; the only durability is native",
             );
         }
         if self.requested_mode("visibility")?.is_some() {

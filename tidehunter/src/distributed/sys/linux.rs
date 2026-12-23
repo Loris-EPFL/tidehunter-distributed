@@ -31,11 +31,6 @@ pub(crate) fn direct_io_flag() -> io::Result<libc::c_int> {
     Ok(libc::O_DIRECT)
 }
 
-/// Largest CPU index plus one that [`set_thread_affinity`] accepts.
-pub(crate) fn affinity_cpu_limit() -> usize {
-    libc::CPU_SETSIZE as usize
-}
-
 /// A new nonblocking, close-on-exec eventfd with counter 0.
 pub(crate) fn eventfd() -> io::Result<OwnedFd> {
     // SAFETY: eventfd has plain value arguments. Check its result before taking ownership.
@@ -93,33 +88,6 @@ pub(crate) fn signal_eventfd(fd: RawFd) -> io::Result<()> {
     Err(io::ErrorKind::Interrupted.into())
 }
 
-/// Pin only the calling thread to `cpu`, which must be below
-/// [`affinity_cpu_limit`]. Failure leaves its existing affinity unchanged.
-pub(crate) fn set_thread_affinity(cpu: usize) -> io::Result<()> {
-    if cpu >= affinity_cpu_limit() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "CPU outside affinity mask",
-        ));
-    }
-    // SAFETY: `cpu_set_t` is a plain integer bitset, so the all-zero value is
-    // valid and initialized; it is the empty CPU set, so no `CPU_ZERO` is
-    // needed.
-    let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    // SAFETY: cpu is inside cpu_set_t's bounds (checked above), so `CPU_SET`
-    // only flips one bit in the initialized mask.
-    unsafe {
-        libc::CPU_SET(cpu, &mut mask);
-    }
-    // SAFETY: the mask is initialized and lives for the whole syscall; pid 0
-    // changes only the calling thread's affinity.
-    let result = unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&mask), &mask) };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// The `major:minor` form sysfs uses for a device number.
 pub(crate) fn device_number(rdev: u64) -> String {
     format!("{}:{}", libc::major(rdev), libc::minor(rdev))
@@ -131,24 +99,6 @@ pub(crate) fn allocate(file: &File, len: u64) -> io::Result<()> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "allocation exceeds off_t"))?;
     // SAFETY: file retains its descriptor for the call and len is nonnegative.
     let result = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, len) };
-    if result != 0 {
-        return Err(io::Error::from_raw_os_error(result));
-    }
-    Ok(())
-}
-
-/// Drop the page-cache pages of a written range. Callers pass only a range
-/// that is already durable: a dirty page would be written back and stay
-/// resident, so the drop would not free it.
-pub(crate) fn drop_page_cache(file: &File, offset: u64, len: u64) -> io::Result<()> {
-    let offset = libc::off_t::try_from(offset)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset exceeds off_t"))?;
-    let len = libc::off_t::try_from(len)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "length exceeds off_t"))?;
-    // SAFETY: the file retains its descriptor for the call, and offset and len
-    // are nonnegative and within off_t.
-    let result =
-        unsafe { libc::posix_fadvise(file.as_raw_fd(), offset, len, libc::POSIX_FADV_DONTNEED) };
     if result != 0 {
         return Err(io::Error::from_raw_os_error(result));
     }
@@ -231,27 +181,6 @@ impl Ring {
         self.ring.submitter().register_files_update(offset, files)
     }
 
-    /// Register `bufs` for fixed-buffer submissions.
-    ///
-    /// # Safety
-    /// Every region must stay mapped and must not be released or handed to
-    /// another owner until it is unregistered; the kernel pins and DMAs into
-    /// it by address.
-    #[expect(
-        dead_code,
-        reason = "fixed-buffer submissions await the Main decision on the fixed-buffer contract"
-    )]
-    pub(crate) unsafe fn register_buffers(&self, bufs: &[libc::iovec]) -> io::Result<()> {
-        // SAFETY: the caller upholds the lifetime and ownership contract of
-        // the registered regions; this wrapper adds no aliasing.
-        unsafe { self.ring.submitter().register_buffers(bufs) }
-    }
-
-    #[expect(dead_code, reason = "pairs with `register_buffers`")]
-    pub(crate) fn unregister_buffers(&self) -> io::Result<()> {
-        self.ring.submitter().unregister_buffers()
-    }
-
     pub(crate) fn register_eventfd(&self, fd: RawFd) -> io::Result<()> {
         self.ring.submitter().register_eventfd(fd)
     }
@@ -292,12 +221,10 @@ impl Ring {
                         buf,
                         len,
                         offset,
-                        data_sync,
                         fixed_file,
                     } => with_fixed_file(
                         opcode::Write::new(types::Fd(fd), buf, len)
                             .offset(offset)
-                            .rw_flags(if data_sync { libc::RWF_DSYNC } else { 0 })
                             .build(),
                         fixed_file,
                     ),
@@ -332,6 +259,35 @@ impl Ring {
         self.ring
             .submitter()
             .submit_with_args(1, &types::SubmitArgs::new().timespec(&timespec))
+    }
+
+    /// Submit queued entries and wait for `wait_nr` completions with a
+    /// timeout. Shared read rings use `wait_nr = 1`; a private ring submits
+    /// every SQE of one read call and waits for all of them in one enter.
+    pub(crate) fn submit_and_wait_n_timeout(
+        &mut self,
+        wait_nr: u32,
+        timeout: Duration,
+    ) -> io::Result<usize> {
+        let timespec = types::Timespec::from(timeout);
+        self.ring.submitter().submit_with_args(
+            wait_nr as usize,
+            &types::SubmitArgs::new().timespec(&timespec),
+        )
+    }
+
+    /// Enter once for the first `count` queued entries only, as a kernel that
+    /// takes part of a submission does.
+    #[cfg(test)]
+    pub(crate) fn submit_first(&mut self, count: u32) -> io::Result<usize> {
+        // SAFETY: the entries were queued by `push`, which published them and
+        // whose caller keeps their buffers and descriptors valid until
+        // completion; no argument pointer is passed.
+        unsafe {
+            self.ring
+                .submitter()
+                .enter::<libc::sigset_t>(count, 0, 0, None)
+        }
     }
 
     /// Submit queued entries; `reap` also enters the kernel with nothing

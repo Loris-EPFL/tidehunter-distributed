@@ -13,6 +13,7 @@
 
 use super::*;
 use crate::cell::CellId;
+use crate::distributed::remote_db::write_core::write::owner_pin::on_candidates;
 use crate::distributed::test_bounds::CHILD_RUN_CAP;
 use std::fs;
 
@@ -87,7 +88,7 @@ fn plan() -> Vec<Vec<Edit>> {
 
 fn fixture(directory: &Path, case: &DropCase) -> Fixture {
     let temp = tempdir::TempDir::new_in(directory, "cluster").unwrap();
-    let fixture = Fixture::new_with_root(
+    Fixture::new_with_root(
         temp,
         case.owners,
         128,
@@ -99,17 +100,11 @@ fn fixture(directory: &Path, case: &DropCase) -> Fixture {
             leased::configure(config, case.leased);
         },
         |_| {},
-    );
-    if case.leased.synchronous {
-        fixture.synchronous()
-    } else {
-        fixture
-    }
+    )
 }
 
-fn drop_range(db: &ConcurrentRemoteDatabase, operation: [u8; 16]) -> BatchVersion {
+fn drop_range(db: &ConcurrentRemoteDatabase) -> BatchVersion {
     db.drop_cells(
-        operation,
         KeySpace(0),
         CellId::Integer(FIRST_CELL),
         CellId::Integer(LAST_CELL),
@@ -121,7 +116,7 @@ fn call(
     db: &ConcurrentRemoteDatabase,
     recorder: &Recorder,
     case: &DropCase,
-    operations: &[[u8; 16]],
+    candidates: &[(usize, usize)],
     plan: &[Vec<Edit>],
     id: usize,
 ) {
@@ -129,22 +124,32 @@ fn call(
         operation: id,
         edits: plan[id].clone(),
     });
-    let receipt = if id == DROP {
-        drop_range(db, operations[id])
-    } else {
-        db.write_batch(operations[id], mutations(&plan[id], case.value_bytes()))
-            .unwrap()
-    };
+    let (first, second) = candidates[id];
+    let receipt = on_candidates(first, second, || {
+        if id == DROP {
+            drop_range(db)
+        } else {
+            db.write_batch(mutations(&plan[id], case.value_bytes()))
+                .unwrap()
+        }
+    });
     recorder.ack(call, format!("{receipt:?}"));
 }
 
 fn write_stage(directory: &Path, case: &DropCase) {
     let fixture = fixture(directory, case);
     let plan = plan();
-    let operations: Vec<_> = (0..plan.len())
-        .map(|id| fixture.operation((id % case.owners) as u32, id as u64 + 1))
+    let candidates: Vec<_> = (0..plan.len())
+        .map(|id| {
+            let first = id % case.owners;
+            let second = match case.owners {
+                1 => first,
+                owners => (first + 1 + id % (owners - 1)) % owners,
+            };
+            (first, second)
+        })
         .collect();
-    let restart = Restart::capture(&fixture, operations.clone());
+    let restart = Restart::capture(&fixture, candidates.clone());
     fs::write(
         directory.join("restart.json"),
         serde_json::to_vec(&restart).unwrap(),
@@ -166,7 +171,7 @@ fn write_stage(directory: &Path, case: &DropCase) {
         GATE_ACKS,
     );
     for id in 0..DROP {
-        call(&db, &recorder, case, &operations, &plan, id);
+        call(&db, &recorder, case, &candidates, &plan, id);
     }
     db.force_rebuild_index().unwrap();
     observe(&db, &recorder);
@@ -175,25 +180,25 @@ fn write_stage(directory: &Path, case: &DropCase) {
     write_model::open_gate();
     match case.order {
         DropOrder::DropThenCheckpoint => {
-            call(&db, &recorder, case, &operations, &plan, DROP);
-            call(&db, &recorder, case, &operations, &plan, DROP + 1);
+            call(&db, &recorder, case, &candidates, &plan, DROP);
+            call(&db, &recorder, case, &candidates, &plan, DROP + 1);
             observe(&db, &recorder);
             db.flush_durable().unwrap();
             db.force_rebuild_index().unwrap();
-            call(&db, &recorder, case, &operations, &plan, DROP + 2);
-            call(&db, &recorder, case, &operations, &plan, DROP + 3);
+            call(&db, &recorder, case, &candidates, &plan, DROP + 2);
+            call(&db, &recorder, case, &candidates, &plan, DROP + 3);
         }
         DropOrder::CheckpointThenDrop => {
-            call(&db, &recorder, case, &operations, &plan, DROP + 2);
+            call(&db, &recorder, case, &candidates, &plan, DROP + 2);
             db.force_rebuild_index().unwrap();
-            call(&db, &recorder, case, &operations, &plan, DROP);
-            call(&db, &recorder, case, &operations, &plan, DROP + 1);
+            call(&db, &recorder, case, &candidates, &plan, DROP);
+            call(&db, &recorder, case, &candidates, &plan, DROP + 1);
             observe(&db, &recorder);
-            call(&db, &recorder, case, &operations, &plan, DROP + 3);
+            call(&db, &recorder, case, &candidates, &plan, DROP + 3);
         }
     }
     for id in DROP + 4..plan.len() {
-        call(&db, &recorder, case, &operations, &plan, id);
+        call(&db, &recorder, case, &candidates, &plan, id);
     }
     db.flush_durable().unwrap();
     db.force_rebuild_index().unwrap();
@@ -219,75 +224,54 @@ fn recover_stage(directory: &Path) {
     .unwrap();
     assert_eq!(db.database_id(), restart.database);
     let recovery = db.recovery_stats();
-    assert_eq!(
-        recovery.recovered_cut.is_some(),
-        !case.leased.synchronous,
+    assert!(
+        !recovery.recovered_epochs.is_empty(),
         "durable-prefix recovery selection {case:?}"
     );
-    let discard = recovery.recovered_cut.map(|cut| Discard {
-        epoch: cut.epoch,
-        next: cut.next,
-        bound: recovery.cut_continuity_bound,
-    });
+    let report = RecoveryReport::from_recovery(db.epoch(), &recovery);
     fs::write(
         directory.join("recovered-cut.json"),
-        serde_json::to_vec(&discard).unwrap(),
+        serde_json::to_vec(&report).unwrap(),
     )
     .unwrap();
     let epoch = db.epoch();
     let db = ConcurrentRemoteDatabase::new(db).unwrap();
     let values = snapshot(&db);
-    // OWNER decision (BOARD 2026-11-20, decision 2): the retry window is empty
-    // after a restart, so a retry after the reopen is a new write. Each
-    // retried identity (the range through `drop_cells`) takes a version in the
-    // new epoch, never its original receipt, and re-applies its edits; the
-    // expected state is the recovered state with the retried edits applied in
-    // retry order. A second retry of the same identity inside this epoch
-    // returns the first retry's receipt and applies nothing.
+    // Write every acknowledged batch that recovery kept once more (the range
+    // through `drop_cells`): each takes a version of the new epoch and applies
+    // its edits, so the expected state is the recovered state with those edits
+    // applied in order.
     let calls = history(directory, values.clone());
-    let mut retried = HashSet::new();
+    let mut written = HashSet::new();
     let mut expected = values.clone();
     for call in &calls {
         if let Action::Write { operation, edits } = &call.action
             && let Some(receipt) = &call.receipt
-            && !discard.is_some_and(|discard| discard.covers(receipt))
-            && retried.insert(*operation)
+            && !report.discarded(receipt)
+            && written.insert(*operation)
         {
-            let retry_once = || {
+            let (first, second) = restart.candidates[*operation];
+            let new_receipt = on_candidates(first, second, || {
                 if *operation == DROP {
-                    drop_range(&db, restart.operations[*operation])
+                    drop_range(&db)
                 } else {
-                    db.write_batch(
-                        restart.operations[*operation],
-                        mutations(edits, case.value_bytes()),
-                    )
-                    .unwrap()
+                    db.write_batch(mutations(edits, case.value_bytes()))
+                        .unwrap()
                 }
-            };
-            let new_receipt = retry_once();
+            });
             assert_eq!(
                 new_receipt.epoch, epoch,
-                "a retry after recovery is a new write in the new epoch operation={operation}"
-            );
-            assert_ne!(
-                &format!("{new_receipt:?}"),
-                receipt,
-                "retry returned the pre-restart receipt operation={operation}"
+                "a write after recovery takes the new epoch operation={operation}"
             );
             for edit in edits {
                 expected[edit.key] = edit.value;
             }
-            assert_eq!(
-                retry_once(),
-                new_receipt,
-                "in-epoch retry changed receipt operation={operation}"
-            );
         }
     }
     assert_eq!(
         snapshot(&db),
         expected,
-        "a retry after recovery must apply exactly its edits"
+        "a write after recovery must apply exactly its edits"
     );
     fs::write(
         directory.join("recovered.json"),
@@ -430,31 +414,23 @@ fn run(case: &DropCase) {
         serde_json::from_slice(&fs::read(directory.join("recovered.json")).unwrap()).unwrap();
     assert!(values.iter().any(Option::is_some), "vacuous empty recovery");
     let mut calls = history(&directory, values);
-    let discard: Option<Discard> =
+    let report: RecoveryReport =
         serde_json::from_slice(&fs::read(directory.join("recovered-cut.json")).unwrap()).unwrap();
-    // Version B may discard acknowledged batches only at or above the
-    // continuity bound of an owner that restarted (all do here).
-    let lost: HashSet<usize> = calls
-        .iter()
-        .enumerate()
-        .filter(|(_, call)| {
-            call.receipt
-                .as_ref()
-                .is_some_and(|receipt| discard.is_some_and(|discard| discard.covers(receipt)))
-        })
-        .map(|(index, _)| index)
-        .collect();
-    for &index in &lost {
-        let sequence = receipt_version(calls[index].receipt.as_ref().unwrap()).sequence;
-        assert!(
-            discard
-                .and_then(|discard| discard.bound)
-                .is_some_and(|bound| bound != u64::MAX && sequence >= bound),
-            "durable cut discarded acknowledged sequence {sequence} below its bound \
-             {discard:?} {case:?} artifacts={}",
+    if let Some((version, index)) = report.first_missing_acknowledged(&calls) {
+        panic!(
+            "durable cut dropped acknowledged batch {version:?} as the first missing batch \
+             (call {index}) {case:?} artifacts={}",
             directory.display()
         );
     }
+    let lost = report.lost(&calls);
+    report
+        .assert_lost_is_suffix(
+            &calls,
+            &lost,
+            &format!("{case:?} artifacts={}", directory.display()),
+        )
+        .unwrap();
     let mut index = 0;
     calls.retain(|_| {
         index += 1;
@@ -477,20 +453,15 @@ fn leased_case(profile: LeasedCase, order: DropOrder, boundary: &str) -> DropCas
     }
 }
 
-/// Leased write-model boundaries without the GroupFlush probe cuts, which
-/// need the probe's frame schedule.
 fn leased_boundaries(profile: LeasedCase) -> Vec<&'static str> {
     leased::boundaries(&Case::new(0, 2, false, profile))
-        .into_iter()
-        .filter(|boundary| !boundary.contains("flush"))
-        .collect()
 }
 
-/// The full table: every leased boundary in both tiers and both orderings.
+/// The full table: every leased boundary in both windows and both orderings.
 #[test]
 #[ignore = "full drop crash table; run in the 1,000-schedule sweep window"]
 fn drop_cells_crash_table() {
-    for profile in [leased::profile(0), leased::profile(4)] {
+    for profile in [leased::profile(0), leased::profile(1)] {
         for order in [DropOrder::DropThenCheckpoint, DropOrder::CheckpointThenDrop] {
             let case = leased_case(profile, order, "");
             run(&case);
@@ -508,7 +479,7 @@ fn drop_cells_crash_table() {
 /// descriptor range frame, and recovery replays it in both tiers.
 #[test]
 fn drop_cells_leased_crash_cuts() {
-    for profile in [leased::profile(0), leased::profile(4)] {
+    for profile in [leased::profile(0), leased::profile(1)] {
         for (order, boundary) in [
             (DropOrder::DropThenCheckpoint, ""),
             (DropOrder::CheckpointThenDrop, ""),

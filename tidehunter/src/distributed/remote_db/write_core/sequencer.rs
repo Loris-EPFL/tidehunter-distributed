@@ -1,13 +1,14 @@
-use super::super::{CompleteBatch, MutationVersion, NativePublicationRouting};
-use super::Dependency;
+use super::super::{CompleteBatch, MutationVersion};
 use super::core::PendingExtent;
+use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::storage::{DurableBatch, LocalDbError};
-use crate::distributed::types::{BatchId, BatchVersion, PayloadDigest};
+use crate::distributed::types::{BatchId, BatchVersion};
 use crate::lock_metrics::{LockClass, ProbedMutex};
 use parking_lot::Condvar;
-use smallvec::SmallVec;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
+use tidehunter_sync_core::CacheLine;
 
 const SHIFT: u32 = 5;
 const RESOLUTION: u64 = 7;
@@ -34,24 +35,13 @@ pub(super) enum Resolution {
 /// its own batch handle; this payload stays with the logical generation until its
 /// authenticated native-index publication.
 pub(super) struct SlotPublication {
-    pub(super) batch: CompleteBatch,
-    pub(super) routing: NativePublicationRouting,
+    /// Shared with the owner queue and the frame that carries it.
+    pub(super) batch: Arc<CompleteBatch>,
     pub(super) last_mutation: MutationVersion,
 }
 
 pub(super) struct SlotData {
     pub(super) id: BatchId,
-    pub(super) digest: Option<PayloadDigest>,
-    pub(super) predecessors: Vec<u64>,
-    /// Parallel publication only: sequences that parked on this generation
-    /// (same-key order). One edge per dependent, even though both the owner
-    /// thread and the tracker may reach the gate for it before the claim
-    /// arbitrates: the gate checks membership under this slot's guard. This
-    /// generation's publisher takes the list under the same guard when it
-    /// resolves, so each dependent is woken exactly once. Empty in default
-    /// mode, which tracks dependents in the publication state under the
-    /// publication lock.
-    pub(super) dependents: Vec<u64>,
     /// Parallel publication only: the extent this generation recorded at its
     /// insert, written by the harvester under the slot guard before its
     /// `Inserting -> Published` Release CAS and consumed by the tracker's
@@ -61,7 +51,6 @@ pub(super) struct SlotData {
     /// default mode, which keeps pending extents in the publication state's
     /// map.
     pub(super) pending: Option<PendingExtent>,
-    pub(super) keys: SmallVec<[Dependency; 2]>,
     pub(super) receipt: Option<DurableBatch>,
     pub(super) publication: Option<SlotPublication>,
     pub(super) last_mutation: Option<MutationVersion>,
@@ -73,6 +62,28 @@ pub(super) struct SlotData {
     /// cancelled, so no definite-error outcome exists; every install site
     /// asserts the uncertain version at the point of writing.
     pub(super) outcome: Option<Result<BatchVersion, LocalDbError>>,
+    /// Caller-apply handoff state, guarded by `slot.data`.
+    pub(super) caller_applies: bool,
+    pub(super) waiting: bool,
+    pub(super) handoff: bool,
+    /// Set when the owning caller won the claim; distinguishes its orphan
+    /// `Inserting` slot from an inline worker claim.
+    pub(super) caller_claimed: bool,
+    pub(super) terminal_done: bool,
+    /// Admission charge of this generation, returned at its terminal state.
+    pub(super) charge: WriteGrant,
+}
+
+impl SlotData {
+    /// The charge, once: whoever reaches the terminal state returns it after
+    /// releasing the slot guard.
+    pub(super) fn capture_terminal(&mut self) -> Option<WriteGrant> {
+        if self.terminal_done {
+            return None;
+        }
+        self.terminal_done = true;
+        Some(self.charge)
+    }
 }
 
 impl Slot {
@@ -91,7 +102,10 @@ pub(super) struct Slot {
     /// allocated again. A caller's opt-in acknowledgement spin reads it without
     /// the data guard; the guard is still taken to read the outcome, so this is
     /// a wake-up hint and never the authority for what the outcome is.
-    outcome_ready: AtomicBool,
+    pub(super) outcome_ready: AtomicBool,
+    /// Hint set when a waiting caller receives its turn to apply. Hints are
+    /// only read without the guard; the guarded `handoff` bit is authoritative.
+    pub(super) turn_ready: AtomicBool,
     /// The generation payload and its caller-visible outcome. Two to three
     /// acquisitions per put, so its class times every hold; a section that
     /// parks on `done` takes it through `lock_parking`.
@@ -102,11 +116,12 @@ pub(super) struct Slot {
 /// Admission covers reserved as well as allocated generations. Only a resolved,
 /// caller-released AND resolver-finalized generation can return its slot credit.
 /// `reuse_next` is exclusive: the first sequence not yet retired, including 0.
-#[repr(align(64))]
 pub(super) struct Sequencer {
-    next: AtomicU64,
+    /// Written by every allocating caller.
+    next: CacheLine<AtomicU64>,
     slots: Box<[Slot]>,
-    reuse_next: AtomicU64,
+    /// Written by the retiring resolvers.
+    reuse_next: CacheLine<AtomicU64>,
 }
 
 impl Sequencer {
@@ -118,67 +133,98 @@ impl Sequencer {
         assert!(capacity != 0, "validated nonzero pending capacity");
         assert!(next < u64::MAX >> SHIFT, "valid initial sequence",);
         Self {
-            next: AtomicU64::new(next),
+            next: CacheLine(AtomicU64::new(next)),
             slots: (0..capacity)
                 .map(|_| Slot {
                     state: AtomicU64::new(0),
                     outcome_ready: AtomicBool::new(false),
+                    turn_ready: AtomicBool::new(false),
                     data: ProbedMutex::new(
                         SlotData {
                             id: BatchId {
                                 database: [0; 16],
                                 operation: [0; 16],
                             },
-                            digest: None,
-                            predecessors: Vec::new(),
-                            dependents: Vec::new(),
-                            keys: SmallVec::new(),
                             receipt: None,
                             outcome: None,
                             publication: None,
                             pending: None,
                             last_mutation: None,
+                            caller_applies: false,
+                            waiting: false,
+                            handoff: false,
+                            caller_claimed: false,
+                            terminal_done: false,
+                            charge: WriteGrant::default(),
                         },
                         LockClass::SequencerSlot,
                     ),
                     done: Condvar::new(),
                 })
                 .collect(),
-            reuse_next: AtomicU64::new(next),
+            reuse_next: CacheLine(AtomicU64::new(next)),
         }
     }
 
-    pub(super) fn allocate(&self, id: BatchId) -> u64 {
+    /// [`Self::draw`] and [`Self::initialise`] in one.
+    #[cfg(test)]
+    pub(super) fn allocate(&self, database: [u8; 16], epoch: u64, charge: WriteGrant) -> u64 {
+        let sequence = self.draw();
+        self.initialise(sequence, database, epoch, charge);
+        sequence
+    }
+
+    /// Draws the next sequence. Its drawer must [initialise](Self::initialise)
+    /// its slot; until then the slot reads as an older generation.
+    pub(super) fn draw(&self) -> u64 {
         // Capacity 2: H reserves early; G retires seq1; X reserves its returned
         // credit and allocates seq2; H then allocates seq3 and reuses seq1's slot.
         // G reset -> credit return (Release) -> X reservation (Acquire) ->
         // X fetch_add (Release) -> H fetch_add (Acquire) -> H reuse. Allocation
-        // therefore relays retirement even for an old held reservation.
-        let sequence = self.next.fetch_add(1, Ordering::AcqRel);
+        // therefore relays retirement even for an old held reservation. SeqCst
+        // includes AcqRel and orders the draw against the fail-stop sweep, see
+        // `WriteCore::ensure_healthy`.
+        let sequence = self.next.fetch_add(1, Ordering::SeqCst);
         assert!(
             sequence < u64::MAX >> SHIFT,
             "sequence generation exhausted"
         );
+        sequence
+    }
+
+    /// Initialises the slot of a drawn `sequence`, with the admission charge
+    /// its terminal state returns. A fail-stop sweep that ran before this finds
+    /// the older generation and skips it: the drawer checks the engine's
+    /// health after this and fail-stops, which sweeps again.
+    pub(super) fn initialise(
+        &self,
+        sequence: u64,
+        database: [u8; 16],
+        epoch: u64,
+        charge: WriteGrant,
+    ) {
         let slot = self.slot(sequence);
         let mut data = slot.data.lock();
-        data.id = id;
-        data.digest = None;
-        data.predecessors.clear();
-        data.dependents.clear();
+        data.id = BatchId::of_version(database, BatchVersion { epoch, sequence });
         data.pending = None;
-        data.keys.clear();
         data.receipt = None;
         data.outcome = None;
         data.publication = None;
         data.last_mutation = None;
+        data.caller_applies = false;
+        data.waiting = false;
+        data.handoff = false;
+        data.caller_claimed = false;
+        data.terminal_done = false;
+        data.charge = charge;
         // Release publishes the matching generation only after clearing all old
         // metadata. Admission plus AcqRel allocation orders the previous reuse.
         slot.outcome_ready.store(false, Ordering::Relaxed);
+        slot.turn_ready.store(false, Ordering::Relaxed);
         slot.state.store(
             (sequence << SHIFT) | Resolution::Allocated as u64,
             Ordering::Release,
         );
-        sequence
     }
 
     pub(super) fn slot(&self, sequence: u64) -> &Slot {
@@ -186,8 +232,9 @@ impl Sequencer {
     }
 
     pub(super) fn next(&self) -> u64 {
-        // Acquire observes allocation before control operations take a cut.
-        self.next.load(Ordering::Acquire)
+        // Observes allocation before control operations take a cut; SeqCst for
+        // the fail-stop sweep, see `WriteCore::ensure_healthy`.
+        self.next.load(Ordering::SeqCst)
     }
 
     pub(super) fn reuse_next(&self) -> u64 {
@@ -223,6 +270,7 @@ impl Sequencer {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn resolved(&self, sequence: u64) -> bool {
         // Acquire pairs with the publisher's resolution transition. A newer
         // generation proves this sequence resolved before returning its credit.
@@ -300,7 +348,7 @@ impl Sequencer {
 
     pub(super) fn complete_release(&self, sequence: u64) -> usize {
         // The caller touches no slot data after this SeqCst release. Resolution
-        // alone cannot reclaim: the resolver must finish the outcome and keys.
+        // alone cannot reclaim: the resolver must finish the outcome.
         self.slot(sequence)
             .state
             .fetch_or(RELEASED, Ordering::SeqCst);
@@ -352,6 +400,7 @@ impl Sequencer {
     /// it costs CPU otherwise, so the budget comes from configuration and is
     /// zero by default. A hit still reads the outcome under the slot guard:
     /// the flag only tells the caller that parking is unnecessary.
+    #[cfg(test)]
     pub(super) fn wait_spinning(
         &self,
         version: BatchVersion,

@@ -36,7 +36,7 @@ class CheckoutAdmissionTest(unittest.TestCase):
             spec.write_text('{}')
             with patch.object(prepare, 'checkout'), patch.object(prepare.cloud_package, 'inventory', return_value={}):
                 with self.assertRaisesRegex(ValueError, 'exact reviewed manual spec'):
-                    prepare.prepare(prepare.ROOT, Path(directory) / 'out', 'a' * 40, None, 1800,
+                    prepare.prepare(prepare.ROOT, Path(directory) / 'out', 'a' * 40, 1800,
                                     spec, manual_allow_dirty=True)
 
     def test_revision_must_be_full_commit(self):
@@ -47,7 +47,7 @@ class CheckoutAdmissionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             tool = Path(directory) / 'sui-tool'
             argv = ['prepare.py', '--output', str(Path(directory) / 'out'),
-                    '--revision', 'a' * 40, '--fabric-prefix', directory,
+                    '--revision', 'a' * 40,
                     '--sui-tool', str(tool)]
             with patch.object(sys, 'argv', argv), \
                  patch.object(prepare, 'prepare', return_value={}) as run, \
@@ -83,32 +83,19 @@ class CheckoutAdmissionTest(unittest.TestCase):
                  patch.object(prepare.cloud_package, 'snapshot', return_value={'sha256': {}}), \
                  patch.object(prepare, 'container_build', side_effect=RuntimeError('captured')) as build:
                 with self.assertRaisesRegex(ValueError, 'requires --build-container'):
-                    prepare.prepare(prepare.ROOT, Path(directory) / 'host', 'a' * 40, None, 1800, spec)
+                    prepare.prepare(prepare.ROOT, Path(directory) / 'host', 'a' * 40, 1800, spec)
                 with self.assertRaisesRegex(RuntimeError, 'captured'):
-                    prepare.prepare(prepare.ROOT, Path(directory) / 'out', 'a' * 40, None, 1800,
+                    prepare.prepare(prepare.ROOT, Path(directory) / 'out', 'a' * 40, 1800,
                                     spec, build_container='builder')
                 self.assertEqual(build.call_args.kwargs, {'focused': True, 'admission_options': True})
 
-    def test_container_build_applies_desktop_resource_limits(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            with patch.object(prepare.cloud_package, 'command',
-                              return_value='sha256:' + 'a' * 64), \
-                 patch.object(prepare.cloud_package, 'dump'), \
-                 patch.object(prepare.ci_prepare, 'bounded') as bounded, \
-                 patch.object(prepare, 'remove_build_container'):
-                prepare.container_build(root / 'engine', root / 'output', 'builder',
-                                        600, 9000, False)
-            argv = bounded.call_args.args[0]
-            for flag, value in (
-                    ('--memory', '16g'),
-                    ('--memory-swap', '16g'),
-                    ('--cpuset-cpus', '0-4,6-12,16-20,22-28'),
-                    ('--cpu-shares', '2'),
-                    ('--device-read-bps', '/dev/nvme0n1:100mb'),
-                    ('--device-write-bps', '/dev/nvme0n1:100mb')):
-                self.assertIn(flag, argv)
-                self.assertEqual(argv[argv.index(flag) + 1], value)
+    def test_standard_package_always_stages_the_full_profile_valkey_runtime(self):
+        self.assertTrue(prepare.valkey_source_required(
+            {"backends": ["tidehunter_nvme_rdma"]}, False))
+        self.assertTrue(prepare.valkey_source_required(
+            {"backends": ["valkey_rdma"]}, True))
+        self.assertFalse(prepare.valkey_source_required(
+            {"backends": ["native"]}, True))
 
     def test_admission_flag_reaches_container_packager(self):
         import os
@@ -303,12 +290,12 @@ class CheckoutAdmissionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             tool = Path(directory) / 'sui-tool'
             tool.write_bytes(b'elf')
-            with patch.object(prepare.cloud_package, 'elf_identity',
+            with patch.object(prepare.cloud_package, 'elf_identity', autospec=True,
                               return_value=identity) as elf, \
                  patch.object(prepare.cloud_package, 'abi_requirements',
                               return_value={'version_requirements': identity['version_requirements']}) as abi:
                 prepare.admit_sui_tool_abi(tool)
-            elf.assert_called_once_with(tool.resolve(), provider='gcp')
+            elf.assert_called_once_with(tool.resolve())
             abi.assert_called_once_with([identity])
 
 class BuildContainerOwnershipTest(unittest.TestCase):

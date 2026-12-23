@@ -18,9 +18,9 @@ use crate::distributed::storage::LocalDbError;
 #[cfg(feature = "test_methods")]
 use crate::distributed::types::BatchVersion;
 use parking_lot::{Condvar, Mutex};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -35,16 +35,12 @@ use std::time::Instant;
 ///
 /// The pass outcomes, without a third gate value:
 /// * `NoWork` gate: nothing to do;
-/// * `DidWork`, `deferred == false`, `stored_target: Some`: every stripe
-///   stored, its starts adopted and its files retired;
-/// * `DidWork`, `deferred == true`, `stored_target: Some`: the final stripe
-///   stored and adopted its starts, but retirement left a file below an
-///   adopted start (a pin or owner refusal). Earlier stripes may already be
-///   retired; the next pass retries retirement before copying;
+/// * `DidWork`, `deferred == false`, `stored_target: Some`: every stripe is
+///   copied, durable and re-pointed and its start adopted; `files_left` counts
+///   the files a later retirement deletes;
 /// * `DidWork`, `deferred == true`, `stored_target: None`: the final stripe
-///   may have mutated the index and persisted nothing nor retired anything
-///   (the routine outcome under a held checkpoint latch). Earlier stripes of
-///   the same pass may already be stored and retired.
+///   may have mutated the index and persisted nothing nor retired anything.
+///   Earlier stripes of the same pass may already be stored and retired.
 ///
 /// Compared between runs of the same fixture: `deferred`, `stored_target`
 /// presence, `stored_forced`, `copied_survivors`, `rejected_survivors`.
@@ -54,9 +50,11 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RelocationReceipt {
     /// The final stripe may have mutated the index without persisting that
-    /// mutation, or stored and adopted its starts while retirement left a file
-    /// behind. Earlier stripes of the pass may already be persisted.
+    /// mutation. Earlier stripes of the pass may already be persisted.
     pub deferred: bool,
+    /// Files below an adopted start that the last retirement left on their
+    /// owners.
+    pub files_left: u64,
     /// The scan cut `Q` the pass copied against.
     pub scan_cut: BatchVersion,
     /// The stored target that covered the pass's re-points; `None` when no
@@ -115,6 +113,9 @@ struct Shared {
 pub(super) struct RemoteRelocator {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    /// Ends the running pass's durable waits at shutdown. Weak: the worker
+    /// thread owns the database.
+    db: Weak<ConcurrentRemoteDatabase>,
 }
 
 impl RemoteRelocator {
@@ -125,12 +126,14 @@ impl RemoteRelocator {
             cancel: AtomicBool::new(false),
         });
         let worker = Arc::clone(&shared);
+        let waker = Arc::downgrade(&db);
         let thread = std::thread::Builder::new()
             .name("remote-relocator".into())
             .spawn(move || run(&worker, &db))?;
         Ok(Self {
             shared,
             thread: Some(thread),
+            db: waker,
         })
     }
 
@@ -185,6 +188,9 @@ impl Drop for RemoteRelocator {
             // it only as a cancellation hint.
             self.shared.cancel.store(true, Ordering::Relaxed);
             self.shared.wake.notify_one();
+        }
+        if let Some(db) = self.db.upgrade() {
+            db.wake_relocation_waits();
         }
         if let Some(thread) = self.thread.take() {
             // A pass error never unwinds (production fail-stops the

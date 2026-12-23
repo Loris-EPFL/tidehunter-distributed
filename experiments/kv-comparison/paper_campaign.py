@@ -26,12 +26,15 @@ import re
 import signal
 import statistics
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
 from pathlib import Path
 
 import cloud_campaign
+import fabric_counters
+import matched_settings
 
 # The W4 paper scale: no memory cap on any host. Every host keeps its full RAM
 # and the dataset exceeds the native host's RAM instead: PAPER_HOST_RAM_BYTES
@@ -449,11 +452,10 @@ def parallel_job(selection, kind, *, backend, value_size, client_backend, group,
 
     `kind` is the fleet label (`dist`, `native`, `native48`); the backend is the
     fleet's controller backend, while the client backend names the paper
-    client's engine side. `frame_packing` is a job-level arm: the prepared
-    distributed document carries it, and the engine accepts `pack` only with
-    the native durability tier (remote_db.rs). `cache_off_workloads` runs after
-    the cache-on workloads against a second document with the coordinator
-    read cache at zero.
+    client's engine side. `frame_packing` only labels the job: the engine has one
+    frame layout and no such setting, and the label stays because it is part of
+    the sealed case identity. `cache_off_workloads` runs after the cache-on
+    workloads against a second document with the coordinator read cache at zero.
     """
     entries = parallel_entries(value_size, data_bytes)
     paper = {
@@ -578,7 +580,7 @@ def _paper_job(selection, group, label, *, backend, value_size, mode,
     if backend == "tidehunter_nvme_rdma":
         job.update(owner_count=owner_count,
                    coordinator_cache_bytes=PAPER_COORDINATOR_CACHE_BYTES,
-                   nvmeof_route="live", durability_tier="native",
+                   nvmeof_route="live",
                    owner_wal_geometry="paper", history_persistence="wal_replay",
                    live_io_queue_size=PAPER_LIVE_QUEUE_SIZE,
                    remote_config_overrides=dict(cloud_campaign.CAMPAIGN_B_ARM_P_OVERRIDES))
@@ -768,36 +770,13 @@ PHASE_END_MARKER = "RAW phase="
 DEVICE_MARKER_PAUSE_SECONDS = 3
 METRICS_URL = "http://127.0.0.1:9092/metrics"
 # Live-engine counters bracketed at the same open-complete/RAW markers as the
-# device counters. The publisher's inline-fallback family is write-side; the
-# read-side ReadDiagnostics fallbacks arrive as paper-benchmark RAW-line keys
-# (see READ_INLINE_FALLBACK_RAW_KEYS).
+# device counters.
 READ_COUNTER_METRICS = {
-    "grant_hits": "tidehunter_nvmeof_live_grant_hits_total",
     "grant_misses": "tidehunter_nvmeof_live_grant_misses_total",
     "grant_evictions": "tidehunter_nvmeof_live_grant_evictions_total",
-    "write_inline_fallback_queue_nonempty":
-        "tidehunter_nvmeof_live_inline_fallback_queue_nonempty_total",
-    "write_inline_fallback_actor_draining":
-        "tidehunter_nvmeof_live_inline_fallback_actor_draining_total",
-    "write_inline_fallback_lock_busy":
-        "tidehunter_nvmeof_live_inline_fallback_lock_busy_total",
-    "write_inline_fallback_not_frontier":
-        "tidehunter_nvmeof_live_inline_fallback_not_frontier_total",
-    "lane_inflight_samples":
-        "tidehunter_nvmeof_live_lane_inflight_samples_total",
-    "lane_inflight_requests_sum":
-        "tidehunter_nvmeof_live_lane_inflight_requests_sum_total",
-    "lane_inflight_operations_sum":
-        "tidehunter_nvmeof_live_lane_inflight_operations_sum_total",
     "submit_samples": "tidehunter_nvmeof_live_submit_samples_total",
     "submit_seconds": "tidehunter_nvmeof_live_submit_seconds_total",
     "read_enters": "tidehunter_nvmeof_live_read_enters_total",
-    "read_io_samples": "tidehunter_nvmeof_live_read_io_samples_total",
-    "read_io_seconds": "tidehunter_nvmeof_live_read_io_seconds_total",
-    "read_io_inline_samples":
-        "tidehunter_nvmeof_live_read_io_inline_samples_total",
-    "read_io_inline_seconds":
-        "tidehunter_nvmeof_live_read_io_inline_seconds_total",
     "copy_bytes_avoided": "tidehunter_nvmeof_live_copy_bytes_avoided_total",
     "read_eio_retries": "tidehunter_nvmeof_live_read_eio_retries_total",
     "read_eio_exhausted": "tidehunter_nvmeof_live_read_eio_exhausted_total",
@@ -810,26 +789,34 @@ READ_COUNTER_METRICS = {
     "leased_packed_page_overlap_wait_seconds":
         "tidehunter_nvmeof_live_leased_packed_page_overlap_wait_seconds_total",
 }
+# Bytes and requests the engine itself submits to storage, over the fabric to
+# the owners (distributed) or to local files, bracketed like the read counters.
+ENGINE_IO_METRICS = {
+    "fabric_write_bytes": "tidehunter_nvmeof_live_completed_write_bytes_total",
+    "fabric_write_requests": "tidehunter_nvmeof_live_completed_write_ops_total",
+    "fabric_read_bytes": "tidehunter_nvmeof_live_completed_read_bytes_total",
+    "fabric_read_requests": "tidehunter_nvmeof_live_completed_read_ops_total",
+    "fabric_recovery_read_bytes": "tidehunter_nvmeof_live_recovery_read_bytes_total",
+    "fabric_control_requests": "tidehunter_nvmeof_live_metadata_requests_total",
+    "fabric_lease_exchanges": "tidehunter_nvmeof_live_lease_exchanges_total",
+    "fabric_adoption_async_exchanges": "tidehunter_nvmeof_live_adoption_async_exchanges_total",
+    "fabric_adoption_sync_exchanges": "tidehunter_nvmeof_live_adoption_sync_exchanges_total",
+    "local_wal_write_bytes": "wal_written_bytes_type",
+    "local_index_flush_bytes": "flushed_bytes",
+    "local_read_bytes": "read_bytes",
+    "local_index_lookup_bytes": "lookup_io_bytes",
+}
+# Vectors that export no series before their first use.
+_LAZY_ENGINE_IO = ("local_index_flush_bytes", "local_read_bytes")
 WRITE_STALL_RAW_KEYS = (
     "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits", "leased_packed_page_overlap_wait_ns",
     "leased_write_ns", "leased_write_samples",
 )
-READ_INLINE_FALLBACK_REASONS = (
-    "drain", "busy", "ring", "grant", "credit", "paused", "coalesced",
-)
-READ_INLINE_FALLBACK_FIELDS = tuple(
-    "read_inline_fallback_" + reason
-    for reason in READ_INLINE_FALLBACK_REASONS)
-# WriteStall's paper-benchmark RAW line emits the seven per-phase deltas and
-# their sum alongside the leased_packed_page_* keys. No Prometheus metric is
-# added for this read-side family.
-READ_INLINE_FALLBACK_RAW_KEYS = (
-    "read_inline_fallbacks", *READ_INLINE_FALLBACK_FIELDS)
-# Engine diagnostics exported on the same RAW line: inline-flight leader
-# contention and handoffs between callers reaping one shared flight.
-READ_INLINE_REAP_RAW_KEYS = (
-    "live_inline_reap_contentions", "live_inline_reap_handoffs")
+# Keys of the paper client's `RAW` result line beyond the rate and latency.
+RAW_LINE_KEYS = (
+    "leased_write_window", "leased_window_bound", "leased_window_frames_mean",
+    "leased_window_frames_max", "leased_window_samples", *WRITE_STALL_RAW_KEYS)
 # Coordinator-host kernel counters bracketed at the same measured-phase
 # markers as the engine and device counters.
 COORDINATOR_KERNEL_FIELDS = (
@@ -862,6 +849,7 @@ _RAW_LINE = re.compile(r"RAW phase=(\w+) ops=(\d+) elapsed_ns=(\d+)")
 _MEAN_LATENCY = re.compile(r"Mean latency\(mcs\): ([0-9.]+)")
 # `--measure-open` reports the total open time in milliseconds.
 _RECOVERY_MS = re.compile(r"RECOVERY: total_ms=(\d+)")
+_INDEX_SAVE_MS = re.compile(r"INDEX_SAVE: total_ms=(\d+)")
 # The fill-rate series is flushed to disk at this cadence, so a killed window
 # keeps every completed minute of its fill trace (H4).
 RATE_CHECKPOINT_SECONDS = 60
@@ -904,7 +892,8 @@ def _scrape_read_counters():
             body = response.read().decode("utf-8", "ignore")
     except Exception:
         return None
-    by_metric = {metric: name for name, metric in READ_COUNTER_METRICS.items()}
+    by_metric = {metric: name for name, metric in
+                 (*READ_COUNTER_METRICS.items(), *ENGINE_IO_METRICS.items())}
     values = {}
     for line in body.splitlines():
         line = line.strip()
@@ -926,6 +915,25 @@ def _scrape_read_counters():
     return values or None
 
 
+def _engine_io_deltas(before, after):
+    """Engine byte and request deltas; a quantity the client lacks is absent.
+
+    A lazy vector that was never used exports nothing; it is zero when the same
+    scrape carries the engine's WAL byte vector, which exists from the start.
+    """
+    if before is None or after is None:
+        return None
+    output = {}
+    for field in ENGINE_IO_METRICS:
+        first, second = before.get(field), after.get(field)
+        if field in _LAZY_ENGINE_IO and "local_wal_write_bytes" in after:
+            first, second = first or 0.0, second or 0.0
+        if first is None or second is None or second < first:
+            continue
+        output[field] = int(round(second - first))
+    return output
+
+
 def _read_counter_deltas(before, after):
     """Counter deltas from one bracket; seconds become integer nanoseconds."""
     if before is None or after is None:
@@ -941,29 +949,14 @@ def _read_counter_deltas(before, after):
         delta = after[field] - before[field]
         if field.endswith("_seconds"):
             output[field[:-len("_seconds")] + "_ns"] = int(round(delta * 1e9))
-        elif field in ("grant_hits", "grant_misses", "grant_evictions",
-                       "write_inline_fallback_queue_nonempty",
-                       "write_inline_fallback_actor_draining",
-                       "write_inline_fallback_lock_busy",
-                       "write_inline_fallback_not_frontier",
-                       "lane_inflight_samples", "lane_inflight_requests_sum",
-                       "lane_inflight_operations_sum", "submit_samples",
-                       "read_enters", "read_io_samples",
-                       "read_io_inline_samples", "copy_bytes_avoided",
+        elif field in ("grant_misses", "grant_evictions", "submit_samples",
+                       "read_enters", "copy_bytes_avoided",
                        "read_eio_retries", "read_eio_exhausted",
                        "leased_packed_page_deferrals",
                        "leased_packed_page_overlap_waits"):
             output[field] = int(round(delta))
         else:
             output[field] = delta
-    fallback_fields = (
-        "write_inline_fallback_queue_nonempty",
-        "write_inline_fallback_actor_draining",
-        "write_inline_fallback_lock_busy",
-        "write_inline_fallback_not_frontier")
-    if any(field in output for field in fallback_fields):
-        output["write_inline_fallbacks"] = sum(
-            output.get(field, 0) for field in fallback_fields)
     info = {"decreased": decreased,
             "reason": None if output else "read counter snapshots unavailable"}
     return output, info
@@ -1432,11 +1425,7 @@ def _parse_raw(text):
             result[name] = float(tokens[name]) if "." in tokens[name] else int(tokens[name])
     if "read_strategy" in tokens:
         result["read_strategy"] = tokens["read_strategy"]
-    for name in ("leased_write_window", "leased_window_bound",
-                 "leased_window_frames_mean", "leased_window_frames_max",
-                 "leased_window_samples", *WRITE_STALL_RAW_KEYS,
-                 *READ_INLINE_FALLBACK_RAW_KEYS,
-                 *READ_INLINE_REAP_RAW_KEYS):
+    for name in RAW_LINE_KEYS:
         if name in tokens:
             result[name] = _raw_token_value(tokens[name])
     return result
@@ -1467,6 +1456,64 @@ def _reopen_seconds(output):
     return (opened - stamps["BENCHMARK_START"]) / 1000.0
 
 
+def _argv_value(argv, name):
+    """The value of one long option in a client argv, or None."""
+    values = [str(item) for item in argv]
+    option = "--" + name
+    try:
+        return values[values.index(option) + 1]
+    except (ValueError, IndexError):
+        return None
+
+
+def _requested_queue_geometry(directory):
+    """The configured queues of a distributed phase, from its saved settings."""
+    try:
+        document = json.loads((directory / "effective-settings.json").read_text())
+        return document["remote_database_config"]["live_nvme"]["queue_geometry"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _save_phase_settings_evidence(controller, job, argv, directory, is_dist,
+                                  environment, api):
+    """Copy the engine's resolved settings beside this phase's client log."""
+    binary = Path(str(argv[0]))
+    binary_sha256 = api.digest(binary)
+    workload = matched_settings.paper_workload(argv)
+    config = getattr(controller, "config", None) or {}
+    fleet = config.get("fleet") or {}
+    instance_type = fleet.get("instance_type")
+    memory_limit_mib = fleet.get("client_memory_mib")
+    if memory_limit_mib is None:
+        memory_limit_mib = fleet.get("server_memory_mib")
+    if is_dist:
+        config_path = _argv_value(argv, "distributed-config")
+        if not config_path:
+            raise RuntimeError("distributed phase has no --distributed-config")
+        options = json.loads(Path(config_path).read_text())
+        root = options.get("path")
+        if not isinstance(root, str):
+            raise RuntimeError("prepared document has no coordinator path")
+        source = Path(root) / "coordinator" / "effective-settings.json"
+        document = matched_settings.distributed_phase_document(
+            source, environment=environment, workload=workload,
+            binary_sha256=binary_sha256, database=job.get("case_id"),
+            instance_type=instance_type, memory_limit_mib=memory_limit_mib,
+            binary=binary)
+    else:
+        database_dir = _argv_value(argv, "db-path") or _argv_value(argv, "reuse")
+        if not database_dir:
+            raise RuntimeError("native phase has no --db-path or --reuse")
+        document = matched_settings.native_phase_document(
+            database_dir, environment=environment, workload=workload,
+            binary_sha256=binary_sha256, database=job.get("case_id"),
+            instance_type=instance_type, memory_limit_mib=memory_limit_mib,
+            binary=binary)
+    return matched_settings.write_phase_evidence(
+        Path(directory) / "effective-settings.json", document)
+
+
 def _client_argv(binary, paper, phase, *, db_path, config_document=None,
                  digest_dir=None, mixed=None, measure_open=False):
     """One paper client invocation. `phase` is 'fill' or a workload dict."""
@@ -1483,6 +1530,8 @@ def _client_argv(binary, paper, phase, *, db_path, config_document=None,
                 "pause_between_phases_seconds", 0))]
     if config_document is not None:
         argv += ["--distributed-config", str(config_document)]
+    if paper.get("parameters_path") is not None:
+        argv += ["--parameters-path", str(paper["parameters_path"])]
     if phase == "fill":
         argv += ["--db-path", str(db_path), "--mixed-duration-secs", "0"]
     else:
@@ -1818,6 +1867,26 @@ def _read_delta(before, after):
             for index in before}
 
 
+def _between_phase_sample(controller, job, owner_count):
+    """This host's network counters and each owner's CPU and network counters."""
+    owners = []
+    for owner in range(owner_count):
+        try:
+            sample = controller.request(
+                owner, {"action": "owner_anon_sample", "case_id": job["case_id"]},
+                case=job["case_id"], timeout=30)
+            owners.append({"cpu_usage_nsec": sample.get("cpu_usage_nsec"),
+                           "fabric": sample.get("fabric")})
+        except Exception as exc:
+            owners.append({"error": repr(exc)[:256]})
+    coordinator = fabric_counters.sample()
+    if coordinator["missing"]:
+        # A warning only: the report prints what is missing as not measured.
+        print("WARNING: network counters not available: " + "; ".join(coordinator["missing"][:4]),
+              file=sys.stderr, flush=True)
+    return {"coordinator_fabric": coordinator, "owners": owners}
+
+
 def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
               db_label=None, owner_anon_samples=0, owner_count=0,
               diskstats_hosts=None, read_fraction=None, cache_off=False):
@@ -1840,6 +1909,8 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
         # controller a clear phase failure.
         fabrics_before = _fabrics_controllers()
     memory_before = _meminfo_kib(("MemFree", "MemAvailable"))
+    # Owner CPU and network counters are read only before and after a phase.
+    between_before = _between_phase_sample(controller, job, owner_count if is_dist else 0)
     clock = os.sysconf("SC_CLK_TCK") or 100
     started = time.monotonic()
     timed_out = False
@@ -1878,11 +1949,12 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
         # its own scope an OOM kill fails only this phase. systemd-run --scope
         # execs the client in place, so proc.pid is the client.
         scope = f"paperclient-{os.getpid()}-{time.monotonic_ns()}"
+        client_environment = api.environment(controller.config)
         proc = subprocess.Popen(["systemd-run", "--scope", "--quiet", "--collect",
                                  "--unit=" + scope, "--", *argv],
                                 stdout=log, stderr=subprocess.STDOUT,
                                 start_new_session=True,
-                                env=api.environment(controller.config))
+                                env=client_environment)
         marker_offset = 0
         marker_tail = ""
 
@@ -2122,6 +2194,7 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
             (directory / "owners-after.json").write_text(
                 json.dumps({"coordinator": coordinator, "owners": owners,
                             "owner_kernel_queues": owner_queues}))
+    between_after = _between_phase_sample(controller, job, owner_count if is_dist else 0)
     parsed = _parse_report(output)
     raw = _parse_raw(output)
     if raw is not None:
@@ -2133,11 +2206,7 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
             parsed["ops_per_second"] = raw["ops_per_second"]
         for key in ("keys", "keys_per_second", "calls_per_second",
                     "write_batch_size", "read_batch_size", "read_strategy",
-                    "leased_write_window", "leased_window_bound",
-                    "leased_window_frames_mean", "leased_window_frames_max",
-                    "leased_window_samples", *WRITE_STALL_RAW_KEYS,
-                    *READ_INLINE_FALLBACK_RAW_KEYS,
-                    *READ_INLINE_REAP_RAW_KEYS):
+                    *RAW_LINE_KEYS):
             if key in raw:
                 parsed[key] = raw[key]
         if "mean_latency_micros" in raw:
@@ -2179,6 +2248,20 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
     recovery = _RECOVERY_MS.search(output)
     if recovery:
         parsed["reopen_seconds"] = int(recovery.group(1)) / 1000.0
+    index_save = _INDEX_SAVE_MS.search(output)
+    if index_save:
+        parsed["phase_end_index_save_ms"] = int(index_save.group(1))
+        parsed["phase_end_index_save"] = "force_rebuild_control_region"
+    elif is_dist and clean:
+        parsed["phase_end_index_save"] = "clean_close"
+    try:
+        parsed["effective_settings"] = _save_phase_settings_evidence(
+            controller, job, argv, directory, is_dist, client_environment, api).name
+    except Exception as error:
+        parsed["effective_settings_error"] = type(error).__name__ + ": " + str(error)
+    if is_dist:
+        parsed["queue_geometry"] = matched_settings.queue_geometry_evidence(
+            output, _requested_queue_geometry(directory))
     # Publish one final snapshot if the client exited before the loop observed
     # its RAW-phase line; the start marker cannot be reconstructed after exit.
     if (phase_bracket and phase_snapshots_after is None
@@ -2307,6 +2390,9 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
         dmesg = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=10).stdout
         kernel_oom = _kernel_oom_lines(dmesg.splitlines())
     result = {"argv": argv, "exit_status": status, "clean_exit": clean,
+              "between_phase": {"before": between_before, "after": between_after},
+              "engine_io": _engine_io_deltas(phase_read_counters_before,
+                                             phase_read_counters_after),
               "elapsed_seconds": time.monotonic() - started,
               "cpu_seconds": cpu_seconds, "thread_cpu": thread_cpu,
               "client_cpu_seconds": cpu_at_measure,
@@ -2514,16 +2600,13 @@ def _workload_config_document(directory, base_document, options, workload, api,
     window = workload.get("leased_write_window")
     if window is not None and (type(window) is not int or window <= 0):
         raise api.SafetyError("leased_write_window must be a positive integer")
-    lanes = workload.get("read_lanes")
-    if lanes is not None and (type(lanes) is not int or lanes <= 0):
-        raise api.SafetyError("read_lanes must be a positive integer")
     poll = workload.get("live_poll_queues")
     if poll is not None and (type(poll) is not int or poll < 0 or poll > 4):
         raise api.SafetyError("live_poll_queues must be an integer from 0 to 4")
     polled_writes = workload.get("live_polled_writes")
     if polled_writes is not None and type(polled_writes) is not bool:
         raise api.SafetyError("live_polled_writes must be a boolean")
-    if (not cache_off and window is None and lanes is None and poll is None
+    if (not cache_off and window is None and poll is None
             and polled_writes is None):
         return base_document
     if options is None:
@@ -2531,7 +2614,7 @@ def _workload_config_document(directory, base_document, options, workload, api,
     document = dict(options)
     if cache_off:
         document["coordinator_read_cache_bytes"] = 0
-    if window is not None or lanes is not None or poll is not None or polled_writes is not None:
+    if window is not None or poll is not None or polled_writes is not None:
         remote = document.get("external_remote_config")
         if not isinstance(remote, dict) or not isinstance(remote.get("live_nvme"), dict):
             raise api.SafetyError(
@@ -2540,8 +2623,6 @@ def _workload_config_document(directory, base_document, options, workload, api,
         live = dict(remote["live_nvme"])
         if window is not None:
             live["leased_write_window"] = window
-        if lanes is not None:
-            remote["read_lanes"] = lanes
         if poll is not None or polled_writes is not None:
             geometry = dict(live.get("queue_geometry") or {})
             if poll is not None:
@@ -2557,7 +2638,7 @@ def _workload_config_document(directory, base_document, options, workload, api,
         name = "paper-config"
     if window is not None:
         name += "-window-" + workload["name"]
-    if lanes is not None or poll is not None or polled_writes is not None:
+    if poll is not None or polled_writes is not None:
         name += "-row-" + workload["name"]
     path = directory / (name + ".json")
     api.dump(path, document)
@@ -3006,22 +3087,14 @@ PARALLEL_REPORT_COLUMNS = (
     "leased_window_bound", "leased_window_frames_mean",
     "leased_window_frames_max", "leased_window_samples",
     "frame_packing",
-    "grant_hits", "grant_misses", "grant_evictions",
-    "write_inline_fallbacks", "write_inline_fallback_queue_nonempty",
-    "write_inline_fallback_actor_draining", "write_inline_fallback_lock_busy",
-    "write_inline_fallback_not_frontier",
+    "grant_misses", "grant_evictions",
     "lane_cpu_share", "lane_cpu_seconds", "submit_samples", "submit_ns",
-    "read_enters", "read_io_samples", "read_io_ns",
-    "read_io_inline_samples", "read_io_inline_ns", "copy_bytes_avoided",
+    "read_enters", "copy_bytes_avoided",
     "read_eio_retries", "read_eio_exhausted",
-    "lane_inflight_samples", "lane_inflight_requests_sum",
-    "lane_inflight_operations_sum",
     "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits",
     "leased_packed_page_overlap_wait_ns",
     "leased_write_ns", "leased_write_samples",
-    "read_inline_fallbacks", *READ_INLINE_FALLBACK_FIELDS,
-    "live_inline_reap_contentions", "live_inline_reap_handoffs",
     "softirq_net_rx", "softirq_block", "softirq_tasklet",
     "rdma_interrupts",
     "system_cpu_user_ns", "system_cpu_sys_ns", "system_cpu_softirq_ns")
@@ -3249,35 +3322,16 @@ def _paper_phase_rows(result, spec, job):
             "leased_window_frames_max": phase.get("leased_window_frames_max"),
             "leased_window_samples": phase.get("leased_window_samples"),
             "frame_packing": job.get("frame_packing", "off"),
-            "grant_hits": phase.get("grant_hits"),
             "grant_misses": phase.get("grant_misses"),
             "grant_evictions": phase.get("grant_evictions"),
-            "write_inline_fallbacks": phase.get("write_inline_fallbacks"),
-            "write_inline_fallback_queue_nonempty":
-                phase.get("write_inline_fallback_queue_nonempty"),
-            "write_inline_fallback_actor_draining":
-                phase.get("write_inline_fallback_actor_draining"),
-            "write_inline_fallback_lock_busy":
-                phase.get("write_inline_fallback_lock_busy"),
-            "write_inline_fallback_not_frontier":
-                phase.get("write_inline_fallback_not_frontier"),
             "lane_cpu_share": phase.get("lane_cpu_share"),
             "lane_cpu_seconds": phase.get("lane_cpu_seconds"),
             "submit_samples": phase.get("submit_samples"),
             "submit_ns": phase.get("submit_ns"),
             "read_enters": phase.get("read_enters"),
-            "read_io_samples": phase.get("read_io_samples"),
-            "read_io_ns": phase.get("read_io_ns"),
-            "read_io_inline_samples": phase.get("read_io_inline_samples"),
-            "read_io_inline_ns": phase.get("read_io_inline_ns"),
             "copy_bytes_avoided": phase.get("copy_bytes_avoided"),
             "read_eio_retries": phase.get("read_eio_retries"),
             "read_eio_exhausted": phase.get("read_eio_exhausted"),
-            "lane_inflight_samples": phase.get("lane_inflight_samples"),
-            "lane_inflight_requests_sum":
-                phase.get("lane_inflight_requests_sum"),
-            "lane_inflight_operations_sum":
-                phase.get("lane_inflight_operations_sum"),
             "leased_packed_page_deferrals":
                 phase.get("leased_packed_page_deferrals"),
             "leased_packed_page_deferral_ns":
@@ -3288,12 +3342,6 @@ def _paper_phase_rows(result, spec, job):
                 phase.get("leased_packed_page_overlap_wait_ns"),
             "leased_write_ns": phase.get("leased_write_ns"),
             "leased_write_samples": phase.get("leased_write_samples"),
-            "read_inline_fallbacks": phase.get("read_inline_fallbacks"),
-            **{field: phase.get(field) for field in READ_INLINE_FALLBACK_FIELDS},
-            "live_inline_reap_contentions":
-                phase.get("live_inline_reap_contentions"),
-            "live_inline_reap_handoffs":
-                phase.get("live_inline_reap_handoffs"),
             "softirq_net_rx": phase.get("softirq_net_rx"),
             "softirq_block": phase.get("softirq_block"),
             "softirq_tasklet": phase.get("softirq_tasklet"),
@@ -3435,17 +3483,15 @@ def report(root):
                 "or native data device) during the measured phase.",
                 "read_ahead_kb is the data-device queue read_ahead_kb reported by "
                 "every storage host at the measured phase (uniform across hosts).",
-                "frame_packing is the case's job-level frame layout: 'pack' "
-                "(exact-length frames) or 'off' (4096-byte block-rounded frames).",
+                "frame_packing is the case's job label. Distributed runs write "
+                "packed exact-length frames whatever it says; in evidence from "
+                "before 2026-12, 'off' could mean 4096-byte block-rounded frames.",
                 "ops_per_second is calls/s (RAW ops); keys_per_second is keys/s, "
                 "calls/s times the uniform batch size or the RAW keys count in a "
                 "mixed row; latency columns are per timed call.",
                 "leased_write_window, leased_window_bound and the frames-in-flight "
                 "mean/max/samples are the distributed client's per-owner leased "
                 "window occupancy during the row.",
-                "live_inline_reap_contentions and live_inline_reap_handoffs are the "
-                "engine's inline-flight leader contention and reap-handoff deltas "
-                "over the measured phase.",
                 "softirq_net_rx, softirq_block and softirq_tasklet are the summed "
                 "per-CPU /proc/softirqs deltas, and rdma_interrupts is the summed "
                 "RDMA/irdma vector delta from /proc/interrupts, both on the "

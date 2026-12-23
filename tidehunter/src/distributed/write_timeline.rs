@@ -45,7 +45,7 @@ pub enum WriteTimelineStage {
     LiveIoStarted,
     /// The CQE was observed. Leased groups can complete out of frame order.
     LiveIoCompleted,
-    /// Leased receipts release only after all prior frames complete.
+    /// Leased receipts release when the frame's own I/O completes.
     LiveReceiptsValidated,
     /// The request has been queued in the local reactor, not necessarily sent on the wire.
     TxQueued,
@@ -112,14 +112,6 @@ pub struct ControlTimelineEvent {
     pub success: Option<bool>,
 }
 
-/// Already-queued same-epoch append commands ahead of the first control barrier.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct ReadyAppendPrefix {
-    pub commands: usize,
-    pub batches: usize,
-    pub encoded_bytes: usize,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OwnerTimelineRecord {
     pub owner: u32,
@@ -131,31 +123,13 @@ pub struct OwnerTimelineRecord {
     pub control_queue_ns: Option<u64>,
     pub session_admission_wait_ns: Option<u64>,
     pub appender_queue_ns: Option<u64>,
-    pub flusher_queue_ns: Option<u64>,
-    pub append_barrier_wait_ns: Option<u64>,
-    pub append_wal_ns: Option<u64>,
-    /// A zero phase on a failed or retried append does not establish that the
-    /// corresponding phase was reached.
-    pub append_validation_ns: Option<u64>,
-    pub append_basic_validation_ns: Option<u64>,
-    pub append_conflict_lookup_ns: Option<u64>,
-    pub append_geometry_capacity_ns: Option<u64>,
-    pub append_metadata_reservation_ns: Option<u64>,
-    pub append_descriptor_preparation_ns: Option<u64>,
-    pub append_errors: u64,
-    pub append_retries: u64,
-    pub append_persist_ns: Option<u64>,
     pub wal_file_persist_ns: Option<u64>,
     pub handler_ns: Option<u64>,
     pub response_ready_ns: Option<u64>,
     pub namespace_persist_ns: Option<u64>,
     pub file_persist_calls: u64,
     pub namespace_persist_calls: u64,
-    pub appended_groups: u64,
-    pub batch_count: Option<usize>,
-    pub encoded_bytes: Option<usize>,
     pub persistence_capture: Option<super::storage::PersistenceCapture>,
-    pub ready_append_prefix: Option<ReadyAppendPrefix>,
 }
 /// A single live group. Versions include sampled calls only.
 #[derive(Debug, Serialize)]
@@ -173,6 +147,120 @@ pub struct LiveGroupTimeline {
     pub wal_file: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace_block_size: Option<u32>,
+}
+
+/// Fixed log-spaced completion-to-front-pass buckets: bucket 0 is below 1 us,
+/// buckets 1..=92 are successive 1.25x intervals ending at the final edge above
+/// 512 s, and bucket 93 is the overflow bucket. Off by default; the histogram
+/// is allocated only for armed diagnostic sessions.
+const TAIL_EDGE_COUNT: usize = 93;
+const TAIL_BUCKET_COUNT: usize = TAIL_EDGE_COUNT + 1;
+const LEASED_TAIL_EDGES: [u64; TAIL_EDGE_COUNT] = leased_tail_edges();
+
+const fn leased_tail_edges() -> [u64; TAIL_EDGE_COUNT] {
+    let mut edges = [0u64; TAIL_EDGE_COUNT];
+    edges[0] = 1_000;
+    let mut index = 1;
+    while index < TAIL_EDGE_COUNT {
+        let previous = edges[index - 1];
+        let step = previous / 4;
+        edges[index] = previous + if step == 0 { 1 } else { step };
+        index += 1;
+    }
+    edges
+}
+
+/// Armed-only distribution of released leased frames from their own completion
+/// to the contiguous front pass that popped their slot. `buckets` is fixed
+/// storage; quantiles use the bucket upper edge, clamped to the exact maximum.
+#[derive(Clone, Debug, Serialize)]
+pub struct LeasedTailHistogram {
+    pub count: u64,
+    pub sum_ns: u64,
+    pub max_ns: u64,
+    pub p50_ns: u64,
+    pub p99_ns: u64,
+    pub p999_ns: u64,
+    pub overtaken: u64,
+    pub pre_arm_frames_skipped: u64,
+    pub collected_before_front_pass: u64,
+    #[serde(skip)]
+    pub(crate) buckets: [u64; TAIL_BUCKET_COUNT],
+}
+
+impl Default for LeasedTailHistogram {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            sum_ns: 0,
+            max_ns: 0,
+            p50_ns: 0,
+            p99_ns: 0,
+            p999_ns: 0,
+            overtaken: 0,
+            pre_arm_frames_skipped: 0,
+            collected_before_front_pass: 0,
+            buckets: [0; TAIL_BUCKET_COUNT],
+        }
+    }
+}
+
+impl LeasedTailHistogram {
+    pub(crate) fn record(&mut self, elapsed_ns: u64) {
+        let index = if elapsed_ns < LEASED_TAIL_EDGES[0] {
+            0
+        } else {
+            LEASED_TAIL_EDGES.partition_point(|edge| *edge <= elapsed_ns)
+        };
+        if let Some(bucket) = self.buckets.get_mut(index) {
+            *bucket = bucket.saturating_add(1);
+        }
+        self.count = self.count.saturating_add(1);
+        self.sum_ns = self.sum_ns.saturating_add(elapsed_ns);
+        self.max_ns = self.max_ns.max(elapsed_ns);
+    }
+
+    pub(crate) fn add(&mut self, other: &Self) {
+        self.count = self.count.saturating_add(other.count);
+        self.sum_ns = self.sum_ns.saturating_add(other.sum_ns);
+        self.max_ns = self.max_ns.max(other.max_ns);
+        self.overtaken = self.overtaken.saturating_add(other.overtaken);
+        self.pre_arm_frames_skipped = self
+            .pre_arm_frames_skipped
+            .saturating_add(other.pre_arm_frames_skipped);
+        self.collected_before_front_pass = self
+            .collected_before_front_pass
+            .saturating_add(other.collected_before_front_pass);
+        for (into, from) in self.buckets.iter_mut().zip(&other.buckets) {
+            *into = into.saturating_add(*from);
+        }
+    }
+
+    pub(crate) fn finalize(&mut self) {
+        self.p50_ns = self.quantile_ns(50, 100);
+        self.p99_ns = self.quantile_ns(99, 100);
+        self.p999_ns = self.quantile_ns(999, 1_000);
+    }
+
+    fn quantile_ns(&self, numerator: u64, denominator: u64) -> u64 {
+        if self.count == 0 {
+            return 0;
+        }
+        let rank = self
+            .count
+            .saturating_mul(numerator)
+            .saturating_add(denominator - 1)
+            / denominator;
+        let mut cumulative = 0u64;
+        for (index, bucket) in self.buckets.iter().enumerate() {
+            cumulative = cumulative.saturating_add(*bucket);
+            if cumulative >= rank {
+                let upper = LEASED_TAIL_EDGES.get(index).copied().unwrap_or(self.max_ns);
+                return upper.min(self.max_ns);
+            }
+        }
+        self.max_ns
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -210,6 +298,8 @@ pub struct WriteTimelineExport {
     pub owner_records: Vec<OwnerTimelineRecord>,
     pub live_groups: Vec<LiveGroupTimeline>,
     pub dropped_live_groups: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leased_tail: Option<LeasedTailHistogram>,
     pub owner_dropped_records: u64,
     pub owner_incomplete_records: u64,
     pub owner_expected_connections: usize,
@@ -244,7 +334,6 @@ struct Session {
     generation: u64,
     origin: Instant,
     export: WriteTimelineExport,
-    operations: HashMap<[u8; 16], usize>,
     versions: HashMap<BatchVersion, usize>,
     live_memberships: usize,
 }
@@ -363,6 +452,7 @@ impl WriteTimeline {
                     owner_records: Vec::new(),
                     live_groups: Vec::new(),
                     dropped_live_groups: 0,
+                    leased_tail: None,
                     owner_dropped_records: 0,
                     owner_incomplete_records: 0,
                     owner_expected_connections: 0,
@@ -371,7 +461,6 @@ impl WriteTimeline {
                     blocking_spans: Vec::new(),
                     owner_diagnostics: Vec::new(),
                 },
-                operations: HashMap::new(),
                 versions: HashMap::new(),
                 live_memberships: 0,
             });
@@ -573,16 +662,6 @@ impl WriteTimeline {
             index,
         })
     }
-    pub fn operation(&self, sample: WriteTimelineSample, operation: [u8; 16]) {
-        let mut guard = self.session.lock();
-        if let Some(s) = guard.as_mut()
-            && s.generation == sample.generation
-            && let Some(record) = s.export.records.get_mut(sample.index)
-        {
-            record.operation = Some(operation);
-            s.operations.insert(operation, sample.index);
-        }
-    }
     pub(crate) fn control_event(
         &self,
         stage: &'static str,
@@ -612,16 +691,20 @@ impl WriteTimeline {
         }
     }
 
-    pub fn batch(&self, operation: [u8; 16], version: BatchVersion) {
+    /// Links `sample` to the batch that carries its write: its header id and
+    /// version.
+    pub fn batch(&self, sample: WriteTimelineSample, operation: [u8; 16], version: BatchVersion) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
         let mut guard = self.session.lock();
         if let Some(s) = guard.as_mut()
-            && let Some(&index) = s.operations.get(&operation)
+            && s.generation == sample.generation
+            && let Some(record) = s.export.records.get_mut(sample.index)
         {
-            s.export.records[index].batch = Some(version);
-            s.versions.insert(version, index);
+            record.operation = Some(operation);
+            record.batch = Some(version);
+            s.versions.insert(version, sample.index);
         }
     }
     pub fn event(&self, sample: WriteTimelineSample, stage: WriteTimelineStage) {

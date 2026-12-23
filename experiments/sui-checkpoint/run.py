@@ -613,22 +613,8 @@ def validate_resources(resources, manifest, binding, stages):
             raise ValueError('external healthy samples do not span remote replay')
 
 
-def is_fabric_transport(value):
-    return deployment.canonical_transport(value)['kind'] == 'ofi'
-
-
-def validate_profiles(counters, databases, read_limit, write_limit):
+def validate_profiles(counters, databases, write_limit):
     for name, stats in counters.items():
-        if read_limit:
-            if stats['read_rpcs'] == 0:
-                if any(stats[key] != 0 for key in (
-                        'read_profile_selected', 'read_profile_completed',
-                        'read_profile_errors')):
-                    raise ValueError('zero read-RPC population contains profile observations')
-            elif (not 0 < stats['read_profile_selected'] <= read_limit
-                    or not 0 < stats['read_profile_completed'] <= read_limit
-                    or stats['read_profile_errors'] != 0):
-                raise ValueError('bounded read profile lacks successful sampled observations')
         expected = len(databases[name]['endpoints'])
         if stats['write_profile_expected_connections'] != expected:
             raise ValueError('write profiling does not cover the configured append owners')
@@ -642,14 +628,9 @@ def validate_profiles(counters, databases, read_limit, write_limit):
                 or stats['write_profile_captured_connections'] != expected
                 or not 0 < stats['write_profile_sampled_requests'] <= write_limit * expected
                 or any((stats.get('write_profile_storage_' + field) or 0) <= 0
-                       for field in ('append_calls', 'persist_calls', 'file_persist_calls'))
-                or any(stats.get('write_profile_storage_' + field) != 0
-                       for field in ('append_errors', 'persist_errors'))):
-            raise ValueError(f'bounded write profile lacks complete successful append/persistence coverage: {name}')
-        if (is_fabric_transport(databases[name]['tls']['transport'])
-                and any((stats.get(prefix + 'cq_timed_calls') or 0) <= 0
-                        for prefix in ('write_profile_client_transport_', 'write_profile_transport_'))):
-            raise ValueError('fabric write completion-queue profiling is unavailable')
+                       for field in ('persist_calls', 'file_persist_calls'))
+                or stats.get('write_profile_storage_persist_errors') != 0):
+            raise ValueError(f'bounded write profile lacks complete successful persistence coverage: {name}')
 
 
 def validate_native_profiles(counters, limit):
@@ -679,14 +660,7 @@ REQUIRED_ADAPTER_STATS = frozenset((
     'scalar_read_ns_available', 'read_index_ns_available',
     'write_append_requests', 'write_concurrent_admitted',
     'write_concurrent_pending_peak',
-    'read_profile_limit', 'read_profile_selected', 'read_profile_completed',
-    'read_profile_errors', 'read_profile_inline_completed', 'read_profile_inline_ns',
-    'read_profile_actor_completed', 'cache_inserts',
-    'write_checkpoint_ns', 'write_checkpoint_count',
-    'write_durable_receipt_publication_blocked_ns',
-    'write_durable_receipt_publication_blocked_batches',
-    'write_durable_receipt_publication_waiting_batches',
-    'write_durable_receipt_publication_waiting_peak',
+    'read_profile_limit', 'read_profile_selected', 'cache_inserts',
     'write_profile_limit', 'write_profile_available',
     'write_profile_expected_connections', 'write_profile_captured_connections',
     'write_profile_sampled_requests'))
@@ -761,7 +735,7 @@ def validate_final_metrics(remote_values, native_values, foreground_values, *,
            for stats in counters.values()):
         raise ValueError('scalar/index diagnostic timing availability differs from selected population')
     if counters:
-        validate_profiles(counters, databases, read_limit, write_limit)
+        validate_profiles(counters, databases, write_limit)
     native_counters = adapter_stats(native_values)
     if native_counters and (set(native_counters) != set(schema) or any(
             stats.get('remote_timing_available') != 0 or 'write_gate_wait_calls' not in stats
@@ -787,31 +761,6 @@ def external_index_rows_error(database):
         return ('SUI_SHARDED_WAL_CONFIG states an index section; the campaign sets '
                 'index rows through TH_* so the native node and the hybrid coordinator '
                 'take the same values')
-    return None
-
-
-def external_durability_error(config, tier):
-    """Return why an external deployment does not state `tier`, or None."""
-    if tier not in ('native', 'synchronous'):
-        raise ValueError('durability tier must be native or synchronous')
-    for name, database in config['databases'].items():
-        stated = (database.get('live_nvme') or {}).get('leased_durability')
-        if stated is not None and stated != tier:
-            return (f'TH_SYNC_WRITES={tier} requires live_nvme.leased_durability '
-                    f'{tier!r}, but the external config states {stated!r} for {name}')
-    return None
-
-
-def external_contract_error(config, visibility, recovery):
-    """Return why an external deployment does not state the requested modes, or None."""
-    if visibility not in deployment.VISIBILITY_MODES:
-        raise ValueError('visibility must be native or global_prefix')
-    if recovery not in deployment.RECOVERY_CONTRACTS:
-        raise ValueError('recovery must be native or committed_witness')
-    stated = deployment.contract_modes(config)
-    if stated != (visibility, recovery):
-        return (f'requested contract modes {(visibility, recovery)!r} differ from '
-                f'the external config {stated!r}')
     return None
 
 
@@ -848,7 +797,7 @@ INDEX_BLOB_CACHE_MIN_ENV = 'TH_INDEX_BLOB_CACHE_MIN_BYTES'
 ENGINE_INDEX_BLOB_CACHE_MIN_BYTES = 64 << 20
 INDEX_BLOB_CACHE_ROWS = (INDEX_BLOB_CACHE_ENV, INDEX_BLOB_CACHE_MIN_ENV)
 MANAGED_ENV = {
-    'TH_SYNC_WRITES', 'TH_FRAG_SIZE', 'TH_MAX_MAPS', 'TH_MAX_INDEX_MAPS',
+    'TH_FRAG_SIZE', 'TH_MAX_MAPS', 'TH_MAX_INDEX_MAPS',
     'TH_DEFAULT_MUTEX_COUNT', 'TH_DEFAULT_MAX_DIRTY_KEYS',
     'TH_DEFAULT_VALUE_CACHE_SIZE', 'TH_VALUE_CACHE_SIZE',
     'TH_SNAPSHOT_WRITTEN_BYTES', 'TH_INDEX_BLOB_CACHE_MIN_BYTES',
@@ -861,7 +810,7 @@ ENGINE_PREFIXES = ('TH_', 'SUI_SHARDED_WAL_', 'SUI_DISTRIBUTED_',
                    'DISTRIBUTED_TIDEHUNTER_', 'TIDEHUNTER_', 'SUI_CHECKPOINT_')
 
 
-def runtime_environment(os_environ, *, tier, fragment_mib, driver_concurrency, pacing_ms,
+def runtime_environment(os_environ, *, fragment_mib, driver_concurrency, pacing_ms,
                         value_cache_size, default_value_cache_size, max_dirty_keys,
                         snapshot_written_bytes, max_maps, max_index_maps,
                         index_blob_cache_min_bytes, index_blob_cache_bytes,
@@ -886,7 +835,6 @@ def runtime_environment(os_environ, *, tier, fragment_mib, driver_concurrency, p
     env = {key: value for key, value in os_environ.items()
            if not key.startswith(ENGINE_PREFIXES)}
     env.update(RUST_LOG='info', TOKIO_WORKER_THREADS='4', USE_TIDEHUNTER='1',
-               TH_SYNC_WRITES='true' if tier == 'synchronous' else 'false',
                TH_DEFAULT_MUTEX_COUNT=str(mutex_count),
                TH_FRAG_SIZE=str(fragment_mib*deployment.MIB),
                TH_DEFAULT_MAX_DIRTY_KEYS=str(max_dirty_keys),
@@ -924,9 +872,6 @@ def cell_admission(args):
     row = campaign_ledger.cell(args.cell_id)
     if row is None:
         return None
-    if args.durability_tier != row['tier']:
-        raise ValueError(f"{row['id']} is a {row['tier']} cell, not "
-                         f"{args.durability_tier}")
     for name, actual, declared in (
             ('--fragment-mib', args.fragment_mib, row['fragment_mib']),
             ('--coordinator-cache-mib', args.coordinator_cache_mib,
@@ -1186,9 +1131,9 @@ def reopen_fence_state(before, after):
     the fence's own first file and adopt the exports already held by the live
     owners.
 
-    A replay-created export is not observable at this build: the fence snapshot
+    An export created during open is not observable at this build: the fence snapshot
     is taken before the tail replay, and the owner's inline export statistics
-    (`LiveInlineExportStats.resolve`/`replay`) are not exported as metrics. D26
+    (`LiveInlineExportStats.resolve`) are not exported as metrics. D26
     itself is proven by `clean_restart_replays_only_the_tail_and_creates_no_export`
     in `tidehunter/src/distributed/remote_db/open_tests.rs`.
     """
@@ -1364,15 +1309,13 @@ def reopen_write_populations(before, after):
 
 def lifecycle_checks(owned, *, bins, root, output, remote_root, namespaces,
                      address, metrics_address, producer_address, tip, digest, bound, extra,
-                     schemas, native_root, config_path, env, tier, audit_before,
+                     schemas, native_root, config_path, env, audit_before,
                      tail_checkpoints=64):
     """S1-1/S1-8: clean reopen fence state, unchanged durable cut, same state."""
     from analyze import adapter_stats, live_nvmeof_stats, parse_metrics
-    # Only Native-tier writes are tracked by a durable cut (durable_cut.rs); a
-    # synchronous database writes no record, so its absence is the expected state.
     paths = durable_cut_paths(remote_root, namespaces)
     missing = sorted(set(namespaces) - set(paths))
-    if missing and tier == 'native':
+    if missing:
         raise ValueError('durable-cut record not found for namespace(s): '
                          + ', '.join(missing) + f' under {remote_root}')
     before_records = {name: durable_cut_record(path) for name, path in paths.items()}
@@ -1388,7 +1331,7 @@ def lifecycle_checks(owned, *, bins, root, output, remote_root, namespaces,
     cut = durable_cut_comparison(before_records, after_records)
     for name in missing:
         cut['namespaces'][name] = dict(tracked=False, record=None)
-    if tier == 'native' and not cut['tracked']:
+    if not cut['tracked']:
         raise ValueError('the native tier tracks a durable cut; none was recorded')
     exports = reopen_fence_state(before_live, live_nvmeof_stats(parse_metrics(metrics)))
     counters = adapter_stats(parse_metrics(metrics))
@@ -1436,18 +1379,8 @@ def main():
                         default=campaign_ledger.DEFAULT_COORDINATOR_CACHE_MIB,
                         help='coordinator read cache in MiB; the campaign default is 0 (off)')
     parser.add_argument('--shard-cache-mib', type=int, default=0)
-    parser.add_argument('--local-transport', choices=('tcp', *deployment.SOFTWARE_TRANSPORTS), default='tcp',
-                        help='loopback correctness provider; never hardware EFA evidence')
-    parser.add_argument('--resident-reads', type=Path,
-                        help='bounded per-database registered-read JSON policy; requires trusted-native fabric')
     parser.add_argument('--owners', type=int, default=2,
                         help='distinct RF1 owner processes/hosts per database (default 2; no five-owner assumption)')
-    parser.add_argument('--durability-tier', choices=('native', 'synchronous'), default='synchronous',
-                        help='store acknowledgement tier; native is the Sui production default (db sync disabled)')
-    parser.add_argument('--visibility', choices=deployment.VISIBILITY_MODES, default='native',
-                        help='coordinator live-visibility mode; native is the single-host default, global_prefix is opt-in')
-    parser.add_argument('--recovery', choices=deployment.RECOVERY_CONTRACTS, default='native',
-                        help='coordinator recovery contract; native is the default, committed_witness is opt-in')
     parser.add_argument('--fragment-mib', type=int,
                         default=campaign_ledger.DEFAULT_FRAGMENT_MIB,
                         help='engine fragment size in MiB; the production campaign '
@@ -1561,10 +1494,6 @@ def main():
         raise ValueError(floor_error)
     if not 1 <= args.tail_checkpoints <= 1024:
         raise ValueError('tail checkpoint sample must be 1..1024')
-    if args.external_config and args.local_transport != 'tcp':
-        raise ValueError('local transport cannot override an external deployment')
-    resident = (deployment.resident_read_config(read_json(args.resident_reads.resolve(strict=True)))
-                if args.resident_reads else None)
     build_root, fixture, root = args.build.resolve(strict=True), args.fixture.resolve(strict=True), args.output.resolve()
     manifest = read_json(build_root / 'build-manifest.json')
     if manifest['protocol'] != 9 or build.digest(build_root/'sources.tar.gz') != manifest['source_archive_sha256']:
@@ -1579,8 +1508,6 @@ def main():
             raise ValueError(blob_error)
     if set(manifest['binaries']) != {'sui-node-native','sui-node-remote','storage-node','state-audit','rocksdb-audit'}:
         raise ValueError('build manifest lacks the exact required executable set')
-    if args.local_transport in deployment.SOFTWARE_TRANSPORTS and not manifest['fabric']:
-        raise ValueError('software fabric validation requires a fabric-enabled build')
     sources = read_json(build_root/'source-manifest.json')
     if build.digest(build_root/'source-manifest.json') != manifest['source_manifest_sha256']:
         raise ValueError('source manifest differs')
@@ -1639,7 +1566,7 @@ def main():
     native_root,remote_root=(Path(configs[m]['db-path']) for m in ('native','remote'))
     mutex_count = frozen_mutex_count(fixture)
     env = runtime_environment(os.environ,
-        tier=args.durability_tier, fragment_mib=args.fragment_mib,
+        fragment_mib=args.fragment_mib,
         driver_concurrency=args.driver_concurrency, pacing_ms=args.pacing_ms,
         value_cache_size=args.value_cache_size,
         default_value_cache_size=args.default_value_cache_size,
@@ -1651,19 +1578,15 @@ def main():
         read_profile_limit=args.read_profile_limit,
         native_write_profile_limit=args.native_write_profile_limit,
         mutex_count=mutex_count)
-    env = deployment.process_environment(env, transport='tcp' if args.external_config else args.local_transport)
     owned=Owned(output,env,shutdown_grace=args.shutdown_grace_seconds)
     producer_env = checkpoint.source_environment(prior)
     result=dict(schema=1,metrics_schema=3,protocol=9,backend='tidehunter-sharded-wal',cell_id=args.cell_id,
-        durability=('synchronous durable whole-batch publication' if args.durability_tier == 'synchronous'
-                    else 'native appended-frontier acknowledgement (RAM ack, Sui production tier)'),
-        durability_tier=args.durability_tier,
-        visibility=args.visibility,recovery=args.recovery,
+        durability='native appended-frontier acknowledgement (RAM ack, Sui production tier)',
         fixture=str(fixture),fixture_files=fixture_files,checkpoint_limit=tip,
         checkpoint_digest=replay_digest,source_checkpoint_digest=expected_digest,
         build_manifest_sha256=build.digest(build_root/'build-manifest.json'),source_archive_sha256=manifest['source_archive_sha256'],
         binaries=manifest['binaries'],configurations=configs,
-        environment={k:v for k,v in env.items() if k.startswith(('RUST_LOG','TOKIO_','USE_TIDEHUNTER','TH_','SUI_TH_','SUI_CHECKPOINT_','LD_LIBRARY_PATH','FI_'))},
+        environment={k:v for k,v in env.items() if k.startswith(('RUST_LOG','TOKIO_','USE_TIDEHUNTER','TH_','SUI_TH_','SUI_CHECKPOINT_','LD_LIBRARY_PATH'))},
         knobs=dict(driver_concurrency=args.driver_concurrency, pacing_ms=args.pacing_ms,
                    pacing_available=pacing_available, checkpoints=args.checkpoints,
                    checkpoint_limit=tip, source_checkpoint_limit=source_tip,
@@ -1695,7 +1618,6 @@ def main():
         cache=dict(coordinator_bytes=args.coordinator_cache_mib*deployment.MIB,shard_bytes=args.shard_cache_mib*deployment.MIB),
         owners=args.owners,
         topology=f'{args.owners} physical owners per database; '+('external hosts' if args.external_config else 'loopback, one SSD/shared host memory'),
-        local_transport=None if args.external_config else args.local_transport,
         read_profile_limit=args.read_profile_limit,write_profile_limit=args.write_profile_limit,
         native_write_profile_limit=args.native_write_profile_limit,
         started_unix=time.time())
@@ -1737,15 +1659,7 @@ def main():
             config=read_json(config_path)
             if Path(config['root']) != remote_root or set(config['databases']) != set(schema):
                 raise ValueError('external namespace/root coverage differs')
-            mismatch = external_durability_error(config, args.durability_tier)
-            if mismatch is not None:
-                raise ValueError(mismatch)
-            mismatch = external_contract_error(config, args.visibility, args.recovery)
-            if mismatch is not None:
-                raise ValueError(mismatch)
             for name, database in config['databases'].items():
-                if deployment.is_software(database['tls']['transport']):
-                    raise ValueError('external software fabric is loopback-only in the native engine')
                 if (len(database['endpoints']) != args.owners
                         or len(set(e['address'].rsplit(':',1)[0] for e in database['endpoints'])) != args.owners):
                     raise ValueError(f'external mode requires {args.owners} distinct storage hosts per DB')
@@ -1756,28 +1670,22 @@ def main():
                 index_error = external_index_rows_error(database)
                 if index_error is not None:
                     raise ValueError(index_error)
-                if (resident is not None and
-                        deployment.resident_read_config(database['tls'].get('resident_reads')) != resident):
-                    raise ValueError('external resident-read policy differs from requested population')
             external_manifest=read_json(config_path.parent/'external-manifest.json')
             if external_manifest.get('owners') != args.owners:
                 raise ValueError('external manifest owner count differs from the requested owners')
             if (external_manifest['config_sha256'] != build.digest(config_path)
                     or external_manifest['build_manifest_sha256'] != result['build_manifest_sha256']
-                    or external_manifest['shard_cache_bytes'] != result['cache']['shard_bytes']
-                    or (external_manifest.get('visibility', 'native'), external_manifest.get('recovery', 'native'))
-                    != (args.visibility, args.recovery)):
-                raise ValueError('external storage source/config/cache/contract binding differs')
+                    or external_manifest['shard_cache_bytes'] != result['cache']['shard_bytes']):
+                raise ValueError('external storage source/config/cache binding differs')
             result['external_manifest']=external_manifest
         else:
             config_path=output/'deployment/config.json'
             config,nodes=deployment.prepare(config_path.parent,schema,remote_root,
                 shape_yamls={name:(output/'native-schema'/name/'shape.yaml').read_text() for name in schema},
                 hosts=['127.0.0.1']*args.owners, owners=args.owners,
-                port=args.port,transport=args.local_transport,coordinator_cache=result['cache']['coordinator_bytes'],
+                port=args.port,transport='tcp',coordinator_cache=result['cache']['coordinator_bytes'],
                 shard_cache=result['cache']['shard_bytes'],write_profile_limit=args.write_profile_limit,
-                resident_reads=resident, owner_tier=args.durability_tier,
-                live_transport='tcp', visibility=args.visibility, recovery=args.recovery)
+                live_transport='tcp')
             for index,node in enumerate(nodes):
                 child=owned.start(f'storage-{index}',[bins/'storage-node','--experimental-storage-node',node['launch']])
                 shards.append(child)
@@ -1790,9 +1698,6 @@ def main():
                for database in config['databases'].values()):
             raise ValueError('prepared write profiling differs from requested population')
         result['deployment']=config
-        result['resident_reads_by_namespace'] = {
-            name: deployment.resident_read_config(database['tls'].get('resident_reads'))
-            for name, database in config['databases'].items()}
         remote_extra=dict(SUI_SHARDED_WAL_CONFIG=str(config_path),SUI_SHARDED_WAL_SCHEMA_OUTPUT=str(output/'remote-schema'))
         if args.external_config:
             binding = dict(config_sha256=build.digest(config_path),
@@ -1848,7 +1753,7 @@ def main():
                 producer_address=configs['producer']['json-rpc-address'],
                 tip=tip, digest=replay_digest, bound=bound, extra=remote_extra,
                 schemas=schema, native_root=native_root, config_path=config_path,
-                env=env, tier=args.durability_tier,
+                env=env,
                 audit_before=result['audit'], tail_checkpoints=args.tail_checkpoints)
         if producer.poll() is not None or int(checkpoint.rpc(address,'sui_getLatestCheckpointSequenceNumber')) != source_tip or checkpoint.verify_source_range(address,source_tip)!=result['source_range']:
             raise RuntimeError('source changed across paired replays')

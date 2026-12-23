@@ -60,6 +60,26 @@ fn spec() -> BackendResult<OpenSpec> {
     })
 }
 
+#[test]
+fn the_leased_arm_refuses_a_durable_trace_by_name() -> BackendResult<()> {
+    let temp = scratch("durable-leased")?;
+    let mut spec = spec()?;
+    spec.durable = true;
+    spec.filters.clear();
+    let mut owner = None;
+    let error = super::arm::Arm::new(super::arm::Kind::Leased, temp.path().join("db"))
+        .open(&spec, true, &mut owner, None)
+        .expect_err("the distributed arm has no synchronous durability");
+    assert!(
+        error
+            .to_string()
+            .contains("synchronous durability was removed"),
+        "{error}"
+    );
+    assert!(owner.is_none(), "no owner starts for a refused trace");
+    Ok(())
+}
+
 /// Records operations with the results the model predicts for native.
 struct Synth {
     w: StreamWriter,

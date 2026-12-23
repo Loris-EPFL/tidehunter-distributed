@@ -20,26 +20,12 @@ const COUNTERS: &[&str] = &[
     "cq_samples",
     "control_ns",
     "control_samples",
-    "validation_ns",
-    "validation_samples",
-    "publication_ns",
-    "publication_samples",
     "namespace_setup_ns",
     "namespace_setup_samples",
-    "read_io_ns",
-    "read_io_samples",
-    "read_io_inline_ns",
-    "read_io_inline_samples",
-    "lane_inflight_samples",
-    "lane_inflight_request_sum",
-    "lane_inflight_op_sum",
-    "delivery_ns",
-    "delivery_samples",
     "controller_connect_ns",
     "controller_connect_samples",
     "controller_disconnect_ns",
     "controller_disconnect_samples",
-    "grant_hits",
     "grant_misses",
     "grant_evictions",
     "copy_bytes_avoided",
@@ -52,17 +38,8 @@ const COUNTERS: &[&str] = &[
     "leased_worker_wait_polls",
     "leased_worker_spin_hits",
     "leased_worker_spin_skips",
-    "leased_flushes",
-    "leased_flush_ns",
-    "leased_flush_samples",
-    "leased_flush_covered_frames",
-    "leased_flush_bytes",
     "leased_page_bytes",
     "leased_pages",
-    "leased_copy_lane_jobs",
-    "leased_copy_inline",
-    "read_lane_pin_failures",
-    "lane_poll_unsupported_grants",
     "leased_bytes",
     "leased_skip_markers",
     "extents_leased",
@@ -73,7 +50,6 @@ const COUNTERS: &[&str] = &[
     "adoption_settle_ns",
     "adoption_settle_samples",
     "adoption_history_full_settles",
-    "fua_writes",
     "leased_write_ns",
     "leased_write_samples",
     // The five stages of one sampled leased put: caller admission, frame
@@ -93,7 +69,6 @@ const COUNTERS: &[&str] = &[
     "extent_switch_ns",
     "extent_switch_samples",
     "lease_reserve_ns",
-    "lease_namespace_sync_ns",
     "lease_publish_ns",
     "lease_profile_samples",
     "adopt_owner_ns",
@@ -113,12 +88,7 @@ const COUNTERS: &[&str] = &[
 
 /// Lifetime maxima kept across lanes. A gauge peak is not additive and a delta of it is
 /// meaningless, so both window boundaries are recorded and never subtracted.
-const PEAKS: &[&str] = &[
-    "lane_inflight_request_max",
-    "lane_inflight_op_max",
-    "max_leased_in_flight",
-    "max_leased_flush_covered_frames",
-];
+const PEAKS: &[&str] = &["max_leased_in_flight"];
 
 fn counts(stats: Option<LiveNvmeStats>) -> Result<Value, String> {
     let stats = stats.ok_or("live NVMe counter snapshot unavailable")?;

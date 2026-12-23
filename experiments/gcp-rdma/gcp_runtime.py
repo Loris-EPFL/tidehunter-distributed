@@ -1,6 +1,5 @@
 """GCP runtime identities and immutable, source-bound guest mailbox."""
 import asyncio
-import copy
 import base64
 import hashlib
 import ipaddress
@@ -799,25 +798,6 @@ def monitoring_access(config, proofs=()):
             'hosts': [{'name': h['name'], 'address': h['internal_ip']} for h in config['platform']['runtime']['fleet']]}
 
 
-def prepare_transport(config, preparation):
-    """Bind generic verbs to each admitted host, not its management NIC."""
-    result = copy.deepcopy(preparation)
-    transport = result['transport']
-    if transport.get('fabric', {}).get('backend') == 'verbs':
-        fleet = config['fleet']
-        transport['fabric']['source_address'] = fleet['coordinator']['rdma_address']
-        result['owner_transports'] = []
-        selected_hosts = fleet['nodes']
-        if 'addresses' in result:
-            hosts = {host['address']: host for host in fleet['nodes']}
-            selected_hosts = [hosts[endpoint.rsplit(':', 1)[0]] for endpoint in result['addresses']]
-        for host in selected_hosts:
-            owner = copy.deepcopy(transport)
-            owner['fabric']['source_address'] = host['rdma_address']
-            result['owner_transports'].append(owner)
-    return result
-
-
 # The PCI sysfs ABI names each entry `<irq>` under msi_irqs and keeps the MSI
 # type (`msi`/`msix`) as the content, so the file name is the IRQ number.
 # irdma action names differ by kernel generation: bare `CEQ`/`AEQCEQ` (5.15),
@@ -880,6 +860,81 @@ def pin_irdma_irqs(device, cpus, *, sysfs=Path('/sys'), proc=Path('/proc')):
     return mapping
 
 
+NVME_MULTIPATH = Path('/sys/module/nvme_core/parameters/multipath')
+NVME_CONTROLLERS = Path('/sys/class/nvme')
+ENGINE_NQN_PREFIX = 'nqn.2026-01.local.tidehunter:'
+# What would connect a WAL subsystem beside the engine. A second controller of one
+# subsystem can replay writes without an error under native multipath.
+AUTOCONNECT_UNITS = ('nvmf-autoconnect.service', 'nvmefc-boot-connections.service',
+                     'stafd.service', 'stacd.service')
+AUTOCONNECT_RULE = '70-nvmf-autoconnect.rules'
+# In udev's order of precedence.
+UDEV_RULE_DIRS = (Path('/etc/udev/rules.d'), Path('/run/udev/rules.d'),
+                  Path('/usr/lib/udev/rules.d'), Path('/lib/udev/rules.d'))
+
+
+def nvme_multipath():
+    """'Y' or 'N', or None on a kernel without native NVMe multipath."""
+    try:
+        return NVME_MULTIPATH.read_text().strip()
+    except FileNotFoundError:
+        return None
+
+
+def block_autoconnect():
+    """Mask the automatic NVMe-oF connectors and prove it; what each one was."""
+    import subprocess
+
+    def state(unit):
+        shown = subprocess.run(['systemctl', 'show', unit, '--property=LoadState,ActiveState'],
+                               capture_output=True, text=True, timeout=10, check=True)
+        return dict(line.split('=', 1) for line in shown.stdout.splitlines() if '=' in line)
+
+    def rule():
+        return next((path for path in (root / AUTOCONNECT_RULE for root in UDEV_RULE_DIRS)
+                     if path.is_symlink() or path.exists()), None)
+
+    def rule_runs():
+        path = rule()
+        return path is not None and os.path.realpath(path) != os.devnull
+
+    found = {}
+    for unit in AUTOCONNECT_UNITS:
+        if state(unit).get('LoadState') == 'not-found':
+            found[unit] = 'absent'
+            continue
+        subprocess.run(['systemctl', 'mask', '--now', unit], check=True, timeout=60)
+        after = state(unit)
+        if after.get('LoadState') != 'masked' or after.get('ActiveState') == 'active':
+            raise RuntimeSafetyError(f'automatic NVMe-oF connector {unit} still runs: {after}')
+        found[unit] = 'masked'
+    found[AUTOCONNECT_RULE] = 'absent' if rule() is None else 'masked'
+    if rule_runs():
+        override = UDEV_RULE_DIRS[0] / AUTOCONNECT_RULE
+        override.parent.mkdir(parents=True, exist_ok=True)
+        override.unlink(missing_ok=True)
+        override.symlink_to(os.devnull)
+        subprocess.run(['udevadm', 'control', '--reload'], check=True, timeout=30)
+        if rule_runs():
+            raise RuntimeSafetyError('udev rule ' + str(rule()) + ' still connects controllers')
+    return found
+
+
+def require_no_engine_controller():
+    """Refuse a controller of an engine subsystem before any engine runs here."""
+    found = []
+    for controller in sorted(NVME_CONTROLLERS.glob('nvme*')):
+        try:
+            nqn = (controller / 'subsysnqn').read_text().strip()
+        except FileNotFoundError:
+            continue
+        if nqn.startswith(ENGINE_NQN_PREFIX):
+            found.append(controller.name + ' ' + nqn)
+    if found:
+        raise RuntimeSafetyError('controllers of engine subsystems exist before the run: '
+                                 + ', '.join(found))
+
+
 def pin_admitted_irqs(links, interface):
     """Pin the admitted RDMA device of `interface`; return the evidence record."""
     pattern = re.compile(r'\blink\s+([^/\s]+)/\d+\s+state\s+ACTIVE\b[^\n]*\bnetdev\s+'
@@ -901,13 +956,13 @@ def admit_fabrics(config, index, clients, root):
     nvme_live = (live_mode(config['spec'])
                  and (nvme_requested or nvme_tcp_requested))
     valkey_requested = 'valkey_rdma' in backends
-    requested = nvme_requested or valkey_requested or bool(
-        backends & {'tidehunter_verbs', 'tidehunter_verbs_native'})
+    requested = nvme_requested or valkey_requested
     irq_affinity = config['spec'].get('irq_affinity', False)
     if not isinstance(irq_affinity, bool):
         raise RuntimeSafetyError('irq_affinity must be a boolean')
     evidence = {'provider': 'gcp', 'nvme_rdma_requested': nvme_requested,
                 'nvme_tcp_requested': nvme_tcp_requested,
+                'nvme_core_multipath': nvme_multipath(),
                 'valkey_rdma_requested': valkey_requested, 'rdma_requested': requested}
     if nvme_requested or nvme_tcp_requested:
         if not shutil.which('nvme'):
@@ -929,6 +984,10 @@ def admit_fabrics(config, index, clients, root):
             raise RuntimeSafetyError('NVMe target requires configfs at /sys/kernel/config')
         if not Path('/sys/kernel/config/nvmet').is_dir() or not Path('/dev/nvme-fabrics').is_char_device():
             raise RuntimeSafetyError('NVMe-oF target configfs or initiator device is unavailable')
+        if index == -1:
+            # The coordinator, before any engine runs on it.
+            evidence['autoconnect'] = block_autoconnect()
+            require_no_engine_controller()
     if requested:
         if valkey_requested or nvme_requested:
             subprocess.run(['modprobe', 'rdma_cm'], check=True, timeout=30)
@@ -980,6 +1039,24 @@ def bootstrap_controller(controller):
         controller.root / 'observability/access.json', monitoring_access(controller.config, proofs)), retain_receipt=False)
 
 
+def rdma_device_limits(raw):
+    """`max_mr` and `max_qp` of each device in `ibv_devinfo -v` output.
+
+    The engine reads the same fields and an RDMA owner does not start without them.
+    """
+    devices, name = {}, None
+    for line in raw.splitlines():
+        key, _, value = line.strip().partition(':')
+        if key == 'hca_id':
+            name = value.strip()
+            devices[name] = {}
+        elif name is not None and key in ('max_mr', 'max_qp'):
+            devices[name][key] = int(value.strip(), 0)
+    if not devices or any(len(limits) != 2 for limits in devices.values()):
+        raise RuntimeSafetyError('ibv_devinfo -v lacks max_mr or max_qp for an RDMA device')
+    return devices
+
+
 def admit_guest_unit(config, index):
     """Exercise the actual benchmark transient-unit constructor before any case."""
     import cloud_controller
@@ -988,11 +1065,18 @@ def admit_guest_unit(config, index):
     role = 'client' if index == -1 else 'storage-' + str(index)
     case = 'startup-runtime-admission'
     name = cloud_controller.unit_name(config, case, role)
+    # An RDMA owner does not start without its card's limits, which it reads with
+    # `ibv_devinfo -v` on the unit's PATH: run exactly that in the same unit.
+    rdma = 'tidehunter_nvme_rdma' in config['spec']['backends']
+    probe = ("(lambda p: [p.returncode,p.stdout,p.stderr[-500:]])(subprocess.run("
+             "['ibv_devinfo','-v'],capture_output=True,text=True,timeout=10))"
+             " if shutil.which('ibv_devinfo') else None") if rdma else "None"
     script = (
-        "import json,resource,sys,yaml; "
+        "import json,resource,shutil,subprocess,sys,yaml; "
         "print(json.dumps({'executable':sys.executable,'yaml':yaml.__version__,"
         "'yaml_check':yaml.safe_load('x: 1'),"
-        "'nofile':list(resource.getrlimit(resource.RLIMIT_NOFILE))}))"
+        "'nofile':list(resource.getrlimit(resource.RLIMIT_NOFILE)),"
+        "'ibv_devinfo':" + probe + "}))"
     )
     fleet = config['fleet']
     argv = cloud_controller.systemd_argv(
@@ -1017,12 +1101,19 @@ def admit_guest_unit(config, index):
             if (status.get('ExecMainStatus') != '0' or status.get('LimitNOFILE') != '524288'
                     or status.get('LimitNOFILESoft') != '524288'):
                 raise RuntimeSafetyError('transient unit exit or NOFILE properties do not match admission')
-            if not proof_path.is_file() or proof_path.is_symlink() or proof_path.stat().st_size > 16384:
+            if not proof_path.is_file() or proof_path.is_symlink() or proof_path.stat().st_size > 1 << 20:
                 raise RuntimeSafetyError('transient unit runtime proof is missing or invalid')
             proof = json.loads(proof_path.read_text())
             if (proof.get('executable') != GUEST_PYTHON or proof.get('yaml') != '6.0.2'
                     or proof.get('yaml_check') != {'x': 1} or proof.get('nofile') != [524288, 524288]):
                 raise RuntimeSafetyError('transient unit guest Python or effective NOFILE admission failed')
+            devinfo = proof.pop('ibv_devinfo', None)
+            if rdma:
+                if devinfo is None:
+                    raise RuntimeSafetyError(f'{role}: ibv_devinfo is not on the owner service PATH')
+                if devinfo[0] != 0:
+                    raise RuntimeSafetyError(f'{role}: ibv_devinfo -v failed: {devinfo[2].strip()}')
+                proof['rdma_limits'] = rdma_device_limits(devinfo[1])
             return {'process': proof, 'unit': status}
         finally:
             subprocess.run(['systemctl', 'stop', name], check=True, capture_output=True, timeout=10)
@@ -1116,6 +1207,7 @@ def _controller_config(runtime, *, package_root=None):
     # and a write outcome missed its deadline at 470M of 1.56B entries. A fair
     # family states its own cap, so one fleet size covers the 24 GiB point.
     fleet_memory_mib = runtime['spec'].get('fleet_memory_mib', 16384)
+    client_memory_mib = runtime['spec'].get('client_memory_mib', fleet_memory_mib)
     server_memory_mib = (MACHINE_RAM_MIB[runtime['machine_type']] - REPLAY_HOST_RESERVE_MIB
                          if str(runtime['spec'].get('selection', '')).startswith('campaign_b_w4_paper')
                          else fleet_memory_mib)
@@ -1123,7 +1215,7 @@ def _controller_config(runtime, *, package_root=None):
              'qualification_only': False, 'data_root': RUN_DATA_ROOT + '/' + runtime['run_id'],
              'region': region, 'instance_type': runtime['machine_type'], 'coordinator': host(raw_hosts[0]), 'nodes': nodes,
              'server_cpus': cpus, 'client_cpus': cpus, 'server_memory_mib': server_memory_mib,
-             'client_memory_mib': fleet_memory_mib}
+             'client_memory_mib': client_memory_mib}
     if 'valkey_rdma' in runtime['spec']['backends']:
         fleet['valkey_rdma_package'] = True
     if runtime['spec'].get('native_twin') is not None:

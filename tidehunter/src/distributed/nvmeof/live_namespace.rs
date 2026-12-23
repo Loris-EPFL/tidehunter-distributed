@@ -37,14 +37,7 @@ pub struct LiveNamespace {
     pub(crate) block_size: u32,
     pub(crate) access: LiveNamespaceAccess,
     pub(crate) controller_lease: Option<std::sync::Arc<()>>,
-    /// Test only: a unique identity for this namespace handle, so a test can
-    /// fail reads of one dead controller without keying on a reused fd.
-    #[cfg(test)]
-    pub(crate) test_id: u64,
 }
-
-#[cfg(test)]
-static NEXT_TEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -253,17 +246,22 @@ fn verify_access_policy(
     host_readonly: bool,
     identify_readonly: bool,
 ) -> io::Result<()> {
-    if access == LiveNamespaceAccess::ReadShared {
-        return Ok(());
+    match access {
+        LiveNamespaceAccess::ReadShared => Ok(()),
+        // The host block device refuses writes itself (`BLKROSET`); a sealed
+        // file's export need not be write-protected on the target.
+        LiveNamespaceAccess::ReadOnly if !host_readonly => {
+            Err(invalid("namespace access mismatch"))
+        }
+        LiveNamespaceAccess::ReadOnly => Ok(()),
+        LiveNamespaceAccess::ReadWrite if host_readonly => {
+            Err(invalid("namespace access mismatch"))
+        }
+        LiveNamespaceAccess::ReadWrite if identify_readonly => {
+            Err(invalid("target write protection mismatch"))
+        }
+        LiveNamespaceAccess::ReadWrite => Ok(()),
     }
-    let expected_ro = access == LiveNamespaceAccess::ReadOnly;
-    if host_readonly != expected_ro {
-        return Err(invalid("namespace access mismatch"));
-    }
-    if identify_readonly != expected_ro {
-        return Err(invalid("target write protection mismatch"));
-    }
-    Ok(())
 }
 
 impl LiveNamespace {
@@ -401,8 +399,6 @@ impl LiveNamespace {
             block_size: binding.block_size,
             access: binding.access,
             controller_lease: None,
-            #[cfg(test)]
-            test_id: NEXT_TEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
     /// Local-file functional qualification only. This does not qualify NVMe hardware.
@@ -454,17 +450,6 @@ impl LiveNamespace {
             block_size,
             access,
             controller_lease: None,
-            #[cfg(test)]
-            test_id: NEXT_TEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
-    }
-    pub fn bytes(&self) -> u64 {
-        self.bytes
-    }
-    pub fn block_size(&self) -> u32 {
-        self.block_size
-    }
-    pub fn access(&self) -> LiveNamespaceAccess {
-        self.access
     }
 }

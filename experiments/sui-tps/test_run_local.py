@@ -233,13 +233,13 @@ class Provisioning(unittest.TestCase):
                 hosts=['127.0.0.110', '127.0.0.111'],
                 port=plan.CONTROL_PORT_BASE, transport='tcp',
                 coordinator_cache=8 * deployment.MIB, shard_cache=0,
-                owners=2, owner_tier='native', live_transport='tcp')
+                owners=2, live_transport='tcp')
             self.assertEqual(config['root'], str(live))
             self.assertEqual(set(config['databases']), set(plan.REMOTE_NAMESPACES))
             for namespace, database in config['databases'].items():
                 self.assertEqual(len(database['endpoints']), 2)
-                self.assertEqual(database['live_nvme']['leased_durability'], 'native')
-                self.assertEqual(database['read_lanes'], 2)
+                self.assertNotIn('leased_durability', database['live_nvme'])
+                self.assertNotIn('read_lanes', database)
             self.assertEqual(len(nodes), 4)
             controls = [node['launch'] for node in nodes]
             self.assertEqual(len(controls), len(set(controls)))

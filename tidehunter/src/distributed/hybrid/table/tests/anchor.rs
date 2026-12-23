@@ -13,14 +13,13 @@
 
 use super::{Fixture, open, position, version};
 use crate::distributed::codec::RecordKind;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::table::PublishedMutation;
 use minibytes::Bytes;
 
 #[test]
 fn v5_then_v4_in_one_cell_survives_a_snapshot_a_drop_and_a_reopen() {
-    let Fixture { dir, table, cuts } = Fixture::new("hybrid-anchor-v5-v4");
+    let Fixture { dir, table, .. } = Fixture::new("hybrid-anchor-v5-v4");
     let keyspace = table.shape().iter_ks().next().expect("one keyspace").id();
     let insert = |table: &super::HybridTable, key: u8, sequence: u64, offset: u64| {
         table
@@ -40,7 +39,6 @@ fn v5_then_v4_in_one_cell_survives_a_snapshot_a_drop_and_a_reopen() {
     insert(&table, 2, 4, 2000);
     // Only now, with both inserts in, may the publication prefix cover them.
     table.advance_applied(version(6));
-    cuts.set_durable(version(6));
     let stored = table.snapshot().expect("cadence snapshot");
     assert!(stored.stored);
     assert!(
@@ -51,7 +49,7 @@ fn v5_then_v4_in_one_cell_survives_a_snapshot_a_drop_and_a_reopen() {
     // region alone cannot serve v4 after the reopen and the replay must.
     drop(table);
 
-    let reopened_cuts = CutSources::new(2, DurabilityTier::Native);
+    let reopened_cuts = CutSources::new(2);
     let reopened = open(&dir, &reopened_cuts);
     let replay_from = reopened.stored_cut();
     assert!(replay_from <= version(4), "{replay_from:?}");
@@ -103,7 +101,6 @@ fn a_cell_recreated_after_drop_cells_is_anchored_at_its_lowest_new_version() {
     fixture.publish(RecordKind::Put, 1, 280, 3000);
     fixture.publish(RecordKind::Put, 2, 270, 4000);
     fixture.table.advance_applied(version(301));
-    fixture.cuts.set_durable(version(301));
     let stored = fixture.table.snapshot().expect("cadence snapshot");
     assert!(stored.stored);
     assert!(

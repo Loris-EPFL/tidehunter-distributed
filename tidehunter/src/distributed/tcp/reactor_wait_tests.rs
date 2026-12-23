@@ -9,9 +9,9 @@ fn plain_session() -> (Session, TcpStream) {
     (Session::new_plain(io).unwrap(), peer)
 }
 
-/// A reply can arrive before the local retirement of the request frame. Until
-/// that frame retires, the lane is not quiet: it keeps progressing and never
-/// parks with output that a read-only wait would leave behind.
+/// A reply can arrive while output is still queued. Until that output is
+/// written, the lane is not quiet: it keeps progressing and never parks with
+/// output that a read-only wait would leave behind.
 #[test]
 fn unretired_output_keeps_the_lane_out_of_a_wait() {
     let (mut session, _peer) = plain_session();

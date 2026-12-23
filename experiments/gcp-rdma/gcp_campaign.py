@@ -75,6 +75,7 @@ def validate_spec(spec):
     if spec['mode'] == 'focused':
         import manual_campaign
         manual_campaign._reviewed_jobs(spec)
+        workflow_input.cloud_campaign.require_launchable(spec.get('selection'))
         return
     if spec['mode'] == 'standard' and set(backends) & {'tidehunter_nvme_tcp', 'tidehunter_nvme_rdma'}:
         raise ValueError('NVMe backends require an NVMe-oF mode')

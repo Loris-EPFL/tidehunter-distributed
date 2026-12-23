@@ -3621,40 +3621,6 @@ enum RecordFrame {
     Batch(Bytes),
 }
 
-/// Decodes one record frame's entry into `(full_key, value)`.
-///
-/// `indexed_key` is the key the index stores for this position. It is only
-/// needed for a `CompressedBatch`, whose payload holds several records and is
-/// searched by index key (reduced when the keyspace reduces keys), exactly as
-/// `Db::read_record_for_indexed_key` searches a decompressed batch body. A
-/// single record frame is returned as-is: its position addresses that exact
-/// frame and the caller has already verified the frame's integrity, so the
-/// indexed key is not compared against the stored key. A `Remove` yields
-/// `None` (a tombstone has no value).
-///
-/// The distributed coordinator reads the same native entry encoding from an
-/// owner, so it decodes through here instead of keeping a second decoder. Its
-/// first caller is the S8 read path, which lands in the same PR as this item.
-#[cfg(feature = "experimental-distributed")]
-pub(crate) fn decode_record_entry(
-    ks: &KeySpaceDesc,
-    indexed_key: &[u8],
-    entry: WalEntry,
-) -> DbResult<Option<(Bytes, Bytes)>> {
-    match entry {
-        WalEntry::Record(_, key, value, _) => Ok(Some((key, value))),
-        WalEntry::Remove(..) => Ok(None),
-        entry @ WalEntry::CompressedBatch(..) => {
-            let body =
-                decompress_wal_entry(entry).expect("matched WalEntry::CompressedBatch above");
-            Ok(find_record_by(&body, ks.id(), |full_key| {
-                ks.reduce_key(full_key).as_ref() == indexed_key
-            }))
-        }
-        other => panic!("Unexpected wal entry where expected record/batch: {other:?}"),
-    }
-}
-
 #[doc(hidden)] // Used by tools/tideconsole for WAL inspection
 #[derive(Debug)]
 pub enum WalEntry {
@@ -3737,37 +3703,64 @@ impl WalEntry {
         }
     }
 
-    fn record_len(k: &[u8], v: &[u8]) -> usize {
+    pub(crate) fn record_len(k: &[u8], v: &[u8]) -> usize {
         1 + 1 + 2 + k.len() + v.len()
+    }
+
+    /// Writes a record entry from a borrowed key and value.
+    pub(crate) fn write_record(
+        buf: &mut BytesMut,
+        ks: KeySpace,
+        k: &[u8],
+        v: &[u8],
+        relocated: bool,
+    ) {
+        if relocated {
+            buf.put_u8(Self::WAL_ENTRY_RELOCATED_RECORD);
+        } else {
+            buf.put_u8(Self::WAL_ENTRY_RECORD);
+        }
+        buf.put_u8(ks.0);
+        // todo use key len from ks instead
+        buf.put_u16(k.len() as u16);
+        buf.put_slice(k);
+        buf.put_slice(v);
+    }
+
+    pub(crate) fn remove_len(k: &[u8]) -> usize {
+        1 + 1 + k.len()
+    }
+
+    /// Writes a remove entry from a borrowed key.
+    pub(crate) fn write_remove(buf: &mut BytesMut, ks: KeySpace, k: &[u8]) {
+        buf.put_u8(Self::WAL_ENTRY_REMOVE);
+        buf.put_u8(ks.0);
+        buf.put_slice(k);
     }
 }
 
 /// Decode one native WAL entry payload taken from a distributed member frame.
 ///
 /// The distributed value path verifies the member frame itself (its length
-/// header and the payload CRC the index carries) and then needs the native
-/// entry decode. This wrapper keeps one decoder for both routes and is gated
-/// because only the distributed build has a caller, so native code generation
-/// is unchanged. A distributed member is a put (`Record`) or a delete (`Remove`);
-/// anything else — including a compressed batch, whose lookup can answer `None`
-/// for a key it does not hold and would read as a false tombstone — is an error,
-/// never the native `panic!`: these bytes came from another host, so the entry
-/// type and the fixed header of a put or delete are checked before
-/// [`WalEntry::from_bytes`], which panics on an unknown type or a short header.
-/// A `Remove` is a tombstone only for the key it carries: native maps it to
-/// `None` without looking at its key, so it is bound to `indexed_key` here, and a
-/// delete of another key (a stale or mis-pointed position) is `InvalidData`,
-/// never `None`.
+/// header and its CRC) and then needs the native
+/// entry decode. It is gated because only the distributed build has a caller, so
+/// native code generation is unchanged. A distributed member is a put
+/// (`Record`) or a delete (`Remove`); anything else — including a compressed
+/// batch, whose lookup can answer `None` for a key it does not hold and would
+/// read as a false tombstone — is an error, never the native `panic!`: these
+/// bytes came from another host, so the entry type and the fixed header of a put
+/// or delete are checked before [`WalEntry::from_bytes`], which panics on an
+/// unknown type or a short header.
+///
+/// Returns the key the entry carries, with the value of a put and `None` for a
+/// delete. The caller binds the key: a delete is a tombstone only for the key it
+/// carries.
 ///
 /// `entry` is the fetched frame sliced past its member header: the decoded key
 /// and value are further slices of the same allocation, so a read copies no
 /// payload bytes.
 #[cfg(feature = "experimental-distributed")]
-pub(crate) fn decode_record_frame(
-    ks: &KeySpaceDesc,
-    indexed_key: &[u8],
-    entry: Bytes,
-) -> DbResult<Option<(Bytes, Bytes)>> {
+pub(crate) fn decode_record_frame(entry: Bytes) -> DbResult<(Bytes, Option<Bytes>)> {
     let invalid = |what: String| DbError::Io(io::Error::new(io::ErrorKind::InvalidData, what));
     match entry.first().copied() {
         Some(WalEntry::WAL_ENTRY_RECORD | WalEntry::WAL_ENTRY_RELOCATED_RECORD) => {
@@ -3795,17 +3788,9 @@ pub(crate) fn decode_record_frame(
         }
         None => return Err(invalid("distributed member frame holds no entry".into())),
     }
-    let entry = WalEntry::from_bytes(entry);
-    match entry {
-        WalEntry::Record(..) => decode_record_entry(ks, indexed_key, entry),
-        WalEntry::Remove(_, ref key) => {
-            if ks.reduce_key(key).as_ref() != indexed_key {
-                return Err(invalid(
-                    "distributed member frame deletes another key than the index asked for".into(),
-                ));
-            }
-            decode_record_entry(ks, indexed_key, entry)
-        }
+    match WalEntry::from_bytes(entry) {
+        WalEntry::Record(_, key, value, _) => Ok((key, Some(value))),
+        WalEntry::Remove(_, key) => Ok((key, None)),
         other => Err(invalid(format!(
             "distributed member frame holds a non-record entry: {other:?}"
         ))),
@@ -3817,7 +3802,7 @@ impl IntoBytesFixed for WalEntry {
         match self {
             WalEntry::Record(KeySpace(_), k, v, _relocated) => Self::record_len(k, v),
             WalEntry::Index(KeySpace(_), index) => 1 + 1 + index.len(),
-            WalEntry::Remove(KeySpace(_), k) => 1 + 1 + k.len(),
+            WalEntry::Remove(KeySpace(_), k) => Self::remove_len(k),
             WalEntry::BatchStart(_) => 1 + 4,
             WalEntry::DropCells(KeySpace(_), from_cell, to_cell) => {
                 1 + 1 + from_cell.len() + to_cell.len()
@@ -3830,27 +3815,14 @@ impl IntoBytesFixed for WalEntry {
         // todo avoid copy here
         match self {
             WalEntry::Record(ks, k, v, relocated) => {
-                if *relocated {
-                    buf.put_u8(Self::WAL_ENTRY_RELOCATED_RECORD);
-                } else {
-                    buf.put_u8(Self::WAL_ENTRY_RECORD);
-                }
-                buf.put_u8(ks.0);
-                // todo use key len from ks instead
-                buf.put_u16(k.len() as u16);
-                buf.put_slice(k);
-                buf.put_slice(v);
+                Self::write_record(buf, *ks, k, v, *relocated);
             }
             WalEntry::Index(ks, bytes) => {
                 buf.put_u8(Self::WAL_ENTRY_INDEX);
                 buf.put_u8(ks.0);
                 buf.put_slice(bytes);
             }
-            WalEntry::Remove(ks, k) => {
-                buf.put_u8(Self::WAL_ENTRY_REMOVE);
-                buf.put_u8(ks.0);
-                buf.put_slice(k)
-            }
+            WalEntry::Remove(ks, k) => Self::write_remove(buf, *ks, k),
             WalEntry::BatchStart(size) => {
                 buf.put_u8(Self::WAL_ENTRY_BATCH_START);
                 buf.put_u32(*size);
@@ -3868,6 +3840,29 @@ impl IntoBytesFixed for WalEntry {
                 buf.put_slice(body);
             }
         }
+    }
+}
+
+/// A [`WalEntry::Index`] whose blob is `tag` followed by `index`, framed
+/// without first joining the two.
+#[cfg(feature = "experimental-distributed")]
+pub(crate) struct TaggedIndexEntry<'a> {
+    pub(crate) keyspace: KeySpace,
+    pub(crate) tag: &'a [u8],
+    pub(crate) index: &'a [u8],
+}
+
+#[cfg(feature = "experimental-distributed")]
+impl IntoBytesFixed for TaggedIndexEntry<'_> {
+    fn len(&self) -> usize {
+        1 + 1 + self.tag.len() + self.index.len()
+    }
+
+    fn write_into_bytes(&self, buf: &mut BytesMut) {
+        buf.put_u8(WalEntry::WAL_ENTRY_INDEX);
+        buf.put_u8(self.keyspace.0);
+        buf.put_slice(self.tag);
+        buf.put_slice(self.index);
     }
 }
 
@@ -3892,10 +3887,6 @@ impl From<bincode::Error> for DbError {
 #[cfg(test)]
 #[path = "db_tests/generated.rs"]
 mod tests;
-
-#[cfg(all(test, feature = "experimental-distributed"))]
-#[path = "db_tests/test_decode_record.rs"]
-mod decode_record_tests;
 
 #[cfg(test)]
 mod generation_wal_tests {

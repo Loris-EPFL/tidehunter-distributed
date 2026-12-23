@@ -478,9 +478,6 @@ impl NodeInventory {
             let Some(log) = inventory.logs.get(&generation) else {
                 return Ok((TrimReadiness::Blocked, "cleanup"));
             };
-            if log.recovery_found_hole() {
-                return Ok((TrimReadiness::Blocked, "durability proof"));
-            }
             let end = log.appended_frontier();
             Some((end, log.trim_retired_prefix(end)))
         } else {
@@ -602,6 +599,7 @@ impl NodeInventory {
                 inventory.readers.write().logs.remove(&generation);
                 #[cfg(test)]
                 hold_trim_pause(inventory.trim_detach_pause.take());
+                inventory.fenced_archive_files = None;
                 let detached = inventory.logs.remove(&generation);
                 if detached
                     .as_ref()
@@ -672,7 +670,7 @@ impl NodeInventory {
                         });
                         if let Err(error) = result {
                             inventory.live_bindings.extend(claimed);
-                            inventory.healthy = false;
+                            inventory.set_healthy(false);
                             return Err(error);
                         }
                     }
@@ -705,7 +703,7 @@ impl NodeInventory {
                     .map_err(TcpError::component)
                 {
                     // The rename may already be durable. Never restore access.
-                    inventory.healthy = false;
+                    inventory.set_healthy(false);
                     inventory.readers.write().invalidate();
                     return Err(error);
                 }
@@ -713,7 +711,7 @@ impl NodeInventory {
         }
         #[cfg(test)]
         if inventory.take_trim_crash(OwnerTrimCrash::AfterLedger) {
-            inventory.healthy = false;
+            inventory.set_healthy(false);
             return Err(TcpError::new("injected owner crash after trim ledger"));
         }
         Ok(true)
@@ -743,12 +741,12 @@ impl NodeInventory {
         let result = delete_generation(&root, generation, file_bytes, cuts, &mut access);
         let mut guard = inventory.lock();
         if result.is_err() {
-            guard.healthy = false;
+            guard.set_healthy(false);
             return result;
         }
         #[cfg(test)]
         if guard.take_trim_crash(OwnerTrimCrash::AfterUnlink) {
-            guard.healthy = false;
+            guard.set_healthy(false);
             return Err(TcpError::new("injected owner crash after trim unlink"));
         }
         Ok(())
@@ -767,11 +765,9 @@ impl NodeInventory {
     /// The queue slot of the request stays exclusive for all three phases
     /// (`control_active`), so every other queued control waits behind the
     /// deletion. A coordinator lease renewal is exempt: the reactor answers it
-    /// inline, ahead of the queue (protocol 37). Do not call this from an
-    /// online trigger until the deletion runs off the control queue (see the
-    /// generation-trim section of `docs/distributed/ARCHITECTURE.md`). Today
-    /// the trim request comes only from the coordinator's open-time
-    /// `maintain`, before any serving session.
+    /// inline, ahead of the queue. Do not call this from an online trigger
+    /// until the deletion runs off the control queue. Today the trim request
+    /// comes only from the coordinator's open, before any serving session.
     pub(in crate::distributed::tcp) fn trim_generation_online(
         inventory: &Mutex<NodeInventory>,
         lifecycle: &LifecycleGate,
@@ -815,11 +811,11 @@ impl NodeInventory {
         let result = inventory
             .released(|| delete_generation(&root, generation, file_bytes, cuts, &mut access));
         if result.is_err() {
-            inventory.healthy = false;
+            inventory.set_healthy(false);
             return result;
         }
         if inventory.take_trim_crash(OwnerTrimCrash::AfterUnlink) {
-            inventory.healthy = false;
+            inventory.set_healthy(false);
             return Err(TcpError::new("injected owner crash after trim unlink"));
         }
         Self::trim_generation_finish(inventory)

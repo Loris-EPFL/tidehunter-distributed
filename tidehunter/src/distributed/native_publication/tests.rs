@@ -1,9 +1,10 @@
 use super::*;
 use crate::distributed::codec::BatchLimits;
-use crate::distributed::group::{CompleteGroup, GroupLimits};
+use crate::distributed::group::GroupLimits;
+use crate::distributed::storage::live_append::append_frame;
 use crate::distributed::storage::{PartitionConfig, PartitionLog, StaticInventory};
 use crate::distributed::types::RequestAuthority;
-use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpaceConfig, KeyType};
+use crate::key_shape::{KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType};
 use crate::metrics::Metrics;
 use minibytes::Bytes;
 
@@ -61,10 +62,7 @@ fn batch(sequence: u64) -> CompleteBatch {
     };
     CompleteBatch::new(
         &shape(),
-        BatchId {
-            database: [7; 16],
-            operation: (sequence as u128).to_be_bytes(),
-        },
+        [7; 16],
         BatchVersion {
             epoch: EPOCH,
             sequence,
@@ -86,7 +84,7 @@ fn batch(sequence: u64) -> CompleteBatch {
 }
 
 fn open(path: &std::path::Path) -> PartitionLog {
-    PartitionLog::create(
+    PartitionLog::create_live(
         path,
         config(),
         &shape(),
@@ -96,14 +94,7 @@ fn open(path: &std::path::Path) -> PartitionLog {
 }
 
 fn durable(log: &PartitionLog, batches: &[CompleteBatch]) -> Vec<DurableBatch> {
-    let group = CompleteGroup::new(
-        &shape(),
-        batches.to_vec(),
-        config().batch_limits,
-        config().group_limits,
-    )
-    .unwrap();
-    log.append_group(RequestAuthority { epoch: EPOCH }, &group)
+    append_frame(log, RequestAuthority { epoch: EPOCH }, batches.to_vec())
         .unwrap()
         .into_iter()
         .map(|receipt| log.persist_through(receipt).unwrap())
@@ -111,83 +102,28 @@ fn durable(log: &PartitionLog, batches: &[CompleteBatch]) -> Vec<DurableBatch> {
 }
 
 #[test]
-fn unbound_routing_rejects_count_order_and_value_mismatches() {
-    let shape = shape();
-    let expected = batch(0);
-    let validated = CompleteBatch::validated_mutations(
-        &shape,
-        expected.mutations(),
-        BatchLimits {
-            max_operations: 100,
-            max_encoded_bytes: 64 * 1024,
-        },
-    )
-    .unwrap();
-    let routing = UnboundNativePublicationRouting::prepare(&shape, &validated).unwrap();
-    assert_eq!(routing.keys().count(), expected.mutations().len());
-    assert!(routing.owned_bytes(&shape).is_some());
-    assert!(routing.bind(&expected).is_ok());
-    let mut variants = Vec::with_capacity(3);
-    variants.push(expected.mutations()[..expected.mutations().len() - 1].to_vec());
-    let mut reordered = expected.mutations().to_vec();
-    reordered.swap(0, 1);
-    variants.push(reordered);
-    let mut replaced = expected.mutations().to_vec();
-    let Mutation::Put { value, .. } = &mut replaced[0] else {
-        panic!("fixture starts with a put");
-    };
-    *value = Bytes::from_static(b"changed payload");
-    variants.push(replaced);
-    for mutations in variants {
-        let other = CompleteBatch::new(
-            &shape,
-            expected.id(),
-            expected.version(),
-            mutations,
-            BatchLimits {
-                max_operations: 100,
-                max_encoded_bytes: 64 * 1024,
-            },
-        )
-        .unwrap();
-        let routing = UnboundNativePublicationRouting::prepare(&shape, &validated).unwrap();
-        assert!(matches!(
-            routing.bind(&other),
-            Err(NativePublicationError::ReceiptMismatch)
-        ));
-    }
-}
-
-#[test]
-fn preflight_routing_binds_exact_receipt_and_refuses_a_substitute_before_touching_the_index() {
-    use crate::distributed::durability::DurabilityTier;
+fn publish_refuses_a_receipt_of_another_batch_before_touching_the_index() {
     use crate::distributed::hybrid::config::HybridIndexConfig;
     use crate::distributed::hybrid::loader::CutSources;
     use crate::distributed::hybrid::table::HybridTable;
     let temp = tempdir::TempDir::new("native-routing-reuse").unwrap();
     let log = open(&temp.path().join("log"));
-    let batches = [
-        batch(0).into_canonical_owned(),
-        batch(1).into_canonical_owned(),
-    ];
+    let batches = [batch(0), batch(1)];
     let receipts = durable(&log, &batches);
-    let routing = NativePublicationRouting::prepare(&shape(), &batches[0]).unwrap();
-    assert_eq!(routing.key_count(), 6);
-    assert!(routing.owned_bytes(&shape()).unwrap() >= 6 * std::mem::size_of::<MemberRoute>());
-    // Only the receipt/batch/routing binding is under test: the refusal
-    // happens before the table is touched, so a minimal table is enough.
+    // Only the receipt/batch binding is under test: the refusal happens
+    // before the table is touched, so a minimal table is enough.
     let index = tempdir::TempDir::new("native-routing-index").unwrap();
     let table = HybridTable::open(
         index.path(),
         std::sync::Arc::new(KeyShape::new_single(4, 1, KeyType::uniform(1))),
         &HybridIndexConfig::default(),
-        CutSources::new(EPOCH, DurabilityTier::Native),
+        CutSources::new(EPOCH),
         Metrics::new(),
         &[0],
     )
     .unwrap();
     assert!(matches!(
-        routing.publish(&batches[0], receipts[1], &table),
+        publish(&batches[0], receipts[1], &table, &[]),
         Err(NativePublicationError::ReceiptMismatch)
     ));
     assert_eq!(
@@ -206,8 +142,6 @@ fn preflight_routing_binds_exact_receipt_and_refuses_a_substitute_before_touchin
 /// them, so a reader never observes half of a batch.
 #[test]
 fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
-    use crate::crc::CrcFrame;
-    use crate::distributed::durability::DurabilityTier;
     use crate::distributed::hybrid::config::HybridIndexConfig;
     use crate::distributed::hybrid::loader::CutSources;
     use crate::distributed::hybrid::table::HybridTable;
@@ -225,10 +159,7 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
     };
     let batch = CompleteBatch::new(
         &plain,
-        BatchId {
-            database: [7; 16],
-            operation: [9; 16],
-        },
+        [7; 16],
         BatchVersion {
             epoch: EPOCH,
             sequence: 0,
@@ -245,32 +176,22 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
         ],
         config().batch_limits,
     )
-    .unwrap()
-    .into_canonical_owned();
+    .unwrap();
     let temp = tempdir::TempDir::new("native-publish-multicell").unwrap();
-    let log = PartitionLog::create(
+    let log = PartitionLog::create_live(
         &temp.path().join("log"),
         config(),
         &plain,
         Metrics::new_in_enabled(&prometheus::Registry::new(), false),
     )
     .unwrap();
-    let group = CompleteGroup::new(
-        &plain,
-        vec![batch.clone()],
-        config().batch_limits,
-        config().group_limits,
-    )
-    .unwrap();
-    let receipt = log
-        .append_group(RequestAuthority { epoch: EPOCH }, &group)
+    let receipt = append_frame(&log, RequestAuthority { epoch: EPOCH }, vec![batch.clone()])
         .unwrap()
         .into_iter()
         .map(|receipt| log.persist_through(receipt).unwrap())
         .next()
         .unwrap();
     let address = receipt.appended().address();
-    let routing = NativePublicationRouting::prepare(&plain, &batch).unwrap();
     let index = tempdir::TempDir::new("native-publish-multicell-index").unwrap();
     // The location table is frozen at open; the partition log publishes on its
     // configured stream generation, so name that retained stream here.
@@ -279,13 +200,13 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
         index.path(),
         std::sync::Arc::new(plain.clone()),
         &HybridIndexConfig::default(),
-        CutSources::new(EPOCH, DurabilityTier::Native),
+        CutSources::new(EPOCH),
         Metrics::new(),
         &[0],
         &retained,
     )
     .unwrap();
-    routing.publish(&batch, receipt, &table).unwrap();
+    publish(&batch, receipt, &table, &[]).unwrap();
     // (key space, key, operation index of the surviving member)
     let members: [(u8, &[u8], u32); 3] = [
         (0, &[0, 0, 0, 1], 4),
@@ -316,16 +237,14 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
         assert_eq!(found.operation_index(), operation);
         assert_eq!(
             found.offset(),
-            address.offset
-                + CrcFrame::CRC_HEADER_LENGTH as u64
-                + u64::from(reference.descriptor.offset)
+            address.offset + u64::from(reference.descriptor.offset)
         );
         assert_eq!(found.len(), reference.descriptor.len);
     }
 }
 
 #[test]
-fn hash_routing_reserves_derived_key_owners_for_short_inputs() {
+fn hash_keyspace_credit_covers_the_reduced_keys_publication_derives() {
     let shape = KeyShape::new_single_config_indexing(
         KeyIndexing::Hash,
         1,
@@ -344,31 +263,15 @@ fn hash_routing_reserves_derived_key_owners_for_short_inputs() {
         max_encoded_bytes: 8192,
     };
     let validated = CompleteBatch::validated_mutations(&shape, &mutations, limits).unwrap();
-    let batch = validated
-        .encode(
-            BatchId {
-                database: [7; 16],
-                operation: [3; 16],
-            },
-            BatchVersion {
-                epoch: EPOCH,
-                sequence: 0,
-            },
-        )
-        .unwrap()
-        .into_canonical_owned();
-    let routing = NativePublicationRouting::prepare(&shape, &batch).unwrap();
     // Hashing creates a separate Vec and minibytes Arc owner per operation;
     // unlike fixed/reduced keys, none aliases the canonical batch backing.
     let owner = std::mem::size_of::<Vec<u8>>() + 2 * std::mem::size_of::<usize>();
-    let derived_bytes: usize = routing
-        .routes
+    let derived_bytes: usize = mutations
         .iter()
-        .map(|route| route.reduced_key.len() + owner)
+        .map(|mutation| {
+            let key = mutation.point_key().unwrap().clone();
+            shape.ks(KeySpace(0)).reduced_key_bytes(key).len() + owner
+        })
         .sum();
     assert!(validated.routing_heap_bound() >= derived_bytes);
-    assert!(
-        routing.owned_bytes(&shape).unwrap()
-            >= routing.routes.capacity() * std::mem::size_of::<MemberRoute>() + derived_bytes
-    );
 }

@@ -273,7 +273,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_every_gated_backend_is_linted(self):
         manifest = tomllib.loads((ROOT / "benchmarks/kv-research/Cargo.toml").read_text())
-        gated = set(manifest["features"]) - {"default", "fabric", "test-utils"}
+        gated = set(manifest["features"]) - {"default", "test-utils"}
         linted = {name for group in checks.BACKEND_FEATURE_SETS for name in group.split(",")}
         self.assertEqual(gated, linted)
 

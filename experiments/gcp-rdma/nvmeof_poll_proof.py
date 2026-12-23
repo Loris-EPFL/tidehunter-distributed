@@ -5,14 +5,14 @@ The maintained CI proof in ``.github/scripts/kernel_nvme_tcp_ci.py`` runs it on
 a host root with systemd.  This driver runs the same engine qualification
 client from a privileged container: the kernel is the host kernel, the owner
 process starts as a child, and the qualification proof itself owns connect,
-reads, writes, fences, controller-loss resume, abrupt adoption and target
-reuse.  It is correctness evidence only, never a performance number.
+reads, writes, fences, controller loss (read resume and write fail-stop), abrupt
+adoption and target reuse.  It is correctness evidence only, never a performance number.
 
 Usage inside a privileged container as root:
 
     python3 -B nvmeof_poll_proof.py --binary /work/target/debug/kv-research \
         --root /var/lib/th-reh/ext4/kernel-path/run1 --poll-queues 1,2,4 \
-        --tiers native,synchronous --seconds 180
+        --tiers native --seconds 180
 """
 
 import argparse
@@ -218,10 +218,8 @@ def prepare_tier(binary, args, tier, poll_queues, index):
         "guest_root": str(guest),
         "addresses": [control],
         "transport": {"kind": "tcp"},
-        "durability_tier": tier,
         "owner_wal_geometry": "research",
         "max_batches_per_partition": 16384,
-        "max_admitted_batches": 16384,
         "coordinator_cache_bytes": 4 * 1024 * 1024,
         "owner_wal_member_read": "async",
         "polling": "adaptive",
@@ -394,7 +392,6 @@ def run_tier(binary, args, prepared):
             "coordinator_path": str(directory / "database"),
             "namespace": list(uuid.uuid4().bytes),
             "expected_route": "tcp",
-            "durability_tier": tier,
             "value_bytes": 1024,
             "controller_loss": not args.no_controller_loss,
         })
@@ -418,7 +415,7 @@ def run_tier(binary, args, prepared):
         if (proof.get("kind") != "live_nvmeof_qualification"
                 or proof.get("schema_version") != 2
                 or proof.get("expected_route") != "tcp"
-                or proof.get("durability_tier") != tier):
+                or "durability_tier" in proof):
             raise RuntimeError("qualification proof identity differs")
         required = ("scalar_write_delete", "mixed_batch", "ordered_batch_missing_exists",
                     "checkpoint_iteration", "cache_miss_hit", "flush_reopen",
@@ -430,7 +427,7 @@ def run_tier(binary, args, prepared):
             raise RuntimeError("qualification proof incomplete: " + repr(record["checks"]))
         if not args.no_controller_loss:
             if not record["controller_loss"]:
-                raise RuntimeError("controller-loss resume unproven")
+                raise RuntimeError("controller-loss proof missing")
             roles = {row.get("role") for row in supervisor.records}
             if not {"write", "read"} <= roles:
                 raise RuntimeError("controller-loss injection missed a role: " + repr(roles))
@@ -497,7 +494,7 @@ def main(argv=None):
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--poll-queues", default="1,2,4")
-    parser.add_argument("--tiers", default="native,synchronous")
+    parser.add_argument("--tiers", default="native")
     parser.add_argument("--seconds", type=int, default=180)
     parser.add_argument("--owner-wal-bytes", type=int, default=None,
                         help="owner WAL member bytes; default uses the engine's admitted size")
@@ -516,6 +513,8 @@ def main(argv=None):
     args.root.mkdir(mode=0o700, parents=True)
     polls = [int(value) for value in args.poll_queues.split(",")]
     tiers = [value for value in args.tiers.split(",") if value]
+    if tiers != ["native"]:
+        raise SystemExit("the main line has only the native durability contract")
     results = []
     for poll in polls:
         for tier in tiers:

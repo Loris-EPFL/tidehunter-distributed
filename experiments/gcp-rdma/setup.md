@@ -308,7 +308,7 @@ benchmark readiness. The reviewed custom image must pass this separate process:
    `hpc-rocky-linux-9-v20260930` image, numeric ID `3102614992461399694`.
    Explicit flags authorize signed repository access, pinned container pulls,
    loaded provider weak-update module admission, and io_uring enablement.
-   Requested package NEVRAs, official signing keys, libfabric 2.6.0 source and
+   Requested package NEVRAs, official signing keys and
    PyYAML wheel are pinned; kernel and provider-driver upgrades are excluded.
    The original Rocky 10 offline-RPM mode remains separate. Its CIQ EL10 metadata
    endpoint was inaccessible, so it is not the selected campaign base.
@@ -358,7 +358,7 @@ remain source-controlled; image variables cannot override them.
 The selected HPC guest has glibc 2.34. A locally rebuilt all-adapter executable
 required GLIBC 2.38/2.39 and is explicitly not a deployable artifact for that
 guest. `Dockerfile.build` pins an official Rocky 9 amd64 base; `prepare.py
---build-container` builds Rust, libfabric and optional Valkey artifacts inside
+--build-container` builds Rust and optional Valkey artifacts inside
 that environment, then runs the existing functional qualification on the host.
 The release receipt records the actual builder image ID and recipe hash. The
 GCP build does not change the AWS builder.
@@ -371,8 +371,7 @@ loader warnings do not corrupt protocol replies.
 
 Guest Python is `/opt/tidehunter-python/bin/python3`; the operating system's
 Python is unchanged. Bootstrap and mailbox commands use that same interpreter
-and an explicit PATH selecting the prepared `/usr/local/bin/fi_info`, not the
-provider image's older libfabric tools.
+and the same explicit PATH.
 Image admission now requires two fresh, source-bound qualification diagnostics
 that record this exact interpreter, functional PyYAML 6.0.2 and a hard NOFILE
 limit of at least 524288; older diagnostics lacking those fields do not qualify.
@@ -395,7 +394,7 @@ reported as an atomic Tidehunter batch.
 The bounded pilot `bench-img-3012611b9ce24218` produced custom image
 `projects/mysten-research/global/images/bench-img-3012611b9ce24218-image`,
 numeric ID `1937849582956621267`. Its software checks established Python
-3.11.13/PyYAML 6.0.2, libfabric 2.6.0, Docker/Compose, the pinned image cache,
+3.11.13/PyYAML 6.0.2, Docker/Compose, the pinned image cache,
 and an actual fio io_uring read after explicitly enabling io_uring. The provider
 kernel and loaded CIQ weak-update driver were preserved.
 
@@ -577,8 +576,8 @@ controllers and owned data before suite admission. The image receipt identifies
 the actual base image and the observed post-preparation runtime on these guests;
 it does not claim the newly installed software was baked into the base image.
 For focused specifications, the pair receipt lists the exact runtime, ABI,
-NVMe, io_uring, libfabric, reciprocal RDMA and monitoring proofs. This profile
-uses only the fabric, nvmeof and test-utils build features. It does not stage
+NVMe, io_uring, reciprocal RDMA and monitoring proofs. This profile
+uses only the test-utils build feature. It does not stage
 FoundationDB or Valkey runtimes and does not inspect external-store images.
 The original full-matrix profile retains its Valkey qualification.
 After publishing the suite runtime, the controller waits at most 180 seconds
@@ -660,16 +659,14 @@ In `nvmeof_path_core` three cases run first: the native 1 KiB put, the 64 KiB
 cold live read that stops the run when it is not device-served, and the
 native cold `get_many`; the other ten canaries follow.
 
-Generate the exact spec, the order and the settings table offline (replace
-`SELECTION` with one of the two names). The settings table is part of the
-launch request:
+Generate the exact spec, the order and the matrix offline (replace
+`SELECTION` with one of the two names):
 
 ```sh
 python3 -c 'import json,sys; sys.path.insert(0,"experiments/gcp-rdma"); import manual_campaign as m; json.dump(m.REVIEWED_SPECS[sys.argv[2]],open(sys.argv[1],"x"),sort_keys=True,indent=2)' /absolute/path/nvmeof-path-spec.json SELECTION
 python3 experiments/gcp-rdma/risk_order.py /absolute/path/nvmeof-path-order.json --selection SELECTION --generate
 python3 experiments/gcp-rdma/risk_order.py /absolute/path/nvmeof-path-order.json --selection SELECTION
 python3 -c 'import json,sys; sys.path.insert(0,"experiments/kv-comparison"); import cloud_campaign as c; json.dump(c.make_focused_matrix(sys.argv[2]),open(sys.argv[1],"x"),sort_keys=True,separators=(",",":"))' /absolute/path/nvmeof-path-matrix.json SELECTION
-python3 experiments/kv-comparison/nvmeof_path.py --settings-only --matrix /absolute/path/nvmeof-path-matrix.json --output /absolute/path/nvmeof-path-settings
 ```
 
 Seal and approval follow the leased A/B rules above. If the many-files canary
@@ -677,8 +674,8 @@ Seal and approval follow the leased A/B rules above. If the many-files canary
 `live_export_mode: "per_file"` in each live job, generate the matrix again and
 seal again. A new launch needs a new approval.
 
-`nvmeof_path_fix` (37 cases, run 13) is the confirmation selection for the `wal_replay` owner history,
-lease-ahead and polled writes. It uses the same hosts, reservation, expiry and commands (`SELECTION` =
+`nvmeof_path_fix` (27 cases) is the confirmation selection for the `wal_replay` owner history
+and polled writes. It uses the same hosts, reservation, expiry and commands (`SELECTION` =
 `nvmeof_path_fix`). Its first 8 cases are canaries; the fourth stops the run when its cold read is not
 device-served.
 
@@ -743,70 +740,6 @@ unchanged, including `--driver-concurrency`, `--pacing-ms`, `--checkpoints`,
 `run.py` refuses a paced cell instead of claiming one. A limited
 `--checkpoints N` replay still verifies the complete frozen source and reuses
 its digest at N for the paired native and remote replays.
-
-### W1 controller loss inside a replay cell (`--controller-loss`)
-
-`--controller-loss <mid-frame|after-adoption|during-flush>` turns one replay
-into an S1-4 or M7 cell. The launcher starts the replay unchanged, then waits
-for the point on an observed live sample. The injector's own precondition and
-every point need a completed checkpoint, so a sample counts only when the
-checkpoint watermark is at least 1. The point itself is the edge of the live
-counter the engine exports for that moment:
-
-| Point | Observed edge |
-|---|---|
-| `mid-frame` | `tidehunter_nvmeof_live_completed_write_ops_total` advanced |
-| `after-adoption` | an adoption exchange counter advanced |
-| `during-flush` | `leased_flushes_total` or `leased_flush_covered_frames_total` advanced |
-
-Sampling is one second by default
-(`--controller-loss-probe-seconds`), and the wait is bounded by
-`--controller-loss-gate-timeout` (default: `2 * --deadline + 600 s`, because the
-paired native replay may run the whole deadline first). A point that
-is never observed fails the cell with its whole sample series; it never injects
-at an unproven time.
-
-When the point fires, the launcher runs the package `fault_inject.py` on the
-host that holds the controller, through the same executor as every other guest
-command. That host is the coordinator by default, because the coordinator is
-the only NVMe-oF initiator in this deployment; `--controller-loss-host`
-overrides it for a rehearsal. The target is owner `--controller-loss-owner`
-(default 1) at the owner's live service window; `--controller-loss-nqn` pins
-one exact target instead.
-
-The cell id is `S1-4-<point>-<tier>` for `--stage stage1` and
-`M7-<point>-<tier>` for `--stage stage2`; the launcher derives it, refuses a
-mismatch, and hashes the point into the cell's config hash so a changed point
-reruns the cell. It passes only when the replay completes, the audit is equal,
-the injector reports typed recovery (reconnect, write progress, identical
-readback, no fail-stop, no new data-plane error), and a new verified controller
-connection followed the loss. The gate series and the injector record travel as
-cell evidence under `controller-loss/`.
-
-```sh
-python3 experiments/gcp-rdma/manual_sui.py --stage stage2 \
-  --cell-id M7-mid-frame-native --controller-loss mid-frame \
-  --transport tcp \
-  --fleet-state $STATE2 --fleet-config experiments/gcp-rdma/config.json \
-  --build $CAMPAIGN_ROOT/build --fixture $FIXTURE --schema $SCHEMA \
-  --output $CAMPAIGN_ROOT/stage2/M7-mid-frame-native \
-  --guest-root /mnt/tidehunter-kv-comparison/$RUN/guest --coordinator $RUN-0 \
-  --owners $RUN-1,$RUN-2 --durability-tier native \
-  --bucket-prefix gs://mysten-research-bench-artifacts/$CAMPAIGN \
-  --ledger $CAMPAIGN_ROOT/campaign-ledger.json
-```
-
-`mid-frame` and `after-adoption` both fire on the real workload: a leased frame
-completion is recorded per completed write I/O, and the coordinator submits an
-adoption of the written prefix as soon as delivered receipts advance it.
-
-`during-flush` can only fire when the write path submits a covering namespace
-flush. That needs a frame at or above `leased_flush_min_frame_bytes` (64 KiB)
-on the Synchronous tier; the Native tier acknowledges every frame at
-completion and never flushes, so a Native `during-flush` cell fails closed on
-the observation, and a replayed checkpoint group smaller than 64 KiB does the
-same on Synchronous. A cell whose point is not reachable therefore fails closed
-instead of claiming the point.
 
 Resume: keep one stable `--ledger /absolute/campaign-ledger.json`. The launcher
 records the cell (`--cell-id`) as running before it prepares or installs
@@ -1148,12 +1081,11 @@ for stage in stage1 stage2; do
 done
 ```
 
-Stage 1 has 16 `manual_sui.py` cells and 18 `fault_cells.py` cells (S1-2S 4,
+Stage 1 has 7 `manual_sui.py` cells and 18 `fault_cells.py` cells (S1-2S 4,
 S1-3S 2, S1-5S 8, S1-6S 4); stage 2 has the rows `--list stage2` prints. Every
 row is one cell: pass its id as `--cell-id` (manual_sui) or `--cell`
 (fault_cells), its `tier` as `--durability-tier` when the driver does not derive
-it, and its `run` column after `--` on manual_sui. `S1-4` and `M7` rows also
-take `--controller-loss <point>`; `S1-5S` rows are the plan's `M8` view and are
+it, and its `run` column after `--` on manual_sui. `S1-5S` rows are the plan's `M8` view and are
 recorded once, in stage 1. The examples below show one row of each kind; the
 loop above is the authoritative list.
 
@@ -1186,17 +1118,6 @@ python3 experiments/gcp-rdma/manual_sui.py --stage stage1 \
   --coordinator $RUN-0 --owners $RUN-1,$RUN-2 \
   --bucket-prefix $BUCKET --ledger $LEDGER \
   -- --lifecycle-checks --tail-checkpoints 64
-
-python3 experiments/gcp-rdma/manual_sui.py --stage stage1 \
-  --cell-id S1-4-mid-frame-native --controller-loss mid-frame \
-  --durability-tier native \
-  --transport tcp \
-  --fleet-state $STATE1 --fleet-config experiments/gcp-rdma/config.json \
-  --build $BUILD --fixture $FIXTURE --schema $SCHEMA \
-  --output $CAMPAIGN_ROOT/stage1/S1-4-mid-frame-native \
-  --guest-root /mnt/tidehunter-kv-comparison/$RUN/guest \
-  --coordinator $RUN-0 --owners $RUN-1,$RUN-2 \
-  --bucket-prefix $BUCKET --ledger $LEDGER
 
 python3 experiments/gcp-rdma/fault_cells.py --cell S1-2S-publication-native \
   --transport tcp \
@@ -1695,8 +1616,7 @@ See `access-audit.json` for the queried permissions and exact observations.
    environment. The public candidate
    `projects/cloud-hpc-image-public/global/images/hpc-rocky-linux-9-v20260930`
    was READY when queried, but is **not** admitted as an application-ready
-   image. It does not establish Docker images, Python packages, exact libfabric
-   2.6.0, NVMe target modules or application ABI compatibility.
+   image. It does not establish Docker images, Python packages, NVMe target modules or application ABI compatibility.
 5. Approve the complete cost quote and fill `budget.json`; then qualify exact
    release artifacts and run non-allocating preflight before enabling launch.
 
@@ -1821,9 +1741,8 @@ Ask an administrator to verify or provision, without exposing long-lived keys:
 
 The reviewed guest image must already contain Python 3.11 or later, PyYAML, OpenSSL 3, curl,
 `ldd`, systemd, Docker and the pinned campaign images, NVMe tools and applicable
-kernel `nvmet`/`nvme-rdma` support, and libfabric 2.6.0 in standard dynamic
-loader paths plus `fi_info` from the pinned project setup. Guest admission
-requires exactly one linked libfabric and `fi_info --version` reporting 2.6.0.
+kernel `nvmet`/`nvme-rdma` support, and `ibv_devinfo` (libibverbs-utils) on the
+owner service PATH: an RDMA owner does not start without its card's limits.
 Valkey RDMA additionally needs the matching RDMA-CM/verbs libraries, device
 access, provider and memory-registration support. Preinstalled software
 providers are not proof of physical RDMA or supported NVMe/RDMA operation.
@@ -1864,7 +1783,7 @@ mode rejects NVMe backends and GCP never offers EFA. NVMe/RDMA reads the indepen
 copied sealed export image, not the original WAL, and must not be labelled as
 native NVMe or as proven NAND reads. Sui has no Valkey reader. The Sui replay
 harness has a live NVMe-oF cell (`tidehunter_nvme_rdma` in `sui_cells`, built
-with `experiments/sui-checkpoint/build.py prepare --fabric --nvmeof`), but the
+with `experiments/sui-checkpoint/build.py prepare`), but the
 workflow and the manual launcher do not admit a Sui specification with that
 cell yet; a launched Sui replay remains native versus owner RPC transports.
 Before allocation the exact qualified image must show the selected initiator
@@ -2003,13 +1922,11 @@ python3 experiments/gcp-rdma/prepare.py --engine "$PWD" \
 ```
 
 The builder resolves the local image to its immutable Docker image ID, records
-that ID and the source-bound recipe hash, and compiles the pinned Valkey and
-libfabric sources in Rocky 9. The output-owned fabric prefix is used for the
-unchanged host-side software qualification; it is not evidence of hardware
-RDMA. The checkout is mounted read-only, while output paths are mounted at the
-same absolute paths. The binary, FDB client, fabric library and selected Valkey
-executables must satisfy the Rocky 9 glibc/GLIBCXX limits. `--build-container`
-and `--fabric-prefix` are mutually exclusive. The host still needs Docker and
+that ID and the source-bound recipe hash, and compiles the package and the pinned
+Valkey sources in Rocky 9. The host-side software qualification is not evidence
+of hardware RDMA. The checkout is mounted read-only, while output paths are mounted at the
+same absolute paths. The binary, FDB client and selected Valkey
+executables must satisfy the Rocky 9 glibc/GLIBCXX limits. The host still needs Docker and
 the existing local qualification dependencies, including the pinned FDB
 client preparation prerequisites. No cloud machine is used for this build.
 The build container has an independent absolute deadline across toolchain

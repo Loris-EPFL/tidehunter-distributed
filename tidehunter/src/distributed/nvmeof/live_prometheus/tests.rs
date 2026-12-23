@@ -13,16 +13,12 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
     producer.record_leased_worker_spin_hit();
     producer.record_leased_worker_spin_skip();
     producer.record_leased_worker_wait_polls(3);
-    producer.record_leased_flush(3, 12_288);
-    producer.record_leased_flush_completion(2_000_000_000);
     producer.record_leased_packed_page_deferrals(2, 3_000_000_000);
     producer.record_leased_packed_page_overlap_waits(1, 1_000_000_000);
-    producer.record_read_lane_pin_failure();
     producer.record_leased_skip();
     producer.record_extent_lease();
     producer.record_adoption(false);
     producer.record_adoption(true);
-    producer.record_fua_write();
     producer.record_terminal_write_outcomes(1, 2, 2048);
     producer.record_timing(LiveTimingStage::LeasedWrite, 1_000_000_000, 1);
     for (stage, ns, samples) in [
@@ -40,13 +36,11 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
     producer.record_adoption_history_full_settle();
     producer.record_resume_attempt();
     producer.record_resume_attempt();
-    producer.record_resume_rewrite(3);
     producer.record_resume_refused();
     producer.record_resume_failed_step(1);
     producer.record_resume_failed_step(3);
     producer.record_lease_profile(crate::distributed::tcp::LeaseProfile {
         reserve_ns: 1_000_000_000,
-        namespace_sync_ns: 2_000_000_000,
         publish_ns: 3_000_000_000,
     });
     producer.record_adopt_profile(crate::distributed::tcp::AdoptProfile {
@@ -103,29 +97,20 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
         ("leased_put_completion_samples_total", 6.0),
         ("leased_put_ack_seconds_total", 10.0),
         ("leased_put_ack_samples_total", 7.0),
-        ("leased_flushes_total", 1.0),
-        ("leased_flush_seconds_total", 2.0),
-        ("leased_flush_samples_total", 1.0),
-        ("leased_flush_covered_frames_total", 3.0),
-        ("leased_flush_bytes_total", 12288.0),
         ("leased_packed_page_deferrals_total", 2.0),
         ("leased_packed_page_deferral_seconds_total", 3.0),
         ("leased_packed_page_overlap_waits_total", 1.0),
         ("leased_packed_page_overlap_wait_seconds_total", 1.0),
-        ("read_lane_pin_failures_total", 1.0),
         ("adoption_async_seconds_total", 4.0),
         ("adoption_async_samples_total", 2.0),
         ("adoption_settle_seconds_total", 6.0),
         ("adoption_settle_samples_total", 3.0),
         ("adoption_history_full_settles_total", 1.0),
         ("resume_attempts_total", 2.0),
-        ("resume_rewrites_total", 1.0),
-        ("resume_frames_total", 3.0),
         ("resume_refused_total", 1.0),
         ("resume_failed_step_session_total", 1.0),
         ("resume_failed_step_probe_total", 1.0),
         ("lease_reserve_seconds_total", 1.0),
-        ("lease_namespace_sync_seconds_total", 2.0),
         ("lease_publish_seconds_total", 3.0),
         ("lease_profile_samples_total", 1.0),
         ("adopt_owner_seconds_total", 5.0),
@@ -189,7 +174,6 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
         counter("tidehunter_nvmeof_live_adoption_sync_exchanges_total"),
         1.0
     );
-    assert_eq!(counter("tidehunter_nvmeof_live_fua_writes_total"), 1.0);
     assert_eq!(
         counter("tidehunter_nvmeof_live_failed_write_ops_total"),
         1.0

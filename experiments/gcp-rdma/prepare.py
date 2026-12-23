@@ -74,6 +74,15 @@ def admit_selected_features(spec, manifest):
     if not artifacts <= set(manifest.get('files', {})):
         raise ValueError('runtime omits selected leased or native Valkey artifacts')
 
+def valkey_source_required(spec, focused):
+    """The full-profile guest qualification starts Valkey for every standard package."""
+    if not focused:
+        return True
+    return ("valkey_rdma" in spec["backends"]
+            or ("valkey_tcp" in spec["backends"]
+                and spec.get("diagnostics", {}).get("valkey_profile_limit", 0) != 0))
+
+
 def admit_rocky9_abi(abi):
     for family, maximum in (('GLIBC', (2, 34)), ('GLIBCXX', (3, 4, 29))):
         for version in abi['version_requirements'][family]:
@@ -83,8 +92,7 @@ def admit_rocky9_abi(abi):
 
 def admit_sui_tool_abi(path):
     admit_rocky9_abi(cloud_package.abi_requirements(
-        [cloud_package.elf_identity(Path(path).resolve(strict=True),
-                                     provider='gcp')]))
+        [cloud_package.elf_identity(Path(path).resolve(strict=True))]))
 
 def qualification_backend_arguments(focused, admitted):
     """`--backends` for the packaged qualification run.
@@ -118,19 +126,6 @@ def remove_build_container(name, owner):
         raise RuntimeError(f'build container cleanup failed: {removed.stderr}')
 
 
-# Desktop build containers must stay inside the benchmark slot limits. The
-# systemd scope around the docker client does not cover the daemon's container
-# cgroup, so pass the resource bounds to docker itself.
-BUILD_CONTAINER_LIMITS = (
-    "--memory", "16g",
-    "--memory-swap", "16g",
-    "--cpuset-cpus", "0-4,6-12,16-20,22-28",
-    "--cpu-shares", "2",
-    "--device-read-bps", "/dev/nvme0n1:100mb",
-    "--device-write-bps", "/dev/nvme0n1:100mb",
-)
-
-
 def container_build(engine, output, image_name, timeout, deadline, with_valkey, *, focused=False, focused_valkey=False, admission_options=False, paper_client=False):
     image = cloud_package.command(['docker', 'image', 'inspect', '--format', '{{.Id}}', image_name])
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
@@ -143,7 +138,6 @@ def container_build(engine, output, image_name, timeout, deadline, with_valkey, 
     expiry = int(time.time() + deadline - time.monotonic() - 1200)
     cloud_package.dump(output / 'build-container-owner.json', {'name': name, 'owner': owner, 'deadline_epoch': expiry})
     argv = ['docker', 'run', '--rm', '--name', name, '--label', 'io.tidehunter.gcp-build.owner=' + owner,
-            *BUILD_CONTAINER_LIMITS,
             '--user', f'{os.getuid()}:{os.getgid()}',
             '--mount', f'type=bind,src={engine},dst={engine},readonly',
             '--mount', f'type=bind,src={output},dst={output}',
@@ -191,7 +185,7 @@ def wants_paper_client(spec, paper_client=None):
     return cloud_campaign.requires_paper_client(spec.get('selection'))
 
 
-def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, build_container=None,
+def prepare(engine, output, revision, deadline_seconds, spec_path=None, build_container=None,
             manual_allow_dirty=False, nvmet_fix_prefix=None, paper_client=None, sui_tool=None,
             sui_tool_native=None):
     engine = Path(engine).resolve(strict=True)
@@ -239,18 +233,11 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
     output = Path(output).absolute()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     deadline = time.monotonic() + deadline_seconds
-    if build_container:
-        if fabric is not None:
-            raise ValueError('--fabric-prefix cannot be combined with --build-container')
-        fabric = output / 'fabric'
-    else:
-        fabric = Path(fabric).resolve(strict=True)
     valkey_source = None
     spec = None
     if spec_path is not None:
         spec = json.loads(Path(spec_path).read_text())
-        if ('valkey_rdma' in spec['backends'] or
-                ('valkey_tcp' in spec['backends'] and spec.get('diagnostics', {}).get('valkey_profile_limit', 0))):
+        if valkey_source_required(spec, focused):
             if focused_valkey:
                 valkey_source = engine.parent / 'checkpoint-work/gcp-manual-qualified-b35a62e24b47faaf/valkey-source'
                 cloud_package.valkey_source_identity(valkey_source)
@@ -277,13 +264,12 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
         container_build(engine, output, build_container, remaining, deadline, valkey_source is not None,
                         **profile_args, **build_args)
     else:
-        cloud_package.build(snapshot, build, fdb, fabric, timeout=remaining, valkey_source=valkey_source,
+        cloud_package.build(snapshot, build, fdb, timeout=remaining, valkey_source=valkey_source,
                             **profile_args, **build_args)
     if build_container:
         built = json.loads((build / 'build.json').read_text())
         admit_rocky9_abi(cloud_package.abi_requirements(
-            ([built['binary'], built['fabric_build']] if focused else
-             [built['binary'], built['fdb']['elf'], built['fabric_build']]) +
+            ([built['binary']] if focused else [built['binary'], built['fdb']['elf']]) +
             ([built['valkey_rdma']['server_elf'], built['valkey_rdma']['cli_elf'],
               built['valkey_rdma']['benchmark_elf']] if valkey_source else []) +
             ([built['admission_options']['binary']] if admission_options else []) +
@@ -308,11 +294,9 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
     if focused:
         for key in ('FDB_CLIENT_LIB_DIR', 'FDB_CLIENT_LIB_PATH', 'LIBRARY_PATH'):
             env.pop(key, None)
-        env.update({'LD_LIBRARY_PATH': str(fabric / 'lib'), 'FI_PROVIDER': 'tcp;ofi_rxm'})
     else:
-        shutil.copy2((fabric / 'lib/libfabric.so.1').resolve(strict=True), fdb / 'lib/libfabric.so.1')
         env.update({'FDB_CLIENT_LIB_DIR': str(fdb / 'lib'), 'FDB_CLIENT_LIB_PATH': str(fdb / 'lib'),
-                    'LD_LIBRARY_PATH': f'{fdb}/lib:{fabric}/lib', 'FI_PROVIDER': 'tcp;ofi_rxm'})
+                    'LD_LIBRARY_PATH': str(fdb / 'lib')})
     raw = output / 'qualification-raw'
     qualification_command = [sys.executable, engine / 'experiments/kv-comparison/campaign.py', '--manifest',
                              engine / 'experiments/kv-comparison/ci.json', '--binary', package / 'runtime/bin/kv-research',
@@ -395,8 +379,7 @@ def main():
     parser.add_argument('--engine', type=Path, default=ROOT)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--revision', required=True)
-    parser.add_argument('--fabric-prefix', type=Path)
-    parser.add_argument('--build-container', help='local Rocky 9 build image; builds fabric and Valkey inside it')
+    parser.add_argument('--build-container', help='local Rocky 9 build image; builds the package and Valkey inside it')
     parser.add_argument('--deadline', type=int, default=10800)
     parser.add_argument('--spec', type=Path)
     parser.add_argument('--sui-tool', type=Path,
@@ -419,9 +402,7 @@ def main():
     if args.admit_transfer:
         result = admit_transfer(args.output, args.revision)
     else:
-        if bool(args.fabric_prefix) == bool(args.build_container):
-            parser.error('KV preparation requires exactly one of --fabric-prefix and --build-container')
-        result = prepare(args.engine, args.output, args.revision, args.fabric_prefix, args.deadline, args.spec,
+        result = prepare(args.engine, args.output, args.revision, args.deadline, args.spec,
                          args.build_container, manual_allow_dirty=args.manual_allow_dirty,
                          nvmet_fix_prefix=args.nvmet_fix_prefix, sui_tool=args.sui_tool,
                          sui_tool_native=args.sui_tool_native)

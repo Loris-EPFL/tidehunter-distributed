@@ -1,3 +1,4 @@
+import copy
 import json
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ import cloud_campaign
 import fair_campaign
 import gcp_qualify_bootstrap
 import manual_campaign
+import matched_settings
 import next_fleet_campaign as campaign
 import paper_campaign
 
@@ -54,60 +56,62 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(cloud_campaign.selection_owner_hosts(campaign.W1B), 5)
         self.assertEqual(cloud_campaign.selection_owner_hosts(campaign.W3A), 0)
         self.assertEqual(cloud_campaign.selection_owner_hosts(campaign.W3B), 0)
-        w1a = campaign.fleet_cells(campaign.W1A)
-        self.assertEqual([job["value_size"] for job in w1a], [4096, 16384])
-        self.assertEqual([len(job["paper"]["workloads"]) for job in w1a],
-                         [47, 17])
-        w1b = campaign.fleet_cells(campaign.W1B)
-        self.assertEqual([job["value_size"] for job in w1b], [1024])
-        self.assertEqual([len(job["paper"]["workloads"]) for job in w1b], [43])
-        w3a = campaign.fleet_cells(campaign.W3A)
-        self.assertEqual([job["value_size"] for job in w3a], [4096, 16384])
-        self.assertEqual([len(job["paper"]["workloads"]) for job in w3a],
-                         [39, 15])
-        w3b = campaign.fleet_cells(campaign.W3B)
-        self.assertEqual([job["value_size"] for job in w3b], [1024])
-        self.assertEqual([len(job["paper"]["workloads"]) for job in w3b], [35])
+        self.assertEqual([job["value_size"] for job in campaign.fleet_cells(campaign.W1A)],
+                         [4096, 16384])
+        self.assertEqual([job["value_size"] for job in campaign.fleet_cells(campaign.W3A)],
+                         [4096, 16384])
         self.assertEqual(len(campaign.fleet_cells(campaign.W2)), 1)
         self.assertEqual(len(campaign.fleet_cells(campaign.W2N)), 1)
         self.assertEqual(campaign.LAUNCH_ORDER,
                          ("w2", "w2n", "w1a", "w1b", "w3a", "w3b"))
 
-    def test_part_a_part_b_order_and_native_replacement(self):
-        w1_4k = campaign.fleet_cells(campaign.W1A)[0]["paper"]["workloads"]
-        names = [w["name"] for w in w1_4k]
-        self.assertEqual(names[:4], [
-            "write-c16-k1", "write-c16-k1-window1",
-            "write-batch-c16-k16", "write-batch-c16-k16-window1"])
-        self.assertTrue(all(w.get("window_control") for w in w1_4k[:4]))
-        self.assertLess(names.index("read-c16-post"), names.index("read-batch-k4-c16"))
-        self.assertLess(names.index("read-c1"), names.index("write-c8"))
-        sweep_reads = [i for i, n in enumerate(names) if n.startswith("sweep-read-c")]
-        sweep_writes = [i for i, n in enumerate(names)
-                        if n.startswith(("sweep-write-c", "sweep-mix50-c"))]
-        self.assertLess(max(sweep_reads[:6]), min(sweep_writes))
-        self.assertEqual(sum(1 for n in names if "-lanes" in n), 4)
-        self.assertEqual(sum(1 for n in names if n.endswith(("-interrupt", "-polled"))), 4)
+    def test_both_arms_run_the_same_rows_in_the_same_order(self):
+        wide = ["read-c1", "read-c4", "read-c8", "read-c16", "read-c1-again",
+                "read-c16-again", "sweep-read-c64", "sweep-read-c256", "write-c1",
+                "write-c8", "write-c16", "mix50-c8", "mix50-c16", "sweep-write-c64",
+                "write-batch-k16-c16", "read-c16-post", "read-batch-k16-c16",
+                "read-batch-k16-c1"]
+        narrow = [name for name in wide if not name.startswith("sweep-")]
+        for dist, native, size in ((campaign.W1A, campaign.W3A, 4096),
+                                   (campaign.W1A, campaign.W3A, 16384),
+                                   (campaign.W1B, campaign.W3B, 1024)):
+            jobs = {selection: next(job for job in campaign.fleet_cells(selection)
+                                    if job["value_size"] == size)
+                    for selection in (dist, native)}
+            names = {selection: [row["name"] for row in job["paper"]["workloads"]]
+                     for selection, job in jobs.items()}
+            expected = narrow if size == 16384 else wide
+            self.assertEqual(names[native], expected)
+            # The polled read is a distributed transport option beside read-c1.
+            self.assertEqual(names[dist], expected if size == 16384 else
+                             expected[:1] + ["sweep-read-c1-polled"] + expected[1:])
+            matched_settings.compare_arm_jobs(jobs[native], jobs[dist])
+        jobs[campaign.W3B]["paper"]["workloads"].pop()
+        with self.assertRaisesRegex(matched_settings.MatchedSettingsError, "rows or their order"):
+            matched_settings.compare_arm_jobs(jobs[campaign.W3B], jobs[campaign.W1B])
 
-        w3_4k = campaign.fleet_cells(campaign.W3A)[0]["paper"]["workloads"]
-        self.assertEqual(len(w3_4k), 39)
-        self.assertEqual([w["name"] for w in w3_4k[:4]], [
-            "state-match-write-c16-k1-a", "state-match-write-c16-k1-b",
-            "state-match-write-batch-c16-k16-a",
-            "state-match-write-batch-c16-k16-b"])
-        self.assertTrue(all(w.get("state_matching") for w in w3_4k[:4]))
-        self.assertFalse(any(w.get("window_control") or w.get("read_lanes")
-                             or w.get("live_poll_queues") is not None
-                             for w in w3_4k))
-        w1_1k = campaign.fleet_cells(campaign.W1B)[0]["paper"]["workloads"]
-        w3_1k = campaign.fleet_cells(campaign.W3B)[0]["paper"]["workloads"]
-        self.assertEqual([w["name"] for w in w3_1k],
-                         [w["name"] for w in w1_1k if not (
-                             w["name"].endswith(("-interrupt", "-polled"))
-                             or "-lanes" in w["name"])])
-        self.assertEqual(
-            [w["name"] for w in campaign.fleet_cells(campaign.W3A)[1]["paper"]["workloads"]],
-            [w["name"] for w in paper_campaign.parallel_device_workloads()])
+    def test_a_repeat_window_runs_only_the_listed_rows(self):
+        full = campaign.fleet_cells(campaign.W1A)
+        keep = {4096: ["write-c1", "write-c8"]}
+        drops = sorted(f"{cell['value_size']}:{row['name']}" for cell in full
+                       for row in cell["paper"]["workloads"]
+                       if row["name"] not in keep.get(cell["value_size"], ()))
+        spec = campaign.cloud_spec(campaign.W1A, drops)
+        cells = fair_campaign.admit_guest_spec(spec)
+        self.assertEqual([(cell["value_size"], [row["name"] for row in cell["paper"]["workloads"]])
+                          for cell in cells], [(4096, keep[4096])])
+        self.assertNotEqual(cells[0]["case_id"], full[0]["case_id"])
+        self.assertEqual(campaign.admit_spec(spec), cells)
+        budget = {**fair_campaign.fair_budget_document(selection=campaign.W1A)["campaign"],
+                  "spent_usd": 1975.31}
+        fair_campaign.admit_window_budget(spec, (), {"campaign": budget}, 2500.0)
+        # The guest refuses a cell that is not the reviewed one with fewer rows.
+        other = copy.deepcopy(cells[0])
+        other["paper"]["measurement_seconds"] = 1
+        with self.assertRaisesRegex(ValueError, "differs from the reviewed"):
+            fair_campaign.admit_reviewed_case(other)
+        with self.assertRaisesRegex(ValueError, "reviewed rows"):
+            campaign.cloud_spec(campaign.W1A, ["4096:no-such-row"])
 
     def test_host_setup_min_free_is_owner_only(self):
         w1 = campaign.FLEET_BY_SELECTION[campaign.W1A]["host_setup"]
@@ -127,7 +131,7 @@ class NextFleetCampaignTest(unittest.TestCase):
             self.assertEqual(job["coordinator_cache_bytes"], 0)
             self.assertEqual(job["backend"], "tidehunter_nvme_rdma")
             self.assertEqual(job["owner_count"], 5)
-            self.assertEqual(job["coordinator_read_memory_allowance_bytes"], 10804527104)
+            self.assertEqual(job["coordinator_read_memory_allowance_bytes"], 512 * 1024**2)
             self.assertFalse(job.get("read_lanes"))
             self.assertFalse(job.get("live_poll_queues"))
         for job in (campaign.fleet_cells(campaign.W3A)
@@ -145,9 +149,9 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(w2["databases"], [
             "live/store/perpetual", "live/checkpoints",
             "live/store/epoch_1287", "live/store/epoch_1288"])
-        self.assertEqual(
-            w2.get("memory_gauge_interval_secs"), 0,
-            "the W2 sharded config disables the periodic memory-gauge walk")
+        self.assertNotIn(
+            "memory_gauge_interval_secs", w2,
+            "the W2 sharded config keeps the native default memory-gauge interval")
         w2n = campaign.fleet_cells(campaign.W2N)[0]
         self.assertEqual(w2n["case_kind"], "sui_restore")
         self.assertEqual(w2n["selection"], campaign.W2N)
@@ -172,11 +176,15 @@ class NextFleetCampaignTest(unittest.TestCase):
                                  dry["campaign"]["estimated_cents"])
             self.assertTrue(dry["fits_window"])
             self.assertEqual(campaign.admit_spec(spec), campaign.fleet_cells(selection))
+            self.assertEqual(spec["client_memory_mib"], 101 * 1024)
+            self.assertEqual(spec["fleet_memory_mib"],
+                             101 * 1024 if selection in (campaign.W2N, campaign.W3A, campaign.W3B)
+                             else 108 * 1024)
         self.assertEqual(prices[campaign.W2], (4, 9668, 3616))
-        self.assertEqual(prices[campaign.W1A], (6, 14500, 8734))
-        self.assertEqual(prices[campaign.W1B], (5, 12084, 7457))
-        self.assertEqual(prices[campaign.W3A], (6, 2418, 1322))
-        self.assertEqual(prices[campaign.W3B], (6, 2418, 1380))
+        self.assertEqual(prices[campaign.W1A], (4, 9668, 5694))
+        self.assertEqual(prices[campaign.W1B], (4, 9668, 5025))
+        self.assertEqual(prices[campaign.W3A], (4, 1612, 984))
+        self.assertEqual(prices[campaign.W3B], (3, 1210, 672))
         self.assertEqual(prices[campaign.W2N], (4, 1612, 603))
         for selection in (campaign.W1B, campaign.W3A, campaign.W3B):
             self.assertEqual(
@@ -200,24 +208,24 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual([row["launchable"] for row in plan["windows"]],
                          [True] * 6)
         self.assertEqual([row["budget"]["spent_cents"] for row in plan["windows"]],
-                         [80542, 84158, 84761, 93495, 100952, 102274])
+                         [80542, 84158, 84761, 90455, 95480, 96464])
         self.assertEqual([row["budget"]["estimated_cents"] for row in plan["windows"]],
-                         [3616, 603, 8734, 7457, 1322, 1380])
+                         [3616, 603, 5694, 5025, 984, 672])
         self.assertEqual([row["budget"]["ceiling_cents"] for row in plan["windows"]],
-                         [9668, 1612, 14500, 12084, 2418, 2418])
+                         [9668, 1612, 9668, 9668, 1612, 1210])
         self.assertEqual(plan["image_receipt"], {
             "minted_by": campaign.W1A,
             "pinned_by": [campaign.W1B, campaign.W3A, campaign.W3B]})
         self.assertEqual(plan["restore_image_receipt"], {
             "minted_by": campaign.W2, "pinned_by": [campaign.W2N]})
         self.assertEqual((plan["budget"]["cap_usd"], plan["budget"]["stop_usd"]),
-                         (2400.0, 2400.0))
+                         (2500.0, 2500.0))
         self.assertEqual((plan["estimated_cents"], plan["admitted_ceiling_cents"]),
-                         (23112, 42700))
+                         (16594, 33438))
         self.assertEqual(plan["launchable_windows"], 6)
         text = campaign.format_plan(plan)
         self.assertNotIn("NOT LAUNCHABLE", text)
-        refused = campaign.format_plan(campaign.plan(spent_cents=240000))
+        refused = campaign.format_plan(campaign.plan(spent_cents=250000))
         self.assertIn("NOT LAUNCHABLE fair_sui_restore:", refused)
 
     def test_caps_and_admission_for_all_six_windows(self):
@@ -229,7 +237,7 @@ class NextFleetCampaignTest(unittest.TestCase):
             budget = fair_campaign.fair_budget_document(
                 selection=selection)["campaign"]
             self.assertEqual((budget["cap_usd"], budget["watch_stop_usd"]),
-                             (2400.0, 2400.0))
+                             (2500.0, 2500.0))
         for row in campaign.plan(spent_cents=0)["windows"]:
             selection = row["fleet"]
             spec = campaign.cloud_spec(selection)
@@ -237,16 +245,16 @@ class NextFleetCampaignTest(unittest.TestCase):
                 selection=selection)["campaign"],
                 "spent_usd": row["budget"]["spent_cents"] / 100}
             admitted = fair_campaign.admit_window_budget(
-                spec, (), {"campaign": budget}, 2400.0)
+                spec, (), {"campaign": budget}, 2500.0)
             self.assertEqual((admitted["cap_usd"], admitted["watch_stop_usd"]),
-                             (2400.0, 2400.0))
+                             (2500.0, 2500.0))
         fresh_budget = {**fair_campaign.fair_budget_document(
             selection=campaign.W2)["campaign"], "spent_usd": 0.0}
         admitted = fair_campaign.admit_window_budget(
             campaign.cloud_spec(campaign.W2), (),
-            {"campaign": fresh_budget}, 2400.0)
+            {"campaign": fresh_budget}, 2500.0)
         self.assertEqual((admitted["cap_usd"], admitted["watch_stop_usd"]),
-                         (2400.0, 2400.0))
+                         (2500.0, 2500.0))
         with self.assertRaisesRegex(ValueError, "watch stop"):
             fair_campaign.admit_window_budget(
                 campaign.cloud_spec(campaign.W2), (),
@@ -255,24 +263,19 @@ class NextFleetCampaignTest(unittest.TestCase):
     def test_duration_model_matches_measured_next_window(self):
         # out-next-w1w3-cec86c89 measured wall time: completed phase elapsed
         # plus the 30 s gap before each row.
-        w1 = campaign.fleet_cells(campaign.W1A)[0]["paper"]["workloads"]
+        w1 = campaign.fleet_cells(campaign.W1A)[0]["paper"]["workloads"] * 2
         measured_w1_32 = 986.98 + 24.916 + 4948.2 + 32 * 30
         modeled_w1_32 = campaign.modeled_case_seconds(campaign.W1A, 4096, w1[:32])
         self.assertLess(abs(modeled_w1_32 - measured_w1_32) / measured_w1_32, 0.01)
 
+        # The 23 rows W3 4 KiB ran then, by kind: the model charges no more.
+        write, read, mix = {"kind": "write"}, {"kind": "read"}, {"kind": "mix50"}
+        measured_rows = [write] * 4 + [read] * 4 + [write] * 2 + [mix] * 6 + [read] * 13
         measured_w3_4k = 7549.8
-        modeled_w3_4k = campaign.modeled_case_seconds(campaign.W3A, 4096)
+        modeled_w3_4k = campaign.modeled_case_seconds(campaign.W3A, 4096, measured_rows)
         self.assertLess(abs(modeled_w3_4k - measured_w3_4k) / measured_w3_4k, 0.01)
-        self.assertGreater(modeled_w3_4k, 7000)
-
-        w3_1k = campaign.fleet_cells(campaign.W3B)[0]["paper"]["workloads"]
-        completed = [w for i, w in enumerate(w3_1k) if i <= 18 and i != 11]
-        self.assertEqual(len(completed), 18)
-        measured_w3_1k = 465.368 + 80.035 + 7030.9 + 18 * 30
-        modeled_w3_1k = campaign.modeled_case_seconds(campaign.W3B, 1024, completed)
-        self.assertLess(abs(modeled_w3_1k - measured_w3_1k) / measured_w3_1k, 0.02)
         self.assertGreater(campaign.modeled_case_seconds(campaign.W1B, 1024) / 3600,
-                           2.5)
+                           1.5)
         for selection in campaign.PAPER_SELECTIONS:
             spec = campaign.cloud_spec(selection)
             fleet = campaign.FLEET_BY_SELECTION[selection]
@@ -321,11 +324,11 @@ class NextFleetCampaignTest(unittest.TestCase):
             for path, (stem, pinned) in zip(paths, expected):
                 go = json.loads(Path(path).read_text())
                 self.assertEqual(go["execution_status"], "DRAFT")
-                self.assertEqual(go["watch_stop_usd"], 2400.0)
+                self.assertEqual(go["watch_stop_usd"], 2500.0)
                 budget = json.loads(Path(go["budget_document"]).read_text())
                 self.assertEqual((budget["campaign"]["cap_usd"],
                                   budget["campaign"]["watch_stop_usd"]),
-                                 (2400.0, 2400.0))
+                                 (2500.0, 2500.0))
                 self.assertEqual(go["arguments"]["config"]["max_distance"], 1)
                 config = go["arguments"]["config"]
                 if pinned:
@@ -346,37 +349,29 @@ class NextFleetCampaignTest(unittest.TestCase):
                 "minted_by": campaign.W2, "pinned_by": [campaign.W2N]})
             self.assertEqual((document["budget"]["cap_usd"],
                               document["budget"]["stop_usd"]),
-                             (2400.0, 2400.0))
+                             (2500.0, 2500.0))
 
-    def test_sui_tool_pins_are_the_e23df9cf_rocky_builds(self):
-        self.assertEqual(
-            campaign.W2_SUI_TOOL_SHA256,
-            "17e4e95000fe8f346eff905acc653b6cdcc34f1e18016a69a5ede09e05ab600b")
-        self.assertEqual(
-            campaign.W2N_SUI_TOOL_SHA256,
-            "9eca6ea9c07b2dc98ea4ae951535dcc8a8d7a6ec165593e76aee37147a871ad2")
+    def test_each_restore_window_pins_its_own_sui_tool(self):
+        self.assertNotEqual(campaign.W2_SUI_TOOL_SHA256, campaign.W2N_SUI_TOOL_SHA256)
         self.assertEqual(campaign.fleet_cells(campaign.W2)[0]["sui_tool_sha256"],
                          campaign.W2_SUI_TOOL_SHA256)
         self.assertEqual(campaign.fleet_cells(campaign.W2N)[0]["sui_tool_sha256"],
                          campaign.W2N_SUI_TOOL_SHA256)
 
-    def test_workload_document_overrides_lanes_and_polled_queues(self):
+    def test_workload_document_overrides_polled_queues(self):
         options = {"path": "/tmp/db", "external_remote_config": {
-            "read_lanes": 8,
             "live_nvme": {"queue_geometry": {"io_queues": 4, "queue_size": 128,
                                              "poll_queues": 0},
                           "polled_writes": False}}}
         calls = []
         api = mock.MagicMock()
         api.dump.side_effect = lambda path, value: calls.append((path, value))
-        workload = {"name": "sweep-read-c64-lanes16", "read_lanes": 16}
-        path = paper_campaign._workload_config_document(
+        workload = {"name": "sweep-write-c1-interrupt", "live_poll_queues": 0,
+                    "live_polled_writes": False}
+        paper_campaign._workload_config_document(
             Path("/tmp/case"), None, options, workload, api)
-        self.assertEqual(path.name, "paper-config-row-sweep-read-c64-lanes16.json")
-        document = calls[-1][1]
-        self.assertEqual(document["external_remote_config"]["read_lanes"], 16)
-        self.assertEqual(
-            document["external_remote_config"]["live_nvme"]["queue_geometry"]["poll_queues"], 0)
+        self.assertEqual(calls[-1][0].name,
+                         "paper-config-row-sweep-write-c1-interrupt.json")
         workload = {"name": "sweep-write-c1-polled", "live_poll_queues": 1,
                     "live_polled_writes": True}
         paper_campaign._workload_config_document(
@@ -384,6 +379,7 @@ class NextFleetCampaignTest(unittest.TestCase):
         live = calls[-1][1]["external_remote_config"]["live_nvme"]
         self.assertEqual(live["queue_geometry"]["poll_queues"], 1)
         self.assertTrue(live["polled_writes"])
+        self.assertNotIn("read_lanes", calls[-1][1]["external_remote_config"])
 
 
 if __name__ == "__main__":

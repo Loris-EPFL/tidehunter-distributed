@@ -10,20 +10,25 @@ import cloud_controller
 
 
 class OwnerPrewriteTests(unittest.TestCase):
-    def test_prewrite_proof_requires_positive_cost_for_every_owner(self):
-        from local_multiowner_check import validate_prewrite_receipts
-        valid = {owner: {"wal_prewrite_bytes": 8192, "wal_prewrite_ns": 1, "wal_prewrite_files": 1}
+    def test_prewrite_proof_requires_every_owner_to_fill_nothing(self):
+        from local_multiowner_check import validate_no_prewrite_fill
+        valid = {owner: {"wal_prewrite_bytes": 0, "wal_prewrite_ns": 0, "wal_prewrite_files": 0}
                  for owner in range(4)}
-        validate_prewrite_receipts(valid, 4)
+        validate_no_prewrite_fill(valid, 4)
         with self.assertRaisesRegex(ValueError, "every owner"):
-            validate_prewrite_receipts({0: valid[0]}, 4)
+            validate_no_prewrite_fill({0: valid[0]}, 4)
         for field in ("wal_prewrite_bytes", "wal_prewrite_ns", "wal_prewrite_files"):
-            for missing in (None, 0, -1, True):
+            missing = copy.deepcopy(valid)
+            del missing[0][field]
+            with self.subTest(field=field, value="missing"), \
+                    self.assertRaisesRegex(ValueError, field):
+                validate_no_prewrite_fill(missing, 4)
+            for wrong in (None, 1, -1, False):
                 invalid = copy.deepcopy(valid)
-                invalid[0][field] = missing
-                with self.subTest(field=field, value=missing), \
+                invalid[0][field] = wrong
+                with self.subTest(field=field, value=wrong), \
                         self.assertRaisesRegex(ValueError, field):
-                    validate_prewrite_receipts(invalid, 4)
+                    validate_no_prewrite_fill(invalid, 4)
 
     def test_local_owner_writes_explicit_prewrite_before_validation(self):
         import yaml
@@ -87,24 +92,6 @@ class OperationScalingTests(unittest.TestCase):
             evidence["missing"].append({"role": "tikv", "reason": "identity unavailable"})
             with self.assertRaises(RuntimeError):
                 mode.owned_processes(-1, job)
-    def test_runtime_environment_applies_peer_limit_to_subprocesses(self):
-        import os
-        with mock.patch.dict(os.environ, {"FI_UNIVERSE_SIZE": "1024"}):
-            local_dry_run.configure_runtime_environment("/fixture/runtime")
-            self.assertEqual(cloud_controller.environment({"fdb_library_dir": "/fixture/runtime/lib"})["FI_UNIVERSE_SIZE"], "6")
-            self.assertEqual(os.environ["LD_LIBRARY_PATH"], "/fixture/runtime/lib")
-
-    def test_provider_log_level_reaches_local_units(self):
-        import os
-        with mock.patch.dict(os.environ, {"FI_LOG_LEVEL": "info"}):
-            argv = ["systemd-run", "--unit=owned"]
-            local_dry_run.local_fabric_unit_environment(argv)
-            self.assertIn("--setenv=FI_LOG_LEVEL=info", argv)
-            self.assertIn("--setenv=FI_UNIVERSE_SIZE=6", argv)
-        with mock.patch.dict(os.environ, {"FI_LOG_LEVEL": "unexpected"}):
-            with self.assertRaises(ValueError):
-                local_dry_run.local_fabric_unit_environment(["systemd-run"])
-
     def test_outstanding_nvme_is_quarantined_even_without_owner_flag(self):
         controller = mock.Mock(tide_cleanup_forbidden=False, active_nvme=None)
         self.assertFalse(local_dry_run.owner_or_nvme_quarantined(controller))

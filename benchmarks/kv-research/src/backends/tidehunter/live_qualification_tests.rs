@@ -9,46 +9,20 @@ fn scope_prefix(database: [u8; 16], partition: u32) -> String {
 }
 
 #[test]
-fn local_file_qualification_persists_and_recovers_real_frames() {
-    let guard = tempfile::TempDir::with_prefix("live-file-qualification-").expect("test tree");
-    let root = guard.path().to_path_buf();
-    let input = root.join("input.json");
-    fs::write(
-        &input,
-        serde_json::to_vec(&serde_json::json!({
-            "coordinator_path": root.join("stream"),
-            "namespace": [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
-            "expected_route": "local_file",
-            "durability_tier": "synchronous",
-            "value_bytes": 256
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let output = root.join("result");
-    run(&input, &output).unwrap();
-    let proof: serde_json::Value =
-        serde_json::from_slice(&fs::read(output.join("qualification.json")).unwrap()).unwrap();
-    assert_eq!(proof["kind"], "live_nvmeof_file_component_qualification");
-    assert_eq!(proof["frame_count"], 3);
-    assert_eq!(proof["owner_validate_persist_retry_recovery"], true);
-}
-
-#[test]
-fn qualification_requires_explicit_valid_tier() {
+fn qualification_input_has_no_durability_tier() {
     let base = serde_json::json!({
         "coordinator_path": "/unused",
         "namespace": vec![1; 16],
-        "expected_route": "local_file",
+        "expected_route": "tcp",
         "value_bytes": 256
     });
-    assert!(serde_json::from_value::<Input>(base.clone()).is_err());
-    for tier in ["native", "synchronous", "invalid"] {
-        let mut value = base.clone();
-        value["durability_tier"] = serde_json::json!(tier);
-        let input: Input = serde_json::from_value(value).unwrap();
-        assert_eq!(validate_tier(&input).is_ok(), tier != "invalid");
-    }
+    serde_json::from_value::<Input>(base.clone()).expect("the input needs no tier");
+    let mut stale = base;
+    stale["durability_tier"] = serde_json::json!("native");
+    assert!(
+        serde_json::from_value::<Input>(stale).is_err(),
+        "a tier key is not part of the qualification input"
+    );
 }
 
 #[test]
@@ -177,7 +151,6 @@ fn controller_loss_is_opt_in_and_never_implicit() {
         "coordinator_path": "/unused",
         "namespace": vec![1; 16],
         "expected_route": "tcp",
-        "durability_tier": "native",
         "value_bytes": 256
     });
     let input: Input = serde_json::from_value(base.clone()).unwrap();

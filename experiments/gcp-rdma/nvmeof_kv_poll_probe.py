@@ -31,8 +31,6 @@ sys.path.insert(0, str(ROOT / "experiments" / "kv-comparison"))
 import nvmeof_path_probe as probe  # noqa: E402
 
 IMAGE = "tidehunter-rehearsal:latest"
-CPUSET = "0-4,6-12,16-20,22-28"
-FREES = "5,13,14,15"
 FILTERS = {
     "nvme/nvme_setup_cmd": 'disk != "nvme0n1"',
     "nvme/nvme_complete_rq": 'disk != "nvme0n1"',
@@ -81,7 +79,6 @@ def host(args):
         (directory / name).unlink(missing_ok=True)
     sidecar_cmd = [
         "docker", "run", "--rm", "--privileged", "--network", "host",
-        "--cpuset-cpus", FREES,
         "-v", "/sys:/sys:rw",
         "-v", f"{ROOT}:/work:ro",
         "-v", f"{directory}:{directory}",
@@ -94,10 +91,7 @@ def host(args):
     code = None
     try:
         wait_ready(directory / "ready", 60)
-        env = dict(os.environ,
-                   TH_LOCAL_UNREVIEWED_CELLS="1",
-                   TH_REHEARSAL_CPUSET=CPUSET,
-                   TH_REHEARSAL_WRITE_BPS="200mb")
+        env = dict(os.environ, TH_LOCAL_UNREVIEWED_CELLS="1")
         argv = [sys.executable, "-B", str(GCP / "rehearse_kv.py"),
                 "--jobs", str(Path(args.jobs).resolve()),
                 "--binary", str(Path(args.binary).resolve()),

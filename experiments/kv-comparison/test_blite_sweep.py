@@ -275,53 +275,14 @@ class SweepComparisonTests(unittest.TestCase):
 
 
 class HostSetupTests(unittest.TestCase):
-    def test_host_setup_records_limits_and_io_caps(self):
+    def test_host_setup_records_cgroup_limits(self):
         setup = sweep.host_setup()
-        self.assertIn("expected_desktop_limits", setup)
-        self.assertIn("io_caps", setup["expected_desktop_limits"])
-        self.assertIn("20 MB/s", setup["expected_desktop_limits"]["io_caps"])
-        self.assertIn("300 IOPS", setup["expected_desktop_limits"]["io_caps"])
         self.assertIn("actual_cgroup", setup)
-        self.assertIn("caps_ok", setup)
         self.assertIn("full_speed", setup)
         self.assertIn("vm_dirty", setup)
         self.assertIn("loop_direct_io", setup)
         self.assertIn("filesystem_stack", setup)
         self.assertIn("lab_image", setup)
-
-    def test_caps_ok_uses_effective_ancestor_limits(self):
-        capped = {
-            "cgroup": "/th.slice/th-lab.slice/docker-x.scope",
-            "values": {"io.max": "", "memory.high": "max", "cpu.weight": "100"},
-            "ancestors": {
-                "th.slice/th-lab.slice": {
-                    "io.max": "7:0 rbps=100000000 wbps=100000000 riops=2000 wiops=2000",
-                    "memory.high": "8589934592",
-                    "cpu.weight": "1",
-                },
-            },
-        }
-        self.assertTrue(sweep._caps_ok(capped))
-        uncapped = {
-            "cgroup": "/th.slice/th-lab.slice/docker-x.scope",
-            "values": {"io.max": "", "memory.high": "max"},
-            "ancestors": {"th.slice/th-lab.slice": {"io.max": "", "memory.high": "max"}},
-        }
-        self.assertFalse(sweep._caps_ok(uncapped))
-        no_bandwidth = {
-            "cgroup": "/x",
-            "values": {"io.max": "7:0 riops=2000 wiops=2000",
-                       "memory.high": "8589934592"},
-            "ancestors": {},
-        }
-        self.assertFalse(sweep._caps_ok(no_bandwidth))
-        no_iops = {
-            "cgroup": "/x",
-            "values": {"io.max": "7:0 rbps=100000000 wbps=100000000",
-                       "memory.high": "8589934592"},
-            "ancestors": {},
-        }
-        self.assertFalse(sweep._caps_ok(no_iops))
 
     def test_full_speed_rejects_any_finite_io_or_memory_limit(self):
         free = {
@@ -353,25 +314,6 @@ class HostSetupTests(unittest.TestCase):
         self.assertFalse(sweep._full_speed(memory_capped))
         with self.assertRaisesRegex(RuntimeError, "GCP host is limited"):
             sweep.check_host_limits({"full_speed": False}, "gcp")
-        with self.assertRaisesRegex(RuntimeError, "desktop caps not applied"):
-            sweep.check_host_limits({"caps_ok": False, "full_speed": True}, "desktop")
-
-    def test_caps_ok_accepts_finite_memory_max_with_memory_high_max(self):
-        io = "7:0 rbps=100000000 wbps=100000000 riops=2000 wiops=2000"
-        process_max = {
-            "cgroup": "/x",
-            "values": {"io.max": io, "memory.high": "max",
-                       "memory.max": "8589934592"},
-            "ancestors": {},
-        }
-        self.assertTrue(sweep._caps_ok(process_max))
-        ancestor_max = {
-            "cgroup": "/x",
-            "values": {"io.max": io, "memory.high": "max", "memory.max": "max"},
-            "ancestors": {"th.slice/th-lab.slice": {
-                "memory.high": "max", "memory.max": "8589934592"}},
-        }
-        self.assertTrue(sweep._caps_ok(ancestor_max))
 
     def test_loop_device_is_resolved_from_mounts_and_reads_loop_dio(self):
         mounts = "/dev/loop7 /var/lib/th-reh/ext4 ext4 rw,relatime 0 0\n"

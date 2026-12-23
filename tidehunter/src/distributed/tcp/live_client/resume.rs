@@ -2,16 +2,10 @@
 //!
 //! A break of the coordinator's connection to one owner WAL, while that owner
 //! process keeps running and its coordinator lease stays valid, reconnects the
-//! control session, asks the owner how far each open extent is adopted, and
-//! rewrites only the frames the owner did not adopt as identical bytes at
-//! identical offsets. Every other failure still fail-stops.
-//!
-//! The rewrite is safe because this coordinator is the only writer of the
-//! extent's byte range: the payload is a fixed-offset overwrite of whole
-//! aligned blocks, and the owner's adoption frontier is prefix-monotone, so a
-//! repeat below it is a no-op and a repeat above it is the first execution.
-//! The receipt digest the owner recomputes during adoption then proves that the
-//! rewritten bytes were identical (design W1, sections 4 and 5).
+//! control session and asks the owner how far each open extent is adopted. A
+//! data-queue break resumes only when every page write completed, so nothing is
+//! rewritten: a rewrite that is lost in turn could land over a later frame of
+//! its page. Every other failure still fail-stops.
 //!
 //! Bounds: one reconnect after the first break (`MAX_RESUME_ATTEMPTS`), at most
 //! three resumes without an adopted frame between them
@@ -44,11 +38,8 @@
 use std::io;
 use std::time::{Duration, Instant};
 
-use super::super::LiveLeased;
-use super::{
-    LiveWriteQueue, PendingAdoption, PendingClose, PendingTarget, RetainedBytes, RetainedFrame,
-};
-use crate::distributed::nvmeof::live_io::{LiveIoError, LiveIoResult, LiveWriteSync};
+use super::{LiveWriteQueue, PendingAdoption, PendingClose, PendingTarget};
+use crate::distributed::nvmeof::live_io::LiveIoError;
 
 use super::super::{
     Client, TcpError, is_lost_io_errno, is_transient_break, is_transient_errno, wall_clock_ms,
@@ -69,86 +60,6 @@ const RESUME_IO_TIMEOUTS: u32 = 2;
 const CLOSE_REPROBE_FIRST: Duration = Duration::from_micros(200);
 const CLOSE_REPROBE_MAX: Duration = Duration::from_millis(10);
 
-/// One replay write. A packed page may contribute several disjoint slices;
-/// `whole` names a frame or marker written from its retained payload.
-struct ReplayTask {
-    frame: usize,
-    start: u64,
-    offset: usize,
-    len: usize,
-    whole: bool,
-}
-
-impl ReplayTask {
-    const fn whole(frame: usize, start: u64) -> Self {
-        Self {
-            frame,
-            start,
-            offset: 0,
-            len: 0,
-            whole: true,
-        }
-    }
-
-    const fn packed(frame: usize, start: u64, offset: usize, len: usize) -> Self {
-        Self {
-            frame,
-            start,
-            offset,
-            len,
-            whole: false,
-        }
-    }
-
-    const fn position(&self) -> u64 {
-        self.start
-    }
-}
-
-/// The parts of `[start, end)` not covered by `covered`, which is sorted and
-/// merged. Packed page snapshots are page aligned, so every part is a whole
-/// page range.
-fn uncovered(start: u64, end: u64, covered: &[(u64, u64)]) -> Vec<(u64, u64)> {
-    let mut pieces = vec![(start, end)];
-    for &(covered_start, covered_end) in covered {
-        let mut next = Vec::new();
-        for (piece_start, piece_end) in pieces {
-            if covered_end <= piece_start || covered_start >= piece_end {
-                next.push((piece_start, piece_end));
-            } else {
-                if piece_start < covered_start {
-                    next.push((piece_start, covered_start));
-                }
-                if covered_end < piece_end {
-                    next.push((covered_end, piece_end));
-                }
-            }
-        }
-        pieces = next;
-        if pieces.is_empty() {
-            break;
-        }
-    }
-    pieces
-}
-
-/// Add one interval to a sorted, merged coverage list.
-fn cover(covered: &mut Vec<(u64, u64)>, start: u64, end: u64) {
-    covered.push((start, end));
-    covered.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(covered.len());
-    for (start, end) in covered.drain(..) {
-        if let Some(last) = merged.last_mut()
-            && start <= last.1
-        {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
-    *covered = merged;
-}
-
 /// The resume steps a failed attempt can name. The numbers match the order in
 /// [`Client::resume_once`] and the step counts the tests observe.
 #[derive(Clone, Copy)]
@@ -157,7 +68,6 @@ enum ResumeStep {
     Probe = 3,
     Data = 4,
     Declare = 5,
-    Reopen = 6,
     Bound = 7,
 }
 
@@ -168,7 +78,6 @@ impl ResumeStep {
             Self::Probe => "probe",
             Self::Data => "data",
             Self::Declare => "declare",
-            Self::Reopen => "reopen",
             Self::Bound => "bound",
         }
     }
@@ -184,14 +93,15 @@ fn millis(duration: Duration) -> u64 {
 }
 
 /// Which side of the write path lost its transport. It decides one thing: a
-/// data-queue break detaches the queue and rewrites the retained suffix, while
-/// a session break keeps the live queue and only reconnects the control session.
+/// data-queue break detaches the queue and resumes only when every write
+/// completed, while a session break keeps the live queue and only reconnects
+/// the control session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BreakKind {
     /// The control session is unusable; the NVMe-oF queue may still progress.
     Session,
     /// The NVMe-oF queue lost its controller, so no CQE of a submitted frame
-    /// can be trusted and the unadopted suffix must be rewritten.
+    /// can be trusted.
     Data,
 }
 
@@ -264,7 +174,7 @@ impl Client {
     pub(crate) fn set_resume_writes(
         &mut self,
         enabled: bool,
-        reaper: Option<std::sync::mpsc::SyncSender<LiveWriteQueue>>,
+        reaper: Option<std::sync::mpsc::SyncSender<Option<LiveWriteQueue>>>,
     ) {
         self.resume_writes = enabled;
         self.resume_reaper = reaper;
@@ -309,23 +219,6 @@ impl Client {
         }
     }
 
-    /// Classify a queue error at the boundary, before its kind is lost: a lost
-    /// controller is a transient break, a rejected or unknown write is not.
-    pub(crate) fn io_error(&self, error: LiveIoError) -> TcpError {
-        let lost = self
-            .live_writer
-            .as_ref()
-            .is_some_and(|writer| writer.pinned_controller_lost(&error));
-        classify_io_error(error, self.latest_write_errno(), lost)
-    }
-
-    /// Errno of the latest completed namespace write, if that write failed.
-    pub(crate) fn latest_write_errno(&self) -> Option<i32> {
-        self.live_writer
-            .as_ref()
-            .and_then(|writer| writer.io.last_write_errno())
-    }
-
     /// Resume the leased write path after a transient break (W1).
     ///
     /// Decision rule (D25): the same owner incarnation, a valid unexpired
@@ -333,11 +226,50 @@ impl Client {
     /// incarnation, a lapsed lease or a dirty owner fails the database, and the
     /// application reopens it. A shutdown close resumes while it still holds the
     /// writer; only after the drain took the writer is there nothing to resume.
+    ///
+    /// A data break with writes outstanding is not resumed. Writes the lost
+    /// queue admitted may still land, and nothing drains them: a page image
+    /// among them is older than a rewrite of its page and would erase a
+    /// confirmed frame appended to it. [`Self::resume_after_open_break`] is the
+    /// one exception.
+    ///
+    /// The fail-stop needs no drain. A page has one image in flight and its
+    /// buffer only appends, so a late image is the newest one and holds every
+    /// confirmed byte of its page; the reopen replays what it finds. It also
+    /// stops the database when an owner stall lets two deadline windows pass
+    /// without a completion, although the lease usually stops it first.
     pub(crate) fn resume_after_break(&mut self, kind: BreakKind) -> Result<(), TcpError> {
+        self.resume_unless_unsettled(kind, false)
+    }
+
+    /// Resume after a queue that could not be opened, which carried no write.
+    /// With no detached queue and no frame or page write outstanding, every
+    /// write of the file has its completion, so no older page image exists in
+    /// any layout.
+    pub(crate) fn resume_after_open_break(&mut self) -> Result<(), TcpError> {
+        let settled = !self.live_leased.queue_detached
+            && self.live_leased.slots.is_empty()
+            && self.live_leased.packed.inflight.is_empty();
+        self.resume_unless_unsettled(BreakKind::Data, settled)
+    }
+
+    fn resume_unless_unsettled(&mut self, kind: BreakKind, settled: bool) -> Result<(), TcpError> {
         // A new attempt owns the failure flag: a refusal below or an episode
         // error sets it again, and a success leaves it clear, so a stale flag
         // can never suppress a later legitimate resume.
         self.live_leased.resume_failed = false;
+        if kind == BreakKind::Data && !settled {
+            self.live_leased.resume_failed = true;
+            self.record_resume_refused();
+            return Err(self.join_original_break(TcpError::with_kind(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "owner {}: the write queue broke with writes that may still land, \
+                     which cannot be rewritten; reopen required",
+                    self.expected.partition
+                ),
+            )));
+        }
         let now = Instant::now();
         let ceiling = match self.resume_budget(now) {
             Ok(ceiling) => ceiling,
@@ -376,7 +308,6 @@ impl Client {
             self.live_leased.resume_steps = 0;
             self.live_leased.resume_attempt = 0;
             self.live_leased.attempt_steps.clear();
-            self.live_leased.lapse_at = None;
             self.live_leased.close_reprobes = 0;
         }
         let result = self.resume_episode(kind, ceiling);
@@ -501,7 +432,7 @@ impl Client {
             .saturating_duration_since(Instant::now())
     }
 
-    /// One resume, retried once when its own reconnect or rewrite fails
+    /// One resume, retried once when its own reconnect or queue reopen fails
     /// transiently and the episode deadline has not passed.
     ///
     /// The first attempt's error is never dropped. When the retry ran, the
@@ -528,7 +459,7 @@ impl Client {
                 self.live_leased.resume_attempt = attempt - 1;
                 self.live_leased.resume_steps = 0;
             }
-            let result = self.resume_once(kind, ceiling);
+            let result = self.resume_once(kind, ceiling, MAX_RESUME_ATTEMPTS + 1 - attempt);
             #[cfg(test)]
             self.live_leased
                 .attempt_steps
@@ -580,10 +511,15 @@ impl Client {
         }
     }
 
-    fn resume_once(&mut self, kind: BreakKind, ceiling: Instant) -> Result<(), TcpError> {
+    fn resume_once(
+        &mut self,
+        kind: BreakKind,
+        ceiling: Instant,
+        attempts_left: u32,
+    ) -> Result<(), TcpError> {
         // Step 1: a fresh control session on the same authenticated route.
         let started = Instant::now();
-        let rebuilt = self.rebuild_session(ceiling);
+        let rebuilt = self.rebuild_session(ceiling, attempts_left);
         self.resume_step(ResumeStep::Session, ceiling, started, rebuilt)?;
         #[cfg(test)]
         self.after_resume_step();
@@ -632,18 +568,8 @@ impl Client {
             let _ = release.recv();
         }
         let started = Instant::now();
-        let declaration = self.declare_resumed_adoption(kind == BreakKind::Data, ceiling);
+        let declaration = self.declare_resumed_adoption(ceiling);
         self.resume_step(ResumeStep::Declare, ceiling, started, declaration)?;
-        #[cfg(test)]
-        self.after_resume_step();
-        // Step 6: a detached queue left the settled flights without a device to
-        // report on. Reopen one so their release, and the covering flush the
-        // synchronous tier needs, run on a live namespace.
-        if kind == BreakKind::Data {
-            let started = Instant::now();
-            let reopened = self.reopen_detached_queue(ceiling);
-            self.resume_step(ResumeStep::Reopen, ceiling, started, reopened)?;
-        }
         #[cfg(test)]
         self.after_resume_step();
         // Step 7: the lease is the authority on the right to write, and the
@@ -728,28 +654,18 @@ impl Client {
         )
     }
 
-    /// The data step: rebuild the dead queue and rewrite the retained suffix,
-    /// or keep a live queue and give its outstanding work one more window.
+    /// The data step: drop the dead queue, or keep a live queue and give its
+    /// outstanding work one more window.
     fn resume_data_step(&mut self, kind: BreakKind, ceiling: Instant) -> Result<(), TcpError> {
         match kind {
             BreakKind::Data => {
                 self.detach_live_queue()?;
-                // The dead queue owns every page-write CQE; the retained bytes
-                // are rewritten below, so no in-flight record survives.
-                self.live_leased.packed.abandon_inflight();
                 // A cached lease and its namespace are the ones that just
-                // failed. Evict them before any open, so the rewrite reconnects
-                // through the registry instead of reusing the dead controller.
+                // failed. Evict them before any open, so it reconnects through
+                // the registry instead of reusing the dead controller.
                 self.evict_lost_controllers(ceiling)?;
-                let frames = self.rewrite_retained(ceiling)?;
-                // Packed frames appended after the last flush have no retained
-                // entry yet; the open page buffer is their only copy.
-                self.rewrite_unflushed_packed(ceiling)?;
-                if let Some(counters) = &self.live_counters
-                    && frames != 0
-                {
-                    counters.record_resume_rewrite(frames);
-                }
+                // It comes here only with every write completed, so there is
+                // nothing to rewrite.
                 Ok(())
             }
             BreakKind::Session => {
@@ -770,16 +686,12 @@ impl Client {
         };
         if *after == self.live_leased.resume_steps {
             validity.lapse_for_test();
-            self.live_leased.lapse_at = Some((
-                self.live_leased.resume_attempt,
-                self.live_leased.resume_steps,
-            ));
         }
     }
 
     /// The budget left for the next resume step, after rechecking the right to
     /// write. A lapsed lease and a spent budget both refuse the step, so no
-    /// exchange, queue open or rewrite starts past the episode's bound.
+    /// exchange or queue open starts past the episode's bound.
     ///
     /// `ceiling` is the episode's absolute bound. The lease stamp is read here,
     /// at the step that spends it, not copied when the episode began: a renewal
@@ -846,6 +758,17 @@ impl Client {
             return Err(error);
         }
         self.live_leased.probe_bound_lease = false;
+        #[cfg(test)]
+        if let Some((entered, release)) = self
+            .live_leased
+            .probe_entry_gate
+            .lock()
+            .ok()
+            .and_then(|mut gate| gate.take())
+        {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         let remaining = ceiling.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(TcpError::with_kind(
@@ -860,43 +783,20 @@ impl Client {
         result
     }
 
-    /// Open a queue on `leased`, with the controller and namespace deadlines
-    /// derived from the episode budget. The shared open derives both from
-    /// `connect_timeout_ms`, so that value is capped for the call.
-    pub(super) fn open_queue_within(
-        &mut self,
-        leased: &LiveLeased,
-        deadline: Instant,
-    ) -> Result<(), TcpError> {
-        let remaining = self.remaining_resume(deadline)?;
-        let capped_ms = u64::try_from(remaining.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let previous = self
-            .live_config
-            .as_ref()
-            .map(|config| config.connect_timeout_ms);
-        if let Some(config) = self.live_config.as_mut() {
-            config.connect_timeout_ms = config.connect_timeout_ms.min(capped_ms);
-        }
-        let result = self.open_leased_queue_with(leased);
-        if let (Some(config), Some(previous)) = (self.live_config.as_mut(), previous) {
-            config.connect_timeout_ms = previous;
-        }
-        result
-    }
-
     /// Replace only the transport session, so every live field of this client
     /// (the writer state, the flights, the pools and the counters) survives.
     ///
     /// The handshake is a `SessionProbe`, answered inline by the reactor: a
     /// stalled owner storage path cannot delay it through the control queue or
-    /// the owner-wide flush barrier. The connect is capped by the earlier of
-    /// `ceiling` and the live lease deadline; the lease's `ensure_writable`
-    /// checks stay at the steps that owned them, so a lapse is still reported
-    /// at the same step as before this change.
-    fn rebuild_session(&mut self, ceiling: Instant) -> Result<(), TcpError> {
-        let deadline = self.resume_bound(ceiling);
+    /// the owner-wide flush barrier. The connect is capped by this attempt's
+    /// share of the time to the earlier of `ceiling` and the live lease
+    /// deadline, so that a connect that gets no answer leaves the retry its
+    /// share. The lease's `ensure_writable` checks stay at the steps that own
+    /// them.
+    fn rebuild_session(&mut self, ceiling: Instant, attempts_left: u32) -> Result<(), TcpError> {
+        let now = Instant::now();
+        let left = self.resume_bound(ceiling).saturating_duration_since(now);
+        let deadline = now + left / attempts_left;
         let route = self.route.clone();
         let mut fresh = super::super::connect_shared::connect_probe(
             &route.endpoint,
@@ -972,11 +872,15 @@ impl Client {
             return Ok(());
         }
         let remaining = self.remaining_resume(deadline)?;
+        let bound = Instant::now() + remaining;
         let previous = self.timeout;
         self.timeout = previous.min(remaining);
-        let result = self
-            .submit_leased_adoption(true)
-            .and_then(|()| self.wait_leased_adoption());
+        let result = self.submit_leased_adoption(true).and_then(|()| {
+            // A prelease takes a lifecycle budget whatever the session
+            // timeout is; the resume's bound still ends the wait.
+            self.bound_control_reply(bound);
+            self.wait_leased_adoption()
+        });
         self.timeout = previous;
         result?;
         self.remaining_resume(deadline)?;
@@ -1004,9 +908,7 @@ impl Client {
                 .live_leased
                 .pending_close
                 .as_ref()
-                .is_some_and(|pending| {
-                    pending.target == target && pending.token == token && !pending.lease_next
-                })
+                .is_some_and(|pending| pending.target == target && pending.token == token)
             {
                 self.await_owner_close(target, epoch, token, deadline)?;
                 continue;
@@ -1014,7 +916,6 @@ impl Client {
             let pending = PendingAdoption {
                 through,
                 close: false,
-                lease_next: false,
                 target,
             };
             // The read-only probe is capped by the episode ceiling, not the
@@ -1094,20 +995,14 @@ impl Client {
         self.live_leased.worker_wake_registered = false;
         // No flight in the deque is owed a CQE by any queue any more.
         self.live_leased.queue_detached = true;
-        // No frame is proven flushed on a queue that no longer exists. Every
-        // non-FUA flight still in the deque is covered by a new flush before
-        // release, so nothing becomes releasable earlier than before.
-        self.live_leased.flush_in_flight = None;
-        self.live_leased.flush_submitted_at = None;
-        self.live_leased.flushed_through_seq = 0;
         match self.resume_reaper.as_ref() {
             // A full or stopped reaper must not make the worker wait for DMA, so
             // the queue is parked for the shutdown drain instead of dropped.
             Some(reaper) => {
-                let parked = match reaper.try_send(queue) {
+                let parked = match reaper.try_send(Some(queue)) {
                     Ok(()) => None,
-                    Err(std::sync::mpsc::TrySendError::Full(queue)) => Some(queue),
-                    Err(std::sync::mpsc::TrySendError::Disconnected(queue)) => Some(queue),
+                    Err(std::sync::mpsc::TrySendError::Full(queue)) => queue,
+                    Err(std::sync::mpsc::TrySendError::Disconnected(queue)) => queue,
                 };
                 match parked {
                     Some(queue) => {
@@ -1192,453 +1087,6 @@ impl Client {
         Ok(())
     }
 
-    /// Rewrite every retained frame one command at a time, ascending by page
-    /// within each extent. A packed page appears in several retained snapshots
-    /// as it grows; only its newest snapshot is written, so an older image can
-    /// never overwrite a newer acknowledged byte. The open packed buffer is
-    /// the newest image for its pages and is written once after the retained
-    /// pages it supersedes. Sequential order keeps a torn frame at the tail: a
-    /// first failure below a valid second frame leaves a hole recovery stops at.
-    fn rewrite_retained(&mut self, deadline: Instant) -> Result<u64, TcpError> {
-        let retained: Vec<RetainedFrame> = std::mem::take(&mut self.live_leased.retained).into();
-        let open = {
-            let packed = &self.live_leased.packed;
-            (packed.appended_end() > packed.written_end).then(|| {
-                (
-                    packed.token,
-                    packed.start,
-                    crate::distributed::group::packed::page_ceil(packed.appended_end()),
-                )
-            })
-        };
-        let mut tokens: Vec<[u8; 16]> = Vec::new();
-        for frame in &retained {
-            if !tokens.contains(&frame.token) {
-                tokens.push(frame.token);
-            }
-        }
-        if let Some((token, _, _)) = open
-            && !tokens.contains(&token)
-        {
-            tokens.push(token);
-        }
-        let mut plan: Vec<ReplayTask> = Vec::new();
-        for token in &tokens {
-            let mut tasks = Vec::new();
-            for (index, frame) in retained.iter().enumerate() {
-                if frame.token == *token && !matches!(frame.payload, RetainedBytes::Packed { .. }) {
-                    tasks.push(ReplayTask::whole(index, frame.start));
-                }
-            }
-            let mut sources: Vec<(Option<usize>, u64, u64)> = Vec::new();
-            for (index, frame) in retained.iter().enumerate() {
-                if frame.token != *token {
-                    continue;
-                }
-                if let RetainedBytes::Packed { start, bytes } = &frame.payload {
-                    sources.push((
-                        Some(index),
-                        *start,
-                        start.saturating_add(bytes.len() as u64),
-                    ));
-                }
-            }
-            if let Some((open_token, start, end)) = open
-                && open_token == *token
-            {
-                sources.push((None, start, end));
-            }
-            let mut covered = Vec::new();
-            for (source, start, end) in sources.into_iter().rev() {
-                if let Some(index) = source {
-                    for (piece_start, piece_end) in uncovered(start, end, &covered) {
-                        tasks.push(ReplayTask::packed(
-                            index,
-                            piece_start,
-                            usize::try_from(piece_start - start).unwrap_or(usize::MAX),
-                            usize::try_from(piece_end - piece_start).unwrap_or(usize::MAX),
-                        ));
-                    }
-                }
-                cover(&mut covered, start, end);
-            }
-            tasks.sort_by_key(ReplayTask::position);
-            plan.extend(tasks);
-        }
-        let mut rewritten = 0u64;
-        let mut result = Ok(());
-        let mut drop_marker = vec![false; retained.len()];
-        for task in plan {
-            let replay = if task.whole {
-                self.rewrite_frame(&retained[task.frame], deadline)
-            } else {
-                let RetainedBytes::Packed { bytes, .. } = &retained[task.frame].payload else {
-                    result = Err(TcpError::new("packed replay task names a whole frame"));
-                    break;
-                };
-                let end = task.offset.saturating_add(task.len);
-                let Some(slice) = bytes.get(task.offset..end) else {
-                    result = Err(TcpError::new(
-                        "packed replay slice outside the retained page",
-                    ));
-                    break;
-                };
-                self.rewrite_packed_slice(
-                    retained[task.frame].token,
-                    task.start,
-                    slice,
-                    retained[task.frame].durable_at_completion,
-                    deadline,
-                )
-            };
-            if let Err(error) = replay {
-                result = Err(error);
-                break;
-            }
-            if task.whole && matches!(retained[task.frame].payload, RetainedBytes::Skip) {
-                drop_marker[task.frame] = true;
-            }
-            rewritten += 1;
-        }
-        // A marker whose completed rewrite is on disk needs no second resend;
-        // the owner validates it at close. Keep every other frame for the next
-        // resume or adoption prune, including frames after a failed task.
-        let mut dropped = 0usize;
-        let kept: Vec<RetainedFrame> = retained
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, frame)| {
-                if drop_marker.get(index).copied().unwrap_or(false) {
-                    dropped += frame.payload.byte_len();
-                    None
-                } else {
-                    Some(frame)
-                }
-            })
-            .collect();
-        self.live_leased.retained_bytes = self.live_leased.retained_bytes.saturating_sub(dropped);
-        self.live_leased.retained = kept.into();
-        result.map(|()| rewritten)
-    }
-
-    /// Replay one page-aligned slice of a retained packed snapshot. The bytes
-    /// stay in the snapshot; only the write offset and length change.
-    fn rewrite_packed_slice(
-        &mut self,
-        token: [u8; 16],
-        start: u64,
-        bytes: &[u8],
-        durable_at_completion: bool,
-        ceiling: Instant,
-    ) -> Result<(), TcpError> {
-        self.remaining_resume(ceiling)?;
-        let deadline = self.resume_bound(ceiling);
-        let Some(extent) = self.retained_extent(token) else {
-            return Err(TcpError::new(
-                "live resume retained a packed page of an extent that is no longer open",
-            ));
-        };
-        if self.token_closed_at_owner(token) {
-            return Err(TcpError::new(
-                "live resume cannot rewrite a packed page of a closed extent",
-            ));
-        }
-        if !self
-            .live_writer
-            .as_ref()
-            .is_some_and(|writer| writer.matches(&extent.binding))
-        {
-            if self.live_writer.is_some() {
-                self.detach_live_queue()?;
-            }
-            self.open_queue_within(&extent, deadline)?;
-        }
-        let config = self
-            .live_config
-            .as_ref()
-            .ok_or_else(|| TcpError::new("live configuration missing"))?;
-        let frame_deadline = deadline.min(
-            Instant::now()
-                .checked_add(Duration::from_millis(config.io_timeout_ms))
-                .unwrap_or(deadline),
-        );
-        let sync = if extent.tier == crate::distributed::durability::DurabilityTier::Synchronous
-            && durable_at_completion
-        {
-            LiveWriteSync::Data
-        } else {
-            LiveWriteSync::None
-        };
-        let id = self.next_live_io_id()?;
-        let offset = start % extent.extent.segment.bytes;
-        self.write_frame(
-            super::FrameWrite {
-                id,
-                offset,
-                len: bytes.len(),
-                sync,
-                deadline: frame_deadline,
-            },
-            &mut super::FrameSeal::Packed(bytes),
-            false,
-            None,
-        )?;
-        #[cfg(test)]
-        self.live_leased.rewrites.push(super::ResumeRewrite {
-            token,
-            start,
-            len: bytes.len(),
-            id,
-        });
-        #[cfg(test)]
-        if let Some((after, validity)) = self.live_leased.lapse_lease_after_rewrite.as_ref()
-            && self.live_leased.rewrites.len() == usize::try_from(*after).unwrap_or(usize::MAX)
-        {
-            validity.lapse_for_test();
-        }
-        self.harvest_rewrite(id, frame_deadline)
-    }
-
-    fn rewrite_frame(&mut self, frame: &RetainedFrame, ceiling: Instant) -> Result<(), TcpError> {
-        // One frame is one round trip: the live bound bounds the sequence, so a
-        // long rewrite never outlives the lease it started under.
-        self.remaining_resume(ceiling)?;
-        let deadline = self.resume_bound(ceiling);
-        let Some(extent) = self.retained_extent(frame.token) else {
-            return Err(TcpError::new(
-                "live resume retained a frame of an extent that is no longer open",
-            ));
-        };
-        if self.token_closed_at_owner(frame.token) {
-            return Err(TcpError::new(
-                "live resume cannot rewrite a frame of a closed extent",
-            ));
-        }
-        if !self
-            .live_writer
-            .as_ref()
-            .is_some_and(|writer| writer.matches(&extent.binding))
-        {
-            if self.live_writer.is_some() {
-                self.detach_live_queue()?;
-            }
-            self.open_queue_within(&extent, deadline)?;
-        }
-        let config = self
-            .live_config
-            .as_ref()
-            .ok_or_else(|| TcpError::new("live configuration missing"))?;
-        let frame_deadline = deadline.min(
-            Instant::now()
-                .checked_add(Duration::from_millis(config.io_timeout_ms))
-                .unwrap_or(deadline),
-        );
-        let sync = if extent.tier == crate::distributed::durability::DurabilityTier::Synchronous
-            && frame.durable_at_completion
-        {
-            LiveWriteSync::Data
-        } else {
-            LiveWriteSync::None
-        };
-        let (id, rewrite_len) = match &frame.payload {
-            RetainedBytes::Frame(group) => {
-                let id = self.next_live_io_id()?;
-                let offset = frame.start % extent.extent.segment.bytes;
-                self.write_frame(
-                    super::FrameWrite {
-                        id,
-                        offset,
-                        len: group.len(),
-                        sync,
-                        deadline: frame_deadline,
-                    },
-                    &mut super::FrameSeal::Retained(group),
-                    false,
-                    None,
-                )?;
-                (id, group.len())
-            }
-            RetainedBytes::Packed { start, bytes } => {
-                let id = self.next_live_io_id()?;
-                let offset = start % extent.extent.segment.bytes;
-                self.write_frame(
-                    super::FrameWrite {
-                        id,
-                        offset,
-                        len: bytes.len(),
-                        sync,
-                        deadline: frame_deadline,
-                    },
-                    // The whole page range, including the already-written
-                    // prefix of its first page: a rewrite is byte-identical.
-                    &mut super::FrameSeal::Packed(bytes),
-                    false,
-                    None,
-                )?;
-                (id, bytes.len())
-            }
-            RetainedBytes::Skip => {
-                #[cfg(test)]
-                if std::mem::take(&mut self.live_leased.fail_marker_rewrite_once) {
-                    return Err(TcpError::with_kind(
-                        io::ErrorKind::ConnectionAborted,
-                        "injected marker rewrite break",
-                    ));
-                }
-                let id = self.next_live_io_id()?;
-                let offset = frame.start % extent.extent.segment.bytes;
-                self.write_frame(
-                    super::FrameWrite {
-                        id,
-                        offset,
-                        len: crate::distributed::group::LIVE_BLOCK_SIZE,
-                        sync,
-                        deadline: frame_deadline,
-                    },
-                    &mut super::FrameSeal::Skip,
-                    false,
-                    None,
-                )?;
-                (id, crate::distributed::group::LIVE_BLOCK_SIZE)
-            }
-        };
-        #[cfg(not(test))]
-        let _ = rewrite_len;
-        #[cfg(test)]
-        self.live_leased.rewrites.push(super::ResumeRewrite {
-            token: frame.token,
-            start: frame.start,
-            len: rewrite_len,
-            id,
-        });
-        // A test can lapse the lease between two frames of one rewrite, which is
-        // the only boundary where the per-frame check is the next guard.
-        #[cfg(test)]
-        if let Some((after, validity)) = self.live_leased.lapse_lease_after_rewrite.as_ref()
-            && self.live_leased.rewrites.len() == usize::try_from(*after).unwrap_or(usize::MAX)
-        {
-            validity.lapse_for_test();
-        }
-        self.harvest_rewrite(id, frame_deadline)?;
-        if matches!(frame.payload, RetainedBytes::Skip) {
-            for slot in self.live_leased.slots.iter_mut() {
-                if slot.token == frame.token && slot.frame_len == 0 {
-                    slot.completed = true;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Rewrite the packed page bytes appended after the last flush. They have
-    /// no retained entry yet, and a data break lost the queue that would have
-    /// carried them; the open page buffer is their only copy.
-    fn rewrite_unflushed_packed(&mut self, deadline: Instant) -> Result<(), TcpError> {
-        let packed = &self.live_leased.packed;
-        if packed.appended_end() <= packed.written_end {
-            return Ok(());
-        }
-        let start = packed.start;
-        let appended = packed.appended_end();
-        let write_end = crate::distributed::group::packed::page_ceil(appended);
-        let write_len = usize::try_from(write_end - start)
-            .map_err(|_| TcpError::new("packed resume page length overflow"))?;
-        let mut bytes = packed.buffer.clone();
-        bytes.resize(write_len, 0);
-        let frame = RetainedFrame {
-            token: packed.token,
-            start,
-            end: appended,
-            durable_at_completion: true,
-            payload: RetainedBytes::Packed { start, bytes },
-        };
-        self.rewrite_frame(&frame, deadline)?;
-        // Keep the rewritten open page as the newest retained snapshot. A
-        // later attempt then replays this image, not an older retained page.
-        if self.resume_writes {
-            let retained_len = frame.payload.byte_len();
-            self.live_leased.retained_bytes =
-                self.live_leased.retained_bytes.saturating_add(retained_len);
-            self.live_leased.retained.push_back(frame);
-        }
-        // Every byte up to the reservation front is on disk again, so the
-        // contiguous frontier is that front and no interval waits above it.
-        self.live_leased.packed.written_end = appended;
-        self.live_leased.packed.done.clear();
-        self.live_leased.packed.trim_to(appended);
-        Ok(())
-    }
-
-    /// The grant that still owns `token`. Cloned so the client stays mutable
-    /// while the queue is rebound; an extent open is a cold path.
-    fn retained_extent(&self, token: [u8; 16]) -> Option<LiveLeased> {
-        [
-            self.live_leased.current.as_ref(),
-            self.live_leased.closing.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|extent| extent.lease.extent.token == token)
-        .map(|extent| extent.lease.clone())
-    }
-
-    fn token_closed_at_owner(&self, token: [u8; 16]) -> bool {
-        [
-            self.live_leased.current.as_ref(),
-            self.live_leased.closing.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|extent| extent.lease.extent.token == token && extent.closed_at_owner)
-    }
-
-    /// Harvest the CQE of one rewritten frame before the next is submitted.
-    fn harvest_rewrite(&mut self, id: u64, deadline: Instant) -> Result<(), TcpError> {
-        loop {
-            let Some(writer) = self.live_writer.as_mut() else {
-                return Err(TcpError::new("live queue missing after a rewrite"));
-            };
-            // A local sink: the client's completion vector belongs to the
-            // flight progress path, and a rewrite must not disturb it.
-            let mut completions = Vec::new();
-            if let Err(error) = writer.io.progress_into(&mut completions) {
-                return Err(self.io_error(error));
-            }
-            if let Some(completion) = completions.into_iter().find(|entry| entry.id == id) {
-                return match completion.result {
-                    Ok(LiveIoResult::Written) => Ok(()),
-                    Ok(_) => Err(TcpError::new(
-                        "live write resume rewrite completed without a write",
-                    )),
-                    Err(error) => Err(self.io_error(error)),
-                };
-            }
-            if Instant::now() >= deadline {
-                return Err(TcpError::with_kind(
-                    io::ErrorKind::TimedOut,
-                    "live write resume rewrite deadline expired",
-                ));
-            }
-            let Some(writer) = self.live_writer.as_mut() else {
-                return Err(TcpError::new("live queue missing after a rewrite"));
-            };
-            let wait = deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(1));
-            writer.io.wait(wait).map_err(|error| self.io_error(error))?;
-        }
-    }
-
-    fn next_live_io_id(&mut self) -> Result<u64, TcpError> {
-        let id = self
-            .live_leased
-            .next_flight_id
-            .checked_add(1)
-            .ok_or_else(|| TcpError::new("leased flight ID exhausted"))?;
-        self.live_leased.next_flight_id = id;
-        Ok(id)
-    }
-
     /// A kept queue keeps its deadlines: the break consumed the budget the
     /// frame was granted, so the outstanding work gets one more window. This is
     /// the caller-visible cost of a resume (at most `2 x io_timeout_ms`).
@@ -1665,39 +1113,23 @@ impl Client {
             for write in &mut self.live_leased.packed.inflight {
                 write.deadline = deadline;
             }
-            if let Some((id, covers, _)) = self.live_leased.flush_in_flight {
-                self.live_leased.flush_in_flight = Some((id, covers, deadline));
-            }
         }
     }
 
-    /// Declare the recovered frontier and settle the flights it proves written.
-    ///
-    /// `complete` is true only when every submitted frame is complete on the
-    /// target: either this resume rewrote and harvested it, or the owner had
-    /// already adopted it. The frontier is then `cursor`; a kept queue proves
-    /// only what it already released, so it uses `written_end`.
-    ///
-    /// The settlement is independent of the declaration exchange: a probe
-    /// resets `declared_through` to the owner's frontier, so when the frontier
-    /// already covers this prefix no request is sent, and those flights must
-    /// still be marked. Their CQEs died with the detached queue, so no later
-    /// progress pass can ever complete them.
-    fn declare_resumed_adoption(
-        &mut self,
-        complete: bool,
-        deadline: Instant,
-    ) -> Result<(), TcpError> {
+    /// Declare each extent's released prefix. A kept queue still owns the CQE
+    /// of every uncompleted flight, and a data break reaches here only with no
+    /// flight left, so this settles no slot itself.
+    fn declare_resumed_adoption(&mut self, deadline: Instant) -> Result<(), TcpError> {
         #[cfg(test)]
         if std::mem::take(&mut self.live_leased.fail_declare_once) {
             return Err(TcpError::with_kind(
                 io::ErrorKind::ConnectionAborted,
-                "injected post-data resume failure",
+                "injected declaration break",
             ));
         }
         for target in [PendingTarget::Closing, PendingTarget::Current] {
-            // A skip still needs the budget: the settlement below runs on the
-            // proof this step would have refreshed.
+            // A target with nothing to declare still needs the budget: a lapse
+            // or a spent budget fails the step.
             self.remaining_resume(deadline)?;
             let Some((_, token, _)) = self.extent_adoption(target) else {
                 continue;
@@ -1710,40 +1142,25 @@ impl Client {
             // written prefix, so a slot still in flight (submitted above
             // `written_end`) keeps the grant open; the worker closes it once
             // its last slot is released.
-            // With `complete`, resume proved every slot's bytes on the target,
-            // so the close may retire the grant while those rewritten slots
-            // wait in the release deque; the extent stays until they release.
-            let close = target == PendingTarget::Closing
-                && (complete || !self.live_leased.slots.has_token(token));
-            let already_closed = target == PendingTarget::Closing
-                && self
-                    .live_leased
-                    .closing
-                    .as_ref()
-                    .is_some_and(|closing| closing.closed_at_owner);
+            let close =
+                target == PendingTarget::Closing && !self.live_leased.slots.has_token(token);
             let Some(extent) = self.extent_mut(target) else {
                 continue;
             };
-            let through = if complete {
-                extent.cursor()
-            } else {
-                extent.written_end
-            };
-            let (epoch, token, start, declared) = (
+            let through = extent.written_end;
+            let (epoch, token, declared) = (
                 extent.lease.extent.segment.epoch,
                 extent.lease.extent.token,
-                extent.lease.extent.start,
                 extent.declared_through,
             );
             let declare = if close { extent.cursor() } else { through };
             // `declared_through` is the owner's validated frontier (the probe
             // set it), so a skip below it proves the same prefix the request
             // would have. A close never skips: nothing else retires the extent.
-            if !already_closed && (declare > declared || close) {
+            if declare > declared || close {
                 let pending = PendingAdoption {
                     through: declare,
                     close,
-                    lease_next: false,
                     target,
                 };
                 // A close owes an answer the resume may have to recover: the
@@ -1756,21 +1173,16 @@ impl Client {
                         epoch,
                         token,
                         through: declare,
-                        lease_next: false,
                     });
                 }
                 let exchange = self.within_resume_budget(deadline, |client| {
-                    client.adopt_live_extent(epoch, token, declare, close, false)
+                    client.adopt_live_extent(epoch, token, declare, close)
                 });
                 match exchange {
                     Ok(reply) => {
                         self.check_leased_adoption(pending, &reply)?;
                         if close {
-                            if self.live_leased.slots.has_token(token) {
-                                self.mark_closing_closed_at_owner(token);
-                            } else {
-                                self.recycle_closing()?;
-                            }
+                            self.recycle_closing()?;
                         } else {
                             let Some(extent) = self.extent_mut(target) else {
                                 continue;
@@ -1790,28 +1202,6 @@ impl Client {
                         self.await_owner_close(target, epoch, token, deadline)?;
                     }
                     Err(error) => return Err(error),
-                }
-            }
-            // Adoption reads the file on the owner, independently of this
-            // coordinator's CQEs. Marking is not release: the deque still
-            // waits for its own barrier or a covering flush.
-            //
-            // Only a rewritten path may settle past `written_end`: a kept queue
-            // still owns the CQE of every uncompleted flight, and marking one
-            // would make its own completion an unknown id.
-            let frontier = if complete {
-                through.max(declared)
-            } else {
-                through
-            };
-            for slot in self.live_leased.slots.iter_mut() {
-                // A skip marker carries no frame bytes and sits exactly at
-                // `written_end`, so the range test matches it at equality. Its
-                // slot is settled only by its original CQE or by the marker's
-                // completed rewrite; adoption alone never proves the marker
-                // write landed.
-                if slot.start >= start && slot.end <= frontier && slot.frame_len != 0 {
-                    slot.completed = true;
                 }
             }
         }
@@ -1844,9 +1234,7 @@ impl Client {
                 .live_leased
                 .pending_close
                 .as_ref()
-                .is_some_and(|pending| {
-                    pending.target == target && pending.token == token && !pending.lease_next
-                });
+                .is_some_and(|pending| pending.target == target && pending.token == token);
             if recorded {
                 if self.reissue_pending_close_once(target, deadline)? {
                     return Ok(());
@@ -1878,7 +1266,6 @@ impl Client {
                     PendingAdoption {
                         through,
                         close: false,
-                        lease_next: false,
                         target,
                     },
                     &reply,
@@ -1913,9 +1300,8 @@ impl Client {
     /// owner is still executing that close and answered the typed
     /// retry-later refusal.
     ///
-    /// The declaration is replayed exactly as sent: same frontier and no
-    /// successor lease. The owner deduplicates it against the close it already
-    /// applied and changes nothing on disk.
+    /// The declaration is replayed exactly as sent. The owner deduplicates it
+    /// against the close it already applied and changes nothing on disk.
     fn reissue_pending_close_once(
         &mut self,
         target: PendingTarget,
@@ -1925,19 +1311,11 @@ impl Client {
             .live_leased
             .pending_close
             .as_ref()
-            .filter(|pending| pending.target == target && !pending.lease_next)
+            .filter(|pending| pending.target == target)
             .cloned()
         else {
             return Err(TcpError::new("no close is pending for the extent"));
         };
-        // The server leases the successor after the adopt returns
-        // (`control.rs` `handle_live_extent`), so a replay of a close that
-        // granted one would allocate a second grant. Only a final close is
-        // replayed.
-        debug_assert!(
-            !close.lease_next,
-            "a close that granted a successor must not be replayed"
-        );
         let PendingClose {
             epoch,
             token,
@@ -1947,11 +1325,10 @@ impl Client {
         let pending = PendingAdoption {
             through,
             close: true,
-            lease_next: false,
             target,
         };
         let exchange = self.within_resume_budget(deadline, |client| {
-            client.adopt_live_extent(epoch, token, through, true, false)
+            client.adopt_live_extent(epoch, token, through, true)
         });
         match exchange {
             Ok(reply) => {
@@ -1968,59 +1345,12 @@ impl Client {
     /// written prefix, so the same bookkeeping runs for either target.
     fn retire_closed(&mut self, target: PendingTarget) -> Result<(), TcpError> {
         match target {
-            PendingTarget::Closing => {
-                let owed = self.live_leased.closing.as_ref().map(|closing| {
-                    (
-                        closing.lease.extent.token,
-                        self.live_leased.slots.has_token(closing.lease.extent.token),
-                    )
-                });
-                if let Some((token, true)) = owed {
-                    self.mark_closing_closed_at_owner(token);
-                    Ok(())
-                } else {
-                    self.recycle_closing()
-                }
-            }
+            PendingTarget::Closing => self.recycle_closing(),
             PendingTarget::Current => self.recycle_current(),
             PendingTarget::Prelease => Err(TcpError::new(
                 "a preleased extent cannot be closed by this resume",
             )),
         }
-    }
-
-    /// Bind a live queue when a detached one left flights behind. The release
-    /// path and the covering flush of the synchronous tier both need a live
-    /// namespace; the next submission's `ensure_leased_queue` would open the
-    /// same queue one turn later, but the release must not wait for it.
-    ///
-    /// A rewrite opens the queue of the extent it last wrote, which is the
-    /// closing extent when the current one had no retained frame. The queue
-    /// then owns no DMA, so it is drained and rebound rather than detached.
-    fn reopen_detached_queue(&mut self, deadline: Instant) -> Result<(), TcpError> {
-        if self.live_leased.slots.is_empty() {
-            return Ok(());
-        }
-        let Some(leased) = self
-            .live_leased
-            .current
-            .as_ref()
-            .or(self.live_leased.closing.as_ref())
-            .map(|extent| extent.lease.clone())
-        else {
-            return Ok(());
-        };
-        if self
-            .live_writer
-            .as_ref()
-            .is_some_and(|writer| writer.matches(&leased.binding))
-        {
-            return Ok(());
-        }
-        if self.live_writer.is_some() {
-            self.drain_live_queue()?;
-        }
-        self.open_queue_within(&leased, deadline)
     }
 }
 

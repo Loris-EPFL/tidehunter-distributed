@@ -33,7 +33,6 @@ seal/                     the seal directory
   package-receipt.json
   qualification/          the 7-backend evidence
   preparation-assets/     the three PyYAML wheels
-  fabric/                 libfabric 2.6.0, for the local gate re-run
   campaigns/NAME/package-root/{package,...,spec.json}   (one per sealed campaign)
   admission-*.json dry-run-*.json
   full-profile-gate.json full-profile-ldd.txt

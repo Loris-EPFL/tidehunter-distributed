@@ -1,7 +1,6 @@
 [workspace]
 members = [
     "tidehunter",
-    "tidehunter-fabric",
     "tidehunter-sync-core",
     "benchmarks/random_access_speed_test",
     "benchmarks/benchmark",
@@ -33,3 +32,8 @@ parking_lot = "0.12.3"
 prometheus = "0.14"
 bytes = "1.7.1"
 libc = "0.2.169"
+
+# Each runner test hashes the whole test executable (runner::binary_identity);
+# unoptimized that dominates the kv-research suite.
+[profile.dev.package.blake2]
+opt-level = 3

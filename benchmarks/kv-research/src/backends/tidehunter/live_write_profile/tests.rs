@@ -134,63 +134,42 @@ fn window_freezes_actual_write_and_read_deltas() {
 }
 
 #[test]
-fn window_carries_lane_delivery_connection_and_grant_counters_and_gauge_boundaries() {
+fn window_carries_connection_and_grant_counters_and_gauge_boundaries() {
     let mut start = LiveNvmeStats::default();
-    start.counts.lane_inflight_samples = 4;
-    start.counts.lane_inflight_request_sum = 6;
-    start.counts.lane_inflight_op_sum = 9;
-    start.counts.delivery_ns = 1_000;
-    start.counts.delivery_samples = 4;
     start.counts.controller_connect_ns = 50;
     start.counts.controller_connect_samples = 1;
-    start.counts.grant_hits = 3;
+    start.counts.grant_misses = 3;
     start.counts.copy_bytes_avoided = 4_096;
-    start.counts.lane_inflight_request_max = 5;
-    start.counts.lane_inflight_op_max = 8;
+    start.counts.max_leased_in_flight = 5;
     let mut window = Window::arm(1, Some(start.clone())).unwrap();
     let mut end = start;
-    end.counts.lane_inflight_samples = 10;
-    end.counts.lane_inflight_request_sum = 18;
-    end.counts.lane_inflight_op_sum = 30;
-    end.counts.delivery_ns = 2_500;
-    end.counts.delivery_samples = 9;
     end.counts.controller_connect_ns = 350;
     end.counts.controller_connect_samples = 3;
     end.counts.controller_disconnect_ns = 70;
     end.counts.controller_disconnect_samples = 2;
-    end.counts.grant_hits = 13;
-    end.counts.grant_misses = 2;
+    end.counts.grant_misses = 13;
     end.counts.grant_evictions = 1;
     end.counts.copy_bytes_avoided = 20_480;
     // A lower end maximum cannot be differenced; it is reported as recorded.
-    end.counts.lane_inflight_request_max = 4;
-    end.counts.lane_inflight_op_max = 11;
+    end.counts.max_leased_in_flight = 4;
     window.freeze(Some(end)).unwrap();
     let result = window.finish().unwrap();
     let counters = &result["stages"]["live_nvmeof"];
     for (name, expected) in [
-        ("lane_inflight_samples", 6),
-        ("lane_inflight_request_sum", 12),
-        ("lane_inflight_op_sum", 21),
-        ("delivery_ns", 1_500),
-        ("delivery_samples", 5),
         ("controller_connect_ns", 300),
         ("controller_connect_samples", 2),
         ("controller_disconnect_ns", 70),
         ("controller_disconnect_samples", 2),
-        ("grant_hits", 10),
-        ("grant_misses", 2),
+        ("grant_misses", 10),
         ("grant_evictions", 1),
         ("copy_bytes_avoided", 16_384),
     ] {
         assert_eq!(counters[name], expected, "{name}");
     }
-    assert!(counters.get("lane_inflight_request_max").is_none());
+    assert!(counters.get("max_leased_in_flight").is_none());
     let peaks = &result["live_nvmeof_peaks"];
-    assert_eq!(peaks["lane_inflight_request_max"]["at_start"], 5);
-    assert_eq!(peaks["lane_inflight_request_max"]["at_end"], 4);
-    assert_eq!(peaks["lane_inflight_op_max"]["at_start"], 8);
-    assert_eq!(peaks["lane_inflight_op_max"]["at_end"], 11);
+    assert_eq!(peaks["max_leased_in_flight"]["at_start"], 5);
+    assert_eq!(peaks["max_leased_in_flight"]["at_end"], 4);
 }
 
 #[test]
@@ -228,17 +207,8 @@ fn missing_reset_and_error_evidence_fails_closed() {
         "leased_eventfd_unavailable",
         "leased_worker_waits",
         "leased_worker_wait_timeouts",
-        "leased_flushes",
-        "leased_flush_ns",
-        "leased_flush_samples",
-        "leased_flush_covered_frames",
-        "leased_flush_bytes",
         "leased_page_bytes",
         "leased_pages",
-        "leased_copy_lane_jobs",
-        "leased_copy_inline",
-        "read_lane_pin_failures",
-        "lane_poll_unsupported_grants",
         "leased_bytes",
         "leased_skip_markers",
         "extents_leased",
@@ -249,13 +219,11 @@ fn missing_reset_and_error_evidence_fails_closed() {
         "adoption_settle_ns",
         "adoption_settle_samples",
         "adoption_history_full_settles",
-        "fua_writes",
         "leased_write_ns",
         "leased_write_samples",
         "extent_switch_ns",
         "extent_switch_samples",
         "lease_reserve_ns",
-        "lease_namespace_sync_ns",
         "lease_publish_ns",
         "lease_profile_samples",
         "adopt_owner_ns",

@@ -4,7 +4,7 @@ use super::*;
 fn disabled_owner_events_do_not_initialize_or_allocate_a_log() {
     let log = OnceLock::new();
     for _ in 0..100 {
-        record_into(&log, OwnerEventKind::ProofStart, 0, 0, 0);
+        record_into(&log, OwnerEventKind::LeaseGrantStart, 0, 0, 0);
     }
     assert!(log.get().is_none());
 }
@@ -13,7 +13,7 @@ fn disabled_owner_events_do_not_initialize_or_allocate_a_log() {
 fn owner_events_capacity_overflow_counts_drops() {
     let log = OwnerEventLog::new(2);
     for _ in 0..5 {
-        log.record(OwnerEventKind::ProofStart, 3, 7, 0);
+        log.record(OwnerEventKind::LeaseGrantStart, 3, 7, 0);
     }
     assert_eq!(log.buffer.lock().events.len(), 2);
     assert_eq!(log.buffer.lock().events.capacity(), 2);
@@ -48,7 +48,7 @@ fn owner_event_times_are_monotonic_per_thread() {
             let log = &log;
             scope.spawn(move || {
                 for a in 0..100 {
-                    log.record(OwnerEventKind::ProofStart, partition, a, 0);
+                    log.record(OwnerEventKind::LeaseGrantStart, partition, a, 0);
                 }
             });
         }
@@ -70,7 +70,7 @@ fn owner_event_times_are_monotonic_per_thread() {
 fn owner_events_drain_restarts_without_prior_events_or_drops() {
     let log = OwnerEventLog::new(1);
     log.record(OwnerEventKind::ControlReceived, 3, 1, 18);
-    log.record(OwnerEventKind::ProofStart, 3, 4096, 0);
+    log.record(OwnerEventKind::LeaseGrantStart, 3, 4096, 0);
     let old_origin = log.buffer.lock().origin_monotonic_ns;
     let dir = tempdir::TempDir::new("owner-events-drain").unwrap();
     let first = dir.path().join("first.json");

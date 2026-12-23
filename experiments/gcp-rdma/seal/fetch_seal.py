@@ -308,7 +308,7 @@ def rerun_gate(seal, image):
                     '--mount', 'type=bind,src=%s,dst=%s' % (work, work),
                     '--mount', 'type=bind,src=%s,dst=%s,readonly' % (SEAL_ROOT, SEAL_ROOT),
                     '--workdir', str(seal), '--env', 'PYTHONDONTWRITEBYTECODE=1',
-                    image, 'bash', str(script), str(seal / 'package'), str(seal / 'fabric'),
+                    image, 'bash', str(script), str(seal / 'package'),
                     str(gate_path), str(ldd_path)], check=True, stdout=sys.stderr)
     gate = json.loads(gate_path.read_text())
     receipt = json.loads((seal / 'package-receipt.json').read_text())

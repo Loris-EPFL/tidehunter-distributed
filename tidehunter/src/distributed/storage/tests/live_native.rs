@@ -3,24 +3,25 @@
 //! acknowledged frame; a kernel crash may lose only a clean unsynced suffix.
 use super::*;
 use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
+use crate::distributed::storage::live_append::{live_fixture_extent, write_live_fixture};
 use std::path::PathBuf;
 
-fn frame_file(path: &Path, config: &PartitionConfig, frame: u64) -> PathBuf {
-    let file = crate::wal::position::WalFileId::from_u64(frame * 4096 / config.wal_file_bytes);
-    config.layout().wal_file_name(path, file)
-}
-
-/// Overwrite part of frame `frame`, modelling pages the kernel never wrote back.
-fn damage(path: &Path, config: &PartitionConfig, frame: u64, from: u64, len: u64) {
+/// Zero `len` bytes at log offset `offset`, modelling pages the kernel never
+/// wrote back.
+fn damage(path: &Path, config: &PartitionConfig, offset: u64, len: u64) {
+    let file = crate::wal::position::WalFileId::from_u64(offset / config.wal_file_bytes);
     let file = OpenOptions::new()
         .write(true)
-        .open(frame_file(path, config, frame))
+        .open(config.layout().wal_file_name(path, file))
         .unwrap();
-    file.write_all_at(
-        &vec![0; len as usize],
-        frame * 4096 % config.wal_file_bytes + from,
-    )
-    .unwrap();
+    file.write_all_at(&vec![0; len as usize], offset % config.wal_file_bytes)
+        .unwrap();
+}
+
+/// Zero the whole frame that holds `receipt`'s batch.
+fn lose_frame(path: &Path, config: &PartitionConfig, receipt: AppendedBatch) {
+    let start = receipt.address().offset - 8;
+    damage(path, config, start, frame_end(receipt) - start);
 }
 
 /// A live stream with `synced` frames covered by the frontier root followed by
@@ -38,18 +39,28 @@ fn crashed(
     let config = live_config();
     let path = temp.path().join("stream");
     let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    // Frame `n` gets its own extent, at `n * 4096`: recovery reaches it only
+    // through the tail marker of the extent before.
+    let append = |n| {
+        live_fixture_extent(&log, authority(&config), config.fragment_bytes).unwrap();
+        append_live_fixture(&log, &config, n)
+    };
     let mut receipts = Vec::new();
     for n in 0..synced {
-        receipts.push(append_live_fixture(&log, &config, n));
+        receipts.push(append(n));
     }
     if synced > 0 {
         log.persist_many(&receipts).unwrap();
     }
+    let synced_end = receipts.last().copied().map_or(0, frame_end);
     for n in synced..synced + unsynced {
-        receipts.push(append_live_fixture(&log, &config, n));
+        receipts.push(append(n));
     }
-    assert_eq!(log.synced_frontier(), synced * 4096);
-    assert_eq!(log.appended_frontier(), (synced + unsynced) * 4096);
+    assert_eq!(log.synced_frontier(), synced_end);
+    assert_eq!(
+        log.appended_frontier(),
+        receipts.last().copied().map_or(0, frame_end)
+    );
     drop(log);
     (temp, path, config, receipts)
 }
@@ -63,11 +74,11 @@ fn process_crash_recovers_every_acknowledged_frame_above_the_root() {
     let (_temp, path, config, receipts) = crashed(2, 3);
     let recovered = recover(&path, &config).unwrap();
     assert_eq!(recovered.receipt_count(), 5);
-    for receipt in receipts {
+    for &receipt in &receipts {
         assert_eq!(recovered.read_batch(receipt).unwrap().id(), receipt.id());
     }
     // Recovery makes the adopted suffix durable before sealing.
-    assert_eq!(recovered.synced_frontier(), 5 * 4096);
+    assert_eq!(recovered.synced_frontier(), frame_end(receipts[4]));
 }
 
 #[test]
@@ -78,14 +89,14 @@ fn process_crash_with_no_root_progress_recovers_all_frames() {
 }
 
 #[test]
-fn adopted_suffix_is_covered_by_the_frontier_root_and_recovers_again() {
+fn a_recovered_suffix_reads_back_after_another_reopen() {
     let (_temp, path, config, receipts) = crashed(1, 3);
     drop(recover(&path, &config).unwrap());
-    // The root now covers every adopted frame, so history never outruns it.
-    let root: LiveFrontier = read_metadata(&path.join(LIVE_FRONTIER)).unwrap();
-    assert_eq!(root.end, receipts.len() as u64 * 4096);
     let again = recover(&path, &config).unwrap();
-    assert_eq!(again.receipt_count(), receipts.len());
+    assert_eq!(
+        again.appended_frontier(),
+        frame_end(*receipts.last().unwrap())
+    );
     for receipt in receipts {
         assert_eq!(again.read_batch(receipt).unwrap().id(), receipt.id());
     }
@@ -94,29 +105,33 @@ fn adopted_suffix_is_covered_by_the_frontier_root_and_recovers_again() {
 #[test]
 fn kernel_crash_drops_only_the_unsynced_suffix_without_error() {
     // The last unsynced frame never reached the disk.
-    let (_temp, path, config, _) = crashed(2, 3);
-    damage(&path, &config, 4, 0, 4096);
+    let (_temp, path, config, receipts) = crashed(2, 3);
+    lose_frame(&path, &config, receipts[4]);
     assert_eq!(recover(&path, &config).unwrap().receipt_count(), 4);
-    // A torn frame (second half missing) fails its CRC and ends the replay.
-    let (_temp, path, config, _) = crashed(2, 3);
-    damage(&path, &config, 3, 24, 64);
+    // A torn frame (part of an entry missing) fails a CRC and ends the replay.
+    let (_temp, path, config, receipts) = crashed(2, 3);
+    damage(&path, &config, receipts[3].address().offset + 16, 64);
     assert_eq!(recover(&path, &config).unwrap().receipt_count(), 3);
 }
 
 #[test]
 fn replay_stops_at_the_first_invalid_frame_even_if_a_later_one_is_valid() {
-    // Page writeback is unordered: frame 3 is lost, frame 4 survived.
-    let (_temp, path, config, _) = crashed(2, 3);
-    damage(&path, &config, 3, 0, 4096);
+    // Writeback is unordered: frame 3 is lost, frame 4 survived.
+    let (_temp, path, config, receipts) = crashed(2, 3);
+    lose_frame(&path, &config, receipts[3]);
     assert_eq!(recover(&path, &config).unwrap().receipt_count(), 3);
 }
 
 #[test]
-fn a_defect_below_the_synced_root_stays_fatal() {
-    let (_temp, path, config, _) = crashed(3, 1);
-    damage(&path, &config, 1, 100, 200);
+fn a_defect_below_the_synced_end_stays_fatal() {
+    let (_temp, path, config, receipts) = crashed(3, 1);
+    damage(&path, &config, receipts[1].address().offset + 16, 64);
+    let start = ScanStart {
+        replay_from: 0,
+        synced_end: receipts[2].address().offset,
+    };
     assert!(matches!(
-        recover(&path, &config),
+        PartitionLog::recover_from(&path, &config, metrics(), true, start),
         Err(StorageError::Invalid(_))
     ));
 }
@@ -134,14 +149,15 @@ fn completed_frames_publish_into_the_contiguous_appended_frontier() {
     )
     .unwrap();
     let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
+    let mut end = 0;
     for n in 0..3 {
-        append_live_fixture(&log, &config, n);
-        assert_eq!(frontier.appended(), (n + 1) * 4096);
+        end = frame_end(append_live_fixture(&log, &config, n));
+        assert_eq!(frontier.appended(), end);
     }
     // Appended is ahead of synced until a barrier runs.
     assert_eq!(frontier.synced(), 0);
     log.persist_appended().unwrap();
-    assert_eq!(log.synced_frontier(), 3 * 4096);
+    assert_eq!(log.synced_frontier(), end);
 }
 
 /// Lease and fully write a frame for `item` without adopting it: the owner
@@ -151,16 +167,15 @@ fn write_unfinished(
     config: &PartitionConfig,
     item: CompleteBatch,
 ) -> AppendedBatch {
-    let group = CompleteGroup::new_live(
+    let group = CompleteGroup::new(
         &shape(),
         vec![item],
         config.batch_limits,
         config.group_limits,
     )
     .unwrap();
-    let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
-    let span = (frame.len() as u64).div_ceil(4096) * 4096;
-    let (extent, offset) = live_fixture_extent(log, config, span);
+    let (extent, offset) = live_fixture_extent(log, authority(config), group.len() as u64).unwrap();
+    let (_, frame) = LiveGroupDescriptor::from_group(&group, &log_stream(config), offset).unwrap();
     write_live_fixture(&extent, offset, &frame);
     let item = &group.batches()[0];
     receipt_for(
@@ -205,7 +220,8 @@ fn an_abandoned_reservation_with_a_torn_frame_ends_replay_before_it() {
     let first = append_live_fixture(&log, &config, 0);
     let abandoned = write_unfinished(&log, &config, batch(&config, 1));
     drop(log);
-    damage(&path, &config, 1, 24, 64);
+    // Inside the second frame, after its headers.
+    damage(&path, &config, abandoned.address().offset + 16, 64);
     let recovered = recover(&path, &config).unwrap();
     assert_eq!(recovered.lookup(first.id()).unwrap(), Some(first));
     assert_eq!(recovered.lookup(abandoned.id()).unwrap(), None);
@@ -215,7 +231,7 @@ fn an_abandoned_reservation_with_a_torn_frame_ends_replay_before_it() {
 fn replay_continues_across_a_fragment_skip_marker_beyond_the_root() {
     let temp = tempdir::TempDir::new("live-native-fragment").unwrap();
     let mut config = live_config();
-    config.batch_limits.max_encoded_bytes = 6000;
+    config.batch_limits.max_encoded_bytes = 8150;
     config.group_limits.max_encoded_bytes = 8184;
     config.fragment_bytes = 8192;
     config.wal_file_bytes = 16384;
@@ -223,7 +239,7 @@ fn replay_continues_across_a_fragment_skip_marker_beyond_the_root() {
     let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
     let large = CompleteBatch::new(
         &shape(),
-        id_for(&config, 1),
+        id_for(&config, 1).database,
         BatchVersion {
             epoch: config.inventory.epoch,
             sequence: 1,
@@ -231,7 +247,7 @@ fn replay_continues_across_a_fragment_skip_marker_beyond_the_root() {
         vec![Mutation::Put {
             keyspace: KeySpace(0),
             key: b"key3"[..].into(),
-            value: vec![9; 5000].into(),
+            value: vec![9; 8100].into(),
         }],
         config.batch_limits,
     )
@@ -289,9 +305,9 @@ fn incomplete_after_valid_prefix() -> (tempdir::TempDir, PartitionConfig, Arc<Pa
         .unwrap(),
     );
     let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
-    append_live_fixture(&log, &config, 0);
+    let first = append_live_fixture(&log, &config, 0);
     assert_eq!(frontier.synced(), 0);
-    assert_eq!(frontier.appended(), 4096);
+    assert_eq!(frontier.appended(), frame_end(first));
     // Close the open extent beyond its adopted end: the later frame was never
     // written, so the close fails as an incomplete live frame.
     let (token, end) = log
@@ -317,16 +333,20 @@ fn syncer_shutdown_drains_only_the_validated_prefix_after_an_incomplete_live_fra
     use crate::distributed::durability::frontier::Syncer;
     let (_temp, config, log) = incomplete_after_valid_prefix();
     let frontier = log.frontier().unwrap().clone();
+    let end = log.appended_frontier();
     let worker = log.clone();
     let syncer = Syncer::spawn("test-live-incomplete-drain", frontier.clone(), move |_| {
         worker.sync_for_frontier()
     })
     .unwrap();
     syncer.shutdown().unwrap();
-    assert_eq!(frontier.synced(), 4096);
-    assert_eq!(log.synced_frontier(), 4096);
-    let root: LiveFrontier = read_metadata(&log.path.join(LIVE_FRONTIER)).unwrap();
-    assert_eq!(root.end, 4096, "the unwritten frame is never covered");
+    assert_eq!(frontier.synced(), end);
+    assert_eq!(log.synced_frontier(), end);
+    assert_eq!(
+        log.durable_progress().synced_end,
+        end,
+        "the unwritten frame is never covered"
+    );
     assert!(matches!(
         log.lease_live_extent(authority(&config)),
         Err(StorageError::Poisoned)
@@ -360,7 +380,7 @@ fn fatal_poison_during_an_incomplete_prefix_sync_blocks_durable_publication() {
     let worker = log.clone();
     let syncing = std::thread::spawn(move || worker.sync_for_frontier());
     entered
-        .recv_timeout(std::time::Duration::from_secs(5))
+        .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
         .unwrap();
     log.poison_writer();
     resume.send(()).unwrap();

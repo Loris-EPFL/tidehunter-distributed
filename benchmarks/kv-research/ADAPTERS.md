@@ -203,73 +203,30 @@ The pinned release/reference sources are [foundationdb-rs 0.11.0 prerequisites a
 
 ## Evidence boundary
 
-Build the optional OFI benchmark path with the Cargo feature `fabric` (engine
-and example targets use `experimental-fabric`). Ordinary TCP/native builds do
-not link libfabric. Feature selection does not install or qualify a provider;
-runtime/provider admission remains explicit and fails rather than downgrading.
-
-The constructors query live metadata. Actual-server qualification must retain the deployment receipt, executable/configuration identities and full-payload/ordered-group checks; compilation and mocked configuration tests are not live-server evidence. The separate five-host `cloud_layout.py` contract also verifies physical placement and effective acknowledgement controls. Local loopback qualification does not establish independent-NVMe or EFA performance. Cloud measurements require the source-bound release package and real hardware admission described in `experiments/kv-comparison/README.md`.
+The constructors query live metadata. Actual-server qualification must retain the deployment receipt, executable/configuration identities and full-payload/ordered-group checks; compilation and mocked configuration tests are not live-server evidence. The separate five-host `cloud_layout.py` contract also verifies physical placement and effective acknowledgement controls. Local loopback qualification does not establish independent-NVMe or RDMA performance. Cloud measurements require the source-bound release package and real hardware admission described in `experiments/kv-comparison/README.md`.
 
 For `kv-research`, invoke a run with the ordinary `--config`/`--output`
 interface; select backend kind `tidehunter` and provide `backend.options.transport`
-as a structured engine `Transport` object. The example transport configuration
-is:
-
-```json
-{"kind":"ofi","fabric":{"backend":"verbs","domain":"mlx5_0","source_address":"10.1.0.2"},"security":"trusted"}
-```
+as a structured engine `Transport` object: `{"kind":"tcp"}` or
+`{"kind":"tcp-trusted"}`.
 
 Transport configuration for the Tidehunter example/benchmark harness uses
 `--transport-config JSON_FILE`.
 
-Historical `tidehunter_efa`, `tidehunter_efa_direct`, `tidehunter_efa_native`
-and `tidehunter_efa_trusted` remain immutable case labels in existing result
-artifacts only: the EFA and EFA-direct backends were removed and remain in the
-`archive/multi-design` tag. The runtime backend kind is `tidehunter`, with
-selection in `backend.options.transport`; do not introduce separate verbs
-runtime kinds or reinterpret historical results.
+Historical `tidehunter_efa*`, `tidehunter_verbs*` and `tidehunter_software_tcp*`
+remain immutable case labels in existing result artifacts only: the EFA and OFI
+control transports were removed. The runtime backend kind is `tidehunter`, with
+selection in `backend.options.transport`; do not reinterpret historical results.
 
 ## Tidehunter transport adapters and external owner preparation
 
 The distributed adapter runtime uses one backend kind, `tidehunter`, one
 engine `Transport`, and the shared `tidehunter/examples/support/tcp_cluster.rs`
-harness. It preserves the same keyshape, owner protocol, WAL acknowledgement
-and RF1 semantics across transports. Historical case identifiers remain
-reporting labels, not transport/configuration aliases:
-
-| Case ID (existing result labels stay historical; other IDs are explicit selections) | Structured engine selection | Security/data path |
-|---|---|---|
-| `tidehunter_tcp` | `{"kind":"tcp"}` | Existing TCP with mutual TLS; default and no native library linkage. |
-| `tidehunter_verbs` / `tidehunter_verbs_native` | `{"kind":"ofi","fabric":{"backend":"verbs"},"security":"mutual-tls"}` / same with `trusted` | Generic verbs path; distinct trust labels. |
-| `tidehunter_software_tcp` / `tidehunter_software_tcp_native` | `{"kind":"ofi","fabric":{"backend":"software-tcp"},"security":"mutual-tls"}` / same with `trusted` | Software OFI provider; correctness control, never hardware proof. |
-
-The canonical `Transport` configuration is an object, not a backend string.
-For a host-bound selection, add that host's optional `domain` and
-`source_address` inside `fabric`; selectors can differ by host, but provider
-and security must agree between peers. Source-IP support is provider-specific:
-verbs accepts IPv4 only because the pinned RxM layer
-lists `FI_SOCKADDR`/`FI_SOCKADDR_IN` (regardless of core verbs IPv6 support);
-software-tcp accepts IPv4/IPv6 when the returned OFI address supports it.
-No source selector means provider-default selection. Metadata reports the
-selected parseable source; an explicit selector must match it.
-
-```json
-{"kind":"ofi","fabric":{"backend":"verbs","domain":"mlx5_0","source_address":"10.1.0.2"},"security":"trusted"}
-```
-
-The native feature is opt-in; configuration-only builds do not link libfabric.
-An explicit OFI selection fails when the feature/provider/device is unavailable
-and never falls back to TCP. Transport does not fork the WAL/index protocol or
-change locks, RF1, durable receipts, or acknowledgement semantics. The engine
-transport is `tidehunter/src/distributed/tcp/fabric.rs`; provider configuration
-and endpoint setup are in `tidehunter-fabric/src/config.rs` and
-`tidehunter-fabric/src/endpoint.rs`; adapter construction is in
-`benchmarks/kv-research/src/backends/tidehunter.rs`.
-Provider setup reports actual metadata; requested configuration alone is not
-provider evidence, and a successful OFI open or provider label does not
-establish a hardware data path. Software OFI correctness does not qualify
-hardware or performance. Exercised local checks and explicit hardware limits
-are recorded in the [27 October fabric qualification](../../tidehunter-fabric/DESIGN.md#local-qualification-27-october-2026).
+harness. `tidehunter_tcp` is `{"kind":"tcp"}` (mutual TLS, the default) and
+`tidehunter_tcp_trusted` is `{"kind":"tcp-trusted"}` (no TLS). Both use the same
+keyshape, owner protocol, WAL acknowledgement and RF1 semantics. The engine
+transport is `tidehunter/src/distributed/tcp/transport.rs`; adapter
+construction is in `benchmarks/kv-research/src/backends/tidehunter.rs`.
 
 Distributed adapters require `external_remote_config` with `live_nvme`, except
 on Linux builds with `test-utils`: `tidehunter_tcp_trusted` can omit it to
@@ -282,12 +239,9 @@ the same authority recover its provisioned identity; dropping it removes
 owner state before the path can provision a new identity.
 
 The coordinator's `external_remote_config` serializes its engine `Transport`
-under its `tls` settings; each owner's launch serializes its
-own selected `Transport`. Prep input `owner_transports` supplies the per-owner
-transport vector and its selectors for generated launch/config metadata; it is
-not a field added to `RemoteDatabaseConfig`. Client and owner provider/security
-must agree, while local selectors may differ. The adapter rejects a selected
-OFI transport if native fabric support is unavailable.
+under its `tls` settings; each owner's launch serializes its own selected `Transport`. Prep input `owner_transports` lists one per owner
+for the generated launch/config metadata; it is not a field added to
+`RemoteDatabaseConfig`, and each entry must equal the coordinator's.
 The coordinator cache budget is configured by
 `coordinator_read_cache_bytes`; when absent, the external adapter preserves the
 budget in `external_remote_config.read_cache_bytes` (engine default 8 MiB).
@@ -295,18 +249,6 @@ Effective JSON retains transport, security, coordinator cache settings, owner
 storage/read configuration, and placement evidence. External topology is not
 asserted to use independent NVMe unless deployment evidence establishes it.
 
-With feature `fabric`, effective JSON includes `fabric_provider_evidence` for
-the existing owner-monitor connections. Provider identity, domain and fabric
-are selected values; the open profile includes selected TX/RX capacities,
-MTU and provider version when observed. Null means unavailable, including
-unspecified zero queue hints and reused connections without an open profile.
-These are OFI capacities, not hardware WQE or CQ occupancy. They cover monitor
-connections only, not every lane. Sampled read and write profile counter maps
-include the application-slot CQ-poll samples described in the
-[fabric design](../../tidehunter-fabric/DESIGN.md); absent fields mean no timed
-fabric CQ samples, not zero pressure. The existing Sui adapter Prometheus
-collector exports these same visitor fields; the KV benchmark's `metrics.prom`
-does not itself export this profile map.
 
 Use the built binary's pure prep mode to generate engine-native external configs instead of reconstructing their YAML in deployment code:
 
@@ -317,7 +259,7 @@ kv-research --prepare-external-case input.json --output FRESH_DIR
 `input.json` specifies an absolute `guest_root`, one, two, four, five, or sixteen
 unique `addresses` as `IPv4:port`/`[IPv6]:port`, a structured engine `transport`,
 optional `owner_transports`, and the required `live_nvmeof` settings below.
-Set positive `max_batches_per_partition` and `max_admitted_batches`, a
+Set a positive `max_batches_per_partition`, a
 nonnegative `coordinator_cache_bytes`, an
 `owner_wal_member_read` policy (`async`, `mapped` or `positional`), and
 `polling` (`adaptive` or `busy`). The default synthetic keyshape has 16 mutexes
@@ -330,36 +272,9 @@ coordinator-side TLS tree; stage each node's launch config and required CA
 certificate/server leaf certificate+key to that owner, never the CA signing
 key. The coordinator uses `remote.json` credentials.
 
-At shutdown, `read-evidence.json` records coordinator cache hits/misses/bytes and read RPC count separately from the most recent available owner read-executor counters. Owner `wal_reads` are logical member reads, not device IOPS; async submissions are not proof of physical NVMe activity. Evidence includes sample generation/age/availability and the effective read configuration. It adds no per-operation sampling calls; a passive bounded owner monitor samples outside the measured API calls.
-
-### Linux NVMe-oF read selection
-
-Linux builds with the `nvmeof` feature accept `nvmeof_readers` in an external
-Tidehunter adapter configuration. Each reader binds the verified namespace to
-its sealed export manifest; TCP and RDMA are distinct transport selections.
-The [local management commands](../../experiments/nvmeof/README.md) describe
-target setup, initiator connection and non-mutating preflight. RDMA requires a
-compatible RDMA-CM path and is never replaced with TCP or EFA/SRD.
-The target uses a verified buffered file and the initiator uses `O_DIRECT`;
-neither establishes a page-cache hit or NAND access.
-
-Set `coordinator_read_cache_bytes` to zero for remote-path controls or to an
-adequate positive budget for coordinator-hit controls. The receipt names
-the configured budget; measurement counters, not that setting, establish hits.
-Target and reader transport evidence must match the selected transport.
-
-To write a local plan without launching or configuring resources:
-
-```sh
-python3 experiments/kv-comparison/cloud_campaign.py plan \
-  --spec experiments/kv-comparison/cloud-nvmeof-campaign.json \
-  --mode nvmeof-focused \
-  --backends native,tidehunter_tcp,tidehunter_nvme_tcp,tidehunter_nvme_rdma \
-  --output /tmp/nvmeof-plan.json
-```
-
-The plan is not hardware qualification. AWS CI rejects NVMe/RDMA before
-allocation; a compatible provider and verified path remain required elsewhere.
+At shutdown, `read-evidence.json` records the coordinator read cache counters,
+the read RPC count, the live NVMe-oF counters and the effective configuration.
+None of these counts proves a physical NVMe read.
 
 ### Live NVMe-oF reads and writes
 
@@ -385,13 +300,12 @@ owner checks that each address names a range inside a live file of its own
 partition, at least one frame header long. Then it pins that range. It does not
 check member boundaries. It does not check that the range holds the batch that
 the caller expects. No batch digest travels with the request. The coordinator
-holds the expectation. It verifies the CRC-32 of the member payload that the
-index position carries.
+checks the record CRC, its length against the index position and the key.
 
 A caller that can authenticate to the owner control channel already has more
 access than one address. It can obtain whole live files of its own authority
 epoch and partition through `OpenLiveExports` (tag 19). A permanent export now
-lives as long as its file, and sealing write-protects it instead of revoking it.
+lives as long as its file; sealing does not revoke it.
 It can read the frames of retained generations through `ReplayLiveWal` (tag 21).
 Address keying therefore adds no access to files of that owner. It narrows one
 thing: a record pin covers one range, not one whole file.
@@ -400,23 +314,18 @@ A retired range answers `NotFound`. The coordinator re-resolves once. Then it
 returns the typed error "value evicted during read".
 
 Run `kv-research --experimental-live-nvmeof-qualification INPUT.json --output FRESH_DIR`
-before admitting a physical campaign. `expected_route=local_file` is explicitly
-component-only. TCP/RDMA input requires already running owners and verified
-Linux initiator namespaces. The optional `target_implementation` is `kernel`
-by default or explicitly `spdk`: the latter requires the SPDK owner daemon and
-verified actual SPDK binding, not merely the requested value. The native run
+before admitting a physical campaign. TCP/RDMA input requires already running
+owners and verified Linux initiator namespaces. The native run
 verifies live writes, mixed/delete batches, ordered and missing reads,
 checkpoints/iteration, cache miss/hit, graceful reopen and separate abrupt-exit
 tail recovery. Its final receipts require actual namespace-drain and
 target-specific shutdown evidence. TCP qualification does not establish
 physical RDMA performance or power-loss durability.
 
-Qualification input requires `durability_tier` (`native` or `synchronous`).
-The guest gate runs each selected target in both tiers, with separate receipts
-and fresh owner launches. Admission checks the proof against the independently
-collected owner process identity and effective durability receipt; a requested
-tier alone is not evidence. `local_file` records its tier but does not qualify
-an owner process or physical transport.
+Qualification input has no `durability_tier` key; the only contract is native.
+The guest gate runs each selected target with a fresh owner launch. Admission
+checks the proof against the independently collected owner process identity
+and effective durability receipt; a requested tier alone is not evidence.
 
 Live Prometheus collection is registered for live mode even without a sealed
 reader. `tidehunter_nvmeof_live_*` and the typed quiescent boundary artifact
@@ -475,47 +384,25 @@ The redis-rs based `valkey_tcp` adapter has no pool or poison state: it clones o
 multiplexed handle and a timed-out request only drops its own waiter.
 
 **Transport receipts.** The Tidehunter adapter deserializes the engine `Transport` directly.
-`transport.kind` is `tcp` (mutual TLS), `tcp-trusted` (no TLS) or `ofi`; an `ofi`
-selector accepts `fabric.slots` (omitted means the engine default). The effective
+`transport.kind` is `tcp` (mutual TLS) or `tcp-trusted` (no TLS). The effective
 configuration receipt carries `transport_config` (the full
 serialized selector) and `transport_security`, so every transport knob of a run is recorded.
 
-**Durability tier and comparison rule.** Distributed Tidehunter has two acknowledgement tiers,
-selected by `backend.options.durability_tier` (default `native`; any other value is rejected
-at config validation):
+**Durability contract and comparison rule.** Distributed Tidehunter has one acknowledgement
+contract: native Tidehunter. `backend.options.durability_tier` defaults to `native`; any other
+value is rejected at config validation with the removal message. The acknowledgement is a WAL
+page-cache write and publication, with background fsync and explicit flush for stronger
+durability; its matched cohort is native `durability=page_cache` only. Never mix it with Valkey
+`appendfsync always`, which is a different contract. The runner records the requested tier and
+its cohort in `summary.json` (`durability`) and `manifest.json` (`durability` and `run.durability`,
+plus `backend_info.configuration`). Native and other backends report their fixed contract
+(`page_cache`, `value_wal_barrier`, `value_wal_group_barrier`, `appendfsync_always`) through the
+same `durability` object.
 
-| Tier | Acknowledgement | Matched cohort (same run set only) |
-|---|---|---|
-| `native` | WAL page-cache write and publication; fsync in the background; explicit flush for stronger durability | native `durability=page_cache` only |
-| `synchronous` | covering WAL barrier completed | native `durability=value_wal_barrier` or `durability=value_wal_group_barrier`, and Valkey `appendfsync always` |
-
-Never mix tiers in one comparison: a `native` Tidehunter result is not compared with Valkey
-`appendfsync always`, and a `synchronous` result is not compared with native `page_cache`.
-The runner records the requested tier and its cohort in `summary.json` (`durability`) and
-`manifest.json` (`durability` and `run.durability`, plus `backend_info.configuration`). The run fails
-at startup unless the adapter's receipt (`configuration.durability_tier`) confirms the requested
-tier, so a tier the engine did not apply cannot be reported. The tier is constant per run and is
-therefore a file-level field, not a `samples.csv` column. Native and Valkey runs report their
-fixed contract (`page_cache`, `value_wal_barrier`, `value_wal_group_barrier`, `appendfsync_always`) through the same
-`durability` object.
-
-**Contract modes (visibility and recovery).** Two coordinator settings select the contract of a
-distributed Tidehunter run; both default to the native single-host contract and are recorded even
-at the default:
-
-| Key | Values | Default | Contract |
-|---|---|---|---|
-| `visibility` | `native`, `global_prefix` | `native` | `native`: a write is readable once its own batch is inserted (batch atomic for readers, no cross-owner prefix wait). `global_prefix`: a live read sees the contiguous published prefix and an acknowledgement waits for it. |
-| `recovery` | `native`, `committed_witness` | `native` | `native`: recovery replays every CRC-valid owner WAL frame, including an uncertain write whose reply was lost. `committed_witness`: recovery stops at the on-device commit record; a write whose reply was lost is dropped on reopen. |
-
-The resolution order is the explicit `backend.options.visibility`/`recovery` key, then the
-prepared `external_remote_config` document, then `native`. An unknown value fails config
-validation. The adapter records the opened mode in `configuration.visibility`,
-`configuration.recovery` and `configuration.contract_modes` (which also states the rule), so
-`backend_info.configuration` and `manifest.json` carry both. The runner records
-`run.visibility` and `run.recovery` (requested mode, default flag, backend receipt) and fails at
-startup unless the backend receipt confirms the requested mode. Only Tidehunter has these keys;
-the modes do not change the acknowledgement tier, the comparison cohort or the crash-loss set.
+**Visibility and recovery.** There is one contract. A write is readable once its own batch is
+inserted. Recovery keeps the prefix of the version order up to the first missing batch, so it can
+drop a confirmed write above that batch. `backend.options.visibility` and
+`backend.options.recovery` are refused at config validation (`src/config.rs`).
 
 Native `value_wal_group_barrier` removes the unshared per-put barrier from the concurrent
 durable comparison. A shared run must start after the caller enters the post-mutation
@@ -553,7 +440,7 @@ An optional `RunConfig.measurement_completion_gate` uses the same shape and mark
 
 Native scalar `put`/`delete` samples time the existing `WalWriter::write` append and `LargeTable` index application separately through benchmark-only entry points; those entry points preserve the native write algorithm and add clocks only on selected operations. A configured Value-WAL barrier has a separate existing file/namespace persistence profile; page-cache mode reports that barrier as not applicable. Native batch writes are explicitly excluded from native append/index stage sampling.
 
-TCP/EFA adapters arm the existing append-owner connection profiler dynamically at the measurement boundary. Their cap is per append-owning connection; the artifact reports expected/captured connections, sampled requests, transport/client/server scopes and owner append/persistence scopes. A zero sample count or incomplete profile remains visibly unavailable. The legacy receive-frame clock is not collected under multiplexing; zero is not a measured receive cost. Client, transport and owner timers can overlap and are not additive shares of API latency. These clocked samples are bounded diagnostic evidence, not per-operation percentiles, physical device I/O, or a representative latency distribution. The artifact records unsupported stages and phase/selection policy explicitly.
+TCP adapters arm the control connection profiler at the measurement boundary. It samples the stream requests of each connection, such as extent leases and adoption; data writes go over NVMe-oF and are not in it. The cap is per connection; the artifact reports expected/captured connections, sampled requests and transport/client/server scopes. A zero sample count or incomplete profile remains visibly unavailable. The legacy receive-frame clock is not collected under multiplexing; zero is not a measured receive cost. Client, transport and owner timers can overlap and are not additive shares of API latency. These clocked samples are bounded diagnostic evidence, not per-operation percentiles, physical device I/O, or a representative latency distribution. The artifact records unsupported stages and phase/selection policy explicitly.
 
 For `tidehunter_live_nvmeof`, the nonzero limit enables an existing fixed-space
 counter window; it does not select a first-N prefix. The arm snapshot is taken
@@ -569,27 +456,11 @@ or stage percentiles. See [live timing interpretation](../../experiments/nvmeof/
 
 Distributed evidence also includes an optional `coordinator_interval`. It holds whitelisted monotone coordinator counters. The first snapshot comes immediately after the profile arm. The last snapshot comes **after the completion gate**, before profile finalization drains or sends control requests. The interval is the difference of the two. Its legacy `measurement_boundary_cumulative_delta` scope name does not imply an exact measured-request window: background completions during gate observation can enter this delta. It is separate from sampled owner-prefix clocks and subtracts values already charged at arm time. These cumulative stage-clock deltas are not wall time or per-request durations; overlapping stages must not be added as disjoint fractions. Missing or decreased counters are reported as unavailable rather than zero-filled.
 
-The native-index hybrid removes the write-side checkpoint diagnostic ring together with the Exact
-index. The keys `write_checkpoint_diagnostics_available`,
-`coordinator_checkpoint_diagnostics_available` and the
-`write_checkpoint_diagnostic_*` counters no longer exist. The Exact
-foreground-checkpoint pressure pair `write_foreground_checkpoint_ns` and
-`write_foreground_checkpoint_count` is gone with the same index: the hybrid has
-no foreground checkpoint phase to charge. `campaign_exporter.py`
-and `cloud_campaign.py` no longer admit those counter names in
-`coordinator_interval`. Evidence from the archive branch that carries them
-fails the exporter validation: analyze it with the tooling of that branch. A
-snapshot pass of the native index has its own native metrics.
+Connection, transport and owner counters are separate populations. Use each
+component's own count when interpreting its accumulated clocks. None of these
+totals is a per-operation stage latency percentile.
 
-Connection/transport counters and owner append samples are not interchangeable
-populations. The local functional run recorded 1280 sampled append requests
-(256 per five owner connections) but 1299 client requests. Use each component's
-own count, not the owner sample count, when interpreting its accumulated clocks.
-The 4096 logical measured writes are a third count; append grouping can coalesce
-multiple logical batches into one RPC. None of these totals is a per-operation
-stage latency percentile.
-
-Cloud Markdown reports now show write-stage sums and their own denominators, including mixed append/checkpoint-control exchanges, owner file syncs and separately scoped coordinator pressure/checkpoint phases. Missing observations are not zero-filled. The adapter omits legacy unattributable receive/send/header/body clock fields from its exported stage samples and lists them as unsupported; the peer wire format is unchanged. The unconditional `cq_poll_gap_max_ns` includes idle periods, whereas `cq_max_poll_gap_ns` covers pending local TX only; neither measures outstanding-RPC response delay or physical wire RTT. The current first-N policy has no join to individual slow API rows. Diagnostic arming drains an older checkpoint before measurement, so these runs are not isolated measurements of timer overhead versus unprofiled cases.
+Cloud Markdown reports show write-stage sums with their own denominators. Missing observations are not zero-filled. The adapter omits legacy unattributable receive/send/header/body clock fields from its exported stage samples and lists them as unsupported. The unconditional `cq_poll_gap_max_ns` includes idle periods, whereas `cq_max_poll_gap_ns` covers pending local TX only; neither measures outstanding-RPC response delay or physical wire RTT. The current first-N policy has no join to individual slow API rows. Arming drains admitted writes before measurement, so these runs are not isolated measurements of timer overhead versus unprofiled cases.
 
 
 ## Request-linked write timelines
@@ -669,121 +540,34 @@ profile limit zero. Protocol 19 requires rebuilding all clients and owners.
 
 ## Measurement-phase read diagnostics
 
-`diagnostics.read_profile_limit` defaults to `0`: no read artifact or selected
-stage clocks. Values `1..=65536` enable the finite distributed Tidehunter sampler.
-Native and other stores reject a nonzero read limit before opening a database:
-their complete API measurements are not a substitute for owner WAL timers.
+`diagnostics.read_profile_limit` defaults to `0`; `1..=65536` arms the
+distributed Tidehunter read profile, which also counts the lock evidence.
+Native and other stores reject a nonzero limit before opening a database.
 
-For a distributed case, both profiles can be enabled:
+`result/read-diagnostics.json` holds:
 
-```json
-{"diagnostics":{"read_profile_limit":256,"write_profile_limit":256}}
-```
+- the request status, errors and coverage;
+- engine read counters (`read_profile_*`: timeouts, retries, errors,
+  relocation deferrals, export prefetches, admission parks and wakes);
+- the sample: the first `read_profile_limit` reads from the owners to return,
+  relocation copy reads included (`read_profile_selected`), and how many of them
+  returned their values (`read_profile_completed`). A difference fails the case.
+  A read of a retired file takes no sample: it is read again;
+- `profile.stages`: `scalar_read` and `bulk_read`, the coordinator time of one
+  adapter read call that starts while the sample is open;
+- a bounded, best-effort caller trace (`profile.caller_correlation.trace`,
+  `remote_db/pending_read/read_trace.rs`);
+- coordinator read evidence at the measurement boundaries
+  (`profile.read_evidence`).
 
-Read profiling covers real scalar and grouped misses, including reads in mixed
-workloads. It selects the first N remote flight admissions, not N logical keys
-or N requests on every connection. Coordinator cache hits, local negative
-lookups, and waiters reusing a flight do not create new sampled remote I/O.
-The runner arms after warmup/aging and the release gate, snapshots counters
-around the measured calls, then captures/disables profiling before subsequent
-qualification. The optional completion gate remains outside the measurement.
-
-`result/read-diagnostics.json` retains:
-
-- Requested/armed status, selected/completed counts, scope, coverage and errors.
-- `profile.stages`: each stage's own `available`, `sum_ns`, `count`, `max_ns`
-  and `unavailable_reason`; absent maxima and unobserved durations are `null`.
-- `profile.counters`: exact engine counts, including partial/deferred/error
-  outcomes and failures whose owner profile was retained or unavailable.
-- `profile.read_evidence`: separate measurement-boundary coordinator-cache,
-  WAL, NOWAIT, async and NVMe-reader observations. These are not the sampled prefix.
-- `profile.caller_correlation.trace`: a separate bounded, best-effort caller-ID
-  sample. Calls retain logical-member offsets and owner-dispatch attempts, lane
-  and reusable flight slots, request events, and, for live NVMe, SQE/CQE tokens.
-  Pair SQE and CQE events by nonzero queue ID and token; slots can be reused.
-  `members` and `coalesced_members` are logical API indices, not physical I/O
-  counts. When `membership_classified` is true, `coalesced_members` identifies
-  members joining pre-existing flights; duplicates within the same attempt can
-  also share one physical reference. Do not count the remaining members as I/O.
-  A coalesced follower does not inherit another call's device events. For live
-  I/O, count observed completions using unique paired nonzero queue-ID/token
-  events; sealed NVMe events describe logical requests, not individual SQEs. A
-  conservative 4 MiB total charge, group/event caps, contention, cancellation
-  and incomplete/error status are reported; missing observations are not zero.
-  All timestamps are coordinator-local monotonic offsets from that call's start.
-  SQE-to-CQE intervals include kernel and scheduling time, not pure wire or
-  physical-media latency. Aggregate resolution and physical-flight populations
-  remain independently selected and cannot be joined to these callers.
-
-The correlation follows the existing `remote_db/pending_read.rs` flight,
-`ReadRequest` and lane queues and `tcp/reactor.rs` `PendingRead` request map;
-the underlying authority and validation paths are unchanged. Its owner-thread
-locality is analogous to [eRPC's pinned event loop](https://github.com/erpc-io/eRPC/blob/de83dab3eab4a0fb19bfc4881c11d4a6b89ff17d/src/rpc_impl/rpc_ev_loop.cc)
-and [request dispatch](https://github.com/erpc-io/eRPC/blob/de83dab3eab4a0fb19bfc4881c11d4a6b89ff17d/src/rpc_impl/rpc_req.cc);
-this does not import eRPC's transport or hardware latency claims.
-
-`profile.owners` maps actual partition IDs to their own server stages and
-counters. It reuses the globally selected requests; it does not give each
-owner a fresh sample budget. The monitor visits preallocated atomic collectors
-sequentially, not as a globally atomic cut. After a drained phase, verify the
-per-owner counts sum to their aggregate before attributing a slow shard.
-Prometheus labels the aggregate as `partition="aggregate"` and owner rows with
-their actual IDs. Do not pool these two views of the same work.
-
-| Stage | Actual boundary and denominator |
-|---|---|
-| `server_planning` | Owner range/authority planning until plans are ready, including cold-planning wait; counted planned requests |
-| `server_executor_residence` | First executor submission attempt through successful admission or synchronous completion; retains `Full` retry residence; counted admitted/completed requests |
-| `server_nowait` | Actual bounded `preadv2(RWF_NOWAIT)` call elapsed time; counted syscall attempts, including fallback errors/partial results |
-| `server_async` | Each member's SQE preparation through CQE observation; counted observed member completions, including retained failed replies |
-| `server_response_ready` | Construction of owned response records; counted construction passes, not encoding or output |
-| `server_handler` / `server_record_read` | Broader owner service scopes, excluding the final recheck; nested with the narrower WAL stages |
-| `server_response_recheck_wait` / `server_response_recheck` | Ready-result wait and authority recheck; counted profiled replies |
-| `actor_queue` / `actor_service` | Selected successful actor-origin requests; caller-owned admission origins are separate |
-| `request_encode` / `exchange` / `response_decode` / `record_verify` | Actual message-path call counts; NVMe flights do not fabricate RPC encode/decode observations |
-| `transport_output_queue` / `transport_output_submit` / `transport_output_retire` | Client connection progress during selected work, with each transition's frame count; may include interleaved work |
-| `transport_cq_call` | Instrumented local provider CQ-call wall time and its timed-call count; not hardware transit |
-| `inline` | Submission-to-completion elapsed time for scalar/grouped caller-owned admission origins; includes any later actor takeover, not exclusive caller CPU time |
-
-For an available stage, `mean_ns = sum_ns / count`. A member-duration sum may
-exceed the request's wall time because members run concurrently. Do not add
-nested clocks, subtract unrelated percentiles, or subtract host timestamps.
-Exact API/scheduling/response percentiles still come from every raw operation;
-these stage aggregates do not supply stage p50/p99.
-
-Async elapsed includes user-space submission preparation/retries, kernel work
-and completion polling/scheduling. It does **not** prove an NVMe fetch or isolate
-device service from the kernel page cache. NOWAIT unsupported/partial results
-retain normal async fallback. RMA has no owner read handler for a direct hit;
-sync diagnostic readers have no async-executor observation. Cache-only phases
-remain valid, but owner WAL timing is unavailable instead of a fabricated zero.
-Successful cancellations suppress replies as before; a disconnected request
-cannot return an owner profile. Received profiled owner errors preserve their
-timings without converting the error into success.
-
-The normal unprofiled cohort is the performance baseline, not its diagnostic
-twin. Pure wire and physical-media latency remain unsupported.
-
-The cloud planner adds separately labelled representative read diagnostic twins,
-preserving original cases and operation counts. Configuration, artifact hash
-admission, `comparison.md` and the campaign Prometheus/Grafana exports retain
-the new evidence. See [campaign settings](../../experiments/kv-comparison/README.md#read-stage-diagnostic-campaigns).
-
+The engine records no transport or owner stage clocks. Exact latency
+percentiles come from the raw samples.
 
 ### Read controls
 
-The current controls use coordinator cache hits or owner WAL reads. Owner WAL
-reads may be served by the Linux page cache or storage; the counters do not
-distinguish them.
-
-Grouped point reads fan out before waiting, retire ready owners rather than
-the first submitted owner, and may drive idle lanes in the caller. After 64
-consecutive empty progress sweeps, they return ownership to the actor.
-Accepted work and its buffer/byte credits stay in the shared driver through
-handoff, cancellation and retirement. Detached scans remain actor-driven.
-The Sui-compatible bulk API accepts borrowed `AsRef<[u8]>` keys; the benchmark
-adapter no longer copies every key into a new `Vec<u8>`.
-
+Reads are served by the coordinator cache or by an owner WAL read. An owner WAL
+read can be served by the owner host's page cache or its device; the counters do
+not tell them apart.
 
 `phases.warmup_key_sweep=true` is an explicit, preloaded closed-loop read-only
 control. It covers the unchanged logical working set during warm-up and
@@ -792,60 +576,6 @@ random distribution. Validation rejects an incomplete sweep or mutating mix.
 Existing cases default to false and retain their original warm-up.
 
 
-
-### Coordinator, acquisition and output decomposition
-
-The native-index hybrid removes the coordinator resolution sampler together with
-the Exact index. The hybrid read path (`hybrid/read.rs`) reports only the physical remote-flight
-stages described above. The runner no longer writes the keys
-`profile.coordinator_resolution` and `profile.coordinator_resolution_valid`.
-`decomposition.py` and `focused_analysis.py` treat a missing key as
-"unavailable". They still read the evidence of earlier runs.
-`campaign_exporter.py` keeps the per-owner `read_profile_*` counters of a run
-that carries an error record. It emits them when the run is eligible, or when
-the phase ran, the runtime was enabled, a profile exists and `error` is set.
-
-Batch cache lookup holds the cache for at most 32 consecutive request slots.
-Cache-lock-wait counts are actual acquisitions/windows; cache-lookup counts are
-member lookups. Compare total lock wait per selected API as well as per
-acquisition; do not divide both stages by the same member count or add overlapping
-clocks into an end-to-end latency estimate.
-
-Successful history adoption can retain immutable authority descriptors within
-the existing metadata budget; persistence does not require immediate eviction.
-Eviction releases cache-entry overhead independently of descriptor credits held
-by readers. With `TIDEHUNTER_HISTORY_DIAGNOSTICS=1`, `adoption_ns` includes root
-adoption and bounded post-adoption cache warming. It is not authority-lock hold
-time and must not be added to overlapping request clocks.
-
-`read_rpc_count` increments once for an admitted owner group that starts
-message-read work. Coalesced consumers can share completed work, so logical
-rounds do not imply a minimum dispatch count. The counter is not a packet
-count and does not enumerate multiple internal messages for one group.
-Use per-lane `message_read_requests` and RMA posts/completions for those
-transport-operation populations. The JSON key `read_rpc_count` is kept for
-evidence-schema stability; the engine accessor behind it is
-`live_read_submission_count`.
-
-Sampled owner grant setup now distinguishes lookup/reuse, reservation/admission,
-envelope preparation, the actual `fi_mr_reg` call, and authority
-recheck/publication. Each has its own count/sum/max/errors. Registration failure
-is retained when observed; a provider call is not necessarily a fresh hardware
-pin because providers can cache registrations. Client grant installation and
-accepted FI_READ submission through locally observed completion are separate
-stages. Neither timer is a pure network or disk-service measurement.
-
-Owner response encoding, enqueue-to-first-write, local submission and local
-retirement are sampled node-cumulative observations queried outside API timing.
-They are not retroactively inserted into an already encoded reply and do not
-require encoding the response twice. Abandoned output is counted separately
-from retirement. Boundary counter deltas retain their populations; a cumulative
-maximum is reported as a node-lifetime maximum, never subtracted.
-Fatal connection failures can leave other in-flight profiles unavailable.
-An NVMe flight has no owner record-read RPC handler; its reader stages and
-errors are reported separately rather than filled with zero owner durations.
-Historical grant/session records remain readable when present, but the current
-producer no longer emits registered-value cache observations.
 
 ### First-access controls and cache policy
 
@@ -857,34 +587,10 @@ This deterministic first-touch sweep is labelled explicitly; it is not an IID
 uniform-random population.
 
 Focused campaign receipts name requested/effective coordinator cache budgets,
-Linux page-cache policy, warm-up, sweep flags, concurrency and lane evidence.
-Disabling the coordinator cache forces remote value service but does not disable
-Linux page cache or metadata residency. Owner value caches and long-lived
-registered-value grants are no longer runtime options. Transient transport
-buffers remain. Pure-hit claims require observed paths, not a configured budget.
-
-The opt-in `read-tier` campaign uses labelled remote, coordinator-cache,
-warm-WAL, storage-observation and bounded-mixed controls. Baseline/profiled
-twins are separate populations with the same input data. Backend-independent
-`data_id` binds matching key/value bytes; `source_id` identifies each population.
-Warm-up does not prove that every WAL read hit the Linux page cache.
-
-Normal local Tidehunter owners and new standard cloud cohorts now request
-`owner_read_resident_first=true`: a bounded NOWAIT read from the Linux page cache
-can finish without an asynchronous value-read completion. Cold standard cohorts
-request `false`; focused read-tier and sealed-storage controls retain their
-explicit policies. Preparation and adapter options must agree with the actual
-owner launch configurations. This does not add an owner application value cache.
-Unsupported NOWAIT, missing pages, partial reads and exhausted sweep budgets
-retain the bounded asynchronous fallback.
-
-Adjacent or overlapping authorized ranges in the same pinned file/log can share
-one asynchronous read, limited to 32 consecutive input slots and 64 KiB, without
-sorting or reading gaps. Results retain original order and duplicate slots.
-`async_read_submissions` and sampled owner async counts describe submitted I/O
-operations; `completed_reads` and `wal_reads` describe logical members. A single
-I/O can now cover multiple members. Neither population establishes physical
-NVMe accesses, and their difference is not a cache-miss count.
+Linux page-cache policy, warm-up, sweep flags and concurrency.
+Disabling the coordinator cache forces remote value reads but does not disable
+the Linux page cache or metadata residency. Pure-hit claims require observed
+paths, not a configured budget.
 
 The comparison runner provides one dedicated OS worker per configured
 concurrency slot, or the shard's own dispatch thread when the adapter completes

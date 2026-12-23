@@ -111,48 +111,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "ppoll slices spent by parked acknowledgement waits, one syscall each, at most 20 per wait",
         ),
         (
-            "leased_flushes_total",
-            c.leased_flushes,
-            false,
-            "Submitted namespace flushes",
-        ),
-        (
-            "leased_flush_seconds_total",
-            c.leased_flush_ns,
-            false,
-            "Flush submission to local CQE harvest, including worker wake delay",
-        ),
-        (
-            "leased_flush_samples_total",
-            c.leased_flush_samples,
-            false,
-            "Successful namespace flush observations",
-        ),
-        (
-            "leased_flush_covered_frames_total",
-            c.leased_flush_covered_frames,
-            false,
-            "Non-FUA frames captured by submitted namespace flushes",
-        ),
-        (
-            "leased_flush_bytes_total",
-            c.leased_flush_bytes,
-            false,
-            "Leased frame bytes made durable by submitted namespace flushes",
-        ),
-        (
-            "leased_flush_covered_frames_max",
-            c.max_leased_flush_covered_frames,
-            true,
-            "Most non-FUA frames one submitted namespace flush captured",
-        ),
-        (
-            "read_lane_pin_failures_total",
-            c.read_lane_pin_failures,
-            false,
-            "Read lane affinity failures",
-        ),
-        (
             "leased_bytes_total",
             c.leased_bytes,
             false,
@@ -345,16 +303,10 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Publication passes the actor ran",
         ),
         (
-            "actor_spin_hits_total",
-            c.actor_spin_hits,
-            false,
-            "Control messages the publication actor took during its pre-park spin",
-        ),
-        (
             "actor_parks_total",
             c.actor_parks,
             false,
-            "Pre-park spins that found nothing and fell back to the blocking control receive",
+            "Blocking control receives of the publication actor after its linger window",
         ),
         (
             "inline_installs_total",
@@ -411,34 +363,10 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Deepest leased window occupancy after a submission",
         ),
         (
-            "leased_copy_lane_jobs_total",
-            c.leased_copy_lane_jobs,
-            false,
-            "Member copies handed to a leased copy lane",
-        ),
-        (
-            "leased_copy_inline_total",
-            c.leased_copy_inline,
-            false,
-            "Member copies the ordering thread filled: lane full, stopped, absent, or too late",
-        ),
-        (
             "resume_attempts_total",
             c.resume_attempts,
             false,
             "Write-resume attempts that reached the reconnect",
-        ),
-        (
-            "resume_rewrites_total",
-            c.resume_rewrites,
-            false,
-            "Write resumes that rewrote retained frames",
-        ),
-        (
-            "resume_frames_total",
-            c.resume_frames,
-            false,
-            "Retained frames rewritten by write resumes",
         ),
         (
             "resume_refused_total",
@@ -462,7 +390,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "resume_failed_step_data_total",
             c.resume_failed_step_data,
             false,
-            "Write-resume attempts that failed in the data rewrite",
+            "Write-resume attempts that failed in the data step",
         ),
         (
             "resume_failed_step_declare_total",
@@ -505,12 +433,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.leased_full_writes,
             false,
             "Leased writes rejected by queue credit",
-        ),
-        (
-            "fua_writes_total",
-            c.fua_writes,
-            false,
-            "Admitted Data FUA writes including skip markers; not a terminal success count",
         ),
         (
             "failed_write_ops_total",
@@ -637,7 +559,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
         "extent_switch",
         extent_switch_ns,
         extent_switch_samples,
-        "Synchronous leased extent switch seconds including skip and adoption"
+        "Leased extent switch seconds including skip and adoption"
     );
     values.extend([
         (
@@ -645,12 +567,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.lease_reserve_ns,
             false,
             "Owner extent allocation seconds",
-        ),
-        (
-            "lease_namespace_sync_seconds_total",
-            c.lease_namespace_sync_ns,
-            false,
-            "Owner lease namespace persistence seconds",
         ),
         (
             "lease_publish_seconds_total",
@@ -708,46 +624,10 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
         "Aggregate metadata control time in seconds"
     );
     stage!(
-        "validation",
-        validation_ns,
-        validation_samples,
-        "Aggregate validation time in seconds"
-    );
-    stage!(
-        "publication",
-        publication_ns,
-        publication_samples,
-        "Aggregate publication time in seconds"
-    );
-    stage!(
         "namespace_setup",
         namespace_setup_ns,
         namespace_setup_samples,
         "Aggregate namespace setup time in seconds"
-    );
-    stage!(
-        "grant_resolve",
-        grant_resolve_ns,
-        grant_resolve_samples,
-        "Residual WAL grant resolve exchanges (miss before a subsystem grant or file pin exists) in seconds"
-    );
-    stage!(
-        "read_io",
-        read_io_ns,
-        read_io_samples,
-        "Aggregate read I/O wait time in seconds"
-    );
-    stage!(
-        "read_io_inline",
-        read_io_inline_ns,
-        read_io_inline_samples,
-        "Inline flight I/O stage in seconds: submitting enter return to that flight's CQE harvest; excludes CRC and decode"
-    );
-    stage!(
-        "delivery",
-        delivery_ns,
-        delivery_samples,
-        "Observed CQE to delivered, validated read result in seconds"
     );
     stage!(
         "controller_connect",
@@ -763,42 +643,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
     );
     values.extend([
         (
-            "lane_inflight_samples_total",
-            c.lane_inflight_samples,
-            false,
-            "Lane in-flight occupancy samples, one per flight submission",
-        ),
-        (
-            "lane_inflight_requests_sum_total",
-            c.lane_inflight_request_sum,
-            false,
-            "Sum of requests in flight at each sample; divide by samples for the mean",
-        ),
-        (
-            "lane_inflight_operations_sum_total",
-            c.lane_inflight_op_sum,
-            false,
-            "Sum of member operations in flight at each sample; divide by samples for the mean",
-        ),
-        (
-            "lane_inflight_requests_max",
-            c.lane_inflight_request_max,
-            true,
-            "Largest requests in flight on any lane",
-        ),
-        (
-            "lane_inflight_operations_max",
-            c.lane_inflight_op_max,
-            true,
-            "Largest member operations in flight on any lane",
-        ),
-        (
-            "grant_hits_total",
-            c.grant_hits,
-            false,
-            "Live reads that found their file grant cached",
-        ),
-        (
             "grant_misses_total",
             c.grant_misses,
             false,
@@ -809,12 +653,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             c.grant_evictions,
             false,
             "Steady-state cached subsystem grants evicted by the per-lane grant capacity",
-        ),
-        (
-            "lane_poll_unsupported_grants_total",
-            c.lane_poll_unsupported_grants,
-            false,
-            "Lane grants whose block device has queue/io_poll=0 and used the interrupt ring",
         ),
         (
             "copy_bytes_avoided_total",
@@ -981,7 +819,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
     let mut fences = 0u64;
     let mut seconds = 0u64;
     let mut exposed = 0u64;
-    let mut readonly = 0u64;
     let mut write_protect = 0u64;
     let mut write_protect_seconds = 0u64;
     let mut errors = 0u64;
@@ -998,7 +835,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
         write_protect = write_protect.saturating_add(target.write_protect_successes);
         write_protect_seconds = write_protect_seconds.saturating_add(target.write_protect_time_ns);
         exposed = exposed.saturating_add(target.namespaces_exposed);
-        readonly = readonly.saturating_add(target.readonly_commission_successes);
         errors = errors.saturating_add(target.errors);
     }
     values.extend([
@@ -1051,12 +887,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Time spent in successful namespace write protections",
         ),
         (
-            "target_readonly_commission_total",
-            readonly,
-            false,
-            "Successful read-only commissions at latest target snapshots",
-        ),
-        (
             "target_fence_total",
             fences,
             false,
@@ -1087,7 +917,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Namespace resolutions that fell back from kernel uevents to bounded sysfs rescans",
         ),
     ]);
-    // Always-on lock evidence of the whole process: one row per class and part,
+    // Lock evidence of the whole process: one row per class and part,
     // named exactly as the JSON delta fields, so a scrape and an artifact rank
     // the same locks.
     lock_metrics::visit(&s.locks, &mut |name, value| {

@@ -21,23 +21,15 @@ def main():
     parser.add_argument('--live-hosts',help='distinct owner NVMe-oF target addresses; defaults to --hosts')
     parser.add_argument('--owners',type=int,help='expected owner count; defaults to the number of --hosts')
     parser.add_argument('--port',type=int,default=24000)
-    parser.add_argument('--transport',choices=('tcp', 'tcp-trusted', *deployment.HARDWARE_TRANSPORTS),default='tcp')
-    parser.add_argument('--durability-tier',choices=('native','synchronous'),default='synchronous',
-                        help='acknowledgement tier every provisioned database must match')
-    parser.add_argument('--visibility',choices=deployment.VISIBILITY_MODES,default='native',
-                        help='live-visibility mode written into every coordinator document; native is the single-host default')
-    parser.add_argument('--recovery',choices=deployment.RECOVERY_CONTRACTS,default='native',
-                        help='recovery contract written into every coordinator document; native is the default')
+    parser.add_argument('--transport',choices=('tcp', 'tcp-trusted'),default='tcp')
     parser.add_argument('--live-transport',choices=deployment.LIVE_TRANSPORTS,
-                        help='NVMe-oF transport of the owner targets; EFA defaults to rdma, TCP to tcp')
+                        help='NVMe-oF transport of the owner targets; tcp by default')
     parser.add_argument('--live-io-queues',type=int,default=deployment.DEFAULT_QUEUE_GEOMETRY['io_queues'])
     parser.add_argument('--live-queue-size',type=int,default=deployment.DEFAULT_QUEUE_GEOMETRY['queue_size'])
     parser.add_argument('--live-poll-queues',type=int,default=deployment.DEFAULT_QUEUE_GEOMETRY['poll_queues'])
     parser.add_argument('--owner-wal',choices=('harness','engine_default'),default='harness')
     parser.add_argument('--coordinator-cache-mib',type=int,default=8)
     parser.add_argument('--shard-cache-mib',type=int,default=0)
-    parser.add_argument('--resident-reads',type=Path,
-                        help='bounded per-database registered-read JSON policy; trusted-native fabric only')
     parser.add_argument('--write-profile-limit',type=int,default=0,
                         help='maximum profiled append RPCs per owning connection, 0 disables diagnostics')
     args=parser.parse_args()
@@ -52,14 +44,10 @@ def main():
         raise ValueError('port/cache outside bounded limits')
     if not 0<=args.write_profile_limit<=65536:
         raise ValueError('write profile limit must be 0..65536')
-    resident = (deployment.resident_read_config(json.loads(args.resident_reads.read_text()))
-                if args.resident_reads else None)
     manifest=json.loads((args.build/'build-manifest.json').read_text())
     binary=args.build/'binaries/storage-node'
     if build.digest(binary)!=manifest['binaries']['storage-node'] or manifest['protocol']!=9:
         raise ValueError('storage binary/source binding differs')
-    if args.transport!='tcp' and not manifest['fabric']:
-        raise ValueError('hardware/fabric transport requires a fabric-enabled frozen build')
     transport = deployment.canonical_transport(args.transport)
     trusted = deployment.is_trusted(transport)
     geometry = dict(io_queues=args.live_io_queues, queue_size=args.live_queue_size,
@@ -70,10 +58,9 @@ def main():
         shape_yamls={name:(args.schema/name/'shape.yaml').read_text() for name in schema},hosts=hosts,port=args.port,
         transport=transport,coordinator_cache=args.coordinator_cache_mib*deployment.MIB,
         shard_cache=args.shard_cache_mib*deployment.MIB,guest_root=args.guest_root,
-        write_profile_limit=args.write_profile_limit,resident_reads=resident,owners=owners,
-        owner_tier=args.durability_tier, live_transport=args.live_transport,
-        live_geometry=geometry, owner_wal=args.owner_wal, live_addresses=live_hosts,
-        visibility=args.visibility, recovery=args.recovery)
+        write_profile_limit=args.write_profile_limit,owners=owners,
+        live_transport=args.live_transport, live_geometry=geometry, owner_wal=args.owner_wal,
+        live_addresses=live_hosts)
     host_records=[]
     for partition,host in enumerate(hosts):
         selected=[node for node in nodes if node['partition']==partition]
@@ -92,13 +79,10 @@ def main():
                        str(args.guest_root/Path(n['launch']).relative_to(output))] for n in selected],
             ready_files=[n['ready'] for n in selected],stop_files=[n['stop'] for n in selected]))
     build.save(output/'external-manifest.json',dict(schema=1,protocol=9,transport=transport,owners=owners,
-        durability_tier=args.durability_tier,visibility=args.visibility,recovery=args.recovery,
-        live_transport=args.live_transport or
-            deployment.live_transport_for(transport, None),owner_wal=args.owner_wal,
+        live_transport=deployment.live_transport_for(args.live_transport),owner_wal=args.owner_wal,
         config_sha256=build.digest(output/'config.json'),build_manifest_sha256=build.digest(args.build/'build-manifest.json'),
         source_archive_sha256=manifest['source_archive_sha256'],storage_binary_sha256=manifest['binaries']['storage-node'],
         shard_cache_bytes=args.shard_cache_mib*deployment.MIB,write_profile_limit=args.write_profile_limit,hosts=host_records,
-        resident_reads=deployment.resident_read_config(resident),
         ownership='controller creates each fresh guest root, starts only listed process groups, bounds deadlines, collects /proc IO/RSS/swap and stops only owned groups',
         security=('trusted isolated cluster; no application TLS or certificate files'
                   if trusted else

@@ -1252,6 +1252,9 @@ def summarize_write_timeline(samples, evidence):
     for field in ("control_queue_ns", "session_admission_wait_ns", "appender_queue_ns", "flusher_queue_ns",
                   "append_barrier_wait_ns", "append_wal_ns", "append_persist_ns",
                   "wal_file_persist_ns", "namespace_persist_ns", "response_ready_ns", "handler_ns"):
+        # The engine no longer records some of these; only old evidence has them.
+        if not any(field in record for record in owner_records.values()):
+            continue
         for target, records in ((owner_summaries, (owner_records[key] for key in linked_envelopes if key in owner_records)),
                                 (owner_all_summaries, owner_records.values())):
             values = [record[field] for record in records if record.get(field) is not None]
@@ -1588,11 +1591,8 @@ _STORAGE_WRITE_PROFILE_FIELDS = frozenset("""
     append_descriptor_preparation_ns append_history_ns append_wal_ns append_publication_ns
     persist_calls persist_errors persist_noops persisted_receipts persist_total_ns
     persist_serialization_lock_wait_ns persist_state_lock_wait_ns persist_validation_ns
-    persist_wal_file_ns persist_namespace_ns persist_inventory_file_ns persist_inventory_namespace_ns
-    inventory_file_persist_calls inventory_file_persist_successes inventory_namespace_persist_calls
-    inventory_namespace_persist_successes live_frontier_file_ns live_frontier_namespace_ns
-    live_frontier_file_calls live_frontier_file_successes live_frontier_namespace_calls
-    live_frontier_namespace_successes persist_publication_ns file_persist_calls file_persist_successes
+    persist_wal_file_ns persist_namespace_ns persist_publication_ns file_persist_calls
+    file_persist_successes
     namespace_persist_calls namespace_persist_successes durable_publications
 """.split())
 

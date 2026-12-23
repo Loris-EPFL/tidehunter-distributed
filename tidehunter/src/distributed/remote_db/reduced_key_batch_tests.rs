@@ -77,15 +77,12 @@ fn positions_of(
         .collect()
 }
 
-/// Publish every write, advance the durable cut the fixture's records lag, and
-/// flush: every dirty cell becomes Unloaded, and the value LRU of an unloaded
-/// cell is never served, so a read resolves a member position.
+/// Publish every write and flush: every dirty cell becomes Unloaded. A read then resolves a member
+/// position, unless the keyspace has a value cache that still holds the key.
 fn unload_all(db: &Arc<Db>) {
     let remote = db.remote_for_test();
     let core = remote.write_core();
     core.wait_settled().expect("settled");
-    let table = remote.hybrid_table();
-    table.cuts().set_durable(table.current());
     core.flush_index()
         .expect("flush the dirty cells into an index blob");
 }
@@ -148,7 +145,8 @@ fn a_reduced_multi_get_fetches_each_owner_once_for_unloaded_cells() {
         tempdir::TempDir::new("reduced-batch-unloaded").expect("scratch directory"),
         2,
         128,
-        reduced_shape(16),
+        // No native value cache: every slot is an owner miss.
+        reduced_shape(0),
         2,
         // Every dirty cell is stale: the forced pass flushes and unloads.
         |config| config.index.snapshot_unload_threshold = 0,
@@ -212,11 +210,11 @@ fn a_reduced_multi_get_fetches_each_owner_once_for_unloaded_cells() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
-/// A retired member is the one failure the index can repair. The page cannot say
-/// which slot held it, so every slot re-reads through the scalar reduced read,
-/// which re-resolves once and checks the full key. Any other failure is terminal.
+/// The page cannot say which slot held a failed member, so every slot re-reads
+/// through the scalar reduced read, which re-resolves a retired member once and
+/// checks the full key. A deadline fails every key of the page.
 #[test]
-fn a_reduced_multi_get_repairs_a_retired_member_and_fails_other_kinds() {
+fn a_reduced_multi_get_repairs_a_retired_member_and_fails_on_a_deadline() {
     let fixture = fixture("reduced-batch-retired", reduced_shape(16));
     let ks = KeySpace(0);
     {
@@ -232,14 +230,11 @@ fn a_reduced_multi_get_repairs_a_retired_member_and_fails_other_kinds() {
     let keys: Vec<Vec<u8>> = (1..=4u16).map(key).collect();
     let reader = &db.remote_for_test().reader;
 
-    reader.set_read_many_fault_for_test(Some(io::ErrorKind::PermissionDenied));
+    reader.set_read_many_fault_for_test(Some(io::ErrorKind::TimedOut));
     let failed = db.multi_get(ks, &keys);
     reader.set_read_many_fault_for_test(None);
     for (slot, value) in failed.iter().enumerate() {
-        assert!(
-            value.is_err(),
-            "a non-retired page failure fails slot {slot}",
-        );
+        assert!(value.is_err(), "a page deadline fails slot {slot}");
     }
 
     // Nothing was fetched above, so all four slots are still cold.
@@ -259,18 +254,24 @@ fn a_reduced_multi_get_repairs_a_retired_member_and_fails_other_kinds() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
-/// Two full keys with one reduction share an index entry. Both slots resolve
-/// that one member position, and only the slot whose key the member itself names
-/// may answer with the value; a batch that trusts the index entry answers the
-/// other key too, which is the bug this test kills. Every read runs with the
-/// cells unloaded, so the value LRU cannot answer either slot.
+/// Two full keys with one reduction share an index entry. Only the slot whose key
+/// the value itself names may answer with it; a batch that trusts the index
+/// entry answers the other key too, which is the bug this test kills. Every read
+/// runs with the cells unloaded: without a value cache both slots resolve the one
+/// member position, with one they resolve its resident entry.
 #[test]
 fn a_reduced_multi_get_binds_a_shared_reduction_to_the_members_own_key() {
+    for cache in [0, 16] {
+        assert_a_shared_reduction_binds_the_own_key(cache);
+    }
+}
+
+fn assert_a_shared_reduction_binds_the_own_key(cache: usize) {
     let fixture = Fixture::new_with_root(
         tempdir::TempDir::new("reduced-batch-collision").expect("scratch directory"),
         2,
         128,
-        reduced_shape(16),
+        reduced_shape(cache),
         2,
         |config| config.index.snapshot_unload_threshold = 0,
         |_| {},
@@ -289,18 +290,21 @@ fn a_reduced_multi_get_binds_a_shared_reduction_to_the_members_own_key() {
     db.insert(ks, second.clone(), vec![0x22; 8])
         .expect("write the second key");
     unload_all(&db);
-    let cut = db.remote_for_test().published_cut().expect("published cut");
     let keys = [first.clone(), second.clone()];
-    let positions = positions_of(db.remote_for_test().hybrid_table(), ks, &keys, cut);
-    assert!(
-        positions[0].same_physical(&positions[1]),
-        "premise: both full keys name the one member of their shared index entry",
-    );
+    if cache == 0 {
+        let cut = db.remote_for_test().published_cut().expect("published cut");
+        let positions = positions_of(db.remote_for_test().hybrid_table(), ks, &keys, cut);
+        assert!(
+            positions[0].same_physical(&positions[1]),
+            "premise: both full keys name the one member of their shared index entry",
+        );
+    }
 
     let queries = [first.clone(), second.clone(), second.clone(), first.clone()];
+    let submissions = db.remote_for_test().live_read_submission_count();
     let values = db.multi_get(ks, &queries);
     let expected: [Option<Vec<u8>>; 4] = [None, Some(vec![0x22; 8]), Some(vec![0x22; 8]), None];
-    for (slot, expected) in expected.iter().enumerate() {
+    for (slot, (query, expected)) in queries.iter().zip(&expected).enumerate() {
         assert_eq!(
             values[slot]
                 .as_ref()
@@ -309,19 +313,48 @@ fn a_reduced_multi_get_binds_a_shared_reduction_to_the_members_own_key() {
             expected.as_deref(),
             "slot {slot} of the shared reduction",
         );
+        assert_eq!(
+            db.get(ks, query).expect("scalar read").as_deref(),
+            expected.as_deref(),
+            "the scalar read of slot {slot}",
+        );
+        assert_eq!(
+            db.exists(ks, query).expect("presence read"),
+            expected.is_some(),
+            "the presence of slot {slot}",
+        );
     }
+    if cache > 0 {
+        assert_eq!(
+            db.remote_for_test().live_read_submission_count(),
+            submissions,
+            "the resident entry of the unloaded cell answers without an owner read",
+        );
+    }
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = db
+        .iterator(ks)
+        .map(|row| row.expect("iterator row"))
+        .map(|(key, value)| (key.to_vec(), value.to_vec()))
+        .collect();
+    assert_eq!(
+        rows,
+        [(second.clone(), vec![0x22; 8])],
+        "the iterator yields the one member of the shared entry under its own key",
+    );
 
     // Writing the first key again moves the entry to its member; the second key
     // becomes the absent one, and the scalar read still agrees with the batch.
     db.insert(ks, first.clone(), vec![0x33; 8])
         .expect("rewrite the first key");
     unload_all(&db);
-    let cut = db.remote_for_test().published_cut().expect("published cut");
-    let positions = positions_of(db.remote_for_test().hybrid_table(), ks, &keys, cut);
-    assert!(
-        positions[0].same_physical(&positions[1]),
-        "premise: both full keys still name one member position",
-    );
+    if cache == 0 {
+        let cut = db.remote_for_test().published_cut().expect("published cut");
+        let positions = positions_of(db.remote_for_test().hybrid_table(), ks, &keys, cut);
+        assert!(
+            positions[0].same_physical(&positions[1]),
+            "premise: both full keys still name one member position",
+        );
+    }
     let values = db.multi_get(ks, &keys);
     let expected: [Option<Vec<u8>>; 2] = [Some(vec![0x33; 8]), None];
     for (slot, key) in keys.iter().enumerate() {
@@ -418,15 +451,20 @@ fn a_reduced_multi_get_across_a_page_boundary_keeps_every_slot() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
-/// A damaged member frame on a reduced page never yields a value: every slot of
-/// the page fails, exactly as a plain batched page fails when one of its frames
-/// cannot be decoded. The damage is detected at one of two layers, and both are
-/// fail-closed: the reader refuses the payload CRC, or the owner refuses the
-/// damaged log before it serves the frame, which fail-stops the engine. A page
-/// that ignored the damage would answer `Some` for the rewritten value; a page
-/// that mapped it to absent would answer `Ok(None)`. Both are killed here.
+/// The first request that meets a poisoned owner log carries the storage error
+/// itself (`Poisoned`); every later one names the poisoned authority.
+fn names_poisoned_log(error: &str) -> bool {
+    error.contains("log control authority is poisoned") || error.contains("Poisoned")
+}
+
+/// A damaged member frame on a reduced page fails only its own slot, like
+/// native `multi_get`. The damage is detected at one of two layers: the reader
+/// refuses the payload CRC, or the owner refuses the damaged log before it
+/// serves the frame, which fail-stops the engine. A page that ignored the damage
+/// would answer `Some` for the rewritten value; a page that mapped it to absent
+/// would answer `Ok(None)`. Both are killed here.
 #[test]
-fn a_corrupt_member_frame_fails_the_whole_reduced_batch() {
+fn a_corrupt_member_frame_fails_only_its_own_slot_of_a_reduced_batch() {
     let fixture = Fixture::new_with_root(
         tempdir::TempDir::new("reduced-batch-corrupt").expect("scratch directory"),
         2,
@@ -463,42 +501,35 @@ fn a_corrupt_member_frame_fails_the_whole_reduced_batch() {
 
     let decodes = remote.reader.decode_failure_count();
     let values = db.multi_get(ks, &keys);
-    let mut messages = Vec::with_capacity(values.len());
-    for (slot, value) in values.iter().enumerate() {
-        let Err(error) = value else {
-            panic!("slot {slot} served the damaged member: {value:?}");
-        };
-        messages.push(format!("{error:?}"));
-    }
-    // A slot either names the member check, or the call fails because the owner
-    // refused the damaged log and the engine recorded that cause. Either way the
-    // failure names the damage and no slot answers.
+    let Err(error) = &values[0] else {
+        panic!("slot 0 served the damaged member: {:?}", values[0]);
+    };
+    let message = format!("{error:?}");
+    // The failure names the member check, or the owner refused the damaged log
+    // and the engine recorded that cause.
     let recorded = remote
         .ensure_healthy()
         .err()
         .map(|cause| format!("{cause:?}"))
         .unwrap_or_default();
-    let named = messages
-        .iter()
-        .any(|message| message.contains("member payload CRC mismatch"))
-        || recorded.contains("log control authority is poisoned");
+    let named = message.contains("member record CRC mismatch") || names_poisoned_log(&recorded);
     assert!(
         named,
-        "the failure names the damaged member, got {messages:?} and {recorded}",
+        "the failure names the damaged member, got {message} and {recorded}",
     );
-    if messages
-        .iter()
-        .any(|message| message.contains("member payload CRC mismatch"))
-    {
+    if recorded.is_empty() {
+        assert_eq!(
+            values[1]
+                .as_ref()
+                .expect("the healthy slot answers")
+                .as_deref(),
+            Some([0xCDu8; 32].as_slice()),
+            "the healthy slot holds its own value",
+        );
         assert_eq!(
             remote.reader.decode_failure_count() - decodes,
-            1,
-            "the reader refused the damaged payload once",
-        );
-    } else {
-        assert!(
-            !recorded.is_empty(),
-            "an owner refusal must fail-stop the engine",
+            2,
+            "the page and the scalar re-read refused the damaged payload",
         );
     }
     if remote.ensure_healthy().is_ok() {
@@ -508,7 +539,7 @@ fn a_corrupt_member_frame_fails_the_whole_reduced_batch() {
         // failure is still a test failure.
         if let Err(error) = db.wait_for_background_threads_to_finish() {
             assert!(
-                format!("{error:?}").contains("log control authority is poisoned"),
+                names_poisoned_log(&format!("{error:?}")),
                 "cleanup failed for a reason other than the damaged log: {error:?}"
             );
         }

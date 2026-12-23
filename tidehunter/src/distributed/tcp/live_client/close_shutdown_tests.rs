@@ -6,7 +6,7 @@
 
 use super::super::Client;
 use super::leased_tests::Fixture;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::nvmeof::live_connect::{
     LiveConnectTarget, LiveConnectionRegistry, RegistryMode,
 };
@@ -16,6 +16,8 @@ use crate::distributed::write_timeline::WriteTimeline;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+const HANG_GUARD: Duration = crate::distributed::test_bounds::PROGRESS_CAP;
 
 fn write(client: &mut Client, fixture: &Fixture, sequence: u64) {
     client
@@ -30,8 +32,8 @@ fn write(client: &mut Client, fixture: &Fixture, sequence: u64) {
 
 #[test]
 fn never_bound_extent_closes_without_opening_a_queue() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
-    let mut client = fixture.writer_without_ahead();
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = fixture.writer();
     let leased = client.lease_live_extent(1).unwrap();
     let path = leased.extent.segment.path.clone();
     client.install_leased_extent(leased).unwrap();
@@ -53,7 +55,7 @@ fn never_bound_extent_closes_without_opening_a_queue() {
 
 #[test]
 fn reused_rollover_queue_marks_the_successor_bound_and_writes_its_marker() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
     let timeline = WriteTimeline::default();
     let mut sequence = 0u64;
@@ -75,13 +77,15 @@ fn reused_rollover_queue_marks_the_successor_bound_and_writes_its_marker() {
         "a successor extent that reuses the bound queue is bound"
     );
     let cursor = current.cursor();
-    assert!(cursor < current.lease.extent.end);
+    // The frames end inside a block; the marker starts the next one.
+    let marker_at = crate::distributed::group::packed::page_ceil(cursor);
+    assert!(marker_at < current.lease.extent.end);
     let path = current.lease.extent.segment.path.clone();
     let bytes = current.lease.extent.segment.bytes;
     client.close_leased_extent(&mut Vec::new(), None).unwrap();
     let file = std::fs::File::open(path).unwrap();
     let mut marker = [0u8; 8];
-    std::os::unix::fs::FileExt::read_exact_at(&file, &mut marker, cursor % bytes).unwrap();
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut marker, marker_at % bytes).unwrap();
     assert_eq!(
         &marker,
         crate::crc::CrcFrame::skip_marker().as_ref(),
@@ -91,8 +95,8 @@ fn reused_rollover_queue_marks_the_successor_bound_and_writes_its_marker() {
 
 #[test]
 fn close_rebind_retries_rejected_connect_and_waits_for_delayed_namespace() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
-    let mut client = fixture.writer_without_ahead();
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = fixture.writer();
     write(&mut client, &fixture, 0);
     let lease = client.live_leased.current.as_ref().unwrap().lease.clone();
     let binding = lease.binding.clone();
@@ -134,7 +138,7 @@ fn close_rebind_retries_rejected_connect_and_waits_for_delayed_namespace() {
         entered.0 = true;
         cv.notify_all();
         let (entered, waited) = cv
-            .wait_timeout_while(entered, Duration::from_secs(2), |state| !state.1)
+            .wait_timeout_while(entered, HANG_GUARD, |state| !state.1)
             .unwrap();
         if waited.timed_out() || !entered.1 {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "late wait"));
@@ -146,13 +150,13 @@ fn close_rebind_retries_rejected_connect_and_waits_for_delayed_namespace() {
         let (lock, cv) = &*helper_state;
         let state = lock.lock().unwrap();
         let (mut state, _) = cv
-            .wait_timeout_while(state, Duration::from_secs(2), |state| !state.0)
+            .wait_timeout_while(state, HANG_GUARD, |state| !state.0)
             .unwrap();
         state.1 = true;
         cv.notify_all();
     });
     pool.fail_next_connect_rejected_for_test();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + HANG_GUARD;
     client
         .close_live_writer_until(&mut Vec::new(), None, deadline)
         .expect("close retries the rejected connect and waits for the namespace");
@@ -166,14 +170,13 @@ fn close_rebind_retries_rejected_connect_and_waits_for_delayed_namespace() {
     );
     client.live_writer = None;
     client.live_pool = None;
-    pool.shutdown(Instant::now() + Duration::from_secs(1))
-        .unwrap();
+    pool.shutdown(Instant::now() + HANG_GUARD).unwrap();
 }
 
 #[test]
 fn accepted_asynchronous_control_reply_is_drained_before_session_close() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
-    let mut client = fixture.writer_without_ahead();
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = fixture.writer();
     write(&mut client, &fixture, 0);
     client.submit_leased_adoption(true).unwrap();
     assert!(
@@ -181,7 +184,7 @@ fn accepted_asynchronous_control_reply_is_drained_before_session_close() {
         "an asynchronous adoption request is awaiting its reply"
     );
     client
-        .drain_pending_control(Instant::now() + Duration::from_secs(2))
+        .drain_pending_control(Instant::now() + HANG_GUARD)
         .expect("the accepted request reply is drained");
     assert!(
         !client.checkpoint_control_pending(),
@@ -192,7 +195,7 @@ fn accepted_asynchronous_control_reply_is_drained_before_session_close() {
 
 #[test]
 fn drain_pending_control_times_out_at_the_deadline_without_a_reply() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = fixture.writer();
     write(&mut client, &fixture, 0);
     client.wait_leased_control(&mut Vec::new(), None).unwrap();
@@ -217,7 +220,7 @@ fn drain_pending_control_times_out_at_the_deadline_without_a_reply() {
         "the adoption request is awaiting its reply"
     );
     assert_eq!(
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        entered_rx.recv_timeout(HANG_GUARD).unwrap(),
         34,
         "the owner accepted the adoption request"
     );
@@ -228,12 +231,16 @@ fn drain_pending_control_times_out_at_the_deadline_without_a_reply() {
         .expect_err("an unreplied accepted request must time out");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "the drain stays bounded by its deadline"
+        Instant::now() >= deadline,
+        "the drain returned before its deadline"
+    );
+    assert!(
+        started.elapsed() < HANG_GUARD,
+        "the drain stayed within its hang guard"
     );
     release.send(()).unwrap();
     client
-        .drain_pending_control(Instant::now() + Duration::from_secs(2))
+        .drain_pending_control(Instant::now() + HANG_GUARD)
         .expect("the reply drains after release");
     assert!(!client.checkpoint_control_pending());
     fixture.node.set_adopt_pause_for_test(None);

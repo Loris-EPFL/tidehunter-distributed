@@ -21,6 +21,9 @@ pub(crate) struct ArchiveOpenPlan {
     pub geometry: LiveQueueGeometry,
     pub archive_shards: u32,
     pub write_geometry: LiveQueueGeometry,
+    /// WAL subsystems each owner's writer can connect within the device
+    /// budget; `u64::MAX` without one.
+    pub writer_subsystems: u64,
 }
 
 /// The archive read geometry for `read_geometry` and the optional archive
@@ -46,94 +49,13 @@ pub(crate) fn archive_geometry(
     }
 }
 
-/// Balanced round-robin lane-to-queue mapping: lane `lane` uses queue
-/// `lane % queues`. With `queues == lanes` each lane owns one queue; with
-/// fewer queues the counts differ by at most one.
-pub(crate) fn lane_queue(lane: usize, queues: usize) -> usize {
-    debug_assert!(queues > 0, "lane mapping needs at least one queue");
-    lane % queues
-}
-
-/// Choose the CPU for `lane`: the first CPU of the archive queue that also
-/// belongs to the balanced current queue, else the first CPU of the archive
-/// queue. The archive queue is `lane % archive_queues.len()` and the current
-/// queue is `lane % current_queues.len()`.
-pub(crate) fn lane_cpu(
-    lane: usize,
-    archive_queues: &[Vec<usize>],
-    current_queues: &[Vec<usize>],
-) -> Option<usize> {
-    let archive_queue = lane_queue(lane, archive_queues.len());
-    let current_queue = lane_queue(lane, current_queues.len());
-    let archive_cpus = archive_queues.get(archive_queue)?;
-    let current_cpus = current_queues.get(current_queue)?;
-    archive_cpus
-        .iter()
-        .find(|cpu| current_cpus.contains(cpu))
-        .or_else(|| archive_cpus.first())
-        .copied()
-}
-
-/// Compute the per-lane CPU table for one owner from the sysfs queue CPU
-/// lists. `archive_queues` is `None` when the database has no archive shards
-/// or its archive queue CPU list is not readable; the current controller is
-/// then used alone.
-pub(crate) fn lane_pin_cpus(
-    read_lanes: usize,
-    archive_queues: Option<&[Vec<usize>]>,
-    current_queues: Option<&[Vec<usize>]>,
-) -> Vec<Option<usize>> {
-    (0..read_lanes)
-        .map(|lane| match (archive_queues, current_queues) {
-            (Some(archive), Some(current)) => lane_cpu(lane, archive, current),
-            (Some(archive), None) => lane_cpu(lane, archive, archive),
-            (None, Some(current)) => lane_cpu(lane, current, current),
-            (None, None) => None,
-        })
-        .collect()
-}
-
-/// Log the final lane -> CPU -> (archive queue, current queue) map once at
-/// open. `archive_queues` and `current_queues` are the per-queue CPU lists
-/// from sysfs; the queue indices include poll queues, matching `lane_cpu`.
-/// `None` logs the CPU as unknown.
-pub(crate) fn log_lane_map(
-    read_lanes: usize,
-    archive_queues: Option<&[Vec<usize>]>,
-    current_queues: Option<&[Vec<usize>]>,
-) {
-    if archive_queues.is_none() && current_queues.is_none() {
-        for lane in 0..read_lanes {
-            eprintln!(
-                "live read lane map: lane={lane} cpu=unknown archive_queue=unknown current_queue=unknown"
-            );
-        }
-        return;
-    }
-    for lane in 0..read_lanes {
-        let archive_queue = archive_queues.map(|queues| lane_queue(lane, queues.len()));
-        let current_queue = current_queues.map(|queues| lane_queue(lane, queues.len()));
-        let cpu = match (archive_queues, current_queues) {
-            (Some(archive), Some(current)) => lane_cpu(lane, archive, current),
-            (Some(archive), None) => lane_cpu(lane, archive, archive),
-            (None, Some(current)) => lane_cpu(lane, current, current),
-            (None, None) => None,
-        };
-        eprintln!(
-            "live read lane map: lane={lane} cpu={} archive_queue={} current_queue={}",
-            cpu.map_or_else(|| "unknown".to_string(), |cpu| cpu.to_string()),
-            archive_queue.map_or_else(|| "none".to_string(), |queue| queue.to_string()),
-            current_queue.map_or_else(|| "none".to_string(), |queue| queue.to_string()),
-        );
-    }
-}
-
 /// Compute one archive open plan per owner and validate the coordinator's
 /// initiator MR/QP inequality with the extra-current and reconnect reserves.
 ///
 /// `budget` is the initiator device budget from the live controller pool:
 /// `None` for a transport with no MR/QP limit (TCP), `Some` for RDMA. The
-/// budget gate reduces `io_a` only when the base geometry does not fit.
+/// budget gate shrinks the queues only as far as the plan needs (see
+/// [`geometry_candidates`]), and bounds each writer so that the next open fits.
 ///
 /// `reports` are in endpoint order. The returned plans are in the same order.
 pub(crate) fn plan_archive_open(
@@ -172,40 +94,98 @@ pub(crate) fn plan_archive_open(
                 geometry: base_geometry,
                 archive_shards,
                 write_geometry,
+                writer_subsystems: u64::MAX,
             })
             .collect());
     };
-    let mut last_error = None;
-    for io_queues in (1..=base_geometry.io_queues).rev() {
-        let geometry = LiveQueueGeometry {
-            io_queues,
-            ..base_geometry
-        };
-        match plan_archive_open_with_geometry(
-            reports,
-            &shard_counts,
-            write_geometry,
-            geometry,
-            budget,
-        ) {
-            Ok(plans) => {
-                if geometry.io_queues < base_geometry.io_queues {
-                    eprintln!(
-                        "live archive budget gate reduced io_queues from {} to {} (max_mr={} max_qp={})",
-                        base_geometry.io_queues, geometry.io_queues, budget.max_mr, budget.max_qp,
-                    );
-                }
-                return Ok(plans);
-            }
-            Err(error) => last_error = Some(error),
-        }
+    let candidates = geometry_candidates(write_geometry, base_geometry);
+    let smallest = candidates[candidates.len() - 1];
+    let plan_at = |(write, archive)| {
+        plan_archive_open_with_geometry(reports, &shard_counts, write, archive, budget)
+    };
+    let fitting = candidates
+        .iter()
+        .find_map(|&geometry| plan_at(geometry).ok().map(|plans| (geometry, plans)));
+    // The smallest geometry uses the least: when it does not fit, none does.
+    let ((write, archive), mut plans) = match fitting {
+        Some(found) => found,
+        None => (smallest, plan_at(smallest)?),
+    };
+    if (write, archive) != (write_geometry, base_geometry) {
+        eprintln!(
+            "live archive budget gate reduced the queues (max_mr={} max_qp={}): write {write_geometry:?} -> {write:?}, archive {base_geometry:?} -> {archive:?}",
+            budget.max_mr, budget.max_qp,
+        );
     }
-    Err(last_error.unwrap_or(ControllerBudgetExhausted {
-        geometry: base_geometry,
-        used: (0, 0),
-        requested: (0, 0),
-        budget,
-    }))
+    let cap = reopenable_subsystems(reports, smallest, budget);
+    for plan in &mut plans {
+        plan.writer_subsystems = plan.writer_subsystems.min(cap);
+    }
+    Ok(plans)
+}
+
+/// The smallest queue depth the kernel takes for a fabrics controller.
+const MIN_QUEUE_SIZE: u32 = 16;
+
+/// Write and archive geometries to plan with, the configured ones first: fewer
+/// archive I/O queues, then shallower archive queues, then fewer and shallower
+/// queues of the current controllers.
+fn geometry_candidates(
+    write: LiveQueueGeometry,
+    base: LiveQueueGeometry,
+) -> Vec<(LiveQueueGeometry, LiveQueueGeometry)> {
+    let shallower = |geometry: &mut LiveQueueGeometry| {
+        let next = (geometry.queue_size / 2).max(MIN_QUEUE_SIZE);
+        std::mem::replace(&mut geometry.queue_size, next) > next
+    };
+    let mut candidates: Vec<_> = (1..=base.io_queues)
+        .rev()
+        .map(|io_queues| (write, LiveQueueGeometry { io_queues, ..base }))
+        .collect();
+    let mut archive = LiveQueueGeometry {
+        io_queues: 1,
+        ..base
+    };
+    while shallower(&mut archive) {
+        candidates.push((write, archive));
+    }
+    let mut current = write;
+    for io_queues in (1..write.io_queues).rev() {
+        current.io_queues = io_queues;
+        candidates.push((current, archive));
+    }
+    while shallower(&mut current) {
+        candidates.push((current, archive));
+    }
+    candidates
+}
+
+/// Subsystems each owner may write so that the next open still fits at the
+/// `smallest` geometry with every one of them archived.
+fn reopenable_subsystems(
+    reports: &[FencePrepareReport],
+    smallest: (LiveQueueGeometry, LiveQueueGeometry),
+    budget: ControllerResourceBudget,
+) -> u64 {
+    let (write_mr, write_qp) = controller_resources(smallest.0);
+    let (archive_mr, archive_qp) = controller_resources(smallest.1);
+    let owners = reports.len().max(1) as u64;
+    // Today's archive, with one more shard per owner for a partly filled one.
+    let archived = reports
+        .iter()
+        .map(|report| report.archive_owner_files.div_ceil(FILES_PER_SUBSYSTEM) + 1)
+        .fold(0, u64::saturating_add);
+    let per_owner = |max: u64, write: u64, archive: u64| {
+        // The reconnect reserve, and a current controller and spare per owner.
+        let fixed = write.max(archive) + owners * 2 * write;
+        max.saturating_sub(fixed.saturating_add(archived.saturating_mul(archive)))
+            / (owners * archive)
+    };
+    per_owner(budget.max_mr, write_mr, archive_mr).min(per_owner(
+        budget.max_qp,
+        write_qp,
+        archive_qp,
+    ))
 }
 
 fn plan_archive_open_with_geometry(
@@ -217,14 +197,9 @@ fn plan_archive_open_with_geometry(
 ) -> Result<Vec<ArchiveOpenPlan>, ControllerBudgetExhausted> {
     let (write_mr, write_qp) = controller_resources(write_geometry);
     let (archive_mr, archive_qp) = controller_resources(archive_geometry);
-    // The residual old attached controllers are charged conservatively at the
-    // largest of the write and archive geometries, matching the owner bound.
-    let old_geometry = LiveQueueGeometry {
-        io_queues: write_geometry.io_queues.max(archive_geometry.io_queues),
-        poll_queues: write_geometry.poll_queues.max(archive_geometry.poll_queues),
-        queue_size: write_geometry.queue_size.max(archive_geometry.queue_size),
-    };
-    let (old_mr, old_qp) = controller_resources(old_geometry);
+    // Controllers of earlier generations are not charged: the open retired
+    // this host's intents before this plan, and the owner disables their
+    // subsystems before any new connect.
     let reconn_mr = write_mr.max(archive_mr);
     let reconn_qp = write_qp.max(archive_qp);
     let mut used_mr = reconn_mr;
@@ -232,19 +207,17 @@ fn plan_archive_open_with_geometry(
     let mut plans = Vec::with_capacity(reports.len());
     for (report, &archive_shards) in reports.iter().zip(shard_counts) {
         let current = u64::from(report.current_controllers);
-        let old = u64::from(report.old_attached_controllers);
         used_mr = used_mr
             .saturating_add(current.saturating_add(1).saturating_mul(write_mr))
-            .saturating_add(u64::from(archive_shards).saturating_mul(archive_mr))
-            .saturating_add(old.saturating_mul(old_mr));
+            .saturating_add(u64::from(archive_shards).saturating_mul(archive_mr));
         used_qp = used_qp
             .saturating_add(current.saturating_add(1).saturating_mul(write_qp))
-            .saturating_add(u64::from(archive_shards).saturating_mul(archive_qp))
-            .saturating_add(old.saturating_mul(old_qp));
+            .saturating_add(u64::from(archive_shards).saturating_mul(archive_qp));
         plans.push(ArchiveOpenPlan {
             geometry: archive_geometry,
             archive_shards,
             write_geometry,
+            writer_subsystems: 0,
         });
     }
     if used_mr > budget.max_mr || used_qp > budget.max_qp {
@@ -254,6 +227,18 @@ fn plan_archive_open_with_geometry(
             requested: (archive_mr, archive_qp),
             budget,
         });
+    }
+    // The writer keeps every subsystem controller it connects. Each owner has
+    // its planned current ones and spare, and an even share of the rest.
+    let free = ((budget.max_mr - used_mr) / write_mr).min((budget.max_qp - used_qp) / write_qp);
+    let planned = reports
+        .iter()
+        .map(|report| u64::from(report.current_controllers) + 1)
+        .min()
+        .unwrap_or(0);
+    let writer_subsystems = planned + free / reports.len().max(1) as u64;
+    for plan in &mut plans {
+        plan.writer_subsystems = writer_subsystems;
     }
     Ok(plans)
 }

@@ -20,16 +20,16 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
     );
     server
         .node
-        .set_durability(crate::distributed::durability::DurabilityConfig::with_tier(
-            crate::distributed::durability::DurabilityTier::Synchronous,
-        ))
+        .set_durability(crate::distributed::durability::DurabilityConfig::default())
         .unwrap();
     let mut client = server.client();
     client.timeout = Duration::from_secs(60);
-    client.fence_to(1).unwrap();
+    client.fence_to(1, Vec::new()).unwrap();
     let inventory = server.node.inventory.lock();
 
-    let error = client.stats().err().unwrap().to_string();
+    let error = client.stats().err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    let error = error.to_string();
     assert!(
         error.starts_with("owner closed the session: owner request deadline expired: request "),
         "{error}"
@@ -63,11 +63,10 @@ fn owner_deadline_close_names_the_expired_request_to_the_client() {
 
 #[test]
 fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
-    use crate::distributed::durability::DurabilityTier;
     use crate::distributed::tcp::leased_tests::Fixture;
     for variant in 0..3 {
-        let fixture = Fixture::new(DurabilityTier::Native, 128 * 1024);
-        let mut client = fixture.writer_without_ahead();
+        let fixture = Fixture::new(128 * 1024);
+        let mut client = fixture.writer();
         let mut other = fixture.client();
         client
             .submit_and_drain_leased_group(
@@ -77,8 +76,10 @@ fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
                 2,
             )
             .unwrap();
+        // Harvest the successor request, so that the control slot is free.
+        client.wait_leased_control(&mut Vec::new(), None).unwrap();
         let (entered, release) = fixture.node.control.pause_next_stream_request();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
         let parked = Request::DurableProgress {
             authority_epoch: 1,
             epoch: 1,
@@ -99,7 +100,7 @@ fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
         // Absent epoch: a real error reply proves admission through BOTH
         // schedulers without creating a new allocation or altering the log.
         let request = match variant {
-            0 => Request::LeaseLiveExtent { epoch: 2 },
+            0 => Request::lease(2),
             1 => Request::PreleaseLiveExtent {
                 epoch: 2,
                 after: [0; 16],
@@ -109,7 +110,6 @@ fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
                 token: [0; 16],
                 through: 0,
                 close: false,
-                lease_next: false,
             },
         };
         assert!(control::is_stream_request(&request));
@@ -119,7 +119,7 @@ fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
             if let Some(response) = other.take_control() {
                 break Some(response);
             }
-            if Instant::now() >= deadline - Duration::from_secs(1) {
+            if Instant::now() >= deadline {
                 break None;
             }
             std::thread::yield_now();
@@ -135,7 +135,7 @@ fn session_and_node_use_the_same_stream_class_for_every_wal_request() {
             if let Some(response) = client.take_control() {
                 break Some(response);
             }
-            if Instant::now() >= deadline - Duration::from_secs(1) {
+            if Instant::now() >= deadline {
                 break None;
             }
             std::thread::yield_now();
@@ -162,7 +162,7 @@ fn control_admission_keeps_the_existing_session_bound() {
     let next_id = client.reactor.next_id;
     let bytes = client.stream.output_bytes;
     for _ in 0..128 {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
         assert!(!client.submit_control(&Request::Stats, deadline).unwrap());
         assert_eq!(client.reactor.next_id, next_id);
         assert_eq!(client.stream.output.len(), SESSION_REQUESTS);
@@ -174,24 +174,23 @@ fn control_admission_keeps_the_existing_session_bound() {
 
 #[test]
 fn lease_triggers_file_preparation_and_fence_joins_its_worker() {
-    use crate::distributed::durability::DurabilityTier;
     use crate::distributed::storage::LivePausePoint;
     use crate::distributed::tcp::leased_tests::Fixture;
     for paused in [false, true] {
-        let fixture = Fixture::new(DurabilityTier::Native, 16 * 1024);
-        let mut client = fixture.writer_without_ahead();
+        let fixture = Fixture::new(16 * 1024);
+        let mut client = fixture.writer();
         let log = fixture.node.log_for_test(1);
         let pause = paused.then(|| log.pause_live(LivePausePoint::PrepareBeforePublish));
         assert!(matches!(
-            client
-                .request(Request::LeaseLiveExtent { epoch: 1 })
-                .unwrap(),
+            client.request(Request::lease(1)).unwrap(),
             Response::LiveLeased(_)
         ));
         if let Some((entered, _)) = &pause {
-            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            entered
+                .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
+                .unwrap();
         } else {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
             while log.live_file_preparation_stats().live_files_prepared == 0 {
                 assert!(
                     Instant::now() < deadline,
@@ -199,7 +198,6 @@ fn lease_triggers_file_preparation_and_fence_joins_its_worker() {
                 );
                 thread::yield_now();
             }
-            assert_eq!(log.live_file_preparation_stats().live_files_prepared, 1);
             assert_eq!(
                 log.live_file_preparation_stats().live_file_prepare_failures,
                 0
@@ -208,9 +206,9 @@ fn lease_triggers_file_preparation_and_fence_joins_its_worker() {
         assert_eq!(fixture.node.control.preparer_count(), 1);
         drop(log); // Fence recovery requires no test-owned log handles.
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let fence = thread::spawn(move || tx.send(client.fence_to(2)).unwrap());
+        let fence = thread::spawn(move || tx.send(client.fence_to(2, Vec::new())).unwrap());
         if let Some((_, release)) = pause {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
             while fixture.node.control.preparer_count() != 0 {
                 assert!(Instant::now() < deadline, "fence did not retire preparer");
                 thread::yield_now();
@@ -218,7 +216,7 @@ fn lease_triggers_file_preparation_and_fence_joins_its_worker() {
             assert!(rx.try_recv().is_err(), "fence must join the paused worker");
             release.send(()).unwrap();
         }
-        let result = rx.recv_timeout(Duration::from_secs(5));
+        let result = rx.recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP);
         fence.join().unwrap();
         result.unwrap().unwrap();
         // The fence starts the new epoch's first-file preparation before it
@@ -265,7 +263,6 @@ fn adoption_lane_offers_controls_first_and_never_starves_an_adoption() {
                 token: [1; 16],
                 through: 4096,
                 close: false,
-                lease_next: false,
             },
         )
     };

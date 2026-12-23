@@ -323,8 +323,7 @@ class MultiOwnerTests(unittest.TestCase):
             selected = config['backend']['options']
             # Status compares the server's complete immutable partition inventory.
             self.assertEqual(selected['external_remote_config'], {
-                **options['external_remote_config'], 'read_cache_bytes': 0,
-                'read_lanes': 1, 'pin_read_lanes': False})
+                **options['external_remote_config'], 'read_cache_bytes': 0})
             self.assertEqual(selected['external_owner_durability_receipts'],
                              options['external_owner_durability_receipts'])
             self.assertNotIn('external_owner_read_config', selected)

@@ -51,20 +51,17 @@ class FocusedValkeyQualificationTests(unittest.TestCase):
         campaign = cloud_controller.cloud_campaign
         jobs = [job for job in campaign.make_focused_matrix('valkey_rdma_reads') if job['group'] == 'G25A']
         contracts = {
-            ('leased', 'synchronous'): 'synchronous leased: written and covered by a FUA write or a later namespace flush before acknowledgement; owner frontier root asynchronous',
-            ('leased', 'native'): 'leased extent: page-cache write',
-            ('reserved', 'synchronous'): 'reserved frame: owner WAL and frontier root synchronized',
-            ('reserved', 'native'): 'reserved frame: owner validated page-cache write',
+            'leased': 'leased extent: page-cache write',
+            'reserved': 'reserved frame: owner validated page-cache write',
         }
         for job in jobs:
             config = dict(live_export_mode=job['live_export_mode'],
                           live_queue_geometry=dict(io_queues=job['live_io_queues'],
                               queue_size=job['live_io_queue_size'], poll_queues=job['live_poll_queues']),
-                          live_lease_ahead=job['live_lease_ahead'],
                           live_polled_writes=job['live_polled_writes'],
                           live_leased_write_window=None, live_leased_write_window_bound=128,
                           live_write=dict(write_mode=job['live_write_mode'],
-                              acknowledgement_contract=contracts[(job['live_write_mode'], job['durability_tier'])]))
+                              acknowledgement_contract=contracts[job['live_write_mode']]))
             campaign.admit_live_write_contract(job, {'configuration': config})
             bad = copy.deepcopy(config)
             bad['live_queue_geometry']['queue_size'] += 1

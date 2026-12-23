@@ -49,11 +49,17 @@ def device_metrics(samples, case, operation):
     return result
 
 
+def _job_durability(job):
+    if job.get('native_durability') is not None:
+        return job['native_durability']
+    if job.get('durability_tier') is not None:
+        return job['durability_tier']
+    return 'native' if str(job.get('backend', '')).startswith('tidehunter') else None
+
+
 def device_contract(job):
     return {'route': route(job), 'size_bytes': job.get('value_size'),
-            'concurrency': job.get('concurrency'), 'durability': job.get('durability_tier'),
-            'visibility': job.get('visibility', 'native'),
-            'recovery': job.get('recovery', 'native'),
+            'concurrency': job.get('concurrency'), 'durability': _job_durability(job),
             'coordinator_cache_bytes': job.get('coordinator_cache_bytes'),
             'cache_state': job.get('sealed_dataset', {}).get('page_cache_policy', 'normal'),
             'tier': job.get('sealed_dataset', {}).get('tier'),
@@ -316,7 +322,7 @@ def latency(pop, kind, stat):
 
 def base(case):
     j = case['job']
-    return {'case_ids': [case['case_id']], 'case_id': case['case_id'], 'status': case.get('status'), 'route': route(j), 'repeat': j.get('repeat'), 'size_bytes': j.get('value_size'), 'concurrency': j.get('concurrency'), 'tier': j.get('sealed_dataset', {}).get('tier'), 'cache_state': j.get('sealed_dataset', {}).get('target_cache'), 'page_cache_policy': j.get('sealed_dataset', {}).get('page_cache_policy'), 'coordinator_cache_bytes': j.get('coordinator_cache_bytes'), 'durability': j.get('durability_tier'), 'visibility': j.get('visibility', 'native'), 'recovery': j.get('recovery', 'native')}
+    return {'case_ids': [case['case_id']], 'case_id': case['case_id'], 'status': case.get('status'), 'route': route(j), 'repeat': j.get('repeat'), 'size_bytes': j.get('value_size'), 'concurrency': j.get('concurrency'), 'tier': j.get('sealed_dataset', {}).get('tier'), 'cache_state': j.get('sealed_dataset', {}).get('target_cache'), 'page_cache_policy': j.get('sealed_dataset', {}).get('page_cache_policy'), 'coordinator_cache_bytes': j.get('coordinator_cache_bytes'), 'durability': _job_durability(j)}
 
 
 def floor_base(case):
@@ -433,9 +439,7 @@ def stages_contract(job):
     operation = next((name for name, weight in job.get('mix', {}).items() if weight), None)
     return {'route': stages_route(job), 'case_kind': job.get('case_kind'),
             'group': job.get('group'), 'shape': operation, 'size_bytes': job.get('value_size'),
-            'concurrency': job.get('concurrency'), 'durability': job.get('durability_tier'),
-            'visibility': job.get('visibility', 'native'),
-            'recovery': job.get('recovery', 'native'),
+            'concurrency': job.get('concurrency'), 'durability': _job_durability(job),
             'native_durability': job.get('native_durability') if job.get('backend') == 'native' else None,
             'key_policy': job.get('put_key_policy', 'overwrite'),
             'cache_state': job.get('media', {}).get('expected', 'memory' if operation == 'read' else None),
@@ -1005,7 +1009,12 @@ def stages_component_summary(export, cases, ops, writes, reads, floors):
                 add('network (wire, both stacks, TLS, dispatch)',
                     stages.get('exchange minus owner handler (wire, both network stacks, TLS, dispatch)'))
                 handler, persist = stages.get('owner_handler_ns', {}), stages.get('owner_append_persist_ns', {})
-                if (handler.get('mean_us') is not None and persist.get('mean_us') is not None
+                # The engine no longer times append persistence; only old evidence has that stage.
+                timed_persist = 'owner_append_persist_ns' in stages
+                if not timed_persist:
+                    add('owner software', {**handler,
+                        'selection': 'whole owner handler; persistence is not timed separately'} if handler else None)
+                elif (handler.get('mean_us') is not None and persist.get('mean_us') is not None
                         and handler.get('count') == persist.get('count')):
                     add('owner software', {'mean_us': handler['mean_us'] - persist['mean_us'],
                         'count': handler['count'], 'exactness': 'derived_mean_difference',
@@ -1014,8 +1023,9 @@ def stages_component_summary(export, cases, ops, writes, reads, floors):
                 add(OWNER_PERSIST, {**persist, 'selection': 'owner append_persist; inclusive of software, not physical SSD service'} if persist else None)
                 if op['route'] != 'native' and job.get('diagnostics', {}).get('write_timeline_limit'):
                     network = stages.get('exchange minus owner handler (wire, both network stacks, TLS, dispatch)', {})
+                    required = (handler, persist, network) if timed_persist else (handler, network)
                     separated = all(s.get('mean_us') is not None and s.get('count') == rep.get('n')
-                                    for s in (handler, persist, network))
+                                    for s in required)
                     if not separated:
                         hide(('network (wire, both stacks, TLS, dispatch)', 'owner software', OWNER_PERSIST),
                              'not measured: owner envelopes are shared or unavailable')
@@ -1034,6 +1044,8 @@ def stages_component_summary(export, cases, ops, writes, reads, floors):
                             'mean_us': barrier['mean_us'] * barrier['count'] / rep['n'],
                             'selection': 'barrier file total per measured API call'})
                 add('residual', stages.get('unattributed'))
+                if not timed_persist:
+                    components.pop(OWNER_PERSIST, None)
             for name, value in components.items():
                 row = {**{k: op[k] for k in ('route', 'shape', 'size_bytes', 'concurrency', 'durability',
                        'native_durability', 'key_policy', 'cache_state', 'target_io', 'diagnostics', 'group')},
@@ -1083,6 +1095,8 @@ def stages_component_compare(rows):
             selected_cases[route] = {item['component']: item for item in ranked[0]} if ranked else {}
         maximum = {}
         for component in component_names(key[0]):
+            if component == OWNER_PERSIST and not any(component in cases for cases in selected_cases.values()):
+                continue
             row = {**base, 'component': component, 'case_ids': []}
             for route in route_names:
                 chosen = selected_cases[route].get(component)

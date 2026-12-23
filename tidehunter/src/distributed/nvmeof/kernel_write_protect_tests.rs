@@ -5,9 +5,10 @@
 //! Ignored by default: it needs root, `nvmet`, `nvmet-tcp`, `nvme-tcp`, a
 //! mounted configfs and a loopback listener. CI runs it in the kernel proof
 //! job. The fixture is a real configfs target, never the ordinary-file model.
-use super::live_connect::{
-    ControllerAdoption, LiveConnectTarget, LiveConnectionRegistry, RegistryMode,
-};
+// nvmet is a Linux kernel target.
+#![cfg(target_os = "linux")]
+
+use super::live_connect::{LiveConnectTarget, LiveConnectionRegistry, RegistryMode};
 #[cfg(target_os = "linux")]
 use super::live_connect::{
     LiveController, delete_keep_alive_tmo, get_keep_alive_timer, set_keep_alive_timer_for_test,
@@ -18,8 +19,8 @@ use super::live_target::{LiveFileIdentity, LiveTargetManager};
 use super::{LiveTargetConfig, NvmeofTransport};
 use crate::distributed::tcp::host_identity::{NQN_PREFIX, effective_host_nqn, subsystem_scope};
 use std::fs::{self, File, OpenOptions};
-use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
@@ -29,6 +30,10 @@ use std::time::{Duration, Instant};
 use super::live_connect::tests::{kernel_log, write_kernel_log};
 
 const NVMET: &str = "/sys/kernel/config/nvmet";
+
+/// One block aligned for direct I/O.
+#[repr(C, align(4096))]
+struct DirectBlock([u8; 4096]);
 
 fn write_block(path: &Path, fill: u8) -> io::Result<()> {
     let file = OpenOptions::new().read(true).write(true).open(path)?;
@@ -108,9 +113,7 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
             LiveNamespaceAccess::ReadWrite,
             // An admin-only proof owns no namespace I/O; never adopt another
             // process's controller.
-            ControllerAdoption::Fresh {
-                owner_incarnation: None,
-            },
+            Some([1; 16]),
             deadline,
         )
         .expect("connect a remote controller");
@@ -139,9 +142,59 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
         Some(&file),
         "write protection must leave a durable sealed marker"
     );
+    // A fence drains the namespace by disabling and enabling it. The kernel
+    // must keep the protection across that, also for a controller that
+    // connects afterwards, and an attached host must keep its open file.
+    // Direct I/O: a page-cache read would not reach the target.
+    let held = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&namespace_path)
+        .expect("open the namespace for reading before the drain");
+    manager
+        .drain(std::slice::from_ref(&binding))
+        .expect("drain the protected namespace under an attached controller");
+    // The host handles the namespace-changed event on its own work queue and
+    // gives no signal to wait on. The read below holds with or without it.
+    std::thread::sleep(Duration::from_secs(1));
+    let mut block = Box::new(DirectBlock([0; 4096]));
+    held.read_exact_at(&mut block.0, 0)
+        .expect("read through the file opened before the drain");
+    assert_eq!(
+        &block.0[..16],
+        &[0xab; 16],
+        "the open file read other bytes after the drain"
+    );
+    drop(held);
     controller
         .disconnect(Instant::now() + Duration::from_secs(20))
         .expect("disconnect the remote controller");
+    // A shared descriptor checks nothing about writability, so the write below
+    // shows what the target enforces.
+    let (mut controller, namespace) = connections
+        .connect(
+            &target,
+            &config.host_nqn,
+            rand::random::<[u8; 16]>(),
+            LiveNamespaceAccess::ReadShared,
+            Some([2; 16]),
+            Instant::now() + Duration::from_secs(20),
+        )
+        .expect("connect after the drain");
+    let drained_path = namespace.namespace_path.clone();
+    drop(namespace);
+    assert!(
+        write_block(&drained_path, 0xef).is_err(),
+        "a drained namespace lost its write protection"
+    );
+    assert_eq!(
+        &read_block(&drained_path).expect("read after the drain")[..16],
+        &[0xab; 16],
+        "the drained namespace lost the last durable bytes"
+    );
+    controller
+        .disconnect(Instant::now() + Duration::from_secs(20))
+        .expect("disconnect the second controller");
     manager.shutdown().expect("shut the target down");
 
     let scope = format!("{NQN_PREFIX}{}", subsystem_scope(&database, partition));
@@ -173,6 +226,9 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
 #[cfg(target_os = "linux")]
 struct KernelDeleteFixture {
     root: PathBuf,
+    /// The first exported namespace and the host NQN that connects to it.
+    target: LiveConnectTarget,
+    host_nqn: String,
     manager: Option<LiveTargetManager>,
     connections: Option<LiveConnectionRegistry>,
     controller: Option<LiveController>,
@@ -301,9 +357,7 @@ fn many_namespace_fixture(
             &config.host_nqn,
             rand::random::<[u8; 16]>(),
             LiveNamespaceAccess::ReadWrite,
-            ControllerAdoption::Fresh {
-                owner_incarnation: None,
-            },
+            Some([3; 16]),
             connect_deadline,
         )
         .expect("connect a remote controller");
@@ -325,9 +379,175 @@ fn many_namespace_fixture(
     }
     KernelDeleteFixture {
         root,
+        target,
+        host_nqn: config.host_nqn.clone(),
         manager: Some(manager),
         connections: Some(connections),
         controller: Some(controller),
+    }
+}
+
+/// The archive open cuts old subsystems off by removing their port links and
+/// tears them down later: the kernel must delete an attached controller when
+/// the link goes.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "needs root and nvmet-tcp"]
+fn removing_the_port_link_deletes_an_attached_controller() {
+    let mut fixture = many_namespace_fixture("unpublish", [15; 16], 1, 42, 43);
+    let nqn = fixture.target.nqn.clone();
+    fixture
+        .manager
+        .as_mut()
+        .expect("target manager")
+        .unpublish_subsystems(std::slice::from_ref(&nqn))
+        .expect("remove the port links");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fixture
+        .controller()
+        .namespace_count_for_test()
+        .is_ok_and(|count| count != 0)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the controller outlived its port link"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fixture.controller = None;
+    fixture.finish().expect("shut the target down");
+}
+
+/// Prints what each per-namespace target operation costs on this kernel, for
+/// one subsystem of 1, 64 and 256 namespaces. It asserts no duration: the
+/// numbers size the work a fence and an archive open may do per WAL file.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "needs root and nvmet-tcp"]
+fn measure_per_namespace_operation_costs() {
+    for namespaces in [1u64, 64, 256] {
+        // Direct writes to the stream are not captured by the test harness.
+        let report = |operation: &str, started: Instant| {
+            let total = started.elapsed().as_secs_f64() * 1_000.0;
+            writeln!(
+                io::stderr(),
+                "COST namespaces={namespaces} operation={operation} total_ms={total:.1} \
+                 per_namespace_ms={:.2}",
+                total / namespaces as f64,
+            )
+            .expect("print a measurement");
+        };
+        let database = [14; 16];
+        let started = Instant::now();
+        let mut fixture = many_namespace_fixture("cost", database, namespaces, 42, 43);
+        report("export_and_connect", started);
+        let names: Vec<_> = (0..namespaces)
+            .map(|index| wal_export_name(FILES_PER_SUBSYSTEM, database, 0, 1, index))
+            .collect();
+        let enables: Vec<PathBuf> = names
+            .iter()
+            .map(|name| {
+                PathBuf::from(NVMET)
+                    .join("subsystems")
+                    .join(&name.nqn)
+                    .join(format!("namespaces/{}/enable", name.nsid))
+            })
+            .collect();
+        let toggle = |paths: &[PathBuf]| {
+            for enable in paths {
+                fs::write(enable, "0").expect("disable a namespace");
+                fs::write(enable, "1").expect("enable a namespace");
+            }
+        };
+        let toggle_in_parallel = || {
+            std::thread::scope(|scope| {
+                for chunk in enables.chunks(enables.len().div_ceil(8)) {
+                    scope.spawn(|| toggle(chunk));
+                }
+            });
+        };
+
+        let started = Instant::now();
+        for name in &names {
+            fixture
+                .controller()
+                .set_read_only_member(
+                    name.nsid,
+                    name.uuid,
+                    Instant::now() + Duration::from_secs(20),
+                )
+                .expect("write-protect a namespace");
+        }
+        report("set_features_protect", started);
+        let started = Instant::now();
+        toggle(&enables);
+        report("disable_enable_host_attached", started);
+        let started = Instant::now();
+        toggle_in_parallel();
+        report("disable_enable_host_attached_8_threads", started);
+
+        let started = Instant::now();
+        fixture
+            .controller()
+            .disconnect(Instant::now() + Duration::from_secs(120))
+            .expect("disconnect the controller");
+        report("disconnect", started);
+        fixture.controller = None;
+        let started = Instant::now();
+        toggle(&enables);
+        report("disable_enable_no_host", started);
+        let started = Instant::now();
+        toggle_in_parallel();
+        report("disable_enable_no_host_8_threads", started);
+
+        // What a commissioning connect costs: connect and wait for the scan.
+        let started = Instant::now();
+        let controller = fixture
+            .connections
+            .as_ref()
+            .expect("controller registry")
+            .connect_controller(
+                &fixture.target,
+                &fixture.host_nqn,
+                rand::random::<[u8; 16]>(),
+                None,
+                Instant::now() + Duration::from_secs(120),
+            )
+            .expect("connect again");
+        fixture.controller = Some(controller);
+        let expected = u32::try_from(namespaces).expect("namespace count fits in u32");
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while fixture
+            .controller()
+            .namespace_count_for_test()
+            .expect("count controller namespaces")
+            != expected
+        {
+            assert!(Instant::now() < deadline, "the scan did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        report("connect_and_scan", started);
+
+        // One sealed marker: a small file and its fsync, on the runner disk.
+        let markers = PathBuf::from(format!("/var/tmp/tidehunter-cost-{}", std::process::id()));
+        fs::create_dir_all(&markers).expect("create the marker directory");
+        let started = Instant::now();
+        for index in 0..namespaces {
+            let mut marker = File::create(markers.join(index.to_string())).expect("create marker");
+            marker.write_all(&[0x5a; 256]).expect("write marker");
+            marker.sync_all().expect("sync marker");
+        }
+        report("marker_write_and_fsync", started);
+        fs::remove_dir_all(&markers).expect("remove the marker directory");
+
+        fixture
+            .controller()
+            .disconnect(Instant::now() + Duration::from_secs(120))
+            .expect("disconnect the controller");
+        fixture.controller = None;
+        let started = Instant::now();
+        fixture.finish().expect("shut the target down");
+        report("revoke_all", started);
     }
 }
 

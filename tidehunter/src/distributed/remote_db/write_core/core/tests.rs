@@ -1,5 +1,6 @@
 use super::*;
 use crate::distributed::remote_db::pipeline_tests::Fixture;
+use crate::distributed::remote_db::write_core::write::owner_pin::on_owner;
 
 /// Observable-progress guard. No test waits on a clock premise: the condition
 /// is a counter or flag another thread sets, and this bound only turns a hang
@@ -22,16 +23,14 @@ fn begin_failure_fences_cached_and_completed_values_before_notifications() {
     let fixture = Fixture::new();
     let mut database = fixture.open();
     let key = 17u32.to_be_bytes();
-    database
-        .write_batch(
-            fixture.operation(0, 17),
-            vec![Mutation::Put {
-                keyspace: KeySpace(0),
-                key: key.to_vec().into(),
-                value: vec![7; 32].into(),
-            }],
-        )
-        .unwrap();
+    on_owner(0, || {
+        database.write_batch(vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: key.to_vec().into(),
+            value: vec![7; 32].into(),
+        }])
+    })
+    .unwrap();
     // The first read fills the read cache from the owner; the second is a
     // cache hit that no owner round trip would gate.
     assert_eq!(
@@ -48,7 +47,7 @@ fn begin_failure_fences_cached_and_completed_values_before_notifications() {
     let core = Arc::clone(&database.core);
     // A transport read that finished before the failure: the owner read is
     // submitted for the member the index names, with the cache emptied so
-    // the bytes come from the owner, and waited until its flight is ready.
+    // the bytes come from the owner, and completed before the failure.
     // Live cut, not the published floor: a parallel tracker advances the floor
     // in batches, so it can lag an acknowledged write that is already inserted.
     let cut = core.table.live_cut();
@@ -73,27 +72,22 @@ fn begin_failure_fences_cached_and_completed_values_before_notifications() {
     let address = position
         .resolve_address(core.table.locations())
         .expect("the position resolves");
-    let completed = core.reads.submit_member(node, address).unwrap();
-    let deadline = std::time::Instant::now() + WAIT;
-    while completed.try_result().unwrap().is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the owner read did not complete"
-        );
-        std::thread::yield_now();
-    }
+    let before = core
+        .reads
+        .read_member_before(node, &address, std::time::Instant::now() + WAIT, None)
+        .expect("the owner read before the failure completes");
+    assert!(
+        !before.is_empty(),
+        "the direct read returns the member frame"
+    );
     {
         // No index-writer lock exists in the hybrid: the coordinator's index
         // lives in `table`, whose flusher threads the read gates never touch.
         // `begin_failure` is atomic-only: it publishes the failure without the
         // actor, so it is safe while a pass may still be in flight.
         core.begin_failure(&LocalDbError::new("injected publication failure"));
-        // A transport value that completed before the failure must fail its
-        // final serving gate (the `try_result`/`finish` Acquire on `failed`),
-        // and every later read fails at its entry gate. None of these gates
-        // takes the index writer or the publication actor.
-        assert!(completed.try_result().is_err());
-        assert!(completed.finish_member().is_err());
+        // Every later read fails at its entry gate. None of these gates takes
+        // the index writer or the publication actor.
         assert!(core.ensure_healthy().is_err());
         assert!(core.reads.failed());
         assert!(database.validate_cached_read().is_err());
@@ -121,10 +115,11 @@ fn finish_failure_releases_every_waiter_without_reusing_unknowns() {
     let fixture = Fixture::new();
     let database = fixture.open();
     let core = Arc::clone(&database.core);
-    let sequence = core.sequencer.allocate(crate::distributed::types::BatchId {
-        database: fixture.config.storage.database,
-        operation: fixture.operation(0, 18),
-    });
+    let sequence = core.sequencer.allocate(
+        fixture.config.storage.database,
+        core.epoch,
+        Default::default(),
+    );
     let version = BatchVersion {
         epoch: core.epoch,
         sequence,
@@ -133,7 +128,8 @@ fn finish_failure_releases_every_waiter_without_reusing_unknowns() {
         .admission
         .reserve(core.config.max_pending_bytes, || core.ensure_healthy())
         .unwrap();
-    let read_generation = core.reads.admission_generation();
+    // Every gate byte is held, so the second hold waits.
+    let _gate = core.reads.hold_gate_for_test().unwrap();
     let (started, starting) = mpsc::sync_channel(4);
     let (finished, finishing) = mpsc::sync_channel(4);
     std::thread::scope(|scope| {
@@ -158,10 +154,7 @@ fn finish_failure_releases_every_waiter_without_reusing_unknowns() {
         scope.spawn(move || {
             read_started.send(()).unwrap();
             read_finished
-                .send(
-                    core.reads
-                        .wait_admission(read_generation, Some(Instant::now() + WAIT)),
-                )
+                .send(core.reads.hold_gate_for_test().map(drop))
                 .unwrap();
         });
         scope.spawn(move || {

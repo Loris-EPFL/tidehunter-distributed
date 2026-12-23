@@ -9,7 +9,7 @@ use super::*;
 use crate::distributed::codec::Mutation;
 use crate::distributed::remote_db::RemoteDatabase;
 use crate::distributed::remote_db::pipeline_tests::Fixture;
-use crate::distributed::types::BatchId;
+use crate::distributed::remote_db::write_core::write::owner_pin::on_owner;
 use crate::key_shape::KeySpace;
 use std::sync::mpsc;
 use std::thread;
@@ -42,10 +42,9 @@ fn parallel_writes_publish_settle_and_drain() {
     let core = Arc::clone(&db.core);
     let writes = 8usize;
     for seed in 0..writes {
-        db.write_batch(
-            fixture.operation((seed % 2) as u32, (seed + 1) as u64),
-            vec![put(seed as u32, (seed + 1) as u8)],
-        )
+        on_owner((seed % 2) as u32, || {
+            db.write_batch(vec![put(seed as u32, (seed + 1) as u8)])
+        })
         .expect("the write acknowledges");
     }
     core.wait_settled()
@@ -63,8 +62,8 @@ fn parallel_writes_publish_settle_and_drain() {
         .expect("the open registers the publication counters")
         .counts();
     assert!(
-        counts.parallel_publish_one_samples >= writes as u64,
-        "every frame sampled its publish time: {}",
+        counts.parallel_publish_one_samples >= 1,
+        "sequence 0 of {writes} writes samples its publish time: {}",
         counts.parallel_publish_one_samples
     );
     assert!(
@@ -86,8 +85,7 @@ fn parallel_pinned_tracker_gates_slot_reuse() {
     let fixture = Fixture::new_with_capacity(capacity);
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    // Pin the tracker at the top of its next service turn, under the
-    // publication lock.
+    // Pin the tracker at the top of its next service turn.
     let (entered, entering) = mpsc::sync_channel(1);
     let (resume, resumed) = mpsc::sync_channel(1);
     core.test_hooks.lock().actor_pause = Some((entered, resumed));
@@ -98,10 +96,9 @@ fn parallel_pinned_tracker_gates_slot_reuse() {
     // Every write acks through its own frame's harvester: the acknowledgement
     // is the slot outcome, which never waits for the tracker.
     for seed in 0..capacity {
-        db.write_batch(
-            fixture.operation((seed % 2) as u32, (seed + 1) as u64),
-            vec![put(seed as u32, (seed + 1) as u8)],
-        )
+        on_owner((seed % 2) as u32, || {
+            db.write_batch(vec![put(seed as u32, (seed + 1) as u8)])
+        })
         .expect("the write acknowledges without the tracker");
     }
     // The gate holds: all `capacity` generations are live (FINALIZED unset),
@@ -146,13 +143,12 @@ fn parallel_concurrent_harvesters_across_owners() {
         let mut receivers: Vec<(usize, mpsc::Receiver<Result<(), String>>)> = Vec::new();
         for seed in 0..total {
             let partition = (seed % owners) as u32;
-            let operation = fixture.operation(partition, (seed + 1) as u64);
             let writer = Arc::clone(&core);
             let (sender, receiver) = mpsc::sync_channel(1);
             receivers.push((seed, receiver));
             scope.spawn(move || {
-                let result = writer
-                    .write(operation, vec![put(seed as u32, (seed + 1) as u8)], None)
+                let put = put(seed as u32, (seed + 1) as u8);
+                let result = on_owner(partition, || writer.write(vec![put], None))
                     .map(|_| ())
                     .map_err(|error| error.message().to_owned());
                 let _ = sender.send(result);
@@ -177,17 +173,15 @@ fn parallel_concurrent_harvesters_across_owners() {
 }
 
 /// Same-key order: a deterministic chain, then two concurrent writers of one
-/// key. The gate serializes them by sequence; the higher sequence's value is
-/// the visible one, and both writes acknowledge.
+/// key. The two may apply in either order; the higher sequence's value is the
+/// visible one, and both writes acknowledge.
 #[test]
 fn parallel_same_key_chain_orders_writes() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    db.write_batch(fixture.operation(0, 1), vec![put(11, 1)])
-        .expect("the first write acknowledges");
-    db.write_batch(fixture.operation(0, 2), vec![put(11, 2)])
-        .expect("the second write acknowledges");
+    on_owner(0, || db.write_batch(vec![put(11, 1)])).expect("the first write acknowledges");
+    on_owner(0, || db.write_batch(vec![put(11, 2)])).expect("the second write acknowledges");
     assert_eq!(
         value(&mut db, 11),
         Some(vec![2; 32]),
@@ -198,22 +192,18 @@ fn parallel_same_key_chain_orders_writes() {
     let (first_sender, first) = mpsc::sync_channel(1);
     let (second_sender, second) = mpsc::sync_channel(1);
     thread::scope(|scope| {
-        let operation_a = fixture.operation(0, 3);
-        let operation_b = fixture.operation(0, 4);
         let writer_a = Arc::clone(&core);
         let writer_b = Arc::clone(&core);
         scope.spawn(move || {
             let _ = first_sender.send(
-                writer_a
-                    .write(operation_a, vec![put(12, 1)], None)
+                on_owner(0, || writer_a.write(vec![put(12, 1)], None))
                     .map(|version| (1u8, version.sequence))
                     .map_err(|error| error.message().to_owned()),
             );
         });
         scope.spawn(move || {
             let _ = second_sender.send(
-                writer_b
-                    .write(operation_b, vec![put(12, 2)], None)
+                on_owner(0, || writer_b.write(vec![put(12, 2)], None))
                     .map(|version| (2u8, version.sequence))
                     .map_err(|error| error.message().to_owned()),
             );
@@ -251,8 +241,7 @@ fn parallel_fail_stop_mid_insert_answers_the_write() {
     let core = Arc::clone(&db.core);
     let next = core.next_sequence();
     core.test_hooks.lock().fail_publication = Some(next);
-    let error = db
-        .write_batch(fixture.operation(0, 1), vec![put(21, 1)])
+    let error = on_owner(0, || db.write_batch(vec![put(21, 1)]))
         .expect_err("the injected publication failure fails the write");
     assert!(
         core.ensure_healthy().is_err(),
@@ -268,72 +257,53 @@ fn parallel_shutdown_drains_after_acked_writes() {
     let fixture = Fixture::new();
     let db = fixture.open();
     for seed in 0..4usize {
-        db.write_batch(
-            fixture.operation((seed % 2) as u32, (seed + 1) as u64),
-            vec![put((30 + seed) as u32, (seed + 1) as u8)],
-        )
+        on_owner((seed % 2) as u32, || {
+            db.write_batch(vec![put((30 + seed) as u32, (seed + 1) as u8)])
+        })
         .expect("the write acknowledges");
     }
     db.shutdown().expect("the shutdown drains");
 }
 
-/// A batch carrying two keys of two separately written keys has two
-/// predecessors: each predecessor's resolution re-runs it through the
-/// worklist, and the claim CAS gives the publish exactly one winner — a
-/// double-pushed dependent loses the second claim quietly. Whichever
-/// interleaving the harvesters produce, every write acks, the database
-/// settles and every key reads back.
+/// A batch over two keys races the two writes of those keys. Whatever order the
+/// three apply, every write acknowledges and each key reads back the write with
+/// the highest sequence.
 #[test]
-fn parallel_mixed_batch_dependents_publish_once() {
+fn parallel_mixed_batch_writes_keep_the_newest_version_of_each_key() {
     let fixture = Fixture::new();
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
-    let (a_sender, a) = mpsc::sync_channel(1);
-    let (b_sender, b) = mpsc::sync_channel(1);
-    let (m_sender, m) = mpsc::sync_channel(1);
+    let writes: [(u64, Vec<Mutation>); 3] = [
+        (1, vec![put(51, 1)]),
+        (2, vec![put(52, 2)]),
+        (3, vec![put(51, 3), put(52, 3)]),
+    ];
+    let mut versions = Vec::new();
     thread::scope(|scope| {
-        let operation_a = fixture.operation(0, 1);
-        let operation_b = fixture.operation(0, 2);
-        let operation_mixed = fixture.operation(0, 3);
-        let writer_a = Arc::clone(&core);
-        let writer_b = Arc::clone(&core);
-        let writer_m = Arc::clone(&core);
-        scope.spawn(move || {
-            let _ = a_sender.send(
-                writer_a
-                    .write(operation_a, vec![put(51, 1)], None)
-                    .map(|_| ())
-                    .map_err(|error| error.message().to_owned()),
-            );
-        });
-        scope.spawn(move || {
-            let _ = b_sender.send(
-                writer_b
-                    .write(operation_b, vec![put(52, 2)], None)
-                    .map(|_| ())
-                    .map_err(|error| error.message().to_owned()),
-            );
-        });
-        scope.spawn(move || {
-            let _ = m_sender.send(
-                writer_m
-                    .write(operation_mixed, vec![put(51, 3), put(52, 4)], None)
-                    .map(|_| ())
-                    .map_err(|error| error.message().to_owned()),
-            );
-        });
+        let writers: Vec<_> = writes
+            .iter()
+            .map(|(_, mutations)| {
+                let core = Arc::clone(&core);
+                let mutations = mutations.clone();
+                scope.spawn(move || on_owner(0, || core.write(mutations, None)))
+            })
+            .collect();
+        for writer in writers {
+            let version = writer
+                .join()
+                .expect("the writer does not panic")
+                .expect("every write acknowledges");
+            versions.push(version.sequence);
+        }
     });
-    for (name, receiver) in [("a", a), ("b", b), ("mixed", m)] {
-        receiver
-            .recv_timeout(WAIT)
-            .expect("every write answers")
-            .unwrap_or_else(|error| panic!("the {name} write failed: {error}"));
-    }
     core.wait_settled().expect("the database settles");
-    for key in [51u32, 52] {
-        assert!(
-            value(&mut db, key).is_some(),
-            "key {key} reads back after the mixed batch"
+    for (key, own) in [(51u32, 0), (52, 1)] {
+        let newest = if versions[own] > versions[2] { own } else { 2 };
+        let marker = writes[newest].0 as u8;
+        assert_eq!(
+            value(&mut db, key),
+            Some(vec![marker; 32]),
+            "key {key}: {versions:?}"
         );
     }
     db.shutdown().expect("the database shuts down");
@@ -353,19 +323,13 @@ fn parallel_gating_wake_prevents_slot_reuse_deadlock() {
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
     core.test_hooks.lock().suppress_backlog_wakes = true;
-    let operations: Vec<[u8; 16]> = (0..12usize)
-        .map(|seed| fixture.operation((seed % 2) as u32, (seed + 1) as u64))
-        .collect();
     let (sender, receiver) = mpsc::sync_channel(1);
     let writer = Arc::clone(&core);
     std::thread::spawn(move || {
         let mut outcome: Result<(), String> = Ok(());
-        for (seed, operation) in operations.iter().enumerate() {
-            if let Err(error) = writer.write(
-                *operation,
-                vec![put((50 + seed) as u32, (seed + 1) as u8)],
-                None,
-            ) {
+        for seed in 0..12usize {
+            let put = put((50 + seed) as u32, (seed + 1) as u8);
+            if let Err(error) = on_owner((seed % 2) as u32, || writer.write(vec![put], None)) {
                 outcome = Err(error.message().to_owned());
                 break;
             }
@@ -399,8 +363,7 @@ fn parallel_lone_write_advances_floor_without_waiter() {
     let fixture = Fixture::new_with_capacity(8);
     let db = fixture.open();
     let core = Arc::clone(&db.core);
-    core.write(fixture.operation(0, 1), vec![put(1, 1)], None)
-        .expect("the lone write acknowledges");
+    on_owner(0, || core.write(vec![put(1, 1)], None)).expect("the lone write acknowledges");
     // The floor advance is an observable event; a full 12-thread test binary
     // can outlive a 500 ms latency bound, so only the liveness cap applies.
     let deadline = Instant::now() + WAIT;
@@ -435,8 +398,7 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
     let (resume, resumed) = mpsc::sync_channel(1);
     core.test_hooks.lock().before_publish = Some((entered, resumed));
     let hole_core = Arc::clone(&core);
-    let hole_op = fixture.operation(0, 1);
-    let hole = std::thread::spawn(move || hole_core.write(hole_op, vec![put(1, 1)], None));
+    let hole = std::thread::spawn(move || on_owner(0, || hole_core.write(vec![put(1, 1)], None)));
     entering
         .recv_timeout(WAIT)
         .expect("the held batch reached its publication hand-off");
@@ -447,7 +409,7 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
     );
     // A batch above the hole publishes (owner 1 is free): acknowledged under
     // native visibility, but the cursor cannot cross it past the unresolved hole.
-    core.write(fixture.operation(1, 2), vec![put(2, 2)], None)
+    on_owner(1, || core.write(vec![put(2, 2)], None))
         .expect("the write above the hole acknowledges");
     // Wait for the tracker to park indefinitely: the linger elapsed with the
     // backlog stable, so no new work arrived to justify another pass.
@@ -473,109 +435,23 @@ fn parallel_idle_db_with_hole_does_no_periodic_wakes() {
         after, before,
         "the idle database with a hole woke periodically"
     );
+    // Further writes above the hole leave the parked tracker alone.
+    for key in 3..7u32 {
+        on_owner(1, || core.write(vec![put(key, 3)], None))
+            .expect("a write above the hole acknowledges");
+    }
+    thread::sleep(Duration::from_millis(50));
+    let woken = db
+        .live_nvmeof_stats()
+        .expect("the live counters")
+        .counts
+        .parallel_tracker_lag_samples;
+    assert_eq!(woken, before, "a write above the hole woke the tracker");
     // Release the hole and clean up.
     let _ = resume.send(());
     hole.join()
         .expect("the hole caller panicked")
         .expect("the hole write acknowledges");
     core.wait_settled().expect("the database settles");
-    db.shutdown().expect("the database shuts down");
-}
-
-/// The publication gate re-checks its predecessor under that predecessor's
-/// guard. The re-check must be generation aware: a resolved sequence whose slot
-/// was recycled reads `None` from `resolution` (the slot now names another
-/// generation) but `resolved` must report it resolved, because a newer
-/// generation proves the sequence returned its credit. This pins the predicate
-/// the gate depends on.
-#[test]
-fn a_recycled_slot_proves_its_previous_generation_resolved() {
-    let sequencer = crate::distributed::remote_db::write_core::sequencer::Sequencer::new(1);
-    let first = sequencer.allocate(BatchId {
-        database: [1; 16],
-        operation: [1; 16],
-    });
-    sequencer
-        .transition(
-            first,
-            Resolution::Allocated,
-            super::super::sequencer::Resolution::Durable,
-        )
-        .expect("durable");
-    sequencer
-        .transition(
-            first,
-            super::super::sequencer::Resolution::Durable,
-            super::super::sequencer::Resolution::Published,
-        )
-        .expect("published");
-    assert!(
-        sequencer.resolved(first),
-        "the published generation resolved"
-    );
-    // Recycle the only slot with a newer generation.
-    let second = sequencer.allocate(BatchId {
-        database: [1; 16],
-        operation: [2; 16],
-    });
-    assert_eq!(second, first + 1);
-    assert_eq!(
-        sequencer.resolution(first),
-        None,
-        "a recycled slot names no state for the previous generation"
-    );
-    assert!(
-        sequencer.resolved(first),
-        "the newer generation proves the previous one resolved"
-    );
-}
-
-/// A dependent batch over four keys whose predecessors are four one-key
-/// generations submitted without waiting for publication. Every generation must
-/// publish, every key must show the later value, and the stall bound must hold.
-///
-/// The per-pass pop and stall high-water marks are recorded by the tracker
-/// pass, not by the inline per-frame path, so this test asserts the outcome
-/// rather than forcing one interleaving. The c16 batch-32 cell is the forcing
-/// case for the bound.
-#[test]
-fn a_dependent_batch_over_a_queued_window_publishes_within_the_stall_bound() {
-    let fixture = Fixture::new_with_capacity(8);
-    let mut db = fixture.open();
-    let core = Arc::clone(&db.core);
-    let mut queued = Vec::new();
-    for key in 1..=4u32 {
-        queued.push(
-            core.submit(fixture.operation(0, u64::from(key)), vec![put(key, 1)])
-                .expect("the generation is queued"),
-        );
-    }
-    queued.push(
-        core.submit(
-            fixture.operation(0, 9),
-            (1..=4u32).map(|key| put(key, 2)).collect(),
-        )
-        .expect("the dependent batch is queued"),
-    );
-    core.wait_settled().expect("every generation settles");
-    for sequence in 0..queued.len() as u64 {
-        assert_eq!(
-            core.sequencer.resolution(sequence),
-            Some(super::super::sequencer::Resolution::Published),
-            "generation {sequence} published"
-        );
-    }
-    let (_, _, stalled) = core.publication_pops();
-    assert!(
-        stalled <= core.sequencer.capacity().saturating_add(1),
-        "stalled {stalled} inside the stall bound"
-    );
-    for key in 1..=4u32 {
-        assert_eq!(
-            value(&mut db, key),
-            Some(vec![2; 32]),
-            "key {key} is visible"
-        );
-    }
     db.shutdown().expect("the database shuts down");
 }

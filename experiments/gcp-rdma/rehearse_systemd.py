@@ -63,7 +63,8 @@ def _read(name):
 def _write(record):
     STATE.mkdir(parents=True, exist_ok=True)
     path = _path(record['name'])
-    temporary = path.with_name(path.name + '.tmp')
+    # One name per writer: `systemctl stop` and the supervisor write concurrently.
+    temporary = path.with_name(f'{path.name}.{os.getpid()}.tmp')
     temporary.write_text(json.dumps(record, sort_keys=True))
     os.replace(temporary, path)
 

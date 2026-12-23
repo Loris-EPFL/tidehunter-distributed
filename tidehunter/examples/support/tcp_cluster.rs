@@ -12,7 +12,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tidehunter::distributed::durability::{DurabilityConfig, DurabilityTier};
+use tidehunter::distributed::durability::DurabilityConfig;
 use tidehunter::distributed::nvmeof::NvmeofTransport;
 use tidehunter::distributed::remote_db::{RemoteDatabaseConfig, RemoteEndpoint};
 use tidehunter::distributed::storage::LocalInventoryConfig;
@@ -38,16 +38,14 @@ pub fn prepare_external_case(
     addresses: &[SocketAddr],
     shape: &KeyShape,
     storage: LocalInventoryConfig,
-    max_admitted_batches: usize,
     transport: Transport,
     owner_transports: &[Transport],
-    read_lanes: Option<usize>,
     wal_member_read_policy: tidehunter::distributed::storage::WalMemberReadPolicy,
     polling: PollingPolicy,
     durability: DurabilityConfig,
     live_nvme: LiveClientConfig,
 ) -> Result<()> {
-    let max_connections = RemoteDatabaseConfig::generated_owner_connection_limit(read_lanes)?;
+    let max_connections = RemoteDatabaseConfig::generated_owner_connection_limit()?;
     if !guest_root.is_absolute()
         || addresses.len() != storage.partitions.len()
         || owner_transports.len() != addresses.len()
@@ -56,15 +54,11 @@ pub fn prepare_external_case(
             io::Error::other("invalid external case root/endpoints/owner transports").into(),
         );
     }
-    transport.validate()?;
-    for owner_transport in owner_transports {
-        owner_transport.validate()?;
-        if !transport.same_protocol(owner_transport) {
-            return Err(io::Error::other(
-                "owner transport provider/security differs from coordinator transport",
-            )
-            .into());
-        }
+    if owner_transports.iter().any(|owner| *owner != transport) {
+        return Err(io::Error::other(
+            "owner transport security differs from coordinator transport",
+        )
+        .into());
     }
     fs::create_dir(directory)?;
     #[cfg(unix)]
@@ -197,14 +191,12 @@ pub fn prepare_external_case(
         tls: client_tls,
         timeout: Duration::from_secs(10),
         admission_timeout: None,
-        max_admitted_batches,
         max_pending_batches: 128,
         max_pending_bytes: 64 * 1024 * 1024,
         inbox_spin_us: 0,
         ack_spin_us: 0,
         owner_append_occupancy: RemoteDatabaseConfig::DEFAULT_OWNER_APPEND_OCCUPANCY,
         live_nvme,
-        pipelined_writes: true,
         leased_submit_redrain: true,
         target_inflight: None,
         max_wait_us: 0,
@@ -213,19 +205,13 @@ pub fn prepare_external_case(
         tracker_linger_us: 200,
         read_cache_bytes: 8 * 1024 * 1024,
         read_memory_allowance_bytes: 512 * 1024 * 1024,
-        read_lanes,
-        read_grants_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_LANE,
-        read_pins_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_PINS_PER_LANE,
-        max_inline_reads_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
-        pin_read_lanes: false,
+        read_grants_per_owner: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER,
         cpu_dma_latency: false,
         max_pending_reads: 256,
         max_pending_read_bytes: 64 * 1024 * 1024,
         write_profile_limit: 0,
         coordinator_lease_ms: 5_000,
         resume_transient_writes: true,
-        durable_cut: Default::default(),
-        frame_packing: Default::default(),
         index: Default::default(),
     };
     fs::write(
@@ -303,7 +289,6 @@ fn host_config(
         // owner_wal_prewrite before validating the launch.
         wal_prewrite: false,
         durability: HostDurabilityDefaults {
-            max_unsynced_age_ms: durability.max_unsynced_age_ms,
             max_pending_completions: durability.max_pending_completions,
         },
     })
@@ -334,29 +319,16 @@ fn publish_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Durability fields of a receipt, all required: unlike the launch config, a receipt that omits
-/// the tier (or the sync age, even when it is `null`) must never be read as the native default.
+/// one must never be read as the native default.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReceiptDurability {
-    pub tier: DurabilityTier,
-    #[serde(deserialize_with = "present_option")]
-    pub max_unsynced_age_ms: Option<u64>,
     pub max_pending_completions: usize,
-}
-
-/// `Option` fields default to `None` when absent; going through `deserialize_with` makes the
-/// field required (it may still be an explicit `null`).
-fn present_option<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<u64>, D::Error> {
-    <Option<u64> as Deserialize>::deserialize(deserializer)
 }
 
 impl ReceiptDurability {
     fn of(config: DurabilityConfig) -> Self {
         Self {
-            tier: config.tier,
-            max_unsynced_age_ms: config.max_unsynced_age_ms,
             max_pending_completions: config.max_pending_completions,
         }
     }
@@ -536,7 +508,6 @@ pub fn maybe_run_storage_node() -> Result<bool> {
             database
                 .validate()
                 .map_err(|e| io::Error::other(format!("{namespace}: {e}")))?;
-            database.tls.transport.validate()?;
         }
         let mut count = 0;
         for file in args.take(81) {
@@ -550,7 +521,6 @@ pub fn maybe_run_storage_node() -> Result<bool> {
                 .validate()
                 .map_err(|e| io::Error::other(format!("{file}: {e}")))?;
             launch.limits.validate()?;
-            launch.tls.transport.validate()?;
         }
         if count == 0 {
             return Err(io::Error::other("missing owner configurations").into());
@@ -613,7 +583,6 @@ pub fn maybe_run_storage_node() -> Result<bool> {
         };
     let host =
         OwnerHost::open_with_r1_events(config.host.clone(), metrics, config.r1_events.clone())?;
-    println!("durability_tier={}", config.durability.tier);
     let listener = TcpListener::bind(config.listen)?;
     let address = listener.local_addr()?;
     // The receipt names this exact process and launch and lands before the ready file.

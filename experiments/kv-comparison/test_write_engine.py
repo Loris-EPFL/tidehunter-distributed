@@ -132,18 +132,18 @@ class WriteEngineTests(unittest.TestCase):
                     omit.update(("diagnostics", "measurement_sizing"))
                 self.assertEqual({k: v for k, v in job.items() if k not in omit},
                                  {k: v for k, v in baseline[tier, c].items() if k not in omit})
-                options = {"external_remote_config": {"durable_cut": {"lag_ms": 1234}, "live_nvme": {}}}
+                options = {"external_remote_config": {"coordinator_lease_ms": 1234, "live_nvme": {}}}
                 config = campaign.make_run_config(job, Path("/case"), options, "test")
                 expected = copy.deepcopy(options["external_remote_config"])
                 if arm == "C":
                     expected["leased_submit_redrain"] = False
                 self.assertEqual(config["backend"]["options"]["external_remote_config"], expected)
                 admission = campaign.make_owner_admission_config(config, 2)
-                self.assertEqual(admission["backend"]["options"]["external_remote_config"]["durable_cut"],
-                                 expected["durable_cut"])
+                self.assertEqual(admission["backend"]["options"]["external_remote_config"]["coordinator_lease_ms"],
+                                 expected["coordinator_lease_ms"])
                 self.assertIs(admission["backend"]["options"]["external_remote_config"].get("leased_submit_redrain", True),
                               arm != "C")
-                self.assertNotIn("recovery", options["external_remote_config"]["durable_cut"])
+                self.assertNotIn("recovery", options["external_remote_config"])
                 self.assertNotIn("leased_submit_redrain", options["external_remote_config"])
                 self.assertEqual(config.get("diagnostics"), {"write_timeline_limit": 2048,
                     "write_timeline_sample_every": 256} if traced else None)
@@ -308,7 +308,7 @@ class WriteEngineTests(unittest.TestCase):
             config = campaign.make_run_config(job, Path("/tmp/replay-case"), options, "a" * 40)
             self.assertEqual(config["backend"]["kind"], "tidehunter_tcp")
             self.assertEqual([node["db_id"] for node in config["backend"]["options"]["databases"]], [0])
-            self.assertEqual(campaign.runtime_options(config)["durability_tier"], job["durability_tier"])
+            self.assertNotIn("durability_tier", campaign.runtime_options(config))
             self.assertEqual(config["workload"]["node_databases"], [0])
             self.assertEqual(config["workload"]["repetitions"], 4096)
             self.assertEqual(config["workload"]["minimum_measurement_seconds"], 15)
@@ -448,7 +448,7 @@ class WriteEngineTests(unittest.TestCase):
                     self.assertEqual((prep["live_nvmeof"]["commissioning_service"],
                                       prep["live_nvmeof"]["commissioning_port_id"]), (4421, 1001))
                 self.assertEqual(prep["batch_limits"], {"max_operations": 519, "max_encoded_bytes": 500000})
-                self.assertEqual(prep["durability_tier"], job["durability_tier"])
+                self.assertNotIn("durability_tier", prep)
 
     def test_prepared_owner_launch_validates_for_both_arms(self):
         # Whatever the prepared launch carries (the preparer's explicit false, true, or
@@ -459,9 +459,10 @@ class WriteEngineTests(unittest.TestCase):
         for job in campaign.make_focused_matrix(SELECTION):
             arms.add((job["arm"], job["owner_wal_prewrite"]))
             node = Path(config["fleet"]["data_root"]) / "cells" / job["case_id"] / "node-0"
-            transport = campaign.CONTROL_TRANSPORTS[campaign.OFI_CONTROL]
+            transport = campaign.CONTROL_TRANSPORT
             self.assertEqual(controller.owner_control_settings(job)["owner_transport"], transport)
-            tls = {"transport": transport, "ca": "", "cert": "", "key": ""}
+            tls = {"transport": transport, "ca": str(node / "tls/ca.der"),
+                   "cert": str(node / "tls/tidehunter-node-0.der"), "key": str(node / "tls/tidehunter-node-0.pk8")}
             for prepared_prewrite in (True, False, None):
                 prepared = {"ready_file": str(node / "ready"), "stop_file": str(node / "stop"),
                             "listen": "10.0.0.1:9400", "node": {"root": str(node / "storage")}, "tls": tls}
@@ -475,7 +476,7 @@ class WriteEngineTests(unittest.TestCase):
                 with patch.object(controller, "guarded", side_effect=lambda path, *_args, **_kwargs: Path(path)), \
                      patch.object(controller, "logical_owner_hosts", return_value=[{"address": "10.0.0.1"}]):
                     controller.validate_launch(config, launch, job["case_id"], 0)
-                    wrong = dict(launch, tls=dict(tls, transport=campaign.CONTROL_TRANSPORTS[campaign.TCP_CONTROL]))
+                    wrong = dict(launch, tls=dict(tls, transport={"kind": "tcp-trusted"}))
                     with self.assertRaisesRegex(controller.SafetyError, "planned leased owner control protocol"):
                         controller.validate_launch(config, wrong, job["case_id"], 0)
         self.assertEqual(arms, {("file", False), ("prewritten", True)})
@@ -523,12 +524,10 @@ class WriteEngineTests(unittest.TestCase):
                 config = {"spec": {"selection": selection},
                           "fleet": {"data_root": "/tmp/engine", "nodes": [{}] * hosts}}
                 node = Path(config["fleet"]["data_root"]) / "cells" / job["case_id"] / "node-0"
-                transport = campaign.CONTROL_TRANSPORTS[campaign.owner_control_backend(job)]
-                trusted = controller.is_trusted(controller.validate_transport(transport))
-                tls = {"transport": transport}
+                tls = {"transport": campaign.CONTROL_TRANSPORT}
                 for field, name in (("ca", "ca.der"), ("cert", "tidehunter-node-0.der"),
                                     ("key", "tidehunter-node-0.pk8")):
-                    tls[field] = "" if trusted else str(node / "tls" / name)
+                    tls[field] = str(node / "tls" / name)
                 for prepared_prewrite in (True, False, None):
                     prepared = {"ready_file": str(node / "ready"), "stop_file": str(node / "stop"),
                                 "listen": "10.0.0.1:9400", "node": {"root": str(node / "storage")},

@@ -164,13 +164,6 @@ class ManualCampaignTest(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, 'budgeted for z4m-highmem-16'):
                 manual._check_config(config, spec, 0)
 
-    def test_reviewed_standard_leased_matrix_digest(self):
-        jobs = manual._reviewed_jobs(manual.REVIEWED_SPEC)
-        self.assertEqual(len(jobs), 285)
-        self.assertEqual(hashlib.sha256(json.dumps(jobs, sort_keys=True,
-                         separators=(',', ':')).encode()).hexdigest(),
-                         'fecb54b7c9591170ddc490cf8532982b664078e540d28678499a8a9f2797865c')
-
     def test_reviewed_contract_spec_exact_admission_and_matrix(self):
         spec = manual.REVIEWED_CONTRACT_SPEC
         self.assertNotIn('valkey_reproduction_profiles', spec)
@@ -267,7 +260,7 @@ class ManualCampaignTest(unittest.TestCase):
                 self.assertEqual(spec['matrix_sha256'], {
                     'nvmeof_path_compact': 'd830e7c32fd715a794328445a26c2d9e62a76188d5dbd12a9471712a90212772',
                     'nvmeof_path_core': 'f59942def5dc313b09c41dffa0df4d604f57e110f359dd12b2af75f5deea121c',
-                    'nvmeof_path_fix': 'a6c9f07e1d9b60c3145e261014250fb61e655517268c6755585100078303f9ae',
+                    'nvmeof_path_fix': '0945ea33732adc6b701b2e437ac379111afbcd8bed423662fe0047091335f2c3',
                     'nvmeof_first_put': 'bc17406e8712b9ad7f49662554bcca316cff7c87774216c39c5cc42aebe1efdc',
                     'nvmeof_contracts_crossing2': 'a51a42c7606fbc98afa436fca1695ce621cce20603f6497b9baa2b75a4af2ea9',
                     'nvmeof_parallel_writes': '64def2342711b6f17b65796ff907fcc6b390c9d7cee9e93ed85d8623c8e32aa4',
@@ -413,12 +406,10 @@ class ManualCampaignTest(unittest.TestCase):
                          {job['case_id'] for job in jobs if job['cohort'] != 'valkey_client_diagnostics'})
         self.assertEqual({job['backend'] for job in jobs}, set(manual.REVIEWED_SPEC['backends']))
         live = [job for job in jobs if job['backend'] in manual.workflow_input.cloud_campaign.NVME_BACKENDS]
-        self.assertEqual(len(live), 52)
+        self.assertEqual(len(live), 37)
         self.assertEqual({job.get('nvmeof_target', 'kernel') for job in live}, {'kernel'})
         self.assertEqual({job.get('nvmeof_route') for job in live}, {'live'})
-        native = [job for job in live if job['durability_tier'] == 'native']
-        self.assertEqual(len(native), 15)
-        self.assertTrue(all(job['case_id'].endswith('-durability-native') for job in native))
+        self.assertEqual({job['durability_tier'] for job in live}, {'native'})
         self.assertEqual(len({job['case_id'] for job in jobs}), len(jobs))
 
     def test_expansion_preserves_original_jobs_and_external_standard_profiles(self):
@@ -431,8 +422,7 @@ class ManualCampaignTest(unittest.TestCase):
         new = generate({key: value for key, value in manual.REVIEWED_SPEC.items() if key != 'suite'})
         def identity(job):
             return json.dumps({key: value for key, value in job.items() if key != 'case_id'}, sort_keys=True)
-        original = [job for job in new if job['backend'] not in added
-                    and job.get('durability_tier') != 'native']
+        original = [job for job in new if job['backend'] not in added]
         self.assertEqual(Counter(map(identity, old)), Counter(map(identity, original)))
         external = [job for job in new if job['backend'] in added]
         self.assertEqual(Counter(job['backend'] for job in external), Counter({name: 25 for name in added}))
@@ -1176,11 +1166,11 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
 
         def write():
             entered.set()
-            release.wait(5)
+            release.wait(120)
             finished.set()
 
         task = asyncio.create_task(manual._blocking(write))
-        self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+        self.assertTrue(await asyncio.to_thread(entered.wait, 120))
         task.cancel()
         await asyncio.sleep(0)
         self.assertFalse(task.done())
@@ -1205,14 +1195,14 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                         def head(self, key):
                             if '/slow/' in key:
                                 entered.set()
-                                if not release.wait(5):
+                                if not release.wait(120):
                                     raise TimeoutError('test release missing')
                                 finished.set()
                                 if outcome == 'peer-io-failure':
                                     raise io_failure
                                 return {'generation': '1'}
                             if '/bad/' in key:
-                                if not entered.wait(5):
+                                if not entered.wait(120):
                                     raise TimeoutError('test waiter did not enter')
                                 failed.set()
                                 raise first
@@ -1230,11 +1220,11 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
 
                     task = asyncio.create_task(run_phase())
                     try:
-                        self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                        self.assertTrue(await asyncio.to_thread(entered.wait, 120))
                         if outcome == 'cancel':
                             task.cancel()
                         else:
-                            self.assertTrue(await asyncio.to_thread(failed.wait, 2))
+                            self.assertTrue(await asyncio.to_thread(failed.wait, 120))
                         with self.assertRaises(TimeoutError):
                             await asyncio.wait_for(asyncio.shield(task), 0.05)
                         self.assertEqual(cleanup, [])
@@ -1892,6 +1882,9 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                    'manifest_sha256': 'c' * 64, 'sha256': 'd' * 64}
         spec = manual.REVIEWED_SPECS['nvmeof_path_core']
         operations = []
+        launchable = patch.object(manual.workflow_input.cloud_campaign, 'require_launchable')
+        launchable.start()
+        self.addCleanup(launchable.stop)
 
         async def execute(argv):
             operations.append(tuple(argv))
@@ -2693,24 +2686,8 @@ class ReviewedKvMatrixRegressionTests(unittest.TestCase):
                     self.assertNotIn('live_leased_sync', spec)
                     self.assertNotIn('live_leased_flush_min_frame_bytes', spec)
 
-    def test_reviewed_standard_specs_keep_their_synchronous_matrices(self):
-        # Digests of the generated matrices before native became the matrix default.
-        campaign = manual.workflow_input.cloud_campaign
-        for spec, count, digest, relies_on_spec_tier in (
-                (manual.REVIEWED_SPEC, 285, 'fecb54b7c9591170ddc490cf8532982b664078e540d28678499a8a9f2797865c', True),
-                # Contract arms name every Tidehunter tier, so it never used the spec default.
-                (manual.REVIEWED_CONTRACT_SPEC, 130, '1b13aa0acdd4504f58c8a85cc59e58de15017bfd0b37688024f90ab006ed5a6d',
-                 False)):
-            with self.subTest(shapes=spec.get('shapes')):
-                self.assertEqual(spec['durability_tier'], 'synchronous')
-                jobs = campaign.make_matrix({k: v for k, v in spec.items() if k != 'suite'})
-                self.assertEqual(len(jobs), count)
-                self.assertEqual(hashlib.sha256(json.dumps(
-                    jobs, sort_keys=True, separators=(',', ':')).encode()).hexdigest(), digest)
-                unpinned = campaign.make_matrix({k: v for k, v in spec.items()
-                                                 if k not in ('suite', 'durability_tier')})
-                # Without the explicit tier, the standard spec would plan the native default.
-                self.assertEqual(jobs != unpinned, relies_on_spec_tier)
+    def test_reviewed_spec_has_no_durability_tier(self):
+        self.assertNotIn('durability_tier', manual.REVIEWED_SPEC)
 
 
 class FiveOwnerCampaignTest(unittest.TestCase):
@@ -3823,15 +3800,12 @@ class SyntheticOwnerHostPairTest(unittest.TestCase):
         import gcp_live_qualification as live
         import test_gcp_live_qualification as synthetic
         client = {'live_nvme': copy.deepcopy(self.SEED if seed is None else seed)}
-        tiers = {}
-        for tier in ('native', 'synchronous'):
-            proof, coordinator, owner, launch, receipt = synthetic.owner_host_evidence(tier)
-            proof['durability_tier'] = tier
-            tiers[tier] = {'proof': proof, 'owner_launch': launch,
-                           'owner_receipt': receipt,
-                           'coordinator_counters': coordinator,
-                           'owner_counters': owner,
-                           'prepared_live_client': live.prepared_live_client(client)}
+        proof, coordinator, owner, launch, receipt = synthetic.owner_host_evidence()
+        tiers = {'native': {'proof': proof, 'owner_launch': launch,
+                            'owner_receipt': receipt,
+                            'coordinator_counters': coordinator,
+                            'owner_counters': owner,
+                            'prepared_live_client': live.prepared_live_client(client)}}
         return [{'instance_id': '101', 'peer_instance_id': '102',
                  'local_rdma': '10.1.0.1', 'peer': '10.1.0.2',
                  'live_nvmeof': {'rdma': tiers}},

@@ -32,6 +32,7 @@ impl NodeInventory {
                 "older sealed stream files carry no file seal",
             ));
         }
+        inventory.fenced_archive_files = None;
         let log = inventory.retirement_log(authority_epoch, epoch)?;
         let Some(reservation) = inventory
             .released(|| log.reserve_sealed_retirement(proofs))
@@ -60,7 +61,7 @@ impl NodeInventory {
             let target = live_target(inventory, slot)?;
             if let Some(target) = target {
                 if let Err(error) = Self::revoke_live_files(inventory, target, epoch, &files) {
-                    inventory.healthy = false;
+                    inventory.set_healthy(false);
                     return Err(error);
                 }
                 Some(target)
@@ -101,7 +102,7 @@ impl NodeInventory {
         let (outcome, done, tombstones, cleared) = match result {
             Ok(result) => result,
             Err(error) => {
-                inventory.healthy = false;
+                inventory.set_healthy(false);
                 return Err(error);
             }
         };
@@ -117,7 +118,7 @@ impl NodeInventory {
     }
 
     /// Serving stream: retire durably sealed files proved dead by `witness`.
-    /// No foreground grant, adoption or position proof waits for this call:
+    /// No foreground grant or adoption waits for this call:
     /// it holds the lifecycle gate only for the scoped revoke, never across
     /// the root, unlink or directory syncs.
     pub(in crate::distributed::tcp) fn retire_active_files(
@@ -228,7 +229,7 @@ impl NodeInventory {
                     match Self::revoke_live_files(&mut guard, target, authority_epoch, &files) {
                         Ok(revoked) => revoked,
                         Err(error) => {
-                            guard.healthy = false;
+                            guard.set_healthy(false);
                             return Err(error);
                         }
                     };

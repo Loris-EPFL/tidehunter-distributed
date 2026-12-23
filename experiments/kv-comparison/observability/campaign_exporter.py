@@ -33,14 +33,16 @@ QUANTILES = {"p50": "0.5", "p95": "0.95", "p99": "0.99", "p999": "0.999", "max":
 AUTHORITY_INTERVAL_COUNTERS = {
     "write_authority_prepare_ns", "write_authority_admit_ns",
     "write_authority_windows", "write_authority_batches"}
+# Accepted keys, not required ones: evidence of older engines also carries the
+# publication, dispatch, checkpoint and blocked-receipt names.
 COORDINATOR_INTERVAL_COUNTERS = {
     "write_storage_wait_ns", "write_publication_ns", "write_dispatch_ns", "write_preparation_admission_ns",
     "write_checkpoint_ns", "write_checkpoint_count", "write_background_checkpoint_ns",
     "write_background_checkpoint_suffix_batches", "write_durable_receipt_publication_blocked_ns",
     "write_durable_receipt_publication_blocked_batches", "write_append_requests",
     "write_concurrent_admitted",
-    "write_out_of_prefix_published_batches", "write_dependency_wait_batches"} | AUTHORITY_INTERVAL_COUNTERS
-Q0_OVERHEAD_FIELDS = ("live_frontier_installs", "durable_cut_nudges")
+    "write_out_of_prefix_published_batches"} | AUTHORITY_INTERVAL_COUNTERS
+Q0_OVERHEAD_FIELDS = ("durable_cut_nudges",)
 
 # Live NVMe-oF measurement deltas (kv-research `runner.rs` LIVE_NVMEOF_DELTA_FIELDS). The
 # expected set must be present; the allowed set must equal the Rust delta list exactly, which
@@ -50,22 +52,20 @@ LIVE_NVMEOF_FIELDS = (
     "completed_write_bytes", "recovery_read_ops", "recovery_read_bytes",
     "metadata_requests", "namespace_connects",
     "unknown_writes", "errors", "route_evidence_dropped", "fence_evidence_dropped")
-LIVE_NVMEOF_STAGES = (
-    "queue", "submit", "cq", "control", "validation", "publication", "namespace_setup", "read_io")
+LIVE_NVMEOF_STAGES = ("queue", "submit", "cq", "control", "namespace_setup")
 LIVE_NVMEOF_EXTRA_FIELDS = (
-    "lane_inflight_samples", "lane_inflight_request_sum", "lane_inflight_op_sum",
-    "grant_hits", "grant_misses", "grant_evictions", "copy_bytes_avoided",
+    "grant_misses", "grant_evictions", "copy_bytes_avoided",
     "lease_exchanges", "leased_frames",
     "leased_bytes", "leased_skip_markers", "extents_leased", "adoption_async_exchanges",
     # Frame shape: exact encoded bytes before block rounding and the user
     # payload bytes of released frames (padding and amplification evidence).
     "leased_frame_encoded_bytes", "leased_payload_bytes",
-    "adoption_sync_exchanges", "fua_writes", "leased_failed_writes", "leased_short_writes",
+    "adoption_sync_exchanges", "leased_failed_writes", "leased_short_writes",
     "leased_timed_out_writes", "leased_full_writes", "failed_write_ops", "short_write_ops",
     "short_write_bytes", "adoption_history_full_settles",
     # Run 13: owner lease and adoption profiles, lease-ahead counts. The `_ns` totals use
     # the existing events family (the counter label names the unit); no new metric family.
-    "lease_reserve_ns", "lease_namespace_sync_ns", "lease_publish_ns", "lease_profile_samples",
+    "lease_reserve_ns", "lease_publish_ns", "lease_profile_samples",
     "adopt_owner_ns", "adopt_close_scan_ns", "adopt_close_scan_bytes", "adopt_profile_samples",
     "extent_preleases", "extent_switch_waits", "leased_eventfd_unavailable",
     "leased_worker_waits", "leased_worker_wait_timeouts", "leased_worker_wait_polls",
@@ -73,13 +73,9 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     # Opt-in hand-off spins: worker inbox and caller ack, hit and skip.
     "leased_inbox_spin_hits", "leased_inbox_spin_skips",
     "leased_ack_spin_hits", "leased_ack_spin_skips",
-    "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
-    "leased_flush_bytes",
     "leased_page_bytes", "leased_pages", "leased_packed_overlapped_writes",
     "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits", "leased_packed_page_overlap_wait_ns",
-    "leased_copy_lane_jobs", "leased_copy_inline",
-    "read_lane_pin_failures", "lane_poll_unsupported_grants",
     # Read-path io_uring enter calls (submit, wait or a polled reap); the
     # monotonic syscall count that shows the merged inline submit+wait.
     "read_enters",
@@ -90,15 +86,15 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "owner_drain_stop_limit", "owner_drain_stop_credit", "leased_submit_ready_left",
     "leased_submit_ready_left_batches", "leased_submit_ready_left_full",
     "leased_submit_ready_left_full_batches", "leased_deferred_submits",
-    # W1 write resume: monotonic attempt, rewrite, frame and refusal counts
-    # (fetch_add in live_metrics.rs), so they are measurement deltas too.
-    "resume_attempts", "resume_rewrites", "resume_frames", "resume_refused",
+    # W1 write resume: monotonic attempt and refusal counts (fetch_add in
+    # live_metrics.rs), so they are measurement deltas too.
+    "resume_attempts", "resume_refused",
     # Publication actor (hand-off lag, busy time, passes) and the leased frame
     # shape (members per frame, window occupancy), the adoption request queue
     # wait and the control wait behind an adoption. All are monotonic sums or
     # counts in live_metrics.rs.
     "publication_lag_ns", "publication_lag_samples", "actor_busy_ns",
-    "actor_busy_samples", "actor_passes", "actor_spin_hits", "actor_parks",
+    "actor_busy_samples", "actor_passes", "actor_parks",
     "inline_installs", "leased_seal_members", "leased_seal_samples",
     "leased_slots_in_flight", "leased_slots_in_flight_samples",
     "adoption_queue_wait_ns",
@@ -109,19 +105,10 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "control_adoption_waits", "control_adoption_wait_ns",
     # Read controller loss: the verified-lost read resumes (monotonic event count).
     "read_controller_resumes",
-    # Always-on lock evidence (kv-research `lock_metrics.rs` delta block):
+    # Lock evidence of the armed profiles (kv-research `lock_metrics.rs` delta block):
     # acquisitions, contended acquisitions, their blocking wait and the sampled
     # hold of every instrumented lock class. Extra, not required: an artifact
     # recorded before the classes existed stays readable.
-    "lock_lane_driver_acquisitions", "lock_lane_driver_contended", "lock_lane_driver_wait_ns", "lock_lane_driver_hold_ns", "lock_lane_driver_hold_samples",
-    "lock_lane_ring_acquisitions", "lock_lane_ring_contended", "lock_lane_ring_wait_ns", "lock_lane_ring_hold_ns", "lock_lane_ring_hold_samples",
-    "lock_flight_registry_acquisitions", "lock_flight_registry_contended", "lock_flight_registry_wait_ns", "lock_flight_registry_hold_ns", "lock_flight_registry_hold_samples",
-    "lock_lane_client_acquisitions", "lock_lane_client_contended", "lock_lane_client_wait_ns", "lock_lane_client_hold_ns", "lock_lane_client_hold_samples",
-    "lock_lanes_acquisitions", "lock_lanes_contended", "lock_lanes_wait_ns", "lock_lanes_hold_ns", "lock_lanes_hold_samples",
-    "lock_inline_waker_acquisitions", "lock_inline_waker_contended", "lock_inline_waker_wait_ns", "lock_inline_waker_hold_ns", "lock_inline_waker_hold_samples",
-    "lock_batch_signal_acquisitions", "lock_batch_signal_contended", "lock_batch_signal_wait_ns", "lock_batch_signal_hold_ns", "lock_batch_signal_hold_samples",
-    "lock_flight_signal_acquisitions", "lock_flight_signal_contended", "lock_flight_signal_wait_ns", "lock_flight_signal_hold_ns", "lock_flight_signal_hold_samples",
-    "lock_inline_signal_acquisitions", "lock_inline_signal_contended", "lock_inline_signal_wait_ns", "lock_inline_signal_hold_ns", "lock_inline_signal_hold_samples",
     "lock_index_row_acquisitions", "lock_index_row_contended", "lock_index_row_wait_ns", "lock_index_row_hold_ns", "lock_index_row_hold_samples",
     "lock_sui_write_gate_acquisitions", "lock_sui_write_gate_contended", "lock_sui_write_gate_wait_ns", "lock_sui_write_gate_hold_ns", "lock_sui_write_gate_hold_samples",
     "lock_admission_acquisitions", "lock_admission_contended", "lock_admission_wait_ns", "lock_admission_hold_ns", "lock_admission_hold_samples",
@@ -153,22 +140,16 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
 # intervals, not nested.
 LEASED_PUT_STAGES = ("leased_put_admission", "leased_put_encode", "leased_put_submit",
                      "leased_put_completion", "leased_put_ack")
-# M2 inline stage: exported when a measured artifact carries it. It is not in the
-# required set, because artifacts recorded before the stage existed lack it, the
-# same compatibility rule as `nvme_completed` in the read diagnostic coverage.
-LIVE_NVMEOF_EXTRA_STAGES = ("read_io_inline", "grant_resolve",
-                            "delivery", "controller_connect", "controller_disconnect", "leased_write",
+# Exported when a measured artifact carries them, not required: artifacts
+# recorded before a stage existed lack it, the same compatibility rule as
+# `nvme_completed` in the read diagnostic coverage.
+LIVE_NVMEOF_EXTRA_STAGES = ("controller_connect", "controller_disconnect", "leased_write",
                             *LEASED_PUT_STAGES,
                             "extent_switch", "adoption_async", "adoption_settle")
 # Lifetime maxima (gauge peaks): exported as boundary snapshots, never as deltas.
-LIVE_NVMEOF_PEAKS = ("lane_inflight_request_max", "lane_inflight_op_max", "max_leased_in_flight",
+LIVE_NVMEOF_PEAKS = ("max_leased_in_flight",
                     "max_leased_seal_members",
-                    "max_leased_slots_in_flight", "max_leased_flush_covered_frames",
-                    # Deepest per-slot dependent mailbox observed at a gate
-                    # registration (parallel publication).
-                    "max_parallel_dependents",
-                    # Most batches inside `insert_published` at once.
-                    "max_native_commits_in_flight")
+                    "max_leased_slots_in_flight")
 
 
 def live_nvmeof_expected_counters():
@@ -187,12 +168,31 @@ ARCHIVE_LIVE_NVME_FIELDS = ("reserve_exchanges", "complete_exchanges", "payload_
                             "inline_fallback_lock_busy", "inline_fallback_not_frontier",
                             "publication_combine_hits", "publication_combine_gives_up",
                             "native_ack_waits_avoided", "floor_wait_ns", "floor_wait_samples",
-                            "floor_wait_parks", "wait_readable_ns", "wait_readable_samples")
+                            "floor_wait_parks", "wait_readable_ns", "wait_readable_samples",
+                            "fua_writes", "leased_flushes", "leased_flush_ns",
+                            "leased_flush_samples", "leased_flush_covered_frames",
+                            "leased_flush_bytes", "read_lane_pin_failures",
+                            "lane_poll_unsupported_grants")
 ARCHIVE_LIVE_NVME_STAGES = ("owner_completion", "allocation", "persistence",
                             "wal_persistence", "wal_namespace", "frontier_file", "frontier_namespace",
-                            "leased_put_readable_own", "leased_put_readable_prefix")
-ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth",)
-ARCHIVE_LIVE_NVME_COUNTERS = set(ARCHIVE_LIVE_NVME_FIELDS) | {
+                            "leased_put_readable_own", "leased_put_readable_prefix",
+                            "validation", "publication", "grant_resolve", "read_io",
+                            "read_io_inline", "delivery")
+ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth", "max_leased_flush_covered_frames",
+                           "max_native_commits_in_flight", "lane_inflight_request_max",
+                           "lane_inflight_op_max")
+# Lane occupancy, grant cache hits, the lock classes of the removed read
+# actors and the frame rewrite of a write resume: nothing records them any more.
+ARCHIVE_LIVE_NVME_REMOVED_FIELDS = ("resume_rewrites", "resume_frames",
+                                    "grant_hits", "lane_inflight_samples",
+                                    "lane_inflight_request_sum",
+                                    "lane_inflight_op_sum",
+                                    "lease_namespace_sync_ns") + tuple(
+    f"lock_{name}_{part}"
+    for name in ("lane_driver", "lane_ring", "flight_registry", "lane_client", "lanes",
+                 "inline_waker", "batch_signal", "flight_signal", "inline_signal")
+    for part in ("acquisitions", "contended", "wait_ns", "hold_ns", "hold_samples"))
+ARCHIVE_LIVE_NVME_COUNTERS = set(ARCHIVE_LIVE_NVME_FIELDS) | set(ARCHIVE_LIVE_NVME_REMOVED_FIELDS) | {
     stage + suffix for stage in ARCHIVE_LIVE_NVME_STAGES for suffix in ("_ns", "_samples")}
 
 
@@ -820,13 +820,20 @@ def live_nvmeof_metrics(evidence, labels):
         return result
     counters = evidence.get("counters")
     fields, stages = LIVE_NVMEOF_FIELDS, LIVE_NVMEOF_STAGES
-    extra_fields = LIVE_NVMEOF_EXTRA_FIELDS + ARCHIVE_LIVE_NVME_FIELDS
+    extra_fields = (LIVE_NVMEOF_EXTRA_FIELDS + ARCHIVE_LIVE_NVME_FIELDS
+                    + ARCHIVE_LIVE_NVME_REMOVED_FIELDS)
     extra_stages = LIVE_NVMEOF_EXTRA_STAGES + ARCHIVE_LIVE_NVME_STAGES
     expected = live_nvmeof_expected_counters()
     allowed = live_nvmeof_allowed_counters() | ARCHIVE_LIVE_NVME_COUNTERS
     if not isinstance(counters, dict) or not expected <= counters.keys() or counters.keys() - allowed:
         raise ValueError("incomplete live NVMe-oF measurement counters")
+    # The locks count only while a write or read profile is armed. Without one
+    # every class reads zero, which means not measured, not no contention.
+    locks_counted = any(counters[field] for field in counters
+                        if field.startswith("lock_") and field.endswith("_acquisitions"))
     for field in fields + tuple(field for field in extra_fields if field in counters):
+        if field.startswith("lock_") and not locks_counted:
+            continue
         metric = "kv_live_nvmeof_bytes" if field.endswith("_bytes") or field == "copy_bytes_avoided" else "kv_live_nvmeof_events"
         result += sample(metric, count(counters[field]), labels | {"counter": field})
     for stage in stages + tuple(stage for stage in extra_stages if stage + "_ns" in counters or stage + "_samples" in counters):
@@ -1150,7 +1157,7 @@ def resource_interval_metrics(evidence, labels):
 
 # The owner reports each phase clock with one shared count per profile.
 LIVE_NVME_WRITE_SHARED_CLOCKS = {
-    "lease_profile_samples": ("lease_reserve_ns", "lease_namespace_sync_ns", "lease_publish_ns"),
+    "lease_profile_samples": ("lease_reserve_ns", "lease_publish_ns"),
     "adopt_profile_samples": ("adopt_owner_ns", "adopt_close_scan_ns"),
 }
 LIVE_NVME_WRITE_SHARED_SAMPLES = {
@@ -1162,26 +1169,19 @@ LIVE_NVME_WRITE_COUNTERS = {
     "completed_read_ops", "completed_read_bytes", "completed_write_ops", "completed_write_bytes",
     "recovery_read_ops", "recovery_read_bytes", "metadata_requests", "namespace_connects",
     "unknown_writes", "errors",
-    "lane_inflight_samples", "lane_inflight_request_sum", "lane_inflight_op_sum",
-    "grant_hits", "grant_misses", "grant_evictions", "copy_bytes_avoided",
+    "grant_misses", "grant_evictions", "copy_bytes_avoided",
     "lease_exchanges", "leased_frames", "leased_bytes",
     "leased_skip_markers", "extents_leased", "adoption_async_exchanges", "adoption_sync_exchanges",
-    "fua_writes", "leased_failed_writes", "leased_short_writes", "leased_timed_out_writes",
+    "leased_failed_writes", "leased_short_writes", "leased_timed_out_writes",
     "leased_full_writes", "failed_write_ops", "short_write_ops", "short_write_bytes",
     "adoption_history_full_settles", "leased_eventfd_unavailable",
     "leased_worker_waits", "leased_worker_wait_timeouts", "leased_worker_wait_polls",
     "leased_worker_spin_hits", "leased_worker_spin_skips",
-    "leased_flushes", "leased_flush_ns", "leased_flush_samples", "leased_flush_covered_frames",
-    "leased_flush_bytes",
     "leased_page_bytes", "leased_pages",
-    "leased_copy_lane_jobs", "leased_copy_inline",
-    "read_lane_pin_failures", "lane_poll_unsupported_grants",
     "read_enters",
     "adopt_close_scan_bytes", "extent_preleases", "extent_switch_waits",
     *LIVE_NVME_WRITE_SHARED_CLOCKS, *LIVE_NVME_WRITE_SHARED_SAMPLES,
-    *(stage + suffix for stage in ("queue", "submit", "cq", "control", "validation",
-                                   "publication", "namespace_setup", "read_io", "read_io_inline",
-                                   "delivery",
+    *(stage + suffix for stage in ("queue", "submit", "cq", "control", "namespace_setup",
                                    "controller_connect", "controller_disconnect", "leased_write",
                                    *LEASED_PUT_STAGES,
                                    "extent_switch", "adoption_async", "adoption_settle")
@@ -1294,6 +1294,8 @@ def write_diagnostic_metrics(evidence, labels):
             elif field in LIVE_NVME_WRITE_SHARED_CLOCKS:
                 if any(clock not in counters for clock in LIVE_NVME_WRITE_SHARED_CLOCKS[field]):
                     raise ValueError("live NVMe profile sample count lacks its clocks")
+            # Artifacts recorded before its removal carry lane_inflight_samples,
+            # which never had a clock.
             elif field.endswith("_samples") and field != "lane_inflight_samples":
                 if field[:-8] + "_ns" not in counters:
                     raise ValueError("live NVMe sample count lacks its clock")
@@ -1583,50 +1585,13 @@ def read_diagnostic_metrics(evidence, labels):
         for population in coverage_populations:
             result += sample("kv_case_read_diagnostic_operations", coverage[population], local | {"population": population})
     for partition, observations, group_counters in groups:
-        # A run that carries an error record keeps its per-owner populations: the counters
-        # do not depend on the removed coordinator resolution sampler.
-        population_eligible = eligible or (
-            evidence["phase_attempted"] and evidence["runtime_enabled"]
-            and profile is not None and evidence["error"] is not None)
-        if population_eligible:
-            for field in ("read_profile_completed", "read_profile_errors",
-                          "read_profile_failed_owner_profile_retained", "read_profile_failed_owner_profile_unavailable",
-                          "read_profile_failed_owner_profile_not_applicable"):
-                if field in group_counters:
-                    result += sample("kv_case_read_diagnostic_operations", group_counters[field],
-                                     local | {"partition": partition, "population": field})
         if not eligible:
             continue
-        transport_fields = ("cq_timed_calls", "tx_all_slots_pending_polls", "rx_no_posted_slots_polls",
-                            "rx_unread_slots_polls", "send_post_would_block", "receive_post_would_block")
-        denominator = group_counters.get("read_profile_transport_cq_timed_calls")
-        if denominator is not None and count(denominator) > 0:
-            for suffix in transport_fields:
-                field = "read_profile_transport_" + suffix
-                if field in group_counters:
-                    result += sample("kv_case_read_transport_observations", group_counters[field],
-                                     local | {"partition": partition, "counter": suffix})
-        if group_counters.get("read_profile_transport_progress_available") == 1:
-            for suffix in ("sweeps", "frame_gate_stalls", "retirement_stalls", "cq_polls",
-                           "cq_empty_polls", "cq_completions", "send_size_le_4k", "send_size_le_16k",
-                           "send_size_le_64k", "send_size_gt_64k", "send_post_eagain",
-                           "send_post_retries", "cq_idle_waits"):
-                field = "read_profile_transport_" + suffix
-                if field in group_counters:
-                    result += sample("kv_case_read_transport_observations", group_counters[field],
-                                     local | {"partition": partition, "counter": suffix})
         if selected:
             # Wave-2 read bookkeeping counters. They stay cumulative after the
             # finite profile sample, so they are exported with the same gate as
             # the admission counters they extend.
-            for suffix in ("admission_retry_credit", "admission_retry_flight", "admission_retry_lane",
-                           "admission_retry_paused",
-                           "live_lane_full", "live_lane_depth_max", "live_lane_pending_max",
-                           "admission_parks", "batch_pages", "batch_waves",
-                           "admission_retry_owner_bytes", "decode_pool_batches",
-                           "decode_inline_batches", "decode_pool_queue_wait_ns",
-                           "live_inline_max_per_lane", "live_inline_reap_handoffs",
-                           "live_inline_reap_contentions"):
+            for suffix in ("admission_parks", "batch_pages"):
                 field = "read_profile_" + suffix
                 if field in group_counters:
                     result += sample("kv_case_read_diagnostic_stage_count", group_counters[field],
@@ -1642,11 +1607,6 @@ def read_diagnostic_metrics(evidence, labels):
                 result += sample("kv_case_read_diagnostic_stage_seconds", value["max_ns"] / 1e9,
                                  dimensions | {"stage": stage, "statistic": "max"})
             result += sample("kv_case_read_diagnostic_stage_count", value["count"], dimensions | {"counter": stage})
-            for field, counter_value in sorted(group_counters.items()):
-                if (field.endswith(("_errors", "_partial", "_deferred"))
-                        and field.startswith("read_profile_" + stage + "_")):
-                    result += sample("kv_case_read_diagnostic_stage_count", counter_value,
-                                     dimensions | {"counter": field})
     resolution = profile.get("coordinator_resolution") if profile is not None else None
     if resolution is not None:
         populations = ("selected", "point", "bulk", "errors", "logical_members",
@@ -1795,11 +1755,7 @@ OWNER_WRITE_STAGES = ("control_queue", "session_admission_wait", "appender_queue
                       "append_metadata_reservation", "append_descriptor_preparation", "append_persist",
                       "wal_file_persist", "handler", "response_ready", "namespace_persist")
 LIVE_PERSIST_STAGES = {"persist_total": "persist_calls", "persist_wal_file": "file_persist_calls",
-                       "persist_namespace": "namespace_persist_calls",
-                       "persist_inventory_file": "inventory_file_persist_calls",
-                       "persist_inventory_namespace": "inventory_namespace_persist_calls",
-                       "live_frontier_file": "live_frontier_file_calls",
-                       "live_frontier_namespace": "live_frontier_namespace_calls"}
+                       "persist_namespace": "namespace_persist_calls"}
 
 
 def summarize_correlated_timings(kind, artifact, backend):

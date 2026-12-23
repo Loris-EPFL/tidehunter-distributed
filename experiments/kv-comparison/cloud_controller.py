@@ -49,6 +49,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import analyze
 import campaign
 import cloud_campaign
+import fabric_counters
 import floors
 import cloud_layout
 import ack_contract as contracts
@@ -58,7 +59,7 @@ import physical_storage
 import rdma_diagnostics
 import resource_accounting
 import q0_campaign
-from portable_transport import is_trusted, protocol_key, validate_transport
+from portable_transport import validate_transport
 from control_execution import MAX_JSON_BYTES, execute_at_most_once
 
 ACCOUNT = "354775971805"
@@ -1372,6 +1373,21 @@ class SnapshotTimeout(InfrastructureError):
     """A read-only snapshot did not produce an admitted receipt in time."""
 
 
+def call_every(function, items, *, workers=5):
+    """`function` of every item, in parallel. `Executor.map` cancels the calls not
+    yet started when an earlier one raises, so a stop would miss hosts. This waits
+    for all of them, then raises the first error in item order with the others
+    as its notes."""
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(function, item) for item in items]
+    errors = [error for future in futures if (error := future.exception()) is not None]
+    if errors:
+        for other in errors[1:]:
+            errors[0].add_note("also failed: " + repr(other))
+        raise errors[0]
+    return [future.result() for future in futures]
+
+
 def read_only_snapshot(request):
     # Cache eviction and monitoring selection are mutations, even though they
     # are bundled into the snapshot action.
@@ -1469,12 +1485,13 @@ def owner_durability_receipt(launch):
         raise SafetyError("owner durability receipt differs from its launch") from exc
 
 
-def confirm_owner_durability(proof, tier, index, nonce):
+def confirm_owner_durability(proof, index, nonce):
     receipt = proof.get("durability_receipt")
     durability = receipt.get("durability") if isinstance(receipt, dict) else None
-    if (not isinstance(durability, dict) or durability.get("tier") != tier
+    if (not isinstance(durability, dict)
+            or set(durability) != {"max_pending_completions"}
             or receipt.get("partition") != index or receipt.get("launch_nonce") != nonce):
-        raise SafetyError(f"owner {index} did not confirm durability tier {tier} for its launch")
+        raise SafetyError(f"owner {index} did not confirm its durability receipt for launch")
     return receipt
 
 
@@ -1609,7 +1626,11 @@ def validate_config(config):
     if not isinstance(config, dict) or set(config) != required:
         raise SafetyError("runtime config requires its exact documented schema")
     if set(config.get("spec", {}).get("backends", ())) & cloud_campaign.PORTABLE_BACKENDS:
-        raise SafetyError("AWS EFA does not admit portable verbs or Valkey RDMA backends")
+        raise SafetyError("AWS does not admit portable Valkey RDMA backends")
+    try:
+        cloud_campaign.require_launchable(config.get("spec", {}).get("selection"))
+    except ValueError as error:
+        raise SafetyError(str(error)) from error
     fleet = cloud_layout.validate_fleet(config["fleet"])
     if fleet.get("qualification_only", False):
         raise SafetyError("cloud controller refuses nonphysical qualification fleets")
@@ -1709,14 +1730,9 @@ def verify_package(config):
 
 def environment(config):
     result = dict(os.environ)
-    for key in ("LD_PRELOAD", "LD_AUDIT", "FI_EFA_USE_DEVICE_RDMA"):
+    for key in ("LD_PRELOAD", "LD_AUDIT"):
         result.pop(key, None)
-    library_path = config["fdb_library_dir"]
-    if not platform_module(config):
-        # The sealed AWS package still links libfabric from the pinned installer.
-        # Its path is linkage provenance, not an EFA transport selection.
-        library_path += ":/opt/amazon/efa/lib"
-    result.update(LD_LIBRARY_PATH=library_path,
+    result.update(LD_LIBRARY_PATH=config["fdb_library_dir"],
                   FDB_CLIENT_LIB_DIR=config["fdb_library_dir"],
                   FDB_CLIENT_LIB_PATH=config["fdb_library_dir"])
     return result
@@ -1736,7 +1752,7 @@ def admit_fabrics(config, index, clients, root):
     host = config["fleet"]["coordinator"] if index == -1 else config["fleet"]["nodes"][index]
     receipt = {"complete": True, "run_id": config["prefix"], "instance_id": host["instance_id"],
                "source_sha256": config["source_sha256"], "binary_sha256": config["binary_sha256"],
-               "scope": "TCP control; no OFI provider probes required", "probes": {}}
+               "scope": "TCP control; no fabric provider probes", "probes": {}}
     dump(Path(root) / "fabric-admission.json", receipt)
     key = config["prefix"] + ("/results/fabric-admission.json" if index == -1
                               else f"/results/cells/startup/storage/{index}/fabric-admission.json")
@@ -2663,12 +2679,9 @@ def planned_write_batches_per_partition(job):
 
 def owner_control_settings(job):
     """Keep owner preparation and its receipt on the same control transport."""
-    backend = cloud_campaign.owner_control_backend(job)
-    transport = cloud_campaign.CONTROL_TRANSPORTS[backend]
     return {"owner_polling": job.get("owner_polling", "adaptive"),
-            "owner_control_backend": backend, "owner_transport": copy.deepcopy(transport),
-            "owner_transport_security_label":
-                "trusted_network_no_tls" if is_trusted(transport) else "mutual_tls"}
+            "owner_transport": copy.deepcopy(cloud_campaign.CONTROL_TRANSPORT),
+            "owner_transport_security_label": "mutual_tls"}
 
 
 def admitted_live_campaign(config, case):
@@ -2737,7 +2750,7 @@ def live_host_identity(host_nqn):
     return list(identity.bytes)
 
 
-def admit_prepared_live_client(live_client, prep, tier):
+def admit_prepared_live_client(live_client, prep):
     if not isinstance(live_client, dict):
         raise SafetyError("prepared live client is missing")
     host_nqn = live_client.get("host_nqn")
@@ -2756,15 +2769,11 @@ def admit_prepared_live_client(live_client, prep, tier):
                             "host_id": live_host_identity(identity.get("host_nqn"))}:
                 raise SafetyError("live owner UUID differs from its NQN")
         expected["owner_identities"] = identities
-    expected.update(host_nqn=host_nqn, host_id=host_id, leased_durability=tier,
-                    inline_reads=prep["inline_reads"], queue_geometry=prep["queue_geometry"])
+    expected.update(host_nqn=host_nqn, host_id=host_id,
+                    queue_geometry=prep["queue_geometry"])
     if "export_mode" in prep:
         expected["export_mode"] = "per_owner"
-    for key, default in (("lease_ahead", True), ("polled_writes", False), ("leased_write_window", None)):
-        if key in live_client or key in prep:
-            expected[key] = prep.get(key, default)
-    for key, default in (("leased_sync", "group_flush"),
-                         ("leased_flush_min_frame_bytes", 65536)):
+    for key, default in (("polled_writes", False), ("leased_write_window", None)):
         if key in live_client or key in prep:
             expected[key] = prep.get(key, default)
     if "write_mode" in prep:  # Only an admitted archive binary requests this key.
@@ -2793,13 +2802,14 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
             # directory keeps at most 1024 batches resident whatever the bound,
             # so the clamp changes admission only, not retained history.
             "max_batches_per_partition": min(MAX_ADMITTED_BATCHES, max(16384, storage_batches)),
-            "max_admitted_batches": MAX_ADMITTED_BATCHES,
             "coordinator_cache_bytes": job["coordinator_cache_bytes"],
             "owner_wal_member_read": "async",
             "polling": polling, "owner_wal_geometry": job.get("owner_wal_geometry", "research"),
             # PM QoS zero-latency request (L2): coordinator remote.yaml and every
             # owner launch file carry the same planned flag.
             "cpu_dma_latency": job.get("cpu_dma_latency", False)}
+    if binary_seal is not None:
+        prep["max_admitted_batches"] = MAX_ADMITTED_BATCHES  # required by archive binaries
     if "owner_wal_file_bytes" in job:
         prep["owner_wal_file_bytes"] = job["owner_wal_file_bytes"]
     limits = job.get("batch_limits")
@@ -2816,24 +2826,6 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
                   "max_encoded_bytes": max(3 * 1024**2, encoded + 4096)}
     if limits is not None:
         prep["batch_limits"] = copy.deepcopy(limits)
-    prep["durability_tier"] = cloud_campaign.durability_tier(job)
-    # The frame layout travels in the prepared document too. Only the pack arm
-    # writes a key: absent is the block layout, and a prepare binary predating
-    # the key still parses a default input.
-    packing = job.get("frame_packing", "off")
-    if packing not in ("off", "pack"):
-        raise ValueError("frame_packing must be off or pack")
-    if packing != "off":
-        prep["frame_packing"] = packing
-    # Coordinator recovery contract travels in the prepared document, so the
-    # engine opens exactly the arm the plan names. Only an opt-in arm writes a
-    # key: absent is the native default, and an archive prepare binary
-    # predating the key must still parse a native prepare input.
-    recovery = cloud_campaign.recovery_contract(job) or cloud_campaign.DEFAULT_RECOVERY
-    if binary_seal is not None and recovery != cloud_campaign.DEFAULT_RECOVERY:
-        raise SafetyError("a sealed archive binary cannot carry a non-default recovery arm")
-    if recovery != cloud_campaign.DEFAULT_RECOVERY:
-        prep["recovery"] = recovery
     if job.get("case_kind") == "mainnet_replay":
         prep.update(replay_node_db_id=0,
                     batch_limits={"max_operations": 519, "max_encoded_bytes": 500000})
@@ -2843,16 +2835,11 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
     if job.get("nvmeof_route") == "live":
         live_transport = {"tidehunter_nvme_tcp": "tcp", "tidehunter_nvme_rdma": "rdma"}.get(job["backend"])
         prep["live_nvmeof"] = live_nvme_preparation(config, case, live_transport)
-        prep["live_nvmeof"].update(inline_reads=job.get("live_inline_reads", True),
-                                   lease_ahead=job.get("live_lease_ahead", True),
-                                   polled_writes=job.get("live_polled_writes", False),
+        prep["live_nvmeof"].update(polled_writes=job.get("live_polled_writes", False),
                                    leased_write_window=job.get("live_leased_write_window"),
                                    queue_geometry={"io_queues": job.get("live_io_queues", 4),
                                                    "queue_size": job.get("live_io_queue_size", 128),
                                                    "poll_queues": job.get("live_poll_queues", 0)})
-        for key in ("leased_sync", "leased_flush_min_frame_bytes"):
-            if "live_" + key in job:
-                prep["live_nvmeof"][key] = job["live_" + key]
         if binary_seal is not None:
             owner_memory = (owner_process_budget(config, job, 0)[1] if job.get("owner_topology")
                             else config["fleet"]["server_memory_mib"])
@@ -2866,17 +2853,6 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
             prep["max_index_bytes"] = 512 * 1024**2  # required by Exact-era archive binaries
             prep["live_nvmeof"] = archive_live_preparation(prep["live_nvmeof"])
             prep["live_nvmeof"].update(write_mode="leased", export_mode="per_owner")
-    if "live_pin_read_lanes" in job:
-        prep["pin_read_lanes"] = job["live_pin_read_lanes"]
-    if "read_lanes" in job:
-        prep["read_lanes"] = job["read_lanes"]
-    if job.get("perf_family") and prep.get("read_lanes") is None:
-        # A perf cell runs on the reviewed six-host layout. Name its automatic
-        # count in the prepared document so the engine validates the same
-        # count on any host; the RunConfig keeps the arm automatic.
-        prep["read_lanes"] = cloud_campaign.resolved_read_lanes(
-            None, cloud_campaign.PERF_COORDINATOR_VCPUS,
-            len(owner_hosts))
     if "coordinator_read_memory_allowance_bytes" in job:
         memory = job["coordinator_read_memory_allowance_bytes"]
         if (job.get("selection") in cloud_campaign.NVMEOF_PATH_SELECTIONS
@@ -2884,33 +2860,23 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
             raise SafetyError("coordinator_read_memory_allowance_bytes must be an integer in 512 MiB..16 GiB")
         prep["coordinator_read_memory_allowance_bytes"] = memory
     if prep.get("live_nvmeof") is not None and binary_seal is None:
-        # The engine charges every lane its full grant cache: lanes x owners x
-        # grants x rings x max_inflight_bytes, plus the cache and the pending
-        # window. Derive that budget from the coordinator host, never the
-        # preparing host. A declared value below it, or a charge above the host
-        # cap, fails the plan instead of over-committing.
-        live = prep["live_nvmeof"]
+        # The engine charges the bounded direct-read ring pool, one owner-wide
+        # grant table and one owner-wide live-pin set per owner, plus the cache
+        # and the pending window. Derive that budget from the prepared document,
+        # never the preparing host. A declared value below it, or a charge above
+        # the host cap, fails the plan instead of over-committing.
         fleet = config["fleet"]
-        # A fleet that names no client CPU count budgets the automatic worst
-        # case: half the CPUs that resolve to MAX_AUTO_READ_LANES, per owner.
-        cpus = fleet.get("client_cpus")
-        if job.get("perf_family"):
-            # The perf campaign's coordinator is the reviewed machine.
-            cpus = cloud_campaign.PERF_COORDINATOR_VCPUS
-        elif type(cpus) is not int or cpus < 1:
-            cpus = cloud_campaign.MAX_AUTO_READ_LANES * 2
         derived = cloud_campaign.coordinator_read_allowance_bytes(
-            owners=len(owner_hosts), read_lanes=prep.get("read_lanes"),
-            coordinator_cpus=cpus,
-            requests=live.get("max_inflight_requests",
-                              cloud_campaign.DEFAULT_LIVE_MAX_INFLIGHT_REQUESTS),
-            poll_queues=(live.get("queue_geometry") or {}).get("poll_queues", 0),
+            owners=len(owner_hosts),
+            max_pending_reads=prep.get("max_pending_reads", 256),
+            read_grants_per_owner=prep.get("read_grants_per_owner", 32),
+            pending_read_bytes=prep.get("max_pending_read_bytes", 64 * 1024**2),
             cache_bytes=prep["coordinator_cache_bytes"])
         declared = prep.get("coordinator_read_memory_allowance_bytes")
         if declared is not None and declared < derived:
             raise SafetyError(
-                f"coordinator_read_memory_allowance_bytes {declared} is below the lane "
-                f"charge {derived}")
+                f"coordinator_read_memory_allowance_bytes {declared} is below the read "
+                f"memory charge {derived}")
         allowance = derived if declared is None else declared
         memory_mib = fleet.get("client_memory_mib")
         if type(memory_mib) is int and memory_mib > 0:
@@ -2967,14 +2933,8 @@ def load_owner_launch(job, launch_path):
     return launch
 
 
-def validate_launch(config, launch, case, index, polling=None, planning_job=None):
-    """Validate one prepared owner launch against its case and its planning job.
-
-    The planning job is the job that the controller prepared the launch from.
-    A cloud case passes the reviewed matrix job. A local functional case passes
-    its own job, which can select a control transport that differs from the
-    reviewed case whose topology it reuses.
-    """
+def validate_launch(config, launch, case, index, polling=None):
+    """Validate one prepared owner launch against its case."""
     root = Path(config["fleet"]["data_root"]) / "cells" / case
     node = root / f"node-{index}"
     if polling is not None and launch.get("limits", {}).get("polling") != polling:
@@ -2989,9 +2949,6 @@ def validate_launch(config, launch, case, index, polling=None, planning_job=None
         raise SafetyError("typed database root escapes exact case/node")
     guarded(node / "storage", root)
     job = case_owner_job(config, case)
-    if planning_job is not None and planning_job.get("case_id") != case:
-        raise SafetyError("planning job names a different case")
-    planned = job if planning_job is None else planning_job
     actual_prewrite = owner.get("wal_prewrite")
     if type(actual_prewrite) is not bool:
         raise SafetyError("owner launch must carry an explicit boolean wal_prewrite")
@@ -3025,23 +2982,14 @@ def validate_launch(config, launch, case, index, polling=None, planning_job=None
         transport = validate_transport(tls.get("transport"))
     except ValueError as error:
         raise SafetyError("invalid typed transport") from error
-    expected_transport = (owner_control_settings(planned)["owner_transport"]
-                          if planned.get("backend") in cloud_campaign.NVME_BACKENDS else None)
-    if expected_transport is not None and protocol_key(transport) != protocol_key(expected_transport):
+    if transport != cloud_campaign.CONTROL_TRANSPORT:
         raise SafetyError("typed transport differs from the planned leased owner control protocol")
-    if protocol_key(transport) not in {
-            protocol_key(value) for value in cloud_campaign.CONTROL_TRANSPORTS.values()}:
-        raise SafetyError("typed transport is not admitted for leased owner control")
-    if is_trusted(transport):
-        if any(tls.get(field) != "" for field in ("ca", "cert", "key")):
-            raise SafetyError("trusted native transport must have empty TLS paths")
-    else:
-        expected_tls = {"ca": "ca.der", "cert": f"tidehunter-node-{index}.der",
-                        "key": f"tidehunter-node-{index}.pk8"}
-        for field, name in expected_tls.items():
-            if tls.get(field) != str(node / "tls" / name):
-                raise SafetyError("node capsule may contain only CA certificate and its own leaf identity")
-            guarded(tls[field], node)
+    expected_tls = {"ca": "ca.der", "cert": f"tidehunter-node-{index}.der",
+                    "key": f"tidehunter-node-{index}.pk8"}
+    for field, name in expected_tls.items():
+        if tls.get(field) != str(node / "tls" / name):
+            raise SafetyError("node capsule may contain only CA certificate and its own leaf identity")
+        guarded(tls[field], node)
 
 
 def bounded_capture(argv, *, max_bytes, timeout):
@@ -4407,6 +4355,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
                        for path in sorted(Path("/sys/block").glob("nvme*/device/model"))}
         infiniband = Path("/sys/class/infiniband")
         irdma_version = Path("/sys/module/irdma/version")
+        multipath = Path("/sys/module/nvme_core/parameters/multipath")
         record = {"kernel": command(["uname", "-r"], timeout=10).strip(),
                   "cmdline": Path("/proc/cmdline").read_text().strip(),
                   "os_pretty_name": pretty_name,
@@ -4415,6 +4364,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
                   "cpus": int(command(["nproc"], timeout=10).strip()),
                   "cpu_model": cpu_model,
                   "nvme_models": nvme_models,
+                  "nvme_core_multipath": multipath.read_text().strip() if multipath.is_file() else None,
                   "infiniband": sorted(path.name for path in infiniband.iterdir())
                                  if infiniband.is_dir() else [],
                   "irdma_version": irdma_version.read_text().strip() if irdma_version.is_file() else None,
@@ -4501,6 +4451,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 break
         if rss_anon is None:
             raise SafetyError("owner process status has no RssAnon: " + str(pid))
+        cpu_usage = str(status.get("CPUUsageNSec"))
         meminfo = {}
         for line in Path("/proc/meminfo").read_text().splitlines():
             name, _, rest = line.partition(":")
@@ -4538,7 +4489,9 @@ def guest_operation(config, request, clients, *, local_mode=None):
             dmesg_text = command(["dmesg"], timeout=10)
         except Exception:
             dmesg_text = ""
-        return {"case_id": case_id, "host_index": index, "unit": unit, "pid": pid,
+        return {"cpu_usage_nsec": int(cpu_usage) if cpu_usage.isdigit() else None,
+                "fabric": fabric_counters.sample(),
+                "case_id": case_id, "host_index": index, "unit": unit, "pid": pid,
                 "rss_anon_bytes": rss_anon,
                 "memory_peak_bytes": int(status.get("MemoryPeak") or 0),
                 "meminfo": meminfo,
@@ -4628,10 +4581,10 @@ def guest_operation(config, request, clients, *, local_mode=None):
         target = json.loads(command([sys.executable, "-B", script, "observe", "--state",
                                      capsule_root / "live-spdk-daemon"], timeout=30))
         return {"case_id": case, "index": index, "target": target}
-    if action in ("tide_evidence", "tide_provider_facts", "live_case_snapshot"):
+    if action in ("tide_evidence", "live_case_snapshot"):
         if not isinstance(case, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", case):
             raise SafetyError("unsafe evidence case identity")
-        if action in ("tide_evidence", "tide_provider_facts") and index < 0:
+        if action == "tide_evidence" and index < 0:
             raise SafetyError("owner evidence requires a storage index")
         launch = None
         if index >= 0:
@@ -4639,22 +4592,6 @@ def guest_operation(config, request, clients, *, local_mode=None):
             launch_path = guarded(capsule_root / "launch.yaml", capsule_root, must_exist=True)
             launch = yaml.safe_load(launch_path.read_text())
             validate_launch(config, launch, case, index)
-        if action == "tide_provider_facts":
-            name = unit_name(config, case, "storage-" + str(index))
-            capture = bounded_capture(
-                ["journalctl", "--no-pager", "--unit", name, "--output=cat",
-                 "--grep=TIDEHUNTER_FABRIC_PROVIDER_FACTS "],
-                max_bytes=1048576, timeout=15)
-            facts = []
-            if capture["available"]:
-                for line in capture["text"].splitlines():
-                    prefix = "TIDEHUNTER_FABRIC_PROVIDER_FACTS "
-                    if line.startswith(prefix):
-                        facts.append(json.loads(line[len(prefix):]))
-            return {"case_id": case, "index": index, "unit_name": name,
-                    "available": capture["available"] and not capture["truncated"],
-                    "truncated": capture["truncated"], "records": facts,
-                    "scope": "exact owner session journal through collection; may include earlier shared-owner cases"}
         if action == "live_case_snapshot":
             if not admitted_live_campaign(config, case):
                 raise SafetyError("live boundary observation requires live campaign")
@@ -5279,8 +5216,9 @@ class Controller:
         # A retry gets a fresh operation key only for a genuinely read-only
         # snapshot. The measurement gate remains closed until all hosts return.
         cancelled = threading.Event()
+        read_only = read_only_snapshot(request)
         def capture(index):
-            if index == -1 or not read_only_snapshot(request) or timeout < 4:
+            if index == -1 or not read_only or timeout < 4:
                 return self.request(index, request, case=case, timeout=timeout, export=export)
             end = min(self.end if export else self.work_end, self.clock() + timeout)
             first = min(60, max(1, timeout - 10))
@@ -5308,8 +5246,10 @@ class Controller:
             for future in futures:
                 if future in done and future.exception() is not None:
                     cancelled.set()
-                    for pending in futures:
-                        pending.cancel()
+                    # A mutation, above all a stop, must reach every host.
+                    if read_only:
+                        for pending in futures:
+                            pending.cancel()
                     raise future.exception()
             return [future.result() for future in futures] + [
                 {"inactive": True} for _ in range(active_count, host_count)]
@@ -5317,8 +5257,8 @@ class Controller:
             # A read-only snapshot may still be finishing on another host, but
             # it cannot release the case gate or mutate the measured state.
             # Mutations must settle before cleanup can safely begin.
-            pool.shutdown(wait=not (cancelled.is_set() and read_only_snapshot(request)),
-                          cancel_futures=cancelled.is_set())
+            pool.shutdown(wait=not (cancelled.is_set() and read_only),
+                          cancel_futures=cancelled.is_set() and read_only)
 
     def bootstrap(self):
         self.root.mkdir(parents=True, exist_ok=False)
@@ -5675,13 +5615,10 @@ class Controller:
         storage_batches = planned_write_batches_per_partition(
             dict(job, owner_count=job.get("owner_count", owner_count)))
         executable, binary_seal = resolve_case_binary(self.config, job)
-        tier = cloud_campaign.durability_tier(job)
         live_transport = {"tidehunter_nvme_tcp": "tcp", "tidehunter_nvme_rdma": "rdma"}.get(job["backend"])
         prep = external_prepare_input(self.config, job, guest_root,
                                       storage_batches=storage_batches, binary_seal=binary_seal)
         receipts, nonces = {}, {}
-        if platform_module(self.config):
-            prep = platform_module(self.config).prepare_transport(self.config, prep)
         dump(directory / "prepare-input.json", prep)
         prepared = directory / "prepared"
         command([str(executable), "--prepare-external-case", directory / "prepare-input.json", "--output", prepared],
@@ -5707,20 +5644,11 @@ class Controller:
         remote = json.loads((prepared / "remote.json").read_text())
         if (remote.get("storage", {}).get("fragment_bytes"), remote.get("storage", {}).get("wal_file_bytes")) != geometry:
             raise SafetyError("prepared coordinator WAL geometry differs from the planned case")
-        if remote.get("recovery", "native") != cloud_campaign.recovery_contract(job):
-            raise SafetyError("prepared coordinator recovery differs from the planned case")
-        if remote.get("frame_packing", "off") != job.get("frame_packing", "off"):
-            raise SafetyError("prepared coordinator frame packing differs from the planned case")
         if job.get("nvmeof_route") == "live":
-            host_nqn = admit_prepared_live_client(remote.get("live_nvme"), prep["live_nvmeof"], tier)
+            host_nqn = admit_prepared_live_client(remote.get("live_nvme"), prep["live_nvmeof"])
             owner_identities = remote["live_nvme"].get("owner_identities", {})
         elif remote.get("live_nvme") is not None:
             raise SafetyError("unexpected live client in non-live campaign case")
-        if "read_lanes" in job:
-            remote["read_lanes"] = job["read_lanes"]
-        if "live_pin_read_lanes" in job:
-            if remote.get("pin_read_lanes") != job["live_pin_read_lanes"]:
-                raise SafetyError("prepared coordinator read pinning differs from planned case")
         # The typed remote config references guest_root on the coordinator too.
         # Stage just its client identity there without rebasing engine serde.
         for field in ("ca", "cert", "key"):
@@ -5735,7 +5663,7 @@ class Controller:
         def start(index):
             launch_path = prepared / f"node-{index}" / "launch.yaml"
             launch = load_owner_launch(job, launch_path)
-            validate_launch(self.config, launch, case, index, polling, planning_job=job)
+            validate_launch(self.config, launch, case, index, polling)
             if job.get("nvmeof_route") == "live" and "host" in launch:
                 if (launch["host"].get("live_target_pool")
                         != live_target_pool_for_owner(self.config, case, index, live_transport)):
@@ -5780,7 +5708,7 @@ class Controller:
             dump(directory / "server-proofs" / f"start-{index}.json", proof)
             if proof.get("case_binary") != binary_seal:
                 raise SafetyError("owner reported a different executable seal")
-            receipts[index] = confirm_owner_durability(proof, tier, index, nonces[index])
+            receipts[index] = confirm_owner_durability(proof, index, nonces[index])
         with ThreadPoolExecutor(max_workers=5) as pool:
             futures = [pool.submit(start, index) for index in range(owner_count)]
             for future in futures:
@@ -5794,11 +5722,10 @@ class Controller:
                 "key_count": max(1048576, job["keys"]), "max_batches_per_partition": prep["max_batches_per_partition"],
                 "coordinator_read_cache_bytes": job["coordinator_cache_bytes"],
                 "external_remote_config": remote,
-                "durability_tier": tier,
                 # The prepared-case document a paper stress client reads carries
                 # the same control transport the owners were prepared with; the
                 # research path revalidates this row in make_run_config.
-                "transport": cloud_campaign.CONTROL_TRANSPORTS[cloud_campaign.owner_control_backend(job)],
+                "transport": cloud_campaign.CONTROL_TRANSPORT,
                 "external_owner_durability_receipts": receipt_paths}
         if job.get("value_cache_size"):
             options["value_cache_size"] = job["value_cache_size"]
@@ -5979,10 +5906,10 @@ class Controller:
             if result.get("complete") is not True:
                 raise InfrastructureError("owner lifecycle failed: " + json.dumps(result))
             return result
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            return list(pool.map(execute, sorted(self.active_tide[2]) if self.active_tide else range(len(self.config["fleet"]["nodes"]))))
+        return call_every(execute, sorted(self.active_tide[2]) if self.active_tide
+                          else range(len(self.config["fleet"]["nodes"])))
 
-    def refresh_owner_receipts(self, options, rows, tier):
+    def refresh_owner_receipts(self, options, rows):
         """After an owner restart, replace each receipt copy with the new process's own receipt.
 
         A fresh receipt names the same owner and launch but a later start by a different process
@@ -5996,7 +5923,9 @@ class Controller:
             previous = json.loads(Path(path).read_text())
             receipt = row.get("durability_receipt")
             if (not cloud_campaign.owner_receipt_is_fresh(previous, receipt)
-                    or receipt["durability"]["tier"] != tier or receipt["partition"] != index):
+                    or not isinstance(receipt.get("durability"), dict)
+                    or set(receipt["durability"]) != {"max_pending_completions"}
+                    or receipt["partition"] != index):
                 raise SafetyError(f"owner {index} did not publish a fresh receipt after restart")
             fresh.append((path, receipt))
         for path, receipt in fresh:
@@ -6042,20 +5971,13 @@ class Controller:
     def prepared_tide_options(self, job, directory, spans=None):
         def shared_identity(candidate):
             source = candidate["sealed_dataset"]["source_id"]
-            focused_hybrid = (candidate.get("case_kind") is not None
-                              and candidate["backend"] in cloud_campaign.NVME_BACKENDS
-                              and candidate.get("nvmeof_route") == "sealed_read")
-            transport = ("tidehunter_verbs_native" if focused_hybrid else
-                         "tcp" if candidate["backend"] == "tidehunter_tcp"
+            transport = ("tcp" if candidate["backend"] == "tidehunter_tcp"
                          or candidate["backend"] in cloud_campaign.NVME_BACKENDS
                          else candidate["backend"])
-            recovery = (cloud_campaign.recovery_contract(candidate)
-                        or cloud_campaign.DEFAULT_RECOVERY)
-            return (source, transport, cloud_campaign.durability_tier(candidate),
-                    recovery, candidate.get("owner_polling", "adaptive"))
+            return (source, transport, candidate.get("owner_polling", "adaptive"))
 
         identity = shared_identity(job)
-        transport, polling = identity[1], identity[4]
+        transport, polling = identity[1], identity[2]
         if polling not in ("adaptive", "busy"):
             raise ValueError("owner_polling must be adaptive or busy")
         if self.shared_tide is not None and self.shared_tide["identity"] != identity:
@@ -6064,12 +5986,7 @@ class Controller:
             self.stop_tide()
             self.shared_tide = None
         if self.shared_tide is None:
-            name = "-".join(identity[:3])
-            # Only an opt-in arm changes the directory name; a default dataset
-            # keeps the name an earlier campaign produced.
-            recovery = identity[3]
-            if recovery != cloud_campaign.DEFAULT_RECOVERY:
-                name += "-rec-" + recovery
+            name = "-".join((identity[0], transport, "native"))
             if job.get("selection") == "fabric_ab_compact":
                 name += "-" + polling + "-" + job["case_id"]
             block = guarded(self.root / "datasets" / name, self.root)
@@ -6080,18 +5997,11 @@ class Controller:
                 and shared_identity(candidate) == identity
                 and candidate["case_id"] != job["case_id"]
             ]
-            # Match RemoteDatabaseConfig::MAX_AUTO_READ_LANES. Missing/None
-            # stays automatic on each reader, but owners reserve for its cap.
-            read_lanes = max(cloud_campaign.MAX_AUTO_READ_LANES
-                             if candidate.get("read_lanes") is None
-                             else candidate["read_lanes"] for candidate in group)
             dump(block / "preparation-sizing.json", {
-                "read_lanes": read_lanes,
                 "job_ids": [candidate["case_id"] for candidate in group],
             })
-            preparation_job = dict(job, read_lanes=read_lanes)
             options = record_phase_span(
-                spans, "backend_deploy", self.prepare_tide, preparation_job, block)
+                spans, "backend_deploy", self.prepare_tide, job, block)
             prep_config = cloud_campaign.make_run_config(job, block, options, self.config["source_revision"],
                                                         min(600, int(self.remaining())))
             if job.get("case_kind") == "hybrid_put":
@@ -6138,20 +6048,14 @@ class Controller:
                 restarted = self.owner_batch("nvme_owner_restart", case, timeout=120,
                                              runtime_seconds=int(self.remaining()))
                 dump(block / "owner-restarted.json", restarted)
-                self.refresh_owner_receipts(options, restarted, cloud_campaign.durability_tier(job))
+                self.refresh_owner_receipts(options, restarted)
                 self.tide_cleanup_forbidden = False
             self.shared_tide = {"identity": identity, "job": job, "block": block,
                                 "options": options, "prepared": prepared, "ready": ready, "mirror_roots": mirrors}
         options = copy.deepcopy(self.shared_tide["options"])
         options["evidence"] = str(directory / "read-evidence")
-        if "read_lanes" in job:
-            options["external_remote_config"]["read_lanes"] = job["read_lanes"]
-        else:
-            options["external_remote_config"].pop("read_lanes", None)
-        if "live_pin_read_lanes" in job:
-            options["external_remote_config"]["pin_read_lanes"] = job["live_pin_read_lanes"]
-        else:
-            options["external_remote_config"].pop("pin_read_lanes", None)
+        options["external_remote_config"].pop("read_lanes", None)
+        options["external_remote_config"].pop("pin_read_lanes", None)
         return options
 
     def connect_nvme(self, job, directory):
@@ -6317,8 +6221,7 @@ class Controller:
             if action == "start" and result.get("complete") is not True and result.get("cleanup_complete") is True:
                 host["trace_already_stopped"] = result
             return result
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            return list(pool.map(capture, active["hosts"]))
+        return call_every(capture, active["hosts"])
 
     def disconnect_nvme(self, *, drained):
         active = self.active_nvme
@@ -6429,29 +6332,6 @@ class Controller:
         except Exception as exc:
             receipt["failure_coordinator_evidence"] = {
                 "available": False, "reason": type(exc).__name__ + ": " + str(exc)[:300]}
-
-    def provider_facts(self, directory):
-        """Capture bounded provider facts from the exact owned sessions."""
-        if not self.active_tide:
-            return None
-        owner_job, _, indices = self.active_tide
-        owner_case = owner_job["case_id"]
-        deadline = self.cleanup_deadline()
-        def capture(index):
-            try:
-                row = self.request(index, {"action": "tide_provider_facts", "case_id": owner_case},
-                                   case=owner_case, timeout=self.cleanup_timeout(deadline, 35), export=True)
-                if not isinstance(row, dict) or row.get("case_id") != owner_case or row.get("index") != index:
-                    raise ValueError("provider facts owner identity differs")
-                return row
-            except Exception as exc:
-                return {"case_id": owner_case, "index": index, "available": False,
-                        "reason": (type(exc).__name__ + ": " + str(exc))[:300]}
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            rows = list(pool.map(capture, sorted(set(indices))))
-        path = directory / "owner-provider-facts.json"
-        dump(path, {"owners": rows})
-        return {"path": path.name, "sha256": digest(path)}
 
     def live_boundaries(self, case, boundary, directory, expected, *, export=False):
         """Every host has an independent best-effort frame and receipt."""
@@ -7969,7 +7849,7 @@ class Controller:
                         + "; ".join(window_qualification["reasons"])]))
             if q0_ab and manifest["status"] == "completed":
                 overhead = q0_campaign.qualify_overhead(
-                    read_interval, phase_windows.get("measurement"), job["durability_tier"])
+                    read_interval, phase_windows.get("measurement"))
                 receipt["q0_overhead"] = overhead
                 if overhead.get("available") is False:
                     qualification_error = "; ".join(filter(None, [
@@ -8166,11 +8046,6 @@ class Controller:
                         receipt["valkey_diagnostics"] = diagnostics
                 except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                     receipt["partial_valkey_diagnostics_error"] = type(exc).__name__ + ": " + str(exc)
-            if self.active_tide:
-                try:
-                    receipt["owner_provider_facts"] = self.provider_facts(directory)
-                except (OSError, ValueError, RuntimeError) as exc:
-                    receipt["owner_provider_facts"] = {"available": False, "reason": str(exc)[:300]}
             # Publish the terminal snapshot while exact-owned cgroups still
             # exist. The scrape barrier and CSV reduction are outside API timers.
             if "case_kind" in job:
@@ -8969,15 +8844,6 @@ def verify_counter_evidence(job, evidence, owner_count=None):
         actual = evidence.get("effective_configuration", {}).get("coordinator", {}).get("read_memory_allowance_bytes")
         if actual != job["coordinator_read_memory_allowance_bytes"]:
             raise SafetyError("actual coordinator read allowance differs from declared cohort")
-    if job.get("perf_family"):
-        # A perf arm states its lane count in the plan, automatic or fixed. The
-        # engine resolves the automatic arm on the coordinator, so its recorded
-        # count is the only proof that the plan and the run agree.
-        planned = cloud_campaign.perf_planned_knobs(job)["read_lanes_resolved"]
-        actual = (evidence.get("effective_configuration", {})
-                  .get("client", {}).get("read_lanes"))
-        if type(actual) is not int or actual != planned:
-            raise SafetyError("actual client read lanes differ from the planned lane count")
     # Frozen job metadata may still describe the retired owner read settings.
     # Only archived evidence carries that population.
     if "owner_read_configuration" in evidence or job.get("selection") == cloud_campaign.Q0_SELECTION:

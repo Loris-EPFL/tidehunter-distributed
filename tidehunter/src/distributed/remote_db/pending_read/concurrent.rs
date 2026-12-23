@@ -13,8 +13,10 @@
 use super::*;
 
 impl ConcurrentRemoteDatabase {
-    /// Arm the finite read-profile sample. Called once before serving.
+    /// Arm the finite read-profile sample and the lock evidence; zero disarms
+    /// both.
     pub fn set_read_profile_limit(&self, limit: u64) {
+        crate::lock_metrics::arm(crate::lock_metrics::EvidenceSource::ReadProfile, limit != 0);
         self.reads
             .state
             .diagnostics
@@ -25,6 +27,11 @@ impl ConcurrentRemoteDatabase {
             .diagnostics
             .remaining
             .store(limit, Ordering::Relaxed);
+        self.reads
+            .state
+            .diagnostics
+            .completed
+            .store(0, Ordering::Relaxed);
         self.reads.state.trace.arm(limit);
     }
 

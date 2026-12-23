@@ -6,15 +6,8 @@
 //! HERD §4.1.1: advance ready pipeline work without waiting for another arrival.
 //! Page-cache reads and bounded output progress in the same sweep;
 //! cold io_uring/worker execution stays off the network owner.
-//! Provider contract: fabric endpoints request `FI_PROGRESS_MANUAL` data
-//! progress (`tidehunter_fabric` hints), so this owner drives CQ progress;
-//! it does not require a TCP syscall per CQ poll.
 //! Adaptive TCP parks only a drained owner on socket readability, never on a
-//! periodic sleep. An adaptive fabric owner with no RPC pending parks on the
-//! provider CQ wait object when the endpoint has one (software RxM, or `verbs`
-//! through a wait fd, see `tidehunter_fabric::Endpoint::open_idle_parking`) and
-//! otherwise keeps bounded manual progress; busy polling continues while any
-//! request is outstanding.
+//! periodic sleep.
 //! Completion and reply submission stay inline; cold I/O stays asynchronous.
 //! Sync durability and inventory try-locks for admission and response epoch
 //! validation remain. Read admission uses atomics, per-session buffer pools,
@@ -23,7 +16,7 @@
 //! ReFlex source: papers/parsed/ReFlex-2017.md, §§3.1 and 4.1.
 use super::*;
 use std::collections::{HashMap, VecDeque};
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::sync::mpsc;
 
 mod host_session;
@@ -47,7 +40,7 @@ pub(crate) use host_session::HostClient;
 pub(super) use host_session::serve_host_session;
 pub(super) use reply::Envelope;
 use reply::{
-    flush_responses, pop_retired, queue_response, request_kind_code, request_kind_name,
+    flush_responses, queue_response, request_charge, request_kind_code, request_kind_name,
     retire_responses,
 };
 use wait::IdleWait;
@@ -56,6 +49,8 @@ pub(super) const TLS_BUFFER_BYTES: usize = 256 * 1024;
 pub(super) const SESSION_REQUESTS: usize = 32;
 pub(super) const SESSION_BYTES: usize = 256 * 1024 * 1024;
 const PROGRESS_BYTES: usize = 64 * 1024;
+/// Largest output buffer a session keeps for its next reply.
+const SPARE_OUTPUT_BYTES: usize = 1024 * 1024;
 /// Adoptions this owner session holds in its own lane, waiting behind a control
 /// request. One writer session issues one adoption at a time (its reply owns
 /// the control slot) and can retry one refused round, so four is a bound, not a
@@ -66,74 +61,18 @@ const PROGRESS_BYTES: usize = 64 * 1024;
 /// policy: wait (stop reading input this sweep).
 const ADOPTION_LANE_DEPTH: usize = 4;
 
-/// A live fabric control socket is checked at least once per millisecond of
-/// active progress, plus one bounded sweep/scheduler delay. An idle established
-/// session has no silent-partition detection deadline; pending work and partial
-/// frames remain bounded by their operation and I/O deadlines.
-const CONTROL_PEER_CHECK_INTERVAL: Duration = Duration::from_millis(1);
-
-/// Bounded wait permission for a software fabric provider CQ wait. Socket
-/// readiness and shutdown use the session wake descriptors, not this timer.
-const IDLE_SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_millis(10);
-
-struct ControlPeerHealth {
-    next_check: Instant,
-}
-impl ControlPeerHealth {
-    fn check(&mut self, socket: &TcpStream, now: Instant, force: bool) -> io::Result<bool> {
-        if !force && now < self.next_check {
-            return Ok(false);
-        }
-        match socket.peek(&mut [0]) {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error),
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "fabric control peer closed",
-                ));
-            }
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unexpected fabric control data",
-                ));
-            }
-        }
-        self.next_check = now + CONTROL_PEER_CHECK_INTERVAL;
-        Ok(true)
-    }
-}
-
-/// Scheduling policy affects only this bounded network-owner sweep, not locks
-/// in the storage engine, TLS, provider or OS.
-#[derive(Default)]
-pub(super) struct ActivePoll {
-    spins: u8,
-}
-impl ActivePoll {
-    /// Returns (scheduler yield, spin hint) for opt-in diagnostics.
-    pub(super) fn pause(
-        &mut self,
-        policy: PollingPolicy,
-        fabric: bool,
-        progressed: bool,
-    ) -> (bool, bool) {
-        if progressed {
-            self.spins = 0;
-            (false, false)
-        } else if policy == PollingPolicy::Busy {
-            std::hint::spin_loop();
-            (false, true)
-        } else if fabric && self.spins < 64 {
-            self.spins += 1;
-            std::hint::spin_loop();
-            (false, true)
-        } else {
-            self.spins = 0;
-            thread::yield_now();
-            (true, false)
-        }
+/// Pause between two sweeps of one network owner. Scheduling policy affects only
+/// this sweep, not locks in the storage engine, TLS or OS. Returns (scheduler
+/// yield, spin hint) for opt-in diagnostics.
+pub(super) fn poll_pause(policy: PollingPolicy, progressed: bool) -> (bool, bool) {
+    if progressed {
+        (false, false)
+    } else if policy == PollingPolicy::Busy {
+        std::hint::spin_loop();
+        (false, true)
+    } else {
+        thread::yield_now();
+        (true, false)
     }
 }
 
@@ -143,9 +82,8 @@ struct Output {
     offset: usize,
     len: usize,
     retained_bytes: usize,
-    fence: Option<u64>,
-    /// Opt-in phase clock: offset zero = queued, no fence = submitting,
-    /// fence present = awaiting local retirement. Reset never changes ownership.
+    /// Opt-in phase clock: offset zero = queued, else submitting. Reset never
+    /// changes ownership.
     stage_started: Option<Instant>,
 }
 
@@ -176,14 +114,12 @@ impl OutputBudget {
     }
 }
 
-/// Framing and optional TLS state have one mutable owner. Endpoint's fixed
-/// slots own DMA-visible copies; request/result vectors never are DMA targets.
+/// Framing and optional TLS state have one mutable owner.
 pub(super) struct Session {
     conn: Option<rustls::Connection>,
     pub(super) sock: DeadlineIo,
+    /// The front frame is the one being written.
     output: VecDeque<Output>,
-    /// Prefix already accepted by transport, still charged until fence retirement.
-    submitted: usize,
     output_budget: OutputBudget,
     closed: bool,
     stats: TransportProgressStats,
@@ -198,11 +134,6 @@ pub(super) struct Session {
     input_started: Option<Instant>,
     plaintext_pending: usize,
     peer_closed: bool,
-    control_peer: ControlPeerHealth,
-    /// Server sessions publish their send-path counters to the owner-wide
-    /// aggregate; client sessions have none.
-    #[cfg(feature = "experimental-fabric")]
-    owner_transport: Option<super::owner_transport::OwnerTransportSink>,
 }
 impl Session {
     /// One owner for every constructor so the transports cannot drift apart.
@@ -216,7 +147,6 @@ impl Session {
             conn,
             sock,
             output: VecDeque::new(),
-            submitted: 0,
             output_budget: OutputBudget {
                 plaintext: PROGRESS_BYTES,
                 tls_writes: OUTPUT_TLS_WRITE_BUDGET,
@@ -236,11 +166,6 @@ impl Session {
             plaintext_pending,
             peer_closed,
             spare_output: Vec::new(),
-            control_peer: ControlPeerHealth {
-                next_check: Instant::now(),
-            },
-            #[cfg(feature = "experimental-fabric")]
-            owner_transport: None,
         }
     }
     pub(super) fn new(mut conn: rustls::Connection, sock: DeadlineIo) -> Result<Self, TcpError> {
@@ -253,29 +178,32 @@ impl Session {
             tls_state.peer_has_closed(),
         ))
     }
-    #[cfg(feature = "experimental-fabric")]
-    pub(super) fn new_native(sock: DeadlineIo) -> Result<Self, TcpError> {
-        if sock.fabric.is_none() {
-            return Err(TcpError::new("native session requires a fabric endpoint"));
-        }
-        sock.socket.set_nonblocking(true)?;
-        Ok(Self::from_parts(None, sock, 0, false))
-    }
-    /// Trusted-network TCP: frames cross the socket with no TLS, exactly as the
-    /// trusted OFI session carries them with no TLS over the fabric.
+    /// Trusted-network TCP: frames cross the socket with no TLS.
     pub(super) fn new_plain(sock: DeadlineIo) -> Result<Self, TcpError> {
-        #[cfg(feature = "experimental-fabric")]
-        if sock.fabric.is_some() {
-            return Err(TcpError::new(
-                "plain TCP session cannot own a fabric endpoint",
-            ));
-        }
         sock.socket.set_nonblocking(true)?;
         Ok(Self::from_parts(None, sock, 0, false))
     }
     fn queue<T: Serialize>(&mut self, id: u64, body: &T, limit: usize) -> Result<(), TcpError> {
+        // A frame refused by its size counts as a failed encode too.
         let began = self.time_work.then(Instant::now);
-        let queued = self.queue_inner(id, body, limit);
+        let queued = self
+            .queue_size(id, body, limit)
+            .and_then(|size| self.queue_inner(id, body, limit, size));
+        self.stats.frame_encode.record(began, &queued);
+        queued.map(|_| ())
+    }
+
+    /// Queues one frame of `size` bytes, which [`Self::queue_size`] returned
+    /// for the same `id`, `body` and `limit`.
+    fn queue_sized<T: Serialize>(
+        &mut self,
+        id: u64,
+        body: &T,
+        limit: usize,
+        size: usize,
+    ) -> Result<(), TcpError> {
+        let began = self.time_work.then(Instant::now);
+        let queued = self.queue_inner(id, body, limit, size);
         self.stats.frame_encode.record(began, &queued);
         queued.map(|_| ())
     }
@@ -321,6 +249,7 @@ impl Session {
         id: u64,
         body: &T,
         limit: usize,
+        size: usize,
     ) -> Result<usize, TcpError> {
         if self.closed {
             return Err(TcpError::new("session is closed"));
@@ -330,12 +259,6 @@ impl Session {
             id,
             body,
         };
-        let size = wire_codec(limit)
-            .serialized_size(&message)
-            .map_err(TcpError::component)? as usize;
-        if size == 0 || size > limit {
-            return Err(TcpError::new("frame length exceeds limit"));
-        }
         let retained = self.spare_output.capacity().max(size + 4);
         if self.output.len() == SESSION_REQUESTS || !self.output_fits(retained) {
             return Err(TcpError::new("session output credit exceeded"));
@@ -357,7 +280,6 @@ impl Session {
             len,
             retained_bytes: retained,
             offset: 0,
-            fence: None,
             stage_started: self.time_work.then(Instant::now),
         });
         self.stats.peak_output_frames = self.stats.peak_output_frames.max(self.output.len() as u64);
@@ -367,22 +289,20 @@ impl Session {
     /// Tells a TCP peer why this side ends the session before `abort` closes it:
     /// one unsolicited `Response::Error` frame with ID 0. Best effort and never
     /// blocking: if the frame does not fit the output credit or the socket buffer
-    /// is full, the peer sees only the close. Fabric sessions skip it, because
-    /// `abort` releases provider ownership without waiting for TX completions.
+    /// is full, the peer sees only the close.
     fn send_close_notice(&mut self, message: &str, limit: usize) {
-        if self.closed || self.is_fabric() {
+        if self.closed {
             return;
         }
         let notice = Response::Error(message.into());
-        if !self
-            .queue_size(0, &notice, limit)
-            .is_ok_and(|size| self.can_queue(size))
-            || self.queue(0, &notice, limit).is_err()
-        {
+        let Ok(size) = self.queue_size(0, &notice, limit) else {
+            return;
+        };
+        if !self.can_queue(size) || self.queue_sized(0, &notice, limit, size).is_err() {
             return;
         }
-        // Every turn that reports progress wrote or retired bytes of a finite
-        // queue; a turn without progress (drained or WouldBlock) ends the drain.
+        // Every turn that reports progress wrote bytes or popped frames of a
+        // finite queue; a turn without progress (drained or WouldBlock) ends it.
         loop {
             self.output_budget.reset();
             if !matches!(self.progress_output(), Ok(true)) {
@@ -390,12 +310,12 @@ impl Session {
             }
         }
     }
-    /// TLS close_notify on a TCP-carried session, so the peer can tell a
-    /// deliberate close from a truncated connection. One nonblocking drain of
-    /// rustls's buffered records; a full socket buffer drops the alert and the
-    /// peer then reports a close without close_notify.
+    /// TLS close_notify, so the peer can tell a deliberate close from a
+    /// truncated connection. One nonblocking drain of rustls's buffered records;
+    /// a full socket buffer drops the alert and the peer then reports a close
+    /// without close_notify.
     fn send_close_notify(&mut self) {
-        if self.closed || self.is_fabric() {
+        if self.closed {
             return;
         }
         let Some(conn) = self.conn.as_mut() else {
@@ -411,78 +331,19 @@ impl Session {
     }
     fn abort(&mut self) {
         self.send_close_notify();
-        #[cfg(feature = "experimental-fabric")]
-        self.flush_owner_transport();
         self.stats = self.transport_stats();
         self.closed = true;
         let _ = self.sock.socket.shutdown(Shutdown::Both);
-        // Endpoint::drop closes before releasing registrations/slots. If close
-        // cannot prove DMA quiescence it retains them, never frees live memory.
-        #[cfg(feature = "experimental-fabric")]
-        self.sock.fabric.take();
         self.output.clear();
         self.output_bytes = 0;
-        self.submitted = 0;
         self.stats.retained_reply_credit_bytes = 0;
         self.input.clear();
     }
-    #[cfg(feature = "experimental-fabric")]
-    fn write_native(&mut self, budget: usize) -> Result<usize, TcpError> {
-        if budget == 0 {
-            return Ok(0);
-        }
-        let Some(output) = self.output.get(self.submitted) else {
-            return Ok(0);
-        };
-        if output.offset == output.len {
-            return Ok(0);
-        }
-        let start = output.offset;
-        let cap = budget.min(PROGRESS_BYTES);
-        let len = (output.len - start).min(cap);
-        let slices = [io::IoSlice::new(&output.bytes[start..start + len])];
-        let began = self.time_work.then(Instant::now);
-        let result = self
-            .sock
-            .fabric
-            .as_mut()
-            .ok_or_else(|| TcpError::new("native session lost its fabric endpoint"))?
-            .try_send_vectored_no_poll(&slices);
-        self.stats.plaintext_write.record(began, &result);
-        match result {
-            Ok(n) => {
-                let output = &mut self.output[self.submitted];
-                if n != 0
-                    && start == 0
-                    && let Some(queued) = output.stage_started
-                    && let Some(started) = began
-                {
-                    self.stats.output_queue_ns = self.stats.output_queue_ns.saturating_add(
-                        started
-                            .duration_since(queued)
-                            .as_nanos()
-                            .min(u64::MAX as u128) as u64,
-                    );
-                    self.stats.output_queue_samples =
-                        self.stats.output_queue_samples.saturating_add(1);
-                    output.stage_started = Some(started);
-                }
-                output.offset += n;
-                Ok(n)
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(0),
-            Err(error) => Err(error.into()),
-        }
-    }
     fn write_plaintext(&mut self, budget: usize) -> Result<usize, TcpError> {
-        #[cfg(feature = "experimental-fabric")]
-        if self.conn.is_none() && self.is_fabric() {
-            return self.write_native(budget);
-        }
         if budget == 0 {
             return Ok(0);
         }
-        let Some(output) = self.output.get_mut(self.submitted) else {
+        let Some(output) = self.output.front_mut() else {
             return Ok(0);
         };
         if output.offset == output.bytes.len() {
@@ -530,59 +391,7 @@ impl Session {
     fn wants_tls_write(&self) -> bool {
         self.conn.as_ref().is_some_and(|conn| conn.wants_write())
     }
-    fn is_fabric(&self) -> bool {
-        #[cfg(feature = "experimental-fabric")]
-        return self.sock.fabric.is_some();
-        #[cfg(not(feature = "experimental-fabric"))]
-        false
-    }
-    fn supports_fabric_idle_wait(&self) -> bool {
-        #[cfg(feature = "experimental-fabric")]
-        return self
-            .sock
-            .fabric
-            .as_ref()
-            .is_some_and(tidehunter_fabric::Endpoint::supports_idle_wait);
-        #[cfg(not(feature = "experimental-fabric"))]
-        false
-    }
-    fn check_control_peer(&mut self, force: bool) -> Result<(), TcpError> {
-        if self.is_fabric()
-            && self
-                .control_peer
-                .check(&self.sock.socket, Instant::now(), force)?
-        {
-            self.stats.control_peer_checks = self.stats.control_peer_checks.saturating_add(1);
-        }
-        Ok(())
-    }
-    /// One provider CQ sweep shared by TLS transmit, receive and fence
-    /// retirement. Neither no-poll data adapter performs extra CQ reads.
-    fn progress_fabric_data(
-        &mut self,
-        idle_deadline: Option<Instant>,
-    ) -> Result<(bool, Option<u64>), TcpError> {
-        #[cfg(feature = "experimental-fabric")]
-        if let Some(endpoint) = &mut self.sock.fabric {
-            let began = (idle_deadline.is_some() && self.time_work).then(Instant::now);
-            return match endpoint.try_progress_for_sweep(idle_deadline) {
-                Ok((changed, waited)) => Ok((changed, waited.then(|| began.map_or(0, elapsed_ns)))),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok((false, None)),
-                Err(error) => Err(error.into()),
-            };
-        }
-        #[cfg(not(feature = "experimental-fabric"))]
-        let _ = idle_deadline;
-        Ok((false, None))
-    }
-    fn fabric_receive_ready(&mut self) -> Result<bool, TcpError> {
-        #[cfg(feature = "experimental-fabric")]
-        if let Some(endpoint) = &mut self.sock.fabric {
-            return Ok(endpoint.receive_ready()?);
-        }
-        Ok(true)
-    }
-    /// One bounded output turn, without another CQ poll or empty transport read.
+    /// One bounded output turn, without an empty transport read.
     /// A newly ready reply can use this turn immediately in its dispatch sweep.
     fn progress_output(&mut self) -> Result<bool, TcpError> {
         if self.closed {
@@ -619,30 +428,14 @@ impl Session {
                 }
                 changed |= transport_progress;
             }
-            // A fence covers accepted ciphertext, never plaintext still in rustls.
-            // This turn shares the sweep's single CQ acquisition and budget.
-            #[cfg(feature = "experimental-fabric")]
-            let (accepted, completed) = if let Some(endpoint) = &mut self.sock.fabric {
-                (
-                    endpoint.accepted_send_fence()?,
-                    endpoint.completed_send_fence()?,
-                )
-            } else {
-                (0, 0)
-            };
-            #[cfg(not(feature = "experimental-fabric"))]
-            let (accepted, completed) = (0, 0);
-            let submitted_before = self.stats.frames_submitted;
-            changed |= self.finish_output(accepted, completed);
-            let submitted_now =
-                usize::try_from(self.stats.frames_submitted.saturating_sub(submitted_before))
-                    .unwrap_or(usize::MAX);
-            self.output_budget.frames = self.output_budget.frames.saturating_sub(submitted_now);
+            let finished = self.finish_output();
+            changed |= finished;
+            self.output_budget.frames -= usize::from(finished);
             if transport_blocked {
                 break;
             }
 
-            if plaintext == 0 && !transport_progress && submitted_now == 0 {
+            if plaintext == 0 && !transport_progress && !finished {
                 break;
             }
             if self.output_budget.plaintext == 0
@@ -654,21 +447,15 @@ impl Session {
         }
         Ok(changed)
     }
-    fn progress(
-        &mut self,
-        idle_deadline: Option<Instant>,
-    ) -> Result<(bool, Option<u64>), TcpError> {
+    fn progress(&mut self) -> Result<bool, TcpError> {
         if self.closed {
             return Err(TcpError::new("session is closed"));
         }
         self.output_budget.reset();
-        self.check_control_peer(false)?;
-        let (mut changed, idle_wait_ns) = self.progress_fabric_data(idle_deadline)?;
-        changed |= self.progress_output()?;
+        let mut changed = self.progress_output()?;
         if self.conn.as_ref().is_some_and(|conn| conn.wants_read())
             && self.plaintext_pending == 0
             && !self.peer_closed
-            && (!self.is_fabric() || self.fabric_receive_ready()?)
         {
             let began = self.time_work.then(Instant::now);
             let conn = self
@@ -699,118 +486,62 @@ impl Session {
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok((changed, idle_wait_ns))
+        Ok(changed)
     }
-    /// Keep submission separate from retirement. Native and TLS output frames
-    /// share the same bounded provider ownership and contiguous completion rules.
-    fn finish_output(&mut self, accepted: u64, completed: u64) -> bool {
+    /// Pops the front frame once the socket accepted all of it. Returns whether
+    /// a frame was popped.
+    fn finish_output(&mut self) -> bool {
         if !self.output_budget.frame_gate_observed
-            && self.output.len() > self.submitted + 1
+            && self.output.len() > 1
             && self.wants_tls_write()
         {
             // Only the active frame's pending TLS ciphertext blocks the next
-            // plaintext frame here; CQ retirement is not a submission gate.
+            // plaintext frame here.
             self.stats.frame_gate_stalls = self.stats.frame_gate_stalls.saturating_add(1);
             self.output_budget.frame_gate_observed = true;
         }
-        let mut changed = false;
-        let mut transition_time = None;
-        if !self.wants_tls_write()
-            && let Some(output) = self.output.get_mut(self.submitted)
-            && output.offset == output.len
+        if self.wants_tls_write()
+            || self
+                .output
+                .front()
+                .is_none_or(|output| output.offset != output.len)
         {
-            output.fence = Some(accepted);
-            if let Some(started) = output.stage_started {
-                let now = *transition_time.get_or_insert_with(Instant::now);
-                self.stats.output_submit_ns = self.stats.output_submit_ns.saturating_add(
-                    now.duration_since(started).as_nanos().min(u64::MAX as u128) as u64,
-                );
-                self.stats.output_submit_samples =
-                    self.stats.output_submit_samples.saturating_add(1);
-                output.stage_started = Some(now);
-            }
-            self.submitted += 1;
-            self.stats.frames_submitted = self.stats.frames_submitted.saturating_add(1);
-            changed = true;
+            return false;
         }
-        while let Some(output) = pop_retired(&mut self.output, completed) {
-            if let Some(submitted) = output.stage_started {
-                let now = *transition_time.get_or_insert_with(Instant::now);
-                self.stats.output_retire_ns = self.stats.output_retire_ns.saturating_add(
-                    now.duration_since(submitted)
-                        .as_nanos()
-                        .min(u64::MAX as u128) as u64,
-                );
-                self.stats.output_retire_samples =
-                    self.stats.output_retire_samples.saturating_add(1);
-            }
-            self.submitted -= 1;
-            self.output_bytes -= output.retained_bytes;
-            if output.bytes.capacity() <= 1024 * 1024
-                && output.bytes.capacity() > self.spare_output.capacity()
-            {
-                self.spare_output = output.bytes;
-                self.spare_output.clear();
-            }
-            self.stats.frames_retired = self.stats.frames_retired.saturating_add(1);
-            changed = true;
+        let Some(output) = self.output.pop_front() else {
+            return false;
+        };
+        if let Some(started) = output.stage_started {
+            self.stats.output_submit_ns = self
+                .stats
+                .output_submit_ns
+                .saturating_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            self.stats.output_submit_samples = self.stats.output_submit_samples.saturating_add(1);
         }
-        if self.submitted != 0 {
-            self.stats.retirement_stalls = self.stats.retirement_stalls.saturating_add(1);
+        self.output_bytes -= output.retained_bytes;
+        if output.bytes.capacity() <= SPARE_OUTPUT_BYTES
+            && output.bytes.capacity() > self.spare_output.capacity()
+        {
+            self.spare_output = output.bytes;
+            self.spare_output.clear();
         }
-        changed
+        self.stats.frames_submitted = self.stats.frames_submitted.saturating_add(1);
+        true
     }
     fn transport_stats(&self) -> TransportProgressStats {
         let mut stats = self.stats;
         stats.output_frames = self.output.len() as u64;
         stats.output_bytes = self.output_bytes as u64;
-        stats.awaiting_retirement_frames = self.submitted as u64;
-        #[cfg(feature = "experimental-fabric")]
-        if let Some(endpoint) = &self.sock.fabric {
-            stats.set_provider(endpoint.progress_stats());
-        }
         stats
-    }
-    /// Server sessions only: registers this session's provider counters with
-    /// the owner-wide aggregate.
-    #[cfg(feature = "experimental-fabric")]
-    pub(super) fn attach_owner_transport(
-        &mut self,
-        counters: &std::sync::Arc<super::OwnerTransportCounters>,
-    ) {
-        self.owner_transport = Some(counters.attach());
-    }
-    /// Publishes counter growth since the last flush. Call before the endpoint
-    /// counters are reset or the endpoint is dropped.
-    #[cfg(feature = "experimental-fabric")]
-    pub(super) fn flush_owner_transport(&mut self) {
-        if let (Some(sink), Some(endpoint)) = (&mut self.owner_transport, &self.sock.fabric) {
-            sink.flush(super::OwnerTransportStats::from_progress(
-                &endpoint.progress_stats(),
-            ));
-        }
     }
     pub(super) fn configure_transport_stats(&mut self, enabled: bool, reset: bool) {
         self.time_work = enabled;
         if reset || !enabled {
             // Never attribute a frame crossing a reset/disable to the new window.
-            // Ownership, offsets and completion fences are left untouched.
+            // Ownership and offsets are left untouched.
             for output in &mut self.output {
                 output.stage_started = None;
             }
-        }
-        // Publish what the endpoint counted before its counters restart at zero.
-        #[cfg(feature = "experimental-fabric")]
-        if reset {
-            self.flush_owner_transport();
-        }
-        #[cfg(feature = "experimental-fabric")]
-        if let Some(endpoint) = &mut self.sock.fabric {
-            endpoint.configure_progress_stats(enabled, reset);
-        }
-        #[cfg(feature = "experimental-fabric")]
-        if reset && let Some(sink) = &mut self.owner_transport {
-            sink.rebase();
         }
         if reset {
             self.stats = TransportProgressStats {
@@ -829,10 +560,6 @@ impl Session {
     ) -> io::Result<usize> {
         if let Some(conn) = conn {
             return conn.reader().read(bytes);
-        }
-        #[cfg(feature = "experimental-fabric")]
-        if let Some(endpoint) = sock.fabric.as_mut() {
-            return endpoint.try_receive_no_poll(bytes);
         }
         // Trusted-network TCP: the nonblocking socket is the plaintext transport.
         NonblockingIo(sock).read(bytes)
@@ -882,7 +609,7 @@ impl Session {
             self.stats.plaintext_read.record(began, &result);
             match result {
                 // Plain TCP has no close_notify; EOF before a header is its clean close.
-                Ok(0) if self.conn.is_none() && !self.is_fabric() && self.header_used == 0 => {
+                Ok(0) if self.conn.is_none() && self.header_used == 0 => {
                     self.peer_closed = true;
                     return Err(self.peer_close_error());
                 }
@@ -990,15 +717,6 @@ impl Read for NonblockingIo<'_> {
         let length = bytes.len().min(PROGRESS_BYTES);
         let io = &mut self.0;
         let began = io.profile.map(|_| Instant::now());
-        #[cfg(feature = "experimental-fabric")]
-        let result = if let Some(endpoint) = &mut io.fabric {
-            // Fabric-only data progress: never syscall-poll the TCP control
-            // socket here. Session owns its separately bounded health checks.
-            endpoint.try_receive_no_poll(&mut bytes[..length])
-        } else {
-            io.socket.read(&mut bytes[..length])
-        };
-        #[cfg(not(feature = "experimental-fabric"))]
         let result = io.socket.read(&mut bytes[..length]);
         if let Some(profile) = io.profile.as_mut() {
             profile.read_ns += began.map_or(0, elapsed_ns);
@@ -1015,13 +733,6 @@ impl Write for NonblockingIo<'_> {
     fn write_vectored(&mut self, bytes: &[io::IoSlice<'_>]) -> io::Result<usize> {
         let io = &mut self.0;
         let began = io.profile.map(|_| Instant::now());
-        #[cfg(feature = "experimental-fabric")]
-        let result = if let Some(endpoint) = &mut io.fabric {
-            endpoint.try_send_vectored_no_poll(bytes)
-        } else {
-            io.socket.write_vectored(bytes)
-        };
-        #[cfg(not(feature = "experimental-fabric"))]
         let result = io.socket.write_vectored(bytes);
         if let Some(profile) = io.profile.as_mut() {
             profile.write_ns += began.map_or(0, elapsed_ns);
@@ -1113,7 +824,7 @@ impl Client {
                 target.epoch = *epoch;
                 target.extent = Some(*after);
             }
-            Request::LeaseLiveExtent { epoch } => {
+            Request::LeaseLiveExtent { epoch, .. } => {
                 target.kind = "lease";
                 target.epoch = *epoch;
             }
@@ -1187,12 +898,14 @@ impl Client {
         }
         Ok(())
     }
-    pub(super) fn pause_session_poll(&mut self, polling: &mut ActivePoll) {
-        polling.pause(
-            self.polling,
-            self.stream.is_fabric(),
-            self.reactor.progressed,
-        );
+    pub(super) fn pause_session_poll(&mut self) -> Result<(), TcpError> {
+        if let Some((id, _)) = self.reactor.control
+            && self.park_reply(id)?
+        {
+            return Ok(());
+        }
+        poll_pause(self.polling, self.reactor.progressed);
+        Ok(())
     }
     fn progress_correlated(&mut self) -> Result<(), TcpError> {
         self.progress_correlated_at(Instant::now())
@@ -1207,12 +920,11 @@ impl Client {
         {
             return Err(wait::correlated_deadline(self.reactor.control_request));
         }
-        let (progressed, _) = self.stream.progress(None)?;
-        self.reactor.progressed = progressed;
-        for _ in 0..SESSION_REQUESTS {
-            let Some((frame, frame_len)) = self.stream.receive(self.frame_limit)? else {
-                break;
-            };
+        self.reactor.progressed = self.stream.progress()?;
+        // One exchange is in flight, so read at most its reply. The owner may
+        // close right after that reply, and reading on would report the close
+        // and discard the reply.
+        if let Some((frame, frame_len)) = self.stream.receive(self.frame_limit)? {
             self.reactor.progressed = true;
             let measured = self.diagnostics.is_some() || self.reactor.control_profiled;
             let began = measured.then(Instant::now);
@@ -1231,24 +943,27 @@ impl Client {
                     _ => TcpError::new("invalid unsolicited response"),
                 });
             }
-            if self
-                .reactor
-                .control
-                .is_some_and(|(id, _)| id == envelope.id)
-            {
-                if self.reactor.control_result.is_some() {
-                    return Err(TcpError::new("duplicate control response"));
-                }
-                self.reactor.control_result = Some(envelope.body);
-                self.reactor.control_decode_ns += decoded;
-                continue;
+            if self.reactor.control.is_none_or(|(id, _)| id != envelope.id) {
+                return Err(TcpError::new("unknown or duplicate response ID"));
             }
-            return Err(TcpError::new("unknown or duplicate response ID"));
+            if self.reactor.control_result.is_some() {
+                return Err(TcpError::new("duplicate control response"));
+            }
+            self.reactor.control_result = Some(envelope.body);
+            self.reactor.control_decode_ns += decoded;
         }
         self.reactor.progressed |= self.stream.progress_output()?;
         Ok(())
     }
 
+    /// Ends the wait for the submitted control reply at `bound` at the latest.
+    /// A lifecycle request's own budget is longer than the data timeout; a
+    /// caller with a deadline of its own hands it down here.
+    pub(super) fn bound_control_reply(&mut self, bound: Instant) {
+        if let Some((_, deadline)) = &mut self.reactor.control {
+            *deadline = (*deadline).min(bound);
+        }
+    }
     /// Nonblocking control slot of the live route (and of reactor tests).
     pub(super) fn submit_control(
         &mut self,
@@ -1272,7 +987,8 @@ impl Client {
             return Ok(false);
         }
         let id = self.reactor.allocate_id()?;
-        self.stream.queue(id, request, self.frame_limit)?;
+        self.stream
+            .queue_sized(id, request, self.frame_limit, size)?;
         self.reactor.control = Some((id, deadline));
         self.reactor.control_request = Some(request_kind_name(request));
         self.reactor.control_decode_ns = 0;
@@ -1305,7 +1021,6 @@ impl Client {
     /// still means the owner answered; only an unreceived reply is drained
     /// until the deadline.
     pub(super) fn drain_control(&mut self, deadline: Instant) -> Result<(), TcpError> {
-        let mut polling = ActivePoll::default();
         while let Some((id, _)) = self.reactor.control {
             if self.take_control().is_some() {
                 return Ok(());
@@ -1321,12 +1036,8 @@ impl Client {
             if self.take_control().is_some() {
                 return Ok(());
             }
-            if !self.park_progress(id)? {
-                polling.pause(
-                    self.polling,
-                    self.stream.is_fabric(),
-                    self.reactor.progressed,
-                );
+            if !self.park_reply(id)? {
+                poll_pause(self.polling, self.reactor.progressed);
             }
         }
         Ok(())
@@ -1337,6 +1048,15 @@ impl Client {
         mut profile: Option<&mut TcpReadProfile>,
     ) -> Result<Response, TcpError> {
         self.ensure_connection()?;
+        #[cfg(test)]
+        if let Some(fault) = self.fault.clone()
+            && fault.exchange == request_kind_name(request)
+        {
+            if fault.breaks {
+                self.fail_connection();
+            }
+            return Err(fault.fire());
+        }
         if self.reactor.control.is_some() {
             return Err(TcpError::new("control exchange already active"));
         }
@@ -1348,7 +1068,6 @@ impl Client {
         let size_began = profile.as_ref().map(|_| Instant::now());
         let queue_size = self.stream.queue_size(id, request, self.frame_limit)?;
         let size_ns = size_began.map_or(0, elapsed_ns);
-        let mut polling = ActivePoll::default();
         loop {
             if self.stream.can_queue(queue_size) {
                 break;
@@ -1360,14 +1079,11 @@ impl Client {
                 self.fail_connection();
                 return Err(error);
             }
-            polling.pause(
-                self.polling,
-                self.stream.is_fabric(),
-                self.reactor.progressed,
-            );
+            poll_pause(self.polling, self.reactor.progressed);
         }
         let queue_began = profile.as_ref().map(|_| Instant::now());
-        self.stream.queue(id, request, self.frame_limit)?;
+        self.stream
+            .queue_sized(id, request, self.frame_limit, queue_size)?;
         if let Some(profile) = profile.as_deref_mut() {
             profile.request_encode_ns += size_ns + queue_began.map_or(0, elapsed_ns);
             profile.request_encode_count += 1;
@@ -1403,12 +1119,8 @@ impl Client {
                     response => Ok(response),
                 };
             }
-            if !self.park_progress(id)? {
-                polling.pause(
-                    self.polling,
-                    self.stream.is_fabric(),
-                    self.reactor.progressed,
-                );
+            if !self.park_reply(id)? {
+                poll_pause(self.polling, self.reactor.progressed);
             }
         }
     }
@@ -1600,15 +1312,11 @@ pub(super) fn serve_session(
     let mut diagnostics = None::<ConnectionProfile>;
     let mut owner_timeline = None::<OwnerTimeline>;
     let mut idle_since = Instant::now();
-    let mut polling = ActivePoll::default();
     let mut previous_sweep = None::<Instant>;
-    let mut fabric_idle_deadline = None;
     let mut progress = wait::OwnerProgress::new(node, shutdown);
-    #[cfg(feature = "experimental-fabric")]
-    stream.attach_owner_transport(&node.control_context.transport);
     let result = (|| {
         while !shutdown.is_stopped() && !node.is_closed() {
-            progress.begin_sweep()?;
+            progress.begin_sweep(limits.polling)?;
             let now = Instant::now();
             let sweep_gap = if let Some(profile) = diagnostics.as_mut() {
                 profile.polling.progress_sweeps += 1;
@@ -1675,15 +1383,7 @@ pub(super) fn serve_session(
                     limits.io_timeout
                 )));
             }
-            // An idle provider wait replaces this sweep's CQ acquisition. It
-            // never adds a second consumer or parks an active client request.
-            let (mut progressed, idle_wait_ns) = stream.progress(fabric_idle_deadline.take())?;
-            if let Some(wait_ns) = idle_wait_ns
-                && let Some(profile) = diagnostics.as_mut()
-            {
-                profile.polling.idle_wait_calls += 1;
-                profile.polling.idle_wait_ns += wait_ns;
-            }
+            let mut progressed = stream.progress()?;
             retire_responses(
                 &mut stream,
                 &mut pending,
@@ -1711,12 +1411,6 @@ pub(super) fn serve_session(
                 {
                     let profile = completion.profile;
                     let storage = profile.storage_write;
-                    let phase = |ns| {
-                        (storage.append_calls != 0
-                            && ((storage.append_errors == 0 && storage.append_retries == 0)
-                                || ns != 0))
-                            .then_some(ns)
-                    };
                     let mut error_truncated = false;
                     let error = completion.response.as_ref().err().map(|error| {
                         let mut message = error.to_string();
@@ -1745,27 +1439,6 @@ pub(super) fn serve_session(
                                 .then_some(profile.session_admission_wait_ns),
                             appender_queue_ns: (profile.control_queue_samples != 0)
                                 .then_some(profile.appender_queue_ns),
-                            flusher_queue_ns: (storage.persist_calls != 0)
-                                .then_some(profile.flusher_queue_ns),
-                            append_barrier_wait_ns: (storage.append_calls != 0)
-                                .then_some(profile.append_barrier_wait_ns),
-                            append_wal_ns: (storage.append_calls != 0)
-                                .then_some(profile.append_wal_ns),
-                            append_validation_ns: (storage.append_calls != 0)
-                                .then_some(storage.append_validation_ns),
-                            append_basic_validation_ns: phase(storage.append_basic_validation_ns),
-                            append_conflict_lookup_ns: phase(storage.append_conflict_lookup_ns),
-                            append_geometry_capacity_ns: phase(storage.append_geometry_capacity_ns),
-                            append_metadata_reservation_ns: phase(
-                                storage.append_metadata_reservation_ns,
-                            ),
-                            append_descriptor_preparation_ns: phase(
-                                storage.append_descriptor_preparation_ns,
-                            ),
-                            append_errors: storage.append_errors,
-                            append_retries: storage.append_retries,
-                            append_persist_ns: (storage.persist_calls != 0)
-                                .then_some(profile.append_persist_ns),
                             wal_file_persist_ns: (storage.file_persist_calls != 0)
                                 .then_some(storage.persist_wal_file_ns),
                             handler_ns: Some(profile.handler_ns),
@@ -1774,11 +1447,7 @@ pub(super) fn serve_session(
                                 .then_some(storage.persist_namespace_ns),
                             file_persist_calls: storage.file_persist_calls,
                             namespace_persist_calls: storage.namespace_persist_calls,
-                            appended_groups: storage.appended_groups,
-                            batch_count: None,
-                            encoded_bytes: None,
                             persistence_capture: storage.persistence_capture,
-                            ready_append_prefix: profile.ready_append_prefix,
                         });
                 }
                 if let Some(profile) = diagnostics.as_mut() {
@@ -1875,7 +1544,7 @@ pub(super) fn serve_session(
                         rustls::pki_types::UnixTime::now(),
                     )?;
                 }
-                let charge = frame_bytes.max(limits.max_frame_bytes).saturating_add(512);
+                let charge = request_charge(&envelope.body, frame_bytes, limits.max_frame_bytes);
                 if charge > SESSION_BYTES {
                     return Err(TcpError::new("request exceeds session byte credits"));
                 }
@@ -1946,8 +1615,8 @@ pub(super) fn serve_session(
                     replay_stages.accept(envelope.id);
                 }
                 // A lease renewal must not wait behind an exclusive control,
-                // and the resume's session probe must not wait for the control
-                // queue or its owner-wide flush barrier.
+                // and a session probe must not wait for the control queue or
+                // its owner-wide flush barrier.
                 if reply::answer_renewal(&mut pending, &envelope, &node.control_context)? {
                     continue;
                 }
@@ -1966,7 +1635,7 @@ pub(super) fn serve_session(
                 }
             }
             // Dispatch newly decoded requests in this sweep, not after another
-            // socket/CQ poll. Each queued request gets one bounded attempt; a
+            // socket poll. Each queued request gets one bounded attempt; a
             // busy control owner cannot block unrelated requests.
             merge_adoption_lane(&mut controls, &mut adoptions);
             let mut blocked_control = false;
@@ -2034,12 +1703,9 @@ pub(super) fn serve_session(
                         id,
                         Response::ConnectionProfile(Box::new(previous)),
                     )?;
-                } else if let Some(reason) = wait::OwnerProgress::refusal(&stream, &request) {
-                    // Correlated refusal before admission; the session stays open.
-                    queue_response(&mut pending, id, Response::Error(reason.into()))?;
                 } else {
-                    let notify = progress.notify(&request)?;
-                    let is_progress = notify.is_some();
+                    let is_progress = matches!(request, Request::DurableProgress { .. });
+                    let notify = progress.notify(limits.polling, &request)?;
                     let work = control::ControlWork {
                         id,
                         session: session_id,
@@ -2101,28 +1767,24 @@ pub(super) fn serve_session(
                 Some(&node.control_context),
             )? {
                 // Do not defer a bounded resident reply behind the next sweep's
-                // socket/CQ read. This is output-only; cold I/O stays off-owner.
+                // socket read. This is output-only; cold I/O stays off-owner.
                 stream.progress_output()?;
                 progressed = true;
             }
-            // Every send of this sweep has been posted; publish its counters.
-            #[cfg(feature = "experimental-fabric")]
-            stream.flush_owner_transport();
             if progressed {
                 idle_since = Instant::now();
             }
-            let quiet = held_request.is_none()
-                && controls.is_empty()
-                && adoptions.is_empty()
-                && workers == 1;
+            let quiet = held_request.is_none() && controls.is_empty() && adoptions.is_empty();
             if progress.park(
                 &mut stream,
                 progressed,
                 quiet,
+                workers,
+                limits.polling,
                 &pending,
                 diagnostics.as_mut(),
             )? {
-                // The durable-progress lane waited on readiness.
+                // Waited for a worker's reply or the peer.
             } else {
                 match stream.idle_wait(
                     limits,
@@ -2131,9 +1793,6 @@ pub(super) fn serve_session(
                     initialized,
                     idle_since,
                 ) {
-                    IdleWait::Until(deadline) if stream.is_fabric() => {
-                        fabric_idle_deadline = Some(deadline);
-                    }
                     IdleWait::Until(deadline) => {
                         stream.wait_idle(
                             Some(deadline),
@@ -2146,8 +1805,7 @@ pub(super) fn serve_session(
                         stream.wait_idle(None, shutdown, &node.close_wake, diagnostics.as_mut())?;
                     }
                     IdleWait::Skip => {
-                        let (yielded, spun) =
-                            polling.pause(limits.polling, stream.is_fabric(), progressed);
+                        let (yielded, spun) = poll_pause(limits.polling, progressed);
                         if let Some(profile) = diagnostics.as_mut() {
                             profile.polling.scheduler_yields += u64::from(yielded);
                             profile.polling.busy_spin_hints +=

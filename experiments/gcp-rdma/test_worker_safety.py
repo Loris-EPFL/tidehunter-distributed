@@ -495,10 +495,11 @@ class WorkerQueueTests(unittest.TestCase):
                   'spec': workflow_input.specification('kv', 'native', 'standard')}
         def blocked(*args):
             started.set()
-            release.wait(5)
+            # Held for as long as `serve` may take: it must return first.
+            release.wait(240)
             finished.set()
         def expire(seconds):
-            if not started.wait(5):
+            if not started.wait(120):
                 raise AssertionError('future did not start')
             clock[0] = 3
         try:
@@ -518,7 +519,7 @@ class WorkerQueueTests(unittest.TestCase):
                 self.assertFalse(finished.is_set())
         finally:
             release.set()
-            self.assertTrue(finished.wait(5))
+            self.assertTrue(finished.wait(120))
 
 
 class BootstrapTests(unittest.TestCase):

@@ -45,21 +45,25 @@ fn fill(log: &PartitionLog, config: &PartitionConfig, first: u64, extents: u64) 
     let mut end = 0;
     for n in first..first + extents {
         let extent = log.lease_live_extent(authority(config)).unwrap().0;
-        let group = CompleteGroup::new_live(
+        let group = CompleteGroup::new(
             &shape(),
             vec![batch(config, n)],
             config.batch_limits,
             config.group_limits,
         )
         .unwrap();
-        let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+        let (_, frame) =
+            LiveGroupDescriptor::from_group(&group, &log_stream(config), extent.start).unwrap();
         let bytes = extent.segment.bytes;
         write_at(&extent.segment.path, extent.start % bytes, &frame);
-        let mut skip = [0; 4096];
-        skip[..8].copy_from_slice(CrcFrame::skip_marker().as_ref());
-        let marker = extent.start + frame.len() as u64;
-        write_at(&extent.segment.path, marker % bytes, &skip);
-        log.adopt_live_extent(authority(config), extent.token, marker, true)
+        let through = extent.start + frame.len() as u64;
+        let marker = crate::distributed::group::packed::page_ceil(through);
+        write_at(
+            &extent.segment.path,
+            marker % bytes,
+            CrcFrame::skip_marker().as_ref(),
+        );
+        log.adopt_live_extent(authority(config), extent.token, through, true)
             .unwrap();
         end = extent.end;
     }
@@ -92,7 +96,7 @@ fn witness() -> RetirementWitness {
 
 /// Proofs for every durably sealed file. Eligibility is the coordinator's
 /// watermark (the `witness()` below covers everything), never an owner scan
-/// origin: the owner keeps no position root and no reference information.
+/// origin: the owner keeps no reference information.
 fn proofs(log: &PartitionLog) -> Vec<RetireProof> {
     log.file_retirement_state()
         .0
@@ -130,7 +134,7 @@ fn synced_end(log: &PartitionLog) -> u64 {
 
 /// Six fragments (three files), all past the allocator: every whole file seals.
 /// The seal proves completeness from the allocator position and the extents,
-/// never from an owner position root (native has none); durability is the
+/// never from the WAL root; durability is the
 /// Version B term of the retirement witness.
 fn sealed_stream() -> (tempdir::TempDir, PartitionConfig, PartitionLog) {
     let (temp, config, log) = fixture();
@@ -588,7 +592,7 @@ fn a_front_at_a_retired_sealed_end_replays_nothing() {
         "premise: the fragment floor {floor} lies in a retired file"
     );
     let page = recovered
-        .replay_page_from_front(end, 4, usize::MAX, 0, None)
+        .replay_page_from_front(end, 4, usize::MAX, 0)
         .unwrap_or_else(|error| {
             panic!("a front at the sealed end {end} replays nothing: {error:?}")
         });
@@ -645,7 +649,7 @@ fn a_front_inside_a_retired_interval_resumes_at_its_end() {
     // instead of accepting the front as a boundary, and the page must resume
     // at file 1.
     let page = recovered
-        .replay_page_from_front(config.fragment_bytes + 8, 8, usize::MAX, 0, None)
+        .replay_page_from_front(config.fragment_bytes + 8, 8, usize::MAX, 0)
         .unwrap_or_else(|error| {
             panic!("a front inside the retired interval 0..{FILE} resumes at {FILE}: {error:?}")
         });
@@ -715,7 +719,7 @@ fn graceful_control_end() -> u64 {
 /// three files are unlinked and named by the WAL root, the log ends in file 2
 /// (`appended_end` is the end of the last frame, inside file 2), and `state.durable_end`
 /// still lags. `durable_end` moves only in `persist_scope_inner`, the graceful
-/// seal and recovery; a file seal or a position proof moves `synced_end` of
+/// seal and recovery; a file seal moves `synced_end` of
 /// the root and not `durable_end` (the premise is asserted before and after).
 fn live_retired_stream() -> (tempdir::TempDir, PartitionConfig, PartitionLog) {
     let (temp, config, log) = sealed_stream_then_the_next_extent_is_leased();
@@ -752,12 +756,6 @@ fn live_retired_stream() -> (tempdir::TempDir, PartitionConfig, PartitionLog) {
         "premise: the retirement left durable_end"
     );
     (temp, config, log)
-}
-
-/// The inventory witness file of WAL file `file` (the prefix is private to
-/// `file_inventory`).
-fn witness_path(path: &Path, file: u64) -> std::path::PathBuf {
-    path.join(format!("partition-required-wal-v1-{file:016x}"))
 }
 
 /// A'7 (a): the graceful shutdown of an owner whose sealed frame files were
@@ -816,58 +814,6 @@ fn a_graceful_shutdown_after_every_sealed_frame_file_retired_writes_the_seal_and
         &path,
         3 * FILE,
         FrontierReplay::RefusedInRetiredFile,
-    );
-}
-
-/// A'7 (b): the same shutdown with `namespace_synced_file == None`, the state
-/// a log has after its owner restarted (`recover_wal_replay` starts it at
-/// `None`). The namespace sync and the inventory witnesses then run for files
-/// `0..=last_file`, retired ones included. A witness is a file of its own, so
-/// a missing witness is recreated (counted in `inventory_witnesses`), while
-/// the others are validated and kept. The persist and reopen succeed.
-///
-/// Negative control: skip witness creation in the namespace persist.
-#[test]
-fn the_persist_past_retired_files_recreates_a_missing_witness() {
-    let (temp, config, log) = live_retired_stream();
-    let path = temp.path().join("stream");
-    for file in 0..3 {
-        assert!(
-            witness_path(&path, file).exists(),
-            "premise: witness {file} exists"
-        );
-    }
-    std::fs::remove_file(witness_path(&path, 1)).unwrap();
-    assert!(
-        !witness_path(&path, 1).exists(),
-        "premise: witness 1 is missing"
-    );
-    log.state.lock().namespace_synced_file = None;
-    let witnesses = log.state.lock().stats.inventory_witnesses;
-    log.persist_appended()
-        .unwrap_or_else(|error| panic!("the persist reached a retired file: {error:?}"));
-    for file in 0..3 {
-        assert!(
-            witness_path(&path, file).exists(),
-            "the witness of file {file}"
-        );
-    }
-    let written = log.state.lock().stats.inventory_witnesses - witnesses;
-    assert_eq!(written, 1, "exactly the missing witness was written");
-    assert_eq!(
-        log.state
-            .lock()
-            .namespace_synced_file
-            .map(|file| file.as_u64()),
-        Some(2),
-        "the namespace sync ran for the last file of the log"
-    );
-    log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
-    drop(log);
-    let recovered = recover(&path, &config);
-    assert!(
-        recovered.is_retired(0).unwrap(),
-        "premise: the retirement is durable"
     );
 }
 

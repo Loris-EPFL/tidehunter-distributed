@@ -1,8 +1,10 @@
+use super::super::progress_wait_tests::{fence_live, open_live_node};
 use super::super::tests::{batch, certificates, config, metrics};
 use super::*;
+use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::durability::frontier::FrontierError;
-use crate::distributed::durability::{DurabilityConfig, DurabilityTier};
 use crate::distributed::storage::LivePausePoint;
+use crate::distributed::storage::live_append::append_frame;
 use std::collections::HashMap;
 
 fn submit(
@@ -33,12 +35,12 @@ fn submit(
 /// adopted leased frame does (the owner-RPC append was removed with the
 /// payload route). Native tier: nothing waits for a sync.
 fn append(node: &StorageNode, config: &NodeConfig, sequence: u64) {
-    node.stream_log_for_test(1)
-        .append_complete_batch(
-            crate::distributed::types::RequestAuthority { epoch: 1 },
-            &batch(config, 1, sequence),
-        )
-        .unwrap();
+    append_frame(
+        &node.stream_log_for_test(1),
+        crate::distributed::types::RequestAuthority { epoch: 1 },
+        vec![batch(config, 1, sequence)],
+    )
+    .unwrap();
 }
 
 fn poll(authority_epoch: u64, epoch: u64, after: u64, max_wait_ms: u32, sync: bool) -> Request {
@@ -81,11 +83,11 @@ fn version(sequence: u64) -> BatchVersion {
 /// A native-tier node with active epoch 1. Native fragments are large, so a sync below
 /// a fragment happens only on demand.
 fn native_node(temp: &tempdir::TempDir) -> (NodeConfig, Arc<StorageNode>) {
-    let config = config(&temp.path().join("node"));
-    let node = StorageNode::open(config.clone(), metrics()).unwrap();
+    let mut config = config(&temp.path().join("node"));
+    let node = open_live_node(&mut config, temp.path());
     node.set_durable_progress_cap_for_test(LONG_CAP);
-    assert_eq!(node.durability().tier, DurabilityTier::Native);
-    node.inventory.lock().fence_to(1).unwrap();
+    assert_eq!(node.durability(), DurabilityConfig::default());
+    fence_live(&node, 1);
     (config, node)
 }
 
@@ -153,7 +155,7 @@ fn nudge_reports_the_captured_tail_only_after_its_sync() {
 
 #[test]
 fn failed_sync_never_advances_the_synced_tail() {
-    for failure in 0..3 {
+    for failure in 0..2 {
         let temp = tempdir::TempDir::new("progress-failed-sync").unwrap();
         let (config, node) = native_node(&temp);
         let log = node.log_for_test(1);
@@ -161,8 +163,7 @@ fn failed_sync_never_advances_the_synced_tail() {
         append(&node, &config, 0);
         match failure {
             0 => log.fail_next_persist(),
-            1 => log.fail_next_namespace_persist(),
-            _ => log.fail_next_inventory_witness(false),
+            _ => log.fail_next_namespace_persist(),
         }
         submit(&node, 2, poll(1, 1, 0, WAIT_MS, true), &completed);
         assert!(receive(&completions, 2).is_err(), "failure {failure}");
@@ -188,8 +189,7 @@ fn idle_owner_reports_at_once_without_fixing_its_tier() {
     // A nudge with nothing to sync answers at once and starts no frontier.
     submit(&node, 2, poll(1, 1, 0, WAIT_MS, true), &completed);
     assert!(report(receive(&completions, 2)).idle);
-    node.set_durability(DurabilityConfig::with_tier(DurabilityTier::Synchronous))
-        .unwrap();
+    node.set_durability(DurabilityConfig::default()).unwrap();
 }
 
 #[test]
@@ -202,7 +202,19 @@ fn stale_authority_and_unknown_epoch_fail_and_a_sealed_stream_reports_its_seal()
     submit(&node, 2, poll(1, 7, 0, 0, false), &completed);
     assert!(receive(&completions, 2).is_err());
     append(&node, &config, 0);
-    submit(&node, 4, Request::Fence { epoch: 2 }, &completed);
+    // The current authority seals the stream; the fence keeps the sealed log.
+    submit(&node, 3, Request::Seal { epoch: 1 }, &completed);
+    receive(&completions, 3).unwrap();
+    submit(
+        &node,
+        4,
+        Request::Fence {
+            epoch: 2,
+            starts: Vec::new(),
+            unsynced_bytes: 0,
+        },
+        &completed,
+    );
     assert!(matches!(receive(&completions, 4), Ok(Response::Status(_))));
     submit(&node, 5, poll(1, 1, 0, 0, false), &completed);
     assert!(receive(&completions, 5).is_err());
@@ -233,7 +245,16 @@ fn parked_poll_wakes_on_a_sync_and_a_fence_answers_parked_polls() {
     assert_eq!(replies[&3].synced, Some(version(0)));
 
     submit(&node, 4, poll(1, 1, 1, WAIT_MS, false), &completed);
-    submit(&node, 5, Request::Fence { epoch: 2 }, &completed);
+    submit(
+        &node,
+        5,
+        Request::Fence {
+            epoch: 2,
+            starts: Vec::new(),
+            unsynced_bytes: 0,
+        },
+        &completed,
+    );
     let mut replies = HashMap::new();
     for _ in 0..2 {
         let completion = completions.recv_timeout(RECEIVE).unwrap();
@@ -255,7 +276,16 @@ fn hub_answers_polls_beyond_its_waiter_bound_at_once() {
     // Generation 0 never exceeds `after`, so only the poll beyond the bound replies.
     let first = completions.recv_timeout(RECEIVE).unwrap();
     assert_eq!(report(first.response).generation, 0);
-    submit(&node, polls + 1, Request::Fence { epoch: 2 }, &completed);
+    submit(
+        &node,
+        polls + 1,
+        Request::Fence {
+            epoch: 2,
+            starts: Vec::new(),
+            unsynced_bytes: 0,
+        },
+        &completed,
+    );
     let mut failed = 0;
     for _ in 0..MAX_WAITERS + 1 {
         let completion = completions.recv_timeout(RECEIVE).unwrap();
@@ -271,29 +301,33 @@ fn hub_answers_polls_beyond_its_waiter_bound_at_once() {
 }
 
 #[test]
-fn status_and_fence_report_the_owner_durability_tier() {
-    for tier in [DurabilityTier::Native, DurabilityTier::Synchronous] {
-        let temp = tempdir::TempDir::new("progress-tier").unwrap();
-        let config = config(&temp.path().join("node"));
-        let node = StorageNode::open(config, metrics()).unwrap();
-        node.set_durability(DurabilityConfig::with_tier(tier))
-            .unwrap();
-        let (completed, completions) = mpsc::sync_channel(2);
-        let status = Request::Status {
-            protocol: PROTOCOL,
-            database: Some(node.database()),
+fn status_and_fence_report_the_owner_state() {
+    let temp = tempdir::TempDir::new("progress-tier").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config, metrics()).unwrap();
+    node.set_durability(DurabilityConfig::default()).unwrap();
+    let (completed, completions) = mpsc::sync_channel(2);
+    let status = Request::Status {
+        protocol: PROTOCOL,
+        database: Some(node.database()),
+    };
+    submit(&node, 1, status, &completed);
+    submit(
+        &node,
+        2,
+        Request::Fence {
+            epoch: 1,
+            starts: Vec::new(),
+            unsynced_bytes: 0,
+        },
+        &completed,
+    );
+    for id in 1..=2 {
+        let Ok(Response::Status(StatusReply::Database(status))) = receive(&completions, id) else {
+            panic!("expected a status reply")
         };
-        submit(&node, 1, status, &completed);
-        submit(&node, 2, Request::Fence { epoch: 1 }, &completed);
-        for id in 1..=2 {
-            let Ok(Response::Status(StatusReply::Database(status))) = receive(&completions, id)
-            else {
-                panic!("expected a status reply")
-            };
-            assert_eq!(status.durability_tier, tier);
-            assert_eq!(status.incarnation, node.inventory.lock().incarnation());
-            assert!(status.recovery_clean);
-        }
+        assert_eq!(status.incarnation, node.inventory.lock().incarnation());
+        assert!(status.recovery_clean);
     }
 }
 
@@ -327,7 +361,7 @@ fn every_owner_open_is_a_new_incarnation() {
 #[test]
 fn failed_sync_is_unclean_until_the_owner_restarts() {
     let temp = tempdir::TempDir::new("progress-unclean").unwrap();
-    let (config, node) = native_node(&temp);
+    let (mut config, node) = native_node(&temp);
     let incarnation = node.status().unwrap().incarnation;
     let log = node.log_for_test(1);
     let (completed, completions) = mpsc::sync_channel(4);
@@ -360,7 +394,16 @@ fn failed_sync_is_unclean_until_the_owner_restarts() {
     assert!(!status.recovery_clean);
     // A lifecycle control still drains the flush queue: its barrier meets the
     // failed frontier and stops the owner.
-    submit(&node, 4, Request::Fence { epoch: 2 }, &completed);
+    submit(
+        &node,
+        4,
+        Request::Fence {
+            epoch: 2,
+            starts: Vec::new(),
+            unsynced_bytes: 0,
+        },
+        &completed,
+    );
     assert!(receive(&completions, 4).is_err());
     assert!(
         node.control_context
@@ -368,7 +411,7 @@ fn failed_sync_is_unclean_until_the_owner_restarts() {
             .load(Ordering::Acquire)
     );
     drop(node);
-    let reopened = StorageNode::open(config, metrics()).unwrap();
+    let reopened = open_live_node(&mut config, temp.path());
     let status = reopened.status().unwrap();
     assert_ne!(status.incarnation, incarnation);
     assert!(status.recovery_clean);
@@ -378,8 +421,8 @@ fn failed_sync_is_unclean_until_the_owner_restarts() {
 fn client_polls_over_a_dedicated_connection() {
     let temp = tempdir::TempDir::new("progress-client").unwrap();
     let tls = certificates(temp.path());
-    let config = config(&temp.path().join("node"));
-    let node = StorageNode::open(config.clone(), metrics()).unwrap();
+    let mut config = config(&temp.path().join("node"));
+    let node = open_live_node(&mut config, temp.path());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
     let shutdown = Arc::new(ServeShutdown::new().unwrap());
@@ -398,8 +441,7 @@ fn client_polls_over_a_dedicated_connection() {
     let shape = KeyShape::from_yaml(&config.shape_yaml).unwrap();
     let mut writer =
         Client::connect(&endpoint, &tls, timeout, config.partition.clone(), &shape).unwrap();
-    let status = writer.fence_to(1).unwrap();
-    assert_eq!(status.durability_tier, DurabilityTier::Native);
+    let status = writer.fence_to(1, Vec::new()).unwrap();
     append(&node, &config, 0);
     // The nudge syncs the appended batch itself: it raises the barrier demand,
     // the serving round publishes it, and the reply covers the append.
@@ -432,8 +474,8 @@ fn client_polls_over_a_dedicated_connection() {
 #[test]
 fn leased_owner_reports_the_adopted_and_synced_prefix() {
     use crate::distributed::write_timeline::WriteTimeline;
-    let fixture = live_client::leased_tests::Fixture::new(DurabilityTier::Native, 16384);
-    let mut writer = fixture.writer_without_ahead();
+    let fixture = live_client::leased_tests::Fixture::new(16384);
+    let mut writer = fixture.writer();
     for sequence in 0..2 {
         writer
             .submit_and_drain_leased_group(
@@ -601,13 +643,13 @@ fn parked_nudge_on_an_ended_syncer_answers_with_the_stopped_class() {
     let (config, node) = native_node(&temp);
     let log = node.stream_log_for_test(1);
     let frontier = log.frontier().unwrap().clone();
-    // End the syncer: the stop drains and the thread exits. A `wait_synced` on
+    // End the syncer: the stop drains and the thread exits. A `wait_flush` on
     // an unreachable target is the handshake: it returns Stopped exactly when
     // the syncer ended.
     frontier.stop();
     let unreachable = frontier.appended() + 1;
     assert_eq!(
-        frontier.wait_synced(unreachable, None),
+        frontier.wait_flush(unreachable, None),
         Err(FrontierError::Stopped),
         "the syncer must end before the test parks its poll"
     );
@@ -651,9 +693,7 @@ fn barrier_wake_waits_for_the_served_round_not_the_report() {
     let log = node.log_for_test(1);
     // No syncer is spawned: the demand can only be served by the test itself,
     // so the assertions below are deterministic.
-    let frontier = log
-        .attach_frontier(&DurabilityConfig::with_tier(DurabilityTier::Native))
-        .unwrap();
+    let frontier = log.attach_frontier(&DurabilityConfig::default()).unwrap();
     let (_, epoch) = frontier.request_barrier_sync().unwrap();
     let (completed, _completions) = mpsc::sync_channel(1);
     let waiter = Waiter {

@@ -481,46 +481,6 @@ class SiteCustomizeGuardTests(unittest.TestCase):
         self.assertNotIn('rehearsal egress blocked', result.stderr)
         self.assertIn('Connection refused', result.stderr)
 
-    def test_verbs_probe_records_the_compiled_out_provider(self):
-        # The seal carries the CI software prefix, which has no verbs provider.
-        # The rehearsal substitutes a marked body that still names the provider
-        # the receipt validates, after capturing the probe's own debug reason.
-        binary = self.directory / 'bin'
-        binary.mkdir()
-        calls = self.directory / 'fi-info-calls'
-        fake = binary / 'fi_info'
-        fake.write_text(
-            '#!/bin/sh\n'
-            'echo "$@" >> ' + str(calls) + '\n'
-            'case "$1 $2" in\n'
-            '  "-p verbs"*)\n'
-            '    echo "libfabric:1::core:core:ofi_register_provider():526<info> '
-            'registering provider: ofi_rxm (206.0)" >&2\n'
-            '    echo "libfabric:1::core:core:ofi_register_provider():526<info> '
-            'registering provider: tcp (206.0)" >&2\n'
-            '    echo "libfabric:1:ofi_rxm:core:core:ofi_layering_ok():1263<info> '
-            'Provider ofi_rxm is excluded" >&2\n'
-            '    echo "fi_getinfo: -61 (No data available)" >&2\n'
-            '    exit 1 ;;\n'
-            'esac\n'
-            'echo "fi_info: 2.6.0"\n'
-            'echo "libfabric: 2.6.0"\n')
-        fake.chmod(0o755)
-        environment = dict(self.environment)
-        environment['PATH'] = str(binary) + ':' + environment['PATH']
-        result = self.run_python(
-            'import gcp_image_qualify\n'
-            'print(gcp_image_qualify.command(["fi_info", "-p", "verbs;ofi_rxm"]))',
-            environment)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('provider: verbs;ofi_rxm', result.stdout)
-        self.assertIn('rehearsal-substitution:', result.stdout)
-        self.assertIn('Provider ofi_rxm is excluded', result.stdout)
-        self.assertIn('-61 (No data available)', result.stdout)
-        invoked = calls.read_text()
-        self.assertIn('-p verbs;ofi_rxm', invoked)
-        self.assertIn('-p verbs\n', invoked)
-
 
 class RouteEvidenceTests(unittest.TestCase):
     """The guest fallback must keep `_route(peer, source, ...)` argument roles."""

@@ -4,10 +4,9 @@
 //! option A. The coordinator poller and the owner session thread each wait in one
 //! `poll(2)` on a fixed set of descriptors instead of repeating empty sweeps:
 //!
-//! - transport readiness: the session socket on TCP, or the provider CQ wait fd
-//!   armed by `fi_trywait` plus the TCP liveness socket on OFI verbs;
-//! - local wakes: an eventfd that the owner's durable-progress completion path
-//!   signals after it publishes the reply, the listener's shutdown eventfd, or the
+//! - transport readiness: the session socket;
+//! - local wakes: an eventfd that the owner's control completion path signals
+//!   after it publishes a reply, the listener's shutdown eventfd, or the
 //!   coordinator poller's stop eventfd;
 //! - the nearest existing deadline.
 //!
@@ -75,7 +74,7 @@ impl WakeFd {
     }
 }
 
-/// Wakes the owner session of one durable-progress request after its reply is
+/// Wakes the owner session of one control request after its reply is
 /// published. Owner: the request's `ControlWork`, then its hub `Waiter`. It is
 /// dropped only after `control::deliver` sent the `WorkCompletion` to the bounded
 /// session inbox (or after the reply was abandoned by a panic), so a session that
@@ -110,7 +109,7 @@ impl Drop for CompletionNotify {
 /// What ended one parked wait. A caller always sweeps again afterwards.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Woke {
-    /// Socket or CQ readiness (including peer close or socket error).
+    /// Socket readiness (including peer close or socket error).
     Transport,
     /// The owner's durable-progress completion eventfd.
     Completion,
@@ -125,14 +124,12 @@ pub(super) enum Woke {
 #[derive(Clone, Copy)]
 enum Role {
     Socket,
-    #[cfg(any(test, feature = "experimental-fabric"))]
-    Cq,
     Completion,
     Stop,
 }
 
-/// CQ fd, liveness socket, completion wake, listener shutdown and database close.
-const WAIT_FDS: usize = 5;
+/// Socket, completion wake, listener shutdown and database close.
+const WAIT_FDS: usize = 4;
 
 /// The fixed descriptor set of one parked wait, on the stack.
 pub(super) struct WaitSet {
@@ -202,33 +199,6 @@ impl WaitSet {
         self.add(socket.as_raw_fd(), libc::POLLOUT, Role::Socket)
     }
 
-    /// A provider CQ wait fd, valid only after `fi_trywait` armed it.
-    #[cfg(any(test, feature = "experimental-fabric"))]
-    fn cq(&mut self, fd: RawFd) -> io::Result<()> {
-        self.add(fd, libc::POLLIN, Role::Cq)
-    }
-
-    /// Adds an OFI session's readiness from the result of arming its CQ wait fd
-    /// (`Endpoint::arm_wait_fd`): the armed CQ fd plus the TCP control socket,
-    /// which reports peer loss while replies travel over OFI. `Ok(false)`: the
-    /// provider has queued work or the endpoint is not quiescent; the caller
-    /// does not block and returns to its normal progress (no fixed delay).
-    /// # Errors
-    /// A failed arm: the readiness capability is lost on this route.
-    #[cfg(any(test, feature = "experimental-fabric"))]
-    pub(super) fn armed_cq(
-        &mut self,
-        armed: io::Result<Option<RawFd>>,
-        liveness: &TcpStream,
-    ) -> Result<bool, TcpError> {
-        let Some(fd) = armed.map_err(TcpError::wait_unavailable)? else {
-            return Ok(false);
-        };
-        self.cq(fd)?;
-        self.socket(liveness)?;
-        Ok(true)
-    }
-
     pub(super) fn completion(&mut self, wake: &WakeFd) -> io::Result<()> {
         self.add(wake.raw(), libc::POLLIN, Role::Completion)
     }
@@ -247,7 +217,7 @@ impl WaitSet {
     /// timeout return is at or past the deadline and the caller never re-enters
     /// for a sub-millisecond remainder.
     /// # Errors
-    /// A failed `poll`, an invalid descriptor, or an error condition on a CQ or
+    /// A failed `poll`, an invalid descriptor, or an error condition on an
     /// eventfd: the readiness capability is lost. Socket errors and hangups are
     /// `Woke::Transport`, so ordinary progress reports the peer loss.
     pub(super) fn wait(&mut self) -> io::Result<Woke> {
@@ -320,12 +290,6 @@ impl WaitSet {
             let failed = descriptor.revents & libc::POLLERR != 0;
             let next = match role {
                 Role::Socket => Woke::Transport,
-                #[cfg(any(test, feature = "experimental-fabric"))]
-                Role::Cq if failed => {
-                    return Err(io::Error::other("fabric completion queue wait fd failed"));
-                }
-                #[cfg(any(test, feature = "experimental-fabric"))]
-                Role::Cq => Woke::Transport,
                 Role::Completion | Role::Stop if failed => {
                     return Err(io::Error::other("durable progress wake fd failed"));
                 }
@@ -352,8 +316,18 @@ impl TcpError {
     }
 
     /// The owner's close notice, classified by its stable prefix.
+    ///
+    /// A request that outlived the owner's deadline is a timeout at its
+    /// caller too. Treating the notice as an untyped failure would let a late
+    /// read control request poison the read authority for every member.
     pub(super) fn owner_closed(reason: &str) -> Self {
-        let mut error = Self::new(format!("owner closed the session: {reason}"));
+        let timed_out = reason.starts_with("owner request deadline expired:");
+        let kind = if timed_out {
+            std::io::ErrorKind::TimedOut
+        } else {
+            std::io::ErrorKind::Other
+        };
+        let mut error = Self::with_kind(kind, format!("owner closed the session: {reason}"));
         error.wait_unavailable = reason.starts_with(WAIT_UNAVAILABLE);
         error
     }
@@ -539,7 +513,7 @@ impl CompletionWake {
         }
     }
 
-    /// The session's eventfd, allocated at its first durable-progress request.
+    /// The session's eventfd, allocated at its first worker request.
     pub(super) fn fd(&self) -> Option<&WakeFd> {
         self.wake.as_deref()
     }

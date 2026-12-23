@@ -110,7 +110,7 @@ Current findings (run against dcf14765):
   admitted the Valkey RDMA runtime; package manifest
   `06d8d1dc1191671568ab55b6a49d70fd401216d2e42d55dd2f1c61958ce1711f`.
   `valkey-server`, `valkey-cli`, `valkey-benchmark`, `kv-research`,
-  `runtime/valkey-rdma.json` and the sealed libfabric are present; the launch
+  `runtime/valkey-rdma.json` are present; the launch
   image provides `ib_read_lat`, `ib_send_lat`, `fio`, `nvme` and `rdma`.
 - **S2 FAILED as expected.** Launch #2 evidence
   (`bench-328ca80343ce475f`) predates PR #191 and contains no

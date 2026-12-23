@@ -1,10 +1,12 @@
-//! Current-generation file cap: 2048 files per owner per incarnation.
+//! Cap on the unretired current-generation files of one owner.
 use super::*;
-use crate::distributed::durability::{DurabilityConfig, DurabilityTier};
-use crate::distributed::nvmeof::{CurrentFileCapExhausted, MAX_CURRENT_FILES_PER_OWNER};
+use crate::distributed::durability::DurabilityConfig;
+use crate::distributed::nvmeof::CurrentFileCapExhausted;
 use crate::wal::position::WalFileId;
 
 const FILE_BYTES: u64 = 4096;
+/// Unretired file cap of the fixtures.
+const CAP: u64 = 8;
 
 fn cap_fixture() -> (tempdir::TempDir, PartitionConfig, PartitionLog) {
     let temp = tempdir::TempDir::new("current-file-cap").unwrap();
@@ -18,6 +20,7 @@ fn cap_fixture() -> (tempdir::TempDir, PartitionConfig, PartitionLog) {
         metrics(),
     )
     .unwrap();
+    log.set_file_cap_for_test(CAP);
     (temp, config, log)
 }
 
@@ -30,12 +33,12 @@ fn set_position(log: &PartitionLog, file_index: u64) {
         .set_position_for_test(file_index * FILE_BYTES);
 }
 
-fn set_namespace_synced(log: &PartitionLog, file_index: u64) {
-    log.state.lock().namespace_synced_file = Some(WalFileId::from_u64(file_index));
+fn set_prepared(log: &PartitionLog, file_index: u64) {
+    log.state.lock().prepared_file = Some(WalFileId::from_u64(file_index));
 }
 
 /// Create files `1..=file_index` through the mapper, then place the allocator
-/// at the start of `file_index` with the previous file witnessed.
+/// at the start of `file_index` with the previous file prepared.
 fn advance_to_file(log: &PartitionLog, file_index: u64) {
     let preparer = {
         let state = log.state.lock();
@@ -51,7 +54,7 @@ fn advance_to_file(log: &PartitionLog, file_index: u64) {
             .unwrap_or_else(|error| panic!("prepare file {file}: {error}"));
     }
     set_position(log, file_index);
-    set_namespace_synced(log, file_index - 1);
+    set_prepared(log, file_index - 1);
 }
 
 fn wal_path(log: &PartitionLog, file_index: u64) -> PathBuf {
@@ -62,41 +65,56 @@ fn wal_path(log: &PartitionLog, file_index: u64) -> PathBuf {
 
 fn assert_refusal_state(log: &PartitionLog, last: u64) {
     assert!(
-        !wal_path(log, MAX_CURRENT_FILES_PER_OWNER).exists(),
+        !wal_path(log, CAP).exists(),
         "the refused file is not created"
-    );
-    assert!(
-        !crate::distributed::storage::file_inventory::witnessed_files(&log.path)
-            .unwrap()
-            .contains(&MAX_CURRENT_FILES_PER_OWNER),
-        "the refused file has no namespace witness"
     );
     assert!(
         log.state.lock().poison.is_none(),
         "the refusal does not poison the log"
     );
     assert_eq!(
-        log.state.lock().namespace_synced_file,
+        log.state.lock().prepared_file,
         Some(WalFileId::from_u64(last)),
-        "the durable namespace high-water is unchanged"
+        "the prepared high-water is unchanged"
     );
 }
 
 #[test]
-fn lease_accepts_the_2048th_file_and_refuses_the_2049th() {
+fn a_retired_file_makes_room_below_the_cap() {
     let (_temp, config, log) = cap_fixture();
-    let last = MAX_CURRENT_FILES_PER_OWNER - 1;
+    advance_to_file(&log, CAP - 1);
+    set_position(&log, CAP);
+    set_prepared(&log, CAP - 1);
+    let refused = log.prepare_next_live_file().unwrap_err();
+    assert!(
+        matches!(refused, StorageError::CurrentFileCapExhausted(_)),
+        "eight unretired files fill the cap: {refused:?}"
+    );
+    {
+        let mut state = log.state.lock();
+        let root = std::sync::Arc::make_mut(state.wal_root.as_mut().unwrap());
+        root.retired
+            .insert_authorized_batch(&[0], config.wal_file_bytes)
+            .unwrap();
+    }
+    assert_eq!(log.prepare_next_live_file().unwrap(), Some(CAP));
+}
+
+#[test]
+fn lease_accepts_the_last_file_below_the_cap_and_refuses_the_next() {
+    let (_temp, config, log) = cap_fixture();
+    let last = CAP - 1;
     advance_to_file(&log, last - 1);
     set_position(&log, last);
-    set_namespace_synced(&log, last - 1);
+    set_prepared(&log, last - 1);
     assert!(
         !wal_path(&log, last).exists(),
-        "the 2048th file does not exist before the lease"
+        "the last allowed file does not exist before the lease"
     );
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     assert_eq!(
         extent.segment.file_index, last,
-        "the 2048th file is accepted"
+        "the last allowed file is accepted"
     );
     assert!(wal_path(&log, last).exists(), "the accepted file exists");
     // Close the extent so the allocator can advance to the next file. Write
@@ -119,33 +137,33 @@ fn lease_accepts_the_2048th_file_and_refuses_the_2049th() {
     else {
         panic!("expected CurrentFileCapExhausted, got {refused:?}");
     };
-    assert_eq!(current_files, MAX_CURRENT_FILES_PER_OWNER);
-    assert_eq!(cap, MAX_CURRENT_FILES_PER_OWNER);
+    assert_eq!(current_files, CAP);
+    assert_eq!(cap, CAP);
     assert_refusal_state(&log, last);
 }
 
 #[test]
-fn preallocation_accepts_the_2048th_file_and_refuses_the_2049th() {
+fn preallocation_accepts_the_last_file_below_the_cap_and_refuses_the_next() {
     let (_temp, _config, log) = cap_fixture();
-    let last = MAX_CURRENT_FILES_PER_OWNER - 1;
+    let last = CAP - 1;
     advance_to_file(&log, last - 1);
-    set_namespace_synced(&log, last - 1);
+    set_prepared(&log, last - 1);
     assert!(
         !wal_path(&log, last).exists(),
-        "the 2048th file does not exist before preparation"
+        "the last allowed file does not exist before preparation"
     );
     assert_eq!(
         log.prepare_next_live_file().unwrap(),
         Some(last),
-        "the 2048th file is prepared"
+        "the last allowed file is prepared"
     );
     assert!(wal_path(&log, last).exists(), "the prepared file exists");
     assert_eq!(
-        log.state.lock().namespace_synced_file,
+        log.state.lock().prepared_file,
         Some(WalFileId::from_u64(last)),
-        "the prepared file is witnessed"
+        "the prepared file is recorded"
     );
-    set_position(&log, MAX_CURRENT_FILES_PER_OWNER);
+    set_position(&log, CAP);
     let refused = log.prepare_next_live_file().unwrap_err();
     let StorageError::CurrentFileCapExhausted(CurrentFileCapExhausted {
         current_files, cap, ..
@@ -153,20 +171,20 @@ fn preallocation_accepts_the_2048th_file_and_refuses_the_2049th() {
     else {
         panic!("expected CurrentFileCapExhausted, got {refused:?}");
     };
-    assert_eq!(current_files, MAX_CURRENT_FILES_PER_OWNER);
-    assert_eq!(cap, MAX_CURRENT_FILES_PER_OWNER);
+    assert_eq!(current_files, CAP);
+    assert_eq!(cap, CAP);
     assert_refusal_state(&log, last);
 }
 
 #[test]
-fn cap_refusal_still_prefills_the_last_fragments_of_the_2048th_file() {
+fn cap_refusal_prefills_nothing() {
     let (_temp, _config, log) = cap_fixture();
-    let durability = DurabilityConfig::with_tier(DurabilityTier::Synchronous);
+    let durability = DurabilityConfig::default();
     log.attach_frontier(&durability).unwrap();
-    let last = MAX_CURRENT_FILES_PER_OWNER - 1;
+    let last = CAP - 1;
     advance_to_file(&log, last - 1);
     set_position(&log, last);
-    set_namespace_synced(&log, last);
+    set_prepared(&log, last);
     let before = log.live_file_preparation_stats().live_file_prewrite_bytes;
     let refused = log.prepare_next_live_file().unwrap_err();
     assert!(
@@ -174,12 +192,12 @@ fn cap_refusal_still_prefills_the_last_fragments_of_the_2048th_file() {
         "the next file is refused: {refused:?}"
     );
     let after = log.live_file_preparation_stats().live_file_prewrite_bytes;
-    assert!(
-        after > before,
-        "the cap refusal still prefills the last fragment of file {last}: {before} -> {after}"
+    assert_eq!(
+        after, before,
+        "the cap refusal writes no fragment of file {last}: {before} -> {after}"
     );
     assert!(
-        !wal_path(&log, MAX_CURRENT_FILES_PER_OWNER).exists(),
+        !wal_path(&log, CAP).exists(),
         "the refused file is not created"
     );
 }
@@ -188,12 +206,12 @@ fn cap_refusal_still_prefills_the_last_fragments_of_the_2048th_file() {
 fn concurrent_preallocation_cannot_pass_the_cap() {
     let (_temp, _config, log) = cap_fixture();
     let log = Arc::new(log);
-    let last = MAX_CURRENT_FILES_PER_OWNER - 1;
+    let last = CAP - 1;
     advance_to_file(&log, last - 1);
-    set_namespace_synced(&log, last - 1);
+    set_prepared(&log, last - 1);
     assert!(
         !wal_path(&log, last).exists(),
-        "the 2048th file does not exist before the race"
+        "the last allowed file does not exist before the race"
     );
     let barrier = Arc::new(std::sync::Barrier::new(8));
     let mut workers = Vec::new();
@@ -210,22 +228,25 @@ fn concurrent_preallocation_cannot_pass_the_cap() {
         results
             .iter()
             .any(|result| matches!(result, Ok(Some(file)) if *file == last)),
-        "one worker prepared the 2048th file: {results:?}"
+        "one worker prepared the last allowed file: {results:?}"
     );
     assert!(
         results.iter().all(|result| !matches!(
             result,
-            Ok(Some(file)) if *file >= MAX_CURRENT_FILES_PER_OWNER
+            Ok(Some(file)) if *file >= CAP
         )),
         "no worker prepared a file past the cap: {results:?}"
     );
-    assert!(wal_path(&log, last).exists(), "the 2048th file exists");
     assert!(
-        !wal_path(&log, MAX_CURRENT_FILES_PER_OWNER).exists(),
-        "the 2049th file does not exist"
+        wal_path(&log, last).exists(),
+        "the last allowed file exists"
+    );
+    assert!(
+        !wal_path(&log, CAP).exists(),
+        "the file past the cap does not exist"
     );
     // Race at the refused boundary: every worker must get the typed error.
-    set_position(&log, MAX_CURRENT_FILES_PER_OWNER);
+    set_position(&log, CAP);
     let barrier = Arc::new(std::sync::Barrier::new(8));
     let mut workers = Vec::new();
     for _ in 0..8 {
@@ -244,8 +265,8 @@ fn concurrent_preallocation_cannot_pass_the_cap() {
         );
     }
     assert!(
-        !wal_path(&log, MAX_CURRENT_FILES_PER_OWNER).exists(),
-        "no concurrent preparer created the 2049th file"
+        !wal_path(&log, CAP).exists(),
+        "no concurrent preparer created the file past the cap"
     );
     assert!(
         log.state.lock().poison.is_none(),

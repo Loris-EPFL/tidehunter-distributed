@@ -12,37 +12,44 @@
 //! native-routed index references and bounded in-flight complete batches.
 
 use super::codec::{CompleteBatch, Mutation};
-use super::durability::{DurabilityTier, DurableCutConfig};
+use super::group::FrameBatches;
 pub use super::hybrid::HybridIndexConfig;
 use super::hybrid::StoredSnapshot;
+#[cfg(test)]
 use super::hybrid::loader::CutLatch;
 use super::hybrid::loader::{CutSources, allocation_capacity};
 use super::hybrid::position::VersionPosition;
-use super::hybrid::read::ValueReader;
-use super::hybrid::region::StreamFront;
+use super::hybrid::read::{ValueReader, is_empty_value_position};
+use super::hybrid::region::{HybridRegionStore, StreamFront};
 use super::hybrid::replay::{ReplayTransport, replay_into};
 use super::hybrid::table::{HybridTable, ResolvedValue};
-use super::native_publication::NativePublicationRouting;
-use super::reference_directory::ReferenceDirectory;
+#[cfg(test)]
+use super::storage::read_metadata;
 use super::storage::{
-    DurableBatch, PartitionConfig, PartitionStats, StaticInventory, WAL_REPLAY_WINDOW_BATCHES,
-    encode_metadata, install_metadata, read_metadata,
+    DurableBatch, PartitionConfig, PartitionStats, ScanStart, StaticInventory,
+    WAL_REPLAY_WINDOW_BATCHES, check_frame_capacity, decode_metadata, encode_metadata,
+    install_metadata, read_metadata_payload,
 };
 use super::storage::{LocalDbError, LocalDbStats, LocalInventoryConfig};
 use super::tcp::{
-    Client, DEFAULT_ARCHIVE_QUEUE_SIZE, MAX_ARCHIVE_QUEUE_SIZE, OwnerGenerationState, TlsFiles,
+    Client, DEFAULT_ARCHIVE_QUEUE_SIZE, MAX_ARCHIVE_QUEUE_SIZE, NodeStatus, OwnerGenerationState,
+    Receipts, TlsFiles,
 };
-use super::types::{BatchId, BatchVersion, MutationVersion};
+use super::types::{BatchVersion, MutationVersion};
 use super::write_timeline::{WriteTimeline, WriteTimelineSample, WriteTimelineStage, WriteWait};
+use crate::db::CONTROL_REGION_FILE;
 use crate::key_shape::{KeyShape, KeySpace};
+use crate::large_table::LevelStamp;
 use crate::lock::DbLock;
 use crate::metrics::Metrics;
 use minibytes::Bytes;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 pub(crate) use std::collections::VecDeque;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -65,11 +72,10 @@ pub(crate) use authority_lifecycle::drop_db;
 pub use authority_lifecycle::{AuthorityLifecycle, OwnerControlConfig};
 mod concurrent;
 mod dead_wal_files;
+mod owner_sessions;
 mod r1_events;
 mod relocation;
 pub use concurrent::ConcurrentRemoteDatabase;
-#[cfg(feature = "experimental-fabric")]
-pub use concurrent::FabricProviderEvidence;
 pub use concurrent::LiveFinalShutdownEvidence;
 pub(crate) use relocation::RelocationReport;
 #[cfg(feature = "test_methods")]
@@ -77,18 +83,17 @@ pub(crate) use relocation::{CallbackDecision, RelocationGate};
 mod durable_cut;
 pub use coordinator_io::{
     CoordinatorIoSnapshot, FileIo, coordinator_io_snapshot, diagnostics_clock_ns,
-    set_coordinator_allocation_accounting,
 };
-pub use durable_cut::{DurableCutStats, RecoveredCut};
+pub use durable_cut::{DurableCutStats, RecoveredCut, RecoveryReason};
 mod archive_retirement;
 mod fencing_generations;
 pub(crate) mod file_inventory;
 use fencing_generations::AuthorityGeneration;
 #[cfg(test)]
 use fencing_generations::GenerationState;
-pub(crate) mod checkpoint_read;
+#[cfg(test)]
+mod checkpoint_read;
 pub(crate) mod pending_read;
-pub use checkpoint_read::ReadCheckpoint;
 pub(crate) use pending_read::ReadTraceChild;
 pub use pending_read::ReadTraceSnapshot;
 pub(crate) mod write_core;
@@ -102,17 +107,13 @@ use write_core::worker_group::{GroupDrain, WorkerPolicy, take_ready_group};
 pub(crate) mod read_cache;
 mod transports;
 pub use pending_read::ReadProfileMonitor;
-use pending_read::ReadService;
-pub use read_cache::{
-    KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheShardLoad, ReadCacheShardStats,
-    ReadCacheStats,
-};
+use pending_read::{PositionHashBuilder, ReadService};
+pub use read_cache::{KEYSPACE_COUNTER_COUNT, PerKeyspaceReadCacheStats, ReadCacheStats};
 use read_cache::{ReadCache, ReadCachePolicy};
-mod snapshots;
-pub use snapshots::{RemoteReadProfile, ShutdownStats};
 
-pub const BACKEND_ID: &str = "tidehunter-tcp-rf1";
 const MANIFEST: &str = "tcp-database-authority-v1";
+/// Resolved settings written at the end of a successful distributed open.
+const EFFECTIVE_SETTINGS_FILE: &str = "effective-settings.json";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RemoteEndpoint {
@@ -172,47 +173,6 @@ pub(crate) fn expected_controller_nqns(
 /// overlap a write of the fresh page above it; one reproduces the
 /// single-page-write sequence exactly.
 pub(crate) const PACKED_PAGE_INFLIGHT_DEFAULT: usize = 2;
-
-/// Physical frame layout of a leased owner stream.
-///
-/// `off` is the block layout: every frame is rounded up to `LIVE_BLOCK_SIZE`
-/// and written at its own block-aligned offset, byte-identical to the layout
-/// before packed writes existed. `pack` lays frames out back to back with their
-/// exact 8-byte-aligned length and rewrites the open block page as frames
-/// arrive (design `local://ParLeased.md` §15-§17). Packing removes the 4 KiB
-/// per-frame padding at small values; the page rewrite relies on the native
-/// tier's page-cache acknowledgement rule, so `pack` is refused at the
-/// synchronous tier (§16.4 fallback (a)).
-///
-/// The config field is optional. An absent key resolves by tier through
-/// [`RemoteDatabaseConfig::effective_frame_packing`]: `pack` at the native
-/// tier, matching single-host exact-length WAL appends, and `off` at the
-/// synchronous tier, which cannot rewrite a page.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FramePacking {
-    /// Block-rounded frames at block-aligned offsets.
-    Off,
-    /// Exact-length frames packed back to back; whole pages are the write unit.
-    Pack,
-}
-
-impl FramePacking {
-    /// The config label, also used by documentation and reports.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Pack => "pack",
-        }
-    }
-
-    /// Whether exact-length packed frames are selected.
-    #[must_use]
-    pub const fn is_pack(self) -> bool {
-        matches!(self, Self::Pack)
-    }
-}
 
 /// The seal rule an owner worker applies to leased frames.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -313,7 +273,8 @@ impl LeasedSealPolicy {
 
 /// Unknown keys fail at parse: a key of a removed mode (for example
 /// `history_persistence` or `checkpoint_mode`) is never silently ignored.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemoteDatabaseConfig {
     /// Storage geometry. The database identity is provisioned at first open
     /// and stored in the authority; it never appears in documents.
@@ -335,17 +296,19 @@ pub struct RemoteDatabaseConfig {
     /// behind a slow owner (backpressure) instead of failing their outcome wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_timeout: Option<Duration>,
-    /// Resident suffix identities and ordering slots, not a lifetime write limit.
-    /// Completed identities leave the bounded retry window as newer batches publish.
-    pub max_admitted_batches: usize,
+    /// Unfinished batches and writes waiting for an outcome. Every owner keeps
+    /// at least one write window, so with many owners the total can be above
+    /// it; with few owners they split it.
     pub max_pending_batches: usize,
+    /// Every write bound equals `max_pending_batches`, so a test fills the
+    /// window with a few batches.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) fixed_window: bool,
     pub max_pending_bytes: usize,
     /// Queued and active append commands per owner; one transport slot is reserved for control.
     #[serde(default = "default_owner_append_occupancy")]
     pub owner_append_occupancy: usize,
-    /// Dispatch full per-node groups during admission; drain remains the ack barrier.
-    #[serde(default = "default_pipeline")]
-    pub pipelined_writes: bool,
     /// Leased live writes only: before each frame submission, the owner
     /// worker polls the owner queue again and merges groups that became
     /// READY after the drain at the top of its turn. `false` keeps only that
@@ -360,10 +323,9 @@ pub struct RemoteDatabaseConfig {
     /// in flight, whatever `ceil(unresolved / leased_min_batches_per_frame)`
     /// would allow. Absent means the transport flight window, the §5.5 clamp;
     /// packed pages set 2. A configured value must satisfy
-    /// `page_writes * max_write_bytes <= resume_retain_bytes` (two write
-    /// windows, 64 MiB cap), where `max_write_bytes` is the largest frame or,
-    /// for packed pages, the largest page write; else open fails: a resume
-    /// window could not retain the writes this cap admits.
+    /// `page_writes * max_write_bytes <= page write budget` (two write
+    /// windows, 64 MiB cap), where `max_write_bytes` is the largest page
+    /// write; else open fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_inflight: Option<usize>,
     /// Experiment knob: microseconds a ready group may wait at the in-flight
@@ -433,41 +395,21 @@ pub struct RemoteDatabaseConfig {
     )]
     pub tracker_linger_us: u64,
     /// Derivative verified-record cache. Zero disables it; never authoritative.
+    ///
+    /// A value is cached only if it fits one shard of the budget: at most about
+    /// 0.92 MiB at 8 and 64 MiB, 3.68 MiB at 256 MiB and 7.36 MiB at 512 MiB,
+    /// growing with the budget above that. Under the Sui policy the unprotected
+    /// keyspaces get three quarters of these.
     #[serde(default = "default_read_cache_bytes")]
     pub read_cache_bytes: usize,
     /// Explicit host slice for cache ownership and bounded pending read buffers.
     #[serde(default = "default_read_memory_allowance_bytes")]
     pub read_memory_allowance_bytes: usize,
-    /// Read lanes per owner. Absent resolves at open to half the coordinator
-    /// host's available CPU parallelism, clamped to
-    /// 1..=[`Self::MAX_AUTO_READ_LANES`]. The count is per owner and does not
-    /// divide by the owner count. An explicit value wins and must be in
-    /// 1..=1024. The live read buffers of every lane are charged against
-    /// [`Self::read_memory_allowance_bytes`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub read_lanes: Option<usize>,
-    /// Cached subsystem grants per read lane (default 32). One lane's shared
-    /// ring keeps serving every grant; only the grant metadata is evicted LRU
-    /// beyond this bound.
-    #[serde(default = "default_read_grants_per_lane")]
-    pub read_grants_per_lane: usize,
-    /// Requested file pins per read lane (default 64). The effective table is
-    /// capped so every lane's pins plus the non-lane reserve stay below the
-    /// owner's 1024 live-pin cap.
-    #[serde(default = "default_read_pins_per_lane")]
-    pub read_pins_per_lane: usize,
-    /// Inline live reads one lane admits at the same time. Default 8; one is
-    /// the exclusive-lane behavior. Each admitted flight holds one ring
-    /// request credit (SQE slots and bytes) reserved before submission, so the
-    /// bound never over-admits the ring. An admitted flight that cannot
-    /// reserve falls back to the lane worker.
-    #[serde(default = "default_max_inline_reads_per_lane")]
-    pub max_inline_reads_per_lane: usize,
-    /// Pin live read workers to hardware-queue CPUs once a namespace is known.
-    /// Default off; an explicit `true` enables pinning. Best effort: affinity
-    /// failures are counted and do not fail reads.
-    #[serde(default = "default_pin_read_lanes")]
-    pub pin_read_lanes: bool,
+    /// Cached subsystem grants per owner (default 32). One owner-wide table
+    /// serves every direct read; only the grant metadata is evicted LRU beyond
+    /// this bound.
+    #[serde(default = "default_read_grants_per_owner")]
+    pub read_grants_per_owner: usize,
     /// Hold a zero CPU DMA latency request for the rest of the process, so the
     /// host stays out of the idle states that add wake latency. Absent means
     /// off. The request belongs to the process, not to this database: once an
@@ -502,18 +444,6 @@ pub struct RemoteDatabaseConfig {
     /// The leased live owner-WAL NVMe-oF route; required. Remote databases have
     /// no other data path.
     pub live_nvme: super::tcp::LiveClientConfig,
-    /// The durable cut of Native-tier recovery. Absent means the default lags.
-    #[serde(default, skip_serializing_if = "DurableCutConfig::is_default")]
-    pub durable_cut: DurableCutConfig,
-    /// Physical frame layout of the leased owner-WAL stream. An explicit value
-    /// wins. An absent key resolves by tier through
-    /// [`Self::effective_frame_packing`]: `pack` at the native tier, whose
-    /// exact-length frames match the single-host WAL append, and `off` at the
-    /// synchronous tier, whose rewrite unit is the device's 512-byte power-fail
-    /// unit rather than the exported 4 KiB block. An explicit `pack` is refused
-    /// at the synchronous tier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frame_packing: Option<FramePacking>,
     /// The native index configuration of the coordinator's `LargeTable`,
     /// `IndexFlusher`, control region and relocation policy (including native
     /// `relocation_max_reclaim_pct`, the one source of that value): Sui's
@@ -524,191 +454,16 @@ pub struct RemoteDatabaseConfig {
     pub index: HybridIndexConfig,
 }
 
-enum RemovedConfigKey {
-    ParallelPublication,
-    Named(&'static str),
-}
-
-/// The named removal of the serial publication mode and its two companion
-/// settings. A present key fails at parse, before the unknown-field pass can
-/// turn it into a generic error; a new document never writes any of them.
-fn removed_config_key(key: &str) -> Option<RemovedConfigKey> {
-    match key {
-        "parallel_publication" => Some(RemovedConfigKey::ParallelPublication),
-        "publication_defer_finalize" => Some(RemovedConfigKey::Named(
-            "remote_db.publication_defer_finalize was removed: publication finalizes inline; remove the key",
-        )),
-        "publication_combine_budget_us" => Some(RemovedConfigKey::Named(
-            "remote_db.publication_combine_budget_us was removed: publication has no combine budget; remove the key",
-        )),
-        "visibility" => Some(RemovedConfigKey::Named(
-            "remote_db.visibility was removed from the main line; the only visibility is native. Remove the key. The stronger contract is on feat/nvmeof-extras.",
-        )),
-        "recovery" => Some(RemovedConfigKey::Named(
-            "remote_db.recovery was removed from the main line; the only recovery contract is native. Remove the key. The stronger contract is on feat/nvmeof-extras.",
-        )),
-        _ => None,
-    }
-}
-
-/// Mirror of [`RemoteDatabaseConfig`] for the serde remote derive. It exists
-/// only so deserialization can check the removed keys on the raw value before
-/// the unknown-field pass; the compiler requires every field to stay in step.
-#[derive(Deserialize)]
-#[serde(remote = "RemoteDatabaseConfig", deny_unknown_fields)]
-struct RemoteDatabaseConfigDef {
-    #[serde(with = "authority_lifecycle::storage_geometry")]
-    storage: LocalInventoryConfig,
-    endpoints: Vec<RemoteEndpoint>,
-    tls: TlsFiles,
-    timeout: Duration,
-    #[serde(default)]
-    admission_timeout: Option<Duration>,
-    max_admitted_batches: usize,
-    max_pending_batches: usize,
-    max_pending_bytes: usize,
-    #[serde(default = "default_owner_append_occupancy")]
-    owner_append_occupancy: usize,
-    #[serde(default = "default_pipeline")]
-    pipelined_writes: bool,
-    #[serde(default = "default_leased_submit_redrain")]
-    leased_submit_redrain: bool,
-    #[serde(default)]
-    target_inflight: Option<usize>,
-    #[serde(default)]
-    max_wait_us: u64,
-    #[serde(default = "default_leased_min_batches_per_frame")]
-    leased_min_batches_per_frame: f64,
-    #[serde(default)]
-    leased_seal_mode: LeasedSealMode,
-    #[serde(default)]
-    inbox_spin_us: u64,
-    #[serde(default)]
-    ack_spin_us: u64,
-    #[serde(default = "default_tracker_linger_us")]
-    tracker_linger_us: u64,
-    #[serde(default = "default_read_cache_bytes")]
-    read_cache_bytes: usize,
-    #[serde(default = "default_read_memory_allowance_bytes")]
-    read_memory_allowance_bytes: usize,
-    #[serde(default)]
-    read_lanes: Option<usize>,
-    #[serde(default = "default_read_grants_per_lane")]
-    read_grants_per_lane: usize,
-    #[serde(default = "default_read_pins_per_lane")]
-    read_pins_per_lane: usize,
-    #[serde(default = "default_max_inline_reads_per_lane")]
-    max_inline_reads_per_lane: usize,
-    #[serde(default = "default_pin_read_lanes")]
-    pin_read_lanes: bool,
-    #[serde(default)]
-    cpu_dma_latency: bool,
-    #[serde(default = "default_max_pending_reads")]
-    max_pending_reads: usize,
-    #[serde(default = "default_max_pending_read_bytes")]
-    max_pending_read_bytes: usize,
-    #[serde(default = "default_write_profile_limit")]
-    write_profile_limit: usize,
-    #[serde(default = "coordinator_lease::default_ms")]
-    coordinator_lease_ms: u32,
-    #[serde(default = "default_resume_transient_writes")]
-    resume_transient_writes: bool,
-    live_nvme: super::tcp::LiveClientConfig,
-    #[serde(default)]
-    durable_cut: DurableCutConfig,
-    #[serde(default)]
-    frame_packing: Option<FramePacking>,
-    #[serde(default)]
-    index: HybridIndexConfig,
-}
-
-/// Checks removed keys while forwarding each value untouched to the derived
-/// remote deserializer, so JSON integer map keys keep their on-wire conversion.
-struct RemovedKeyCheckedMap<A> {
-    inner: A,
-}
-
-impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for RemovedKeyCheckedMap<A> {
-    type Error = A::Error;
-
-    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
-    where
-        K: serde::de::DeserializeSeed<'de>,
-    {
-        let Some(key) = self.inner.next_key::<String>()? else {
-            return Ok(None);
-        };
-        if let Some(removed) = removed_config_key(&key) {
-            let message = match removed {
-                RemovedConfigKey::ParallelPublication => {
-                    let value: serde_yaml::Value = self.inner.next_value()?;
-                    match value.as_bool() {
-                        Some(false) => "remote_db.parallel_publication=false was removed: serial publication is gone and the parallel harvester path is the only publication; remove the key".to_owned(),
-                        Some(true) => "remote_db.parallel_publication=true is redundant: parallel publication is the only path; remove the key".to_owned(),
-                        None => "remote_db.parallel_publication was removed: parallel publication is the only path; remove the key".to_owned(),
-                    }
-                }
-                RemovedConfigKey::Named(message) => {
-                    let _: serde::de::IgnoredAny = self.inner.next_value()?;
-                    message.to_owned()
-                }
-            };
-            return Err(<A::Error as serde::de::Error>::custom(message));
-        }
-        seed.deserialize(serde::de::value::StringDeserializer::<A::Error>::new(key))
-            .map(Some)
-    }
-
-    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
-    where
-        V: serde::de::DeserializeSeed<'de>,
-    {
-        self.inner.next_value_seed(seed)
-    }
-
-    fn size_hint(&self) -> Option<usize> {
-        self.inner.size_hint()
-    }
-}
-
-struct RemoteDatabaseConfigVisitor;
-
-impl<'de> serde::de::Visitor<'de> for RemoteDatabaseConfigVisitor {
-    type Value = RemoteDatabaseConfig;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a RemoteDatabaseConfig map")
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-        RemoteDatabaseConfigDef::deserialize(serde::de::value::MapAccessDeserializer::new(
-            RemovedKeyCheckedMap { inner: map },
-        ))
-    }
-}
-
-impl<'de> Deserialize<'de> for RemoteDatabaseConfig {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(RemoteDatabaseConfigVisitor)
-    }
-}
-
 fn default_resume_transient_writes() -> bool {
     true
 }
 fn default_max_pending_reads() -> usize {
     256
 }
-fn default_max_inline_reads_per_lane() -> usize {
-    RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE
-}
 fn default_max_pending_read_bytes() -> usize {
     64 * 1024 * 1024
 }
 
-fn default_pipeline() -> bool {
-    true
-}
 fn default_leased_submit_redrain() -> bool {
     true
 }
@@ -733,20 +488,14 @@ fn is_true(value: &bool) -> bool {
 fn is_false(value: &bool) -> bool {
     !*value
 }
-fn default_pin_read_lanes() -> bool {
-    false
-}
 fn default_read_cache_bytes() -> usize {
     8 * 1024 * 1024
 }
 fn default_read_memory_allowance_bytes() -> usize {
     512 * 1024 * 1024
 }
-fn default_read_grants_per_lane() -> usize {
+fn default_read_grants_per_owner() -> usize {
     super::tcp::live_read::LIVE_READ_CACHE_CAPACITY
-}
-fn default_read_pins_per_lane() -> usize {
-    super::tcp::live_read::LIVE_READ_PIN_TABLE
 }
 fn default_write_profile_limit() -> usize {
     0
@@ -768,23 +517,12 @@ impl RemoteDatabaseConfig {
 
     pub const MAX_OWNER_APPEND_OCCUPANCY: usize = super::tcp::APPEND_COMMAND_WINDOW;
     pub const DEFAULT_OWNER_APPEND_OCCUPANCY: usize = DEFAULT_OWNER_APPEND_OCCUPANCY;
-    /// Upper bound of the automatic read lane count per owner. Each lane
-    /// retains a connection to every owner, one thread and one live read ring,
-    /// so owners must budget for an automatic coordinator without knowing that
-    /// coordinator's CPU count. The automatic count is per owner and does not
-    /// divide by the owner count: keyed skew can send most callers to one
-    /// owner, so a lane must keep serving a single owner's callers.
-    pub const MAX_AUTO_READ_LANES: usize = 16;
-    /// Default number of inline live reads one lane admits at the same time.
-    /// One is the exclusive-lane behavior; more removes the lane-worker
-    /// handoff for the other callers of the same owner.
-    pub const DEFAULT_MAX_READ_GRANTS_PER_LANE: usize =
+    /// Two read connections per owner: the dedicated pin-control session and
+    /// the owner control actor's session.
+    pub const READ_CONNECTIONS_PER_OWNER: usize = 2;
+    /// Default number of cached subsystem grants per owner.
+    pub const DEFAULT_MAX_READ_GRANTS_PER_OWNER: usize =
         super::tcp::live_read::LIVE_READ_CACHE_CAPACITY;
-    pub const DEFAULT_MAX_READ_PINS_PER_LANE: usize = super::tcp::live_read::LIVE_READ_PIN_TABLE;
-    pub const DEFAULT_MAX_INLINE_READS_PER_LANE: usize = 8;
-    /// Upper bound of [`Self::max_inline_reads_per_lane`]. One lane admits at
-    /// most this many read flights, and its ring credit bounds their bytes.
-    pub const MAX_INLINE_READS_PER_LANE: usize = 64;
     /// One session from `transports::connect(..., 1)` is shared by append,
     /// checkpoint and lifecycle control; live pins reuse read/control sessions.
     const APPEND_CONTROL_CONNECTIONS: usize = 1;
@@ -799,87 +537,22 @@ impl RemoteDatabaseConfig {
     /// Budget two complete coordinator session sets so a reopen can overlap
     /// old sessions until their owner permits observe EOF. Auto configs use
     /// the cap, not the preparing host's CPU count.
-    pub fn generated_owner_connection_limit(
-        read_lanes: Option<usize>,
-    ) -> Result<usize, LocalDbError> {
-        let lanes = read_lanes.unwrap_or(Self::MAX_AUTO_READ_LANES);
-        let required = lanes
+    pub fn generated_owner_connection_limit() -> Result<usize, LocalDbError> {
+        let required = Self::READ_CONNECTIONS_PER_OWNER
             .checked_add(Self::NON_READ_CONNECTIONS)
             .and_then(|sessions| sessions.checked_add(1))
             .and_then(|sessions| sessions.checked_mul(2))
-            .ok_or_else(|| {
-                LocalDbError::new(format!(
-                    "read_lanes={lanes}: overlapping owner connection budget overflows"
-                ))
-            })?;
+            .ok_or_else(|| LocalDbError::new("overlapping owner connection budget overflows"))?;
         if required > 256 {
             return Err(LocalDbError::new(format!(
-                "read_lanes={lanes}: two session sets require {required} connections, exceeding owner max_connections ceiling 256"
+                "two session sets require {required} connections, exceeding owner max_connections ceiling 256"
             )));
         }
         Ok(required)
     }
 
-    /// Automatic lanes per owner: half the coordinator host's CPUs, clamped to
-    /// 1..=[`Self::MAX_AUTO_READ_LANES`]. The count is per owner and independent
-    /// of the owner count. An idle lane sleeps in `poll(2)`, its controller is
-    /// shared by target and host identity, and its rings are charged to the
-    /// read allowance, so one lane costs one thread, one control session and
-    /// bounded read memory. Keyed skew can send most callers to one owner, so
-    /// per-owner lanes must not shrink as the fleet grows.
-    fn auto_read_lanes(parallelism: usize) -> usize {
-        (parallelism / 2).clamp(1, Self::MAX_AUTO_READ_LANES)
-    }
-
-    /// Live read memory charged for one lane: one shared ring and in-flight
-    /// buffer budget per `(lane, owner)` (two rings when a poll queue needs
-    /// the dedicated inline ring), plus bounded grant and pin metadata. The
-    /// grant count no longer multiplies ring bytes.
-    fn read_lane_bytes(&self) -> usize {
-        let rings = self
-            .read_rings_per_lane()
-            .saturating_mul(self.live_nvme.max_inflight_bytes);
-        let grants = self
-            .read_grants_per_lane
-            .saturating_mul(super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES);
-        rings.saturating_add(grants)
-    }
-
-    /// Shared rings one lane opens: the lane completion ring, and the
-    /// dedicated inline ring when the queue geometry asks for poll queues.
-    fn read_rings_per_lane(&self) -> usize {
-        if self.live_nvme.queue_geometry.poll_queues > 0 {
-            2
-        } else {
-            1
-        }
-    }
-
-    /// The leased owner-WAL frame layout this configuration opens with. An
-    /// explicit value wins. An absent key resolves to `pack` at the native
-    /// tier, whose exact-length frames match the single-host WAL append, and
-    /// to `off` at the synchronous tier, which cannot rewrite a page.
-    #[must_use]
-    pub fn effective_frame_packing(&self) -> FramePacking {
-        self.frame_packing.unwrap_or_else(|| {
-            if self.live_nvme.leased_durability == DurabilityTier::Native {
-                FramePacking::Pack
-            } else {
-                FramePacking::Off
-            }
-        })
-    }
-
-    pub fn effective_read_lanes(&self) -> usize {
-        crate::parallelism::resolve_count(
-            self.read_lanes,
-            Self::auto_read_lanes(crate::parallelism::available()),
-        )
-    }
-
-    /// The one owner-wide live-pin set capacity shared by all read lanes:
-    /// the owner cap minus the explicit non-lane reserve. It counts distinct
-    /// WAL files, not lanes times files.
+    /// The one owner-wide live-pin set capacity. It counts distinct WAL files,
+    /// not lanes times files.
     pub fn owner_live_pin_capacity(&self) -> usize {
         crate::distributed::tcp::live_read::OWNER_PIN_CAPACITY
     }
@@ -952,29 +625,63 @@ impl RemoteDatabaseConfig {
         Ok(())
     }
 
-    /// Refuse a lane count whose live read buffers do not fit the coordinator
-    /// read memory allowance, so a high count fails at open instead of
-    /// over-committing read memory.
-    fn validate_lane_memory(&self) -> Result<(), LocalDbError> {
-        let lanes = self.effective_read_lanes();
-        let owners = self.endpoints.len();
-        let rings = self.read_rings_per_lane();
-        let ring_bytes = self.live_nvme.max_inflight_bytes;
-        let lane_bytes = self.read_lane_bytes();
+    /// This configuration with at least `grants` read grants per owner. An
+    /// allowance sized for the configured grants must not stop a database from
+    /// opening, so the value cache gives up what the added grant tables need.
+    fn with_read_grants(mut self, grants: usize) -> Result<Self, LocalDbError> {
+        if grants > self.read_grants_per_owner {
+            self.read_grants_per_owner = grants;
+            let short = self
+                .read_memory_needed()?
+                .saturating_sub(self.read_memory_allowance_bytes);
+            if short != 0 && short <= self.read_cache_bytes {
+                self.read_cache_bytes -= short;
+                eprintln!(
+                    "{grants} read grants per owner do not fit the read memory allowance: the value cache is {short} bytes smaller"
+                );
+            }
+            self.validate_read_memory()?;
+        }
+        Ok(self)
+    }
+
+    /// Kernel ring state plus the idle block cache and return channel, both
+    /// bounded by `READ_RING_RETAIN_BYTES`, per ring.
+    const READ_RING_CHARGE_BYTES: usize =
+        32 * 1024 + 2 * super::nvmeof::live_io::READ_RING_RETAIN_BYTES;
+
+    /// The coordinator read memory this configuration can use.
+    fn read_memory_needed(&self) -> Result<usize, LocalDbError> {
+        let grant_bytes = self
+            .read_grants_per_owner
+            .saturating_mul(super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES);
         let owner_pin_bytes = self
             .owner_live_pin_capacity()
             .saturating_mul(super::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES);
-        let needed = lanes
-            .checked_mul(owners)
-            .and_then(|lane_budgets| lane_budgets.checked_mul(lane_bytes))
-            .and_then(|bytes| bytes.checked_add(owner_pin_bytes.checked_mul(owners)?))
+        let owner_bytes = grant_bytes
+            .checked_add(owner_pin_bytes)
+            .and_then(|bytes| bytes.checked_mul(self.endpoints.len()))
+            .ok_or_else(|| LocalDbError::new("read memory charge overflows"))?;
+        self.max_pending_reads
+            .checked_mul(Self::READ_RING_CHARGE_BYTES)
+            .and_then(|bytes| bytes.checked_add(owner_bytes))
             .and_then(|bytes| bytes.checked_add(self.read_cache_bytes))
             .and_then(|bytes| bytes.checked_add(self.max_pending_read_bytes))
-            .ok_or_else(|| LocalDbError::new("read lane memory charge overflows"))?;
+            .ok_or_else(|| LocalDbError::new("read memory charge overflows"))
+    }
+
+    /// Refuse a ring pool whose read memory does not fit the coordinator read
+    /// memory allowance, so a high concurrency bound fails at open instead of
+    /// over-committing read memory.
+    fn validate_read_memory(&self) -> Result<(), LocalDbError> {
+        let needed = self.read_memory_needed()?;
         if needed > self.read_memory_allowance_bytes {
+            let owners = self.endpoints.len();
+            let rings = self.max_pending_reads;
+            let ring_bytes = Self::READ_RING_CHARGE_BYTES;
             return Err(LocalDbError::new(format!(
-                "read lanes exceed the coordinator read memory allowance: {lanes} lanes per owner x {owners} owners x {rings} shared rings per lane x {ring_bytes} bytes per ring, plus {} grants x {} bytes metadata per lane, plus {} owner-wide pins x {} bytes metadata per owner, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
-                self.read_grants_per_lane,
+                "read rings exceed the coordinator read memory allowance: {rings} rings x {ring_bytes} bytes, plus {} read_grants_per_owner x {} bytes and {} owner pins x {} bytes metadata per owner over {owners} owners, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes; raise read_memory_allowance_bytes to at least {needed}",
+                self.read_grants_per_owner,
                 super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES,
                 self.owner_live_pin_capacity(),
                 super::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES,
@@ -1041,17 +748,6 @@ impl RemoteDatabaseConfig {
         }
     }
 
-    fn append_byte_budget(&self) -> Result<AppendByteBudget, LocalDbError> {
-        let largest_charge = self
-            .storage
-            .group_limits
-            .max_encoded_bytes
-            .checked_add((self.storage.group_limits.max_batches as usize + 1) * 64)
-            .ok_or_else(|| LocalDbError::new("owner append byte budget overflow"))?;
-        AppendByteBudget::new(super::tcp::APPEND_SESSION_BYTES, 64 * 1024, largest_charge)
-            .map_err(LocalDbError::new)
-    }
-
     /// Validate bounded execution and recovery geometry without filesystem or
     /// network access, so preparation can reject invalid campaigns locally.
     ///
@@ -1061,14 +757,6 @@ impl RemoteDatabaseConfig {
     /// inventories.
     pub fn validate(&self) -> Result<(), LocalDbError> {
         self.index.validate()?;
-        self.durable_cut.validate().map_err(LocalDbError::new)?;
-        if self.effective_frame_packing().is_pack()
-            && self.live_nvme.leased_durability != DurabilityTier::Native
-        {
-            return Err(LocalDbError::new(
-                "frame_packing=pack requires the native durability tier: its page rewrite is safe under the native page-cache acknowledgement rule, while the synchronous tier's power-fail unit is 512 bytes and cannot rewrite an exported 4 KiB page (design §16.4 fallback (a))",
-            ));
-        }
         if !(1_000..=30_000).contains(&self.coordinator_lease_ms) {
             return Err(LocalDbError::new(format!(
                 "coordinator_lease_ms {} outside 1000..=30000",
@@ -1125,7 +813,7 @@ impl RemoteDatabaseConfig {
             {
                 if self.storage.fragment_bytes >= 1 << 30 {
                     return Err(LocalDbError::new(
-                        "leased live extents must be smaller than 1 GiB",
+                        "storage.fragment_bytes must be below 1 GiB: leased live extents are smaller",
                     ));
                 }
                 let write_frame = self
@@ -1145,59 +833,56 @@ impl RemoteDatabaseConfig {
                     .and_then(|bytes| bytes.checked_mul(2))
                     .and_then(|bytes| bytes.checked_add(3 * 4095))
                     .ok_or_else(|| LocalDbError::new("live recovery size overflow"))?;
-                let write_bytes = write_frame
-                    .checked_add(4095)
-                    .ok_or_else(|| LocalDbError::new("live write size overflow"))?;
                 // A packed page write reproduces its first page's prefix and
-                // pads its last page, so its buffer can exceed the largest
-                // frame by two pages.
-                let packed_bytes = if self.effective_frame_packing().is_pack() {
-                    write_bytes.saturating_add(2 * 4096)
-                } else {
-                    write_bytes
+                // pads its last page, so it can exceed the largest frame by two
+                // pages, up to the page write size; a larger frame spans
+                // several writes.
+                let max_write = write_frame
+                    .checked_add(2 * 4096)
+                    .ok_or_else(|| LocalDbError::new("live packed write size overflow"))?
+                    .min(crate::distributed::tcp::LiveClientConfig::MAX_PAGE_WRITE_BYTES);
+                let refuse = |reason: String| {
+                    Err(LocalDbError::new(format!(
+                        "live queue or fragment cannot admit the configured write and recovery limits: {reason}"
+                    )))
                 };
-                if live.max_inflight_bytes < write_bytes.max(recovery_bytes).max(packed_bytes)
-                    || !self.storage.fragment_bytes.is_multiple_of(4096)
-                    || !self.storage.wal_file_bytes.is_multiple_of(4096)
-                    || write_frame as u64 > self.storage.fragment_bytes
-                {
-                    return Err(LocalDbError::new(
-                        "live queue or fragment cannot admit the configured write and recovery limits",
+                let needed = (max_write + 4095).max(recovery_bytes);
+                if live.max_inflight_bytes < needed {
+                    return refuse(format!(
+                        "live_nvme.max_inflight_bytes {} is below the {needed} bytes one write or \
+                         recovery read of the group and batch max_encoded_bytes takes",
+                        live.max_inflight_bytes
                     ));
                 }
-                // Retention inequality: a resume window must retain every
-                // write the cap admits at its largest size. Packed pages admit
-                // page writes, not just frames, and their default cap is two.
-                let packed = self.effective_frame_packing().is_pack();
-                let page_writes = self.target_inflight.unwrap_or(if packed {
-                    PACKED_PAGE_INFLIGHT_DEFAULT
-                } else {
-                    1
-                });
-                let max_write = if packed {
-                    write_frame
-                        .checked_add(2 * 4096)
-                        .ok_or_else(|| LocalDbError::new("live packed write size overflow"))?
-                } else {
-                    write_frame
-                };
-                let retained = crate::distributed::tcp::LiveClientConfig::resume_retain_bytes_for(
+                if !self.storage.fragment_bytes.is_multiple_of(4096)
+                    || !self.storage.wal_file_bytes.is_multiple_of(4096)
+                {
+                    return refuse(
+                        "storage.fragment_bytes and storage.wal_file_bytes must be multiples of 4096"
+                            .to_owned(),
+                    );
+                }
+                if write_frame as u64 > self.storage.fragment_bytes {
+                    return refuse(format!(
+                        "storage.fragment_bytes {} is below one frame of \
+                         storage.group_limits.max_encoded_bytes ({write_frame} bytes)",
+                        self.storage.fragment_bytes
+                    ));
+                }
+                // The page writes in flight at their largest size fit the
+                // writer's page write budget. Its page flush waits for queue
+                // credit under `max_inflight_bytes`.
+                let page_writes = self.target_inflight.unwrap_or(PACKED_PAGE_INFLIGHT_DEFAULT);
+                let budget = crate::distributed::tcp::LiveClientConfig::page_write_budget_for(
                     live.max_inflight_bytes,
                 );
                 let admitted = max_write.checked_mul(page_writes);
-                if admitted.is_none_or(|bytes| bytes > retained) {
+                if admitted.is_none_or(|bytes| bytes > budget) {
                     return Err(LocalDbError::new(format!(
-                        "{page_writes} x {max_write} packed write bytes exceed the {retained}-byte resume retention budget"
+                        "{page_writes} x {max_write} page write bytes exceed the {budget}-byte page write budget"
                     )));
                 }
             }
-        }
-        if !(1..=Self::MAX_INLINE_READS_PER_LANE).contains(&self.max_inline_reads_per_lane) {
-            return Err(LocalDbError::new(format!(
-                "max_inline_reads_per_lane {} outside 1..={}",
-                self.max_inline_reads_per_lane,
-                Self::MAX_INLINE_READS_PER_LANE
-            )));
         }
         validate_owner_occupancy(self.owner_append_occupancy).map_err(LocalDbError::new)?;
         if self
@@ -1212,7 +897,6 @@ impl RemoteDatabaseConfig {
         self.inventory(1)
             .validate()
             .map_err(LocalDbError::component)?;
-        self.append_byte_budget()?;
         if self
             .endpoints
             .iter()
@@ -1223,8 +907,6 @@ impl RemoteDatabaseConfig {
                 .endpoints
                 .iter()
                 .any(|e| e.address.is_empty() || e.server_name.is_empty())
-            || self.max_admitted_batches == 0
-            || self.max_admitted_batches > 1_000_000
             || self.max_pending_batches == 0
             || self.max_pending_batches > 4096
             || self.max_pending_bytes == 0
@@ -1235,12 +917,9 @@ impl RemoteDatabaseConfig {
                 .read_cache_bytes
                 .checked_add(self.max_pending_read_bytes)
                 .is_none_or(|bytes| bytes > self.read_memory_allowance_bytes)
-            || self.read_lanes.is_some_and(|lanes| !(1..=1024).contains(&lanes))
-            || !(1..=256).contains(&self.read_grants_per_lane)
-            || !(1..=256).contains(&self.read_pins_per_lane)
             || self.max_pending_reads == 0
             || self.write_profile_limit > 65_536
-            || !(ReadService::MIN_FLIGHT_BYTES..=256 * 1024 * 1024)
+            || !(pending_read::MIN_FLIGHT_BYTES..=256 * 1024 * 1024)
                 .contains(&self.max_pending_read_bytes)
             || self.timeout.is_zero()
             || self.timeout > Duration::from_secs(120)
@@ -1255,52 +934,38 @@ impl RemoteDatabaseConfig {
                 "invalid static TCP authority configuration",
             ));
         }
+        if !(1..=256).contains(&self.read_grants_per_owner) {
+            return Err(LocalDbError::new(format!(
+                "read_grants_per_owner {} outside 1..=256",
+                self.read_grants_per_owner
+            )));
+        }
         for endpoint in &self.endpoints {
             self.partition_config(1, endpoint.partition)
                 .validate()
                 .map_err(LocalDbError::component)?;
         }
-        self.validate_lane_memory()?;
-        self.recovery_page_limit()?;
+        self.validate_read_memory()?;
         Ok(())
     }
 
-    fn recovery_page_limit(&self) -> Result<usize, LocalDbError> {
-        if self
-            .storage
-            .group_limits
-            .max_encoded_bytes
-            .checked_mul(self.endpoints.len())
-            .is_none_or(|bytes| bytes > self.max_pending_bytes)
-        {
-            return Err(LocalDbError::new(
-                "pending byte budget is below one replay group per owner",
-            ));
-        }
-        let metadata = (self.storage.batch_limits.max_operations as usize)
-            .checked_mul(
-                std::mem::size_of::<Mutation>()
-                    + std::mem::size_of::<super::types::RecordDescriptor>(),
-            )
-            .ok_or_else(|| LocalDbError::new("recovery budget overflow"))?;
+    /// Batches one recovery page may carry: the pending byte budget spread over
+    /// one page per owner, at most 32 and at least one. Replay reads one
+    /// generation at a time, so it holds at most two pages per owner, and the
+    /// owner bounds the bytes of a page. A small budget slows recovery, it
+    /// never refuses it.
+    fn recovery_page_limit(&self) -> usize {
+        let metadata = (self.storage.batch_limits.max_operations as usize).saturating_mul(
+            std::mem::size_of::<Mutation>() + std::mem::size_of::<super::types::RecordDescriptor>(),
+        );
         let per_batch = self
             .storage
             .batch_limits
             .max_encoded_bytes
-            .checked_add(metadata)
-            .and_then(|n| n.checked_add(512))
-            .ok_or_else(|| LocalDbError::new("recovery budget overflow"))?;
-        let one_per_node = per_batch
-            .checked_mul(self.endpoints.len())
-            .filter(|n| *n > 0)
-            .ok_or_else(|| LocalDbError::new("recovery budget overflow"))?;
-        let limit = (self.max_pending_bytes / one_per_node).min(32);
-        if limit == 0 {
-            return Err(LocalDbError::new(
-                "recovery budget cannot hold one bounded batch per node",
-            ));
-        }
-        Ok(limit)
+            .saturating_add(metadata)
+            .saturating_add(512);
+        let one_per_node = per_batch.saturating_mul(self.endpoints.len().max(1));
+        (self.max_pending_bytes / one_per_node).clamp(1, 32)
     }
 }
 
@@ -1431,13 +1096,6 @@ struct StreamPosition {
     complete: bool,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-struct RecentReceipt {
-    id: BatchId,
-    version: BatchVersion,
-    digest: super::types::PayloadDigest,
-}
-
 /// R1 durable callback cursor of one stream: the next relocation scan of
 /// `(partition, fencing_generation)` starts at file-aligned offset `from`.
 /// Monotone across adopted cursors; never an owner replay cursor.
@@ -1448,7 +1106,7 @@ struct CallbackStart {
     from: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RecoveryStats {
     pub checkpoint_loaded: bool,
     pub checkpoint_load_ns: u64,
@@ -1506,63 +1164,27 @@ pub struct RecoveryStats {
     pub connect_worker_ns: u64,
     pub status_worker_ns: u64,
     pub tls_worker_ns: u64,
-    pub fabric_worker_ns: Option<u64>,
-    /// Nested fabric setup worker sums. Queue/MTU/version fields are maxima,
-    /// not sums. Absent for TCP and for reused transports with no new endpoint.
-    #[cfg(feature = "experimental-fabric")]
-    pub fabric_open_worker: Option<tidehunter_fabric::OpenProfile>,
-    /// Tail batches above the durable cut that recovery did not publish.
+    /// Batches above the recovered end that replay rejected.
     pub cut_discarded_batches: u64,
-    /// Tail batches above the persisted cut that recovery extended over.
-    pub cut_extended_batches: u64,
-    /// Missing sequences the cut extension skipped as never written, because
-    /// they lay below the owner-continuity bound.
-    pub cut_skipped_versions: u64,
-    /// The owner-continuity bound of the cut extension (exclusive sequence);
-    /// `u64::MAX` when every owner was continuous.
-    pub cut_continuity_bound: Option<u64>,
-    /// The bound this open decided for the previously tracked epoch.
-    pub recovered_cut: Option<RecoveredCut>,
+    /// One report per recovered epoch, including newer epochs stopped at their
+    /// start because an older retained epoch ended below its recorded end.
+    pub recovered_epochs: Vec<RecoveredCut>,
+    /// Number of recovered epochs whose end fell below their prior recorded
+    /// end (`recovered_below_last`).
+    pub recovered_below_persisted_total: u64,
+    /// Number of newer epochs rejected because an older retained epoch ended
+    /// below its recorded end.
+    pub epochs_stopped_by_older_total: u64,
 }
 impl RecoveryStats {
     fn add_connection(&mut self, profile: super::tcp::ClientConnectProfile) {
         self.connect_worker_ns += profile.connect_ns;
         self.status_worker_ns += profile.status_ns;
         self.tls_worker_ns += profile.tls_ns;
-        if let Some(ns) = profile.fabric_ns {
-            *self.fabric_worker_ns.get_or_insert(0) += ns;
-        }
-        #[cfg(feature = "experimental-fabric")]
-        if let Some(open) = profile.fabric_open {
-            let total = self.fabric_open_worker.get_or_insert_default();
-            for (counter, ns) in [
-                (&mut total.allocation_ns, open.allocation_ns),
-                (&mut total.discovery_ns, open.discovery_ns),
-                (&mut total.fabric_ns, open.fabric_ns),
-                (&mut total.domain_ns, open.domain_ns),
-                (&mut total.cq_ns, open.cq_ns),
-                (&mut total.av_ns, open.av_ns),
-                (&mut total.endpoint_ns, open.endpoint_ns),
-                (&mut total.bind_enable_ns, open.bind_enable_ns),
-                (&mut total.register_ns, open.register_ns),
-                (&mut total.address_ns, open.address_ns),
-                (&mut total.peer_setup_ns, open.peer_setup_ns),
-                (&mut total.first_progress_ns, open.first_progress_ns),
-            ] {
-                *counter += ns;
-            }
-            total.requested_tx = total.requested_tx.max(open.requested_tx);
-            total.requested_rx = total.requested_rx.max(open.requested_rx);
-            total.selected_tx = total.selected_tx.max(open.selected_tx);
-            total.selected_rx = total.selected_rx.max(open.selected_rx);
-            total.mtu = total.mtu.max(open.mtu);
-            total.provider_version = total.provider_version.max(open.provider_version);
-        }
     }
 }
 
 // Own only reduced key bytes: a dependency must not pin an old value's batch.
-type DependencyKey = SmallVec<[u8; 32]>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenInterruption {
@@ -1625,10 +1247,6 @@ pub(crate) fn set_archive_open_hook(database: [u8; 16], hook: Option<ArchiveOpen
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PipelineStats {
-    pub prepare_calls: u64,
-    pub prepare_wall_ns: u64,
-    /// Sum of worker elapsed durations: overlaps; not process CPU time.
-    pub prepare_task_ns: u64,
     pub append_requests: u64,
     pub concurrent_admitted: u64,
     pub concurrent_pending_peak: usize,
@@ -1650,46 +1268,19 @@ pub struct PipelineStats {
 
 /// Monotonic diagnostic spans. Background checkpoint lifetimes overlap foreground
 /// work; task sums and parent spans are not additive critical-path clocks.
+/// The write path reads the clock for `storage_wait_ns`, `authority_prepare_ns`
+/// and `authority_admit_ns` only while a profile is armed.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AuthorityWriteStats {
     pub storage_wait_ns: u64,
-    pub publication_ns: u64,
-    pub dispatch_ns: u64,
-    pub preparation_admission_ns: u64,
     /// Exclusive concurrent-authority preparation wall time, including pool join
     /// waits, but excluding nested admission/publication progress.
     pub authority_prepare_ns: u64,
     /// Concurrent-authority planning, admission and publication bookkeeping.
     pub authority_admit_ns: u64,
-    /// Nonempty input windows, including windows with rejected members.
+    /// Admitted batches; each is one window, so both counts are equal.
     pub authority_windows: u64,
-    /// Input batches in those windows; stale re-preparation does not add a batch.
     pub authority_batches: u64,
-    /// Owner time freezing/adopting checkpoints and explicitly waiting for their
-    /// completion. Background I/O overlaps are excluded.
-    pub checkpoint_ns: u64,
-    pub checkpoint_count: u64,
-    /// Captured checkpoint wall lifetimes, including concurrent suffix progress.
-    pub background_checkpoint_ns: u64,
-    /// New logical admissions while immutable checkpoint persistence was active.
-    pub background_checkpoint_suffix_batches: u64,
-    /// Receipts observed by the owner while a prior sequence is unpublished.
-    /// Elapsed time ends at this batch's publication; clocks can overlap.
-    pub durable_receipt_publication_blocked_batches: u64,
-    pub durable_receipt_publication_blocked_ns: u64,
-    /// Current count of receipts in the above blocked state.
-    pub durable_receipt_publication_waiting_batches: u64,
-    pub durable_receipt_publication_waiting_peak: u64,
-    /// Batches published while an earlier admission remained unresolved.
-    pub out_of_prefix_published_batches: u64,
-    /// Durable batches observed waiting for a native-index predecessor, once each.
-    pub dependency_wait_batches: u64,
-    /// Publication-view admission: live reservations examined and grown, and the
-    /// time the exclusive index guard was held (sum and maximum per admission).
-    pub admission_view_scanned: u64,
-    pub admission_view_grown: u64,
-    pub admission_exclusive_lock_ns: u64,
-    pub admission_exclusive_lock_max_ns: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1711,6 +1302,33 @@ pub struct WriteProfileSnapshot {
     pub profile: super::tcp::ConnectionProfile,
 }
 
+/// The rows of one owner read of a multi-get.
+struct PageRows<'a> {
+    /// The key each member must name, and its position.
+    rows: Vec<(&'a [u8], VersionPosition)>,
+    /// The index key of each row.
+    reduced_keys: Vec<Cow<'a, [u8]>>,
+    /// The result each row answers.
+    slots: Vec<usize>,
+    /// The rows of one owner, split from a read that met its deadline.
+    alone: bool,
+}
+
+impl<'a> PageRows<'a> {
+    /// The rows at the indexes of `picked`, its second field.
+    fn select(&self, picked: &[(usize, usize)], alone: bool) -> Self {
+        Self {
+            rows: picked.iter().map(|&(_, row)| self.rows[row]).collect(),
+            reduced_keys: picked
+                .iter()
+                .map(|&(_, row)| self.reduced_keys[row].clone())
+                .collect(),
+            slots: picked.iter().map(|&(_, row)| self.slots[row]).collect(),
+            alone,
+        }
+    }
+}
+
 pub struct RemoteDatabase {
     core: Arc<write_core::core::WriteCore>,
     /// Handles exposed by the declared shape after canonical reconciliation.
@@ -1724,6 +1342,9 @@ pub struct RemoteDatabase {
     /// The one DMA reaper of detached live write queues (W1), joined by
     /// `Drop::drop`.
     resume_reaper: super::tcp::ResumeReaper,
+    /// The sessions of the owner counter reads, opened at the first read and
+    /// dropped by the engine close.
+    stats_sessions: Mutex<Option<owner_sessions::OwnerSessions<Arc<write_core::core::WriteCore>>>>,
     // The shared core joins every worker before this directory lock is dropped.
     _lock: DbLock,
 }
@@ -1735,19 +1356,6 @@ impl RemoteDatabase {
 
     pub(crate) fn exposed_keyspaces(&self) -> &HashMap<String, KeySpace> {
         &self.keyspaces
-    }
-
-    pub fn live_nvmeof_stats(&self) -> Option<super::nvmeof::live_metrics::LiveNvmeStats> {
-        self.core
-            .live_metrics
-            .as_ref()
-            .map(|metrics| metrics.snapshot())
-    }
-
-    /// Resident completed/in-flight authority bookkeeping, excluding pageable
-    /// receipt files, allocator overhead and the separately reported index.
-    pub fn metadata_history_bytes(&self) -> usize {
-        self.core.metadata_history_bytes()
     }
 
     /// Summed byte tail of the serving owner streams, the snapshot cadence
@@ -1770,34 +1378,18 @@ impl RemoteDatabase {
         self.core.snapshot_table()
     }
 
+    /// Retries the files a retirement left (the cadence thread's call). A
+    /// closed or failed database retires nothing.
+    pub(crate) fn retire_left_files(&self) {
+        if self.ensure_healthy().is_ok() {
+            self.core.retire_left_files();
+        }
+    }
+
     /// A failed snapshot pass is fail-stop, as native's `expect` on its pass
     /// is: the exact cause becomes the engine's first recorded failure.
     pub(crate) fn record_snapshot_failure(&self, error: &LocalDbError) {
         self.poison(error);
-    }
-
-    /// Resolve the authoritative owner of a key for benchmark evidence.
-    ///
-    /// The caller must have drained the database and prevent concurrent writes
-    /// until this observation is complete. The owner comes from the key's index
-    /// position at the publication watermark; absence or a tombstone returns
-    /// `None`. No transport or cache lock is held.
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    pub fn partition_for_key_for_benchmark(
-        &self,
-        keyspace: KeySpace,
-        full_key: &[u8],
-    ) -> Result<Option<u32>, LocalDbError> {
-        self.ensure_healthy()?;
-        let table = &self.core.table;
-        Ok(table
-            .get(keyspace, full_key, table.current())?
-            .and_then(|position| {
-                table
-                    .locations()
-                    .resolve(position.location_id())
-                    .map(|entry| entry.partition)
-            }))
     }
 
     pub fn open(
@@ -1992,6 +1584,7 @@ impl RemoteDatabase {
         // Refuse a removed committed-witness ledger before any open side
         // effect (directory creation, drop completion or owner provisioning).
         durable_cut::reject_commit_ledgers(path)?;
+        durable_cut::CutRecord::probe_format(path)?;
         // The request belongs to the process: a close and reopen of this
         // database keeps it. An enabled request that cannot start fails the open.
         if config.cpu_dma_latency {
@@ -2019,26 +1612,6 @@ impl RemoteDatabase {
         } = authority_lifecycle::open_authority(path, &mut config, shape, |config, shape_yaml| {
             new_authority_manifest(config, shape_yaml)
         })?;
-        let manifest_shape =
-            super::shape_compat::parse_shape(&manifest.shape_yaml, "authority manifest shape")
-                .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
-        super::shape_compat::same_compatible(&manifest_shape, &shape).map_err(|error| {
-            LocalDbError::with_kind(error.kind(), format!("authority shape: {error}"))
-        })?;
-        if manifest.storage != config.storage
-            || manifest.endpoints != config.endpoints
-            || manifest
-                .live_nvme_identity
-                .as_ref()
-                .map(|(host_nqn, host_id)| (host_nqn.as_str(), *host_id))
-                != Some((config.live_nvme.host_nqn.as_str(), config.live_nvme.host_id))
-            || config.live_nvme.owner_identities != manifest.live_nvme_owner_identities
-        {
-            return Err(LocalDbError::new(
-                "authority configuration differs from the recorded authority",
-            ));
-        }
-        fencing_generations::validate(&manifest)?;
         // Use the configured identity for comparisons, and the provisioned
         // per-database identity for actual namespace grants and connections.
         authority_lifecycle::apply_effective_initiators(&mut config);
@@ -2058,10 +1631,10 @@ impl RemoteDatabase {
             let clients = config
                 .endpoints
                 .len()
-                .checked_mul(config.effective_read_lanes() + 1)
+                .checked_mul(RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER)
                 .ok_or_else(|| LocalDbError::new("live client capacity overflow"))?;
             let controllers = clients
-                .checked_mul(config.read_grants_per_lane + 1)
+                .checked_mul(config.read_grants_per_owner + 1)
                 .ok_or_else(|| LocalDbError::new("live controller capacity overflow"))?;
             let resource_budget = {
                 #[cfg(test)]
@@ -2130,16 +1703,25 @@ impl RemoteDatabase {
         // untouched and no owner fenced. Trimming first is not possible: an
         // owner trim is fenced by the reserved generation itself. The soft
         // pressure signal after open is what keeps databases from getting here.
-        check_stream_bound(config.endpoints.len(), manifest.generations.len())?;
-        // One durable replacement folds a previous reservation into Aborted,
-        // appends Reserved(g) and advances the never-reused counter before ANY
-        // owner may activate g. A failed partial fence is aborted by the next open.
+        // Only generations that served get a stream (see `seed_positions`), so
+        // any number of failed opens leaves the bound alone.
+        check_stream_bound(
+            config.endpoints.len(),
+            fencing_generations::served_below(&manifest, manifest.next_generation).len(),
+        )?;
+        // One durable replacement drops a previous reservation, appends
+        // Reserved(g) and advances the never-reused counter before ANY owner
+        // may activate g. The next successful open trims what a failed one
+        // left on owners.
         let epoch = fencing_generations::reserve(&mut manifest, config.storage.database)?;
         persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
         #[cfg(test)]
         if matches!(interruption, Some(OpenInterruption::AfterReservation)) {
             return Err(LocalDbError::new("injected interruption after reservation"));
         }
+        // The stored fronts say where an owner may start scanning an unsealed
+        // stream and what that scan must reach; the table open reuses them.
+        let region = HybridRegionStore::read(&path.join(CONTROL_REGION_FILE))?;
         let fencing_started = Instant::now();
         // Fault injection retains a strict partial-fence boundary. Normal opens
         // fence all endpoints concurrently, after the inactive durable reservation.
@@ -2149,12 +1731,28 @@ impl RemoteDatabase {
             Some(OpenInterruption::AfterFences(count)) => Some(count),
             _ => None,
         };
+        // The authority's served retained generations: the streams this open
+        // loads and replays, and one recovery entry per served epoch.
+        let served_retained = fencing_generations::served_below(&manifest, epoch);
         #[cfg(not(any(test, feature = "test-utils")))]
         let fence_count = clients.len();
         #[cfg(any(test, feature = "test-utils"))]
         let fence_count = fail_after_fences.unwrap_or(clients.len());
         let fenced = endpoint_map(&mut clients[..fence_count], |node, client| {
-            let status = client.fence_to(epoch).map_err(|error| {
+            let partition = config.endpoints[node].partition;
+            let starts = region
+                .iter()
+                .flat_map(|region| &region.streams)
+                .filter(|front| front.partition == partition)
+                .map(|front| {
+                    let start = ScanStart {
+                        replay_from: front.replay_from,
+                        synced_end: front.synced_end,
+                    };
+                    (front.generation, start)
+                })
+                .collect();
+            let status = client.fence_to(epoch, starts).map_err(|error| {
                 LocalDbError::with_kind(error.kind(), format!("fence: {error}"))
             })?;
             if !status.healthy
@@ -2165,14 +1763,13 @@ impl RemoteDatabase {
                     "node did not establish the complete fenced inventory",
                 ));
             }
-            let partition = config.endpoints[node].partition;
             // One frozen sweep of the complete ledger; no partial sweep is used.
             let entries = client
                 .inventory_sweep(status.incarnation, status.inventory_revision)
                 .map_err(|error| {
                     LocalDbError::with_kind(error.kind(), format!("inventory sweep: {error}"))
                 })?;
-            let history =
+            let (history, unused) =
                 fencing_generations::owner_history(partition, &entries, &manifest, epoch)?;
             // The tail of each retained older stream is what its owner reports;
             // nothing is derived from replay (see `seed_positions`).
@@ -2200,31 +1797,21 @@ impl RemoteDatabase {
                         .map_err(LocalDbError::component)?,
                 });
             }
-            Ok((
-                history,
-                tails,
-                (
-                    status.durability_tier,
-                    durable_cut::OwnerFence {
-                        partition: config.endpoints[node].partition,
-                        incarnation: status.incarnation,
-                        recovery_clean: status.recovery_clean,
-                    },
-                    status.fence_prepare,
-                ),
-            ))
+            let report = status.fence_prepare.clone();
+            Ok((history, unused, tails, (report, status)))
         })?;
         let mut histories = Vec::with_capacity(fenced.len());
+        let mut unused_generations = Vec::with_capacity(fenced.len());
         let mut owner_tails = Vec::new();
-        let mut owners = Vec::with_capacity(fenced.len());
         let mut fence_reports = Vec::with_capacity(fenced.len());
-        for (history, tails, (tier, fence, report)) in fenced {
+        let mut owner_statuses = Vec::with_capacity(fenced.len());
+        for (history, unused, tails, (report, served_status)) in fenced {
             histories.push(history);
+            unused_generations.push(unused);
             owner_tails.extend(tails);
-            owners.push((tier, fence));
             fence_reports.push(report);
+            owner_statuses.push(served_status);
         }
-        let (tiers, owner_fences): (Vec<_>, Vec<_>) = owners.into_iter().unzip();
         #[cfg(any(test, feature = "test-utils"))]
         if fail_after_fences.is_some() {
             return Err(LocalDbError::new(
@@ -2248,21 +1835,20 @@ impl RemoteDatabase {
         // the device limits, TCP has no MR/QP limit.
         let mut archive_budget = None;
         if let Some(pool) = live_pool.as_ref() {
-            let mut transport = None;
-            for client in clients.iter_mut() {
+            // Ask every owner at once. The first fabric in endpoint order
+            // sizes the archive budget.
+            let fabrics = endpoint_map(&mut clients, |_, client| {
                 if !client.live_nvme_configured() {
-                    continue;
+                    return Ok(None);
                 }
                 client
                     .open_live_exports(epoch)
                     .map_err(pending_read::transport_error)?;
-                if transport.is_none() {
-                    transport = client.live_transport();
-                }
-            }
-            if let Some(transport) = transport {
+                Ok(client.live_fabric())
+            })?;
+            if let Some((transport, address, service)) = fabrics.into_iter().flatten().next() {
                 archive_budget = pool
-                    .resource_budget(transport)
+                    .resource_budget(transport, (&address, service))
                     .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
             }
             // The owner removes previous-epoch archive subsystems and the
@@ -2285,7 +1871,6 @@ impl RemoteDatabase {
             })
             .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
         }
-        let read_lanes = config.effective_read_lanes();
         let archive_plans = super::tcp::live_archive::plan_archive_open(
             &reports,
             &config.live_nvme,
@@ -2296,43 +1881,49 @@ impl RemoteDatabase {
         })?;
         if let Some(plan) = archive_plans.first() {
             eprintln!(
-                "live archive geometry: io_queues={} queue_size={} poll_queues={} read_lanes={}",
-                plan.geometry.io_queues,
-                plan.geometry.queue_size,
-                plan.geometry.poll_queues,
-                read_lanes,
+                "live archive geometry: io_queues={} queue_size={} poll_queues={}",
+                plan.geometry.io_queues, plan.geometry.queue_size, plan.geometry.poll_queues,
             );
         }
-        for (plan, report) in archive_plans.iter().zip(&reports) {
-            let needed = usize::try_from(plan.archive_shards)
-                .unwrap_or(usize::MAX)
-                .saturating_add(usize::try_from(report.current_controllers).unwrap_or(usize::MAX));
-            if needed > config.read_grants_per_lane {
-                return Err(LocalDbError::new(format!(
-                    "archive shards plus current controllers ({needed}) exceed read_grants_per_lane ({})",
-                    config.read_grants_per_lane
-                )));
-            }
+        let controller_end = archive_plans.first().map_or(u64::MAX, |plan| {
+            plan.writer_subsystems
+                .saturating_mul(super::nvmeof::live_storage::FILES_PER_SUBSYSTEM)
+                .saturating_mul(config.storage.wal_file_bytes)
+        });
+        // A grant caches one subsystem: each archive shard, and each current
+        // shard this generation can grow to. `read_grants_per_owner` is a
+        // wish; a database that needs more gets it, within the allowance.
+        // One more than the cap fills: the unretired files need not start at
+        // a subsystem boundary.
+        let current_shards = super::nvmeof::MAX_UNRETIRED_FILES_PER_OWNER
+            .div_ceil(super::nvmeof::live_storage::FILES_PER_SUBSYSTEM)
+            + 1;
+        let needed = archive_plans
+            .iter()
+            .zip(&reports)
+            .map(|(plan, report)| {
+                u64::from(plan.archive_shards)
+                    + u64::from(report.current_controllers).max(current_shards)
+            })
+            .max()
+            .unwrap_or(0);
+        let config = config.with_read_grants(usize::try_from(needed).unwrap_or(usize::MAX))?;
+        if let Some(pool) = &live_pool {
+            let clients = config.endpoints.len() * RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER;
+            pool.raise_capacity(
+                clients.saturating_mul(config.read_grants_per_owner.saturating_add(1)),
+            );
+            let archived = reports
+                .iter()
+                .map(|report| report.archive_owner_files)
+                .sum();
+            pending_read::warn_low_fd_limit(archived, reports.len());
         }
         // Recovery is permitted only AFTER every registered node was fenced.
         // Unavailable RF1 nodes stop recovery; max observed sequence is not a
         // substitute for complete inventory or evidence of absent records.
         recovery_stats.fencing_ns = elapsed(fencing_started);
-        // Version B tracks this epoch only when every owner acknowledges at the
-        // page cache (Native). Synchronous owners are per-batch durable and
-        // never truncated.
-        // The hybrid durable front is fed from the persisted durable-cut record
-        // (tracked, every owner Native) or from the published prefix (every owner
-        // Synchronous, where an acknowledgement implies the owner synced). A mixed
-        // set has neither a record that covers its Native owners nor an ack that
-        // proves them synced, so it is refused rather than silently weakened.
-        if tiers.windows(2).any(|pair| pair[0] != pair[1]) {
-            return Err(LocalDbError::new(
-                "owners acknowledge at different durability tiers; the hybrid index needs one \
-                 tier across owners to prove what its durable front covers",
-            ));
-        }
-        let tracked = tiers.iter().all(|tier| *tier == DurabilityTier::Native);
+        // The hybrid durable front is fed from the persisted durable-cut record.
         let partitions: Vec<u32> = config
             .endpoints
             .iter()
@@ -2341,20 +1932,16 @@ impl RemoteDatabase {
         // Every open is a new fencing generation whose owner streams start
         // empty, so the cut fronts start at `{epoch, 0}`: above every batch of an
         // earlier generation, below every batch of this one (A17).
-        let cuts = CutSources::new(
-            epoch,
-            if tracked {
-                DurabilityTier::Native
-            } else {
-                DurabilityTier::Synchronous
-            },
-        );
+        let cuts = CutSources::new(epoch);
         let mut retained_streams = Vec::new();
         for (node, partition) in partitions.iter().enumerate() {
             for &generation in &histories[node] {
                 retained_streams.push((*partition, generation));
             }
         }
+        // The cut record is checked before the table opens, so an old format
+        // reports its named refusal before a region-version mismatch.
+        let loaded_record = durable_cut::CutRecord::load(&path, config.storage.database, epoch)?;
         // Open the archive snapshot and the hybrid table concurrently. Replay
         // reads sealed generations through the archive controllers, so both
         // must complete before replay starts. The archive open is independent
@@ -2407,7 +1994,7 @@ impl RemoteDatabase {
                         table_hook?;
                     }
                     let table_started = Instant::now();
-                    let table = HybridTable::open_with_partitions(
+                    let table = HybridTable::open_with_region(
                         &path,
                         Arc::new(shape.clone()),
                         &config.index,
@@ -2415,6 +2002,7 @@ impl RemoteDatabase {
                         metrics,
                         &partitions,
                         &retained_streams,
+                        region,
                     )?;
                     table.validate_partitions(&partitions)?;
                     Ok((table, elapsed(table_started)))
@@ -2445,14 +2033,12 @@ impl RemoteDatabase {
         recovery_stats.table_open_ns = table_open_ns;
         recovery_stats.checkpoint_loaded = table.region_loaded();
         recovery_stats.checkpoint_load_ns = table.region_load_ns();
-        // No checkpoint covers any batch for Version B: the durable-cut record is
-        // the only claim about what the owners synced, which is the stricter
-        // reading of a region cut that is exclusive.
+        // Recovery stops at the first missing batch in version order; epochs
+        // below the loaded region cut are already in the stored index.
         let mut cut_plan = durable_cut::RecoveryPlan::new(
-            durable_cut::CutRecord::load(&path, config.storage.database, epoch)?,
+            loaded_record,
             config.storage.database,
-            None,
-            &owner_fences,
+            table.opened_cut(),
         );
         // The streams to replay are the retained generations each owner holds,
         // all strictly older than this open's fencing generation (Sealed or
@@ -2462,39 +2048,58 @@ impl RemoteDatabase {
         // stored front resumes there; one without (a generation opened and not
         // yet snapshotted) replays from its start. Batches below the loaded
         // region's cut are read again and dropped by the replay merge.
-        let mut fronts = Vec::new();
         let mut live_streams = Vec::new();
+        // One entry per retained stream, up to the bound: looked up, not
+        // scanned.
+        let opened_fronts: HashMap<(u32, u64), StreamFront> = table
+            .opened_fronts()
+            .iter()
+            .map(|front| ((front.partition, front.generation), *front))
+            .collect();
+        let complete_tails: HashSet<(u32, u64, u64)> = owner_tails
+            .iter()
+            .filter(|tail| tail.complete)
+            .map(|tail| (tail.partition, tail.generation, tail.durable_end))
+            .collect();
+        // The retained streams that still hold a batch to replay.
+        let mut pending_fronts = Vec::new();
+        let mut pending_streams = Vec::new();
         for (node, partition) in partitions.iter().enumerate() {
             for generation in histories[node].iter().copied() {
                 live_streams.push((*partition, generation));
-                let front =
-                    match table.opened_fronts().iter().find(|front| {
-                        front.partition == *partition && front.generation == generation
-                    }) {
-                        Some(front) => *front,
-                        None => {
-                            recovery_stats.old_generation_replayed_from_zero += 1;
-                            StreamFront {
-                                partition: *partition,
-                                generation,
-                                replay_from: 0,
-                            }
+                let front = match opened_fronts.get(&(*partition, generation)) {
+                    Some(front) => *front,
+                    None => {
+                        recovery_stats.old_generation_replayed_from_zero += 1;
+                        StreamFront {
+                            partition: *partition,
+                            generation,
+                            replay_from: 0,
+                            synced_end: 0,
                         }
-                    };
-                fronts.push(front);
+                    }
+                };
+                // A final tail at the stored front: every batch of the stream
+                // is in the stored index, so no page is asked for it. A tail
+                // below the front means the owner lost bytes the index covers;
+                // the page request then refuses the open.
+                if !complete_tails.contains(&(*partition, generation, front.replay_from)) {
+                    pending_streams.push((*partition, generation));
+                    pending_fronts.push(front);
+                }
             }
         }
+        let live: HashSet<(u32, u64)> = live_streams.iter().copied().collect();
         recovery_stats.stale_region_rows_skipped = u64::try_from(
-            table
-                .opened_fronts()
-                .iter()
-                .filter(|front| !live_streams.contains(&(front.partition, front.generation)))
+            opened_fronts
+                .keys()
+                .filter(|stream| !live.contains(stream))
                 .count(),
         )
         .unwrap_or(u64::MAX);
         let replay_started = Instant::now();
         let page_limit = config
-            .recovery_page_limit()?
+            .recovery_page_limit()
             .max(config.storage.group_limits.max_batches as usize);
         let report = {
             let mut transport = ReplayTransport {
@@ -2509,8 +2114,8 @@ impl RemoteDatabase {
                 &table,
                 &mut transport,
                 |version| cut_plan.keep(version),
-                &fronts,
-                &live_streams,
+                &pending_fronts,
+                &pending_streams,
             )?
         };
         // Count the replayed suffix in the index's value-byte counter before
@@ -2533,11 +2138,43 @@ impl RemoteDatabase {
             return Err(LocalDbError::new("injected interruption during WAL replay"));
         }
         recovery_stats.cut_discarded_batches = cut_plan.discarded;
-        recovery_stats.cut_extended_batches = cut_plan.extended;
-        recovery_stats.cut_skipped_versions = cut_plan.skipped;
-        recovery_stats.cut_continuity_bound = cut_plan.continuity_bound;
-        let (cut_record, recovered_cut) = cut_plan.finish(epoch, tracked, &owner_fences);
-        recovery_stats.recovered_cut = recovered_cut;
+        let recovery_result = cut_plan.finish(epoch, &served_retained);
+        for recovered in &recovery_result.recovered {
+            eprintln!(
+                "DURABLE CUT RECOVERED: epoch={} recovered_end={} last_persisted_cut={} missing={} reason={}",
+                recovered.epoch,
+                recovered.recovered_end,
+                recovered
+                    .last_persisted_cut
+                    .map_or_else(|| "none".to_owned(), |cut| cut.to_string()),
+                recovered.recovered_below_last,
+                recovered.reason.as_str()
+            );
+        }
+        recovery_stats.recovered_below_persisted_total = recovery_result
+            .recovered
+            .iter()
+            .filter(|recovered| recovered.recovered_below_last)
+            .count() as u64;
+        recovery_stats.epochs_stopped_by_older_total = recovery_result
+            .recovered
+            .iter()
+            .filter(|recovered| recovered.reason == RecoveryReason::OlderEpoch)
+            .count() as u64;
+        recovery_stats.recovered_epochs = recovery_result.recovered;
+        let stored_head = table.opened_stored_head();
+        let recovered_state_cut = recovery_result.recovered_state_cut;
+        if stored_head > recovered_state_cut {
+            return Err(LocalDbError::new(format!(
+                "stored index may reflect writes above the recovered end: stored_head=({}, {}), recovered_state_cut=({}, {}). The database must be loaded again.",
+                stored_head.epoch,
+                stored_head.sequence,
+                recovered_state_cut.epoch,
+                recovered_state_cut.sequence
+            )));
+        }
+        let cut_record_changed = recovery_result.changed;
+        let mut cut_record = Some(recovery_result.record);
         recovery_stats.tail_replay_ns = elapsed(replay_started);
         // W1: one thread per database retires a queue a resume detached. It
         // starts before the workers so no resume can find the channel closed.
@@ -2546,6 +2183,9 @@ impl RemoteDatabase {
         let resume_sender = resume_reaper.sender();
         let resume_writes = config.resume_transient_writes;
         let mut workers = Vec::new();
+        // The read lanes take the map these sessions paged: the workers own
+        // the sessions from here on.
+        let archive_maps: Vec<_> = clients.iter().map(Client::shared_live_archive).collect();
         let write_profile = Arc::new(Mutex::new(WriteProfileSnapshot {
             limit_per_connection: config.write_profile_limit,
             expected_connections: clients.len(),
@@ -2556,6 +2196,7 @@ impl RemoteDatabase {
         ));
         let concurrent_failure = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let first_failure = Arc::new(std::sync::OnceLock::new());
+        let owner_window = concurrent::WriteBounds::new(&config, clients.len()).share;
         let completion = Arc::new(write_core::completion::CoreCompletion::unbound());
         // The per-stream extent queue spans one snapshot interval (A12): the
         // drain runs once per real store, so the queue must hold every extent
@@ -2563,7 +2204,7 @@ impl RemoteDatabase {
         let allocation_queue_capacity = allocation_capacity(
             table.config().snapshot_written_bytes,
             4096,
-            config.max_pending_batches,
+            config.max_pending_batches.max(owner_window),
         );
         for mut client in clients {
             let partition = config.endpoints[workers.len()].partition;
@@ -2583,7 +2224,7 @@ impl RemoteDatabase {
                     partition,
                     policy: WorkerPolicy::new(
                         config.partition_config(epoch, partition),
-                        config.max_pending_batches,
+                        owner_window,
                         config.effective_owner_append_occupancy(),
                         config.leased_submit_redrain,
                         config.leased_seal_policy(),
@@ -2618,11 +2259,14 @@ impl RemoteDatabase {
             .as_ref()
             .map_or(0, |metrics| metrics.controller_connect_ns());
         recovery_stats.created_connections += prepared_reads.clients.len() as u64;
-        let lanes_per_owner = config.effective_read_lanes() + 1;
+        let lanes_per_owner = RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER;
         for (index, client) in prepared_reads.clients.iter_mut().enumerate() {
             let owner = index / lanes_per_owner;
             if let Some(plan) = archive_plans.get(owner) {
                 client.set_archive_plan(*plan);
+            }
+            if let Some(Some(map)) = archive_maps.get(owner) {
+                client.share_live_archive(Arc::clone(map));
             }
         }
         #[cfg(test)]
@@ -2648,7 +2292,7 @@ impl RemoteDatabase {
         }
         // The truncation decided above and the tracked epoch are durable before
         // any caller can observe this epoch: a discarded batch never returns.
-        if let Some(record) = &cut_record {
+        if cut_record_changed && let Some(record) = &cut_record {
             durable_cut::persist_open_record(&path, record)?;
         }
         #[cfg(test)]
@@ -2664,7 +2308,7 @@ impl RemoteDatabase {
         if matches!(interruption, Some(OpenInterruption::AfterServed)) {
             return Err(LocalDbError::new("injected interruption after served"));
         }
-        let partition_indexes: HashMap<u32, usize> = config
+        let partition_indexes: HashMap<u32, usize, PositionHashBuilder> = config
             .endpoints
             .iter()
             .enumerate()
@@ -2681,54 +2325,57 @@ impl RemoteDatabase {
         ));
         // The durable-cut actor starts only after offline trim maintenance below:
         // trim may rewrite the open-time record, which the actor then owns.
-        let durable_cut_config = config.durable_cut;
-        let fragment_bytes = config.storage.fragment_bytes;
-        let durable_cut_targets: Option<Vec<durable_cut::PollTarget>> = tracked.then(|| {
-            config
-                .endpoints
-                .iter()
-                .map(|endpoint| {
-                    let mut tls = config.tls.clone();
-                    tls.server_name = endpoint.server_name.clone();
-                    let address = endpoint.address.clone();
-                    let client_config = tls_config.clone();
-                    let timeout = config.timeout;
-                    // Owners register with the epoch-1 inventory, as in `transports`.
-                    let expected = config.partition_config(1, endpoint.partition);
-                    let shape = shape.clone();
-                    durable_cut::PollTarget {
-                        partition: endpoint.partition,
-                        // The owner requires a Status handshake on every new
-                        // session. Status reports the in-memory inventory and
-                        // does not flush the owner's logs. The first session
-                        // opens in `start`, before this epoch can append; the
-                        // lane waits on readiness and the poller's stop wake.
-                        connect: Box::new(move |stop| {
-                            Client::connect_progress_shared(
-                                &address,
-                                &tls,
-                                client_config.clone(),
-                                timeout,
-                                expected.clone(),
-                                &shape,
-                                stop,
-                            )
-                        }),
-                    }
-                })
-                .collect()
-        });
+        let durable_cut_targets: Vec<durable_cut::PollTarget> = config
+            .endpoints
+            .iter()
+            .map(|endpoint| {
+                let mut tls = config.tls.clone();
+                tls.server_name = endpoint.server_name.clone();
+                let address = endpoint.address.clone();
+                let client_config = tls_config.clone();
+                let timeout = config.timeout;
+                // Owners register with the epoch-1 inventory, as in `transports`.
+                let expected = config.partition_config(1, endpoint.partition);
+                let shape = shape.clone();
+                let opened = std::sync::atomic::AtomicBool::new(false);
+                durable_cut::PollTarget {
+                    partition: endpoint.partition,
+                    // The first session opens in `start`, before this epoch
+                    // can append; the lane waits on readiness and the poller's
+                    // stop wake. That one connect has the whole `timeout`, as
+                    // nothing retries it. A durable wait has `timeout`: a
+                    // quarter of it for a reconnect leaves time for others
+                    // when one gets no answer.
+                    connect: Box::new(move |stop| {
+                        // Relaxed: the calls are ordered by the thread spawn
+                        // between `start` and the poller.
+                        let order = std::sync::atomic::Ordering::Relaxed;
+                        let within = if opened.swap(true, order) {
+                            timeout / 4
+                        } else {
+                            timeout
+                        };
+                        Client::connect_progress_shared(
+                            &address,
+                            &tls,
+                            client_config.clone(),
+                            timeout,
+                            within,
+                            expected.clone(),
+                            &shape,
+                            stop,
+                        )
+                    }),
+                }
+            })
+            .collect();
         // Older retained streams are seeded from the tail their owner reported in
         // the fence sweep (`owner_tails`), never from what replay read: a lower
         // value would make a generation look covered sooner and stop the
         // relocation scan short. Every owner and retained generation gets an
         // entry (see `stream_positions`), so a missing entry always means "no
         // proof".
-        let positions = seed_positions(
-            &partitions,
-            &fencing_generations::retained_below(&manifest, epoch),
-            &owner_tails,
-        )?;
+        let positions = seed_positions(&partitions, &served_retained, &owner_tails)?;
         let callback_starts = callback_starts::load(
             &manifest.callback_starts,
             config.storage.wal_file_bytes,
@@ -2736,7 +2383,7 @@ impl RemoteDatabase {
             &histories,
             epoch,
         )?;
-        let mut cut_record = cut_record;
+        callback_starts::publish_retired_starts(table.locations(), &callback_starts, &manifest);
         // One dedicated renewal session per owner. It is opened like the
         // durable-cut poller's (a plain session over the epoch-1 inventory the
         // owner registered with), and its handshake is interruptible by the
@@ -2774,11 +2421,11 @@ impl RemoteDatabase {
             clients: workers,
             reads,
             read_cache,
+            controller_end,
             write_profile,
             write_timeline,
             live_pool,
             live_metrics,
-            inventory: config.inventory(epoch),
             config,
             shape,
             path,
@@ -2786,9 +2433,6 @@ impl RemoteDatabase {
             table,
             partition_indexes,
             publisher: write_core::core::PublisherState {
-                // Out-of-window retries are re-applied, as native has no operation
-                // ids; the window fills at publication (owner-accepted weakening).
-                recent: write_core::receipts::ReceiptWindow::new(),
                 positions,
                 callback_starts,
                 published_next: 0,
@@ -2836,6 +2480,7 @@ impl RemoteDatabase {
             reader,
             lease,
             resume_reaper,
+            stats_sessions: Mutex::new(None),
             _lock: lock,
         };
         // Offline fencing-generation maintenance (L1): no handle escaped, no
@@ -2851,61 +2496,41 @@ impl RemoteDatabase {
             #[cfg(test)]
             trim_crash,
         )?;
-        if let (Some(record), Some(targets)) = (cut_record.filter(|_| tracked), durable_cut_targets)
-        {
-            let cut = durable_cut::DurableCut::start(
-                database.core.path.clone(),
-                epoch,
-                durable_cut_config,
-                fragment_bytes,
-                record,
-                targets,
-                database.core.table.cuts().clone(),
-                Some(Arc::clone(&database.core.publisher.shared)),
-            )?;
-            database
-                .core
-                .durable_cut
-                .set(cut)
-                .map_err(|_| LocalDbError::new("durable cut actor already attached"))?;
-        }
+        let cut = durable_cut::DurableCut::start(
+            epoch,
+            durable_cut_targets,
+            Some(Arc::clone(&database.core.publisher.shared)),
+        )?;
+        database
+            .core
+            .durable_cut
+            .set(cut)
+            .map_err(|_| LocalDbError::new("durable cut actor already attached"))?;
+        // Record what this open resolved and what every owner serves, after
+        // the authority and index are open but before any caller can observe
+        // the database. The file is evidence only and is replaced atomically.
+        let settings_shape = database
+            .core
+            .shape
+            .to_yaml()
+            .map_err(LocalDbError::component)?;
+        write_effective_settings(
+            &database.core.path,
+            &database.core.config,
+            &settings_shape,
+            &owner_statuses,
+        )?;
+        database.core.table.start_flat_promotion()?;
+        fencing_generations::trim_unused(&database.core, &unused_generations);
         if let Some(guard) = &mut live_open_guard {
             guard.disarm();
         }
         Ok(database)
     }
 
-    pub fn backend_id(&self) -> &'static str {
-        match &self.core.config.tls.transport {
-            super::tcp::Transport::Tcp => BACKEND_ID,
-            super::tcp::Transport::TcpTrusted => "tidehunter-tcp-trusted-rf1",
-            super::tcp::Transport::Ofi { fabric, security } => match (&fabric.backend, security) {
-                (super::tcp::FabricBackend::Verbs, super::tcp::FabricSecurity::MutualTls) => {
-                    "tidehunter-ofi-verbs-mutual-tls-rf1"
-                }
-                (super::tcp::FabricBackend::Verbs, super::tcp::FabricSecurity::Trusted) => {
-                    "tidehunter-ofi-verbs-trusted-rf1"
-                }
-                (super::tcp::FabricBackend::SoftwareTcp, super::tcp::FabricSecurity::MutualTls) => {
-                    "tidehunter-ofi-software-tcp-mutual-tls-rf1"
-                }
-                (super::tcp::FabricBackend::SoftwareTcp, super::tcp::FabricSecurity::Trusted) => {
-                    "tidehunter-ofi-software-tcp-trusted-rf1"
-                }
-            },
-        }
-    }
-    pub fn epoch(&self) -> u64 {
-        self.core.epoch
-    }
-
     /// The database identity provisioned at this path's first open.
     pub fn database_id(&self) -> [u8; 16] {
         self.core.config.storage.database
-    }
-
-    pub fn validate_cached_read(&self) -> Result<(), LocalDbError> {
-        self.ensure_healthy()
     }
 
     fn ensure_healthy(&self) -> Result<(), LocalDbError> {
@@ -2919,64 +2544,41 @@ impl RemoteDatabase {
     }
 
     /// Enqueue without acknowledging durability. Capacity rejection has no effect.
-    pub fn submit(
-        &self,
-        operation: [u8; 16],
-        mutations: Vec<Mutation>,
-    ) -> Result<BatchVersion, LocalDbError> {
-        self.core.submit(operation, mutations)
-    }
-
-    /// Validate the entire window, including retry conflicts, before allocating
-    /// any member. A window larger than one partition's metadata window spills
-    /// into consecutive segments; each later segment waits for the earlier
-    /// segments' publication. A capacity, deadline or closed error in a later
-    /// segment can leave earlier segments admitted (an uncertain prefix).
-    /// `drain` remains the durable acknowledgement.
-    pub fn submit_many(
-        &self,
-        batches: &[([u8; 16], Vec<Mutation>)],
-    ) -> Result<Vec<BatchVersion>, LocalDbError> {
-        self.core.submit_many(batches)
+    #[cfg(test)]
+    fn submit(&self, mutations: Vec<Mutation>) -> Result<BatchVersion, LocalDbError> {
+        self.core.submit(mutations)
     }
 
     pub fn drain(&self) -> Result<(), LocalDbError> {
         self.core.drain()
     }
 
-    pub fn write_batch(
-        &self,
-        operation: [u8; 16],
-        mutations: Vec<Mutation>,
-    ) -> Result<BatchVersion, LocalDbError> {
-        self.core.write(operation, mutations, None)
-    }
-
     /// The value of `key` at `cut`, given what the index names for it.
     ///
-    /// The value path takes the *indexed* (reduced) key: it binds the member it
-    /// decodes to that key. A `Reduction` keyspace indexes only a slice of the
-    /// key, so another full key can share the index entry; native's `get` then
-    /// compares the full key, and so does this (`need_check_index_key`), through
-    /// the entry read that returns the member's own key and bypasses the
+    /// `reduced` is the index key of `key`, computed once per read. As native's
+    /// record read, the value path compares the member's full key with `key`. A
+    /// `Reduction` keyspace indexes only a slice of the key, so another full key
+    /// can share the index entry (`need_check_index_key`): it reads through the
+    /// entry read that returns the member's own key and bypasses the
     /// position-keyed reader cache, which would answer for the wrong key.
     ///
     /// `refill` installs a fetched value into the native per-cell LRU, exactly
     /// what native `Db::get` does and native `DbCheckpoint::get` does not, so a
-    /// checkpoint or presence read passes `false`. A resident answer needs no
-    /// refill: it came from that LRU. A keyspace without a value cache has no
-    /// LRU to fill, and the refill then costs nothing.
+    /// checkpoint or presence read passes `None`. It carries the stamp the
+    /// resolve took. A resident answer needs no refill: it came from that LRU.
+    /// A keyspace without a value cache has no LRU to fill, and the refill then
+    /// costs nothing.
     pub(super) fn read_value(
         &self,
         ks: KeySpace,
         key: &[u8],
+        reduced: Cow<'_, [u8]>,
         cut: BatchVersion,
         resolved: ResolvedValue,
-        refill: bool,
+        refill: Option<&LevelStamp>,
     ) -> Result<Option<Bytes>, LocalDbError> {
         let table = &self.core.table;
         let descriptor = table.ks_desc(ks);
-        let reduced = descriptor.reduce_key(key);
         let position = match resolved {
             ResolvedValue::Position(position) => position,
             ResolvedValue::Resident { full_key, value } => {
@@ -2986,12 +2588,26 @@ impl RemoteDatabase {
                 );
             }
         };
-        let refill = refill && descriptor.value_cache_size().is_some();
+        let refill = refill.filter(|_| descriptor.value_cache_size().is_some());
+        if is_empty_value_position(descriptor, key, position) {
+            let value = Bytes::new();
+            if let Some(stamp) = refill {
+                table.refill_resolved(
+                    ks,
+                    reduced.into_owned().into(),
+                    position,
+                    stamp,
+                    Bytes::copy_from_slice(key),
+                    value.clone(),
+                );
+            }
+            return Ok(Some(value));
+        }
         let at = reduced.as_ref();
         let reader = &self.reader;
-        let resolve = || table.get_value(ks, key, cut);
+        let resolve = || table.resolve_value(ks, at, cut);
         if descriptor.need_check_index_key() {
-            let entry = reader.read_entry_with_resolve(ks, at, position, resolve, false)?;
+            let entry = reader.read_entry_with_resolve(ks, at, position, resolve)?;
             let Some((full_key, value)) = entry else {
                 return Ok(None);
             };
@@ -3000,25 +2616,29 @@ impl RemoteDatabase {
             if full_key.as_ref() != key {
                 return Ok(None);
             }
-            if refill {
+            if let Some(stamp) = refill {
                 // The member's own key is the key the value is stored under, and
                 // it is the one the read just bound the value to.
-                table.refill_value(
+                table.refill_resolved(
                     ks,
                     reduced.into_owned().into(),
                     position,
+                    stamp,
                     full_key,
                     value.clone(),
                 );
             }
             return Ok(Some(value));
         }
-        let value = reader.read_with_resolve(ks, at, position, resolve, false)?;
-        if refill && let Some(value) = &value {
-            table.refill_value(
+        let value = reader.read_with_resolve(ks, key, position, resolve)?;
+        if let Some(stamp) = refill
+            && let Some(value) = &value
+        {
+            table.refill_resolved(
                 ks,
                 reduced.into_owned().into(),
                 position,
+                stamp,
                 Bytes::copy_from_slice(key),
                 value.clone(),
             );
@@ -3028,8 +2648,8 @@ impl RemoteDatabase {
 
     /// One key: an index lookup, then either the value the native per-cell LRU
     /// holds or the owner read of the member frame the position names. The owner
-    /// may retire the file between the two, so the value path re-resolves exactly
-    /// once (see `ValueReader`).
+    /// may retire the file between the two, so the value path looks a missing
+    /// record up again (see `ValueReader`).
     ///
     /// `refill` is the caller's statement that this is a live read which may
     /// seed the LRU (see [`Self::read_value`]); a checkpoint view passes `false`.
@@ -3046,7 +2666,14 @@ impl RemoteDatabase {
         // relaxed load, with no clock and no shared read-modify-write.
         let timing = self.reader.profile_timing();
         let resolve_started = timing.then(Instant::now);
-        let resolved = self.core.table.get_value(ks, key, cut)?;
+        let reduced = self.core.table.ks_desc(ks).reduce_key(key);
+        let mut stamp = LevelStamp::new();
+        let resolved = self.core.table.resolve_value_stamped(
+            ks,
+            &reduced,
+            cut,
+            refill.then_some(&mut stamp),
+        )?;
         if let Some(started) = resolve_started {
             self.core
                 .read_resolve_ns
@@ -3056,7 +2683,7 @@ impl RemoteDatabase {
             return Ok(None);
         };
         let fetch_started = timing.then(Instant::now);
-        let value = self.read_value(ks, key, cut, resolved, refill);
+        let value = self.read_value(ks, key, reduced, cut, resolved, refill.then_some(&stamp));
         if let Some(started) = fetch_started {
             self.core
                 .value_read_ns
@@ -3079,7 +2706,8 @@ impl RemoteDatabase {
         self.ensure_healthy()?;
         // Relaxed: diagnostic time only, and only while the read profile is armed.
         let started = self.reader.profile_timing().then(Instant::now);
-        let resolved = self.core.table.get_value(ks, key, cut)?;
+        let reduced = self.core.table.ks_desc(ks).reduce_key(key);
+        let resolved = self.core.table.resolve_value(ks, &reduced, cut)?;
         if let Some(started) = started {
             self.core
                 .read_resolve_ns
@@ -3088,16 +2716,24 @@ impl RemoteDatabase {
         let Some(resolved) = resolved else {
             return Ok(false);
         };
-        if !self.core.table.ks_desc(ks).need_check_index_key() {
+        // An entry may name a reclaimed record, which only a read can tell:
+        // native `exists` answers absent for an unreachable position.
+        if !self.core.table.ks_desc(ks).need_check_index_key()
+            && !matches!(&resolved, ResolvedValue::Position(position)
+                if self.reader.may_be_reclaimed(*position))
+        {
             return Ok(true);
         }
         // Native `exists` never refills the LRU: presence is not a value read.
-        Ok(self.read_value(ks, key, cut, resolved, false)?.is_some())
+        Ok(self
+            .read_value(ks, key, reduced, cut, resolved, None)?
+            .is_some())
     }
 
     /// Any number of keys at one cut, fetched in pages of the value reader's
-    /// bound. An invalid key fails only its own slot; a failed owner page fails
-    /// the call. A resident value is answered without any owner contact, and a
+    /// bound. A key error fails only its own slot; when an owner page fails, the
+    /// page falls back to scalar per-key reads so each slot reports its own
+    /// result. A resident value is answered without any owner contact, and a
     /// fetched one refills the native per-cell LRU only when `refill` says this
     /// is a live read (see [`Self::read_value`]); a caller that is not a live
     /// read passes `false`.
@@ -3105,15 +2741,13 @@ impl RemoteDatabase {
     /// A keyspace whose index key is a reduction of the full key is fetched the
     /// same way: the member's own key binds each slot, a member naming another
     /// full key with the same reduction answers absent, and the page costs one
-    /// owner read per owner while one concurrent wave of members fits the
-    /// pending-read byte credit (`max_pending_read_bytes` minus
-    /// `flight_metadata_bytes`; `pending_read.rs` `member_charge`). A wave above
-    /// the credit is split, so one call can issue several owner reads per owner
-    /// (see [`Self::get_many_with`]). A failed owner page
-    /// there re-reads every slot through the scalar reduced read even though
-    /// this is not the live read: the failure cannot be attributed to one slot,
-    /// and the scalar read is what verified the full key before the page
-    /// batched. A corrupt member still fails the call for every slot.
+    /// owner read per owner while one wave of members fits the read byte gate
+    /// (`pending_read/admission.rs`). A wave above it is split, so one call can
+    /// issue several owner reads per owner (see [`Self::get_many_with`]). A
+    /// failed owner page re-reads every slot through the scalar path so one bad
+    /// member fails only its own slot; the reduced scalar read also verifies the
+    /// full key. A page that met its deadline is not re-read per slot (see
+    /// [`Self::after_deadline`]).
     ///
     /// Every key is resolved at the one sampled `cut`: a publication landing
     /// mid-call must not let different slots observe different publication
@@ -3126,14 +2760,14 @@ impl RemoteDatabase {
         trace: Option<&pending_read::ReadTraceCallGuard>,
         refill: bool,
     ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
-        self.get_many_with(ks, keys, cut, trace, refill, false)
+        self.get_many_with(ks, keys, cut, trace, refill)
     }
 
     /// The batch read of the Sui adapter at the live cut: the keys are resolved
     /// at that one cut, a resident value answers inline, and
     /// every miss is fetched in one batched owner read per owner while one
-    /// concurrent wave of members fits the pending-read byte credit; a wave
-    /// above it is split, so one call can issue several owner reads per owner.
+    /// wave of members fits the read byte gate; a wave above it is split, so one
+    /// call can issue several owner reads per owner.
     /// Native
     /// `multi_get` runs one `Db::get` per key, so a retired member is retried
     /// per slot (see [`Self::get_many_with`]).
@@ -3143,16 +2777,13 @@ impl RemoteDatabase {
         keys: &[K],
         trace: Option<&pending_read::ReadTraceCallGuard>,
     ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
-        self.get_many_with(ks, keys, self.core.table.live_cut(), trace, true, true)
+        self.get_many_with(ks, keys, self.core.table.live_cut(), trace, true)
     }
 
-    /// Both batch reads. `repair_retired` selects the retired-member contract of
-    /// a failed owner page: when set, every slot of the page is re-read through
-    /// the scalar path, which re-resolves its key exactly once, because the
-    /// batched fetch cannot attribute the failure to one slot. When clear, the
-    /// failed page fails the call for a keyspace whose index key is the full key.
-    /// A reduced-index page always takes the scalar path on a retired member:
-    /// that read's full-key check is the behaviour the page replaced.
+    /// Both batch reads. A failed owner page is re-read through the scalar path
+    /// per slot, which looks each missing record up again and reports the error
+    /// only on the slot whose member failed, matching native `multi_get`. A
+    /// page deadline fails only the keys that needed the read that missed it.
     fn get_many_with<K: AsRef<[u8]>>(
         &self,
         ks: KeySpace,
@@ -3160,7 +2791,6 @@ impl RemoteDatabase {
         cut: BatchVersion,
         trace: Option<&pending_read::ReadTraceCallGuard>,
         refill: bool,
-        repair_retired: bool,
     ) -> Result<Vec<Result<Option<Bytes>, LocalDbError>>, LocalDbError> {
         /// Rows one `ValueReader::read_many` call may hold.
         const PAGE_KEYS: usize = 256;
@@ -3177,31 +2807,80 @@ impl RemoteDatabase {
         // Relaxed: page diagnostic time only, and only while the read profile is
         // armed; one relaxed load per page otherwise.
         let timing = self.reader.profile_timing();
+        // Owners whose read deadline passed in this call: they are not waited
+        // for again, so one dead owner costs one timeout per call.
+        let mut late: Vec<usize> = Vec::new();
+        // The resolve stamps of the slots that may refill the value cache,
+        // indexed by slot; empty without a value cache.
+        let refills = refill && descriptor.value_cache_size().is_some();
+        let mut stamps: Vec<LevelStamp> = Vec::new();
+        let no_stamp = LevelStamp::new();
+        let waited = || {
+            LocalDbError::with_kind(
+                std::io::ErrorKind::TimedOut,
+                "owner timed out earlier in this multi-get",
+            )
+        };
         for page in keys.chunks(PAGE_KEYS) {
             let resolve_started = timing.then(Instant::now);
             // Allocated on the first position of the page: a page answered
             // entirely from resident values and empty cells touches no owner,
             // and pre-sizing these two vectors would allocate for nothing.
-            let mut rows: Vec<(Bytes, VersionPosition)> = Vec::new();
+            // Each row borrows the key its member must name from the caller:
+            // the full key, or the index key of a reducing keyspace.
+            // `reduced_keys` holds the index key of each row, which only a
+            // hashed keyspace owns.
+            let mut rows: Vec<(&[u8], VersionPosition)> = Vec::new();
+            let mut reduced_keys: Vec<Cow<'_, [u8]>> = Vec::new();
             let mut slots: Vec<usize> = Vec::new();
             for key in page {
                 let key = key.as_ref();
-                match table.get_value(ks, key, cut) {
+                let reduced = descriptor.reduce_key(key);
+                let mut stamp = LevelStamp::new();
+                let resolved =
+                    table.resolve_value_stamped(ks, &reduced, cut, refills.then_some(&mut stamp));
+                match resolved {
                     Ok(Some(ResolvedValue::Resident { full_key, value })) => {
                         results.push(Ok((!descriptor.need_check_index_key()
                             || full_key.as_ref() == key)
                             .then_some(value)));
                     }
                     Ok(Some(ResolvedValue::Position(position))) => {
+                        if is_empty_value_position(descriptor, key, position) {
+                            let value = Bytes::new();
+                            if refills {
+                                table.refill_resolved(
+                                    ks,
+                                    reduced.into_owned().into(),
+                                    position,
+                                    &stamp,
+                                    Bytes::copy_from_slice(key),
+                                    value.clone(),
+                                );
+                            }
+                            results.push(Ok(Some(value)));
+                            continue;
+                        }
                         if rows.is_empty() {
                             rows.reserve(page.len());
+                            reduced_keys.reserve(page.len());
                             slots.reserve(page.len());
                         }
                         slots.push(results.len());
-                        rows.push((
-                            Bytes::copy_from_slice(descriptor.reduce_key(key).as_ref()),
-                            position,
-                        ));
+                        if refills {
+                            stamps.resize_with(results.len(), LevelStamp::new);
+                            stamps.push(stamp);
+                        }
+                        let row_key = match &reduced {
+                            // A reducing keyspace's index key is a slice of
+                            // the caller's key.
+                            &Cow::Borrowed(index_key) if descriptor.need_check_index_key() => {
+                                index_key
+                            }
+                            _ => key,
+                        };
+                        reduced_keys.push(reduced);
+                        rows.push((row_key, position));
                         results.push(Ok(None));
                     }
                     Ok(None) => results.push(Ok(None)),
@@ -3213,6 +2892,26 @@ impl RemoteDatabase {
                     .read_resolve_ns
                     .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
             }
+            let waits_on_late = |position: VersionPosition| {
+                self.reader
+                    .owner_to_fetch(ks, position, descriptor.need_check_index_key())
+            };
+            if !late.is_empty() {
+                let mut kept = 0;
+                for index in 0..rows.len() {
+                    if waits_on_late(rows[index].1).is_some_and(|node| late.contains(&node)) {
+                        results[slots[index]] = Err(waited());
+                    } else {
+                        rows.swap(kept, index);
+                        reduced_keys.swap(kept, index);
+                        slots.swap(kept, index);
+                        kept += 1;
+                    }
+                }
+                rows.truncate(kept);
+                reduced_keys.truncate(kept);
+                slots.truncate(kept);
+            }
             if rows.is_empty() {
                 continue;
             }
@@ -3220,144 +2919,221 @@ impl RemoteDatabase {
                 trace.event("value_fetch_started");
             }
             let fetch_started = timing.then(Instant::now);
-            let fetched = if descriptor.need_check_index_key() {
-                // A reduced index entry is shared by every full key with the same
-                // reduction, so the batch must return the member's own key: only
-                // that key binds the value, exactly as the scalar read does.
-                self.reader.read_many_entries(ks, &rows).map(|entries| {
-                    let refill = refill && descriptor.value_cache_size().is_some();
-                    for ((slot, (reduced, position)), entry) in
-                        slots.iter().copied().zip(&rows).zip(entries)
-                    {
-                        let Some((full_key, value)) = entry else {
-                            results[slot] = Ok(None);
-                            continue;
-                        };
-                        if full_key.as_ref() != keys[slot].as_ref() {
-                            // The member names another full key that shares this
-                            // reduction: this key is absent.
-                            results[slot] = Ok(None);
-                            continue;
-                        }
-                        if refill {
-                            table.refill_value(
-                                ks,
-                                reduced.clone(),
-                                *position,
-                                full_key,
-                                value.clone(),
-                            );
-                        }
-                        results[slot] = Ok(Some(value));
-                    }
-                })
-            } else {
-                self.reader.read_many(ks, &rows).map(|values| {
-                    let refill = refill && descriptor.value_cache_size().is_some();
-                    for ((slot, (reduced, position)), value) in
-                        slots.iter().copied().zip(&rows).zip(values)
-                    {
-                        if refill && let Some(value) = &value {
-                            table.refill_value(
-                                ks,
-                                reduced.clone(),
-                                *position,
-                                Bytes::copy_from_slice(keys[slot].as_ref()),
-                                value.clone(),
-                            );
-                        }
-                        results[slot] = Ok(value);
-                    }
-                })
-            };
-            // A retired owner file is the one failure the index can repair. The
-            // batched fetch cannot say which slot held the retired member, so
-            // the page falls back to the scalar read for this page: that read
-            // re-resolves its key exactly once and answers per slot, like native
-            // `Db::get`. A reduced page always takes this path, because the
-            // scalar read is what verified the full key before this path
-            // batched, and its results must not change. The strict batch of a
-            // keyspace whose index key is the full key keeps its contract (a
-            // failed page fails the call).
-            let fetched = match fetched {
-                Err(error)
-                    if (repair_retired || descriptor.need_check_index_key())
-                        && pending_read::member_read_is_retired(&error) =>
-                {
-                    for (slot, (_, position)) in slots.iter().copied().zip(&rows) {
-                        results[slot] = self.read_value(
+            // The page is one group. A deadline replaces it with smaller ones
+            // (`after_deadline`); only then `split` allocates.
+            let mut next = Some(PageRows {
+                rows,
+                reduced_keys,
+                slots,
+                alone: false,
+            });
+            let mut split: Vec<PageRows<'_>> = Vec::new();
+            while let Some(mut group) = next.take().or_else(|| split.pop()) {
+                // A failed batched page cannot attribute the failure to one
+                // slot, so the page falls back to the scalar read per slot: one
+                // bad member fails only its own key, like native `multi_get`.
+                // The scalar read also re-resolves a retired member exactly
+                // once and verifies the full key for a reduced index. A
+                // deadline is not a member error: the re-reads would wait it
+                // out once per slot.
+                match self.fetch_rows(ks, keys, &mut group, refill, &stamps, &mut results) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                        self.after_deadline(
                             ks,
-                            keys[slot].as_ref(),
-                            cut,
-                            ResolvedValue::Position(*position),
-                            refill,
+                            &group,
+                            &error,
+                            &mut late,
+                            &mut split,
+                            &mut results,
                         );
                     }
-                    Ok(())
+                    Err(_) => {
+                        for ((slot, reduced), (_, position)) in group
+                            .slots
+                            .iter()
+                            .copied()
+                            .zip(&group.reduced_keys)
+                            .zip(&group.rows)
+                        {
+                            if !late.is_empty()
+                                && self
+                                    .reader
+                                    .owner_to_fetch(
+                                        ks,
+                                        *position,
+                                        descriptor.need_check_index_key(),
+                                    )
+                                    .is_some_and(|node| late.contains(&node))
+                            {
+                                results[slot] = Err(waited());
+                                continue;
+                            }
+                            results[slot] = self.read_value(
+                                ks,
+                                keys[slot].as_ref(),
+                                Cow::Borrowed(reduced),
+                                cut,
+                                ResolvedValue::Position(*position),
+                                refill.then(|| stamps.get(slot).unwrap_or(&no_stamp)),
+                            );
+                            if let Err(error) = &results[slot] {
+                                late.extend_from_slice(error.late_owners());
+                            }
+                        }
+                    }
                 }
-                other => other,
-            };
+            }
             if let Some(started) = fetch_started {
                 self.core
                     .value_read_ns
                     .fetch_add(elapsed(started), std::sync::atomic::Ordering::Relaxed);
             }
-            fetched?;
         }
         self.ensure_healthy()?;
         Ok(results)
     }
 
-    /// The live read: a scalar lookup at the live cut (every inserted entry
-    /// behind the batch fence), which may fill the native per-cell LRU from the
-    /// member it fetched.
-    pub fn get(&mut self, ks: KeySpace, key: &[u8]) -> Result<Option<Bytes>, LocalDbError> {
-        self.get_at_cut(ks, key, self.core.table.live_cut(), true)
-    }
-
-    /// The scalar read with its two stage clocks. Benchmark callers must keep
-    /// these samples separate from ordinary gets. A resident value reports its
-    /// index time only: it fetched nothing.
-    pub fn get_profiled(
-        &mut self,
+    /// One batched owner read of `group`, answering the result of each of its
+    /// slots. An error leaves every slot of the group unanswered.
+    fn fetch_rows<K: AsRef<[u8]>>(
+        &self,
         ks: KeySpace,
-        key: &[u8],
-    ) -> Result<(Option<Bytes>, RemoteReadProfile), LocalDbError> {
-        self.ensure_healthy()?;
-        let cut = self.core.table.live_cut();
-        let started = Instant::now();
-        let resolved = self.core.table.get_value(ks, key, cut)?;
-        let index_ns = elapsed(started);
-        let hits = self.reader.cache_hits();
-        let started = Instant::now();
-        let remote = matches!(resolved, Some(ResolvedValue::Position(_)));
-        let value = match resolved {
-            Some(resolved) => self.read_value(ks, key, cut, resolved, true)?,
-            None => None,
-        };
-        self.ensure_healthy()?;
-        let profile = RemoteReadProfile {
-            index_ns,
-            wait_ns: elapsed(started),
-            cache_hits: self.reader.cache_hits() - hits,
-            cache_misses: u64::from(remote).saturating_sub(self.reader.cache_hits() - hits),
-            ..RemoteReadProfile::default()
-        };
-        Ok((value, profile))
+        keys: &[K],
+        group: &mut PageRows<'_>,
+        refill: bool,
+        stamps: &[LevelStamp],
+        results: &mut [Result<Option<Bytes>, LocalDbError>],
+    ) -> Result<(), LocalDbError> {
+        let no_stamp = LevelStamp::new();
+        let stamp = |slot: usize| stamps.get(slot).unwrap_or(&no_stamp);
+        let table = &self.core.table;
+        let descriptor = table.ks_desc(ks);
+        let PageRows {
+            rows,
+            reduced_keys,
+            slots,
+            ..
+        } = group;
+        let refill = refill && descriptor.value_cache_size().is_some();
+        if descriptor.need_check_index_key() {
+            // A reduced index entry is shared by every full key with the same
+            // reduction, so the batch must return the member's own key: only
+            // that key binds the value, exactly as the scalar read does.
+            let entries = self.reader.read_many_entries(ks, rows)?;
+            for ((slot, (reduced, position)), entry) in
+                slots.iter().copied().zip(rows.iter()).zip(entries)
+            {
+                let Some((full_key, value)) = entry else {
+                    results[slot] = Ok(None);
+                    continue;
+                };
+                if full_key.as_ref() != keys[slot].as_ref() {
+                    // The member names another full key that shares this
+                    // reduction: this key is absent.
+                    results[slot] = Ok(None);
+                    continue;
+                }
+                if refill {
+                    table.refill_resolved(
+                        ks,
+                        Bytes::copy_from_slice(reduced),
+                        *position,
+                        stamp(slot),
+                        full_key,
+                        value.clone(),
+                    );
+                }
+                results[slot] = Ok(Some(value));
+            }
+        } else {
+            let values = self.reader.read_many(ks, rows)?;
+            for (((slot, reduced), (full, position)), value) in slots
+                .iter()
+                .copied()
+                .zip(reduced_keys.drain(..))
+                .zip(rows.iter())
+                .zip(values)
+            {
+                if refill && let Some(value) = &value {
+                    let full = Bytes::copy_from_slice(full);
+                    let reduced = match reduced {
+                        Cow::Owned(hashed) => hashed.into(),
+                        // Fixed and variable-length keys are their own index
+                        // key.
+                        Cow::Borrowed(_) => full.clone(),
+                    };
+                    table.refill_resolved(ks, reduced, *position, stamp(slot), full, value.clone());
+                }
+                results[slot] = Ok(value);
+            }
+        }
+        Ok(())
     }
 
-    pub fn get_many(
-        &mut self,
+    /// What a deadline of `group` leaves. A failure belongs to the keys that
+    /// needed the failed read, as in native `multi_get`: the read cache answers
+    /// what it holds, the keys of a late owner fail, and the others are read
+    /// again in `split`. When the deadline names no owner (a wait for a ring or
+    /// for the byte gate), the rows of each owner are read alone. An owner
+    /// whose rows met a deadline alone is not waited for again.
+    fn after_deadline<'a>(
+        &self,
         ks: KeySpace,
-        keys: &[Vec<u8>],
-    ) -> Result<Vec<Option<Bytes>>, LocalDbError> {
-        self.get_many_at_cut(ks, keys, self.core.table.live_cut(), None, true)?
-            .into_iter()
-            .collect()
-    }
-
-    pub fn exists(&mut self, ks: KeySpace, key: &[u8]) -> Result<bool, LocalDbError> {
-        self.exists_at_cut(ks, key, self.core.table.live_cut())
+        group: &PageRows<'a>,
+        error: &LocalDbError,
+        late: &mut Vec<usize>,
+        split: &mut Vec<PageRows<'a>>,
+        results: &mut [Result<Option<Bytes>, LocalDbError>],
+    ) {
+        let entries = self.core.table.ks_desc(ks).need_check_index_key();
+        let failed = || LocalDbError::with_kind(error.kind(), error.message());
+        let mut named = false;
+        for &owner in error.late_owners() {
+            if !late.contains(&owner) {
+                late.push(owner);
+                named = true;
+            }
+        }
+        // `(owner, row)` of the rows to read again, and the owners this read
+        // asked.
+        let mut left: Vec<(usize, usize)> = Vec::new();
+        let mut asked: SmallVec<[usize; 4]> = SmallVec::new();
+        for (row, (&(_, position), &slot)) in group.rows.iter().zip(&group.slots).enumerate() {
+            if !entries && let Some(value) = self.reader.cached_value(ks, position) {
+                results[slot] = Ok(Some(value));
+                continue;
+            }
+            let owner = self.reader.owner_to_fetch(ks, position, entries);
+            if let Some(owner) = owner
+                && !asked.contains(&owner)
+            {
+                asked.push(owner);
+            }
+            match owner {
+                Some(owner) if !late.contains(&owner) => left.push((owner, row)),
+                _ => results[slot] = Err(failed()),
+            }
+        }
+        // Each retry asks fewer owners: a newly late one is left out, or one
+        // owner is asked alone, and a lone owner is not asked again.
+        if named {
+            if !left.is_empty() {
+                split.push(group.select(&left, false));
+            }
+        } else if asked.len() > 1 {
+            left.sort_unstable();
+            for rows in left.chunk_by(|a, b| a.0 == b.0) {
+                split.push(group.select(rows, true));
+            }
+        } else {
+            if group.alone {
+                late.extend_from_slice(&asked);
+            }
+            for (_, row) in left {
+                results[group.slots[row]] = Err(failed());
+            }
+        }
     }
 
     /// One native snapshot pass: flushes the cells that are stale by value-byte
@@ -3367,43 +3143,8 @@ impl RemoteDatabase {
     pub fn flush_index(&self) -> Result<(), LocalDbError> {
         self.core.flush_index().map(|_| ())
     }
-    pub fn pipeline_stats(&self) -> PipelineStats {
-        self.core.pipeline_stats()
-    }
     pub fn recovery_stats(&self) -> RecoveryStats {
         self.core.stats.recovery()
-    }
-    /// Durable-cut progress of this epoch; `enabled` is false when untracked.
-    pub fn durable_cut_stats(&self) -> DurableCutStats {
-        self.core.durable_cut_stats()
-    }
-    pub fn authority_write_stats(&self) -> AuthorityWriteStats {
-        self.core.authority_write_stats()
-    }
-    /// Arm fresh bounded append and checkpoint profiles after warm-up.
-    /// Finish any pre-existing checkpoint before resetting the phase counters.
-    pub fn arm_write_profile(&self, limit: usize) -> Result<(), LocalDbError> {
-        self.core.arm_write_profile(limit)
-    }
-    /// Capture partial opt-in append profiles after all admitted writes have drained.
-    /// With a zero limit, this returns without issuing any diagnostic RPC.
-    pub fn finish_write_profile(&self) -> Result<(), LocalDbError> {
-        self.core.finish_write_profile()
-    }
-    pub fn shutdown_stats(&self) -> ShutdownStats {
-        self.core.stats.shutdown()
-    }
-    pub fn read_cache_stats(&self) -> ReadCacheStats {
-        self.core.read_cache.stats()
-    }
-    /// Per-shard load of the coordinator read cache.
-    pub fn read_cache_shard_stats(&self) -> ReadCacheShardStats {
-        self.core.read_cache.shard_stats()
-    }
-    pub fn per_keyspace_read_cache_stats(
-        &self,
-    ) -> [PerKeyspaceReadCacheStats; KEYSPACE_COUNTER_COUNT] {
-        self.core.read_cache.per_keyspace_stats()
     }
     /// Enable private Sui checkpoint cache policy using live shape names.
     pub(super) fn configure_sui_read_cache(&mut self) {
@@ -3414,33 +3155,6 @@ impl RemoteDatabase {
     /// Discard derivative cache contents without changing index/WAL state.
     pub fn clear_read_cache(&mut self) {
         self.core.read_cache.clear();
-    }
-
-    /// Outside measured operations: drain first so all node clocks cover a
-    /// complete interval. Node sums can overlap and are not elapsed wall time.
-    /// # Errors
-    /// Returns pending-write, connection or remote diagnostic errors.
-    pub fn connection_profiles(
-        &mut self,
-        enabled: bool,
-        reset: bool,
-    ) -> Result<Vec<(u32, super::tcp::ConnectionProfile)>, LocalDbError> {
-        self.ensure_healthy()?;
-        self.core.reads.ensure_idle()?;
-        self.drain()?;
-        let read_profiles = self.core.reads.profiles(enabled, reset)?;
-        self.core
-            .clients
-            .iter()
-            .zip(&self.core.config.endpoints)
-            .zip(read_profiles)
-            .map(|((client, endpoint), reads)| {
-                let mut profile =
-                    client.control(move |client| client.connection_profile(enabled, reset))?;
-                profile.add(reads);
-                Ok((endpoint.partition, profile))
-            })
-            .collect()
     }
 
     #[cfg(all(target_os = "linux", feature = "test-utils"))]
@@ -3492,26 +3206,13 @@ impl RemoteDatabase {
             .collect()
     }
 
-    pub fn stats(&self) -> LocalDbStats {
-        self.core.database_stats()
-    }
     pub fn storage_stats(&self) -> Result<PartitionStats, LocalDbError> {
         let mut total = PartitionStats::default();
-        for owner in self.owner_storage_stats() {
-            let (_, stats) = owner?;
+        for (_, stats) in self.storage_stats_by_partition()? {
             total.appended_groups += stats.appended_groups;
             total.persistence_barriers += stats.persistence_barriers;
             total.namespace_syncs += stats.namespace_syncs;
-            total.inventory_witnesses += stats.inventory_witnesses;
-            total.live_frontier_file_syncs += stats.live_frontier_file_syncs;
-            total.live_frontier_namespace_syncs += stats.live_frontier_namespace_syncs;
             total.wal_file_syncs += stats.wal_file_syncs;
-            total.live_frontier_requests += stats.live_frontier_requests;
-            total.live_frontier_installs += stats.live_frontier_installs;
-            total.live_frontier_bytes += stats.live_frontier_bytes;
-            total.live_frontier_deferred += stats.live_frontier_deferred;
-            total.read_persist_requests += stats.read_persist_requests;
-            total.cold_grant_syncs += stats.cold_grant_syncs;
             total.deferred_retirements += stats.deferred_retirements;
             total.registered_records += stats.registered_records;
             total.reference_metadata_bytes += stats.reference_metadata_bytes;
@@ -3520,19 +3221,32 @@ impl RemoteDatabase {
     }
 
     /// Owner persistence counters of each owner, in endpoint order.
-    pub fn storage_stats_by_partition(&self) -> Result<Vec<(u32, PartitionStats)>, LocalDbError> {
-        self.owner_storage_stats().collect()
-    }
-
-    fn owner_storage_stats(
-        &self,
-    ) -> impl Iterator<Item = Result<(u32, PartitionStats), LocalDbError>> + '_ {
-        self.core
+    fn storage_stats_by_partition(&self) -> Result<Vec<(u32, PartitionStats)>, LocalDbError> {
+        // Sessions of their own: a counter read never waits for the frames and
+        // adoptions in flight on the write workers. The set is taken out, so no
+        // lock is held during the requests; a concurrent read opens its own.
+        let kept = self.stats_sessions.lock().take();
+        let mut sessions =
+            kept.unwrap_or_else(|| owner_sessions::OwnerSessions::new(Arc::clone(&self.core)));
+        let read = self
+            .core
             .config
             .endpoints
             .iter()
-            .zip(&self.core.clients)
-            .map(|(endpoint, client)| Ok((endpoint.partition, receive(client.stats()?)?)))
+            .enumerate()
+            .map(|(node, endpoint)| {
+                let stats = sessions.get(node)?.stats();
+                match stats {
+                    Ok(stats) => Ok((endpoint.partition, stats)),
+                    Err(error) => {
+                        sessions.close(node);
+                        Err(LocalDbError::component(error))
+                    }
+                }
+            })
+            .collect();
+        let _replaced = self.stats_sessions.lock().replace(sessions);
+        read
     }
     pub fn shutdown(&self) -> Result<(), LocalDbError> {
         // Renewals run through the Seal; see `close_engine`.
@@ -3544,10 +3258,87 @@ impl Drop for RemoteDatabase {
     fn drop(&mut self) {
         let _ = self.shutdown();
         // The clients that hand queues over live in `core`, which drops after
-        // this function, so the reaper stops on its flag rather than on a
-        // closed channel. A queue already received is drained first.
+        // this function, so the reaper stops on its stop message rather than on
+        // a closed channel. Queues already sent are drained first.
         self.resume_reaper.finish();
     }
+}
+
+/// Writes the resolved distributed settings file in the coordinator directory.
+///
+/// The document contains no credentials: only the resolved
+/// `RemoteDatabaseConfig`, its hybrid index configuration, the key shape, and
+/// the settings each owner reported when it served this epoch. The temporary
+/// file is created beside the target so the rename is atomic on one filesystem.
+fn write_effective_settings(
+    path: &Path,
+    config: &RemoteDatabaseConfig,
+    shape_yaml: &str,
+    owners: &[NodeStatus],
+) -> Result<(), LocalDbError> {
+    let mut owner_rows: Vec<_> = owners
+        .iter()
+        .map(|status| {
+            serde_json::json!({
+                "partition": status.partition.partition,
+                "shape_yaml": status.shape_yaml,
+                "max_frame_bytes": status.max_frame_bytes,
+                "max_reads": status.max_reads,
+                "recovery_page_batches": status.recovery_page_batches,
+                "polling": status.polling,
+                "live_nvmeof": status.live_nvmeof,
+                "batch_limits": status.partition.batch_limits,
+                "group_limits": status.partition.group_limits,
+                "fragment_bytes": status.partition.fragment_bytes,
+                "wal_file_bytes": status.partition.wal_file_bytes,
+                "max_batches": status.partition.max_batches,
+                "max_reference_metadata_bytes": status.partition.max_reference_metadata_bytes,
+                "inventory_partitions": status.partition.inventory.partitions,
+            })
+        })
+        .collect();
+    owner_rows.sort_by_key(|row| row["partition"].as_u64());
+    let document = serde_json::json!({
+        "schema_version": 1,
+        "remote_database_config": config,
+        "hybrid_index_config": &config.index,
+        "key_shape_yaml": shape_yaml,
+        "owners": owner_rows,
+    });
+    let bytes = serde_json::to_vec_pretty(&document).map_err(LocalDbError::component)?;
+    let target = path.join(EFFECTIVE_SETTINGS_FILE);
+    let temporary = path.join(format!(".{EFFECTIVE_SETTINGS_FILE}.tmp"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temporary)
+        .map_err(|error| {
+            LocalDbError::with_kind(
+                error.kind(),
+                format!("create {}: {error}", temporary.display()),
+            )
+        })?;
+    let written = file.write_all(&bytes).and_then(|()| file.flush());
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(LocalDbError::with_kind(
+            error.kind(),
+            format!("write {}: {error}", temporary.display()),
+        ));
+    }
+    std::fs::rename(&temporary, &target).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        LocalDbError::with_kind(
+            error.kind(),
+            format!(
+                "rename {} to {}: {error}",
+                temporary.display(),
+                target.display()
+            ),
+        )
+    })
 }
 
 fn persist_manifest(
@@ -3642,14 +3433,22 @@ impl StreamControls {
         Self { handles }
     }
 
-    /// Drains every owner stream to `target` and waits for each acknowledgement.
-    /// Owners are drained one after the other: a store is cold and the slowest
-    /// owner bounds it either way.
+    /// Drains every owner stream to `target`: asks all owners, then waits for
+    /// each acknowledgement, so a store waits for the slowest owner and not for
+    /// the sum of all of them.
     pub(crate) fn drain_to(&self, target: BatchVersion) -> Result<(), LocalDbError> {
+        let failed = |partition: u32, error: LocalDbError| {
+            LocalDbError::new(format!("drain owner {partition} to {target:?}: {error}"))
+        };
+        let mut pending = Vec::with_capacity(self.handles.len());
         for (partition, handle) in &self.handles {
-            handle.drain_to(target).map_err(|error| {
-                LocalDbError::new(format!("drain owner {partition} to {target:?}: {error}"))
-            })?;
+            let ack = handle
+                .drain_to(target)
+                .map_err(|error| failed(*partition, error))?;
+            pending.push((*partition, ack));
+        }
+        for (partition, ack) in pending {
+            receive(ack).map_err(|error| failed(partition, error))?;
         }
         Ok(())
     }
@@ -3657,7 +3456,6 @@ impl StreamControls {
 
 enum Command {
     QueueReady,
-    Stats(Reply<PartitionStats>),
     Seal(u64, Reply<()>),
     ArmProfile(usize, Reply<()>),
     OwnerTimelineArm(usize, Reply<()>),
@@ -3670,7 +3468,7 @@ enum Command {
 /// carries Command, which cannot carry a batch or a per-write reply channel.
 /// A group is nonempty and all its batches share one fencing generation.
 enum WorkerItem {
-    Append(Vec<CompleteBatch>, GroupCompletion),
+    Append(FrameBatches, GroupCompletion),
     Control(Command),
 }
 fn trace_worker_dequeue(timeline: &WriteTimeline, partition: u32, command: &WorkerItem) {
@@ -3691,8 +3489,6 @@ fn trace_worker_dequeue(timeline: &WriteTimeline, partition: u32, command: &Work
 }
 #[derive(Clone)]
 struct ControlHandle {
-    #[cfg(feature = "experimental-fabric")]
-    client: Arc<Mutex<Client>>,
     sender: std::sync::Weak<OwnerSender>,
     worker_wake: std::sync::Weak<std::os::fd::OwnedFd>,
 }
@@ -3705,17 +3501,18 @@ impl ControlHandle {
         signal_worker_wake(&fd)
     }
 
-    /// Freezes this owner worker's allocation view at `target` and waits for its
-    /// acknowledgement. A worker that already failed drops the acknowledgement,
-    /// which surfaces as an error instead of covering a queue that never drained.
-    fn drain_to(&self, target: BatchVersion) -> Result<(), LocalDbError> {
+    /// Asks this owner worker to freeze its allocation view at `target` and
+    /// returns the acknowledgement to wait on. A worker that already failed
+    /// drops it, which surfaces as an error instead of covering a queue that
+    /// never drained.
+    fn drain_to(&self, target: BatchVersion) -> Result<Pending<()>, LocalDbError> {
         let (reply, pending) = mpsc::sync_channel(1);
         self.sender
             .upgrade()
             .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
             .send(Command::DrainTo(target, reply))?;
         self.wake_worker()?;
-        receive(pending)
+        Ok(pending)
     }
 
     fn owner_timeline_arm(&self, limit: usize) -> Result<(), LocalDbError> {
@@ -3731,6 +3528,13 @@ impl ControlHandle {
         &self,
         operation: impl FnOnce(&mut Client) -> Result<T, super::tcp::TcpError> + Send + 'static,
     ) -> Result<T, LocalDbError> {
+        receive(self.start_control(operation)?)
+    }
+    /// Queues the control; the caller receives its reply later.
+    fn start_control<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut Client) -> Result<T, super::tcp::TcpError> + Send + 'static,
+    ) -> Result<Pending<T>, LocalDbError> {
         let (reply, pending) = mpsc::sync_channel(1);
         let command = Command::Control(Box::new(move |client| {
             let _ = reply.send(operation(client).map_err(LocalDbError::component));
@@ -3740,7 +3544,7 @@ impl ControlHandle {
             .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
             .send(command)?;
         self.wake_worker()?;
-        receive(pending)
+        Ok(pending)
     }
     fn control_until<T: Send + 'static>(
         &self,
@@ -3767,27 +3571,20 @@ impl ControlHandle {
 /// One caller group of a sealed frame. The type is the one the slot ring
 /// stores; the alias keeps the worker's signatures readable.
 type LeasedMembers = crate::distributed::tcp::LeasedMembers;
-/// Releases leased receipts to their callers in frame order. Each released
-/// frame is one harvested completion: its receipts enter W3
-/// (`HarvestToDurable`) here and leave it in `WriteCore::on_durable`, which
-/// runs on this worker inside `reply.send`, so the handoff never needs a hint.
-///
-/// The frame's caller groups are consumed in the same prefix order as the
-/// frame's release.
+/// Releases leased receipts to their callers by frame id. Each released frame
+/// is one harvested completion: its receipts enter W3 (`HarvestToDurable`) here
+/// and leave it in `WriteCore::on_durable`, which runs on this worker inside
+/// `reply.send`, so the handoff never needs a hint.
 fn release_leased_replies(
-    released: &mut Vec<(u64, Vec<DurableBatch>)>,
-    members: Vec<(u64, LeasedMembers)>,
+    released: &mut Vec<(u64, Receipts)>,
+    members: impl IntoIterator<Item = (u64, LeasedMembers)>,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
-    let mut members = members.into_iter().peekable();
+    // One release walk fills both lists, so their frame ids are in the same
+    // order; `members` may also name frames whose receipts went elsewhere.
+    let mut members = members.into_iter();
     for (id, receipts) in released.drain(..) {
-        // Exported groups name their frame. A direct client's earlier release
-        // (a warmup before this worker) left entries for frames this walk does
-        // not own, so skip those instead of mispairing them.
-        while members.peek().is_some_and(|(exported, _)| *exported != id) {
-            members.next();
-        }
-        let Some((_, mut frame_members)) = members.next() else {
+        let Some((_, mut frame_members)) = members.find(|(member, _)| *member == id) else {
             return Err(std::io::Error::other(
                 "leased release exported no caller groups for a frame",
             )
@@ -3812,16 +3609,13 @@ fn release_leased_replies(
             }
         }
     }
-    // Exported groups above this walk's ids are left for the shutdown drain:
-    // they belong to frames released by a direct client, not to this worker.
+    // Exported groups not in this walk belong to direct-client warmup frames or
+    // the shutdown drain, and are intentionally left untouched here.
     Ok(())
 }
 
 /// Hands one group's receipts to publication.
-fn hand_off(
-    reply: GroupCompletion,
-    receipts: Vec<DurableBatch>,
-) -> Result<(), super::tcp::TcpError> {
+fn hand_off(reply: GroupCompletion, receipts: Receipts) -> Result<(), super::tcp::TcpError> {
     match reply.send(Ok(receipts)) {
         Ok(
             write_core::publisher_actor::Offered::Accepted
@@ -3837,14 +3631,14 @@ fn hand_off(
 /// `prepare_leased_command` for the same step.
 fn settle_leased_for_control(
     client: &mut Client,
-    released: &mut Vec<(u64, Vec<DurableBatch>)>,
+    released: &mut Vec<(u64, Receipts)>,
     write_timeline: &WriteTimeline,
 ) -> Result<(), super::tcp::TcpError> {
     if !client.live_nvme_configured() {
         return Ok(());
     }
     client.wait_leased_control(released, Some(write_timeline))?;
-    let members = client.take_released_members();
+    let members = client.drain_released_members();
     release_leased_replies(released, members, write_timeline)
 }
 
@@ -3879,6 +3673,8 @@ fn signal_worker_wake(fd: &std::os::fd::OwnedFd) -> Result<(), LocalDbError> {
 
 struct ClientWorker {
     client: Arc<Mutex<Client>>,
+    /// End of the highest extent granted to this owner's writer.
+    granted_end: Arc<std::sync::atomic::AtomicU64>,
     sender: Option<Arc<OwnerSender>>,
     /// The worker owns this fd. Command senders and CQEs add to its counter.
     /// The worker reads it after poll; drop closes it after the queue stops.
@@ -3943,13 +3739,12 @@ impl ClientWorker {
     }
     fn control_handle(&self) -> ControlHandle {
         ControlHandle {
-            #[cfg(feature = "experimental-fabric")]
-            client: self.client.clone(),
             sender: self.sender.as_ref().map(Arc::downgrade).unwrap_or_default(),
             worker_wake: Arc::downgrade(&self.worker_wake),
         }
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "test-utils")))]
     fn control<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Client) -> Result<T, super::tcp::TcpError> + Send + 'static,
@@ -3978,18 +3773,14 @@ impl ClientWorker {
         }
         let sequence = batch.version().sequence;
         let (owner_sequence, _) = self.queue.reserve(|| sequence);
-        if self.queue.ready(owner_sequence, sequence, batch, false) {
-            let sender = self
+        match self.queue.ready(owner_sequence, sequence, batch, false) {
+            Some(tidehunter_sync_core::wake::WaitAt::Thread) => self
                 .sender
                 .as_ref()
-                .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?;
-            match sender.try_send(Command::QueueReady) {
-                Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    return Err(LocalDbError::new("TCP worker lost queue wake"));
-                }
-            }
-            signal_worker_wake(&self.worker_wake)?;
+                .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?
+                .unpark_worker(),
+            Some(tidehunter_sync_core::wake::WaitAt::Io) => signal_worker_wake(&self.worker_wake)?,
+            None => {}
         }
         Ok(())
     }
@@ -4032,11 +3823,6 @@ impl ClientWorker {
             }
         }
         Ok(receiver)
-    }
-    fn stats(&self) -> Result<Pending<PartitionStats>, LocalDbError> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.send(Command::Stats(tx))?;
-        Ok(rx)
     }
     fn arm_profile(&self, limit: usize) -> Result<(), LocalDbError> {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -4086,10 +3872,16 @@ fn receive<T>(pending: Pending<T>) -> Result<T, LocalDbError> {
 #[cfg(test)]
 mod sui_adapter_tests;
 #[cfg(test)]
+mod sui_write_gate_tests;
+#[cfg(test)]
+mod test_access;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod dead_wal_files_tests;
+#[cfg(test)]
+mod large_value_tests;
 #[cfg(test)]
 mod leased_tests;
 #[cfg(test)]
@@ -4097,6 +3889,8 @@ mod live_bench_tests;
 
 #[cfg(test)]
 mod copy_durable_pass_tests;
+#[cfg(test)]
+mod crash_image;
 
 #[cfg(test)]
 mod relocation_copy_cas_tests;
@@ -4115,18 +3909,16 @@ mod drop_cells_tests;
 mod durable_cut_tests;
 #[cfg(test)]
 mod format_gate_tests;
+#[cfg(test)]
+mod packing_bytes_tests;
 
 #[cfg(test)]
 mod admission_timeout_tests;
-#[cfg(test)]
-mod frame_packing_tests;
 #[cfg(test)]
 mod seal_mode_config_tests;
 
 #[cfg(test)]
 mod spin_config_tests;
-#[cfg(test)]
-mod visibility_config_tests;
 
 #[cfg(test)]
 mod retained_generation_counter_tests;
@@ -4152,6 +3944,15 @@ mod stream_bound_tests;
 
 #[cfg(test)]
 mod value_cache_tests;
+
+#[cfg(test)]
+mod empty_value_tests;
+
+#[cfg(test)]
+mod save_drain_tests;
+
+#[cfg(test)]
+mod stream_room_tests;
 
 #[cfg(test)]
 mod reduced_key_batch_tests;

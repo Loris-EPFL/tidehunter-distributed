@@ -4,7 +4,6 @@ use super::{
     AllocationView, AppliedFront, CutCell, CutFront, CutLatches, CutSources, PublishedFront,
     UNSET_OFFSET, ValueBytes, allocation_capacity, compose_last_processed, next_stored_target,
 };
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::region::StreamFront;
 use crate::distributed::types::BatchVersion;
 use crate::wal::position::IndexCut;
@@ -16,24 +15,23 @@ fn v(epoch: u64, sequence: u64) -> BatchVersion {
 }
 
 #[test]
-fn frontier_is_the_minimum_of_durable_applied_and_latch() {
-    let durable = CutFront::new(v(2, 5));
+fn frontier_is_the_minimum_of_applied_and_latch() {
     let applied = AppliedFront::new(v(2, 3));
     let latches = CutLatches::new();
 
     assert_eq!(
-        compose_last_processed(durable.get(), applied.get(), latches.min_held()),
+        compose_last_processed(applied.get(), latches.min_held()),
         v(2, 3),
     );
 
     let held = latches.pin(v(2, 1), 0);
     assert_eq!(
-        compose_last_processed(durable.get(), applied.get(), latches.min_held()),
+        compose_last_processed(applied.get(), latches.min_held()),
         v(2, 1),
     );
     drop(held);
     assert_eq!(
-        compose_last_processed(durable.get(), applied.get(), latches.min_held()),
+        compose_last_processed(applied.get(), latches.min_held()),
         v(2, 3),
     );
 }
@@ -44,7 +42,7 @@ fn a_latch_at_none_still_clamps_and_release_restores() {
     let held = latches.pin(<BatchVersion as IndexCut>::NONE, 0);
     assert_eq!(latches.min_held(), Some(<BatchVersion as IndexCut>::NONE));
     assert_eq!(
-        compose_last_processed(v(3, 9), v(3, 9), latches.min_held()),
+        compose_last_processed(v(3, 9), latches.min_held()),
         <BatchVersion as IndexCut>::NONE,
     );
     drop(held);
@@ -165,20 +163,17 @@ fn value_bytes_accumulate() {
 }
 
 #[test]
-fn cut_sources_expose_the_epoch_setters_and_tier() {
-    let cuts = CutSources::new(4, DurabilityTier::Synchronous);
-    assert_eq!(cuts.durable(), v(4, 0));
-    assert_eq!(cuts.tier(), DurabilityTier::Synchronous);
+fn cut_sources_expose_the_epoch_setters() {
+    let cuts = CutSources::new(4);
+    assert_eq!(cuts.applied(), v(4, 0));
 
-    cuts.set_durable(v(4, 3));
     cuts.set_applied(v(4, 2));
     cuts.set_published(v(4, 5));
-    assert_eq!(cuts.durable(), v(4, 3));
     assert_eq!(cuts.applied(), v(4, 2));
     assert_eq!(cuts.published(), v(4, 5));
 
-    cuts.set_durable(v(4, 1));
-    assert_eq!(cuts.durable(), v(4, 3), "setters are monotone");
+    cuts.set_applied(v(4, 1));
+    assert_eq!(cuts.applied(), v(4, 2), "setters are monotone");
 
     cuts.add_bytes(100);
     cuts.add_bytes(50);
@@ -208,6 +203,7 @@ fn allocation_fronts_are_the_minimum_of_front_tail_and_floor() {
             partition: 0,
             generation: 7,
             replay_from: 10,
+            synced_end: 0,
         }],
     );
 
@@ -236,6 +232,7 @@ fn an_empty_stream_replays_from_its_tail() {
             partition: 0,
             generation: 3,
             replay_from: 40,
+            synced_end: 0,
         }],
     );
 }
@@ -379,11 +376,11 @@ fn the_front_never_exceeds_the_oldest_unapplied_offset() {
 #[test]
 fn stored_target_is_monotone() {
     let previous = v(1, 1);
-    let target = next_stored_target(previous, v(1, 3), v(1, 4), None);
+    let target = next_stored_target(previous, v(1, 3), None);
     assert_eq!(target, v(1, 3));
 
     // A checkpoint taken below the stored target must not lower it.
-    let with_latch = next_stored_target(target, v(1, 5), v(1, 5), Some(v(1, 2)));
+    let with_latch = next_stored_target(target, v(1, 5), Some(v(1, 2)));
     assert_eq!(with_latch, target);
 }
 
@@ -448,10 +445,9 @@ fn a_paused_writer_never_yields_a_torn_cut() {
 
 #[test]
 fn combined_frontier_and_pin_bytes_are_one_consistent_snapshot() {
-    let cuts = CutSources::new(1, DurabilityTier::Native);
+    let cuts = CutSources::new(1);
     cuts.add_bytes(1_000);
-    cuts.set_applied(v(1, 8));
-    cuts.set_durable(v(1, 5));
+    cuts.set_applied(v(1, 5));
 
     let low = cuts.pin_cut(v(1, 3));
     cuts.add_bytes(500);
@@ -465,7 +461,7 @@ fn combined_frontier_and_pin_bytes_are_one_consistent_snapshot() {
     assert_eq!(
         cuts.last_processed_with_bytes(),
         (v(1, 5), 1_500),
-        "with no lower latch the durable cut composes and bytes are the live counter",
+        "with no lower latch the applied cut composes and bytes are the live counter",
     );
 
     let high = cuts.pin_cut(v(1, 9));
@@ -473,7 +469,7 @@ fn combined_frontier_and_pin_bytes_are_one_consistent_snapshot() {
     assert_eq!(
         cuts.last_processed_with_bytes(),
         (v(1, 5), 1_600),
-        "a latch above durable does not supply bytes when durable clamps the cut",
+        "a latch above applied does not supply bytes when applied clamps the cut",
     );
     drop(high);
 }

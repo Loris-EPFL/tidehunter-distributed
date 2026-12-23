@@ -7,8 +7,10 @@
 
 use super::pipeline_tests::Fixture;
 use super::tests::{fail_stop_without_checkpoint, recovery_metrics, reopen_result};
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::cell::CellId;
+use crate::db::DbError;
 use crate::distributed::sui::Db;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyIndexing, KeyShapeBuilder, KeyType};
@@ -184,19 +186,38 @@ fn invalid_drop_requests_fail_before_any_slot() {
     // A DropCells member never rides in an ordinary point window.
     let error = db
         .remote_for_test()
-        .write_batch(
-            [0xd0; 16],
-            vec![Mutation::DropCells {
-                keyspace: ks,
-                first_cell: CellId::Integer(0),
-                last_cell: CellId::Integer(1),
-            }],
-        )
+        .write_batch(vec![Mutation::DropCells {
+            keyspace: ks,
+            first_cell: CellId::Integer(0),
+            last_cell: CellId::Integer(1),
+        }])
         .unwrap_err();
     assert!(
         error
             .to_string()
             .contains("DropCells must be the only member in a batch")
+    );
+}
+
+/// A drop the engine fails keeps the engine's typed error, which names an
+/// uncertain version.
+#[test]
+fn a_failed_drop_keeps_the_typed_remote_error() {
+    let fixture = Fixture::new_with_shape(128, uniform_shape());
+    let db = open(&fixture);
+    let ks = db.ks("root");
+    let (from, to) = integer_bounds(&db, ks, 0, 15);
+    db.remote_for_test()
+        .core_for_test()
+        .begin_failure(&LocalDbError::new("injected publication failure"));
+    let DbError::Io(error) = db.drop_cells_in_range(ks, &from, &to).unwrap_err() else {
+        panic!("a remote failure is an I/O error");
+    };
+    assert!(
+        error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<LocalDbError>()),
+        "the error keeps its cause: {error:?}"
     );
 }
 
@@ -485,90 +506,171 @@ fn dropped(n: u32) -> bool {
 }
 
 #[test]
-fn reopen_recovers_drops_in_both_tiers_and_checkpoint_orderings() {
-    for synchronous in [false, true] {
-        for ordering in [
-            CheckpointOrder::DropOnly,
-            CheckpointOrder::CheckpointThenDrop,
-            CheckpointOrder::DropThenCheckpoint,
-            CheckpointOrder::DropPutThenCheckpoint,
-        ] {
-            let case = format!("synchronous={synchronous} {ordering:?}");
-            let fixture = Fixture::new_with_shape(128, uniform_shape());
-            let fixture = if synchronous {
-                fixture.synchronous()
-            } else {
-                fixture
-            };
-            let db = fixture.open();
+fn reopen_recovers_drops_in_every_checkpoint_ordering() {
+    for ordering in [
+        CheckpointOrder::DropOnly,
+        CheckpointOrder::CheckpointThenDrop,
+        CheckpointOrder::DropThenCheckpoint,
+        CheckpointOrder::DropPutThenCheckpoint,
+    ] {
+        let case = format!("{ordering:?}");
+        let fixture = Fixture::new_with_shape(128, uniform_shape());
+        let db = fixture.open();
+        for n in 0..32 {
+            on_owner(n % 5, || db.write_batch(vec![put(tier_key(n), 1)])).unwrap();
+        }
+        let mutation = Mutation::DropCells {
+            keyspace: KeySpace(0),
+            first_cell: CellId::Integer(4),
+            last_cell: CellId::Integer(11),
+        };
+        if matches!(ordering, CheckpointOrder::CheckpointThenDrop) {
+            db.core.flush_index().unwrap();
+        }
+        let version = db.core.write_drop_cells(mutation.clone()).unwrap();
+        let rewritten = tier_key(10);
+        if matches!(ordering, CheckpointOrder::DropPutThenCheckpoint) {
+            db.write_batch(vec![put(rewritten, 2)]).unwrap();
+        }
+        if matches!(
+            ordering,
+            CheckpointOrder::DropThenCheckpoint | CheckpointOrder::DropPutThenCheckpoint
+        ) {
+            db.core.flush_index().unwrap();
+        }
+        fail_stop_without_checkpoint(db);
+        for reopen in 0..2 {
+            let mut db = reopen_result(&fixture).unwrap();
             for n in 0..32 {
-                db.write_batch(
-                    fixture.operation(n % 5, u64::from(n) + 1),
-                    vec![put(tier_key(n), 1)],
-                )
-                .unwrap();
-            }
-            let drop_operation = [0xdc; 16];
-            let mutation = Mutation::DropCells {
-                keyspace: KeySpace(0),
-                first_cell: CellId::Integer(4),
-                last_cell: CellId::Integer(11),
-            };
-            if matches!(ordering, CheckpointOrder::CheckpointThenDrop) {
-                db.core.flush_index().unwrap();
-            }
-            let version = db
-                .core
-                .write_drop_cells(drop_operation, mutation.clone())
-                .unwrap();
-            let rewritten = tier_key(10);
-            if matches!(ordering, CheckpointOrder::DropPutThenCheckpoint) {
-                db.write_batch([0xee; 16], vec![put(rewritten, 2)]).unwrap();
-            }
-            if matches!(
-                ordering,
-                CheckpointOrder::DropThenCheckpoint | CheckpointOrder::DropPutThenCheckpoint
-            ) {
-                db.core.flush_index().unwrap();
-            }
-            fail_stop_without_checkpoint(db);
-            for reopen in 0..2 {
-                let mut db = reopen_result(&fixture).unwrap();
-                for n in 0..32 {
-                    let expected = if matches!(ordering, CheckpointOrder::DropPutThenCheckpoint)
-                        && tier_key(n) == rewritten
-                        && reopen == 0
-                    {
-                        Some(vec![2; 8])
-                    } else if dropped(n) {
-                        None
-                    } else {
-                        Some(vec![1; 8])
-                    };
-                    assert_eq!(
-                        db.get(KeySpace(0), &tier_key(n).to_be_bytes())
-                            .unwrap()
-                            .map(|value| value.to_vec()),
-                        expected,
-                        "{case} reopen {reopen} key {n}"
-                    );
-                }
-                // OWNER decision (BOARD 2026-11-20, decision 2): the retry window
-                // is empty after a restart, so the retried range is a new write
-                // in the new epoch, not the original version. It drops the
-                // rewritten key again, which the next reopen shows.
-                let retried = db
-                    .core
-                    .write_drop_cells(drop_operation, mutation.clone())
-                    .unwrap();
-                assert!(
-                    retried.epoch > version.epoch,
-                    "{case} reopen {reopen}: {retried:?} vs {version:?}"
+                let expected = if matches!(ordering, CheckpointOrder::DropPutThenCheckpoint)
+                    && tier_key(n) == rewritten
+                    && reopen == 0
+                {
+                    Some(vec![2; 8])
+                } else if dropped(n) {
+                    None
+                } else {
+                    Some(vec![1; 8])
+                };
+                assert_eq!(
+                    db.get(KeySpace(0), &tier_key(n).to_be_bytes())
+                        .unwrap()
+                        .map(|value| value.to_vec()),
+                    expected,
+                    "{case} reopen {reopen} key {n}"
                 );
-                fail_stop_without_checkpoint(db);
             }
+            // OWNER decision (BOARD 2026-11-20, decision 2): the retry window
+            // is empty after a restart, so the retried range is a new write
+            // in the new epoch, not the original version. It drops the
+            // rewritten key again, which the next reopen shows.
+            let retried = db.core.write_drop_cells(mutation.clone()).unwrap();
+            assert!(
+                retried.epoch > version.epoch,
+                "{case} reopen {reopen}: {retried:?} vs {version:?}"
+            );
+            fail_stop_without_checkpoint(db);
         }
     }
+}
+
+/// While a drop waits for a lower write, a higher batch with a row in the
+/// dropped cells waits whole (also its rows outside them), and every other
+/// write publishes. The lower row in the dropped cells does not come back,
+/// live or after replay. Plain and hashed keys, in tree cells.
+#[test]
+fn a_pending_drop_holds_only_batches_touching_its_cells() {
+    drop_holds_only_its_cells(KeyShape::new_single(8, 2, KeyType::prefix_uniform(2, 3)));
+    let mut hashed = KeyShapeBuilder::new();
+    hashed.add_key_space_config_indexing(
+        "root",
+        KeyIndexing::hash(),
+        2,
+        KeyType::prefix_uniform(1, 2),
+        Default::default(),
+    );
+    drop_holds_only_its_cells(hashed.build());
+}
+
+fn drop_holds_only_its_cells(shape: KeyShape) {
+    let fixture = Fixture::new_with_shape(128, shape);
+    let db = open(&fixture);
+    let ks = db.ks("root");
+    let remote = db.remote_for_test();
+    let config = db.shape().ks(KeySpace(0)).clone();
+    let cell_of = |key: &[u8]| config.cell_id(&config.reduced_key_bytes(key.to_vec().into()));
+    let candidates =
+        (0..=255u8).flat_map(|first| (0..8).map(move |n| vec![first, first, 0, 0, 0, 0, 0, n]));
+    let old = vec![0u8; 8];
+    let cell = cell_of(&old);
+    let mut same = candidates
+        .clone()
+        .filter(|key| *key != old && cell_of(key) == cell);
+    let mut other = candidates.filter(|key| cell_of(key) != cell);
+    let (lower, inside) = (same.next().unwrap(), same.next().unwrap());
+    let (outside, beside) = (other.next().unwrap(), other.next().unwrap());
+    let put = |key: &[u8], value: u8| Mutation::Put {
+        keyspace: KeySpace(0),
+        key: key.to_vec().into(),
+        value: vec![value; 8].into(),
+    };
+    let probe = remote.write_batch(vec![put(&old, 1)]).unwrap().sequence;
+    let core = Arc::clone(remote.write_core());
+    core.test_hooks.lock().hold_publication = Some(probe + 1);
+    let settled = |sequence: u64| {
+        let deadline = Instant::now() + PROGRESS_CAP;
+        while !core.publication_settled(sequence) {
+            assert!(Instant::now() < deadline, "sequence {sequence} stalled");
+            thread::yield_now();
+        }
+    };
+    thread::scope(|scope| {
+        let held = scope.spawn(|| remote.write_batch(vec![put(&lower, 2)]).unwrap());
+        settled(probe + 1);
+        let drop = scope.spawn(|| {
+            remote
+                .drop_cells(KeySpace(0), cell.clone(), cell.clone())
+                .unwrap()
+        });
+        settled(probe + 2);
+        let mixed = scope.spawn(|| {
+            remote
+                .write_batch(vec![put(&inside, 4), put(&outside, 4)])
+                .unwrap()
+        });
+        settled(probe + 3);
+        // Confirmed and visible while the drop still waits.
+        remote.write_batch(vec![put(&beside, 5)]).unwrap();
+        assert!(db.get(ks, &beside).unwrap().is_some());
+        assert!(db.get(ks, &outside).unwrap().is_none(), "half a batch");
+        assert!(db.get(ks, &inside).unwrap().is_none());
+        assert!(db.get(ks, &old).unwrap().is_some(), "the drop waits");
+        // A region stored now stops below the drop, so recovery replays it.
+        core.snapshot_table().unwrap();
+        core.test_hooks.lock().hold_publication = None;
+        core.publisher.redispatch(&core, probe + 1).unwrap();
+        held.join().unwrap();
+        assert!(drop.join().unwrap() < mixed.join().unwrap());
+    });
+    let check = |db: &Arc<Db>| {
+        let ks = db.ks("root");
+        for (key, expected) in [
+            (&old, None),
+            (&lower, None),
+            (&inside, Some(4)),
+            (&outside, Some(4)),
+            (&beside, Some(5)),
+        ] {
+            let value = db.get(ks, key).unwrap().map(|value| value.to_vec());
+            assert_eq!(value, expected.map(|byte| vec![byte; 8]), "key {key:?}");
+        }
+    };
+    check(&db);
+    // Fail-stop without a checkpoint, so the reopen replays the drop.
+    core.begin_failure(&LocalDbError::new("injected fail-stop before reopen"));
+    drop(core);
+    drop(db);
+    check(&open(&fixture));
 }
 
 #[test]
@@ -593,21 +695,15 @@ fn concurrent_point_writers_order_around_the_range_barrier() {
                     scope.spawn(move || {
                         let mut rng = StdRng::seed_from_u64(u64::from(writer));
                         start.wait();
-                        for step in 0..24u8 {
+                        for _ in 0..24 {
                             let n = rng.gen_range(0..32);
-                            let mut operation = [writer; 16];
-                            operation[15] = step;
-                            operation[0] = 0xa0;
                             let version = db
                                 .remote_for_test()
-                                .write_batch(
-                                    operation,
-                                    vec![Mutation::Put {
-                                        keyspace: KeySpace(0),
-                                        key: tier_key(n).to_be_bytes().to_vec().into(),
-                                        value: vec![writer + 1; 8].into(),
-                                    }],
-                                )
+                                .write_batch(vec![Mutation::Put {
+                                    keyspace: KeySpace(0),
+                                    key: tier_key(n).to_be_bytes().to_vec().into(),
+                                    value: vec![writer + 1; 8].into(),
+                                }])
                                 .unwrap();
                             writes.lock().push((n, version));
                         }
@@ -616,12 +712,7 @@ fn concurrent_point_writers_order_around_the_range_barrier() {
                 start.wait();
                 thread::sleep(Duration::from_millis(2));
                 db.remote_for_test()
-                    .drop_cells(
-                        [0xdd; 16],
-                        KeySpace(0),
-                        CellId::Integer(4),
-                        CellId::Integer(11),
-                    )
+                    .drop_cells(KeySpace(0), CellId::Integer(4), CellId::Integer(11))
                     .unwrap()
             })
         }
@@ -646,14 +737,11 @@ fn concurrent_point_writers_order_around_the_range_barrier() {
     // returns always orders above it and stays visible.
     let after = db
         .remote_for_test()
-        .write_batch(
-            [0xaf; 16],
-            vec![Mutation::Put {
-                keyspace: KeySpace(0),
-                key: tier_key(9).to_be_bytes().to_vec().into(),
-                value: vec![9; 8].into(),
-            }],
-        )
+        .write_batch(vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: tier_key(9).to_be_bytes().to_vec().into(),
+            value: vec![9; 8].into(),
+        }])
         .unwrap();
     assert!(after > range);
     assert!(db.get(ks, &tier_key(9).to_be_bytes()).unwrap().is_some());

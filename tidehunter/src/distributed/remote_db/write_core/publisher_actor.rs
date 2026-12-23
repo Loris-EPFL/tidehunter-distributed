@@ -1,10 +1,10 @@
 //! Publication: harvesters publish their own frames and one off-path tracker
 //! thread advances the global state.
 //!
-//! A harvested frame validates its receipts, checks the range barrier and the
-//! dependency gate, claims each sequence (`Durable -> Inserting`), inserts its
-//! index rows and releases the slot (`Inserting -> Published`) with the caller
-//! outcome. The tracker scans the resolved prefix under the publication lock
+//! A harvested frame validates its receipts, checks the range barrier, claims
+//! each sequence (`Durable -> Inserting`), inserts its index rows and releases
+//! the slot (`Inserting -> Published`) with the caller outcome. Writes of one
+//! key may apply in any order: the index keeps the greatest version live. The tracker scans the resolved prefix
 //! and advances the contiguous prefix, floor, durable cut and checkpoint state;
 //! callers observe the result through [`PublishedFloor`](super::floor::PublishedFloor),
 //! and cold paths (checkpoint capture, relocation freeze, trim, callback
@@ -17,9 +17,9 @@
 //! |---|---|---|---|
 //! | `control` | cold callers and harvester wakes → tracker | `CONTROL_CAPACITY` | the caller waits with its deadline (`send_control`); `Wake` is coalescing |
 //!
-//! Waiting: the tracker spins on `try_recv` for at most
-//! `PUBLICATION_ACTOR_SPIN_BUDGET` before it blocks on `control`, so a
-//! wake that arrives just after a pass does not pay the park-to-wake latency.
+//! Waiting: the tracker parks on `control`: first for the linger window, then
+//! indefinitely (`wait_control`). No caller waits on the tracker for its own
+//! write, so it does not spin.
 //!
 //! Shutdown: `ControlMsg::Stop` waits a bounded time for in-flight harvesters,
 //! crosses the resolved prefix once, fails the floor so a leftover waiter
@@ -44,49 +44,32 @@ use super::super::{
     AuthorityManifest, CompleteBatch, DurableBatch, LocalDbError, Mutation, MutationVersion,
     RemoteDatabaseConfig, StreamPosition, WriteTimelineStage,
 };
+use super::completion::Harvested;
 use super::core::{PendingExtent, PublisherState, WriteCore};
 use super::floor::PublishedFloor;
 use super::range::{Deferred, RangeGate, overflow_error};
-use super::receipts::{ReceiptIndex, ReceiptWindow};
-use super::sequencer::{Resolution, SlotPublication};
+use super::sequencer::{Resolution, SlotData, SlotPublication};
+use crate::distributed::native_publication;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeCounters;
+use crate::distributed::remote_db::concurrent::WriteGrant;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
+use crate::lock_metrics::ShardedCounter;
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use tidehunter_sync_core::CacheLine;
 
 /// Control requests the actor keeps queued. A full inbox means the actor is
 /// behind a burst; the producer waits with its own deadline instead of growing
 /// this queue.
 const CONTROL_CAPACITY: usize = 64;
-/// Spin budget before the actor blocks on its control channel.
-///
-/// The actor is busy only 16.0/19.2/19.4 us per pass (21% of one core), yet a
-/// receipt message waited 69.6/83.8/78.2 us from hand-off to watermark at c16
-/// 64 B native. That difference is the park-to-wake latency, not queueing, so
-/// a message that lands inside this window is cheaper to take by spinning than
-/// to park for. The budget equals the measured pass cost, so one empty spin
-/// spends at most the CPU of the pass it would have run and every later
-/// arrival still blocks.
-const PUBLICATION_ACTOR_SPIN_BUDGET: Duration = Duration::from_micros(20);
-/// Spin iterations between two clock reads of the spin budget, borrowed from
-/// `LEASED_WAIT_SPIN_CHUNK` in `tcp/live_client.rs`. That loop's basis (one
-/// `spin_loop` of a few nanoseconds, one `Instant::now` of 12 ns) does not
-/// cover this loop: each iteration also calls `mpsc::try_recv`, which takes
-/// the channel's atomics and costs tens of nanoseconds. The overshoot past the
-/// 20 us budget for this loop is therefore not measured here; one clock read
-/// per 64 iterations keeps it to a few microseconds and spends far less than
-/// the park-to-wake latency the spin is there to avoid.
-const PUBLICATION_ACTOR_SPIN_CHUNK: u32 = 64;
-
 /// The tracker's park state, published in an atomic so a harvester can wake a
 /// tracker that is parked indefinitely exactly once. `LINGERING`: the tracker
-/// is spinning or in a timed linger park, where a publish is caught by the
+/// is running or in a timed linger park, where a publish is caught by the
 /// linger timeout or the backlog/cold wakes. `PARKED_INDEFINITELY`: the tracker
 /// blocked on `recv()` after a linger window with no new publication.
 const PARK_STATE_LINGERING: usize = 0;
@@ -116,7 +99,7 @@ pub(in crate::distributed::remote_db) struct HarvestContext {
     /// The owner that harvested the frame.
     pub owner: u32,
     /// The frame's receipts, `(sequence, receipt)`, in allocation order.
-    pub receipts: Vec<(u64, DurableBatch)>,
+    pub receipts: Harvested,
 }
 
 /// What [`PublisherHandle::publish_one`] did with one frame. The caller's
@@ -124,8 +107,8 @@ pub(in crate::distributed::remote_db) struct HarvestContext {
 /// installs; this is a success signal for the harvester's own bookkeeping,
 /// never a second reply.
 pub(crate) enum PublishOutcome {
-    /// Every receipt published or registered as a dependent; the acknowledgements
-    /// settle as each sequence publishes.
+    /// Every receipt published or held for its range or caller; the
+    /// acknowledgements settle as each sequence publishes.
     Published,
     /// The authority failed or the publisher is gone; every unresolved outcome
     /// is already installed unknown by the failure path.
@@ -200,7 +183,7 @@ pub(in crate::distributed::remote_db) enum ControlMsg {
 
 /// What one publication returned to the owner worker.
 pub(crate) enum Offered {
-    /// Every receipt published or registered as a dependent; the
+    /// Every receipt published or held for its range or caller; the
     /// acknowledgements settle as each sequence publishes.
     Accepted,
     /// The authority failed or the publisher is gone: every unresolved outcome
@@ -212,27 +195,16 @@ pub(crate) enum Offered {
 /// thread.
 ///
 /// Lock order at the types: a harvester takes only leaf locks (the sequencer
-/// slot guard, the dependency shards, the retry-window short lock and the row
-/// shards). The tracker holds `state` and takes only leaf locks relative to
-/// it. No holder of `state` may take a `Client` mutex or an owner-queue/flight
-/// lock; the tracker wakes a worker through a channel `try_send` plus `unpark`,
-/// never through the worker's `Client`.
+/// slot guard and the row shards). The publication state belongs to the tracker
+/// thread alone, so it has no lock. The tracker takes no `Client` mutex and no
+/// owner-queue or flight lock; it wakes a worker through a channel `try_send`
+/// plus `unpark`, never through the worker's `Client`.
 pub(in crate::distributed::remote_db) struct PublisherShared {
     pub(super) floor: Arc<PublishedFloor>,
     pub(super) range: Arc<RangeGate>,
-    /// The tracker's publication state, under one lock so one tracker pass
-    /// writes it at a time.
-    state: Mutex<PublisherState>,
-    /// The retry window: moved out of `PublisherState.recent` at open behind
-    /// its own short lock, so a harvester pushes and the tracker evicts without
-    /// the publication lock.
-    recent: Mutex<ReceiptWindow>,
     /// The cold fencing snapshot harvesters admit against. The tracker swaps
     /// it on fence/trim changes; harvesters load it lock-free.
     epochs: ArcSwap<FencingSnapshot>,
-    /// `PublisherState.recent` resident bytes, published so the metadata
-    /// observation never asks the actor.
-    resident_bytes: AtomicUsize,
     counters: Option<Arc<LiveNvmeCounters>>,
     /// Set by the owner before it sends `Stop`: the actor exits at its next
     /// loop turn even if the stop message is lost to a full inbox, so the join
@@ -250,17 +222,21 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// Harvesters currently inside [`PublisherHandle::publish_one`],
     /// RAII-counted (inc before any claim, dec on every exit path, errors
     /// included). `drain_and_stop`'s bounded quiescence wait observes zero
-    /// before it fails the floor.
-    harvesters_in_flight: AtomicUsize,
-    /// Published generations the tracker's cursor has not crossed yet.
-    /// Harvesters increment after the Release CAS;
-    /// `advance_cursor` decrements at each Published crossing. The
+    /// before it fails the floor. Each harvester writes its own thread's
+    /// shard only, so a zero sum means every shard was read as zero.
+    harvesters_in_flight: ShardedCounter,
+    /// Handoffs from the grant until the owning caller installed its batch's
+    /// outcome (or gave the handoff up). `drain_and_stop` waits for this and
+    /// `harvesters_in_flight`, so a caller inside its insert is never missed.
+    handoff_in_flight: CacheLine<AtomicUsize>,
+    /// Published generations the tracker's cursor has crossed, written by
+    /// `advance_cursor` only. The backlog is `published_seq` minus this. The
     /// coalescing wake fires only when the backlog reaches `cursor_wake_k`,
     /// so a single harvester at low concurrency does not pay a tracker pass
     /// per frame. Advisory only — liveness comes from the write path's
     /// ring-occupancy pre-wake, the cold-consumer wakes (control messages)
     /// and the drain/Stop crossings.
-    cursor_backlog: AtomicUsize,
+    crossed: CacheLine<AtomicU64>,
     /// The backlog that wakes the tracker: capacity/4, at least 1.
     cursor_wake_k: usize,
     /// Parallel publication only: the tracker's park state
@@ -271,7 +247,7 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// landing after the tracker decided to park always observes
     /// PARKED_INDEFINITELY (Dekker store-then-load under one total order;
     /// Rustonomicon, happens-before).
-    park_state: AtomicUsize,
+    park_state: CacheLine<AtomicUsize>,
     /// Parallel publication only: the linger window. After a pass that left the
     /// backlog empty the tracker parks with this timeout before committing to
     /// an indefinite park, bounding floor/cut/checkpoint staleness on an idle
@@ -279,9 +255,9 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     linger: Duration,
     /// Parallel publication only: a monotonically increasing count of the
     /// batches the harvesters have published. Each harvester bumps it with
-    /// SeqCst next to its backlog increment, so it never decreases when a pass
-    /// crosses the batches.
-    published_seq: AtomicU64,
+    /// SeqCst after its `Published` transition, so it never decreases when a
+    /// pass crosses the batches.
+    published_seq: CacheLine<AtomicU64>,
     /// Parallel publication only: the `published_seq` value the tracker read
     /// just before its last pass started. The linger park wakes only while
     /// `published_seq` differs from this. A monotonic counter cannot absorb a
@@ -290,7 +266,7 @@ pub(in crate::distributed::remote_db) struct PublisherShared {
     /// the current value. Written by the tracker thread before each pass;
     /// SeqCst pairs with the harvesters' increments (Rustonomicon,
     /// happens-before).
-    seq_at_pass_start: AtomicU64,
+    seq_at_pass_start: CacheLine<AtomicU64>,
     /// Parallel publication only: the number of cold consumers currently
     /// waiting on publication state (published floor, settled charges,
     /// durable cut, checkpoint capture, shutdown drain). A harvester that
@@ -351,91 +327,7 @@ impl Drop for ColdWaiterGuard<'_> {
     }
 }
 
-/// Most non-publishing pops allowed between two publications: a re-park walks
-/// one dependency edge, and every generation in the window is re-parked at most
-/// once before another generation publishes.
-fn publication_stall_bound(core: &WriteCore) -> usize {
-    // One non-publishing pop walks one dependency edge of one generation. A
-    // generation records at most one edge per predecessor representation
-    // (`park_on_predecessor`), and every generation in the window is re-parked
-    // at most once before another generation publishes, so a stall is bounded
-    // by the window. The bound is tight: a livelock, not slow progress, trips it.
-    core.sequencer.capacity().saturating_add(1)
-}
-
-/// Parks `sequence` on its first unresolved predecessor and returns `true`;
-/// `false` means every predecessor already resolved.
-///
-/// The claim cannot precede this gate. `Durable -> Inserting` means "this
-/// publisher owns the generation's progress", and the tracker's cursor skips
-/// `Inserting` until `Published`; a generation that claimed and then waited for
-/// a predecessor would park a slot the prefix can no longer cross. The gate
-/// must also take lower-numbered slot guards and release them before the claim
-/// takes this generation's guard, which is what keeps slot guards ascending.
-///
-/// Every re-check under the predecessor's guard must use the generation-aware
-/// [`Sequencer::resolved`], not [`Sequencer::resolution`]: a slot whose
-/// generation was recycled returns `None` from `resolution` even though the
-/// sequence itself resolved before the recycle. The fast check above the guard
-/// already uses `resolved`, so the two must agree; a generation-blind re-check
-/// would park this dependent on the new generation that now owns the recycled
-/// slot, record an edge no predecessor resolution consumes, and push the
-/// dependent on an unrelated generation.
-///
-/// One edge per predecessor per generation: the tracker and the owning worker
-/// both run this gate before the claim arbitrates, so the second attempt must
-/// not append a second edge.
-fn park_on_predecessor(
-    counters: Option<&LiveNvmeCounters>,
-    core: &WriteCore,
-    sequence: u64,
-) -> Result<bool, LocalDbError> {
-    let predecessors: SmallVec<[u64; 8]> = core
-        .sequencer
-        .slot(sequence)
-        .data
-        .lock()
-        .predecessors
-        .iter()
-        .copied()
-        .collect();
-    for predecessor in predecessors {
-        loop {
-            if core.sequencer.resolved(predecessor) {
-                break;
-            }
-            let mut pred_data = core.sequencer.slot(predecessor).data.lock();
-            // Generation aware: a recycled slot proves the sequence resolved
-            // even though `resolution` cannot name a state for it.
-            if core.sequencer.resolved(predecessor) {
-                drop(pred_data);
-                continue;
-            }
-            // One edge per predecessor per generation: the tracker and the
-            // owning worker both run this gate before the claim arbitrates, so
-            // the second attempt must not append a second edge. The check is
-            // under the predecessor's guard, so the other append is either
-            // visible here or ordered after this one.
-            if pred_data.dependents.contains(&sequence) {
-                return Ok(true);
-            }
-            pred_data.dependents.push(sequence);
-            // Mailbox depth evidence (design §5.10): the per-slot dependent
-            // list this registration grew. Gauge peak.
-            if let Some(counters) = counters {
-                counters.record_dependent_mailbox(pred_data.dependents.len() as u64);
-            }
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 impl PublisherShared {
-    pub(in crate::distributed::remote_db) fn resident_bytes(&self) -> usize {
-        self.resident_bytes.load(Ordering::Relaxed)
-    }
-
     /// Wakes the tracker for a cold consumer outside `PublisherHandle`
     /// (durable-cut waits).
     pub(in crate::distributed::remote_db) fn wake_tracker(&self) {
@@ -460,10 +352,21 @@ impl Drop for ExitGuard {
     }
 }
 
-/// RAII decrement of [`PublisherShared::harvesters_in_flight`]. Declared
+/// RAII decrement of one quiescence count. Declared
 /// inside [`PublisherHandle::publish_one`], so every exit path — early
 /// returns and errors included — returns the count exactly once.
 struct HarvestGuard<'a>(&'a AtomicUsize);
+
+/// RAII return of one `harvesters_in_flight` entry, on the thread that made it.
+struct HarvesterGuard<'a>(&'a ShardedCounter);
+
+impl Drop for HarvesterGuard<'_> {
+    fn drop(&mut self) {
+        // Release: pairs with the Acquire sum in `drain_and_stop`, so a zero
+        // read orders after this harvester's last slot touch and handoff.
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
 impl Drop for HarvestGuard<'_> {
     fn drop(&mut self) {
@@ -475,15 +378,19 @@ impl Drop for HarvestGuard<'_> {
     }
 }
 
-/// Records one frame's `publish_one` wall time on every exit path, as the
+/// The publications that are timed: every 64th sequence, the stride of the row
+/// shards' hold samples.
+const PUBLISH_SAMPLE_STRIDE: u64 = 64;
+
+/// Records one sampled publication's wall time on every exit path, as the
 /// actor's busy sample records one pass. Evidence only.
 struct PublishOneTimer<'a> {
     started: Instant,
-    counters: Option<&'a LiveNvmeCounters>,
+    counters: &'a LiveNvmeCounters,
 }
 
 impl<'a> PublishOneTimer<'a> {
-    fn new(counters: Option<&'a LiveNvmeCounters>) -> Self {
+    fn new(counters: &'a LiveNvmeCounters) -> Self {
         Self {
             started: Instant::now(),
             counters,
@@ -493,27 +400,187 @@ impl<'a> PublishOneTimer<'a> {
 
 impl Drop for PublishOneTimer<'_> {
     fn drop(&mut self) {
-        if let Some(counters) = self.counters {
-            counters.record_publish_one(super::super::elapsed(self.started));
+        self.counters
+            .record_publish_one(super::super::elapsed(self.started));
+    }
+}
+
+/// Fail-stops the database if the applying thread unwinds or leaves an error
+/// path before the batch reaches terminal completion. Always dropped outside
+/// `slot.data`: `finish_failure` locks every live slot.
+pub(super) struct ApplyGuard<'a> {
+    core: &'a WriteCore,
+    sequence: u64,
+    armed: bool,
+}
+
+impl<'a> ApplyGuard<'a> {
+    pub(super) fn new(core: &'a WriteCore, sequence: u64) -> Self {
+        Self {
+            core,
+            sequence,
+            armed: true,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn fail(mut self, cause: &LocalDbError) {
+        self.armed = false;
+        self.core.begin_failure(cause);
+        self.core.finish_failure();
+    }
+}
+
+impl Drop for ApplyGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let version = BatchVersion {
+            epoch: self.core.epoch,
+            sequence: self.sequence,
+        };
+        let error = LocalDbError::unknown(version, "publication apply panicked");
+        self.core.begin_failure(&error);
+        self.core.finish_failure();
+    }
+}
+
+enum CallerWaitStep {
+    Outcome(Result<BatchVersion, LocalDbError>),
+    /// The handoff is consumed and the slot claimed for this caller.
+    Apply,
+    Failed(LocalDbError),
+}
+
+/// The admission charges of the versions one pass made terminal, copied under
+/// their slot guards and returned in one release when dropped. It owns only
+/// local values and a reference to the core, so slot reuse cannot change them.
+/// Drop it outside every slot lock.
+pub(super) struct ChargeToken<'a> {
+    core: &'a WriteCore,
+    charge: WriteGrant,
+}
+
+impl<'a> ChargeToken<'a> {
+    pub(super) fn new(core: &'a WriteCore) -> Self {
+        Self {
+            core,
+            charge: WriteGrant::default(),
+        }
+    }
+
+    /// Adds one version's charge. A charge of another owner returns the held
+    /// ones first, so call it outside every slot lock.
+    pub(super) fn add(&mut self, more: WriteGrant) {
+        if let Some(owner) = more.owner
+            && !self.charge.add_owner(owner)
+        {
+            self.release();
+            self.charge.owner = Some(owner);
+        }
+        self.charge.requests += more.requests;
+        self.charge.bytes += more.bytes;
+        self.charge.slots += more.slots;
+    }
+
+    fn release(&mut self) {
+        let charge = std::mem::take(&mut self.charge);
+        if charge.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(owner) = charge.owner {
+            self.core
+                .test_hooks
+                .lock()
+                .terminal_returns
+                .push((owner.owner, owner.batches));
+        }
+        // Outside every slot lock, so a fail-stop here cannot deadlock.
+        if let Err(error) = self.core.admission.release(&charge) {
+            self.core.begin_failure(&error);
+            self.core.finish_failure();
         }
     }
 }
 
-/// What the actor's pre-park wait returned.
+impl Drop for ChargeToken<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Runs a test's hook for a handed-off slot, without the slot lock.
+#[cfg(test)]
+fn run_handoff_hooks(core: &WriteCore, slot: &super::sequencer::Slot) {
+    if !slot.turn_ready.load(Ordering::Acquire) {
+        return;
+    }
+    let (panic_here, hook) = {
+        let mut hooks = core.test_hooks.lock();
+        let panic_here = std::mem::take(&mut hooks.panic_before_handoff_claim);
+        let hook = if panic_here {
+            None
+        } else {
+            hooks.before_handoff_claim.take()
+        };
+        (panic_here, hook)
+    };
+    if panic_here {
+        panic!("injected caller wait panic");
+    }
+    if let Some((entered, resume)) = hook {
+        let _ = entered.try_send(());
+        let _ = resume.recv();
+    }
+}
+
+/// Whether a test holds the publication of `sequence` back.
+fn publication_held(core: &WriteCore, sequence: u64) -> bool {
+    #[cfg(test)]
+    {
+        let hooks = core.test_hooks.lock();
+        hooks.hold_publication == Some(sequence)
+            || hooks
+                .hold_publication_above
+                .is_some_and(|floor| sequence > floor)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (core, sequence);
+        false
+    }
+}
+
+fn outcome_from_slot(data: &SlotData, version: BatchVersion) -> Result<BatchVersion, LocalDbError> {
+    match &data.outcome {
+        Some(Ok(version)) => Ok(*version),
+        Some(Err(error)) => Err(super::write::copy_error(error)),
+        None => Err(LocalDbError::unknown(
+            version,
+            "write outcome is not installed",
+        )),
+    }
+}
+
+/// What the actor's wait returned.
 enum ControlWait {
-    /// A control message, taken by the spin or by the blocking receive.
+    /// A control message, or the synthetic wake of a publication that landed
+    /// while the actor committed to its park.
     Message(ControlMsg),
-    /// The owner set the shutdown flag during the spin.
-    Shutdown,
     /// Every control sender dropped.
     Closed,
 }
 
-/// The control receiver the actor thread takes at spawn. The publication state
-/// is already in [`PublisherShared`]: a harvester may publish before the actor
-/// thread starts.
+/// What the actor thread takes at spawn. A harvester may publish before the
+/// thread starts: publication reads none of this.
 struct PendingActor {
     inbox: mpsc::Receiver<ControlMsg>,
+    state: PublisherState,
 }
 
 /// The owner's side of the actor. The put path harvests its own frame
@@ -535,55 +602,46 @@ pub(in crate::distributed::remote_db) struct PublisherHandle {
 
 impl PublisherHandle {
     /// Creates the channels and the shared floor, and moves the recovered
-    /// state into the publication lock; the thread starts in [`Self::spawn`],
+    /// state to the pending actor; the thread starts in [`Self::spawn`],
     /// which needs the finished `Arc<WriteCore>` for its weak reference.
     pub(in crate::distributed::remote_db) fn new(
         config: &RemoteDatabaseConfig,
         counters: Option<Arc<LiveNvmeCounters>>,
         floor: Arc<PublishedFloor>,
         range: Arc<RangeGate>,
-        mut state: PublisherState,
+        state: PublisherState,
     ) -> Self {
         let timeout = config.timeout;
-        // The tracker wakes on backlog, not per frame: capacity/4 published
-        // generations uncrossed, at least one. (concurrent.rs pins the
-        // sequencer capacity to max_pending_batches.)
+        // The tracker wakes on backlog, not per frame: a quarter of
+        // `max_pending_batches` published generations uncrossed, at least one.
         let wake_k = (config.max_pending_batches / 4).max(1);
         let (control, inbox) = mpsc::sync_channel(CONTROL_CAPACITY);
-        // The retry window lives outside the publication state behind its own
-        // short lock, so a harvester pushes and the tracker evicts without the
-        // publication lock. The move keeps the recovered window intact: ring
-        // and index travel together.
-        let recent = std::mem::replace(&mut state.recent, ReceiptWindow::new());
         // The cold fencing snapshot starts from the recovered state; the
         // tracker swaps it on fence/trim changes.
         let epochs = ArcSwap::from(Arc::new(FencingSnapshot {
             retained_epochs: state.retained_epochs.clone(),
             positions: state.positions.clone(),
         }));
-        let resident_bytes = recent.resident_bytes();
         let shared = Arc::new(PublisherShared {
             floor,
             range,
-            state: Mutex::new(state),
-            recent: Mutex::new(recent),
             epochs,
-            resident_bytes: AtomicUsize::new(resident_bytes),
             counters,
             shut: AtomicBool::new(false),
             fail_requested: AtomicBool::new(false),
             exited: AtomicBool::new(false),
-            harvesters_in_flight: AtomicUsize::new(0),
-            cursor_backlog: AtomicUsize::new(0),
+            harvesters_in_flight: ShardedCounter::new(),
+            handoff_in_flight: CacheLine(AtomicUsize::new(0)),
+            crossed: CacheLine(AtomicU64::new(0)),
             cursor_wake_k: wake_k,
-            park_state: AtomicUsize::new(PARK_STATE_LINGERING),
+            park_state: CacheLine(AtomicUsize::new(PARK_STATE_LINGERING)),
             linger: Duration::from_micros(config.tracker_linger_us),
-            published_seq: AtomicU64::new(0),
-            seq_at_pass_start: AtomicU64::new(0),
+            published_seq: CacheLine(AtomicU64::new(0)),
+            seq_at_pass_start: CacheLine(AtomicU64::new(0)),
             cold_waiters: AtomicUsize::new(0),
             control_wake: control.clone(),
         });
-        let pending = PendingActor { inbox };
+        let pending = PendingActor { inbox, state };
         Self {
             control,
             shared,
@@ -594,27 +652,41 @@ impl PublisherHandle {
         }
     }
 
-    /// The retry window's probe index.
-    pub(in crate::distributed::remote_db) fn receipt_probe(&self) -> Arc<ReceiptIndex> {
-        self.shared.recent.lock().probe()
+    #[cfg(test)]
+    pub(super) fn handoffs_in_flight(&self) -> usize {
+        self.shared.handoff_in_flight.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn harvesters_in_flight(&self) -> usize {
+        self.shared.harvesters_in_flight.load(Ordering::Acquire) as usize
+    }
+
+    /// Test-only: publishes one sequence on the calling thread, as
+    /// `publish_one` does; also a duplicate or racing dispatch.
+    #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn redispatch(
+        &self,
+        core: &WriteCore,
+        sequence: u64,
+    ) -> Result<bool, LocalDbError> {
+        self.publish_sequence(core, sequence, false, &mut ChargeToken::new(core))
     }
 
     /// Publishes one harvested frame on the calling thread (parallel mode):
     /// the design's harvester, steps 1-9 per sequence. Each receipt is
-    /// validated (Ready->Durable), the dependency gate registers the sequence
-    /// on any unresolved predecessor, fencing admission runs against the cold
+    /// validated (Ready->Durable), fencing admission runs against the cold
     /// ArcSwap snapshot, a bounded CAS claims the generation
     /// (Durable->Inserting), the row inserts, a second CAS releases it
-    /// (Inserting->Published), the outcome installs and wakes under the slot
-    /// guard, the retry window pushes and the in-flight entry retires, and
-    /// resolved dependents go onto a bounded worklist. Each sequence publishes
-    /// exactly once: the claim CAS has one winner and the losers do nothing.
+    /// (Inserting->Published), and the outcome installs and wakes under the
+    /// slot guard. Each sequence publishes exactly once: the claim CAS has one
+    /// winner and the losers do nothing.
     ///
     /// Lock order: the caller may hold its `Client` mutex and the sealer
-    /// token; this takes only leaf locks — the sequencer slot guard, the
-    /// dependency shards, the retry-window short lock and the row shards — and
-    /// never the publication lock or the owner `Client`. The off-path tracker
-    /// advances the global prefix, floor and cut on its own thread.
+    /// token; this takes only leaf locks — the sequencer slot guard and the row
+    /// shards — and never the owner `Client`. The off-path tracker advances the
+    /// global prefix, floor and cut on its own
+    /// thread.
     pub(in crate::distributed::remote_db) fn publish_one(
         &self,
         core: &WriteCore,
@@ -645,7 +717,7 @@ impl PublisherHandle {
         self.shared
             .harvesters_in_flight
             .fetch_add(1, Ordering::Relaxed);
-        let _in_flight = HarvestGuard(&self.shared.harvesters_in_flight);
+        let _in_flight = HarvesterGuard(&self.shared.harvesters_in_flight);
         if self.stopped() || self.exited() || self.shared.fail_requested.load(Ordering::Acquire) {
             return PublishOutcome::Discarded;
         }
@@ -661,58 +733,36 @@ impl PublisherHandle {
             core.finish_failure();
             return PublishOutcome::Discarded;
         }
-        // This frame's partition charges, released in one transaction
-        // below. Full length because `release_publication` validates the
-        // slice against the budget's per-partition ledger. Slot credits are
-        // not released here: parallel mode finalizes each generation with
-        // `complete_resolve` at the tracker's crossing, and the credits
-        // returned there flow through `return_slots`.
-        let mut partitions: SmallVec<[(usize, usize); 4]> = SmallVec::new();
-        partitions.resize(core.partition_indexes.len(), (0, 0));
-        let mut work: SmallVec<[u64; 16]> = SmallVec::new();
+        let mut worker_applied = false;
+        // The frame's terminal charges return together.
+        let mut returns = ChargeToken::new(core);
         for (sequence, durable) in receipts {
-            if let Err(error) = self.validate_one(core, owner, sequence, durable) {
-                core.begin_failure(&error);
-                core.finish_failure();
-                return PublishOutcome::Discarded;
-            }
-            if let Err(error) =
-                self.publish_sequence(core, sequence, &mut work, &mut partitions, false)
-            {
-                core.begin_failure(&error);
-                core.finish_failure();
-                return PublishOutcome::Discarded;
+            match self.publish_receipt(core, owner, sequence, durable, &mut returns) {
+                Ok(applied) => worker_applied |= applied,
+                Err(error) => {
+                    core.begin_failure(&error);
+                    core.finish_failure();
+                    return PublishOutcome::Discarded;
+                }
             }
         }
-        if let Err(error) = self.drain_work(core, &mut work, &mut partitions) {
-            core.begin_failure(&error);
-            core.finish_failure();
-            return PublishOutcome::Discarded;
-        }
-        if partitions.iter().any(|&(batches, _)| batches > 0)
-            && let Err(error) = core.admission.release_publication(0, &partitions)
-        {
-            core.begin_failure(&error);
-            core.finish_failure();
-            return PublishOutcome::Discarded;
-        }
-        if let Some(counters) = &self.shared.counters {
+        if worker_applied && let Some(counters) = &self.shared.counters {
             counters.record_inline_install();
         }
         PublishOutcome::Published
     }
 
-    /// Validates one receipt and marks its generation durable, exactly as
-    /// `validate_receipts` does for a single receipt: the admission window and
-    /// the slot identity must match, then Ready->Durable and the receipt is
-    /// stored for the insert.
-    fn validate_one(
+    /// Accepts one receipt of `owner`'s frame and publishes its batch. While no
+    /// range drop is unresolved, the receipt check and the claim share one slot
+    /// hold. `Ok` as in [`Self::publish_sequence`].
+    fn publish_receipt(
         &self,
         core: &WriteCore,
         owner: u32,
         sequence: u64,
         durable: DurableBatch,
-    ) -> Result<(), LocalDbError> {
+        returns: &mut ChargeToken<'_>,
+    ) -> Result<bool, LocalDbError> {
         let receipt = durable.appended();
         let version = receipt.version();
         if version
@@ -730,10 +780,36 @@ impl PublisherHandle {
             ));
         }
         let slot = core.sequencer.slot(sequence);
-        let mut data = slot.data.lock();
+        // Read before the claim: a range drop below `sequence` raised its flag
+        // before `sequence` was drawn. Behind a range, the barrier decides
+        // after the receipt is in the slot, so the tracker finds it there.
+        if self.shared.range.sequence().is_some() || publication_held(core, sequence) {
+            self.accept_receipt(core, sequence, durable, &mut slot.data.lock())?;
+            return self.publish_sequence(core, sequence, false, returns);
+        }
+        // Declared before the slot lock: see `claim_payload`.
+        let mut apply_guard = None;
+        let payload = {
+            let mut data = slot.data.lock();
+            self.accept_receipt(core, sequence, durable, &mut data)?;
+            self.claim_or_hand_off(core, sequence, &mut data, &mut apply_guard)
+        };
+        self.apply_payload(core, sequence, payload?, apply_guard, returns)
+    }
+
+    /// Stores a receipt in its generation's slot: the slot identity must match,
+    /// then Ready->Durable and the receipt is stored for the insert.
+    fn accept_receipt(
+        &self,
+        core: &WriteCore,
+        sequence: u64,
+        durable: DurableBatch,
+        data: &mut SlotData,
+    ) -> Result<(), LocalDbError> {
+        let receipt = durable.appended();
+        let version = receipt.version();
         if core.sequencer.generation(sequence) != Some(sequence)
             || data.id != receipt.id()
-            || data.digest != Some(receipt.digest())
             || data.publication.is_none()
             || data.receipt.is_some()
         {
@@ -750,20 +826,41 @@ impl PublisherHandle {
         Ok(())
     }
 
-    /// Publishes one durable sequence: `DropCells` barrier check, dependency
-    /// gate, fencing admission, claim, insert, release CAS, outcome install
-    /// and wake, retry-window push and in-flight retire. Resolved dependents
-    /// are pushed onto `work` for the caller's bounded worklist, so a
-    /// dependency chain is iterative, not recursive. `Ok(())` covers "published
-    /// now", "registered as a dependent", "deferred behind the barrier",
-    /// "held back for the tracker's range re-arm" and "lost the claim" alike.
+    /// Whether `sequence` must wait behind the unresolved range: its batch has
+    /// a row in a cell the range removes. Such a row applied early would lie in
+    /// a removed cell; every other batch publishes beside the range, as native
+    /// runs writes beside `drop_cells_in_range` (`db.rs`).
+    fn waits_for_range(&self, core: &WriteCore, sequence: u64) -> bool {
+        let Some(scope) = self.shared.range.scope() else {
+            return true;
+        };
+        // Cloned out of the slot: the cell mapping of a large batch runs under
+        // no lock. A slot with no payload has nothing left to publish.
+        let batch = core
+            .sequencer
+            .slot(sequence)
+            .data
+            .lock()
+            .publication
+            .as_ref()
+            .map(|publication| Arc::clone(&publication.batch));
+        batch.is_some_and(|batch| {
+            core.table
+                .touches_cells(batch.mutations(), scope.keyspace, &scope.first, &scope.last)
+        })
+    }
+
+    /// Publishes one durable sequence: `DropCells` barrier check, fencing
+    /// admission, claim, insert, release CAS, outcome install and wake. A
+    /// waiting caller receives a handoff and applies it itself. `Ok(false)`
+    /// covers "handed off",
+    /// "deferred behind the barrier", "held back for the tracker's range
+    /// re-arm" and "lost the claim" alike.
     ///
     /// Parallel publication does not finalize the generation here: the
     /// tracker's cursor calls `complete_resolve` at its crossing, so the
     /// FINALIZED bit — and with it ring-slot reuse — stays behind the cursor
-    /// (advisory 2026-12-08). This function's last slot touch is the
-    /// dependent claim under the first guard hold, before the tracker can
-    /// observe `Published` and finalize.
+    /// (advisory 2026-12-08).
     ///
     /// `at_barrier` is true only for the tracker's re-arm of a fresh
     /// `DropCells` barrier's own sequence: the contiguous prefix has reached
@@ -772,9 +869,8 @@ impl PublisherHandle {
         &self,
         core: &WriteCore,
         sequence: u64,
-        work: &mut SmallVec<[u64; 16]>,
-        charges: &mut [(usize, usize)],
         at_barrier: bool,
+        returns: &mut ChargeToken<'_>,
     ) -> Result<bool, LocalDbError> {
         // (1) `DropCells` barrier, read as `publish_pass` reads it: a
         // sequence above a fresh range is deferred to the tracker, which
@@ -785,7 +881,7 @@ impl PublisherHandle {
         // harvester holds it back and wakes the tracker; the tracker
         // re-arms it (`at_barrier`) at the crossing.
         if let Some(range) = self.shared.range.sequence() {
-            if sequence > range {
+            if sequence > range && self.waits_for_range(core, sequence) {
                 match self.shared.range.defer(sequence) {
                     Deferred::Accepted => return Ok(false),
                     Deferred::NoBarrier => {}
@@ -796,65 +892,199 @@ impl PublisherHandle {
                 return Ok(false);
             }
         }
-        // (2) Dependency gate: same-key order. A sequence publishes only after
-        // every predecessor resolves; otherwise it registers on the first
-        // unresolved predecessor and stops.
-        if self.gate_dependencies(core, sequence)? {
+        if publication_held(core, sequence) {
             return Ok(false);
         }
-        let slot = core.sequencer.slot(sequence);
-        let publication = {
-            let mut data = slot.data.lock();
-            // (4) Claim first: bounded CAS Durable->Inserting; the loser does
-            // nothing. Claiming before the payload is taken means a sequence
-            // pushed onto the worklist twice — a dependent of two predecessors,
-            // each pushing it in step 9 — finds the generation already resolved
-            // on its second pass and loses the claim quietly, instead of failing
-            // on the payload the winning pass already took.
-            if !core.sequencer.claim(sequence)? {
-                // Claim contention: another publisher already claimed or
-                // resolved this generation. Evidence only (design §5.10).
+        // Declared before the slot lock: see `claim_payload`.
+        let mut apply_guard = None;
+        let payload = {
+            let mut data = core.sequencer.slot(sequence).data.lock();
+            self.claim_or_hand_off(core, sequence, &mut data, &mut apply_guard)
+        };
+        self.apply_payload(core, sequence, payload?, apply_guard, returns)
+    }
+
+    /// Claims a durable generation for this thread, or hands it to its waiting
+    /// caller. `None`: nothing for this thread to apply.
+    fn claim_or_hand_off<'a>(
+        &self,
+        core: &'a WriteCore,
+        sequence: u64,
+        data: &mut SlotData,
+        apply_guard: &mut Option<ApplyGuard<'a>>,
+    ) -> Result<Option<(DurableBatch, SlotPublication)>, LocalDbError> {
+        if core.sequencer.generation(sequence) != Some(sequence)
+            || core.sequencer.resolution(sequence) != Some(Resolution::Durable)
+        {
+            Ok(None)
+        } else if data.caller_applies && data.waiting {
+            if !data.handoff {
+                let slot = core.sequencer.slot(sequence);
+                data.handoff = true;
+                self.shared.handoff_in_flight.fetch_add(1, Ordering::AcqRel);
+                slot.turn_ready.store(true, Ordering::Release);
+                slot.done.notify_all();
+            }
+            Ok(None)
+        } else if data.handoff {
+            Ok(None)
+        } else {
+            self.claim_payload(core, sequence, data, apply_guard)
+        }
+    }
+
+    /// Applies what [`Self::claim_or_hand_off`] claimed, outside the slot lock.
+    fn apply_payload(
+        &self,
+        core: &WriteCore,
+        sequence: u64,
+        payload: Option<(DurableBatch, SlotPublication)>,
+        apply_guard: Option<ApplyGuard<'_>>,
+        returns: &mut ChargeToken<'_>,
+    ) -> Result<bool, LocalDbError> {
+        let Some((durable, publication)) = payload else {
+            return Ok(false);
+        };
+        let Some(apply_guard) = apply_guard else {
+            return Err(LocalDbError::new(
+                "claimed publication lost its apply guard",
+            ));
+        };
+        self.apply_claimed(
+            core,
+            sequence,
+            (durable, publication),
+            &[],
+            apply_guard,
+            returns,
+        )?;
+        Ok(true)
+    }
+
+    /// Claims a durable slot under its `slot.data` hold and takes its
+    /// publication payload. The apply guard is armed in the caller's frame,
+    /// declared before the slot guard, so an unwind drops the lock first:
+    /// `finish_failure` locks every slot. `None`: another applier won.
+    fn claim_payload<'a>(
+        &self,
+        core: &'a WriteCore,
+        sequence: u64,
+        data: &mut SlotData,
+        apply_guard: &mut Option<ApplyGuard<'a>>,
+    ) -> Result<Option<(DurableBatch, SlotPublication)>, LocalDbError> {
+        let guard = apply_guard.insert(ApplyGuard::new(core, sequence));
+        let payload = match core.sequencer.claim(sequence) {
+            Err(error) => Err(error),
+            Ok(false) => {
                 if let Some(counters) = &self.shared.counters {
                     counters.record_claim_contention();
                 }
-                return Ok(false);
+                Ok(None)
             }
-            let durable = data
-                .receipt
-                .ok_or_else(|| LocalDbError::new("durable slot has no receipt"))?;
-            let publication = data
-                .publication
-                .take()
-                .ok_or_else(|| LocalDbError::new("durable slot has no publication payload"))?;
-            if data.last_mutation != Some(publication.last_mutation) {
-                return Err(LocalDbError::new(
-                    "publication mutation frontier differs from its slot",
-                ));
+            Ok(true) => {
+                #[cfg(test)]
+                {
+                    let panic_here = core
+                        .test_hooks
+                        .lock()
+                        .panic_after_claim
+                        .take_if(|target| *target == sequence)
+                        .is_some();
+                    assert!(!panic_here, "injected claim panic");
+                }
+                match (data.receipt, data.publication.take()) {
+                    (Some(durable), Some(publication))
+                        if data.last_mutation == Some(publication.last_mutation) =>
+                    {
+                        Ok(Some((durable, publication)))
+                    }
+                    _ => Err(LocalDbError::new(
+                        "durable slot lost its publication payload",
+                    )),
+                }
             }
-            (durable, publication)
         };
-        self.apply_claimed(core, sequence, publication.0, publication.1, work, charges)
+        if !matches!(payload, Ok(Some(_))) {
+            guard.disarm();
+        }
+        payload
     }
 
-    /// Applies one generation whose claim this thread won: fencing admission,
-    /// index insert, pending extent, release CAS, outcome install and wake,
-    /// retry-window push, in-flight retire and dependent dispatch. The slot
-    /// guard is dropped across the insert, so a same-key gate or a failure
-    /// sweep never waits for the insert to finish. The guard is taken again for
-    /// the pending extent, the release CAS, the outcome and the dependents.
+    /// Applies one generation whose claim this thread won. The armed guard is
+    /// released only after the outcome and cache warm finish;
+    /// any error releases the slot guard first and fail-stops.
     fn apply_claimed(
         &self,
         core: &WriteCore,
         sequence: u64,
+        (durable, publication): (DurableBatch, SlotPublication),
+        source: &[Mutation],
+        mut guard: ApplyGuard<'_>,
+        returns: &mut ChargeToken<'_>,
+    ) -> Result<BatchVersion, LocalDbError> {
+        let version = BatchVersion {
+            epoch: core.epoch,
+            sequence,
+        };
+        #[cfg(test)]
+        {
+            let hook = core.test_hooks.lock().pause_after_claim.take();
+            if let Some((entered, resume)) = hook {
+                let _ = entered.try_send(());
+                let _ = resume.recv();
+            }
+        }
+        match self.apply_claimed_inner(core, sequence, durable, publication, source, returns) {
+            Ok(version) => {
+                guard.disarm();
+                Ok(version)
+            }
+            Err(error) => {
+                let failure = LocalDbError::unknown(version, error);
+                let installed = self.installed_outcome(core, sequence);
+                guard.fail(&failure);
+                match installed {
+                    Some(Ok(version)) => Ok(version),
+                    Some(Err(error)) => Err(error),
+                    None => Err(failure),
+                }
+            }
+        }
+    }
+
+    /// The caller-visible outcome currently installed in `sequence`'s slot.
+    fn installed_outcome(
+        &self,
+        core: &WriteCore,
+        sequence: u64,
+    ) -> Option<Result<BatchVersion, LocalDbError>> {
+        let slot = core.sequencer.slot(sequence);
+        let data = slot.data.lock();
+        if core.sequencer.generation(sequence) != Some(sequence) {
+            return None;
+        }
+        data.outcome.as_ref().map(|outcome| match outcome {
+            Ok(version) => Ok(*version),
+            Err(error) => Err(super::write::copy_error(error)),
+        })
+    }
+
+    fn apply_claimed_inner(
+        &self,
+        core: &WriteCore,
+        sequence: u64,
         durable: DurableBatch,
-        SlotPublication { batch, routing, .. }: SlotPublication,
-        work: &mut SmallVec<[u64; 16]>,
-        charges: &mut [(usize, usize)],
-    ) -> Result<bool, LocalDbError> {
-        // The sample covers a publication, not a pop: parked, deferred and
-        // claim-losing calls return before this timer.
-        let _timer = PublishOneTimer::new(self.shared.counters.as_deref());
-        // (3) Fencing admission against the cold snapshot the tracker stores.
+        SlotPublication { batch, .. }: SlotPublication,
+        source: &[Mutation],
+        returns: &mut ChargeToken<'_>,
+    ) -> Result<BatchVersion, LocalDbError> {
+        let _timer = self
+            .shared
+            .counters
+            .as_deref()
+            .filter(|_| sequence.is_multiple_of(PUBLISH_SAMPLE_STRIDE))
+            .map(PublishOneTimer::new);
+        core.ensure_healthy()?;
         let address = durable.appended().address();
         let snapshot = self.shared.epochs.load();
         stream_positions::admit_stream(
@@ -878,89 +1108,115 @@ impl PublisherHandle {
             }
         }
         // (5) Insert. `DurableBatch` is `Copy`, so `durable` stays usable.
-        routing
-            .publish(&batch, durable, &core.table)
+        native_publication::publish(&batch, durable, &core.table, source)
             .map_err(LocalDbError::component)?;
         #[cfg(test)]
         crate::failpoints::write_model::boundary("publication_after");
-        // This frame's partition charge for the inserted batch; the caller
-        // releases the accumulator with one `release_publication` call.
-        if let Some(&index) = core.partition_indexes.get(&address.partition)
-            && let Some(entry) = charges.get_mut(index)
-        {
-            entry.0 += 1;
-            entry.1 += batch.mutations().len();
-        }
         let slot = core.sequencer.slot(sequence);
-        let mut data = slot.data.lock();
-        // Re-check under the slot guard after the lock-free insert: a failure
-        // sweep or a duplicate publisher may have moved this generation while
-        // the guard was dropped. Never release an insert that raced a failure.
-        if core.sequencer.generation(sequence) != Some(sequence) || data.outcome.is_some() {
-            return Err(LocalDbError::new(
-                "publication slot changed during the index insert",
-            ));
+        let version = batch.version();
+        let (charge, published) = {
+            let mut data = slot.data.lock();
+            if core.sequencer.generation(sequence) != Some(sequence) || data.outcome.is_some() {
+                return Err(LocalDbError::new(
+                    "publication slot changed during the index insert",
+                ));
+            }
+            #[cfg(test)]
+            {
+                let hook = core.test_hooks.lock().pause_before_published_check.take();
+                if let Some((entered, resume)) = hook {
+                    let _ = entered.try_send(());
+                    let _ = resume.recv();
+                }
+            }
+            core.ensure_healthy()?;
+            if core.sequencer.resolution(sequence) != Some(Resolution::Inserting) {
+                return Err(LocalDbError::new(
+                    "publication slot left Inserting during the index insert",
+                ));
+            }
+            data.pending = Some(PendingExtent {
+                address,
+                encoded_len: batch.encoded().len(),
+            });
+            core.sequencer
+                .transition(sequence, Resolution::Inserting, Resolution::Published)?;
+            #[cfg(test)]
+            {
+                let panic_here = {
+                    let mut hooks = core.test_hooks.lock();
+                    let panic_here = hooks.panic_after_published_transition == Some(sequence);
+                    if panic_here {
+                        hooks.panic_after_published_transition = None;
+                    }
+                    panic_here
+                };
+                if panic_here {
+                    panic!("injected post-Published transition panic");
+                }
+            }
+            core.stats.published_batches.fetch_add(1, Ordering::Relaxed);
+            data.outcome = Some(Ok(version));
+            slot.mark_outcome_installed();
+            debug_assert!(
+                data.outcome.as_ref().is_some_and(|outcome| outcome.is_ok()
+                    || outcome
+                        .as_ref()
+                        .is_err_and(|error| error.uncertain_version.is_some())),
+                "a published outcome is Ok or carries an uncertain version",
+            );
+            let charge = data.capture_terminal();
+            let published = self.shared.published_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            slot.done.notify_all();
+            (charge, published)
+        };
+        if let Some(charge) = charge {
+            returns.add(charge);
         }
-        core.ensure_healthy()?;
-        if core.sequencer.resolution(sequence) != Some(Resolution::Inserting) {
-            return Err(LocalDbError::new(
-                "publication slot left Inserting during the index insert",
-            ));
+        #[cfg(test)]
+        {
+            let hook = core.test_hooks.lock().before_terminal_drop.take();
+            if let Some((entered, resume)) = hook {
+                let _ = entered.try_send(());
+                let _ = resume.recv();
+            }
+            let panic_here = core
+                .test_hooks
+                .lock()
+                .panic_before_terminal_drop
+                .take_if(|target| *target == sequence)
+                .is_some();
+            assert!(!panic_here, "injected panic before the charge drop");
         }
-        // The extent the tracker's crossing records, written under this
-        // guard hold before the Release CAS: the crossing is the only
-        // reader, and slot reuse cannot precede it (FINALIZED gates it).
-        data.pending = Some(PendingExtent {
-            address,
-            encoded_len: batch.encoded().len(),
-        });
-        // (6) Release CAS Inserting->Published.
-        core.sequencer
-            .transition(sequence, Resolution::Inserting, Resolution::Published)?;
-        core.stats.published_batches.fetch_add(1, Ordering::Relaxed);
-        // (6b) Batched tracker wake: the backlog counts published
-        // generations the cursor has not crossed; the coalescing wake fires
-        // when it reaches `cursor_wake_k`, so one harvester at low
-        // concurrency does not pay a tracker pass per frame. It fires
-        // immediately while a cold consumer is registered: the Acquire load
-        // pairs with the guard's SeqCst increment, so a publish completing
-        // after a consumer registered can never miss its wake. A tracker
-        // parked indefinitely (an idle DB past its linger window) is woken by
-        // the CAS below: the backlog increment is SeqCst and precedes the CAS
-        // load, and the tracker stores PARKED_INDEFINITELY before its final
-        // backlog load, so a publish landing after the tracker decided to park
-        // always observes the parked state and wakes it exactly once (Dekker
-        // store-then-load under one SeqCst total order; Rustonomicon,
-        // happens-before). The ack never waits for the tracker (the outcome
-        // installs below on this thread); progress without this wake comes
-        // from the write path's ring-occupancy pre-wake, the cold-consumer
-        // wakes (control messages), the linger timeout and the drain/Stop
-        // crossings. The test hook suppresses all sources; the gating-wake
-        // tests pin the tracker sleeping.
-        let backlog = self.shared.cursor_backlog.fetch_add(1, Ordering::SeqCst) + 1;
-        // Monotonic publication counter: the linger park compares it against
-        // the value baselined before the last pass, so a publish that lands
-        // while a pass runs is never absorbed into a backlog snapshot.
-        self.shared.published_seq.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        if core.test_hooks.lock().panic_after_published == Some(sequence) {
+            panic!("injected post-publication panic");
+        }
         #[cfg(test)]
         let suppress_wakes = core.test_hooks.lock().suppress_backlog_wakes;
         #[cfg(not(test))]
         let suppress_wakes = false;
+        // Above an unpublished head the cursor cannot move, so neither a
+        // backlog nor a parked tracker is a reason to wake it there; the head's
+        // own publication wakes it.
+        let head_published =
+            || core.sequencer.resolution(self.shared.floor.value()) == Some(Resolution::Published);
+        let cold_waiter = || self.shared.cold_waiters.load(Ordering::Acquire) > 0;
+        // The second wake reads `park_state` before the head: seeing the park
+        // (SeqCst) makes the floor read after it the one the tracker parked on.
         if !suppress_wakes
-            && (backlog >= self.shared.cursor_wake_k
-                || self.shared.cold_waiters.load(Ordering::Acquire) > 0)
+            // Relaxed: the backlog only picks when to wake; a stale `crossed`
+            // wakes early, a newer one means the tracker is already passing.
+            && ((published.saturating_sub(self.shared.crossed.load(Ordering::Relaxed))
+                >= self.shared.cursor_wake_k as u64
+                && head_published())
+                || cold_waiter())
         {
             self.wake();
         }
-        // Parked-indefinitely wake: a plain SeqCst load first (a plain mov on
-        // x86) so the common LINGERING case never takes the cache line
-        // exclusive with a failed lock cmpxchg; only a hit attempts the CAS,
-        // keeping at most one harvester waking the tracker per park. The
-        // backlog RMW above is a full barrier, so it orders this load and the
-        // CAS for the Dekker pairing with the tracker's park decision
-        // (Rustonomicon, happens-before).
         if !suppress_wakes
             && self.shared.park_state.load(Ordering::SeqCst) == PARK_STATE_INDEFINITELY
+            && (head_published() || cold_waiter())
             && self
                 .shared
                 .park_state
@@ -974,110 +1230,208 @@ impl PublisherHandle {
         {
             self.wake();
         }
-        // (7) Outcome install and wake under the slot guard, exactly once.
-        let version = batch.version();
-        if data.outcome.is_none() {
-            data.outcome = Some(
-                core.ensure_healthy()
-                    .map(|()| version)
-                    .map_err(|error| LocalDbError::unknown(version, error)),
-            );
-            slot.mark_outcome_installed();
-            debug_assert!(
-                data.outcome.as_ref().is_some_and(|outcome| outcome.is_ok()
-                    || outcome
-                        .as_ref()
-                        .is_err_and(|error| error.uncertain_version.is_some())),
-                "a published outcome is Ok or carries an uncertain version",
-            );
-        }
-        slot.done.notify_all();
-        let keys = std::mem::take(&mut data.keys);
-        // (9) Dependents claimed under the same guard hold that covered the
-        // Release CAS: once the tracker sees `Published` it may finalize
-        // this generation (and a released caller may retire its slot), so
-        // no slot touch may follow this guard's drop.
-        let dependents = std::mem::take(&mut data.dependents);
-        drop(data);
-        core.dependencies.remove(&keys, sequence);
-        // (8) Retry-window push, then in-flight retire: push-before-retire on
-        // one thread, so a repeated operation id finds the receipt in one
-        // structure at every instant.
-        self.shared.recent.lock().push(super::super::RecentReceipt {
-            id: batch.id(),
-            version: batch.version(),
-            digest: batch.digest(),
-        });
-        core.in_flight.retire(batch.id().operation, sequence);
-        // The per-batch read-cache warm runs on the harvester (design §8c).
         warm_published(core, Published { batch, address })?;
         core.write_timeline
             .batch_event(version, WriteTimelineStage::CallerReplyQueued, None, None);
-        work.extend(dependents);
-        Ok(true)
+        Ok(version)
     }
 
-    /// The dependency gate: `true` when `sequence` registered itself as a
-    /// dependent of an unresolved predecessor (same-key order) and must stop.
-    /// Registration takes the predecessor's slot guard and rechecks the
-    /// predecessor's state under it, so a predecessor that resolves between the
-    /// fast check and the registration is never missed: the resolver claims
-    /// dependents under the same guard. The predecessor list is copied to the
-    /// stack so the gate takes predecessor guards without nesting them inside
-    /// this sequence's own slot guard.
-    fn gate_dependencies(&self, core: &WriteCore, sequence: u64) -> Result<bool, LocalDbError> {
-        park_on_predecessor(self.shared.counters.as_deref(), core, sequence)
-    }
-
-    /// Drains the dependent worklist. Each entry re-runs the dependency gate,
-    /// so a dependent whose other predecessors are still unresolved registers
-    /// on them instead of publishing. A run of pops that publish nothing walks
-    /// dependency edges; one longer than the stall bound is an invariant
-    /// violation and fail-stops, as in the default pass. Partition charges of
-    /// the published dependents accumulate into `charges` for the caller's
-    /// single `release_publication`.
-    fn drain_work(
+    /// Wait for a caller-owned generation and apply its batch on this thread.
+    /// `source` is the caller's mutation list of the batch at `version`, in
+    /// member order, or empty; the caller's own apply indexes its keys.
+    pub(super) fn wait_owning_caller(
         &self,
         core: &WriteCore,
-        work: &mut SmallVec<[u64; 16]>,
-        charges: &mut [(usize, usize)],
-    ) -> Result<(), LocalDbError> {
-        let bound = publication_stall_bound(core);
-        let mut pops = 0usize;
-        let mut published = 0usize;
-        let mut since_publish = 0usize;
-        let mut stalled_high = 0usize;
-        while let Some(sequence) = work.pop() {
-            // A pop publishes nothing when the durable generation is still
-            // parked on another predecessor: each time an earlier same-key
-            // predecessor resolves, the generation is pushed again and the gate
-            // parks it on the next unresolved one. One generation can be popped
-            // at most once per member key before it publishes, so a stall that
-            // never publishes is bounded by the dependency edges in the window.
-            // A pass over a stream of admitted generations may publish without
-            // limit, which is why the guard counts pops since the last
-            // publication, not pops in total.
-            if since_publish >= bound {
-                return Err(LocalDbError::new(format!(
-                    "publication dependency work exceeded the admitted window: \
-                     pops={pops} published={published} since_publish={since_publish} \
-                     bound={bound} capacity={}",
-                    core.sequencer.capacity()
-                )));
+        version: BatchVersion,
+        source: &[Mutation],
+        deadline: Instant,
+        spin: std::time::Duration,
+        counters: Option<&LiveNvmeCounters>,
+    ) -> Result<BatchVersion, LocalDbError> {
+        let slot = core.sequencer.slot(version.sequence);
+        if !spin.is_zero() {
+            const CLOCK_STRIDE: u32 = 256;
+            let until = Instant::now() + spin;
+            let mut hit = false;
+            let mut iteration = 0u32;
+            loop {
+                if slot.turn_ready.load(Ordering::Acquire)
+                    || slot.outcome_ready.load(Ordering::Acquire)
+                {
+                    hit = true;
+                    break;
+                }
+                if iteration.is_multiple_of(CLOCK_STRIDE) && Instant::now() >= until {
+                    break;
+                }
+                iteration = iteration.saturating_add(1);
+                std::hint::spin_loop();
             }
-            pops += 1;
-            if self.publish_sequence(core, sequence, work, charges, false)? {
-                published += 1;
-                since_publish = 0;
-            } else {
-                since_publish += 1;
-                stalled_high = stalled_high.max(since_publish);
+            if let Some(counters) = counters {
+                if hit {
+                    counters.record_leased_ack_spin_hit();
+                } else {
+                    counters.record_leased_ack_spin_skip();
+                }
             }
         }
         #[cfg(test)]
-        core.note_publication_pops(pops, published, stalled_high);
-        Ok(())
+        run_handoff_hooks(core, slot);
+        // Declaration order is drop order in reverse: an unwind drops the slot
+        // lock first, then the apply guard (fail-stop), then the handoff count,
+        // which stays until the outcome or the fail-stop.
+        let mut _handoff = None;
+        let mut apply_guard = None;
+        let mut claimed = None;
+        // A wake claims under the guard it returns with. Every pass of the loop
+        // breaks, parks until the deadline or consumes the one handoff.
+        let step = {
+            let mut data = slot.data.lock_parking();
+            // Set by the wait that reached the deadline, so no pass reads the
+            // clock.
+            let mut expired = false;
+            loop {
+                if core.sequencer.generation(version.sequence) != Some(version.sequence) {
+                    break CallerWaitStep::Outcome(Err(LocalDbError::unknown(
+                        version,
+                        "write slot generation changed",
+                    )));
+                }
+                if data.handoff {
+                    data.handoff = false;
+                    data.waiting = false;
+                    _handoff = Some(HarvestGuard(&self.shared.handoff_in_flight));
+                    slot.turn_ready.store(false, Ordering::Relaxed);
+                    // Consume and claim in one hold, so no dispatcher applies
+                    // the batch in between.
+                    if core.sequencer.resolution(version.sequence) != Some(Resolution::Durable) {
+                        continue;
+                    }
+                    match self.claim_payload(core, version.sequence, &mut data, &mut apply_guard) {
+                        Ok(Some(payload)) => {
+                            data.caller_claimed = true;
+                            claimed = Some(payload);
+                            break CallerWaitStep::Apply;
+                        }
+                        Ok(None) => continue,
+                        Err(error) => break CallerWaitStep::Failed(error),
+                    }
+                }
+                if data.outcome.is_some() {
+                    break CallerWaitStep::Outcome(outcome_from_slot(&data, version));
+                }
+                if expired {
+                    data.waiting = false;
+                    break CallerWaitStep::Outcome(Err(LocalDbError::unknown(
+                        version,
+                        "write outcome not resolved before deadline",
+                    )));
+                }
+                #[cfg(test)]
+                {
+                    core.test_hooks.lock().caller_parks += 1;
+                }
+                expired = slot.done.wait_until(&mut data, deadline).timed_out();
+                #[cfg(test)]
+                {
+                    core.test_hooks.lock().caller_wakes += 1;
+                    // The handoff hooks run without the slot lock.
+                    parking_lot::MutexGuard::unlocked(&mut data, || run_handoff_hooks(core, slot));
+                }
+            }
+        };
+        match step {
+            CallerWaitStep::Outcome(outcome) => outcome,
+            CallerWaitStep::Apply => {
+                let (Some((durable, publication)), Some(guard)) =
+                    (claimed.take(), apply_guard.take())
+                else {
+                    return Err(LocalDbError::unknown(version, "claim lost its payload"));
+                };
+                let returns = &mut ChargeToken::new(core);
+                self.apply_claimed(
+                    core,
+                    version.sequence,
+                    (durable, publication),
+                    source,
+                    guard,
+                    returns,
+                )?;
+                Ok(version)
+            }
+            CallerWaitStep::Failed(error) => {
+                let failure = LocalDbError::unknown(version, error);
+                let installed = self.installed_outcome(core, version.sequence);
+                core.begin_failure(&failure);
+                core.finish_failure();
+                installed.unwrap_or(Err(failure))
+            }
+        }
     }
+
+    /// Cleanup for a caller that exits before consuming its handoff.
+    pub(super) fn abandon_window_sequence(&self, core: &WriteCore, sequence: u64) {
+        let slot = core.sequencer.slot(sequence);
+        // Same drop order as `wait_owning_caller`.
+        let mut _handoff = None;
+        let mut apply_guard = None;
+        let claimed = {
+            let mut data = slot.data.lock();
+            if core.sequencer.generation(sequence) != Some(sequence) {
+                return;
+            }
+            let resolution = core.sequencer.resolution(sequence);
+            if resolution == Some(Resolution::Inserting) && (data.caller_claimed || data.waiting) {
+                drop(data);
+                let error = LocalDbError::unknown(
+                    BatchVersion {
+                        epoch: core.epoch,
+                        sequence,
+                    },
+                    "caller dropped while its slot was inserting",
+                );
+                core.begin_failure(&error);
+                core.finish_failure();
+                return;
+            }
+            if data.handoff {
+                data.handoff = false;
+                data.waiting = false;
+                _handoff = Some(HarvestGuard(&self.shared.handoff_in_flight));
+                slot.turn_ready.store(false, Ordering::Relaxed);
+                if resolution == Some(Resolution::Durable) {
+                    let claimed = self.claim_payload(core, sequence, &mut data, &mut apply_guard);
+                    data.caller_claimed |= matches!(claimed, Ok(Some(_)));
+                    claimed
+                } else {
+                    Ok(None)
+                }
+            } else {
+                data.waiting = false;
+                Ok(None)
+            }
+        };
+        match (claimed, apply_guard) {
+            (Ok(Some((durable, publication))), Some(guard)) => {
+                let returns = &mut ChargeToken::new(core);
+                let _ =
+                    self.apply_claimed(core, sequence, (durable, publication), &[], guard, returns);
+            }
+            (Err(error), _) => {
+                let failure = LocalDbError::unknown(
+                    BatchVersion {
+                        epoch: core.epoch,
+                        sequence,
+                    },
+                    error,
+                );
+                core.begin_failure(&failure);
+                core.finish_failure();
+            }
+            _ => {}
+        }
+    }
+
     /// Moves the recovered state into a dedicated thread. Runs once, before
     /// open returns; a spawn failure fails the open instead of leaving writes
     /// without a publisher.
@@ -1099,7 +1453,7 @@ impl PublisherHandle {
         };
         let join = thread::Builder::new()
             .name("value-wal-publisher".to_owned())
-            .spawn(move || actor.run(pending.inbox))
+            .spawn(move || actor.run(pending.inbox, pending.state))
             .map_err(LocalDbError::component)?;
         *self
             .running
@@ -1219,7 +1573,7 @@ impl Drop for PublisherHandle {
 }
 
 struct Published {
-    batch: CompleteBatch,
+    batch: Arc<CompleteBatch>,
     address: PhysicalValueAddress,
 }
 
@@ -1234,26 +1588,21 @@ impl PublisherActor {
     /// The service loop. Every wait is a bounded spin followed by the blocking
     /// receive of the control channel (a coalescing wake), so it is bounded by
     /// the configured timeout and exits on the shutdown flag.
-    fn run(self, control: mpsc::Receiver<ControlMsg>) {
+    fn run(self, control: mpsc::Receiver<ControlMsg>, mut state: PublisherState) {
         // Every way out of this function, panic included, confirms the exit.
         let _exit = ExitGuard(Arc::clone(&self.shared));
         loop {
             if self.shared.shut.load(Ordering::Acquire) {
                 // A stop that reached the flag: drain what is left, then exit.
-                let mut state = self.shared.state.lock();
                 self.drain_and_stop(None, &mut state);
                 break;
             }
             let mut drained: SmallVec<[ControlMsg; 8]> = SmallVec::new();
             match self.wait_control(&control) {
                 ControlWait::Message(message) => drained.push(message),
-                // The shutdown flag is checked again at the loop top, which
-                // runs the drain-and-stop path.
-                ControlWait::Shutdown => continue,
                 // Every control sender dropped: the owner is gone.
                 ControlWait::Closed => break,
             }
-            let mut state = self.shared.state.lock();
             #[cfg(test)]
             self.test_pause();
             while drained.len() < CONTROL_CAPACITY {
@@ -1265,7 +1614,9 @@ impl PublisherActor {
             let mut stop = None;
             let mut failed = None;
             let mut capture_replies = Vec::new();
-            for message in drained {
+            // `drain` leaves the inline array where it is; iterating by value
+            // would move all of it.
+            for message in drained.drain(..) {
                 match message {
                     ControlMsg::Wake => {}
                     ControlMsg::Capture { reply } => {
@@ -1316,15 +1667,7 @@ impl PublisherActor {
                     }
                     #[cfg(test)]
                     ControlMsg::Inspect { apply, reply } => {
-                        // Swap the live retry window into `state.recent` so the
-                        // inspection closure sees and may edit it, then swap
-                        // it back. The shared lock serialises harvester pushes,
-                        // and no path takes the state lock under the window
-                        // lock, so there is no cycle.
-                        let mut window = self.shared.recent.lock();
-                        std::mem::swap(&mut state.recent, &mut *window);
                         apply(&mut state);
-                        std::mem::swap(&mut state.recent, &mut *window);
                         let _ = reply.send(());
                     }
                 }
@@ -1356,11 +1699,8 @@ impl PublisherActor {
                     self.shared.published_seq.load(Ordering::SeqCst),
                     Ordering::SeqCst,
                 );
-                let TrackerOutcome {
-                    result,
-                    credits,
-                    partitions,
-                } = tracker_pass(&self.shared, &core, &mut state);
+                let TrackerOutcome { result, credits } =
+                    tracker_pass(&self.shared, &core, &mut state);
                 // The end-of-pass order: the durable cut, the applied cut,
                 // then the floor. Release: a caller that observes the floor
                 // with `Acquire` returns without any lock, so the state writes
@@ -1375,15 +1715,9 @@ impl PublisherActor {
                     });
                     self.shared.floor.advance(from, state.published_next);
                 }
-                // Slot credits and partition charges leave the admission budget
-                // after the pass body; a release error fail-stops.
+                // Slot credits leave the admission budget after the pass body;
+                // a release error fail-stops.
                 if let Err(error) = core.admission.return_slots(credits) {
-                    core.begin_failure(&error);
-                    core.finish_failure();
-                }
-                if partitions.iter().any(|&(batches, _)| batches > 0)
-                    && let Err(error) = core.admission.release_publication(0, &partitions)
-                {
                     core.begin_failure(&error);
                     core.finish_failure();
                 }
@@ -1392,16 +1726,12 @@ impl PublisherActor {
                     core.finish_failure();
                 }
                 // Evidence: tracker lag (the sequencer window above the
-                // cursor) and the retry window's resident bytes.
+                // cursor).
                 if let Some(counters) = &self.shared.counters {
                     counters.record_tracker_lag(
                         core.sequencer.next().saturating_sub(state.published_next),
                     );
                 }
-                self.shared.resident_bytes.store(
-                    self.shared.recent.lock().resident_bytes(),
-                    Ordering::Relaxed,
-                );
             }
             // The Capture replies deferred in the drain loop are answered here,
             // after this turn's tracker pass, so a checkpoint records the cut
@@ -1409,55 +1739,19 @@ impl PublisherActor {
             for reply in capture_replies {
                 let _ = reply.send(capture(&state));
             }
-            drop(state);
         }
         // The owner is gone or stopped: nothing else can be published.
         self.shared.floor.fail();
     }
 
-    /// Waits for one control message: a bounded spin, then the blocking
-    /// receive exactly as before. The spin skips the park-to-wake latency (see
-    /// [`PUBLICATION_ACTOR_SPIN_BUDGET`]) and consumes nothing but a message,
-    /// so it is cancellation safe.
-    fn wait_control(&self, control: &mpsc::Receiver<ControlMsg>) -> ControlWait {
-        let started = Instant::now();
-        let mut spins = 0u32;
-        loop {
-            match control.try_recv() {
-                Ok(message) => {
-                    if let Some(counters) = &self.shared.counters {
-                        counters.record_actor_spin_hit();
-                    }
-                    return ControlWait::Message(message);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => return ControlWait::Closed,
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-            // The owner sets this before it wakes the actor, so a stop never
-            // waits out the budget.
-            if self.shared.shut.load(Ordering::Acquire) {
-                return ControlWait::Shutdown;
-            }
-            if spins == PUBLICATION_ACTOR_SPIN_CHUNK {
-                if started.elapsed() >= PUBLICATION_ACTOR_SPIN_BUDGET {
-                    return self.block_control(control);
-                }
-                spins = 0;
-            }
-            spins += 1;
-            std::hint::spin_loop();
-        }
-    }
-
-    /// The pre-spin behaviour: a timed linger park first, then a blocking park.
-    /// After a pass that left the backlog empty the tracker parks with the
+    /// Waits for one control message: a timed linger park first, then a
+    /// blocking park. After a pass that left the backlog empty the tracker parks with the
     /// linger timeout rather than blocking immediately, so a lone write on an
     /// idle database is crossed within about the window with no waiter
     /// registered. Only a linger window with no new publication commits to the
     /// indefinite park, which the harvester's CAS then wakes exactly once. Zero
-    /// linger keeps the single blocking receive. Counted as a park fallback
-    /// because the spin found nothing.
-    fn block_control(&self, control: &mpsc::Receiver<ControlMsg>) -> ControlWait {
+    /// linger keeps the single blocking receive, which is counted as a park.
+    fn wait_control(&self, control: &mpsc::Receiver<ControlMsg>) -> ControlWait {
         // A timed park bounds floor/cut/checkpoint staleness without a
         // per-write wake. The park-state stores and loads below and the
         // harvester's published_seq-increment/CAS form a Dekker pair under one
@@ -1515,8 +1809,7 @@ impl PublisherActor {
         }
     }
 
-    /// Test rendezvous, taken after the wake and under the publication lock,
-    /// before anything is consumed. The hook is one-shot, so the actor runs
+    /// Test rendezvous, taken after the wake, before anything is consumed. The hook is one-shot, so the actor runs
     /// free afterwards.
     #[cfg(test)]
     fn test_pause(&self) {
@@ -1549,15 +1842,29 @@ impl PublisherActor {
         // that outlives the bound is answered by the failed floor below, as
         // any unresolved caller is.
         if let Some(core) = self.core.upgrade() {
-            let deadline = Instant::now() + core.config.timeout;
-            while self.shared.harvesters_in_flight.load(Ordering::Acquire) > 0
-                && Instant::now() < deadline
-            {
+            let deadline = Instant::now() + core.stop_timeout();
+            let expired = loop {
+                // Harvesters first: a harvester raises the handoff count
+                // before it releases its own, so this order never sees both
+                // zero while a handoff is owed.
+                if self.shared.harvesters_in_flight.load(Ordering::Acquire) == 0
+                    && self.shared.handoff_in_flight.load(Ordering::Acquire) == 0
+                {
+                    break false;
+                }
+                if Instant::now() >= deadline {
+                    break true;
+                }
                 thread::park_timeout(Duration::from_micros(100));
+            };
+            if expired {
+                let error = LocalDbError::new("publication quiescence stop bound expired");
+                core.begin_failure(&error);
+                core.finish_failure();
             }
             let mut credits = 0usize;
             // Best-effort: the floor below releases any leftover waiter.
-            let _ = advance_cursor(&core, state, &mut credits, &self.shared.cursor_backlog);
+            let _ = advance_cursor(&core, state, &mut credits, &self.shared.crossed);
             let _ = core.admission.return_slots(credits);
         }
         if self.shared.fail_requested.swap(false, Ordering::AcqRel) {
@@ -1693,10 +2000,10 @@ fn apply_crossed_extent(
 }
 
 /// The off-path tracker's pass over the resolved prefix (parallel
-/// publication), under the publication lock. Scans from `published_next`,
+/// publication). Scans from `published_next`,
 /// bounded by the sequencer capacity: a `Published` sequence is crossed under
-/// its slot guard — the harvester installed its outcome, claimed its
-/// dependents and wrote `pending` before the Release CAS, and the guard
+/// its slot guard — the harvester installed its outcome and wrote `pending`
+/// before the Release CAS, and the guard
 /// hand-off orders the crossing after all of it — then the generation is
 /// finalized with `complete_resolve`, whose returned credits go to `credits`
 /// for the caller's `return_slots`. The scan stops at the first unresolved
@@ -1714,7 +2021,7 @@ fn advance_cursor(
     core: &WriteCore,
     state: &mut PublisherState,
     credits: &mut usize,
-    backlog: &AtomicUsize,
+    crossed: &AtomicU64,
 ) -> Result<(), LocalDbError> {
     for _ in 0..core.sequencer.capacity() {
         // Fail-stop freeze: once a failure has begun the tracker stops
@@ -1743,9 +2050,8 @@ fn advance_cursor(
                 state.upper = Some(state.upper.map_or(last, |upper| upper.max(last)));
                 apply_crossed_extent(state, sequence, last, pending)?;
                 *credits += core.sequencer.complete_resolve(sequence);
-                // The crossing retired this published generation: one fewer
-                // backlog entry.
-                backlog.fetch_sub(1, Ordering::AcqRel);
+                // Relaxed: advisory, see `PublisherShared::crossed`.
+                crossed.fetch_add(1, Ordering::Relaxed);
             }
             _ => break,
         }
@@ -1753,43 +2059,41 @@ fn advance_cursor(
     Ok(())
 }
 
-/// What one tracker pass owes its caller: the pass result, the slot credits
-/// (`return_slots`) and the accumulated partition charges
-/// (`release_publication`).
+/// What one tracker pass owes its caller: the pass result and the slot
+/// credits (`return_slots`).
 struct TrackerOutcome {
     result: Result<(), LocalDbError>,
     credits: usize,
-    partitions: SmallVec<[(usize, usize); 4]>,
 }
 
-/// One off-path tracker pass, under the publication lock: advance the cursor
-/// over the resolved prefix, honor the `DropCells` barrier (release + re-run
-/// of the deferred suffix, re-arm of the range's own sequence), and run
-/// released dependents through the harvester worklist. Bounded: at most three
-/// barrier passes, each bounded by the sequencer capacity.
+/// One off-path tracker pass: advance the cursor
+/// over the resolved prefix and honor the `DropCells` barrier (release and
+/// publish the deferred suffix, re-arm of the range's own sequence). Bounded:
+/// at most three barrier passes, each bounded by the sequencer capacity.
 fn tracker_pass(
     shared: &PublisherShared,
     core: &WriteCore,
     state: &mut PublisherState,
 ) -> TrackerOutcome {
-    let mut partitions: SmallVec<[(usize, usize); 4]> = SmallVec::new();
-    partitions.resize(core.partition_indexes.len(), (0, 0));
     let mut credits = 0usize;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut work: SmallVec<[u64; 16]> = SmallVec::new();
         for _pass in 0..3 {
-            advance_cursor(core, state, &mut credits, &shared.cursor_backlog)?;
+            advance_cursor(core, state, &mut credits, &shared.crossed)?;
             // Publishing the range does not cross it: the cursor must advance
-            // past the range on one more pass to release the deferred suffix,
-            // and the worklist can be empty when the range has no dependents.
+            // past the range on one more pass to release the deferred suffix.
             // Force that pass so a suffix cannot strand behind the armed range
             // with no wake source left.
-            let mut range_published = false;
             match shared.range.sequence() {
-                // The range published: release it and requeue its suffix.
+                // The range published: release it and publish its suffix.
                 Some(range) if state.published_next > range => {
-                    if let Some(deferred) = shared.range.release() {
-                        work.extend(deferred);
+                    let deferred = shared.range.release().unwrap_or_default();
+                    if deferred.is_empty() {
+                        break;
+                    }
+                    let mut returns = ChargeToken::new(core);
+                    for sequence in deferred {
+                        core.publisher
+                            .publish_sequence(core, sequence, false, &mut returns)?;
                     }
                 }
                 // The lower prefix became contiguous with the range
@@ -1798,31 +2102,17 @@ fn tracker_pass(
                     if state.published_next == range
                         && core.sequencer.resolution(range) == Some(Resolution::Durable) =>
                 {
-                    core.publisher.publish_sequence(
-                        core,
-                        range,
-                        &mut work,
-                        &mut partitions,
-                        true,
-                    )?;
-                    range_published = true;
+                    let returns = &mut ChargeToken::new(core);
+                    core.publisher
+                        .publish_sequence(core, range, true, returns)?;
                 }
-                _ => {}
+                _ => break,
             }
-            if work.is_empty() && !range_published {
-                break;
-            }
-            core.publisher
-                .drain_work(core, &mut work, &mut partitions)?;
         }
         Ok(())
     }))
     .unwrap_or_else(|_| Err(LocalDbError::new("native publication callback panicked")));
-    TrackerOutcome {
-        result,
-        credits,
-        partitions,
-    }
+    TrackerOutcome { result, credits }
 }
 
 /// The read-cache warm for one published batch: the DropCells eviction, or the
@@ -1831,10 +2121,15 @@ fn tracker_pass(
 /// authoritative.
 fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError> {
     let Published { batch, address, .. } = entry;
+    #[cfg(test)]
+    if core.test_hooks.lock().fail_warm_published == Some(batch.version().sequence) {
+        return Err(LocalDbError::new("injected cache warm failure"));
+    }
     if core.config.read_cache_bytes != 0 {
         if let Some((keyspace, _, _)) = batch.drop_cells() {
             core.read_cache.evict_dropped(keyspace, batch.version());
         } else if !batch.is_relocated() {
+            let mut fills = SmallVec::<[_; 1]>::with_capacity(batch.mutations().len());
             for (operation, mutation) in batch.mutations().iter().enumerate() {
                 let Mutation::Put {
                     keyspace, value, ..
@@ -1850,11 +2145,12 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
                     batch: batch.version(),
                     operation_index: descriptor.operation_index,
                 };
-                let prepared = core
-                    .read_cache
-                    .prepare_post_publish(identity, keyspace.0, value);
-                core.read_cache.insert_prepared(prepared);
+                fills.push(
+                    core.read_cache
+                        .prepare_post_publish(identity, keyspace.0, value),
+                );
             }
+            core.read_cache.insert_batch(fills);
         }
     }
     #[cfg(test)]
@@ -1866,7 +2162,7 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
 
 impl WriteCore {
     /// Publishes one harvested frame on the calling owner worker.
-    pub(super) fn on_durable(&self, owner: u32, receipts: Vec<(u64, DurableBatch)>) -> Offered {
+    pub(super) fn on_durable(&self, owner: u32, receipts: Harvested) -> Offered {
         #[cfg(test)]
         {
             // One-shot pause on the worker before the hand-off: a dropped

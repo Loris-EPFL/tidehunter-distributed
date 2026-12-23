@@ -31,7 +31,6 @@ fn repoint(source: VersionPosition, sequence: u64, offset: u64) -> VersionPositi
 use crate::cell::CellId;
 use crate::context::{ReadType, WalEntryKind};
 use crate::distributed::codec::RecordKind;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
@@ -53,7 +52,7 @@ const SHARDED_KEYS: u8 = 40;
 /// key plus the 48-byte position). A 1600-byte threshold is above ten entries
 /// (1544) and below twenty (2064), so the 40 keys split by median into four
 /// shards of ten keys each, and a touched shard stays one blob.
-const SHARD_THRESHOLD: usize = 1600;
+const SHARD_THRESHOLD: usize = 1500;
 /// Stride between consecutive key leading bytes. Leaving three unused byte
 /// values between adjacent keys creates deterministic in-shard absent keys and
 /// between-shard gap keys.
@@ -107,7 +106,6 @@ fn cell_levels(
 
 struct ShardedFixture {
     table: HybridTable,
-    cuts: CutSources,
     ks: KeySpace,
     cell: CellId,
     shards: Vec<(Vec<u8>, IndexShard)>,
@@ -121,7 +119,7 @@ impl ShardedFixture {
     /// no L0 blob.
     fn new(name: &str, l0_max_entries: usize) -> Self {
         let dir = tempdir::TempDir::new(name).expect("scratch directory");
-        let cuts = CutSources::new(1, DurabilityTier::Native);
+        let cuts = CutSources::new(1);
         let config = HybridIndexConfig {
             snapshot_unload_threshold: 0,
             frag_size: 4096,
@@ -134,7 +132,7 @@ impl ShardedFixture {
             dir.path(),
             sharded_shape(),
             &config,
-            cuts.clone(),
+            cuts,
             Metrics::new(),
             &[0],
         )
@@ -159,8 +157,7 @@ impl ShardedFixture {
         }
         let head = version(u64::from(SHARDED_KEYS) + 1);
         table.advance_applied(head);
-        cuts.set_durable(head);
-        let stored = rebuild_control_region(&table, true, Some(head), &[])
+        let stored = rebuild_control_region(&table, true, Some(head), &[], &[], |_| Ok(true))
             .expect("promote and unload sharded cell");
         assert!(stored.stored, "initial promotion must store a region");
 
@@ -184,7 +181,6 @@ impl ShardedFixture {
         let shards: Vec<(Vec<u8>, IndexShard)> = shard_map.into_iter().collect();
         Self {
             table,
-            cuts,
             ks,
             cell,
             shards,
@@ -331,7 +327,6 @@ fn sharded_cell_relocation_caches_shards_for_unsorted_updates_and_skips_l0_and_o
         )
         .expect("publish L0 overwrite");
     fixture.table.advance_applied(version(overwrite_seq + 1));
-    fixture.cuts.set_durable(version(overwrite_seq + 1));
 
     let old_s1_a = fixture.expected_position(s1_a);
     let old_s1_b = fixture.expected_position(s1_b);
@@ -422,8 +417,8 @@ fn sharded_cell_unmatched_expectations_keep_narrow_loads() {
     let published = fixture.table.current();
     let targets = [(0u32, 1u64, 20_000u64)];
 
-    // (a) Stale expectation in shard 1: loads shard 1 once and keeps the
-    // cell clean (`Loaded`).
+    // (a) Stale expectation in shard 1: loads shard 1 once and leaves the
+    // cell unloaded.
     let s1_min = fixture.shard_min_seed(1);
     let s1_actual = fixture.expected_position(s1_min);
     let stale_expected = position(u64::from(s1_min), 500);
@@ -451,8 +446,8 @@ fn sharded_cell_unmatched_expectations_keep_narrow_loads() {
         &fixture.cell,
     );
     assert_eq!(
-        state, "Loaded",
-        "unchanged relocation_apply must not dirty the cell, got {state}"
+        state, "Unloaded",
+        "unchanged relocation_apply must not dirty or load the cell, got {state}"
     );
 
     // (b) Key in the gap between shard 0's max_key and shard 1's min_key:

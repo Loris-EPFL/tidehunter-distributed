@@ -1,16 +1,11 @@
 use super::*;
 
 const DB: [u8; 16] = [7; 16];
-/// Owner fragment size of the tracker tests. With two owners the default byte
-/// trigger is `2 * FRAGMENT` = 64 MiB.
-const FRAGMENT: u64 = 32 << 20;
 
-fn record(live: Option<EpochCut>, truncations: Vec<EpochCut>) -> CutRecord {
+fn record(truncations: Vec<EpochCut>) -> CutRecord {
     CutRecord {
         format: FORMAT,
         database: DB,
-        live,
-        owners: Vec::new(),
         truncations,
     }
 }
@@ -19,12 +14,16 @@ fn version(epoch: u64, sequence: u64) -> BatchVersion {
     BatchVersion { epoch, sequence }
 }
 
-/// Replay of epoch 2 with sequences 0..=7 except the lost 5.
 fn replay(plan: &mut RecoveryPlan) -> Vec<u64> {
     [0, 1, 2, 3, 4, 6, 7]
         .into_iter()
         .filter(|&sequence| plan.keep(version(2, sequence)))
         .collect()
+}
+
+fn write_yaml(path: &Path, value: &serde_yaml::Value) {
+    let bytes = encode_metadata(value).unwrap();
+    install_metadata(path, RECORD, &bytes).unwrap();
 }
 
 /// Only a missing record means "no record". A directory in its place (EISDIR on
@@ -42,13 +41,54 @@ fn unreadable_record_fails_instead_of_reading_as_absent() {
 }
 
 #[test]
+fn format_2_and_unknown_formats_are_refused_by_the_format_probe() {
+    let directory = tempdir::TempDir::new("durable-cut-formats").unwrap();
+    let mut old = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+    old.as_mapping_mut()
+        .unwrap()
+        .insert("format".into(), 2.into());
+    old.as_mapping_mut()
+        .unwrap()
+        .insert("live".into(), serde_yaml::Value::Null);
+    write_yaml(directory.path(), &old);
+    let error = CutRecord::load(directory.path(), DB, 5).unwrap_err();
+    assert!(
+        error.message().contains("has format 2")
+            && error.message().contains("b3dbcdaf")
+            && error.message().contains("Load the database again"),
+        "{error}"
+    );
+    let mut future = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+    future
+        .as_mapping_mut()
+        .unwrap()
+        .insert("format".into(), 99.into());
+    write_yaml(directory.path(), &future);
+    let error = CutRecord::load(directory.path(), DB, 5).unwrap_err();
+    assert!(
+        error.message().contains("has unsupported format 99")
+            && error.message().contains("requires format 3"),
+        "{error}"
+    );
+    for bad in [serde_yaml::Value::Mapping(serde_yaml::Mapping::new()), {
+        let mut value = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+        value
+            .as_mapping_mut()
+            .unwrap()
+            .insert("format".into(), "3".into());
+        value
+    }] {
+        write_yaml(directory.path(), &bad);
+        let error = CutRecord::load(directory.path(), DB, 5).unwrap_err();
+        assert!(error.message().contains("invalid format field"), "{error}");
+    }
+}
+
+#[test]
 fn record_round_trips_and_rejects_foreign_or_future_state() {
     let directory = tempdir::TempDir::new("durable-cut-record").unwrap();
     assert_eq!(CutRecord::load(directory.path(), DB, 5).unwrap(), None);
-    let stored = record(
-        Some(EpochCut { epoch: 4, next: 9 }),
-        vec![EpochCut { epoch: 2, next: 3 }],
-    );
+    let stored = record(vec![EpochCut { epoch: 2, next: 3 }]);
     stored.persist(directory.path()).unwrap();
     assert_eq!(
         CutRecord::load(directory.path(), DB, 5).unwrap(),
@@ -56,592 +96,391 @@ fn record_round_trips_and_rejects_foreign_or_future_state() {
     );
     assert!(CutRecord::load(directory.path(), [8; 16], 5).is_err());
     // A record naming an epoch the authority never reserved is rejected.
-    assert!(CutRecord::load(directory.path(), DB, 4).is_err());
-    record(
-        None,
-        vec![
-            EpochCut { epoch: 3, next: 0 },
-            EpochCut { epoch: 2, next: 0 },
-        ],
-    )
-    .persist(directory.path())
-    .unwrap();
-    assert!(CutRecord::load(directory.path(), DB, 5).is_err());
-    record(
-        Some(EpochCut { epoch: 2, next: 0 }),
-        vec![EpochCut { epoch: 2, next: 0 }],
-    )
+    assert!(CutRecord::load(directory.path(), DB, 2).is_err());
+    record(vec![
+        EpochCut { epoch: 3, next: 0 },
+        EpochCut { epoch: 2, next: 0 },
+    ])
     .persist(directory.path())
     .unwrap();
     assert!(CutRecord::load(directory.path(), DB, 5).is_err());
 }
 
 #[test]
-fn extend_stops_at_the_first_missing_version() {
-    let live = Some(EpochCut { epoch: 2, next: 3 });
-    let mut plan = RecoveryPlan::new(Some(record(live, Vec::new())), DB, None, &[]);
+fn recovery_stops_at_the_first_missing_version() {
+    let mut plan = RecoveryPlan::new(None, DB, version(0, 0));
     assert_eq!(replay(&mut plan), [0, 1, 2, 3, 4]);
-    assert_eq!((plan.discarded, plan.extended), (2, 2));
-    let (record, cut) = plan.finish(3, false, &[]);
-    assert_eq!(cut, Some(RecoveredCut { epoch: 2, next: 5 }));
-    let record = record.unwrap();
+    assert_eq!(plan.discarded, 2);
+    let result = plan.finish(3, &[2]);
+    assert_eq!(
+        result.recovered,
+        [RecoveredCut {
+            epoch: 2,
+            recovered_end: 5,
+            last_persisted_cut: None,
+            recovered_below_last: false,
+            reason: RecoveryReason::Gap,
+        }]
+    );
+    let record = result.record;
     assert_eq!(record.truncations, [EpochCut { epoch: 2, next: 5 }]);
-    assert_eq!(record.live, None);
+    assert_eq!(
+        result.recovered_state_cut,
+        BatchVersion {
+            epoch: 2,
+            sequence: 5
+        }
+    );
 }
 
 #[test]
-fn extend_from_nothing_requires_sequence_zero() {
-    let live = Some(EpochCut { epoch: 2, next: 0 });
-    let mut plan = RecoveryPlan::new(Some(record(live, Vec::new())), DB, None, &[]);
-    // Sequence 0 was aborted: nothing of the epoch survives.
+fn recovery_from_nothing_requires_sequence_zero() {
+    let mut plan = RecoveryPlan::new(None, DB, version(0, 0));
     assert!(!plan.keep(version(2, 1)));
     assert!(!plan.keep(version(2, 2)));
-    assert_eq!(
-        plan.finish(3, true, &[]).1,
-        Some(RecoveredCut { epoch: 2, next: 0 })
-    );
+    let result = plan.finish(3, &[2]);
+    assert_eq!(result.recovered[0].recovered_end, 0);
+    assert_eq!(result.record.truncations, [EpochCut { epoch: 2, next: 0 }]);
 }
 
 #[test]
-fn checkpoint_raises_the_start_of_the_run() {
-    let live = Some(EpochCut { epoch: 2, next: 1 });
-    let mut plan = RecoveryPlan::new(Some(record(live, Vec::new())), DB, Some(version(2, 4)), &[]);
-    // The checkpoint covered 0..=4; replay resumes after it and stops at the
-    // missing 5 (no continuity evidence).
+fn the_region_cut_sets_the_first_epoch_start() {
+    let mut plan = RecoveryPlan::new(None, DB, version(2, 4));
+    // Below the loaded cut the replay source drops the batch; the epoch check
+    // starts at the cut sequence.
+    assert!(plan.keep(version(1, 9)));
+    assert!(plan.keep(version(2, 3)));
+    assert!(plan.keep(version(2, 4)));
     assert!(!plan.keep(version(2, 6)));
-    assert_eq!(
-        plan.finish(3, true, &[]).1,
-        Some(RecoveredCut { epoch: 2, next: 5 })
-    );
-    // A checkpoint of an older epoch does not raise the bound.
-    let plan = RecoveryPlan::new(Some(record(live, Vec::new())), DB, Some(version(1, 9)), &[]);
-    assert_eq!(
-        plan.finish(3, true, &[]).1,
-        Some(RecoveredCut { epoch: 2, next: 1 })
-    );
+    let result = plan.finish(3, &[]);
+    assert_eq!(result.recovered[0].recovered_end, 5);
+    assert_eq!(result.record.truncations, [EpochCut { epoch: 2, next: 5 }]);
 }
 
 #[test]
 fn recorded_truncations_are_always_honoured() {
     let truncations = vec![EpochCut { epoch: 2, next: 3 }];
-    let mut plan = RecoveryPlan::new(Some(record(None, truncations.clone())), DB, None, &[]);
+    let mut plan = RecoveryPlan::new(Some(record(truncations.clone())), DB, version(0, 0));
     assert_eq!(replay(&mut plan), [0, 1, 2]);
-    // Untracked epochs are unbounded.
-    assert!(plan.keep(version(3, 40)));
-    let (record, cut) = plan.finish(4, false, &[]);
-    assert_eq!(cut, None);
-    assert_eq!(record.unwrap().truncations, truncations);
+    let result = plan.finish(4, &[2]);
+    // The entry is unchanged at the observed end; the record is still
+    // returned for trim, but open must not rewrite it.
+    assert!(!result.changed);
+    assert_eq!(result.record.truncations, truncations);
+    assert_eq!(result.recovered[0].recovered_end, 3);
+    assert_eq!(result.recovered[0].reason, RecoveryReason::None);
 }
 
 #[test]
-fn no_record_and_no_tracking_writes_nothing() {
-    let mut plan = RecoveryPlan::new(None, DB, None, &[]);
-    assert_eq!(replay(&mut plan), [0, 1, 2, 3, 4, 6, 7]);
-    assert_eq!(plan.finish(3, false, &[]), (None, None));
-    let plan = RecoveryPlan::new(None, DB, None, &[]);
-    let (record, cut) = plan.finish(3, true, &[]);
-    assert_eq!(cut, None);
+fn finish_writes_every_served_retained_epoch_at_its_start() {
+    let plan = RecoveryPlan::new(None, DB, version(0, 0));
+    let result = plan.finish(3, &[1, 2]);
     assert_eq!(
-        record,
-        Some(self::record(
-            Some(EpochCut { epoch: 3, next: 0 }),
-            Vec::new()
-        ))
-    );
-}
-
-const INCARNATION: [u8; 16] = [1; 16];
-const OTHER_INCARNATION: [u8; 16] = [2; 16];
-
-fn mark(partition: u32, synced_next: u64) -> OwnerMark {
-    OwnerMark {
-        partition,
-        incarnation: INCARNATION,
-        synced_next,
-    }
-}
-
-fn fence(partition: u32, incarnation: [u8; 16], recovery_clean: bool) -> OwnerFence {
-    OwnerFence {
-        partition,
-        incarnation,
-        recovery_clean,
-    }
-}
-
-/// Epoch 2, persisted cut 3, owner 0 synced through 3, owner 1 through `synced`.
-fn continuity_plan(owner1_synced: u64, fenced: &[OwnerFence]) -> RecoveryPlan {
-    let mut stored = record(Some(EpochCut { epoch: 2, next: 3 }), Vec::new());
-    stored.owners = vec![mark(0, 4), mark(1, owner1_synced)];
-    RecoveryPlan::new(Some(stored), DB, None, fenced)
-}
-
-/// Coordinator-only crash: every owner process kept running, so the missing 5
-/// was never written and the acknowledged 6 and 7 survive.
-#[test]
-fn continuous_owners_skip_a_never_written_version() {
-    let fenced = [fence(0, INCARNATION, true), fence(1, INCARNATION, true)];
-    let mut plan = continuity_plan(1, &fenced);
-    assert_eq!(plan.continuity_bound, Some(u64::MAX));
-    assert_eq!(replay(&mut plan), [0, 1, 2, 3, 4, 6, 7]);
-    assert_eq!((plan.discarded, plan.extended, plan.skipped), (0, 4, 1));
-    assert_eq!(
-        plan.finish(3, true, &fenced).1,
-        Some(RecoveredCut { epoch: 2, next: 8 })
-    );
-}
-
-/// A restarted owner (new incarnation) or one whose recovery found a hole or
-/// that saw a persistence failure bounds the skip at its recorded synced end:
-/// below it nothing was lost, at or above it the run stops.
-#[test]
-fn a_discontinuous_owner_bounds_the_skip_at_its_recorded_sync() {
-    for discontinuity in [
-        fence(1, OTHER_INCARNATION, true),
-        fence(1, INCARNATION, false),
-        fence(1, OTHER_INCARNATION, false),
-    ] {
-        let fenced = [fence(0, INCARNATION, true), discontinuity];
-        for (synced, kept) in [(6, &[0, 1, 2, 3, 4, 6, 7][..]), (5, &[0, 1, 2, 3, 4])] {
-            let mut plan = continuity_plan(synced, &fenced);
-            assert_eq!(plan.continuity_bound, Some(synced));
-            assert_eq!(replay(&mut plan), kept, "{discontinuity:?} synced={synced}");
-        }
-    }
-}
-
-/// B24: the skip over the missing 5 keeps the acknowledged 6 iff the recorded
-/// synced end (exclusive) of the discontinuous owner is at or above 6, i.e. the
-/// gap `[5, 6)` lies below it. The table asserts limit - 2, limit - 1, limit and
-/// limit + 1 around 6 for every discontinuity kind (the existing test above
-/// covers 5 and 6 for one value of the bound only through its own loop).
-///
-/// Negative control (mutation run of production code): `version.sequence <=
-/// open.bound` -> `<` in `RecoveryPlan::keep`.
-#[test]
-fn the_skip_bound_is_inclusive_at_the_sequence_after_the_gap() {
-    for discontinuity in [
-        fence(1, OTHER_INCARNATION, true),
-        fence(1, INCARNATION, false),
-    ] {
-        let fenced = [fence(0, INCARNATION, true), discontinuity];
-        for (synced, keeps_six) in [(4, false), (5, false), (6, true), (7, true)] {
-            let mut plan = continuity_plan(synced, &fenced);
-            assert_eq!(plan.continuity_bound, Some(synced));
-            let kept = replay(&mut plan);
-            let expected: &[u64] = if keeps_six {
-                &[0, 1, 2, 3, 4, 6, 7]
-            } else {
-                &[0, 1, 2, 3, 4]
-            };
-            assert_eq!(kept, expected, "{discontinuity:?} synced={synced}");
-        }
-    }
-}
-
-/// Without evidence for an owner the bound is 0: Extend stops at the first gap.
-#[test]
-fn missing_continuity_evidence_stops_at_the_first_gap() {
-    let unmarked = [
-        fence(0, INCARNATION, true),
-        fence(1, INCARNATION, true),
-        fence(2, INCARNATION, true),
-    ];
-    let mut plan = continuity_plan(9, &unmarked);
-    assert_eq!(plan.continuity_bound, Some(0));
-    assert_eq!(replay(&mut plan), [0, 1, 2, 3, 4]);
-    let mut plan = RecoveryPlan::new(
-        Some(record(Some(EpochCut { epoch: 2, next: 3 }), Vec::new())),
-        DB,
-        None,
-        &unmarked,
-    );
-    assert_eq!(replay(&mut plan), [0, 1, 2, 3, 4]);
-}
-
-/// A tracked epoch starts with every fenced owner's incarnation and nothing synced; an
-/// untracked one has no marks, and a record with marks but no tracked epoch is
-/// rejected.
-#[test]
-fn finish_marks_every_fenced_owner_of_a_tracked_epoch() {
-    let fenced = [
-        fence(4, INCARNATION, true),
-        fence(9, OTHER_INCARNATION, false),
-    ];
-    let plan = RecoveryPlan::new(None, DB, None, &fenced);
-    let record = plan.finish(3, true, &fenced).0.unwrap();
-    assert_eq!(
-        record.owners,
+        result.record.truncations,
         [
-            OwnerMark {
-                partition: 4,
-                incarnation: INCARNATION,
-                synced_next: 0
-            },
-            OwnerMark {
-                partition: 9,
-                incarnation: OTHER_INCARNATION,
-                synced_next: 0
-            }
+            EpochCut { epoch: 1, next: 0 },
+            EpochCut { epoch: 2, next: 0 }
         ]
     );
-    let directory = tempdir::TempDir::new("durable-cut-marks").unwrap();
-    record.persist(directory.path()).unwrap();
-    assert_eq!(
-        CutRecord::load(directory.path(), DB, 4).unwrap(),
-        Some(record.clone())
+    assert!(
+        result
+            .recovered
+            .iter()
+            .all(|epoch| epoch.recovered_end == 0)
     );
-    let untracked = RecoveryPlan::new(Some(record), DB, None, &fenced)
-        .finish(4, false, &fenced)
-        .0
-        .unwrap();
-    assert!(untracked.owners.is_empty());
-    let mut orphan = untracked;
-    orphan.owners = vec![mark(4, 0)];
-    orphan.persist(directory.path()).unwrap();
-    assert!(CutRecord::load(directory.path(), DB, 5).is_err());
+    assert_eq!(
+        result.recovered_state_cut,
+        BatchVersion {
+            epoch: 2,
+            sequence: 0
+        }
+    );
 }
 
-/// A format 1 record (marks with the kernel boot id) fails the open: it never
-/// reads as format 2 and never reads as absent.
 #[test]
-fn format_1_record_fails_to_load() {
-    #[derive(Serialize)]
-    struct BootMark {
-        partition: u32,
-        boot_id: [u8; 16],
-        synced_next: u64,
+fn equal_old_end_keeps_newer_epochs() {
+    let mut plan = RecoveryPlan::new(
+        Some(record(vec![EpochCut { epoch: 1, next: 3 }])),
+        DB,
+        version(0, 0),
+    );
+    for sequence in 0..3 {
+        assert!(plan.keep(version(1, sequence)));
     }
-    #[derive(Serialize)]
-    struct FormatOne {
-        format: u32,
-        database: [u8; 16],
-        live: Option<EpochCut>,
-        owners: Vec<BootMark>,
-        truncations: Vec<EpochCut>,
+    for sequence in 0..2 {
+        assert!(plan.keep(version(2, sequence)));
     }
-    let directory = tempdir::TempDir::new("durable-cut-format-1").unwrap();
-    let live = Some(EpochCut { epoch: 2, next: 1 });
-    let old = FormatOne {
-        format: 1,
-        database: DB,
-        live,
-        owners: vec![BootMark {
-            partition: 0,
-            boot_id: INCARNATION,
-            synced_next: 1,
-        }],
-        truncations: Vec::new(),
-    };
-    install_metadata(directory.path(), RECORD, &encode_metadata(&old).unwrap()).unwrap();
-    assert!(CutRecord::load(directory.path(), DB, 3).is_err());
-    let mut renamed = record(live, Vec::new());
-    renamed.owners = vec![mark(0, 1)];
-    renamed.format = 1;
-    renamed.persist(directory.path()).unwrap();
-    assert!(CutRecord::load(directory.path(), DB, 3).is_err());
+    let result = plan.finish(3, &[1, 2]);
+    assert_eq!(
+        result.record.truncations,
+        [
+            EpochCut { epoch: 1, next: 3 },
+            EpochCut { epoch: 2, next: 2 }
+        ]
+    );
+    assert!(
+        result
+            .recovered
+            .iter()
+            .all(|epoch| epoch.reason == RecoveryReason::None)
+    );
 }
 
-fn evaluate(
-    tracker: &mut Tracker,
-    at: Instant,
-    published: u64,
-    receipted: &[u64],
-) -> (u64, Vec<usize>) {
-    let mut nudge = Vec::new();
-    let cut = tracker.evaluate(at, published, receipted, &mut nudge);
-    (cut, nudge)
+#[test]
+fn a_missing_tail_rejects_every_newer_epoch_and_records_its_start() {
+    let mut plan = RecoveryPlan::new(
+        Some(record(vec![
+            EpochCut { epoch: 1, next: 3 },
+            EpochCut { epoch: 2, next: 2 },
+        ])),
+        DB,
+        version(0, 0),
+    );
+    assert!(plan.keep(version(1, 0)));
+    assert!(plan.keep(version(1, 1)));
+    // Epoch 1 lost its tail below 3: every newer epoch is rejected.
+    assert!(!plan.keep(version(2, 0)));
+    assert!(!plan.keep(version(3, 0)));
+    let result = plan.finish(4, &[1, 2, 3]);
+    assert_eq!(
+        result.record.truncations,
+        [
+            EpochCut { epoch: 1, next: 2 },
+            EpochCut { epoch: 2, next: 0 },
+            EpochCut { epoch: 3, next: 0 }
+        ]
+    );
+    assert_eq!(result.recovered[0].reason, RecoveryReason::Gap);
+    assert_eq!(result.recovered[1].reason, RecoveryReason::OlderEpoch);
+    assert_eq!(result.recovered[2].reason, RecoveryReason::OlderEpoch);
+    assert_eq!(
+        result.recovered_state_cut,
+        BatchVersion {
+            epoch: 1,
+            sequence: 2
+        }
+    );
+}
+
+#[test]
+fn an_old_epoch_with_no_surviving_batch_stops_newer_epochs() {
+    let mut plan = RecoveryPlan::new(
+        Some(record(vec![EpochCut { epoch: 1, next: 5 }])),
+        DB,
+        version(0, 0),
+    );
+    // The seeded epoch-1 prefix is below its recorded end before any epoch-2
+    // batch is evaluated.
+    assert!(!plan.keep(version(2, 0)));
+    let result = plan.finish(3, &[1, 2]);
+    assert_eq!(
+        result.record.truncations,
+        [
+            EpochCut { epoch: 1, next: 0 },
+            EpochCut { epoch: 2, next: 0 }
+        ]
+    );
+    assert_eq!(result.recovered[1].reason, RecoveryReason::OlderEpoch);
+}
+
+#[test]
+fn finish_applies_the_cross_epoch_check_without_newer_batches() {
+    let plan = RecoveryPlan::new(
+        Some(record(vec![EpochCut { epoch: 1, next: 5 }])),
+        DB,
+        version(0, 0),
+    );
+    let result = plan.finish(3, &[1, 2]);
+    assert_eq!(
+        result.record.truncations,
+        [
+            EpochCut { epoch: 1, next: 0 },
+            EpochCut { epoch: 2, next: 0 }
+        ]
+    );
+    assert_eq!(result.recovered[0].reason, RecoveryReason::Gap);
+    assert_eq!(result.recovered[1].reason, RecoveryReason::OlderEpoch);
+}
+
+#[test]
+fn no_record_and_no_tracked_epoch_writes_nothing() {
+    let plan = RecoveryPlan::new(None, DB, version(0, 0));
+    let result = plan.finish(3, &[]);
+    assert!(!result.changed);
+    assert!(result.record.truncations.is_empty());
+    assert!(result.recovered.is_empty());
+    assert_eq!(
+        result.recovered_state_cut,
+        BatchVersion {
+            epoch: 0,
+            sequence: 0
+        }
+    );
+}
+
+#[test]
+fn two_damaged_epochs_stop_at_the_lower_epoch() {
+    let mut plan = RecoveryPlan::new(
+        Some(record(vec![
+            EpochCut { epoch: 1, next: 3 },
+            EpochCut { epoch: 2, next: 3 },
+        ])),
+        DB,
+        version(0, 0),
+    );
+    assert!(plan.keep(version(1, 0)));
+    assert!(!plan.keep(version(2, 0)));
+    let result = plan.finish(3, &[1, 2]);
+    assert_eq!(
+        result.record.truncations,
+        [
+            EpochCut { epoch: 1, next: 1 },
+            EpochCut { epoch: 2, next: 0 }
+        ]
+    );
+    assert_eq!(result.recovered[0].recovered_end, 1);
+    assert_eq!(result.recovered[0].reason, RecoveryReason::Gap);
+    assert_eq!(result.recovered[1].recovered_end, 0);
+    assert_eq!(result.recovered[1].reason, RecoveryReason::OlderEpoch);
+    assert_eq!(
+        result.recovered_state_cut,
+        BatchVersion {
+            epoch: 1,
+            sequence: 1
+        }
+    );
+}
+
+#[test]
+fn finish_record_is_idempotent_on_replay() {
+    let batches = [version(1, 0), version(1, 1), version(2, 0), version(2, 1)];
+    let mut first = RecoveryPlan::new(
+        Some(record(vec![EpochCut { epoch: 1, next: 3 }])),
+        DB,
+        version(0, 0),
+    );
+    let first_kept: Vec<_> = batches
+        .into_iter()
+        .filter(|&version| first.keep(version))
+        .collect();
+    let first_result = first.finish(3, &[1, 2]);
+    assert!(first_result.changed);
+
+    let mut second = RecoveryPlan::new(Some(first_result.record.clone()), DB, version(0, 0));
+    let second_kept: Vec<_> = batches
+        .into_iter()
+        .filter(|&version| second.keep(version))
+        .collect();
+    let second_result = second.finish(3, &[1, 2]);
+    assert_eq!(second_kept, first_kept);
+    assert_eq!(second_result.record, first_result.record);
+    assert!(!second_result.changed);
+}
+
+#[test]
+fn recovered_state_cut_is_never_below_the_region_cut() {
+    let no_served = RecoveryPlan::new(None, DB, version(2, 4)).finish(3, &[]);
+    assert_eq!(
+        no_served.recovered_state_cut,
+        BatchVersion {
+            epoch: 2,
+            sequence: 4
+        }
+    );
+    let older_served = RecoveryPlan::new(None, DB, version(2, 4)).finish(3, &[1]);
+    assert_eq!(
+        older_served.recovered_state_cut,
+        BatchVersion {
+            epoch: 2,
+            sequence: 4
+        }
+    );
+    assert!(!older_served.changed);
 }
 
 #[test]
 fn cut_is_the_minimum_over_pinning_owners_and_the_floor() {
-    let mut tracker = Tracker::new(2, &DurableCutConfig::default(), FRAGMENT);
-    let now = Instant::now();
+    let mut tracker = Tracker::new(2);
     // {x=1,y=1} is v0 on owner 0 (synced); {x=2} is v1 on owner 1 (unsynced).
-    tracker.report(0, 1, 100);
-    assert_eq!(evaluate(&mut tracker, now, 2, &[1, 2]).0, 0);
-    tracker.report(1, 0, 100);
+    tracker.report(0, 1);
+    assert_eq!(tracker.evaluate(2, &[1, 2]), 0);
+    tracker.report(1, 0);
     // Owner 1 pins the cut at its synced end; v1 stays above the cut.
-    assert_eq!(evaluate(&mut tracker, now, 2, &[1, 2]).0, 0);
-    tracker.report(1, 2, 120);
-    assert_eq!(evaluate(&mut tracker, now, 2, &[1, 2]).0, 2);
+    assert_eq!(tracker.evaluate(2, &[1, 2]), 0);
+    tracker.report(1, 2);
+    assert_eq!(tracker.evaluate(2, &[1, 2]), 2);
     // The published floor bounds the cut even when every owner is synced.
-    tracker.report(0, 9, 140);
-    assert_eq!(evaluate(&mut tracker, now, 3, &[9, 2]).0, 3);
+    tracker.report(0, 9);
+    assert_eq!(tracker.evaluate(3, &[9, 2]), 3);
 }
 
 #[test]
 fn idle_owner_does_not_pin_the_cut() {
-    let mut tracker = Tracker::new(2, &DurableCutConfig::default(), FRAGMENT);
-    let now = Instant::now();
+    let mut tracker = Tracker::new(2);
     // Owner 1 never received a batch: its synced end stays 0 but it is idle.
-    tracker.report(0, 6, 300);
-    assert_eq!(evaluate(&mut tracker, now, 6, &[6, 0]).0, 6);
+    tracker.report(0, 6);
+    assert_eq!(tracker.evaluate(6, &[6, 0]), 6);
     // A receipt makes owner 1 non-idle until a report covers it.
-    assert_eq!(evaluate(&mut tracker, now, 8, &[6, 8]).0, 6);
-    tracker.report(1, 8, 50);
-    assert_eq!(evaluate(&mut tracker, now, 8, &[6, 8]).0, 8);
+    assert_eq!(tracker.evaluate(8, &[6, 8]), 6);
+    tracker.report(1, 8);
+    assert_eq!(tracker.evaluate(8, &[6, 8]), 8);
 }
 
 #[test]
 fn cut_never_moves_back_and_stale_reports_do_not_lower_it() {
-    let mut tracker = Tracker::new(1, &DurableCutConfig::default(), FRAGMENT);
-    let now = Instant::now();
-    tracker.report(0, 4, 10);
-    assert_eq!(evaluate(&mut tracker, now, 4, &[4]).0, 4);
+    let mut tracker = Tracker::new(1);
+    tracker.report(0, 4);
+    assert_eq!(tracker.evaluate(4, &[4]), 4);
     // The cut advances only to an owner-reported synced end and the floor.
-    tracker.report(0, 9, 10);
-    assert_eq!(evaluate(&mut tracker, now, 7, &[9]).0, 7);
+    tracker.report(0, 9);
+    assert_eq!(tracker.evaluate(7, &[9]), 7);
     // A stale report cannot lower the owner's synced end or the cut.
-    tracker.report(0, 2, 5);
-    assert_eq!(evaluate(&mut tracker, now, 7, &[9]).0, 7);
+    tracker.report(0, 2);
+    assert_eq!(tracker.evaluate(7, &[9]), 7);
 }
 
+/// The actor has no timer: while a waiter waits, a floor advance alone must
+/// wake it, or the wait certifies only at the waiter's next renudge.
 #[test]
-fn lagging_owners_are_nudged_after_the_age_bound() {
-    let mut tracker = Tracker::new(3, &DurableCutConfig::default(), FRAGMENT);
-    let start = Instant::now();
-    tracker.report(0, 2, 10);
-    tracker.report(1, 1, 10);
-    tracker.report(2, 5, 10);
-    // Owners 0 and 1 hold receipted batches above their synced ends; owner 2 is idle.
-    let receipted = [4, 3, 5];
-    assert_eq!(
-        evaluate(&mut tracker, start, 5, &receipted),
-        (1, Vec::new())
-    );
-    let later = start + Duration::from_millis(999);
-    assert_eq!(
-        evaluate(&mut tracker, later, 5, &receipted).1,
-        Vec::<usize>::new()
-    );
-    let late = start + Duration::from_millis(1000);
-    assert_eq!(evaluate(&mut tracker, late, 5, &receipted).1, [0, 1]);
-    // Once the cut covers the oldest floor, the age restarts.
-    tracker.report(0, 5, 10);
-    tracker.report(1, 5, 10);
-    assert_eq!(evaluate(&mut tracker, late, 5, &receipted), (5, Vec::new()));
-}
-
-/// The default byte trigger is one owner fragment per owner: two owners with
-/// 32 MiB fragments nudge once more than 64 MiB were appended above the cut.
-#[test]
-fn lagging_owners_are_nudged_after_the_byte_bound() {
-    let mut tracker = Tracker::new(2, &DurableCutConfig::default(), FRAGMENT);
-    let now = Instant::now();
-    assert_eq!(evaluate(&mut tracker, now, 0, &[0, 0]).0, 0);
-    tracker.report(0, 0, 32 << 20);
-    tracker.report(1, 2, 31 << 20);
-    assert_eq!(
-        evaluate(&mut tracker, now, 2, &[2, 2]).1,
-        Vec::<usize>::new()
-    );
-    tracker.report(1, 2, (32 << 20) + 1);
-    assert_eq!(evaluate(&mut tracker, now, 2, &[2, 2]), (0, vec![0]));
-}
-
-#[test]
-fn full_sample_queue_keeps_the_oldest_age() {
-    let mut tracker = Tracker::new(1, &DurableCutConfig::default(), FRAGMENT);
-    let start = Instant::now();
-    tracker.report(0, 0, 0);
-    for floor in 1..=(MAX_SAMPLES as u64 * 2) {
-        let at = start + Duration::from_micros(floor);
-        assert!(evaluate(&mut tracker, at, floor, &[floor]).1.is_empty());
-    }
-    assert_eq!(tracker.samples.len(), MAX_SAMPLES);
-    let late = start + Duration::from_millis(1001);
-    assert_eq!(
-        evaluate(
-            &mut tracker,
-            late,
-            MAX_SAMPLES as u64 * 2,
-            &[MAX_SAMPLES as u64 * 2]
-        )
-        .1,
-        [0]
-    );
-}
-
-/// A lagging peer pins the cut while owner 0 keeps appending and reporting.
-/// The lag triggers stay true, yet owner 0 gets at most one nudge (one live
-/// root install) per `lag_ms`: the first fires at once when the byte trigger
-/// first holds, and its advancing reports do not re-arm it.
-#[test]
-fn nudges_to_a_pinned_owner_are_bounded_by_the_lag() {
-    let config = DurableCutConfig::default();
-    let lag = Duration::from_millis(config.lag_ms);
-    let mut tracker = Tracker::new(2, &config, FRAGMENT);
-    let start = Instant::now();
-    let step = Duration::from_millis(10);
-    let total = Duration::from_secs(10);
-    // Owner 1 never syncs past its first receipt: it pins the cut at 0.
-    tracker.report(1, 0, 0);
-    let mut nudges = Vec::new();
-    for k in 0..=(total.as_millis() / step.as_millis()) as u64 {
-        let at = start + step * u32::try_from(k).unwrap();
-        let published = k + 2;
-        // Owner 0 reports one version behind its receipts, 1 MiB more each step.
-        tracker.report(0, published - 1, (k + 1) << 20);
-        let (cut, nudged) = evaluate(&mut tracker, at, published, &[published, 1]);
-        assert_eq!(cut, 0);
-        if nudged.contains(&0) {
-            nudges.push(at - start);
-        }
-    }
-    // 64 MiB above the cut first holds at step 63.
-    assert_eq!(nudges.first(), Some(&Duration::from_millis(630)));
-    assert!(nudges.windows(2).all(|pair| pair[1] - pair[0] >= lag));
-    let bound = total.as_millis().div_ceil(lag.as_millis());
-    assert!(nudges.len() as u128 <= bound, "{nudges:?}");
-    assert_eq!(nudges.len(), 10);
-}
-
-/// The rate bound does not hold a catching-up peer back: it is re-nudged
-/// exactly `lag_ms` after its previous nudge, and the evaluation after its
-/// covering report advances the cut to the floor.
-#[test]
-fn cut_advances_within_the_lag_after_the_lagging_peer_catches_up() {
-    let mut tracker = Tracker::new(2, &DurableCutConfig::default(), FRAGMENT);
-    let start = Instant::now();
-    let at = |ms| start + Duration::from_millis(ms);
-    tracker.report(0, 5, 0);
-    tracker.report(1, 1, 0);
-    let receipted = [5, 4];
-    assert_eq!(
-        evaluate(&mut tracker, at(0), 5, &receipted),
-        (1, Vec::new())
-    );
-    assert_eq!(
-        evaluate(&mut tracker, at(1000), 5, &receipted),
-        (1, vec![1])
-    );
-    // The reply covers part of the peer's receipts; it stays pinned.
-    tracker.report(1, 3, 0);
-    assert_eq!(
-        evaluate(&mut tracker, at(1500), 5, &receipted),
-        (3, Vec::new())
-    );
-    assert_eq!(
-        evaluate(&mut tracker, at(2000), 5, &receipted),
-        (3, vec![1])
-    );
-    tracker.report(1, 4, 0);
-    assert_eq!(
-        evaluate(&mut tracker, at(2001), 5, &receipted),
-        (5, Vec::new())
-    );
-}
-
-/// The inbox is pre-filled past several drain passes (owners + 8 messages
-/// each). A loop that received one message beyond the bound would drop the
-/// message at position `drain + 1` of the first pass and `2 * (drain + 1)` of
-/// the second. This layout puts owner 3's only report (which lifts its synced
-/// end and zeroes its mark) exactly there, and owner 0's final report (which
-/// lifts the last pin) at `2 * (drain + 1)`. A lost report of either owner
-/// leaves the cut pinned below `FLOOR`.
-#[test]
-fn saturated_inbox_handles_every_report() {
-    const OWNERS: usize = 4;
-    const FLOOR: u64 = 50;
-    let directory = tempdir::TempDir::new("durable-cut-inbox").unwrap();
-    let shared = Shared {
+fn a_floor_advance_with_a_waiter_wakes_the_actor() {
+    // No actor and no waiter thread: only the publisher can set `pending`.
+    let shared = Arc::new(Shared {
         epoch: 1,
-        published: AtomicU64::new(FLOOR),
-        owners: (0..OWNERS).map(|_| OwnerShared::default()).collect(),
+        published: AtomicU64::new(0),
+        owners: Box::default(),
         consistent: AtomicU64::new(0),
-        poller_wakes: (0..OWNERS).map(|_| mpsc::sync_channel(1).0).collect(),
+        poller_wakes: Box::default(),
         stopping: AtomicBool::new(false),
         advanced: Mutex::new(()),
         advanced_cv: Condvar::new(),
         counters: Counters::default(),
         publisher: None,
-        persisted_events: Mutex::new(None),
-        park_samples: (0..OWNERS).map(|_| AtomicU64::new(0)).collect(),
-        park_entries: (0..OWNERS).map(|_| AtomicU64::new(0)).collect(),
-        owner_nudges: (0..OWNERS).map(|_| AtomicU64::new(0)).collect(),
+        events: Mutex::new(Events::default()),
+        events_cv: Condvar::new(),
+        waiters: AtomicUsize::new(0),
+        park_samples: Box::default(),
+        park_entries: Box::default(),
+        owner_nudges: Box::default(),
         failure: Mutex::new(None),
+    });
+    let cut = DurableCut {
+        shared: Arc::clone(&shared),
+        running: Mutex::new(None),
     };
-    for owner in shared.owners.iter() {
-        owner.receipted.store(FLOOR, Ordering::Relaxed);
-    }
-    let drain = OWNERS + 8;
-    let (messages, inbox) = mpsc::sync_channel(64);
-    let report = |messages: &mpsc::SyncSender<Message>, owner, synced_next, incarnation| {
-        messages
-            .send(Message::Report {
-                owner,
-                synced_next,
-                appended_end: 100,
-                incarnation,
-            })
-            .unwrap();
-    };
-    // Positions 1..=drain: filler reports keep owners 1 and 2 synced and pin
-    // owners 0 and 3 at 0.
-    for index in 0..drain {
-        match index % 2 {
-            0 => report(&messages, 1, FLOOR, INCARNATION),
-            _ => report(&messages, 2, FLOOR, INCARNATION),
-        }
-    }
-    // Position drain + 1: owner 3's only report, with another incarnation.
-    report(&messages, OWNERS - 1, FLOOR, OTHER_INCARNATION);
-    // Fill through position 2 * (drain + 1) - 1, then owner 0's final report
-    // at 2 * (drain + 1) lifts the last pin. Stop follows.
-    for _ in drain + 2..2 * (drain + 1) {
-        report(&messages, 1, FLOOR, INCARNATION);
-    }
-    report(&messages, 0, FLOOR, INCARNATION);
-    messages.send(Message::Stop).unwrap();
-    // A lost Stop then ends the actor by disconnect instead of a hang.
-    drop(messages);
-    let mut stored = record(Some(EpochCut { epoch: 1, next: 0 }), Vec::new());
-    stored.owners = (0..OWNERS as u32)
-        .map(|partition| mark(partition, 0))
-        .collect();
-    run_actor(
-        &inbox,
-        &shared,
-        Tracker::new(OWNERS, &DurableCutConfig::default(), FRAGMENT),
-        stored,
-        directory.path(),
-        Duration::from_millis(1),
-        &CutSources::new(1, crate::distributed::durability::DurabilityTier::Native),
-    );
-    assert_eq!(
-        shared.counters.persisted_next.load(Ordering::Relaxed),
-        FLOOR
-    );
-    let persisted = CutRecord::load(directory.path(), DB, 2).unwrap().unwrap();
-    assert_eq!(
-        persisted.live,
-        Some(EpochCut {
-            epoch: 1,
-            next: FLOOR
-        })
-    );
-    // Marks travel with the cut: synced ends advance, a changed incarnation is zeroed.
-    let marks: Vec<_> = persisted
-        .owners
-        .iter()
-        .map(|mark| (mark.synced_next, mark.incarnation))
-        .collect();
-    assert_eq!(
-        marks,
-        [
-            (FLOOR, INCARNATION),
-            (FLOOR, INCARNATION),
-            (FLOOR, INCARNATION),
-            (FLOOR, [0; 16])
-        ]
+    cut.published(4);
+    assert!(!shared.events.lock().pending, "no waiter, no wake");
+    shared.waiters.store(1, Ordering::SeqCst);
+    cut.published(5);
+    assert!(
+        shared.events.lock().pending,
+        "the floor advance woke nobody"
     );
 }
 
 /// A route whose progress lane cannot wait without spinning fails closed: the
-/// poller counts one failed poll and stops instead of reconnecting, and the cut
-/// keeps its last report. Here the first session ends with the owner shutdown
-/// (an ordinary failed poll) and the reconnect reports the route.
+/// poller counts one failed poll, stops instead of reconnecting and fails the
+/// cut. Here the first session ends with the owner shutdown (an ordinary failed
+/// poll) and the reconnect reports the route.
 #[test]
 fn poller_stops_instead_of_reconnecting_to_a_route_that_cannot_wait() {
     use super::super::pipeline_tests::Fixture;
@@ -678,6 +517,7 @@ fn poller_stops_instead_of_reconnecting_to_a_route_that_cannot_wait() {
                     &tls,
                     client_config.clone(),
                     timeout,
+                    timeout,
                     expected.clone(),
                     &shape,
                     stop,
@@ -689,22 +529,16 @@ fn poller_stops_instead_of_reconnecting_to_a_route_that_cannot_wait() {
             }
         }),
     };
-    let directory = tempdir::TempDir::new("durable-cut-wait-record").unwrap();
-    let cut = DurableCut::start(
-        directory.path().to_path_buf(),
-        1,
-        DurableCutConfig::default(),
-        FRAGMENT,
-        record(Some(EpochCut { epoch: 1, next: 0 }), Vec::new()),
-        vec![target],
-        CutSources::new(1, crate::distributed::durability::DurabilityTier::Native),
-        None,
-    )
-    .unwrap();
+    let cut = DurableCut::start(1, vec![target], None).unwrap();
     assert_eq!(attempts.recv_timeout(WATCHDOG), Ok(0));
     fixture.stop_owners();
-    // A receipt above the synced end makes the poller poll the closed session.
+    // A waiter on a receipt above the synced end makes the poller poll the
+    // closed session.
     cut.receipted(0, 1);
+    assert!(
+        cut.wait_through(1, Duration::from_millis(50), || Ok(()))
+            .is_err()
+    );
     assert_eq!(attempts.recv_timeout(WATCHDOG), Ok(1));
     assert_eq!(
         attempts.recv_timeout(WATCHDOG),
@@ -714,5 +548,9 @@ fn poller_stops_instead_of_reconnecting_to_a_route_that_cannot_wait() {
     let stats = cut.stats();
     assert_eq!((stats.poll_failures, stats.reports), (2, 0));
     assert_eq!(stats.persisted_next, 0);
+    let error = cut
+        .wait_through(1, Duration::from_millis(50), || Ok(()))
+        .unwrap_err();
+    assert!(error.is_durable_cut_failed(), "{error}");
     cut.stop();
 }

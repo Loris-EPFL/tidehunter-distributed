@@ -4,7 +4,7 @@
 use super::*;
 
 /// The bound for the prepared-grant wait. It only ends a failed wait.
-const GRANT_WAIT: Duration = Duration::from_secs(5);
+const GRANT_WAIT: Duration = crate::distributed::test_bounds::PROGRESS_CAP;
 /// The bound for a put that must complete while a seal sync is parked.
 const PUT_WAIT: Duration = Duration::from_secs(30);
 
@@ -239,6 +239,7 @@ fn seal_is_lease_logical_and_denies_any_stale_grant() {
     // No further file is past the allocator.
     assert_eq!(log.seal_ready_files().unwrap(), 0);
     // A sealed file stays readable through its unchanged inode.
+    log.persist_appended().unwrap();
     let receipt = log.receipt_page(0, 1).unwrap()[0];
     assert_eq!(
         log.read_batch(receipt).unwrap().id(),
@@ -285,46 +286,17 @@ fn seal_root_crash_cuts_leave_every_file_and_recover() {
     }
 }
 
-/// The live frame of `batch(config, sequence)`, position independent.
-fn frame_of(config: &PartitionConfig, sequence: u64) -> Vec<u8> {
-    let group = CompleteGroup::new_live(
-        &shape(),
-        vec![batch(config, sequence)],
-        config.batch_limits,
-        config.group_limits,
-    )
-    .unwrap();
-    LiveGroupDescriptor::from_group(&group).unwrap().1.to_vec()
-}
-
-/// Design §3 step 3: sequences strictly ascend for the stream. A valid frame
-/// replaying an earlier sequence below the durable position is corruption,
-/// both inside one file and across the boundary with the previous seal.
+/// A seal records the last batch sequence adopted into its file, which the
+/// retirement witness compares with the persisted cut.
 #[test]
-fn seal_requires_strictly_ascending_batch_sequences() {
-    // (stream offset of the replaced group, replayed sequence, seals kept)
-    for (offset, replayed, kept) in [(16 * 1024, 0, 0), (FILE, 1, 1)] {
-        let (temp, config, log) = fixture();
-        fill(&log, &config, 0, 6);
-        log.persist_wal_through(log.appended_frontier()).unwrap();
-        let path = temp.path().join("stream");
-        let frame = frame_of(&config, replayed);
-        assert_eq!(frame.len(), 4096);
-        write_at(
-            &path.join(format!("wal_{:016x}", offset / FILE)),
-            offset % FILE,
-            &frame,
-        );
-        assert!(matches!(
-            log.seal_ready_files(),
-            Err(StorageError::Invalid(message)) if message.contains("ascend")
-        ));
-        let (seals, pending) = log.file_retirement_state();
-        assert_eq!(seals.len(), kept, "offset {offset}");
-        assert!(pending.is_empty());
-        assert!(seals.iter().all(|seal| seal.last_batch_sequence == Some(1)));
-        assert!(log.state.lock().poison.is_some(), "offset {offset}");
-    }
+fn a_seal_records_the_last_sequence_adopted_into_its_file() {
+    let (_temp, config, log) = fixture();
+    fill(&log, &config, 0, 6);
+    log.persist_wal_through(log.appended_frontier()).unwrap();
+    assert_eq!(log.seal_ready_files().unwrap(), 3);
+    let (seals, _) = log.file_retirement_state();
+    let last: Vec<_> = seals.iter().map(|seal| seal.last_batch_sequence).collect();
+    assert_eq!(last, [Some(1), Some(3), Some(5)]);
 }
 
 #[test]
@@ -586,7 +558,7 @@ fn an_ambiguous_sealed_root_failure_poison_closes_until_recovery() {
             .reserve_sealed_retirement(&victims)
             .unwrap()
             .expect("premise: the unpinned victims are reserved");
-        log.fail_next_position_persist(phase);
+        log.fail_wal_root.store(phase, Ordering::Release);
         let error = log.finish_sealed_retirement(reservation).unwrap_err();
         let message = error.to_string();
         let pending = path.join(".partition-wal-root-v1.pending");
@@ -678,6 +650,7 @@ fn a_pinned_pending_file_keeps_every_victim_open_until_the_lease_drops() {
     let (temp, config, log) = sealed_stream_then_the_next_extent_is_leased();
     let log = Arc::new(log);
     let path = temp.path().join("stream");
+    log.persist_appended().unwrap();
     let receipt = log.receipt_page(0, 1).unwrap()[0];
     let reference = batch(&config, 0)
         .record_reference(receipt.address(), 0)
@@ -734,6 +707,12 @@ fn a_pinned_pending_file_keeps_every_victim_open_until_the_lease_drops() {
         log.resolve_live_record(&reference).is_err(),
         "a retired file must refuse new leases"
     );
+    // A replay page decoded before the retirement names a retired file.
+    assert!(
+        log.lease_batch_span(receipt, log.appended_frontier())
+            .is_err(),
+        "a retired file must refuse a replay lease"
+    );
 }
 
 /// A read that has captured a victim counter holds admission until its pin is
@@ -743,6 +722,7 @@ fn a_pinned_pending_file_keeps_every_victim_open_until_the_lease_drops() {
 fn a_read_in_flight_pins_before_pending_retirement_can_close() {
     let (temp, config, log) = sealed_stream_then_the_next_extent_is_leased();
     let log = Arc::new(log);
+    log.persist_appended().unwrap();
     let receipt = log.receipt_page(0, 1).unwrap()[0];
     let reference = batch(&config, 0)
         .record_reference(receipt.address(), 0)
@@ -912,14 +892,14 @@ fn prepared_grant_completes_while_maintenance_holds_persistence() {
 }
 
 /// The root names a seal only together with `synced_end >= end`, and only after
-/// the file was synced. Sealing with no earlier position proof (the Native
-/// tier, where nothing else advances `synced_end`) used to install a seal over
-/// `synced_end == 0`, which `validate_root_sets` refuses at the next open.
+/// the file was synced. Only a seal advances `synced_end`, so the first seal
+/// installs it; a seal over `synced_end == 0` is refused at the next open by
+/// `validate_root_sets`.
 #[test]
-fn a_seal_installed_without_a_prior_position_proof_reopens() {
+fn a_seal_installed_over_an_empty_synced_end_reopens() {
     let (temp, config, log) = fixture();
     fill(&log, &config, 0, 6);
-    assert_eq!(synced_end(&log), 0, "no position proof was taken");
+    assert_eq!(synced_end(&log), 0, "no seal was installed yet");
     assert_eq!(log.seal_ready_files().unwrap(), 3);
     assert!(synced_end(&log) >= 3 * FILE);
     drop(log);

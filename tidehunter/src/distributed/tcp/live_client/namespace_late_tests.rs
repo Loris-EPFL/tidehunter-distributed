@@ -11,14 +11,14 @@
 use super::super::Client;
 use super::super::leased_tests::{Fixture, owner_read};
 use super::LeasedSubmit;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::nvmeof::live_connect::{
     LiveConnectTarget, LiveConnectionRegistry, NamespaceWatch, NamespaceWatchFactory, RegistryMode,
     resolve_namespace_fixture_for_test,
 };
 use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
 use crate::distributed::nvmeof::live_pool::LiveControllerPool;
-use crate::distributed::remote_db::FramePacking;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,7 +28,6 @@ use std::time::{Duration, Instant};
 fn writer(fixture: &Fixture) -> Client {
     let mut client = fixture.writer();
     client.leased_test_resume(true);
-    client.set_frame_packing(FramePacking::Pack);
     let config = client.live_config.as_mut().expect("a configured writer");
     config.io_timeout_ms = 60_000;
     config.connect_timeout_ms = 5_000;
@@ -126,7 +125,7 @@ impl NamespaceWatch for LateWatch {
 /// failed: the first frame is submitted only after the event and succeeds.
 #[test]
 fn a_late_namespace_on_the_write_path_waits_and_the_batch_succeeds() {
-    let fixture = Fixture::new(DurabilityTier::Native, 64 * 1024);
+    let fixture = Fixture::new(64 * 1024);
     let mut client = writer(&fixture);
     let leased = client.lease_live_extent(1).expect("lease the write extent");
     let binding = leased.binding.clone();
@@ -182,7 +181,7 @@ fn a_late_namespace_on_the_write_path_waits_and_the_batch_succeeds() {
         let (lock, cv) = &*helper_state;
         let guard = lock.lock().expect("late namespace helper lock");
         let (_guard, result) = cv
-            .wait_timeout_while(guard, Duration::from_secs(5), |state| !state.waiting)
+            .wait_timeout_while(guard, PROGRESS_CAP, |state| !state.waiting)
             .expect("late namespace helper condvar");
         assert!(
             !result.timed_out(),
@@ -264,6 +263,6 @@ fn a_late_namespace_on_the_write_path_waits_and_the_batch_succeeds() {
     assert_eq!(counts.resume_refused, 0, "no resume was refused");
     client.live_writer = None;
     client.live_pool = None;
-    pool.shutdown(Instant::now() + Duration::from_secs(1))
+    pool.shutdown(Instant::now() + PROGRESS_CAP)
         .expect("pool shutdown");
 }

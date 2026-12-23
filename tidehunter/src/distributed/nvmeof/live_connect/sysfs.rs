@@ -18,115 +18,6 @@ pub(super) fn note_namespace_watch_degraded(reason: &str) {
     }
 }
 
-/// CPUs serving each hardware queue, in numeric queue-index order.
-/// Native multipath heads have no `mq`: use the first per-path disk in sorted
-/// path-name order. Our connections normally have exactly one such path.
-pub(crate) fn queue_cpus(namespace_device: &Path) -> io::Result<Vec<Vec<usize>>> {
-    let device = std::fs::canonicalize(namespace_device)
-        .map_err(|error| with_context("resolve namespace", namespace_device, error))?;
-    queue_cpus_at(Path::new("/sys/block"), &device)
-}
-
-pub(super) fn queue_cpus_at(
-    block_root: &Path,
-    namespace_device: &Path,
-) -> io::Result<Vec<Vec<usize>>> {
-    let name = namespace_device.file_name().ok_or_else(|| {
-        with_context(
-            "namespace device name",
-            namespace_device,
-            invalid("missing device name"),
-        )
-    })?;
-    let mut path = block_root.join(name).join("mq");
-    let entries = match std::fs::read_dir(&path) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let multipath = block_root.join(name).join("multipath");
-            let paths = std::fs::read_dir(&multipath)
-                .map_err(|error| with_context("read namespace paths", &multipath, error))?;
-            let mut first: Option<PathBuf> = None;
-            for entry in paths {
-                let entry = entry
-                    .map_err(|error| with_context("read namespace path", &multipath, error))?;
-                let candidate = entry.path();
-                if first.as_ref().is_none_or(|path| candidate < *path) {
-                    first = Some(candidate);
-                }
-            }
-            path = first
-                .ok_or_else(|| {
-                    with_context(
-                        "read namespace paths",
-                        &multipath,
-                        invalid("no namespace paths"),
-                    )
-                })?
-                .join("mq");
-            std::fs::read_dir(&path)
-                .map_err(|error| with_context("read hardware queues", &path, error))?
-        }
-        Err(error) => return Err(with_context("read hardware queues", &path, error)),
-    };
-    let mut queues = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| with_context("read hardware queue", &path, error))?;
-        let index = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<usize>().ok())
-            .ok_or_else(|| {
-                with_context(
-                    "hardware queue index",
-                    &entry.path(),
-                    invalid("invalid index"),
-                )
-            })?;
-        let cpu_path = entry.path().join("cpu_list");
-        let list = std::fs::read_to_string(&cpu_path)
-            .map_err(|error| with_context("read queue CPUs", &cpu_path, error))?;
-        let cpus = parse_cpu_list(&list)
-            .map_err(|error| with_context("parse queue CPUs", &cpu_path, error))?;
-        queues.push((index, cpus));
-    }
-    if queues.is_empty() {
-        return Err(with_context(
-            "read hardware queues",
-            &path,
-            invalid("no hardware queues"),
-        ));
-    }
-    queues.sort_unstable_by_key(|(index, _)| *index);
-    Ok(queues.into_iter().map(|(_, cpus)| cpus).collect())
-}
-
-pub(super) fn parse_cpu_list(list: &str) -> io::Result<Vec<usize>> {
-    let mut cpus = Vec::new();
-    for part in list.trim().split(',') {
-        let (start, end) = part.split_once('-').map_or((part, part), |range| range);
-        let start = start
-            .parse::<usize>()
-            .map_err(|_| invalid("invalid CPU index"))?;
-        let end = end
-            .parse::<usize>()
-            .map_err(|_| invalid("invalid CPU index"))?;
-        // Bound expansion to the mask supported by pin_current_thread.
-        if start > end || end >= sys::affinity_cpu_limit() {
-            return Err(invalid("CPU range outside affinity mask"));
-        }
-        cpus.extend(start..=end);
-    }
-    cpus.sort_unstable();
-    cpus.dedup();
-    Ok(cpus)
-}
-
-/// Pin only the calling thread. Failure leaves its existing affinity unchanged.
-pub(crate) fn pin_current_thread(cpu: usize) -> io::Result<()> {
-    sys::set_thread_affinity(cpu)
-        .map_err(|error| with_context("set thread affinity", Path::new("/proc/thread-self"), error))
-}
-
 /// A sysfs attribute read during controller teardown can return ENODEV, which
 /// Rust does not map to NotFound. Keep each call site's existing NotFound
 /// semantics for both errors; ENODEV proves no more absence than NotFound does.
@@ -485,19 +376,21 @@ pub(super) struct OwnedDisk {
 }
 
 /// Visible namespace disks of the controller at `ctrl` (canonical sysfs path):
-/// its own disks and the native multipath heads that link to it. Entries that
-/// disappear during the scan are skipped.
+/// its own disks and the native multipath heads that link to it. Only names
+/// that `wanted` accepts are inspected. Entries that disappear during the scan
+/// are skipped.
 pub(super) fn owned_visible_disks(
     block_root: &Path,
     ctrl: &Path,
     controller: &str,
+    wanted: impl Fn(&str) -> bool,
 ) -> io::Result<Vec<OwnedDisk>> {
     let mut disks = Vec::new();
     for entry in std::fs::read_dir(block_root)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !namespace_name(name) {
+        if !namespace_name(name) || !wanted(name) {
             continue;
         }
         let p = entry.path();
@@ -795,7 +688,7 @@ pub(super) fn lock_controller_disks(
     deadline: Instant,
 ) -> io::Result<Vec<File>> {
     let mut opened = Vec::new();
-    for disk in owned_visible_disks(block_root, ctrl, controller)? {
+    for disk in owned_visible_disks(block_root, ctrl, controller, |_| true)? {
         let Some(dev) = scan_attribute(&disk.sysfs.join("dev"))? else {
             continue;
         };

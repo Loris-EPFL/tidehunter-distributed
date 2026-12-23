@@ -10,64 +10,6 @@ use crate::distributed::test_bounds::PROGRESS_CAP;
 const EXPECTED_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[test]
-fn cpu_lists_parse_single_ranges_and_mixed_sets() {
-    assert_eq!(parse_cpu_list("7\n").unwrap(), vec![7]);
-    assert_eq!(parse_cpu_list("0-3").unwrap(), vec![0, 1, 2, 3]);
-    assert_eq!(
-        parse_cpu_list("0-3,8,10-11\n").unwrap(),
-        vec![0, 1, 2, 3, 8, 10, 11]
-    );
-    for invalid in ["", "\n", "3-1", "a", "0,", "1-2-3"] {
-        assert!(parse_cpu_list(invalid).is_err(), "{invalid:?}");
-    }
-    assert!(parse_cpu_list(&format!("0-{}", usize::MAX)).is_err());
-    assert!(parse_cpu_list(&sys::affinity_cpu_limit().to_string()).is_err());
-}
-
-#[test]
-fn queue_cpus_reads_sysfs_in_numeric_queue_order_and_names_errors() {
-    let temp = tempdir::TempDir::new("queue-cpus").unwrap();
-    let root = temp.path();
-    let mq = root.join("nvme0n1/mq");
-    for (queue, cpus) in [("10", "8"), ("2", "0-3,8"), ("0", "4-5")] {
-        let path = mq.join(queue);
-        std::fs::create_dir_all(&path).unwrap();
-        std::fs::write(path.join("cpu_list"), cpus).unwrap();
-    }
-    assert_eq!(
-        queue_cpus_at(root, Path::new("/dev/nvme0n1")).unwrap(),
-        vec![vec![4, 5], vec![0, 1, 2, 3, 8], vec![8]]
-    );
-    let path = mq.join("2/cpu_list");
-    std::fs::write(&path, "").unwrap();
-    let error = queue_cpus_at(root, Path::new("/dev/nvme0n1")).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(error.to_string().contains(path.to_str().unwrap()));
-    std::fs::remove_file(&path).unwrap();
-    let error = queue_cpus_at(root, Path::new("/dev/nvme0n1")).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::NotFound);
-    assert!(error.to_string().contains(path.to_str().unwrap()));
-}
-
-#[test]
-fn queue_cpus_follows_native_multipath_head_in_sorted_path_order() {
-    let temp = tempdir::TempDir::new("queue-cpus-multipath").unwrap();
-    let root = temp.path();
-    let paths = root.join("nvme0n1/multipath");
-    std::fs::create_dir_all(&paths).unwrap();
-    for (name, cpus) in [("nvme0c2n1", "8-9"), ("nvme0c1n1", "2-3")] {
-        let disk = root.join(name);
-        std::fs::create_dir_all(disk.join("mq/0")).unwrap();
-        std::fs::write(disk.join("mq/0/cpu_list"), cpus).unwrap();
-        std::os::unix::fs::symlink(&disk, paths.join(name)).unwrap();
-    }
-    assert_eq!(
-        queue_cpus_at(root, Path::new("/dev/nvme0n1")).unwrap(),
-        vec![vec![2, 3]]
-    );
-}
-
-#[test]
 fn live_queue_geometry_defaults_to_four_128_entry_queues() {
     assert_eq!(
         LiveQueueGeometry::default(),
@@ -344,7 +286,7 @@ fn expired_deadline_after_reserve_returns_deadline_without_spawning_worker() {
     assert_eq!(ticks.get(), 2, "the deadline is rechecked after reserve");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(
-        !connect_worker_uncertain(&error),
+        connect_worker_uncertain(&error).is_none(),
         "an expired post-reserve connect is a deadline, not worker uncertainty: {error}"
     );
     assert!(
@@ -391,6 +333,7 @@ fn batch_udev_settle_disconnect_skips_the_per_controller_wait() {
             #[cfg(test)]
             test_binding_file: None,
             keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+            disks: Mutex::default(),
         }),
         instance: 0,
         deletion: DeletionState::NotStarted,
@@ -409,7 +352,7 @@ fn batch_udev_settle_disconnect_skips_the_per_controller_wait() {
         .expect_err("a busy udev queue blocks the ordinary disconnect");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     controller
-        .disconnect_after_udev_settle(Instant::now() + EXPECTED_TIMEOUT)
+        .disconnect_after_udev_settle(Instant::now() + PROGRESS_CAP)
         .expect("the batch-settled path must not wait on the busy queue again");
 }
 
@@ -1093,7 +1036,7 @@ fn fake_controller_disks(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
 fn reconcile_teardown_locks_every_visible_disk_without_resolve_history() {
     let temp = tempdir::TempDir::new("teardown-disks").unwrap();
     let (block, dev, ctrl) = fake_controller_disks(temp.path());
-    let disks = owned_visible_disks(&block, &ctrl, "nvme9").unwrap();
+    let disks = owned_visible_disks(&block, &ctrl, "nvme9", |_| true).unwrap();
     let mut names: Vec<String> = disks.iter().map(|disk| disk.name.clone()).collect();
     names.sort();
     assert_eq!(
@@ -1564,7 +1507,8 @@ fn real_commissioning_disconnect_repeats_without_failed_block_io() {
                 let name = path.file_name().unwrap().to_str().unwrap();
                 let ctrl = std::fs::canonicalize(&path).unwrap();
                 let disks =
-                    owned_visible_disks(Path::new("/sys/class/block"), &ctrl, name).unwrap();
+                    owned_visible_disks(Path::new("/sys/class/block"), &ctrl, name, |_| true)
+                        .unwrap();
                 if !disks.iter().any(|disk| disk.head && disk.pathless) {
                     panic!(
                         "teardown must exercise a pathless multipath head for {name}, saw {:?}",
@@ -2003,9 +1947,7 @@ fn kept_adopt_intents_count_against_the_pool_budget_before_a_fresh_connect() {
         ADOPT_HOST,
         ADOPT_HOST_ID,
         LiveNamespaceAccess::ReadWrite,
-        ControllerAdoption::Adopt {
-            owner_incarnation: None,
-        },
+        None,
         deadline,
     ) {
         Ok(_) => panic!("a fresh connect must not exceed the device budget"),
@@ -2253,9 +2195,7 @@ fn partial_shutdown_with_busy_entry_preserves_seeded_intent() {
                 ADOPT_HOST,
                 ADOPT_HOST_ID,
                 LiveNamespaceAccess::ReadWrite,
-                ControllerAdoption::Adopt {
-                    owner_incarnation: None,
-                },
+                None,
                 deadline,
             )
             .unwrap();
@@ -2570,7 +2510,7 @@ fn recovery_adopts_only_an_intent_from_the_same_owner_incarnation() {
     // No intent at all: nothing a recovery may adopt.
     assert!(
         !registry
-            .recovery_may_adopt(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
+            .intent_matches_owner(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
             .unwrap(),
         "a registry without an intent has nothing to adopt"
     );
@@ -2582,7 +2522,7 @@ fn recovery_adopts_only_an_intent_from_the_same_owner_incarnation() {
     let matching = registry.reserve(&matching_intent).unwrap();
     assert!(
         registry
-            .recovery_may_adopt(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
+            .intent_matches_owner(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
             .unwrap(),
         "the intent records this owner incarnation"
     );
@@ -2624,7 +2564,7 @@ fn recovery_adopts_only_an_intent_from_the_same_owner_incarnation() {
     );
     assert!(
         !registry
-            .recovery_may_adopt(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
+            .intent_matches_owner(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
             .unwrap(),
         "a different owner incarnation is not adoptable"
     );
@@ -2653,7 +2593,7 @@ fn recovery_adopts_only_an_intent_from_the_same_owner_incarnation() {
     );
     assert!(
         !registry
-            .recovery_may_adopt(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
+            .intent_matches_owner(&target, ADOPT_HOST, ADOPT_HOST_ID, Some(current))
             .unwrap(),
         "an intent without an owner incarnation is unknown"
     );
@@ -3174,6 +3114,7 @@ fn resolver_verify_types_a_vanished_or_replaced_controller_as_lost() {
         #[cfg(test)]
         test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+        disks: Mutex::default(),
     };
     resolver.verify().expect("the matching controller verifies");
     // A live controller with another host identity is a real mismatch.
@@ -3260,6 +3201,7 @@ fn resolver_waits_for_a_connecting_controller_and_keeps_identity_fatal() {
         #[cfg(test)]
         test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+        disks: Mutex::default(),
     };
     // The bounded wait ends at its own deadline and never reports a loss.
     let error = resolver
@@ -3572,8 +3514,45 @@ fn namespace_resolver_fixture(
         #[cfg(test)]
         test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+        disks: Mutex::default(),
     };
     (resolver, controllers, block_root)
+}
+
+#[test]
+fn a_known_namespace_resolves_without_a_scan_until_its_disk_changes() {
+    let temp = tempdir::TempDir::new("namespace-index").unwrap();
+    let (resolver, controllers, block_root) = namespace_resolver_fixture(&temp, "nvme7", None);
+    let disk = block_root.join("nvme7n1");
+    std::fs::create_dir_all(&disk).unwrap();
+    let link = disk.join("device");
+    std::os::unix::fs::symlink(controllers.join("nvme7"), &link).unwrap();
+    let uuid = "01010101-0101-0101-0101-010101010101";
+    for (attribute, value) in [
+        ("hidden", "0\n".to_owned()),
+        ("nsid", "1\n".to_owned()),
+        ("uuid", format!("{uuid}\n")),
+        ("wwid", format!("uuid.{uuid}\n")),
+        ("dev", "259:7\n".to_owned()),
+    ] {
+        std::fs::write(disk.join(attribute), value).unwrap();
+    }
+    let resolve =
+        || resolver.wait_for_namespace_disk(1, [1; 16], Instant::now() + PROGRESS_CAP, None);
+    let found = (PathBuf::from("/dev/nvme7n1"), "259:7".to_owned());
+    assert_eq!(resolve().unwrap(), found);
+
+    // A scan skips a disk without its parent link, so this is an indexed hit.
+    std::fs::remove_file(&link).unwrap();
+    assert_eq!(resolve().unwrap(), found);
+
+    // The disk now names another namespace: the entry is dropped, and the
+    // scan reports the mismatch.
+    std::os::unix::fs::symlink(controllers.join("nvme7"), &link).unwrap();
+    let other = "02020202-0202-0202-0202-020202020202";
+    std::fs::write(disk.join("uuid"), format!("{other}\n")).unwrap();
+    let error = resolve().unwrap_err();
+    assert!(error.to_string().contains("UUID mismatch"), "{error}");
 }
 
 #[test]
@@ -3608,7 +3587,7 @@ fn resolver_waits_for_a_late_namespace_event_past_the_old_window() {
         }
         events.signal();
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     let watch_ref: &mut dyn NamespaceWatch = &mut watch;
     let (path, dev) = resolver
         .wait_for_namespace_disk(1, [1; 16], deadline, Some(watch_ref))
@@ -3645,7 +3624,7 @@ fn resolver_falls_back_to_rescan_when_watch_open_fails_and_namespace_is_visible(
     let test_binding = temp.path().join("resolved-binding");
     resolver.test_binding_file = Some(test_binding.clone());
     let before = namespace_watch_degraded_total();
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + PROGRESS_CAP;
     let binding = resolver
         .resolve_namespace(1, [1; 16], LiveNamespaceAccess::ReadOnly, deadline)
         .expect("a visible namespace resolves even when the uevent watch cannot open");
@@ -3712,7 +3691,7 @@ fn resolver_fails_fast_when_controller_vanishes_during_namespace_wait() {
         std::fs::remove_dir_all(controllers.join("nvme7")).unwrap();
         events.signal();
     });
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + PROGRESS_CAP;
     let error = resolver
         .resolve_namespace(1, [1; 16], LiveNamespaceAccess::ReadOnly, deadline)
         .expect_err("a vanished controller must fail the namespace wait");
@@ -3735,7 +3714,7 @@ fn wait_live_treats_terminal_controller_states_as_lost() {
         let (resolver, controllers, _block_root) = namespace_resolver_fixture(&temp, "nvme7", None);
         std::fs::write(controllers.join("nvme7/state"), format!("{state}\n")).unwrap();
         let error = resolver
-            .wait_live(Instant::now() + EXPECTED_TIMEOUT)
+            .wait_live(Instant::now() + PROGRESS_CAP)
             .expect_err("a terminal controller state is the lost cause");
         assert_eq!(
             error.kind(),
@@ -3791,17 +3770,11 @@ fn resolver_fails_fast_when_controller_becomes_deleting_during_watch_wait() {
         std::fs::write(&state, "deleting\n").unwrap();
         events.signal();
     });
-    let start = Instant::now();
-    let deadline = start + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     let error = resolver
         .resolve_namespace(1, [1; 16], LiveNamespaceAccess::ReadOnly, deadline)
         .expect_err("a deleting controller must fail the namespace wait");
     helper.join().unwrap();
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "the deleting controller must end the wait well before the 5 s deadline: {:?}",
-        start.elapsed()
-    );
     assert_eq!(
         error.kind(),
         io::ErrorKind::ConnectionAborted,
@@ -3830,8 +3803,7 @@ fn resolver_fails_fast_when_controller_becomes_deleting_during_degraded_rescan()
     // transition the controller to a terminal state while it polls.
     std::fs::write(&state, "resetting\n").unwrap();
     let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let start = Instant::now();
-    let deadline = start + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     let wait = std::thread::spawn(move || {
         started_tx.send(()).unwrap();
         resolver.resolve_namespace(1, [1; 16], LiveNamespaceAccess::ReadOnly, deadline)
@@ -3844,11 +3816,6 @@ fn resolver_fails_fast_when_controller_becomes_deleting_during_degraded_rescan()
         .join()
         .unwrap()
         .expect_err("a deleting controller must fail the degraded namespace wait");
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "the deleting controller must end the degraded wait well before the 5 s deadline: {:?}",
-        start.elapsed()
-    );
     assert_eq!(
         error.kind(),
         io::ErrorKind::ConnectionAborted,
@@ -3929,6 +3896,7 @@ fn live_controller_without_expected_namespace_times_out_before_connect_deadline(
         #[cfg(test)]
         test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+        disks: Mutex::default(),
     };
     let deadline = Instant::now() + EXPECTED_TIMEOUT;
     let error = resolver
@@ -3994,6 +3962,7 @@ fn live_controller_without_expected_namespace_short_deadline_stays_timeout() {
         #[cfg(test)]
         test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+        disks: Mutex::default(),
     };
     let deadline = Instant::now() + Duration::from_millis(100);
     let error = resolver

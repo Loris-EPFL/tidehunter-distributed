@@ -10,10 +10,9 @@ binary (4fd49a77) with a given head binary and records, at each step:
     sampled while the client runs (peak and end-of-step), with the archive
     (`sub-arch-`) and current-generation breakdown;
   * the host setup (OS, kernel, vm.dirty_*, loop direct I/O, filesystem stack,
-    lab image size, actual cgroup limits, and the shared-desktop I/O caps).
+    lab image size and actual cgroup limits).
 
-The desktop is for correctness and controller-count checks only: the shared
-desktop caps make the timing numbers non-comparable with GCP. The sweep uses
+The desktop is for correctness and controller-count checks only. The sweep uses
 small sizes and marks every timing row as correctness-only. On a GCP check
 host, pass `--host gcp`: the sweep then requires that no cgroup limits its
 I/O or memory, and runs at full speed.
@@ -63,16 +62,9 @@ DEFAULT_CALLERS = "1,2,4,8,16,32,64,128,256"
 DEFAULT_ENTRIES = 32768
 DEFAULT_WORK = "/var/lib/th-reh/ext4/blite-sweep"
 DEFAULT_OUTPUT = "/home/hybr1d/th/work/blite-sweep"
-EXPECTED_DESKTOP_LIMITS = {
-    "scope": "shared desktop correctness-only; timing is not comparable with GCP",
-    "run_slot": "CPUWeight=1 MemoryHigh=16G rbps=20MB/s wbps=20MB/s riops=300 wiops=300",
-    "containers": "cgroup-parent=th-lab.slice (8G shared, 20MB/s, 300 IOPS, CPUWeight=1); "
-                  "lab-cap per container 2G, 20MB/s, 300 IOPS",
-    "io_caps": "r/w 20 MB/s, 300 IOPS on nvme0n1 and loop0",
-}
 HOSTS = ("desktop", "gcp")
 TIMING_SCOPE = {
-    "desktop": "correctness-only under shared-desktop caps; not a performance comparison",
+    "desktop": "correctness-only on the desktop; not a performance comparison",
     "gcp": "GCP check host at full speed (no cgroup limits); small sweep sizes, "
            "not a campaign measurement",
 }
@@ -148,30 +140,6 @@ def _finite_memory(entry):
     return None
 
 
-def _caps_ok(limits):
-    """True when the process cgroup or an ancestor has the desktop I/O and memory caps."""
-    if not limits:
-        return False
-    values = limits.get("values", {})
-    ancestors = limits.get("ancestors", {})
-    io_max = values.get("io.max", "")
-    if not io_max:
-        for ancestor in ancestors.values():
-            if ancestor.get("io.max"):
-                io_max = ancestor["io.max"]
-                break
-    for token in ("rbps=", "wbps=", "riops=", "wiops="):
-        if token not in io_max:
-            return False
-    memory = _finite_memory(values)
-    if memory is None:
-        for ancestor in ancestors.values():
-            memory = _finite_memory(ancestor)
-            if memory is not None:
-                break
-    return memory is not None
-
-
 def _io_limited(limits):
     """True when the process cgroup or an ancestor has any finite io.max limit."""
     entries = [limits.get("values", {})] + list(limits.get("ancestors", {}).values())
@@ -196,11 +164,7 @@ def _full_speed(limits):
 
 
 def check_host_limits(setup, host):
-    """Fail unless the cgroup limits match the host: desktop caps, or none on GCP."""
-    if host == "desktop" and not setup.get("caps_ok"):
-        raise RuntimeError(
-            "desktop caps not applied: io.max/memory.high missing in "
-            "the process cgroup and its ancestors")
+    """Fail on a GCP check host that any cgroup limits."""
     if host == "gcp" and not setup.get("full_speed"):
         raise RuntimeError(
             "GCP host is limited: io.max or a finite memory limit is set in "
@@ -249,9 +213,7 @@ def host_setup():
             "gib": (image_bytes // (1024 ** 3)) if image_bytes else None,
         },
         "actual_cgroup": actual_cgroup,
-        "caps_ok": _caps_ok(actual_cgroup),
         "full_speed": _full_speed(actual_cgroup),
-        "expected_desktop_limits": EXPECTED_DESKTOP_LIMITS,
     }
 
 
@@ -423,7 +385,6 @@ def run_arm(arm, owner_binary, paper_binary, work_root, args):
                             args.wal_file_bytes)
         result["value_size"] = job["paper"]["value_size"]
         job["paper"]["measurement_seconds"] = args.measurement_seconds
-        job["read_lanes"] = args.read_lanes
         config_document, options = paper_campaign._prepared_document(
             controller, job, case_dir, api)
         coordinator = Path(options["path"])
@@ -598,7 +559,6 @@ def main():
     parser.add_argument("--small-seconds", type=int, default=1)
     parser.add_argument("--measurement-seconds", type=int, default=1)
     parser.add_argument("--callers", default=DEFAULT_CALLERS)
-    parser.add_argument("--read-lanes", type=int, default=8)
     parser.add_argument("--wal-file-bytes", type=int, default=8 * 1024 * 1024)
     parser.add_argument("--only", choices=("base", "head"), default=None)
     parser.add_argument("--expect-archive", action="store_true",

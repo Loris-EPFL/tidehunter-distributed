@@ -75,7 +75,8 @@ fn memory_gauge_reporter_publishes_index_gauges_after_one_interval() {
     for index in 1..=4u8 {
         storage.insert(key(index).into(), vec![index; 8].into());
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Hang guard only; the loop ends at the reporter's first publication.
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let entries = gauge_value(&registry, "data_map_entries");
         if entries > 0.0 {
@@ -213,6 +214,16 @@ fn an_operation_failure_latches_and_returns_neutral_values() {
     assert!(storage.get_lt(b"key-0003", 4).is_empty());
     storage.insert(b"key-0001".to_vec().into(), vec![1u8; 8].into());
     storage.delete(b"key-0001".to_vec().into());
+}
+
+#[test]
+fn removed_durability_tier_is_refused_with_the_removal_reason() {
+    let error = require_native_tier(&serde_json::json!({"durability_tier": "synchronous"}))
+        .expect_err("the removed tier must be refused");
+    assert!(
+        error.contains("durability tier 'synchronous' was removed from the main line"),
+        "{error}"
+    );
 }
 
 #[test]

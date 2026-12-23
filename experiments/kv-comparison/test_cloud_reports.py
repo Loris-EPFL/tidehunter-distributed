@@ -385,7 +385,7 @@ class CloudMatrixTests(unittest.TestCase):
         return path
 
     def test_five_owner_worst_case_read_evidence_is_admitted(self):
-        # 5 owners x MAX_AUTO_READ_LANES 16 x LIVE_READ_CACHE_CAPACITY 8 grants.
+        # 5 owners x 16 readers x 8 grants.
         routes = [self._read_evidence_route(owner, lane, grant, boundary)
                   for boundary in ("start", "end")
                   for owner in range(5) for lane in range(16) for grant in range(8)]
@@ -1867,7 +1867,7 @@ class CloudReports(unittest.TestCase):
                                         dict.fromkeys(fields, 0) | {
                                             "completed_write_ops": 3, "completed_write_bytes": 12288,
                                             "queue_ns": 600, "queue_samples": 3,
-                                            "lease_reserve_ns": 600, "lease_namespace_sync_ns": 800,
+                                            "lease_reserve_ns": 600,
                                             "lease_publish_ns": 1000, "lease_profile_samples": 2,
                                             "adopt_owner_ns": 900, "adopt_close_scan_ns": 600,
                                             "adopt_profile_samples": 3, "adopt_close_scan_bytes": 4096}}}}
@@ -1881,7 +1881,6 @@ class CloudReports(unittest.TestCase):
             self.assertEqual(clocks["queue"]["scope"], "measurement_nvme_io_cumulative_delta")
             self.assertIsNone(clocks["cq"]["mean_ns"])
             self.assertEqual(clocks["lease_reserve"]["mean_ns"], 300)
-            self.assertEqual(clocks["lease_namespace_sync"]["mean_ns"], 400)
             self.assertEqual(clocks["lease_publish"]["mean_ns"], 500)
             self.assertEqual(clocks["adopt_owner"]["mean_ns"], 300)
             self.assertEqual(clocks["adopt_close_scan"]["mean_ns"], 200)
@@ -2139,25 +2138,20 @@ class CloudReports(unittest.TestCase):
             self.assertEqual(output["ok"]["repetition_mode"], "single")
             self.assertEqual(output["ok"]["timing_stddev_scope"], "within_case_population")
 
-    def test_pure_read_rows_are_labelled_tier_independent(self):
+    def test_comparison_csv_has_no_removed_tier_label(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             directory, _ = self.failure_fixture(root)
             row = cloud.summarize_case(directory)
             row["job"]["backend"] = "tidehunter_nvme_rdma"
-            row["job"]["durability_tier"] = "native"
             row["job"]["read_tier_independent"] = True
             row["backend"] = {"acknowledgement": "observed"}
-            self.assertEqual(cloud.reported_durability_tier(row["job"]),
-                             cloud.READ_TIER_INDEPENDENT)
             cloud.write_csv_report(root, [row])
             with (root / "comparison.csv").open() as stream:
                 exported = list(csv.DictReader(stream))
             self.assertTrue(exported)
             for item in exported:
-                self.assertEqual(item["durability_tier"], "read-path-tier-independent")
-            row["job"]["read_tier_independent"] = False
-            self.assertEqual(cloud.reported_durability_tier(row["job"]), "native")
+                self.assertNotIn("durability_tier", item)
 
     def test_csv_retains_actual_acknowledgement_roles_and_configuration(self):
         with tempfile.TemporaryDirectory() as temporary:

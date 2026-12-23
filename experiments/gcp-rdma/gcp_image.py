@@ -15,7 +15,7 @@ _HEX = re.compile(r'^[0-9a-f]{64}$')
 _IMAGE = re.compile(r'^projects/([a-z][a-z0-9-]{4,61}[a-z0-9])/global/images/([a-z][a-z0-9-]{0,61}[a-z0-9])$')
 _FAMILIES = frozenset({'GLIBC', 'GLIBCXX', 'CXXABI', 'OPENSSL'})
 FOCUSED_PROOFS = ('guest_runtime', 'runtime_abi', 'scratch_nvme_cli', 'io_uring',
-                  'nvme_modules', 'libfabric_verbs', 'rdma_read_send', 'monitoring_images')
+                  'nvme_modules', 'rdma_read_send', 'monitoring_images')
 
 # The launch rehearsal cannot reproduce these cloud boundaries on one laptop.
 # Each must be declared absent, with its substitute and the static gate that
@@ -337,29 +337,14 @@ def validate_pair(records, image, runtime_sha, service_account, *, qualification
                 _linkage(linkage)
         if 'spdk' in package:
             _linkage(package.get('spdk_runtime_linkage'))
-        fabric_path = package.get('fabric_library')
         has_fdb = any(Path(path).name.startswith('libfdb_c.so') for path in resolved)
-        if (not isinstance(fabric_path, str) or fabric_path not in resolved
-                or has_fdb is (qualification_profile == 'focused')):
-            raise ValueError('benchmark FDB and libfabric linkage differs from profile')
-        fabric_sha = _digest(outputs.get('libfabric_sha256'), 'libfabric')
-        if resolved[fabric_path]['identity']['sha256'] != fabric_sha:
-            raise ValueError('linked libfabric digest mismatch')
-        fi_ldd = outputs.get('fi_info_ldd')
-        if not isinstance(fi_ldd, str) or 'libfabric.so' not in fi_ldd or 'not found' in fi_ldd or outputs.get('fi_info_fabric') != fabric_path:
-            raise ValueError('fi_info must use the benchmark libfabric')
-        if type(outputs.get('libfabric_api_version')) is not int or outputs['libfabric_api_version'] <= 0:
-            raise ValueError('actual libfabric API version evidence required')
+        if has_fdb is (qualification_profile == 'focused'):
+            raise ValueError('benchmark FDB linkage differs from profile')
         installed = outputs.get('installed_rpms')
         if not isinstance(installed, list) or not all(isinstance(x, str) for x in installed) or not any(x.startswith('kmod-idpf-irdma-') for x in installed):
             raise ValueError('installed driver NEVRA evidence missing')
         if not isinstance(outputs.get('kernel'), str) or not outputs['kernel']:
             raise ValueError('kernel identity missing')
-        if not re.search(r'\b2\.6\.0\b', str(outputs.get('libfabric_version', ''))):
-            raise ValueError('libfabric 2.6.0 evidence missing')
-        providers = outputs.get('providers', {})
-        if not isinstance(providers, dict) or not all(isinstance(providers.get(p), str) and p + ';ofi_rxm' in providers[p] for p in ('verbs', 'tcp')):
-            raise ValueError('verbs/RxM and TCP/RxM provider evidence required')
         if not re.search(r'\blink\s+' + re.escape(device) + r'/', str(outputs.get('rdma_links', ''))):
             raise ValueError('RDMA link evidence missing')
         modules = outputs.get('nvme_modules', {})
@@ -405,7 +390,7 @@ def validate_pair(records, image, runtime_sha, service_account, *, qualification
         raise ValueError('guest hardware proofs must be reciprocal')
     if records[0].get('local_rdma') != records[1].get('peer') or records[1].get('local_rdma') != records[0].get('peer') or records[0].get('local_rdma') == records[1].get('local_rdma'):
         raise ValueError('physical peer addresses must be reciprocal')
-    for field in ('kernel', 'installed_rpms', 'libfabric_sha256', 'libfabric_version'):
+    for field in ('kernel', 'installed_rpms'):
         if records[0]['outputs'][field] != records[1]['outputs'][field]:
             raise ValueError(f'qualification guests differ in {field}')
     packages = [record['outputs']['package'] for record in records]

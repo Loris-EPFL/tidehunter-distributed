@@ -29,7 +29,7 @@ use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::ops::Range;
-#[cfg(feature = "experimental-distributed")]
+#[cfg(all(test, feature = "experimental-distributed"))]
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -54,6 +54,13 @@ pub struct WalWriter {
     allocator: WalAllocator,
     wal_tracker: WalTracker,
     pub(crate) fp: WalFailPoints,
+}
+
+// The first file `persist_registered_files_from` synced on this thread, so a
+// test can check the floor its caller passed.
+#[cfg(all(test, feature = "experimental-distributed"))]
+thread_local! {
+    pub(crate) static FIRST_SYNCED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 pub struct Wal {
@@ -85,11 +92,8 @@ pub struct Wal {
     /// and keeps the lookahead resident, so it populates. A distributed owner
     /// does not populate at mmap time: live frames are written to the target
     /// file by the coordinator (the owner writes only skip markers through the
-    /// map), a non-live append faults the pages it writes anyway, and
-    /// populating a freshly allocated WAL would read holes at open for no
-    /// benefit. A synchronous-tier owner instead queues a deferred prefault
-    /// of its open-path maps once `attach_frontier` freezes the tier; a
-    /// native-tier owner never does, so the native write tier is unchanged.
+    /// map), and populating a freshly allocated WAL would read holes at open for
+    /// no benefit.
     populate_maps: bool,
 }
 
@@ -127,12 +131,9 @@ pub(crate) struct Map {
     id: MapId,
     pub data: Bytes,
     writeable: bool,
-    /// Whether the pages were pre-faulted: `MAP_POPULATE` at mmap time, or
-    /// `MADV_POPULATE_READ` from the deferred owner prefault. False for the
-    /// read-only historical maps restored by `WalIterator::premap_live_fragments`,
-    /// for native-tier owner maps (never prefaulted), and for a synchronous
-    /// owner's maps until its deferred `PrefaultOwnerMaps` trigger runs. See
-    /// `Wal::frame_source` for how reads treat them.
+    /// Whether the pages were pre-faulted with `MAP_POPULATE` at mmap time.
+    /// False for the read-only historical maps restored by
+    /// `WalIterator::premap_live_fragments` and for distributed owner maps.
     populated: bool,
 }
 
@@ -503,8 +504,8 @@ impl Wal {
         metrics: Arc<Metrics>,
         prewrite: bool,
     ) -> io::Result<Arc<Self>> {
-        // The owner grants fragments to a remote writer: materialize them in
-        // the background preparer before readiness publishes, never at open.
+        // The owner grants fragments to a remote writer: the background
+        // preparer prepares their files before readiness publishes, never at open.
         Self::open_inner(
             base_path,
             layout,
@@ -545,8 +546,8 @@ impl Wal {
             // load that created the directory fresh has none (its file 0 is a
             // hole or a fallocated extent, and every read inside it sees
             // zeros). The prewrite knob zeroes reopened files at open; fresh
-            // files are allocated only, and the synchronous tier materializes
-            // their lease fragments one at a time.
+            // files are allocated only, and the background preparer prepares
+            // each lease file before readiness publishes it.
             let prewritten_through = if prewrite && !registry.created {
                 registry.files.keys().next_back().map_or(0, |&id| id.0 + 1)
             } else {
@@ -555,7 +556,6 @@ impl Wal {
             let preparation = Arc::new(external::ExternalPreparation::new(
                 prewrite,
                 live_owner,
-                layout.wal_file_size,
                 prewritten_through,
             ));
             if prewrite {
@@ -604,7 +604,6 @@ impl Wal {
         metrics: Arc<Metrics>,
     ) -> io::Result<Arc<Self>> {
         layout.assert_layout();
-        let wal_file_size = layout.wal_file_size;
         let files = WalFiles::load_retained(base_path, &layout)?;
         let deletions = files.deletions.clone();
         Ok(Arc::new(Self {
@@ -617,12 +616,7 @@ impl Wal {
             background_health: Arc::default(),
             retained: true,
             #[cfg(feature = "experimental-distributed")]
-            external_preparation: Arc::new(external::ExternalPreparation::new(
-                false,
-                false,
-                wal_file_size,
-                0,
-            )),
+            external_preparation: Arc::new(external::ExternalPreparation::new(false, false, 0)),
             synced_below: AtomicU64::new(0),
             first_file_created: None,
             // A retained stream is sealed and never gets a writer; its maps
@@ -634,14 +628,6 @@ impl Wal {
     #[cfg(feature = "experimental-distributed")]
     pub(crate) fn external_prewrite_stats(&self) -> (u64, u64, u64) {
         self.external_preparation.stats()
-    }
-
-    /// Fix whether this stream's leases need a fragment zero fill before they
-    /// are exposed. Called once with the durability tier that `attach_frontier`
-    /// freezes on the owner log.
-    #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn set_live_materialize_sync(&self, synchronous: bool) {
-        self.external_preparation.set_materialize_sync(synchronous);
     }
 
     fn is_retained(&self) -> bool {
@@ -710,12 +696,12 @@ impl Wal {
         }
     }
 
-    /// Read a bounded member of an authoritative batch, without hashing/copying
-    /// its siblings. The caller MUST first prove membership from a fully validated
-    /// group and then verify the member's independent digest. This deliberately
-    /// does not validate the parent CRC and is not a general replacement for read.
+    /// Read a bounded sub-range of an authoritative batch span, without
+    /// hashing/copying its siblings. The caller MUST first prove membership from
+    /// a fully validated frame and then verify the record's own CRC. This is not a
+    /// general replacement for read.
     /// Kept crate-private and opt-in so native Db reads retain their CRC contract.
-    #[cfg(feature = "experimental-distributed")]
+    #[cfg(all(test, feature = "experimental-distributed"))]
     fn checked_member_range(
         &self,
         parent: WalPosition,
@@ -727,18 +713,14 @@ impl Wal {
                 "invalid independently verified record range",
             ))
         };
-        let payload_len = parent
-            .frame_len()
-            .checked_sub(CrcFrame::CRC_HEADER_LENGTH)
-            .ok_or_else(invalid)?;
+        let span_len = parent.frame_len();
         let frame_end = parent
             .offset()
             .checked_add(parent.frame_len() as u64)
             .ok_or_else(invalid)?;
         if !parent.is_valid()
-            || parent.frame_len() < CrcFrame::CRC_HEADER_LENGTH
             || range.start > range.end
-            || range.end > payload_len
+            || range.end > span_len
             || frame_end == 0
             || self.layout.locate(parent.offset()).0 != self.layout.locate(frame_end - 1).0
             || self.layout.direct_io
@@ -747,10 +729,10 @@ impl Wal {
             // direct-I/O support is a separate path, not a whole-batch fallback.
             return Err(invalid());
         }
-        Ok(CrcFrame::CRC_HEADER_LENGTH + range.start..CrcFrame::CRC_HEADER_LENGTH + range.end)
+        Ok(range)
     }
 
-    #[cfg(feature = "experimental-distributed")]
+    #[cfg(all(test, feature = "experimental-distributed"))]
     pub(crate) fn plan_record_payload_range(
         &self,
         parent: WalPosition,
@@ -913,7 +895,7 @@ impl Wal {
         self.layout.offset_in_wal_file(position.offset())
     }
 
-    #[cfg(feature = "experimental-distributed")]
+    #[cfg(all(test, feature = "experimental-distributed"))]
     pub(crate) fn read_record_payload_range(
         &self,
         parent: WalPosition,
@@ -1334,6 +1316,26 @@ impl Wal {
             file.sync_all()?;
         }
         File::open(&files.base_path)?.sync_all()
+    }
+
+    /// Persist the files from the one holding `offset` on, and the directory.
+    /// For a caller that knows everything below `offset` is already durable, as
+    /// a fence or a seal of an owner stream does: its cost then follows the
+    /// unsynced tail, not the number of files. Returns the files synced.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn persist_registered_files_from(&self, offset: u64) -> io::Result<usize> {
+        let files = self.files.load_full();
+        let mut synced = 0;
+        for file in files.files.range(self.layout.locate_file(offset)..) {
+            #[cfg(test)]
+            if synced == 0 {
+                FIRST_SYNCED.set(Some(file.0.0));
+            }
+            file.1.sync_all()?;
+            synced += 1;
+        }
+        File::open(&files.base_path)?.sync_all()?;
+        Ok(synced)
     }
 
     /// Profile the same conservative barrier without adding clocks to its
@@ -1803,17 +1805,6 @@ impl WalRandomRead {
             WalRandomRead::File(_) => ReadType::Syscall,
             WalRandomRead::Cached(_) => ReadType::Cached,
             WalRandomRead::CachedFill(fill) => fill.read_type(),
-        }
-    }
-
-    /// Returns a reader over the same bytes starting at `offset`, without
-    /// reopening the underlying file.
-    pub fn skip(self, offset: usize) -> WalRandomRead {
-        match self {
-            WalRandomRead::Mapped(bytes) => WalRandomRead::Mapped(bytes.slice(offset..)),
-            WalRandomRead::Cached(bytes) => WalRandomRead::Cached(bytes.slice(offset..)),
-            WalRandomRead::File(range) => WalRandomRead::File(range.skip(offset)),
-            WalRandomRead::CachedFill(fill) => WalRandomRead::Mapped(fill.read(offset..fill.len())),
         }
     }
 }
@@ -2409,7 +2400,7 @@ mod tests {
         drop(writer);
         let mapped = wal.random_reader_at(position, 0).unwrap();
         let pinned = wal
-            .plan_record_payload_range(position, 0..value.len())
+            .plan_record_payload_range(position, 8..8 + value.len())
             .unwrap()
             .unwrap();
         let ids = wal.file_ids();
@@ -2434,6 +2425,21 @@ mod tests {
         assert!(reopened.wal_iterator_for_writer(0).is_err());
         assert!(reopened.read(position).unwrap().1.is_none());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(feature = "experimental-distributed")]
+    #[test]
+    fn persist_from_an_offset_syncs_only_that_file_and_later_ones() {
+        let dir = tempdir::TempDir::new("persist-from").unwrap();
+        let layout = index_layout(3, 4096);
+        fill_fragments(dir.path(), &layout, 12, 200);
+        let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+        let ids = wal.file_ids();
+        assert!(ids.len() >= 3, "{ids:?}");
+        let last = *ids.last().unwrap();
+        let start = layout.wal_file_range(last).start;
+        assert_eq!(wal.persist_registered_files_from(start).unwrap(), 1);
+        assert_eq!(wal.persist_registered_files_from(0).unwrap(), ids.len());
     }
 
     #[cfg(feature = "experimental-distributed")]

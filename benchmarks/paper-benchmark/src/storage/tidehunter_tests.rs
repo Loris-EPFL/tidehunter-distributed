@@ -42,6 +42,22 @@ fn default_config_spawns_no_memory_reporter() {
 }
 
 #[test]
+fn phase_end_index_save_rebuilds_the_native_control_region() {
+    let (directory, storage) = open_fixture();
+    storage.insert(key(1).into(), vec![1u8; 8].into());
+    let elapsed = storage
+        .save_index_at_phase_end()
+        .expect("native phase-end index save")
+        .expect("native reports the save duration");
+    assert!(elapsed <= Duration::from_secs(60));
+    assert!(
+        directory.path().join("shape_v2.yaml").is_file(),
+        "the native shape file remains beside the saved index"
+    );
+    assert_eq!(storage.get(&key(1)).as_deref(), Some([1u8; 8].as_slice()));
+}
+
+#[test]
 fn batch_write_and_multi_key_read_round_trip() {
     let (_directory, storage) = open_fixture();
     let items: Vec<(Bytes, Bytes)> = (1..=3u8)
@@ -99,7 +115,8 @@ fn memory_gauge_reporter_publishes_index_gauges_after_one_interval() {
     for index in 1..=4u8 {
         storage.insert(key(index).into(), vec![index; 8].into());
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Hang guard only; the loop ends at the reporter's first publication.
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let entries = gauge_value(&registry, "data_map_entries");
         if entries > 0.0 {

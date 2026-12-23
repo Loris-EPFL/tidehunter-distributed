@@ -5,7 +5,7 @@ impl LiveTargetManager {
     /// Finish the target side of one owner retirement whose durable
     /// `cleanup_pending` entry names exactly `(wal_path, device, inode)`. The
     /// caller verified that entry; this call never authorizes deletion. It
-    /// requires no remaining export of the inode and an absent WAL path, syncs
+    /// requires no remaining export of the path and an absent WAL path, syncs
     /// the WAL parent, removes the matching tombstone if present, and syncs
     /// the sealed-marker directory even when the tombstone was already gone,
     /// so a crash after either sync repeats safely. A marker with another
@@ -20,10 +20,13 @@ impl LiveTargetManager {
         if self.poisoned {
             return Err(invalid("target manager is quarantined"));
         }
-        if self.exports.iter().any(|export| {
-            export.file.path == wal_path
-                || (export.file.device, export.file.inode) == (device, inode)
-        }) {
+        self.revoke_unpublished_file(wal_path)?;
+        // By path: the file is unlinked, so a newer one may hold its inode.
+        if self
+            .exports
+            .iter()
+            .any(|export| export.file.path == wal_path)
+        {
             return Err(invalid("retired WAL namespace is still registered"));
         }
         let marker = self.sealed_file(wal_path)?;
@@ -78,6 +81,8 @@ impl LiveTargetManager {
         if self.poisoned {
             return Err(invalid("target manager is quarantined"));
         }
+        // A staged archive shard may still export the file.
+        self.revoke_unpublished_file(path)?;
         if self.exports.iter().any(|export| export.file.path == path) {
             return Err(invalid("WAL namespace is still registered"));
         }

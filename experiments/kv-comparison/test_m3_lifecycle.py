@@ -86,7 +86,7 @@ class CapsuleLayoutTests(unittest.TestCase):
             stack.enter_context(patch.object(
                 nvme_campaign_owner, 'capture_live_owner_identity', return_value={}))
             stack.enter_context(patch.object(cloud, 'confirm_owner_durability',
-                side_effect=lambda proof, tier, index, nonce: {'partition': index}))
+                side_effect=lambda proof, index, nonce: {'partition': index}))
             stack.enter_context(patch.object(cloud, 'environment', return_value={}))
             def upload(clients, cfg, key, archive):
                 saved = root / ('saved-' + archive.name)
@@ -106,11 +106,10 @@ class CapsuleLayoutTests(unittest.TestCase):
                 prep = json.loads(Path(argv[2]).read_text())['live_nvmeof']
                 nqn = 'nqn.2014-08.org.nvmexpress:uuid:01234567-89ab-4def-8123-456789abcdef'
                 keys = ('max_inflight_requests', 'max_inflight_bytes', 'connect_timeout_ms',
-                        'io_timeout_ms', 'inline_reads', 'queue_geometry',
-                        'lease_ahead', 'polled_writes', 'leased_write_window')
+                        'io_timeout_ms', 'queue_geometry',
+                        'polled_writes', 'leased_write_window')
                 live_client = {key: prep[key] for key in keys}
-                live_client.update(host_nqn=nqn, host_id=cloud.live_host_identity(nqn),
-                                   leased_durability=campaign.durability_tier(job))
+                live_client.update(host_nqn=nqn, host_id=cloud.live_host_identity(nqn))
                 (prepared / 'remote.json').write_text(json.dumps(
                     {'tls': {}, 'storage': geometry, 'live_nvme': live_client}))
                 for index in range(2):
@@ -176,7 +175,6 @@ class AdmissionConfigTests(unittest.TestCase):
                         live = cloud.live_nvme_preparation(cfg, job['case_id'], 'rdma')
                         live.update(
                                     inline_reads=job['live_inline_reads'],
-                                    lease_ahead=job['live_lease_ahead'],
                                     polled_writes=job['live_polled_writes'],
                                     queue_geometry={'io_queues': job['live_io_queues'],
                                         'queue_size': job['live_io_queue_size'],
@@ -188,7 +186,6 @@ class AdmissionConfigTests(unittest.TestCase):
                             'durability_tier': campaign.durability_tier(job),
                             'owner_wal_geometry': job['owner_wal_geometry'],
                             'max_batches_per_partition': max(16384, cloud.planned_write_batches_per_partition(job)),
-                            'max_admitted_batches': 1000000,
                             'coordinator_cache_bytes': job['coordinator_cache_bytes'],
                             'owner_wal_member_read': 'async',
                             'polling': job.get('owner_polling', 'adaptive'),

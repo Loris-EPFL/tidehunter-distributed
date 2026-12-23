@@ -83,14 +83,11 @@ impl Running {
         Client::connect(
             &self.endpoint,
             &self.tls,
-            Duration::from_secs(2),
+            PROGRESS_CAP,
             self.config.partition.clone(),
             &shape(),
         )
         .unwrap()
-    }
-    pub(in crate::distributed::tcp) fn endpoint(&self) -> &str {
-        &self.endpoint
     }
 }
 impl Drop for Running {
@@ -110,12 +107,27 @@ fn correlated_lifecycle_control_expires_at_its_separate_deadline_under_stall() {
     let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
     let mut client = server.client();
     client.timeout = Duration::from_secs(5);
-    let request = Request::Fence { epoch: 1 };
+    let request = Request::Fence {
+        epoch: 1,
+        starts: Vec::new(),
+        unsynced_bytes: 0,
+    };
     assert_eq!(request.timeout(client.timeout), LIFECYCLE_TIMEOUT);
     assert_eq!(
         request.timeout(Duration::from_secs(60)),
         Duration::from_secs(60),
         "an explicitly larger lifecycle budget must not shrink",
+    );
+    // The deadline grows with the bytes the owner may have to write back:
+    // 10 GiB at the budgeted 100 MiB/s.
+    let busy = Request::Fence {
+        epoch: 1,
+        starts: Vec::new(),
+        unsynced_bytes: 10 << 30,
+    };
+    assert_eq!(
+        busy.timeout(client.timeout),
+        LIFECYCLE_TIMEOUT + Duration::from_secs(103)
     );
     let inventory = server.node.inventory.lock();
     let started = Instant::now();
@@ -158,7 +170,11 @@ fn owner_session_deadlines_extend_fence() {
     }
 
     let inventory = server.node.inventory.lock();
-    let request = Request::Fence { epoch: 1 };
+    let request = Request::Fence {
+        epoch: 1,
+        starts: Vec::new(),
+        unsynced_bytes: 0,
+    };
     assert!(
         client
             .submit_control(&request, Instant::now() + request.timeout(client.timeout))
@@ -264,6 +280,33 @@ fn observe_idle_readiness_wait(client: &mut Client) {
     }
 }
 
+#[test]
+fn owner_sleeps_while_its_worker_runs_a_request() {
+    let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
+    let mut client = server.client();
+    client.fence_to(1, Vec::new()).unwrap();
+    client.connection_profile(true, true).unwrap();
+    let (entered, release) = server.node.control.pause_next_stream_request();
+    let request = thread::spawn(move || {
+        // The stream is not live: the worker answers with an error.
+        assert!(client.lease_live_extent(1).is_err());
+        client
+    });
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
+    // The request stays on its worker. A session that polls for the reply
+    // yields thousands of times in this window.
+    thread::sleep(Duration::from_millis(100));
+    release.send(()).unwrap();
+    let mut client = request.join().unwrap();
+    let profile = client.connection_profile(true, false).unwrap();
+    assert!(profile.polling.idle_wait_calls != 0);
+    assert!(
+        profile.polling.scheduler_yields < 100,
+        "the owner session polled for its worker: {} yields",
+        profile.polling.scheduler_yields
+    );
+}
+
 fn adaptive_idle_controls_and_shutdown(transport: Transport) {
     let server = Running::with_limits(
         transport,
@@ -274,7 +317,7 @@ fn adaptive_idle_controls_and_shutdown(transport: Transport) {
         },
     );
     let mut client = server.client();
-    client.fence_to(1).unwrap();
+    client.fence_to(1, Vec::new()).unwrap();
     for _ in 0..3 {
         observe_idle_readiness_wait(&mut client);
         assert_eq!(client.status().unwrap().active_epoch, Some(1));
@@ -289,18 +332,6 @@ fn adaptive_idle_tcp_wakes_for_control_request_and_shutdown() {
     adaptive_idle_controls_and_shutdown(Transport::Tcp);
 }
 
-#[cfg(feature = "experimental-fabric")]
-#[test]
-#[ignore = "requires libfabric tcp;ofi_rxm and local network permission"]
-fn software_provider_adaptive_idle_wakes_for_control_request_and_shutdown() {
-    for transport in [
-        software_transport(FabricSecurity::MutualTls),
-        software_transport(FabricSecurity::Trusted),
-    ] {
-        adaptive_idle_controls_and_shutdown(transport);
-    }
-}
-
 fn established_connection_survives_idle_timeout(transport: Transport) {
     let limits = TcpLimits {
         io_timeout: Duration::from_millis(300),
@@ -313,7 +344,14 @@ fn established_connection_survives_idle_timeout(transport: Transport) {
     // contention from other tests on the same disk.
     server
         .node
-        .handle(Request::Fence { epoch: 1 }, limits)
+        .handle(
+            Request::Fence {
+                epoch: 1,
+                starts: Vec::new(),
+                unsynced_bytes: 0,
+            },
+            limits,
+        )
         .unwrap();
     let mut client = server.client();
     thread::sleep(limits.io_timeout + Duration::from_millis(100));
@@ -329,96 +367,6 @@ fn established_tcp_connection_survives_idle_timeout() {
     established_connection_survives_idle_timeout(Transport::Tcp);
 }
 
-#[cfg(feature = "experimental-fabric")]
-#[test]
-#[ignore = "requires libfabric tcp;ofi_rxm software provider"]
-fn established_software_fabric_connection_survives_idle_timeout() {
-    established_connection_survives_idle_timeout(software_transport(FabricSecurity::MutualTls));
-}
-
-#[cfg(feature = "experimental-fabric")]
-#[test]
-#[ignore = "requires libfabric tcp;ofi_rxm software provider"]
-fn software_fabric_owner_transport_aggregate_sums_sessions_and_keeps_closed_ones() {
-    let server = Running::new(
-        software_transport(FabricSecurity::Trusted),
-        WalMemberReadPolicy::Positional,
-    );
-    let sent = |reply: &PartitionStatsReply| {
-        let transport = reply.transport;
-        transport.send_size_le_4k
-            + transport.send_size_le_16k
-            + transport.send_size_le_64k
-            + transport.send_size_gt_64k
-    };
-    let mut first = server.client();
-    first.fence_to(1).unwrap();
-    let mut second = server.client();
-    for client in [&mut first, &mut second] {
-        for _ in 0..8 {
-            assert_eq!(client.status().unwrap().active_epoch, Some(1));
-        }
-    }
-    // A session publishes its counters at the end of every sweep, so its own
-    // later stats request already includes everything it sent before.
-    let both_open = first.partition_stats().unwrap();
-    let second_only = second.partition_stats().unwrap();
-    assert!(sent(&both_open) >= 16, "{:?}", both_open.transport);
-    assert!(sent(&second_only) >= sent(&both_open));
-    drop(first);
-    drop(second);
-    let reopened = server.client().partition_stats().unwrap();
-    assert!(
-        sent(&reopened) >= sent(&second_only),
-        "closed sessions must stay in the total"
-    );
-}
-
-#[cfg(feature = "experimental-fabric")]
-#[test]
-#[ignore = "requires libfabric tcp;ofi_rxm software provider"]
-fn fabric_tcp_native_mode_mismatch_with_tls_fails_closed() {
-    let native_server = Running::new(
-        software_transport(FabricSecurity::Trusted),
-        WalMemberReadPolicy::Positional,
-    );
-    let tls_dir = native_server._temp.path().join("tls-client");
-    fs::create_dir(&tls_dir).unwrap();
-    let mut tls_client = certificates(&tls_dir);
-    tls_client.transport = Transport::Tcp;
-    assert!(
-        Client::connect(
-            &native_server.endpoint,
-            &tls_client,
-            Duration::from_secs(2),
-            native_server.config.partition.clone(),
-            &shape(),
-        )
-        .is_err(),
-        "a TLS client must not be accepted by the native listener",
-    );
-    drop(native_server);
-
-    let tls_server = Running::new(Transport::Tcp, WalMemberReadPolicy::Positional);
-    let native_client = TlsFiles {
-        transport: software_transport(FabricSecurity::Trusted),
-        ca: PathBuf::new(),
-        cert: PathBuf::new(),
-        key: PathBuf::new(),
-        server_name: "trusted-test-cluster".into(),
-    };
-    assert!(
-        Client::connect(
-            &tls_server.endpoint,
-            &native_client,
-            Duration::from_secs(2),
-            tls_server.config.partition.clone(),
-            &shape(),
-        )
-        .is_err(),
-        "a native client must not downgrade to the TLS listener",
-    );
-}
 #[derive(Clone, Copy)]
 enum Fault {
     BadId,
@@ -427,51 +375,11 @@ enum Fault {
     Deadline,
     PartialValid,
 }
-trait FaultPeerIo: Read + Write {}
-impl<T: Read + Write> FaultPeerIo for T {}
-
-#[cfg(feature = "experimental-fabric")]
-struct NativeFaultPeer {
-    endpoint: tidehunter_fabric::Endpoint,
-    _control: DeadlineIo,
-    deadline: Instant,
-}
-#[cfg(feature = "experimental-fabric")]
-impl Read for NativeFaultPeer {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.endpoint.receive(bytes, self.deadline)
-    }
-}
-#[cfg(feature = "experimental-fabric")]
-impl Write for NativeFaultPeer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.endpoint.send(bytes, self.deadline)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        let fence = self.endpoint.accepted_send_fence()?;
-        while self.endpoint.completed_send_fence()? < fence {
-            self.endpoint.progress(self.deadline)?;
-            thread::yield_now();
-        }
-        Ok(())
-    }
-}
-
 /// A scripted owner answers the client's first correlated control request
 /// (a Fence) with a real Fence reply, damaged as `fault` selects.
-fn faulty_peer(fault: Fault, transport: Transport) {
+fn faulty_peer(fault: Fault) {
     let temp = tempdir::TempDir::new("correlated-reply-fault").unwrap();
-    let tls = if transport.is_native() {
-        TlsFiles {
-            transport: transport.clone(),
-            ca: PathBuf::new(),
-            cert: PathBuf::new(),
-            key: PathBuf::new(),
-            server_name: "trusted-test-cluster".to_owned(),
-        }
-    } else {
-        certificates(temp.path())
-    };
+    let tls = certificates(temp.path());
     let config = config(&temp.path().join("node"));
     let node = StorageNode::open(config.clone(), metrics()).unwrap();
     let status = node
@@ -484,7 +392,14 @@ fn faulty_peer(fault: Fault, transport: Transport) {
         )
         .unwrap();
     let response = node
-        .handle(Request::Fence { epoch: 1 }, TcpLimits::default())
+        .handle(
+            Request::Fence {
+                epoch: 1,
+                starts: Vec::new(),
+                unsynced_bytes: 0,
+            },
+            TcpLimits::default(),
+        )
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
@@ -492,27 +407,12 @@ fn faulty_peer(fault: Fault, transport: Transport) {
     let (finished, completed) = mpsc::sync_channel(1);
     let worker = thread::spawn(move || {
         let (socket, _) = listener.accept().unwrap();
-        let mut io = DeadlineIo::new(socket, Duration::from_secs(2)).unwrap();
-        let mut stream: Box<dyn FaultPeerIo> = if transport.is_native() {
-            #[cfg(feature = "experimental-fabric")]
-            {
-                read_transport_mode(&mut io, &transport).unwrap();
-                let endpoint = fabric::bootstrap(&mut io, &transport).unwrap();
-                Box::new(NativeFaultPeer {
-                    endpoint,
-                    _control: io,
-                    deadline: Instant::now() + Duration::from_secs(3),
-                })
-            }
-            #[cfg(not(feature = "experimental-fabric"))]
-            unreachable!("native fault peer requires experimental-fabric")
-        } else {
-            let mut conn = ServerConnection::new(server_config.unwrap()).unwrap();
-            while conn.is_handshaking() {
-                conn.complete_io(&mut io).unwrap();
-            }
-            Box::new(StreamOwned::new(conn, io))
-        };
+        let mut io = DeadlineIo::new(socket, PROGRESS_CAP).unwrap();
+        let mut conn = ServerConnection::new(server_config.unwrap()).unwrap();
+        while conn.is_handshaking() {
+            conn.complete_io(&mut io).unwrap();
+        }
+        let mut stream = StreamOwned::new(conn, io);
         let hello: Envelope<Request> = read_frame(&mut stream, HARD_FRAME_LIMIT).unwrap();
         write_frame(
             &mut stream,
@@ -554,29 +454,27 @@ fn faulty_peer(fault: Fault, transport: Transport) {
         if !matches!(fault, Fault::Truncated) {
             // Keep the peer live until the client accepts/rejects the actual
             // reply. EOF must not make an integrity failure appear to pass.
-            completed.recv_timeout(Duration::from_secs(3)).unwrap();
+            completed.recv_timeout(PROGRESS_CAP).unwrap();
         }
     });
-    let mut client = Client::connect(
-        &endpoint,
-        &tls,
-        Duration::from_secs(2),
-        config.partition,
-        &shape(),
-    )
-    .unwrap();
+    let mut client =
+        Client::connect(&endpoint, &tls, PROGRESS_CAP, config.partition, &shape()).unwrap();
     let timeout = if matches!(fault, Fault::Deadline) {
         Duration::from_millis(40)
     } else {
-        Duration::from_secs(2)
+        PROGRESS_CAP
     };
-    let request = Request::Fence { epoch: 1 };
+    let request = Request::Fence {
+        epoch: 1,
+        starts: Vec::new(),
+        unsynced_bytes: 0,
+    };
     assert!(
         client
             .submit_control(&request, Instant::now() + timeout)
             .unwrap()
     );
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + PROGRESS_CAP;
     loop {
         if client.progress_session().is_err() {
             assert!(!matches!(fault, Fault::PartialValid));
@@ -601,55 +499,23 @@ fn faulty_peer(fault: Fault, transport: Transport) {
 }
 #[test]
 fn unknown_reply_id_fails_connection() {
-    faulty_peer(Fault::BadId, Transport::Tcp);
+    faulty_peer(Fault::BadId);
 }
 #[test]
 fn stale_v2_reply_fails_connection() {
-    faulty_peer(Fault::StaleProtocol, Transport::Tcp);
+    faulty_peer(Fault::StaleProtocol);
 }
 #[test]
 fn truncated_reply_fails_connection() {
-    faulty_peer(Fault::Truncated, Transport::Tcp);
+    faulty_peer(Fault::Truncated);
 }
 #[test]
 fn expired_inflight_deadline_fails_connection() {
-    faulty_peer(Fault::Deadline, Transport::Tcp);
+    faulty_peer(Fault::Deadline);
 }
 #[test]
 fn tls_records_and_frame_header_can_arrive_one_byte_at_a_time() {
-    faulty_peer(Fault::PartialValid, Transport::Tcp);
-}
-#[cfg(feature = "experimental-fabric")]
-#[test]
-#[ignore = "requires libfabric tcp;ofi_rxm software provider"]
-fn fabric_control_violation_closes_a_live_session_without_waiting_for_rpc_deadline() {
-    let server = Running::new(
-        software_transport(FabricSecurity::MutualTls),
-        WalMemberReadPolicy::Positional,
-    );
-    let mut client = server.client();
-    client.fence_to(1).unwrap();
-    assert_eq!(client.status().unwrap().active_epoch, Some(1));
-    client
-        .stream
-        .sock
-        .socket
-        .write_all(b"forbidden post-bootstrap TCP data")
-        .unwrap();
-    // No pending app operation: the result must come from peer-health progress,
-    // not from a request timeout (client=2s, server=3s). Allow scheduler slack.
-    let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        if client.progress_session().is_err() {
-            assert!(client.status().is_err());
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "control violation was not detected"
-        );
-        thread::yield_now();
-    }
+    faulty_peer(Fault::PartialValid);
 }
 
 /// A lease renewal never waits behind an exclusive control. The fence holds
@@ -665,7 +531,7 @@ fn lease_renewal_is_answered_while_an_exclusive_control_holds_the_slot() {
     let mut fencer = server.client();
     let mut renewer = server.client();
     fencer
-        .fence_to(1)
+        .fence_to(1, Vec::new())
         .expect("the first fence activates epoch 1");
     let (entered_tx, entered_rx) = sync_channel(1);
     let (resume_tx, resume_rx) = sync_channel(1);
@@ -673,7 +539,7 @@ fn lease_renewal_is_answered_while_an_exclusive_control_holds_the_slot() {
         let _ = entered_tx.send(());
         let _ = resume_rx.recv();
     }));
-    let fence = std::thread::spawn(move || fencer.fence_to(2));
+    let fence = std::thread::spawn(move || fencer.fence_to(2, Vec::new()));
     assert!(
         entered_rx.recv_timeout(PROGRESS_CAP).is_ok(),
         "the held fence never started, so no exclusive control owns the slot"
@@ -705,7 +571,11 @@ fn correlated_deadline_error_names_the_fence_request() {
     let server = Running::new(Transport::TcpTrusted, WalMemberReadPolicy::Positional);
     let mut client = server.client();
     client.timeout = Duration::from_secs(5);
-    let request = Request::Fence { epoch: 1 };
+    let request = Request::Fence {
+        epoch: 1,
+        starts: Vec::new(),
+        unsynced_bytes: 0,
+    };
     let deadline = Instant::now() + request.timeout(client.timeout);
     assert!(client.submit_control(&request, deadline).unwrap());
     let inventory = server.node.inventory.lock();

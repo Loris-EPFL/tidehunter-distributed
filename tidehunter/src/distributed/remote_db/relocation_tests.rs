@@ -13,14 +13,16 @@
 use super::pipeline_tests::{open_live_fixture_host, trusted_owner_host_config};
 use super::*;
 use crate::distributed::codec::BatchLimits;
-use crate::distributed::durability::DurabilityTier;
+
 use crate::distributed::group::GroupLimits;
 use crate::distributed::sui::Db;
-use crate::distributed::tcp::{LeasedSync, LiveClientConfig, ServeShutdown, TcpLimits, Transport};
+use crate::distributed::tcp::{LiveClientConfig, ServeShutdown, TcpLimits, Transport};
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use crate::{Decision, RelocationObservation, RelocationTestError};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+mod reclaimed;
 
 const KIB: u64 = 1024;
 const FILE: u64 = 1024 * KIB;
@@ -141,6 +143,17 @@ struct Fixture {
 
 impl Fixture {
     fn new(owners: u32, shape: KeyShape) -> Self {
+        Self::with(owners, shape, TcpLimits::default(), |_| {})
+    }
+
+    /// Owners that negotiate `limits`, and a coordinator configuration that
+    /// `configure` changes before it is provisioned.
+    fn with(
+        owners: u32,
+        shape: KeyShape,
+        limits: TcpLimits,
+        configure: impl FnOnce(&mut RemoteDatabaseConfig),
+    ) -> Self {
         let root = tempdir::TempDir::new("r1-relocation").unwrap();
         let tls = TlsFiles {
             transport: Transport::TcpTrusted,
@@ -181,13 +194,12 @@ impl Fixture {
             tls,
             timeout: Duration::from_secs(60),
             admission_timeout: None,
-            max_admitted_batches: 8192,
             max_pending_batches: 64,
+            fixed_window: false,
             max_pending_bytes: 32 * 1024 * KIB as usize,
             inbox_spin_us: 0,
             ack_spin_us: 0,
             owner_append_occupancy: 16,
-            pipelined_writes: true,
             leased_submit_redrain: true,
             target_inflight: None,
             max_wait_us: 0,
@@ -196,11 +208,7 @@ impl Fixture {
             tracker_linger_us: 200,
             read_cache_bytes: 0,
             read_memory_allowance_bytes: 128 * 1024 * KIB as usize,
-            read_lanes: Some(1),
-            read_grants_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_LANE,
-            read_pins_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_READ_PINS_PER_LANE,
-            max_inline_reads_per_lane: RemoteDatabaseConfig::DEFAULT_MAX_INLINE_READS_PER_LANE,
-            pin_read_lanes: false,
+            read_grants_per_owner: RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER,
             cpu_dma_latency: false,
             max_pending_reads: 64,
             max_pending_read_bytes: 16 * 1024 * KIB as usize,
@@ -208,27 +216,20 @@ impl Fixture {
             coordinator_lease_ms: 5_000,
             resume_transient_writes: true,
             live_nvme: LiveClientConfig {
-                lease_ahead: true,
                 polled_writes: false,
                 host_nqn: "nqn.2026-01.test:r1-relocation".into(),
                 host_id: [5; 16],
                 owner_identities: Default::default(),
                 leased_write_window: Some(4),
-                leased_sync: LeasedSync::PerFrameFua,
-                leased_flush_min_frame_bytes: 0,
                 max_inflight_requests: 32,
                 max_inflight_bytes: 4 * 1024 * KIB as usize,
                 connect_timeout_ms: 10000,
                 io_timeout_ms: 30000,
-                leased_durability: DurabilityTier::Native,
-                inline_reads: true,
                 queue_geometry: Default::default(),
                 archive_io_queues: None,
                 archive_queue_size: None,
                 archive_read_io_cap: None,
             },
-            durable_cut: Default::default(),
-            frame_packing: Default::default(),
             // These fixtures exercise full-budget relocation against
             // native_config's 100%; the production default of 5% is pinned
             // by HybridIndexConfig's own tests.
@@ -248,16 +249,14 @@ impl Fixture {
             let serving = host;
             let stopping = Arc::clone(&stop);
             let tls = config.tls.clone();
-            let server = thread::spawn(move || {
-                serving
-                    .serve(listener, tls, TcpLimits::default(), stopping)
-                    .unwrap()
-            });
+            let server =
+                thread::spawn(move || serving.serve(listener, tls, limits, stopping).unwrap());
             started.push(Owner {
                 stop,
                 server: Some(server),
             });
         }
+        configure(&mut config);
         authority_lifecycle::provision_for_test(
             &root.path().join("authority"),
             &shape,
@@ -297,6 +296,58 @@ impl Fixture {
             .join(format!("wal_{index:016x}"))
             .exists()
     }
+}
+
+/// Forwards each connection to `owner`; while `refuse` is set, a new one is
+/// closed at once, as by a network that drops it.
+fn refusing_proxy(owner: std::net::SocketAddr, refuse: Arc<AtomicBool>) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(client) = client else { break };
+            if refuse.load(Ordering::SeqCst) {
+                continue;
+            }
+            let server = std::net::TcpStream::connect(owner).unwrap();
+            let pairs = [
+                (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                (server, client),
+            ];
+            for (mut from, mut to) in pairs {
+                thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+    address
+}
+
+/// One new owner connection that fails during a relocation pass must only
+/// defer the pass: every open session, so writes and reads, is unaffected.
+#[test]
+fn a_dropped_maintenance_connection_defers_the_pass() {
+    let policy = Policy::new();
+    let refuse = Arc::new(AtomicBool::new(false));
+    let fixture = Fixture::with(1, shape(&policy, &["a"]), TcpLimits::default(), |config| {
+        let owner = config.endpoints[0].address.parse().unwrap();
+        config.endpoints[0].address = refusing_proxy(owner, Arc::clone(&refuse)).to_string();
+    });
+    let db = fixture.open();
+    let a = db.ks("a");
+    for sequence in 0..8 {
+        write(&db, sequence, &[a]);
+    }
+    db.flush().unwrap();
+    let remote = db.remote_for_test();
+    refuse.store(true, Ordering::SeqCst);
+    remote.background_relocation_pass(&AtomicBool::new(false));
+    refuse.store(false, Ordering::SeqCst);
+    remote
+        .ensure_healthy()
+        .unwrap_or_else(|error| panic!("the database stopped: {error}"));
 }
 
 /// Commit one batch whose member `m` is `key(sequence, m)` in `keyspaces[m]`.
@@ -366,6 +417,62 @@ fn observe(db: &Db) -> RelocationObservation {
         .0
 }
 
+/// A relocation page reply holds at most one TCP frame: a batch of many tiny
+/// puts splits over several replies, and the pass still filters its members in
+/// order, stops at the Stop member inside it, reclaims the files before it and
+/// leaves the database serving.
+#[test]
+fn a_batch_split_across_relocation_replies_keeps_its_order_and_stop() {
+    const FILLERS: u64 = 200;
+    const TINY: u64 = 600;
+    const STOP: u64 = 400;
+    const FIRST_TINY: u64 = 10_000;
+    let policy = Policy::new();
+    let fixture = Fixture::with(
+        1,
+        shape(&policy, &["a"]),
+        TcpLimits {
+            max_frame_bytes: 8192,
+            ..TcpLimits::default()
+        },
+        |config| config.storage.batch_limits.max_operations = 1024,
+    );
+    let db = fixture.open();
+    let a = db.ks("a");
+    for sequence in 0..FILLERS {
+        write(&db, sequence, &[a]);
+    }
+    let mut batch = db.write_batch();
+    for sequence in FIRST_TINY..FIRST_TINY + TINY {
+        let mut tiny = sequence.to_be_bytes().to_vec();
+        tiny.push(0);
+        batch.write(a, key(sequence, 0), tiny);
+    }
+    batch.commit().unwrap();
+    let generation = address(&db, a, 0).segment_generation;
+    assert!(fixture.wal_file_exists(0, generation, 0));
+
+    policy.set(Some((FIRST_TINY + STOP, 0)), FIRST_TINY + STOP);
+    let observation = observe(&db);
+    let mut expected: Vec<_> = (0..FILLERS)
+        .chain(FIRST_TINY..FIRST_TINY + STOP)
+        .map(|sequence| (a, sequence, 0, Decision::Remove))
+        .collect();
+    expected.push((a, FIRST_TINY + STOP, 0, Decision::StopRelocation));
+    assert_eq!(callbacks(&observation), expected);
+    for sequence in FIRST_TINY..FIRST_TINY + TINY {
+        assert_eq!(
+            exists(&db, a, sequence, 0),
+            sequence >= FIRST_TINY + STOP,
+            "put {sequence} of the split batch"
+        );
+    }
+    assert!(!exists(&db, a, 0, 0));
+    assert!(!fixture.wal_file_exists(0, generation, 0));
+    write(&db, FILLERS, &[a]);
+    assert!(exists(&db, a, FILLERS, 0));
+}
+
 /// `(keyspace, sequence, member, decision)` of each callback, in order.
 fn callbacks(observation: &RelocationObservation) -> Vec<(KeySpace, u64, u8, Decision)> {
     observation
@@ -414,6 +521,54 @@ fn visible(db: &Db, keyspace: KeySpace, writes: u64) -> Vec<(u64, u8)> {
         .flat_map(|sequence| (0..2).map(move |member| (sequence, member)))
         .filter(|&(sequence, member)| exists(db, keyspace, sequence, member))
         .collect()
+}
+
+/// A filter read that fails on a deadline or a refused request defers the
+/// pass. A short read stops the database, as in single-node.
+#[test]
+fn a_filter_read_error_defers_or_stops_the_pass_by_kind() {
+    let policy = Policy::new();
+    let fixture = Fixture::new(1, shape(&policy, &["a"]));
+    let db = fixture.open();
+    let a = db.ks("a");
+    for sequence in 0..8 {
+        write(&db, sequence, &[a]);
+    }
+    db.flush().unwrap();
+    let remote = db.remote_for_test();
+    let cancel = AtomicBool::new(false);
+    // The filter values come from a page read; when it fails, the pass reads
+    // each record alone and classifies that read's error.
+    remote
+        .value_reader()
+        .set_read_many_fault_for_test(Some(std::io::ErrorKind::TimedOut));
+    for kind in [
+        std::io::ErrorKind::TimedOut,
+        std::io::ErrorKind::NotConnected,
+        std::io::ErrorKind::Other,
+    ] {
+        remote.value_reader().set_read_fault_for_test(Some(kind));
+        remote.background_relocation_pass(&cancel);
+        remote
+            .ensure_healthy()
+            .unwrap_or_else(|error| panic!("{kind:?} only defers the pass: {error}"));
+    }
+    assert_eq!(
+        remote
+            .value_reader()
+            .service_for_test()
+            .relocation_deferrals_for_test(),
+        3,
+        "each deferred pass is counted once"
+    );
+    remote
+        .value_reader()
+        .set_read_fault_for_test(Some(std::io::ErrorKind::UnexpectedEof));
+    remote.background_relocation_pass(&cancel);
+    assert!(
+        remote.ensure_healthy().is_err(),
+        "a short filter read stops the database"
+    );
 }
 
 /// Callbacks follow the global logical order across owners, and the first

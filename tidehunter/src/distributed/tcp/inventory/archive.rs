@@ -65,62 +65,39 @@ impl NodeInventory {
             let log = self
                 .logs
                 .get(&sealed_epoch)
-                .cloned()
                 .ok_or_else(|| TcpError::new("sealed archive generation missing"))?;
             let file_bytes = log.config().wal_file_bytes;
-            let mut after = None;
-            loop {
-                let page = log.wal_file_page(after, 256).map_err(TcpError::component)?;
-                let Some(last) = page.last().copied() else {
-                    break;
+            for file_index in log.retained_file_indices().map_err(TcpError::component)? {
+                let Some((path, metadata)) = log
+                    .live_file_metadata(file_index)
+                    .map_err(TcpError::component)?
+                else {
+                    continue;
                 };
-                for offset in page {
-                    if log.is_pending_file_retirement(offset) {
-                        continue;
-                    }
-                    let file_index = offset / file_bytes;
-                    match log.live_segment(file_index) {
-                        Ok(segment) => {
-                            let metadata =
-                                fs::metadata(&segment.path).map_err(TcpError::component)?;
-                            if metadata.blocks().saturating_mul(512) < segment.bytes {
-                                if let Some(target) = target
-                                    && target
-                                        .sealed_file(&segment.path)
-                                        .map_err(TcpError::component)?
-                                        .is_some()
-                                {
-                                    return Err(TcpError::new(
-                                        "marked sealed WAL file has invalid geometry",
-                                    ));
-                                }
-                                // An unallocated successor file has no live data.
-                                continue;
-                            }
-                            segments.push(segment);
-                        }
-                        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                        }
-                        // An unallocated successor file is empty or holds only
-                        // a preallocated fragment; it has no live segment. A
-                        // marked file with another length is a damaged retained
-                        // file and is refused before it can disappear silently.
-                        Err(StorageError::Invalid("invalid live namespace geometry")) => {
-                            if let Some(target) = target
-                                && target
-                                    .sealed_file(&log.live_file_path(file_index))
-                                    .map_err(TcpError::component)?
-                                    .is_some()
-                            {
-                                return Err(TcpError::new(
-                                    "marked sealed WAL file has invalid geometry",
-                                ));
-                            }
-                        }
-                        Err(error) => return Err(TcpError::component(error)),
-                    }
+                if !metadata.is_file() || metadata.len() > file_bytes {
+                    return Err(TcpError::component(StorageError::Invalid(
+                        "invalid WAL file",
+                    )));
                 }
-                after = Some(last);
+                if metadata.len() == file_bytes
+                    && metadata.blocks().saturating_mul(512) >= file_bytes
+                {
+                    segments.push(
+                        log.live_segment_of(file_index, path, &metadata)
+                            .map_err(TcpError::component)?,
+                    );
+                } else if let Some(target) = target
+                    && target
+                        .sealed_file(&path)
+                        .map_err(TcpError::component)?
+                        .is_some()
+                {
+                    // An unallocated successor file is empty or holds only a
+                    // preallocated fragment and has no live data. A marked
+                    // file in that state is a damaged retained file and is
+                    // refused before it can disappear silently.
+                    return Err(TcpError::new("marked sealed WAL file has invalid geometry"));
+                }
             }
         }
         segments.sort_by_key(|segment| (segment.generation, segment.file_index));
@@ -162,7 +139,12 @@ impl NodeInventory {
         let target = target_slot
             .as_mut()
             .ok_or_else(|| TcpError::new("live archive requires a configured live target"))?;
-        let segments = inventory.retained_archive_segments(epoch, Some(target))?;
+        // The fence of this epoch listed these files for its report. A retry
+        // after a failure lists them again.
+        let segments = match inventory.fenced_archive_files.take() {
+            Some((fenced, segments)) if fenced == epoch => segments,
+            _ => inventory.retained_archive_segments(epoch, Some(target))?,
+        };
         let files_per_shard = usize::try_from(FILES_PER_SUBSYSTEM).unwrap_or(usize::MAX);
         let expected_shards = u32::try_from(segments.len().div_ceil(files_per_shard))
             .map_err(|_| TcpError::new("archive shard count exceeds u32"))?;
@@ -172,15 +154,9 @@ impl NodeInventory {
             ));
         }
         // Validate the owner MR/QP inequality before any archive configfs
-        // object is created. The old attached controllers are still linked
-        // until the archive is verified and published.
+        // object is created. Subsystems of earlier generations are disabled
+        // before any new connect, so their controllers are not charged.
         let current_shards = u64::from(inventory.current_controller_count(epoch)?);
-        let old_attached = u64::from(inventory.old_attached_controller_count(epoch));
-        let old_geometry = LiveQueueGeometry {
-            io_queues: write_geometry.io_queues.max(geometry.io_queues),
-            poll_queues: write_geometry.poll_queues.max(geometry.poll_queues),
-            queue_size: write_geometry.queue_size.max(geometry.queue_size),
-        };
         inventory
             .archive_budget
             .validate_archive(
@@ -188,8 +164,6 @@ impl NodeInventory {
                 write_geometry,
                 u64::from(expected_shards),
                 geometry,
-                old_attached,
-                old_geometry,
             )
             .map_err(|error: ControllerBudgetExhausted| {
                 TcpError::with_kind(io::ErrorKind::OutOfMemory, error.to_string())
@@ -239,7 +213,7 @@ impl NodeInventory {
                     // A staged shard whose set differs from the actual archive
                     // set is torn down and rebuilt from the actual set.
                     inventory
-                        .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)))
+                        .released(|| target.revoke_subsystems(std::slice::from_ref(&nqn)))
                         .map_err(TcpError::component)?;
                     inventory
                         .released(|| target.export_archive_shard(&nqn, &items))
@@ -271,36 +245,27 @@ impl NodeInventory {
                 .released(|| target.publish_archive_shard(&shard.nqn))
                 .map_err(TcpError::component)?;
         }
-        // The archive is built and verified before any old subsystem is
-        // disabled. Keep the active epoch's current subsystem and the new
-        // archive. Old archive shards are read-only and superseded by the new
-        // archive: keep them through the synchronous sweep, unpublish them so
-        // no new controller can attach, and defer their namespace teardown
-        // until after the new archive serves. The old writable subsystem is
-        // revoked synchronously, so fencing holds before ArchiveReady.
+        // The archive is built and verified before any old subsystem goes.
+        // Keep the active epoch's current subsystem and the new archive; every
+        // other one loses its port links before ArchiveReady, which starts the
+        // deletion of its controllers (asynchronous, so no drain), and is torn
+        // down afterwards. The old epoch is
+        // fenced already: its files in use are protected and drained, and no
+        // writer is left on the others.
         let mut keep_nqns: Vec<String> = shards.iter().map(|shard| shard.nqn.clone()).collect();
         for ((binding_epoch, _), (_, binding, _)) in &inventory.live_bindings {
             if *binding_epoch == epoch && !keep_nqns.iter().any(|nqn| nqn == &binding.nqn) {
                 keep_nqns.push(binding.nqn.clone());
             }
         }
-        let old_archive_nqns: Vec<String> = inventory
-            .released(|| target.owned_archive_subsystem_nqns())
-            .map_err(TcpError::component)?
-            .into_iter()
-            .filter(|nqn| !keep_nqns.iter().any(|keep| keep == nqn))
-            .collect();
-        let mut sweep_keep = keep_nqns.clone();
-        sweep_keep.extend(old_archive_nqns.iter().cloned());
-        inventory
-            .released(|| target.revoke_except_subsystems(&sweep_keep))
+        let old_nqns = inventory
+            .released(|| {
+                let old = target.owned_subsystem_nqns_except(&keep_nqns)?;
+                target.unpublish_subsystems(&old)?;
+                Ok::<_, io::Error>(old)
+            })
             .map_err(TcpError::component)?;
-        if !old_archive_nqns.is_empty() {
-            inventory
-                .released(|| target.unpublish_subsystems(&old_archive_nqns))
-                .map_err(TcpError::component)?;
-            inventory.pending_archive_revoke = old_archive_nqns;
-        }
+        inventory.pending_archive_revoke = old_nqns;
         inventory
             .live_bindings
             .retain(|(binding_epoch, _), _| *binding_epoch >= epoch);
@@ -311,7 +276,7 @@ impl NodeInventory {
             }
             inventory
                 .live_bindings
-                .insert(key, (segment, binding, false));
+                .insert(key, (segment, binding, BindingAccess::ReadOnly));
         }
         let state = LiveArchiveState {
             epoch,
@@ -395,8 +360,8 @@ impl NodeInventory {
                 let exported =
                     inventory.released(|| target.export_archive_shard_staged(&nqn, &items));
                 if let Err(error) = exported {
-                    if let Err(cleanup) = inventory
-                        .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)))
+                    if let Err(cleanup) =
+                        inventory.released(|| target.revoke_subsystems(std::slice::from_ref(&nqn)))
                     {
                         return Err(TcpError::new(format!(
                             "archive staging export failed: {error}; cleanup failed: {cleanup}"
@@ -407,13 +372,13 @@ impl NodeInventory {
             }
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 inventory
-                    .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)))
+                    .released(|| target.revoke_subsystems(std::slice::from_ref(&nqn)))
                     .map_err(TcpError::component)?;
                 let exported =
                     inventory.released(|| target.export_archive_shard_staged(&nqn, &items));
                 if let Err(error) = exported {
-                    if let Err(cleanup) = inventory
-                        .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)))
+                    if let Err(cleanup) =
+                        inventory.released(|| target.revoke_subsystems(std::slice::from_ref(&nqn)))
                     {
                         return Err(TcpError::new(format!(
                             "archive staging export failed: {error}; cleanup failed: {cleanup}"
@@ -460,7 +425,7 @@ impl NodeInventory {
             .collect();
         if !staged.is_empty() {
             inventory
-                .released(|| target.revoke_archive_subsystems(&staged))
+                .released(|| target.revoke_subsystems(&staged))
                 .map_err(TcpError::component)?;
         }
         Ok(())

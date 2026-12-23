@@ -21,7 +21,6 @@
 use super::{HybridTable, PublishedMutation, RelocationApply, member_offset, position, version};
 use crate::cell::CellId;
 use crate::distributed::codec::RecordKind;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
@@ -95,7 +94,7 @@ struct Differential {
 impl Differential {
     fn open(name: &str, cached: bool) -> Self {
         let dir = TempDir::new(name).expect("scratch directory");
-        let cuts = CutSources::new(1, DurabilityTier::Native);
+        let cuts = CutSources::new(1);
         let metrics = Metrics::new();
         let table = HybridTable::open(
             dir.path(),
@@ -116,7 +115,7 @@ impl Differential {
 
     fn reopen(&mut self) {
         let config = self.table.config().clone();
-        self.cuts = CutSources::new(2, DurabilityTier::Native);
+        self.cuts = CutSources::new(2);
         self.table = HybridTable::open(
             self.dir.path(),
             shape(),
@@ -164,7 +163,6 @@ impl Differential {
                 .expect("publish");
         }
         self.table.advance_applied(version(sequence + 1));
-        self.cuts.set_durable(version(sequence + 1));
     }
 
     /// One forced pass: flushes every dirty cell, waits for the flushers, and
@@ -292,7 +290,7 @@ fn cached_and_uncached_hybrids_read_the_same_across_flush_promotion_relocation_a
     for table in [&cached, &uncached] {
         let ks = table.ks();
         let cell = table.cell();
-        let (view, latch) = table
+        let view = table
             .table
             .relocation_view(ks, &cell, cut)
             .expect("relocation view");
@@ -319,7 +317,6 @@ fn cached_and_uncached_hybrids_read_the_same_across_flush_promotion_relocation_a
                 &[(0u32, 1u64, 2_000_000u64)],
             )
             .expect("relocation apply");
-        drop(latch);
     }
     assert_identical(&cached, &uncached, cut, "after the relocation");
     for table in [&cached, &uncached] {

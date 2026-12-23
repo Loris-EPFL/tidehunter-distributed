@@ -459,19 +459,19 @@ class CaseIdentityTests(unittest.TestCase):
         for stage in ("queue", "submit", "cq", "control", "validation", "publication",
                       "namespace_setup", "read_io", "read_io_inline"):
             counters.update({stage + "_ns": 0, stage + "_samples": 0})
-        counters.update(lane_inflight_samples=2, lane_inflight_request_sum=3, grant_hits=4,
-                        copy_bytes_avoided=4096, delivery_ns=200, delivery_samples=2)
+        counters.update(grant_misses=4, copy_bytes_avoided=4096, delivery_ns=200,
+                        delivery_samples=2)
         evidence = {"scope": "measurement_boundary", "deltas": {"available": False},
                     "live_nvmeof": {"available": True, "counters": counters},
-                    "live_nvmeof_peaks": {"lane_inflight_request_max": {"at_start": 2, "at_end": 5},
-                                           "lane_inflight_op_max": {"at_start": None, "at_end": None}},
+                    "live_nvmeof_peaks": {"max_leased_in_flight": {"at_start": 2, "at_end": 5},
+                                           "max_leased_seal_members": {"at_start": None, "at_end": None}},
                     "client_pool": {"available": True, "counters": {"connections_replaced": 1}}}
         text = campaign.measurement_read_metrics(evidence, {})
-        self.assertIn('counter="grant_hits"} 4', text)
+        self.assertIn('counter="grant_misses"} 4', text)
         self.assertIn('kv_live_nvmeof_bytes{scope="measurement_boundary",counter="copy_bytes_avoided"} 4096', text)
         self.assertIn('stage="delivery",statistic="sum"} 2e-07', text)
-        self.assertIn('scope="node_lifetime",boundary="end",peak="lane_inflight_request_max"} 5', text)
-        self.assertNotIn('peak="lane_inflight_op_max"', text)
+        self.assertIn('scope="node_lifetime",boundary="end",peak="max_leased_in_flight"} 5', text)
+        self.assertNotIn('peak="max_leased_seal_members"', text)
         self.assertIn('counter="connections_replaced"} 1', text)
         counters.update(lease_exchanges=2, adoption_history_full_settles=1,
                         adoption_async_ns=0, adoption_async_samples=0,
@@ -481,22 +481,18 @@ class CaseIdentityTests(unittest.TestCase):
         self.assertNotIn('stage="adoption_async",statistic="sum"', text)
         self.assertIn('stage="adoption_settle",statistic="sum"} 3e-08', text)
         # Run 13 first launch: the engine exports owner lease/adoption profiles and lease-ahead counts.
-        counters.update(lease_reserve_ns=60177392, lease_namespace_sync_ns=199, lease_publish_ns=2807,
+        counters.update(lease_reserve_ns=60177392, lease_publish_ns=2807,
                         lease_profile_samples=3, adopt_owner_ns=356584672, adopt_close_scan_ns=86328087,
                         adopt_close_scan_bytes=4096, adopt_profile_samples=93, extent_preleases=2,
                         extent_switch_waits=0, leased_worker_waits=20, leased_worker_wait_timeouts=1,
-                        leased_flushes=3, leased_flush_ns=200, leased_flush_samples=3,
-                        leased_flush_covered_frames=12, read_lane_pin_failures=0)
+                        read_lane_pin_failures=0)
         text = campaign.measurement_read_metrics(evidence, {})
         self.assertIn('counter="extent_preleases"} 2', text)
         self.assertIn('counter="lease_reserve_ns"} 60177392', text)
         self.assertIn('kv_live_nvmeof_bytes{scope="measurement_boundary",counter="adopt_close_scan_bytes"} 4096', text)
         self.assertIn('counter="leased_worker_waits"} 20', text)
         self.assertIn('counter="leased_worker_wait_timeouts"} 1', text)
-        for name, value in (('leased_flushes', 3), ('leased_flush_ns', 200),
-                            ('leased_flush_samples', 3), ('leased_flush_covered_frames', 12),
-                            ('read_lane_pin_failures', 0)):
-            self.assertIn(f'counter="{name}"}} {value}', text)
+        self.assertIn('counter="read_lane_pin_failures"} 0', text)
         counters["unknown_leased_counter"] = 0
         with self.assertRaises(ValueError):
             campaign.measurement_read_metrics(evidence, {})
@@ -525,22 +521,12 @@ class CaseIdentityTests(unittest.TestCase):
                      "leased_submit_ready_left_full_batches", "leased_deferred_submits"):
             self.assertIn(f'kv_live_nvmeof_events{{scope="measurement_boundary",counter="{name}"}} 1', text)
 
-    def test_readable_ack_subintervals_and_wait_polls_export(self):
+    def test_wait_polls_export(self):
         counters = dict.fromkeys(campaign.live_nvmeof_expected_counters(), 0)
-        counters.update({"leased_put_readable_own_ns": 7, "leased_put_readable_own_samples": 2,
-                         "leased_put_readable_prefix_ns": 11, "leased_put_readable_prefix_samples": 2,
-                         "leased_worker_wait_polls": 5})
+        counters.update({"leased_worker_wait_polls": 5})
         text = campaign.measurement_read_metrics(
             {"scope": "measurement_boundary", "deltas": {"available": False},
              "live_nvmeof": {"available": True, "counters": counters}}, {})
-        # Own plus prefix are the two halves of the acknowledgement wait; each
-        # keeps its own sample count and neither replaces the ack stage.
-        for stage, total, samples in (("leased_put_readable_own", 7, 2),
-                                      ("leased_put_readable_prefix", 11, 2)):
-            self.assertIn(f'kv_live_nvmeof_stage_samples{{scope="measurement_boundary",'
-                          f'stage="{stage}"}} {samples}', text)
-            self.assertIn(f'kv_live_nvmeof_stage_seconds{{scope="measurement_boundary",'
-                          f'stage="{stage}",statistic="sum"}} {total / 1e9}', text)
         self.assertIn('kv_live_nvmeof_events{scope="measurement_boundary",'
                       'counter="leased_worker_wait_polls"} 5', text)
 
@@ -637,32 +623,14 @@ class CaseIdentityTests(unittest.TestCase):
     def test_q0_counter_contract_has_exact_fields_and_measured_rates(self):
         fixture = json.loads((Path(__file__).parent / "q0_overhead_counter_fields.json").read_text())
         self.assertEqual(tuple(fixture), campaign.Q0_OVERHEAD_FIELDS)
-        counters = dict(zip(fixture, (30, 6)))
+        counters = dict(zip(fixture, (6,)))
         evidence = {"scope": "measurement_boundary", "deltas": {"available": False},
                     "q0_overhead": {"elapsed_ns": 2_000_000_000, "counts": counters}}
         text = campaign.measurement_read_metrics(evidence, {})
-        self.assertIn('kv_q0_events_per_second{scope="measurement_boundary",event="live_frontier_installs"} 15', text)
         self.assertIn('kv_q0_events_per_second{scope="measurement_boundary",event="durable_cut_nudges"} 3', text)
         counters["extra"] = 1
         with self.assertRaisesRegex(ValueError, "invalid Q0 overhead counter"):
             campaign.measurement_read_metrics(evidence, {})
-
-    def test_new_transport_observations_do_not_require_cq_timing(self):
-        evidence = read_diagnostics()
-        counters = evidence["profile"]["counters"]
-        counters.update(read_profile_transport_progress_available=1,
-                        read_profile_transport_send_size_le_4k=7,
-                        read_profile_transport_send_post_eagain=2,
-                        read_profile_transport_send_post_retries=1,
-                        read_profile_transport_cq_idle_waits=4,
-                        read_profile_admission_retry_credit=3)
-        text = campaign.read_diagnostic_metrics(evidence, {})
-        for field, value in (("send_size_le_4k", 7), ("send_post_eagain", 2),
-                             ("send_post_retries", 1), ("cq_idle_waits", 4)):
-            self.assertIn(f'counter="{field}"}} {value}', text)
-        self.assertIn('counter="read_profile_admission_retry_credit"} 3', text)
-        counters["read_profile_transport_progress_available"] = 0
-        self.assertNotIn('counter="send_post_eagain"', campaign.read_diagnostic_metrics(evidence, {}))
 
     def test_sealed_reader_new_fields_are_lifetime_snapshots(self):
         reader = {"partition": 1, "admitted_sqes": 8, "merged_members": 3,
@@ -682,13 +650,26 @@ class CaseIdentityTests(unittest.TestCase):
     def test_live_write_new_counters_are_exported_without_inventing_clocks(self):
         evidence = live_write_diagnostics()
         counters = evidence["profile"]["stages"]["live_nvmeof"]
-        counters.update(grant_hits=2, copy_bytes_avoided=128, controller_connect_ns=0,
+        counters.update(grant_misses=2, copy_bytes_avoided=128, controller_connect_ns=0,
                         controller_connect_samples=0, delivery_ns=9, delivery_samples=1)
         text = campaign.write_diagnostic_metrics(evidence, {})
-        self.assertIn('counter="grant_hits"} 2', text)
+        self.assertIn('counter="grant_misses"} 2', text)
         self.assertIn('counter="copy_bytes_avoided"} 128', text)
         self.assertIn('stage="delivery_ns"} 9e-09', text)
         self.assertNotIn('stage="controller_connect_ns"', text)
+
+    def test_lock_evidence_without_an_armed_profile_is_not_exported_as_zero(self):
+        counters = dict.fromkeys(campaign.live_nvmeof_expected_counters(), 0)
+        counters.update(lock_index_row_acquisitions=0, lock_index_row_contended=0)
+        evidence = {"available": True, "counters": counters}
+        text = campaign.live_nvmeof_metrics(evidence, {})
+        self.assertNotIn('counter="lock_', text)
+        self.assertIn("kv_live_nvmeof_events", text)
+        # An armed cell exports every class, also one that saw no contention.
+        counters["lock_index_row_acquisitions"] = 5
+        text = campaign.live_nvmeof_metrics(evidence, {})
+        self.assertIn('counter="lock_index_row_acquisitions"} 5', text)
+        self.assertIn('counter="lock_index_row_contended"} 0', text)
 
     def test_live_write_profile_fields_and_shared_clocks_match_rust_contract(self):
         expected = json.loads(Path(__file__).with_name("live_nvmeof_write_profile_fields.json").read_text())
@@ -696,7 +677,7 @@ class CaseIdentityTests(unittest.TestCase):
         evidence = live_write_diagnostics()
         counters = dict.fromkeys(expected, 0) | evidence["profile"]["stages"]["live_nvmeof"]
         evidence["profile"]["stages"]["live_nvmeof"] = counters
-        clocks = {"lease_reserve_ns": 125_000_000, "lease_namespace_sync_ns": 250_000_000,
+        clocks = {"lease_reserve_ns": 125_000_000,
                   "lease_publish_ns": 375_000_000, "adopt_owner_ns": 500_000_000,
                   "adopt_close_scan_ns": 625_000_000}
         events = {"lease_profile_samples": 2, "adopt_profile_samples": 3,
@@ -956,17 +937,6 @@ class CaseIdentityTests(unittest.TestCase):
         self.assertIn("kv_case_read_diagnostic_operations", text)
         self.assertNotIn("198.18.0.15", text)
 
-    def test_retired_read_retry_counters_remain_admissible_without_exporting_them(self):
-        evidence = read_diagnostics()
-        evidence["profile"]["counters"].update(
-            read_profile_admission_retry_credit=1,
-            read_profile_admission_retry_config=2,
-            read_profile_admission_retry_mixed=3)
-        text = campaign.read_diagnostic_metrics(evidence, {})
-        self.assertIn('counter="read_profile_admission_retry_credit"', text)
-        self.assertNotIn("read_profile_admission_retry_config", text)
-        self.assertNotIn("read_profile_admission_retry_mixed", text)
-
     def test_read_diagnostics_no_data_and_validation(self):
         self.assertEqual(campaign.read_diagnostic_metrics(None, {}), "")
         evidence = read_diagnostics()
@@ -1012,7 +982,6 @@ class CaseIdentityTests(unittest.TestCase):
         self.assertIn('partition="aggregate",clock_domain="owner",stage="server_async",statistic="mean"} 1.0', text)
         self.assertIn('partition="0",clock_domain="owner",stage="server_async",statistic="mean"} 0.5', text)
         self.assertIn('partition="4"} 0', text)
-        self.assertIn('partition="4",population="read_profile_completed"} 0', text)
         evidence["profile"]["owners"]["0"]["stages"]["client_grant_install"] = stage
         text = campaign.read_diagnostic_metrics(evidence, {})
         self.assertIn('partition="0",clock_domain="coordinator",stage="client_grant_install"', text)
@@ -1024,35 +993,6 @@ class CaseIdentityTests(unittest.TestCase):
             with self.subTest(owners=owners), self.assertRaises(ValueError):
                 campaign.read_diagnostic_metrics(evidence | {
                     "profile": evidence["profile"] | {"owners": owners}}, {})
-
-    def test_errored_run_keeps_per_owner_populations(self):
-        # The Exact-era gate also read `profile.coordinator_resolution_valid`, which the
-        # tree no longer writes. A run with an error record must still emit the owner counters.
-        def errored():
-            evidence = read_diagnostics()
-            evidence["error"] = "one selected remote flight failed"
-            evidence["profile"]["counters"]["read_profile_errors"] = 1
-            evidence["profile"]["owners"] = {"0": {"stages": {}, "counters": {
-                "read_profile_completed": 1, "read_profile_errors": 1}}}
-            return evidence
-        evidence = errored()
-        self.assertNotIn("coordinator_resolution_valid", evidence["profile"])
-        text = campaign.read_diagnostic_metrics(evidence, {})
-        self.assertIn('partition="0",population="read_profile_errors"} 1', text)
-        self.assertIn('partition="0",population="read_profile_completed"} 1', text)
-        self.assertIn('partition="aggregate",population="read_profile_errors"} 1', text)
-        self.assertIn('partition="0"} 0', text)  # availability stays 0 for an errored run
-        # No data without a run, a runtime selection or a profile.
-        for changes in ({"runtime_enabled": False}, {"phase_attempted": False}):
-            with self.subTest(changes=changes):
-                text = campaign.read_diagnostic_metrics(errored() | changes, {})
-                self.assertNotIn('population="read_profile_errors"', text)
-        text = campaign.read_diagnostic_metrics(errored() | {"profile": None}, {})
-        self.assertNotIn('population="read_profile_errors"', text)
-        # A clean run is unchanged.
-        clean = errored() | {"error": None}
-        self.assertIn('partition="0",population="read_profile_errors"} 1',
-                      campaign.read_diagnostic_metrics(clean, {}))
 
     def test_resolution_is_an_independent_population_with_unavailable_stages(self):
         evidence = read_diagnostics()
@@ -1096,15 +1036,10 @@ class CaseIdentityTests(unittest.TestCase):
         evidence["error"] = "one selected remote flight failed"
         evidence["profile"]["coordinator_resolution_valid"] = True
         evidence["profile"]["coordinator_resolution"]["errors"] = 1
-        evidence["profile"]["counters"]["read_profile_failed_owner_profile_not_applicable"] = 1
-        evidence["profile"]["owners"] = {"0": {"stages": {}, "counters": {
-            "read_profile_failed_owner_profile_not_applicable": 1}}}
         text = campaign.read_diagnostic_metrics(evidence, {})
         self.assertIn('scope="api_resolution_prefix"', text)
         self.assertIn('population="errors"} 1', text)
         self.assertIn('stage="index_lookup",statistic="max"} 7e-08', text)
-        self.assertIn('partition="0",population="read_profile_failed_owner_profile_not_applicable"} 1', text)
-        self.assertIn('partition="aggregate",population="read_profile_failed_owner_profile_not_applicable"} 1', text)
         evidence["profile"]["coordinator_resolution_valid"] = False
         text = campaign.read_diagnostic_metrics(evidence, {})
         self.assertNotIn('population="logical_members"} 3', text)
@@ -1352,19 +1287,7 @@ class CaseIdentityTests(unittest.TestCase):
         text = campaign.write_diagnostic_metrics(evidence, {})
         self.assertIn('stage="write_checkpoint_ns"} 2.0', text)
 
-    def test_transport_pressure_requires_observed_poll_denominator(self):
-        evidence = read_diagnostics()
-        counters = evidence["profile"]["counters"]
-        counters.update(read_profile_transport_tx_all_slots_pending_polls=3,
-                        read_profile_transport_rx_unread_slots_polls=1)
-        self.assertNotIn("kv_case_read_transport_observations", campaign.read_diagnostic_metrics(evidence, {}))
-        counters["read_profile_transport_cq_timed_calls"] = 10
-        text = campaign.read_diagnostic_metrics(evidence, {})
-        self.assertIn('counter="cq_timed_calls"} 10', text)
-        self.assertIn('counter="tx_all_slots_pending_polls"} 3', text)
-        self.assertNotIn('counter="rx_no_posted_slots_polls"', text)
-        counters["read_profile_transport_cq_timed_calls"] = 0
-        self.assertNotIn("kv_case_read_transport_observations", campaign.read_diagnostic_metrics(evidence, {}))
+    def test_write_transport_pressure_counters_are_exported(self):
         write = write_diagnostics()
         write["profile"]["stages"] = {"write_profile_client_transport_cq_timed_calls": 10,
                                       "write_profile_client_transport_tx_all_slots_pending_polls": 3,
@@ -1483,7 +1406,7 @@ class CaseIdentityTests(unittest.TestCase):
             "clock_scope": "coordinator counters before release through completion gate",
             "stages": {"write_storage_wait_ns": 2000000000, "write_publication_ns": 300000000,
                        "write_checkpoint_count": 4, "write_concurrent_admitted": 100,
-                       "write_out_of_prefix_published_batches": 3, "write_dependency_wait_batches": 2}}
+                       "write_out_of_prefix_published_batches": 3}}
         text = campaign.write_diagnostic_metrics(value, {})
         boundary = ('phase="measurement",scope="measurement_boundary_cumulative_delta",'
                     'diagnostic_backend="native",component="coordinator_interval"')
@@ -1491,7 +1414,6 @@ class CaseIdentityTests(unittest.TestCase):
         self.assertIn('stage_count{' + boundary + ',counter="write_checkpoint_count"} 4', text)
         self.assertIn('stage_count{' + boundary + ',counter="write_concurrent_admitted"} 100', text)
         self.assertIn('stage_count{' + boundary + ',counter="write_out_of_prefix_published_batches"} 3', text)
-        self.assertIn('stage_count{' + boundary + ',counter="write_dependency_wait_batches"} 2', text)
         self.assertNotIn('component="stages"', text)
         self.assertIn('scope="sampled_prefix",diagnostic_backend="native"} 0', text)
         self.assertIn('scope="measurement_boundary_cumulative_delta",diagnostic_backend="native"} 1', text)

@@ -81,7 +81,6 @@ fn spec(database: [u8; 16]) -> DatabaseProvisionSpec {
         live_target: DatabaseLiveTarget {
             initiator_nqn: "nqn.2026-01.test:owner-host".into(),
             initiator_id: [1; 16],
-            durability_tier: Default::default(),
         },
     }
 }
@@ -105,7 +104,6 @@ fn try_open_fixture(
         metrics(),
         events,
         Some(configfs),
-        None,
     )
 }
 
@@ -242,6 +240,7 @@ fn catalogue_slots_and_pool_bounds() {
             slot,
             spec: spec(database(seed)),
             state: HostState::Ready,
+            legacy_tier: None,
         });
     }
     catalog.validate(4).unwrap();
@@ -254,6 +253,111 @@ fn catalogue_slots_and_pool_bounds() {
     assert_eq!(
         target.host_nqn,
         identity::effective_host_nqn(&database(1), 0)
+    );
+}
+
+/// Provision a native database and a second one, then stamp the second as
+/// synchronous in the stopped host's catalogue. Returns the host root and the
+/// public target port of the legacy database.
+fn provision_with_legacy(temp: &Path, native: [u8; 16], legacy: [u8; 16]) -> (PathBuf, PathBuf) {
+    let served = Served::open(temp, 2);
+    let mut client = served.client();
+    client.provision(native, &spec(native)).unwrap();
+    client.provision(legacy, &spec(legacy)).unwrap();
+    drop(client);
+    // The provisioning order gives the legacy database slot 1.
+    let legacy_port = temp
+        .join("configfs")
+        .join("ports")
+        .join((pool().public_port_base + 1).to_string());
+    assert!(legacy_port.is_dir(), "provisioning created no target");
+    let root = served.host.core.root.clone();
+    served.crash();
+    let mut catalog = HostCatalog::load(&root).unwrap().unwrap();
+    catalog.entry_mut(&legacy).unwrap().legacy_tier = Some(PersistedTier::Synchronous);
+    catalog.persist(&root, 2).unwrap();
+    (root, legacy_port)
+}
+
+/// The native database serves and a session bound to the legacy one is
+/// refused by name.
+fn assert_only_legacy_is_refused(served: &Served, native: [u8; 16], legacy: [u8; 16]) {
+    use crate::distributed::tcp::Client;
+
+    let shape = KeyShape::from_yaml(&spec(native).shape_yaml).unwrap();
+    let probe = |id| {
+        Client::connect_probe(
+            &served.address,
+            &trusted(),
+            crate::distributed::test_bounds::PROGRESS_CAP,
+            spec(id).partition,
+            &shape,
+        )
+        .map(drop)
+    };
+    probe(native).expect("the native database of the same host serves");
+    let error = probe(legacy).expect_err("a session bound to the legacy entry is refused");
+    assert!(
+        error.to_string().contains("durability_tier=synchronous"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_legacy_synchronous_database_is_refused_by_name_and_the_others_serve() {
+    let temp = tempdir::TempDir::new("host-legacy-synchronous").unwrap();
+    let (native, legacy) = (database(1), database(7));
+    let (root, legacy_port) = provision_with_legacy(temp.path(), native, legacy);
+
+    let served = Served::open(temp.path(), 2);
+    assert!(
+        !legacy_port.exists(),
+        "the old target must not stay exported"
+    );
+    assert_only_legacy_is_refused(&served, native, legacy);
+    served.crash();
+
+    // The next start finds the target already removed.
+    let served = Served::open(temp.path(), 2);
+    let catalog = HostCatalog::load(&root).unwrap().unwrap();
+    served
+        .host
+        .core
+        .teardown_target(catalog.entry(&legacy).unwrap())
+        .expect("removing an absent target succeeds");
+    assert_only_legacy_is_refused(&served, native, legacy);
+    served
+        .client()
+        .drop_database(legacy, COORDINATOR, 0)
+        .expect("dropping a legacy synchronous database is allowed");
+    assert!(!catalog::database_root(&root, &legacy).exists());
+    served.crash();
+}
+
+#[test]
+fn a_failed_legacy_target_teardown_refuses_only_that_database() {
+    use super::super::inventory::LIVE_TARGET_CONFIG;
+
+    let temp = tempdir::TempDir::new("host-legacy-teardown-failure").unwrap();
+    let (native, legacy) = (database(1), database(7));
+    let (root, legacy_port) = provision_with_legacy(temp.path(), native, legacy);
+    let marker = catalog::database_root(&root, &legacy).join(LIVE_TARGET_CONFIG);
+    fs::write(&marker, b"not a target marker").unwrap();
+
+    let served = Served::open(temp.path(), 2);
+    assert!(legacy_port.is_dir(), "the teardown was expected to fail");
+    assert_only_legacy_is_refused(&served, native, legacy);
+    served.crash();
+}
+
+#[test]
+fn a_removed_host_durability_tier_is_refused_with_the_removal_reason() {
+    let error = serde_yaml::from_str::<HostDurabilityDefaults>("tier: synchronous").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("host.durability.tier was removed"),
+        "{error}"
     );
 }
 
@@ -378,14 +482,17 @@ fn close_waiter_wakes_when_the_last_bound_session_drops() {
     let (done, waited) = sync_channel(1);
     let core = Arc::clone(&served.host.core);
     let waiter = std::thread::spawn(move || {
-        let released = core.wait_sessions(&id, std::time::Instant::now() + Duration::from_secs(5));
+        let released = core.wait_sessions(
+            &id,
+            std::time::Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP * 5,
+        );
         let _ = done.send(released);
     });
     drop(node);
     drop(lease);
     assert!(
         waited
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
             .expect("the close waiter woke"),
         "the last session released the database"
     );
@@ -528,7 +635,14 @@ fn ready_owner_refuses_missing_inventory_or_target_marker() {
                 .host
                 .database(&id)
                 .unwrap()
-                .handle(Request::Fence { epoch: 1 }, TcpLimits::default())
+                .handle(
+                    Request::Fence {
+                        epoch: 1,
+                        starts: Vec::new(),
+                        unsynced_bytes: 0,
+                    },
+                    TcpLimits::default(),
+                )
                 .unwrap();
         }
         let root = catalog::database_root(&served.host.core.root, &id);
@@ -628,7 +742,11 @@ fn queued_fence_cannot_pass_drop_and_unrouted_retry_checks_the_durable_high_wate
             node.control.try_submit(ControlWork {
                 id: epoch,
                 session: 0,
-                request: Request::Fence { epoch },
+                request: Request::Fence {
+                    epoch,
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
+                },
                 limits: TcpLimits::default(),
                 measured: false,
                 queued: None,
@@ -781,19 +899,19 @@ fn lifecycle_queue_full_is_would_block() {
     };
     let first = host
         .actor
-        .submit_provision(request(1), TcpLimits::default(), COORDINATOR)
+        .submit_provision(request(1), COORDINATOR)
         .unwrap();
     entered_rx.recv().unwrap();
     let queued: Vec<_> = (2..4)
         .map(|seed| {
             host.actor
-                .submit_provision(request(seed), TcpLimits::default(), COORDINATOR)
+                .submit_provision(request(seed), COORDINATOR)
                 .unwrap()
         })
         .collect();
     let error = host
         .actor
-        .submit_provision(request(9), TcpLimits::default(), COORDINATOR)
+        .submit_provision(request(9), COORDINATOR)
         .err()
         .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);

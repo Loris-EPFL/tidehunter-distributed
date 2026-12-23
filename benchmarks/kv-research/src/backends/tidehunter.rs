@@ -32,20 +32,21 @@ pub fn maybe_run_leased_fixture_owner() -> BackendResult<bool> {
 }
 
 use crate::backend::{BackendInfo, BackendResult, BatchAtomicity, KvBackend, native_error};
+use crate::config::DurabilityTier;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 // Only the Linux live-route boundary snapshot waits with a timeout.
 use std::time::Duration;
-use tidehunter::distributed::durability::{DurabilityConfig, DurabilityTier};
+use tidehunter::distributed::durability::DurabilityConfig;
 use tidehunter::distributed::nvmeof::NvmeofTransport;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::storage::{
     LocalInventoryConfig, NATIVE_FRAGMENT_BYTES, NATIVE_WAL_FILE_BYTES,
 };
 use tidehunter::distributed::sui;
-use tidehunter::distributed::tcp::{FabricSecurity, LiveTargetPool, PollingPolicy, Transport};
+use tidehunter::distributed::tcp::{LiveTargetPool, PollingPolicy, Transport};
 use tidehunter::key_shape::{KeyShape, KeySpaceConfig, KeyType};
 use tidehunter::minibytes::Bytes;
 
@@ -108,6 +109,61 @@ pub fn maybe_run_storage_node() -> BackendResult<bool> {
     tcp_cluster::maybe_run_storage_node().map_err(|error| error.to_string().into())
 }
 
+fn reject_removed_inline_reads<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "live_nvmeof.inline_reads was removed: every read runs directly on the calling thread's private ring; remove the key",
+    ))
+}
+
+fn reject_removed_leased_sync<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <serde::de::IgnoredAny as Deserialize>::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "live_nvmeof.leased_sync was removed from the main line; the only durability is native. Remove the key.",
+    ))
+}
+
+fn reject_removed_leased_flush<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <serde::de::IgnoredAny as Deserialize>::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "live_nvmeof.leased_flush_min_frame_bytes was removed from the main line; the only durability is native. Remove the key.",
+    ))
+}
+
+fn accept_only_native_leased_durability<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match String::deserialize(deserializer) {
+        Ok(tier) if tier == "native" => Ok(()),
+        _ => Err(serde::de::Error::custom(
+            "live_nvmeof.leased_durability was removed from the main line; the only durability is native. Remove the key.",
+        )),
+    }
+}
+
+fn deserialize_native_tier<'de, D>(deserializer: D) -> Result<DurabilityTier, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let tier = String::deserialize(deserializer)?;
+    match tier.as_str() {
+        "native" => Ok(DurabilityTier::Native),
+        other => Err(serde::de::Error::custom(format!(
+            "prepared case durability_tier '{other}' was removed from the main line; the only durability is native. Remove the key."
+        ))),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExternalLiveNvmeof {
@@ -121,17 +177,9 @@ struct ExternalLiveNvmeof {
     max_inflight_requests: usize,
     #[serde(default)]
     leased_write_window: Option<usize>,
-    #[serde(default)]
-    leased_sync: tidehunter::distributed::tcp::LeasedSync,
-    #[serde(
-        default = "tidehunter::distributed::tcp::LiveClientConfig::default_leased_flush_min_frame_bytes"
-    )]
-    leased_flush_min_frame_bytes: usize,
     max_inflight_bytes: usize,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
-    #[serde(default = "default_resident_first")]
-    inline_reads: bool,
     #[serde(default)]
     queue_geometry: tidehunter::distributed::tcp::LiveQueueGeometry,
     #[serde(default)]
@@ -140,10 +188,32 @@ struct ExternalLiveNvmeof {
     archive_queue_size: Option<u32>,
     #[serde(default)]
     archive_read_io_cap: Option<u32>,
-    #[serde(default = "default_resident_first")]
-    lease_ahead: bool,
     #[serde(default)]
     polled_writes: bool,
+    #[serde(
+        default,
+        rename = "inline_reads",
+        deserialize_with = "reject_removed_inline_reads"
+    )]
+    _inline_reads: (),
+    #[serde(
+        default,
+        rename = "leased_sync",
+        deserialize_with = "reject_removed_leased_sync"
+    )]
+    _leased_sync: (),
+    #[serde(
+        default,
+        rename = "leased_flush_min_frame_bytes",
+        deserialize_with = "reject_removed_leased_flush"
+    )]
+    _leased_flush_min_frame_bytes: (),
+    #[serde(
+        default,
+        rename = "leased_durability",
+        deserialize_with = "accept_only_native_leased_durability"
+    )]
+    _leased_durability: (),
 }
 
 #[derive(Debug, Deserialize)]
@@ -167,69 +237,53 @@ struct ExternalPreparationInput {
     owner_wal_geometry: OwnerWalGeometry,
     #[serde(default)]
     owner_wal_file_bytes: Option<u64>,
-    max_admitted_batches: usize,
     coordinator_cache_bytes: usize,
     /// Absent resolves to the worst-case live read lane charge for this owner
     /// count, so a prepared document opens on any coordinator host.
     #[serde(default)]
     coordinator_read_memory_allowance_bytes: Option<usize>,
     #[serde(default)]
-    read_lanes: Option<usize>,
-    #[serde(default)]
-    read_grants_per_lane: Option<usize>,
-    #[serde(default)]
-    read_pins_per_lane: Option<usize>,
-    #[serde(default = "default_pin_read_lanes")]
-    pin_read_lanes: bool,
+    read_grants_per_owner: Option<usize>,
     owner_wal_member_read: tidehunter::distributed::storage::WalMemberReadPolicy,
-    /// Tier written into every owner launch file; absent means the native tier.
-    #[serde(default)]
-    durability_tier: DurabilityTier,
-    /// Coordinator frame layout written into `remote.yaml`; absent means
-    /// `off`, the block layout, so a prepare input from before the key still
-    /// parses. The prepared document names the layout explicitly because the
-    /// engine's absent key resolves by durability tier.
-    #[serde(default)]
-    frame_packing: Option<tidehunter::distributed::remote_db::FramePacking>,
+    /// Prepared acknowledgement contract; absent or `native` only.
+    #[serde(
+        default,
+        rename = "durability_tier",
+        deserialize_with = "deserialize_native_tier"
+    )]
+    _durability_tier: DurabilityTier,
     polling: PollingPolicy,
     /// Arm the PM QoS zero-latency request on the coordinator and every owner.
     #[serde(default)]
     cpu_dma_latency: bool,
 }
 
-fn default_resident_first() -> bool {
-    true
-}
-fn default_pin_read_lanes() -> bool {
-    false
-}
-
-/// Engine live read constants: `remote_db.rs` `validate_lane_memory` charges
-/// `LIVE_READ_CACHE_CAPACITY` grant rings, `tcp/live_read.rs` sets the capacity,
-/// and an omitted `read_lanes` never exceeds `MAX_AUTO_READ_LANES` per owner.
-const LIVE_READ_CACHE_CAPACITY: usize = 8;
-const MAX_AUTO_READ_LANES: usize = 16;
+/// Engine direct-read constants: one private ring per pending read, one
+/// owner-wide grant table and one owner-wide pin table.
+const LIVE_READ_GRANT_METADATA_BYTES: usize = 8192 + 256;
+const LIVE_READ_PIN_METADATA_BYTES: usize = 128;
+const OWNER_LIVE_PIN_CAPACITY: usize = 16 * 1024 - 64;
+const DEFAULT_PENDING_READS: usize = 256;
+const READ_RING_RETAIN_BYTES: usize = 64 * 1024;
 const READ_PENDING_BYTES: usize = 64 * 1024 * 1024;
 const MIN_COORDINATOR_READ_ALLOWANCE_BYTES: usize = 512 * 1024 * 1024;
 
-/// Worst-case coordinator read memory of the prepared live configuration: every
-/// lane of every owner holds its full grant cache, plus the cache and the
-/// pending window. The coordinator resolves its automatic lanes at open, so the
-/// automatic case budget the maximum. An explicit smaller input value fails the
+/// Worst-case coordinator read memory of the prepared live configuration: one
+/// ring per pending read, the full grant and pin tables of every owner, the
+/// cache and the pending window. An explicit smaller input value fails the
 /// admission below instead of being raised silently.
 fn coordinator_read_allowance(input: &ExternalPreparationInput) -> usize {
-    let lanes = input.read_lanes.unwrap_or(MAX_AUTO_READ_LANES);
-    let rings = if input.live_nvmeof.queue_geometry.poll_queues > 0 {
-        2
-    } else {
-        1
-    };
-    let per_lane = LIVE_READ_CACHE_CAPACITY
-        .saturating_mul(rings)
-        .saturating_mul(input.live_nvmeof.max_inflight_bytes);
-    lanes
-        .saturating_mul(input.addresses.len())
-        .saturating_mul(per_lane)
+    let owners = input.addresses.len();
+    let grants = input.read_grants_per_owner.unwrap_or(
+        tidehunter::distributed::remote_db::RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER,
+    );
+    let ring_bytes = 32 * 1024 + 2 * READ_RING_RETAIN_BYTES;
+    let owner_bytes = grants
+        .saturating_mul(LIVE_READ_GRANT_METADATA_BYTES)
+        .saturating_add(OWNER_LIVE_PIN_CAPACITY.saturating_mul(LIVE_READ_PIN_METADATA_BYTES));
+    DEFAULT_PENDING_READS
+        .saturating_mul(ring_bytes)
+        .saturating_add(owners.saturating_mul(owner_bytes))
         .saturating_add(input.coordinator_cache_bytes)
         .saturating_add(READ_PENDING_BYTES)
         .max(MIN_COORDINATOR_READ_ALLOWANCE_BYTES)
@@ -243,21 +297,6 @@ fn backend_name(transport: &Transport) -> &'static str {
     match transport {
         Transport::Tcp => "tidehunter_tcp",
         Transport::TcpTrusted => "tidehunter_tcp_trusted",
-        Transport::Ofi { fabric, security } => match (&fabric.backend, security) {
-            (tidehunter::distributed::tcp::FabricBackend::Verbs, FabricSecurity::MutualTls) => {
-                "tidehunter_verbs"
-            }
-            (tidehunter::distributed::tcp::FabricBackend::Verbs, FabricSecurity::Trusted) => {
-                "tidehunter_verbs_native"
-            }
-            (
-                tidehunter::distributed::tcp::FabricBackend::SoftwareTcp,
-                FabricSecurity::MutualTls,
-            ) => "tidehunter_software_tcp",
-            (tidehunter::distributed::tcp::FabricBackend::SoftwareTcp, FabricSecurity::Trusted) => {
-                "tidehunter_software_tcp_native"
-            }
-        },
     }
 }
 fn select_owner_transports(
@@ -268,28 +307,13 @@ fn select_owner_transports(
     let transports = match owner_transports {
         Some(transports) if transports.len() == owner_count => transports,
         Some(_) => return Err("owner_transports must contain one transport per owner".into()),
-        None => {
-            if matches!(
-                coordinator,
-                Transport::Ofi { fabric, .. } if fabric.source_address.is_some()
-            ) {
-                return Err(
-                    "owner_transports is required when coordinator transport binds a source address"
-                        .into(),
-                );
-            }
-            vec![coordinator.clone(); owner_count]
-        }
+        None => vec![coordinator.clone(); owner_count],
     };
     for (partition, transport) in transports.iter().enumerate() {
-        transport
-            .validate()
-            .map_err(|error| format!("owner transport {partition} unavailable: {error}"))?;
-        if !coordinator.same_protocol(transport) {
-            return Err(format!(
-                "owner transport {partition} must match coordinator provider/security"
-            )
-            .into());
+        if transport != coordinator {
+            return Err(
+                format!("owner transport {partition} must match coordinator security").into(),
+            );
         }
     }
     Ok(transports)
@@ -357,11 +381,9 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         || !matches!(input.addresses.len(), 1 | 2 | 4 | 5 | 16)
         || input.max_batches_per_partition == 0
         || input.max_batches_per_partition > 1_000_000
-        || input.max_admitted_batches == 0
-        || input.max_admitted_batches > 1_000_000
         || input
-            .read_lanes
-            .is_some_and(|lanes| !(1..=1024).contains(&lanes))
+            .read_grants_per_owner
+            .is_some_and(|grants| !(1..=256).contains(&grants))
         || input
             .coordinator_cache_bytes
             .checked_add(READ_PENDING_BYTES)
@@ -377,11 +399,9 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     }) {
         return Err("invalid owner WAL file size override".into());
     }
+
     let live = &input.live_nvmeof;
     live.queue_geometry.validate()?;
-    if live.queue_geometry.poll_queues > 0 && !live.inline_reads {
-        return Err("polled live reads require inline reads".into());
-    }
     if live
         .archive_io_queues
         .is_some_and(|queues| !(1..=16).contains(&queues))
@@ -420,10 +440,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     if addresses.iter().collect::<HashSet<_>>().len() != addresses.len() {
         return Err("external case addresses must be unique".into());
     }
-    input
-        .transport
-        .validate()
-        .map_err(|error| format!("external case transport unavailable: {error}"))?;
     let owner_transports =
         select_owner_transports(&input.transport, input.owner_transports, addresses.len())?;
     let storage = LocalInventoryConfig {
@@ -480,7 +496,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     }).collect();
     let (host_id, host_nqn) = &live_identities[0];
     let live_client = tidehunter::distributed::tcp::LiveClientConfig {
-        lease_ahead: live.lease_ahead,
         polled_writes: live.polled_writes,
         host_nqn: host_nqn.clone(),
         host_id: *host_id,
@@ -499,13 +514,9 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
             .collect(),
         max_inflight_requests: live.max_inflight_requests,
         leased_write_window: live.leased_write_window,
-        leased_sync: live.leased_sync,
-        leased_flush_min_frame_bytes: live.leased_flush_min_frame_bytes,
         max_inflight_bytes: live.max_inflight_bytes,
         connect_timeout_ms: live.connect_timeout_ms,
         io_timeout_ms: live.io_timeout_ms,
-        leased_durability: input.durability_tier,
-        inline_reads: live.inline_reads,
         queue_geometry: live.queue_geometry,
         archive_io_queues: live.archive_io_queues,
         archive_queue_size: live.archive_queue_size,
@@ -517,13 +528,11 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         &addresses,
         &shape,
         storage,
-        input.max_admitted_batches,
         input.transport.clone(),
         &owner_transports,
-        input.read_lanes,
         input.owner_wal_member_read,
         input.polling,
-        DurabilityConfig::with_tier(input.durability_tier),
+        DurabilityConfig::default(),
         live_client,
     )
     .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -531,25 +540,12 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     let remote_path = prepared.join("remote.yaml");
     let mut remote: tidehunter::distributed::remote_db::RemoteDatabaseConfig =
         serde_yaml::from_slice(&fs::read(&remote_path)?)?;
-    remote.pin_read_lanes = input.pin_read_lanes;
-    remote.read_lanes = input.read_lanes;
-    if let Some(grants) = input.read_grants_per_lane {
-        remote.read_grants_per_lane = grants;
-    }
-    if let Some(pins) = input.read_pins_per_lane {
-        remote.read_pins_per_lane = pins;
+    if let Some(grants) = input.read_grants_per_owner {
+        remote.read_grants_per_owner = grants;
     }
     remote.read_cache_bytes = input.coordinator_cache_bytes;
     remote.read_memory_allowance_bytes = coordinator_allowance;
     remote.cpu_dma_latency = input.cpu_dma_latency;
-    // The engine's absent key resolves to `pack` at the native tier, so write
-    // the layout the prepare input selected explicitly. A prepare input that
-    // predates the key keeps the block layout.
-    remote.frame_packing = Some(
-        input
-            .frame_packing
-            .unwrap_or(tidehunter::distributed::remote_db::FramePacking::Off),
-    );
     if remote
         .read_cache_bytes
         .checked_add(remote.max_pending_read_bytes)
@@ -593,25 +589,14 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
 }
 // Checkpoint phase sums are charged on completion, including work begun before
 // the measurement boundary. They are not per-request latency or network clocks.
-const COORDINATOR_INTERVAL_COUNTERS: [&str; 18] = [
+const COORDINATOR_INTERVAL_COUNTERS: [&str; 7] = [
     "write_storage_wait_ns",
-    "write_publication_ns",
-    "write_dispatch_ns",
-    "write_preparation_admission_ns",
     "write_authority_prepare_ns",
     "write_authority_admit_ns",
     "write_authority_windows",
     "write_authority_batches",
-    "write_checkpoint_ns",
-    "write_checkpoint_count",
-    "write_background_checkpoint_ns",
-    "write_background_checkpoint_suffix_batches",
-    "write_durable_receipt_publication_blocked_ns",
-    "write_durable_receipt_publication_blocked_batches",
     "write_append_requests",
     "write_concurrent_admitted",
-    "write_out_of_prefix_published_batches",
-    "write_dependency_wait_batches",
 ];
 
 fn coordinator_counter_snapshot(db: &sui::Db) -> BTreeMap<&'static str, u64> {
@@ -675,7 +660,6 @@ pub struct TidehunterBackend {
     endpoints: Vec<(u32, String)>,
     owners: usize,
     backend_name: &'static str,
-    durability_tier: DurabilityTier,
     evidence_path: PathBuf,
     effective_configuration: serde_json::Value,
     read_evidence_written: bool,
@@ -703,7 +687,6 @@ fn confirm_owner_receipts(
     receipts: &[tcp_cluster::OwnerReceipt],
     partitions: &[u32],
     endpoints: &[(u32, String)],
-    tier: DurabilityTier,
 ) -> Result<(), String> {
     if receipts.len() != partitions.len() {
         return Err(format!(
@@ -725,12 +708,9 @@ fn confirm_owner_receipts(
             .iter()
             .find(|(candidate, _)| candidate == partition)
             .map(|(_, address)| address);
-        if address != Some(&receipt.address)
-            || receipt.launch_nonce.is_empty()
-            || receipt.durability.tier != tier
-        {
+        if address != Some(&receipt.address) || receipt.launch_nonce.is_empty() {
             return Err(format!(
-                "owner receipt for partition {partition} does not match its endpoint or tier {tier}"
+                "owner receipt for partition {partition} does not match its endpoint"
             ));
         }
     }
@@ -940,11 +920,9 @@ async fn open_with_shape_and_index(
                 &options.path,
                 &evidence_path,
                 options.owners,
-                options.durability_tier,
                 options.max_batches_per_partition,
                 options.batch_limits,
                 LocalFixtureTuning {
-                    durable_cut: options.durable_cut,
                     geometry: options.local_geometry,
                     index: options.index,
                 },
@@ -963,7 +941,7 @@ async fn open_with_shape_and_index(
     if let Some(native) = index_override {
         remote_config = remote_config.with_native_index(&native);
     }
-    if !remote_config.tls.transport.same_protocol(&transport) {
+    if remote_config.tls.transport != transport {
         return Err(format!(
             "{} requires transport {}",
             backend_name(&transport),
@@ -988,12 +966,11 @@ async fn open_with_shape_and_index(
             &owner_receipts,
             &remote_config.storage.partitions,
             &receipt_endpoints,
-            options.durability_tier,
         )?;
     }
     let durability_receipt = serde_json::json!({
         "requested_tier": options.durability_tier.as_str(),
-        "receipt_durability": options.durability_tier.receipt_durability().as_str(),
+        "receipt_durability": "appended",
         "comparison_cohort": options.durability_tier.comparison_cohort(),
         "source": if local {
             "ordinary-file fixture; provisioned tier verified by the engine"
@@ -1040,7 +1017,7 @@ async fn open_with_shape_and_index(
         "live_queue_geometry": remote_config.live_nvme.queue_geometry,
         "transport": transport.label(),
         "transport_security": transport.security_label(),
-        // Full serialized selector, so every transport knob (provider, domain, slots) is receipted.
+        // Full serialized selector, so the receipt holds the exact selection.
         "transport_config": serde_json::to_value(&transport)?,
         "owner_count": options.owners,
         "replication_factor": 1,
@@ -1093,19 +1070,16 @@ async fn open_with_shape_and_index(
         },
         "client": {
             "timeout_ms": remote_config.timeout.as_millis(),
-            "max_admitted_batches": remote_config.max_admitted_batches,
             "max_pending_batches": remote_config.max_pending_batches,
             "max_pending_bytes": remote_config.max_pending_bytes,
             "owner_append_occupancy": remote_config.owner_append_occupancy,
-            "pipelined_writes": remote_config.pipelined_writes,
             "leased_submit_redrain": remote_config.leased_submit_redrain,
             "target_inflight": remote_config.target_inflight,
             "max_wait_us": remote_config.max_wait_us,
             "leased_min_batches_per_frame": remote_config.leased_min_batches_per_frame,
             "read_cache_bytes": remote_config.read_cache_bytes,
             "read_memory_allowance_bytes": remote_config.read_memory_allowance_bytes,
-            "read_lanes": remote_config.effective_read_lanes(),
-            "pin_read_lanes": remote_config.pin_read_lanes,
+            "read_grants_per_owner": remote_config.read_grants_per_owner,
             "max_pending_reads": remote_config.max_pending_reads,
             "max_pending_read_bytes": remote_config.max_pending_read_bytes,
             "write_profile_limit": remote_config.write_profile_limit
@@ -1133,9 +1107,6 @@ async fn open_with_shape_and_index(
     let live = &remote_config.live_nvme;
     effective_configuration["live_leased_write_window"] =
         serde_json::json!(live.leased_write_window);
-    effective_configuration["live_leased_sync"] = serde_json::json!(live.leased_sync);
-    effective_configuration["live_leased_flush_min_frame_bytes"] =
-        serde_json::json!(live.leased_flush_min_frame_bytes);
     let occupancy = if live.leased_write_window.is_none() {
         RemoteDatabaseConfig::MAX_OWNER_APPEND_OCCUPANCY
     } else {
@@ -1143,12 +1114,9 @@ async fn open_with_shape_and_index(
     };
     effective_configuration["live_leased_write_window_bound"] =
         serde_json::json!(live.max_inflight_requests.min(occupancy));
-    effective_configuration["live_lease_ahead"] = serde_json::json!(live.lease_ahead);
     effective_configuration["live_polled_writes"] = serde_json::json!(live.polled_writes);
     let live_write_evidence = serde_json::json!({
-        "leased_durability": live.leased_durability,
-        "inline_reads": live.inline_reads,
-        "acknowledgement_contract": tidehunter::distributed::tcp::LiveClientConfig::acknowledgement(options.durability_tier),
+        "acknowledgement_contract": tidehunter::distributed::tcp::LiveClientConfig::acknowledgement(),
         "recovery_outcome": "an operation with a lost acknowledgement can be present after recovery: unknown outcome, not exactly-once",
     });
     fs::create_dir_all(&coordinator_path)?;
@@ -1195,36 +1163,6 @@ async fn open_with_shape_and_index(
     if let Some(private) = isolated_registry.as_ref().filter(|_| metrics_enabled) {
         forward_engine_registry(registry, private);
     }
-    #[cfg(feature = "fabric")]
-    {
-        effective_configuration["fabric_provider_evidence"] =
-            match db.fabric_provider_evidence() {
-                Some(rows) => serde_json::Value::Array(
-                    rows.into_iter()
-                        .map(|evidence| {
-                            serde_json::json!({
-                                "partition": evidence.partition,
-                                "scope": "owner-monitor connection; not all lanes",
-                                "provider": evidence.provider,
-                                "open_profile": evidence.open_profile.map(|open| serde_json::json!({
-                                    "requested_tx": (open.requested_tx != 0).then_some(open.requested_tx),
-                                    "requested_rx": (open.requested_rx != 0).then_some(open.requested_rx),
-                                    "selected_tx": open.selected_tx,
-                                    "selected_rx": open.selected_rx,
-                                    "mtu": (open.mtu != 0).then_some(open.mtu),
-                                    "provider_version": (open.provider_version != 0).then_some(open.provider_version),
-                                })),
-                                "hardware_qp_send_wqes": null,
-                                "hardware_qp_receive_wqes": null,
-                                "hardware_cq_capacity": null,
-                                "hardware_geometry_observation": "not exposed by OFI endpoint setup",
-                            })
-                        })
-                        .collect(),
-                ),
-                None => serde_json::Value::Null,
-            };
-    }
     let database = db
         .remote_database_id()
         .ok_or("opened backend is not remote")?;
@@ -1244,7 +1182,6 @@ async fn open_with_shape_and_index(
     });
     effective_configuration["durability_tier"] =
         serde_json::json!(options.durability_tier.as_str());
-    effective_configuration["durable_cut"] = serde_json::to_value(options.durable_cut)?;
     effective_configuration["durability"] = durability_receipt;
     effective_configuration["live_write"] = live_write_evidence.clone();
     effective_configuration["durability"]["live_write"] = live_write_evidence;
@@ -1255,7 +1192,6 @@ async fn open_with_shape_and_index(
         endpoints,
         owners: options.owners,
         backend_name: selected_backend,
-        durability_tier: options.durability_tier,
         evidence_path,
         effective_configuration,
         read_evidence_written: false,
@@ -1271,7 +1207,6 @@ async fn open_with_shape_and_index(
 /// Coordinator and owner WAL tuning of the local ordinary-file fixture.
 #[cfg(all(feature = "test-utils", target_os = "linux"))]
 struct LocalFixtureTuning {
-    durable_cut: Option<tidehunter::distributed::durability::DurableCutConfig>,
     geometry: Option<LocalGeometry>,
     index: Option<FixtureIndexGeometry>,
 }
@@ -1281,7 +1216,6 @@ fn open_local_fixture(
     path: &Path,
     evidence: &Path,
     owner_count: usize,
-    tier: DurabilityTier,
     max_batches: usize,
     batch_limits: Option<tidehunter::distributed::codec::BatchLimits>,
     tuning: LocalFixtureTuning,
@@ -1304,11 +1238,7 @@ fn open_local_fixture(
         Some(_) => return Err("local leased fixture owner count changed on reopen".into()),
         None => fresh_owners(u32::try_from(owner_count)?)?,
     };
-    let LocalFixtureTuning {
-        durable_cut,
-        geometry,
-        index,
-    } = tuning;
+    let LocalFixtureTuning { geometry, index } = tuning;
     let geometry = geometry.unwrap_or(LocalGeometry {
         fragment_bytes: NATIVE_FRAGMENT_BYTES,
         wal_file_bytes: NATIVE_WAL_FILE_BYTES,
@@ -1316,11 +1246,10 @@ fn open_local_fixture(
     let mut spec = BenchmarkGeometry {
         fragment_bytes: geometry.fragment_bytes,
         wal_file_bytes: geometry.wal_file_bytes,
-        max_admitted_batches: max_batches,
-        durable_cut,
+        max_batches_per_partition: max_batches,
         index,
     }
-    .spec(root, tier, addresses);
+    .spec(root, addresses);
     if let Some(limits) = batch_limits {
         spec.batch_limits = limits;
     }
@@ -1419,16 +1348,12 @@ impl TidehunterBackend {
             name: self.backend_name.to_owned(),
             server_version: "Tidehunter 0.1.0".to_owned(),
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
-            acknowledgement: match self.durability_tier {
-                DurabilityTier::Native => "RF1 complete batch and all earlier batches appended to the configured owner Value-WAL (page cache); background fsync, explicit flush; no replication".to_owned(),
-                DurabilityTier::Synchronous => "RF1 complete Value-WAL batch persisted (covering fsync complete) on the configured owner; no replication".to_owned(),
-            },
+            acknowledgement: "RF1 complete batch and all earlier batches appended to the configured owner Value-WAL (page cache); background fsync, explicit flush; no replication".to_owned(),
             consistency: "single coordinator native index (LargeTable over the index WAL) with complete-batch owner allocation; RF1; no replication, serializable multi-key transaction, or failover".to_owned(),
             replication_factor: 1,
             measurement_boundary: format!(
-                "coordinator API on the phase dispatch thread with one call in flight, or on a dedicated benchmark worker when the shard admits more than one, through {} owner processing and the {} durability tier",
-                self.backend_name.strip_prefix("tidehunter_").unwrap_or("transport"),
-                self.durability_tier
+                "coordinator API on the phase dispatch thread with one call in flight, or on a dedicated benchmark worker when the shard admits more than one, through {} owner processing and the native durability tier",
+                self.backend_name.strip_prefix("tidehunter_").unwrap_or("transport")
             ),
             get_many_strategy: "distributed ordered grouped reads; one result per caller key".to_owned(),
             batch_atomicity: BatchAtomicity::CrashRecovery,
@@ -1519,16 +1444,7 @@ impl KvBackend for TidehunterBackend {
                 "persistence_barriers": stats.persistence_barriers,
                 "wal_file_syncs": stats.wal_file_syncs,
                 "namespace_syncs": stats.namespace_syncs,
-                "inventory_witnesses": stats.inventory_witnesses,
-                "live_frontier_requests": stats.live_frontier_requests,
-                "live_frontier_installs": stats.live_frontier_installs,
-                "live_frontier_bytes": stats.live_frontier_bytes,
-                "live_frontier_deferred": stats.live_frontier_deferred,
-                "read_persist_requests": stats.read_persist_requests,
-                "cold_grant_syncs": stats.cold_grant_syncs,
                 "deferred_retirements": stats.deferred_retirements,
-                "live_frontier_file_syncs": stats.live_frontier_file_syncs,
-                "live_frontier_namespace_syncs": stats.live_frontier_namespace_syncs,
                 "scope": "summed over owners; latest epoch handle; cumulative",
             }),
             Ok(None) => serde_json::json!({"available": false, "reason": "native backend"}),
@@ -1562,9 +1478,12 @@ impl KvBackend for TidehunterBackend {
             .as_ref()
             .ok_or_else(|| std::io::Error::other("backend is shutting down"))?;
         let mut counters = BTreeMap::new();
+        let mut clocks = BTreeMap::new();
         db.visit_timing_metrics(|name, value| {
             if name.starts_with("read_profile_") {
                 counters.insert(name.to_owned(), value);
+            } else if name.starts_with("scalar_read_") || name.starts_with("bulk_read_") {
+                clocks.insert(name, value);
             }
         });
         let mut partition_counters: BTreeMap<u32, BTreeMap<String, u64>> = BTreeMap::new();
@@ -1580,192 +1499,43 @@ impl KvBackend for TidehunterBackend {
         let get = |name: &str| counters.get(name).copied().unwrap_or(0);
         let selected = get("read_profile_selected");
         let completed = get("read_profile_completed");
-        let owner_responses = get("read_profile_server_response_recheck_samples");
-        let nvme_completed = get("read_profile_nvme_completed");
         let coverage_reason = if selected == 0 {
             "no read flights selected (reads may have resolved locally or workload contained no reads)"
-        } else if owner_responses == 0 && nvme_completed > 0 {
-            "selected NVMe flights bypass owner record-read RPCs; owner timing is not applicable"
-        } else if owner_responses == 0 {
-            "no selected owner responses supplied timing"
         } else {
-            "owner timing covers selected successful responses and error responses with retained profiles; other failures have no owner timing"
+            "the engine records no transport or owner stage clocks"
         };
-        let errors = get("read_profile_errors");
-        let finalization_error = if selected != completed || errors != 0 {
-            Some(format!(
-                "incomplete read profile: {completed}/{selected} selected requests completed; {errors} selected requests failed or lacked a profile"
-            ))
-        } else {
-            None
-        };
-        let make_stages = |counters: &BTreeMap<String, u64>,
-                           owner_only: bool,
-                           coverage_reason: &str| {
-            let get = |name: &str| counters.get(name).copied().unwrap_or(0);
-            let owner_responses = get("read_profile_server_response_recheck_samples");
-            let mut stages = serde_json::Map::new();
-            for (name, sum, count, max) in [
-                (
-                    "nvme_flight",
-                    "read_profile_nvme_flight_ns",
-                    "read_profile_nvme_flight_count",
-                    Some("read_profile_nvme_flight_max_ns"),
-                ),
-                (
-                    "server_planning",
-                    "read_profile_server_planning_ns",
-                    "read_profile_server_planning_count",
-                    Some("read_profile_server_planning_max_ns"),
-                ),
-                (
-                    "server_executor_residence",
-                    "read_profile_server_executor_residence_ns",
-                    "read_profile_server_executor_residence_count",
-                    Some("read_profile_server_executor_residence_max_ns"),
-                ),
-                (
-                    "server_nowait",
-                    "read_profile_server_nowait_ns",
-                    "read_profile_server_nowait_count",
-                    Some("read_profile_server_nowait_max_ns"),
-                ),
-                (
-                    "server_async",
-                    "read_profile_server_async_ns",
-                    "read_profile_server_async_count",
-                    Some("read_profile_server_async_max_ns"),
-                ),
-                (
-                    "server_response_ready",
-                    "read_profile_server_response_ready_ns",
-                    "read_profile_server_response_ready_count",
-                    Some("read_profile_server_response_ready_max_ns"),
-                ),
-                (
-                    "actor_queue",
-                    "read_profile_actor_queue_ns",
-                    "read_profile_actor_timed_success_count",
-                    None,
-                ),
-                (
-                    "actor_service",
-                    "read_profile_actor_service_ns",
-                    "read_profile_actor_timed_success_count",
-                    None,
-                ),
-                (
-                    "inline",
-                    "read_profile_inline_ns",
-                    "read_profile_inline_completed",
-                    None,
-                ),
-                (
-                    "request_encode",
-                    "read_profile_request_encode_ns",
-                    "read_profile_request_encode_count",
-                    None,
-                ),
-                (
-                    "exchange",
-                    "read_profile_exchange_ns",
-                    "read_profile_exchange_count",
-                    None,
-                ),
-                (
-                    "response_decode",
-                    "read_profile_response_decode_ns",
-                    "read_profile_response_decode_count",
-                    None,
-                ),
-                (
-                    "record_verify",
-                    "read_profile_record_verify_ns",
-                    "read_profile_record_verify_count",
-                    None,
-                ),
-                (
-                    "server_handler",
-                    "read_profile_server_handler_ns",
-                    "read_profile_server_response_recheck_samples",
-                    None,
-                ),
-                (
-                    "server_authority_lookup",
-                    "read_profile_server_authority_lookup_ns",
-                    "read_profile_server_response_recheck_samples",
-                    None,
-                ),
-                (
-                    "server_response_recheck_wait",
-                    "read_profile_server_response_recheck_wait_ns",
-                    "read_profile_server_response_recheck_samples",
-                    None,
-                ),
-                (
-                    "server_response_recheck",
-                    "read_profile_server_response_recheck_ns",
-                    "read_profile_server_response_recheck_samples",
-                    None,
-                ),
-                (
-                    "server_record_read",
-                    "read_profile_server_record_read_ns",
-                    "read_profile_server_response_recheck_samples",
-                    None,
-                ),
-                (
-                    "transport_output_queue",
-                    "read_profile_transport_output_queue_ns",
-                    "read_profile_transport_output_queue_samples",
-                    None,
-                ),
-                (
-                    "transport_output_submit",
-                    "read_profile_transport_output_submit_ns",
-                    "read_profile_transport_output_submit_samples",
-                    None,
-                ),
-                (
-                    "transport_output_retire",
-                    "read_profile_transport_output_retire_ns",
-                    "read_profile_transport_output_retire_samples",
-                    None,
-                ),
-                (
-                    "transport_cq_call",
-                    "read_profile_transport_cq_call_ns",
-                    "read_profile_transport_cq_timed_calls",
-                    None,
-                ),
-            ] {
-                if owner_only && !name.starts_with("server_") && !name.starts_with("client_") {
-                    continue;
-                }
-                let n = get(count);
-                let available = n > 0 && counters.contains_key(sum);
-                stages.insert(name.to_owned(), serde_json::json!({
-                "available": available,
-                "sum_ns": if available { Some(get(sum)) } else { None },
-                "count": n,
-                "max_ns": if available { max.and_then(|key| counters.get(key).copied()) } else { None },
-                "unavailable_reason": if available { None } else { Some(if owner_responses == 0 { coverage_reason } else { "no observations for this stage" }) }
-            }));
-            }
-            stages
-        };
-        let stages = make_stages(&counters, false, coverage_reason);
+        let finalization_error = (selected != completed).then(|| {
+            format!("incomplete read profile: {completed}/{selected} selected reads returned their values")
+        });
+        let stages: serde_json::Map<String, serde_json::Value> = ["scalar_read", "bulk_read"]
+            .into_iter()
+            .map(|name| {
+                let clock = |suffix: &str| {
+                    let key = format!("{name}_{suffix}");
+                    clocks.get(key.as_str()).copied().unwrap_or(0)
+                };
+                let calls = clock("calls");
+                let available = selected > 0 && calls > 0;
+                let stage = serde_json::json!({
+                    "available": available,
+                    "sum_ns": available.then(|| clock("ns")),
+                    "count": if available { calls } else { 0 },
+                    "max_ns": null,
+                    "unavailable_reason": (!available).then_some(if selected == 0 {
+                        coverage_reason
+                    } else {
+                        "no observations for this stage"
+                    }),
+                });
+                (name.to_owned(), stage)
+            })
+            .collect();
         let owners: BTreeMap<String, serde_json::Value> = partition_counters
             .into_iter()
             .map(|(partition, counters)| {
-                let stages = make_stages(
-                    &counters,
-                    true,
-                    "no profiled owner responses for this partition",
-                );
                 (
                     partition.to_string(),
-                    serde_json::json!({"stages": stages, "counters": counters}),
+                    serde_json::json!({"stages": {}, "counters": counters}),
                 )
             })
             .collect();
@@ -1778,17 +1548,16 @@ impl KvBackend for TidehunterBackend {
                 "granularity": "API calls contain owner dispatch attempts and logical member indices; SQE tokens are scoped to the child/queue, slots can be reused; coalesced work is explicitly marked",
                 "membership_scope": "members and coalesced_members are logical API indices; coalesced_members identifies members joining pre-existing flights only. Within-attempt duplicates may share one physical reference, so neither membership count nor their difference is a physical I/O count. For live I/O, observed completions are unique paired nonzero (io_queue_id, io_token) events; sealed NVMe events describe logical requests, not SQEs.",
                 "limitations": "best effort; contention and bounded-cap drops are explicit; client elapsed time is not wire or media latency"},
-            "selection_policy": "first N newly admitted remote physical flights (scalar caller-owned, grouped caller-owned or actor); includes failures, excludes coordinator cache hits, index misses and coalesced followers",
-            "grouped_inline_scope": "admission origin, not exclusive caller execution: flights can be handed to the actor after cancellation or the bounded empty-progress burst; inline_ns measures submission to completion and can include actor takeover",
+            "selection_policy": "the first N reads from the owners to return, failed reads and relocation copy reads included; coordinator cache hits, index misses and reads of a retired member take no sample",
             "selected_operations": selected,
             "completed_operations": completed,
-            "coverage": {"selected_remote_requests": selected, "completed_remote_requests": completed, "nvme_completed": nvme_completed, "profiled_owner_responses": owner_responses, "reason": coverage_reason},
+            "coverage": {"selected_remote_requests": selected, "completed_remote_requests": completed, "profiled_owner_responses": 0, "reason": coverage_reason},
             "stages": stages,
             "owners": owners,
             "counters": counters,
-            "clock_scope": "local monotonic elapsed clocks in coordinator, transport and owner; grouped_inline_completed classifies grouped caller admission origin, not executing thread, because progress can be handed to the actor; inline_ns includes elapsed time until completion, not CPU time; actor queue/service are elapsed spans, not CPU time; nvme_flight runs from flight admission to terminal completion and verification, including queueing, not pure network or device time; async starts during SQE preparation before kernel acceptance and ends at CQE observation, including submission retry and progress, not physical device latency; transport CQ call is local provider-call wall time, not wire latency",
-            "overlap_semantics": "API-resolution and remote-flight prefixes are independently selected; stage scopes overlap and may be nested; sums and percentiles are not additive; host timestamps are not subtracted; global and partition snapshots are sequential rather than globally atomic",
-            "unsupported_stages": ["physical_device_io", "wire_latency", "per_stage_percentiles", "per_response_owner_response_codec", "per_response_owner_response_output"],
+            "clock_scope": "scalar_read and bulk_read are coordinator elapsed time of one adapter read call, index resolution, cache and owner reads included, for calls that start while the profile still selects reads",
+            "overlap_semantics": "stage calls include reads answered by the coordinator, so their counts differ from selected_operations; global and partition snapshots are sequential rather than globally atomic",
+            "unsupported_stages": ["transport_stages", "owner_stages", "physical_device_io", "wire_latency", "per_stage_percentiles"],
             "finalization_error": finalization_error
         }))
     }
