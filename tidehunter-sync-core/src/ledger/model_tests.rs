@@ -30,6 +30,8 @@ struct Admission {
     granted: Condvar,
     /// Requests held by granted callers, as the callers see them.
     holding: AtomicUsize,
+    /// Bytes held by granted callers, as the callers see them.
+    holding_bytes: AtomicUsize,
     fault: Fault,
 }
 
@@ -42,11 +44,15 @@ fn charge(requests: usize) -> Charge {
 
 impl Admission {
     fn new(capacity: usize, fault: Fault) -> Arc<Self> {
+        Self::with_bytes(capacity, 0, fault)
+    }
+
+    fn with_bytes(capacity: usize, bytes: usize, fault: Fault) -> Arc<Self> {
         Arc::new(Self {
             ledger: Ledger::new(0),
             limits: Limits {
                 requests: capacity,
-                bytes: 0,
+                bytes,
                 slots: 0,
                 share: 0,
                 owner_bytes: 0,
@@ -54,6 +60,7 @@ impl Admission {
             queue: Mutex::new((None, false)),
             granted: Condvar::new(),
             holding: AtomicUsize::new(0),
+            holding_bytes: AtomicUsize::new(0),
             fault,
         })
     }
@@ -100,9 +107,12 @@ impl Admission {
 
     /// The blocking path: fast path, else raise, retry and park.
     fn acquire(&self, requests: usize) {
-        let charge = charge(requests);
+        self.acquire_charge(charge(requests));
+        self.held(requests);
+    }
+
+    fn acquire_charge(&self, charge: Charge) {
         if self.ledger.open() && self.take(&charge) {
-            self.held(requests);
             return;
         }
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -118,8 +128,28 @@ impl Admission {
                     .unwrap_or_else(PoisonError::into_inner);
             }
         }
-        drop(queue);
-        self.held(requests);
+    }
+
+    /// Records bytes a caller was granted: above the limit only alone.
+    fn held_bytes(&self, bytes: usize) {
+        let held = self.holding_bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        assert!(
+            held <= self.limits.bytes || held == bytes,
+            "{bytes} bytes granted while {} were held",
+            held - bytes
+        );
+    }
+
+    fn release_bytes(&self, charge: &Charge) {
+        self.holding_bytes.fetch_sub(charge.bytes, Ordering::SeqCst);
+        let serve = if self.fault == Fault::GateReadFirst {
+            self.ledger.release_reading_the_gate_first(charge)
+        } else {
+            self.ledger.release(charge).expect("held")
+        };
+        if serve {
+            self.lock_and_serve();
+        }
     }
 
     /// Queues a waiter for `requests`, which must not fit, as `acquire` does
@@ -213,6 +243,61 @@ fn contended_grants_stay_within_the_limit() {
     }
     assert_eq!(admission.ledger.held(), (0, 0, 0));
     assert!(admission.ledger.open());
+}
+
+/// A grant above the byte limit waits until no byte is held, then runs alone:
+/// no smaller grant joins it, and the release that empties the budget wakes it.
+fn an_oversized_grant_runs_alone(fault: Fault) {
+    let admission = Admission::with_bytes(3, 4, fault);
+    let bytes = |bytes| Charge {
+        requests: 1,
+        bytes,
+        ..Charge::default()
+    };
+    admission.acquire_charge(bytes(1));
+    admission.held_bytes(1);
+    let oversized = {
+        let admission = Arc::clone(&admission);
+        thread::spawn(move || {
+            admission.acquire_charge(bytes(8));
+            admission.held_bytes(8);
+            admission.release_bytes(&bytes(8));
+        })
+    };
+    let small = {
+        let admission = Arc::clone(&admission);
+        thread::spawn(move || {
+            let charge = bytes(2);
+            if admission.ledger.open() && admission.take(&charge) {
+                admission.held_bytes(2);
+                admission.release_bytes(&charge);
+            } else if !admission.ledger.open() {
+                admission.lock_and_serve();
+            }
+        })
+    };
+    admission.release_bytes(&bytes(1));
+    oversized.join().expect("the oversized grant finishes");
+    small.join().expect("the small take finishes");
+    assert_eq!(admission.ledger.held(), (0, 0, 0));
+}
+
+#[test]
+fn ledger_oversized_grant_runs_alone() {
+    shuttle::check_dfs(
+        || an_oversized_grant_runs_alone(Fault::None),
+        Some(ITERATIONS),
+    );
+}
+
+/// The model sees the oversized waiter left asleep behind a held byte.
+#[test]
+#[should_panic(expected = "deadlock!")]
+fn ledger_oversized_waiter_with_a_lost_release_is_detected() {
+    shuttle::check_dfs(
+        || an_oversized_grant_runs_alone(Fault::GateReadFirst),
+        Some(ITERATIONS),
+    );
 }
 
 #[test]
