@@ -88,6 +88,8 @@ jobs:
             test: distributed::remote_db::fencing_generations::tests::five_thousand_cycles_and_one_hundred_failed_opens_keep_retained_state_bounded
           - name: Values of 64 and 256 MiB
             test: distributed::remote_db::large_value_tests::values_of_64_and_256_mib_are_written_read_and_recovered
+          - name: The largest native default value through the Sui adapter
+            test: distributed::remote_db::large_value_tests::the_sui_adapter_takes_the_largest_native_default_value
     steps:
       # The test sources' compile-time paths must exist where the tests run.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

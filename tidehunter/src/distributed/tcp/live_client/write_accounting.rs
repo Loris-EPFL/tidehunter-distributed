@@ -29,6 +29,9 @@ impl LiveGroupBudget {
 
     /// Counters of a group after adding `extra`, or `None` if it would exceed the
     /// owner's reservation limits (batch count, payload, aligned frame size).
+    /// Batches share a frame up to one page write, so a group limit raised for
+    /// large values does not make small ones wait for a large frame; a larger
+    /// batch goes alone.
     pub(crate) fn extend<B: std::borrow::Borrow<CompleteBatch>>(
         &self,
         count: usize,
@@ -37,13 +40,17 @@ impl LiveGroupBudget {
     ) -> Option<(usize, usize)> {
         use crate::distributed::group::CompleteGroup;
         let count = count.checked_add(extra.len())?;
+        let alone = payload == Self::EMPTY_PAYLOAD;
         let mut payload = payload;
         for batch in extra.iter().map(std::borrow::Borrow::borrow) {
             payload = payload
                 .checked_add(CompleteGroup::encoded_member_len(batch.encoded().len()).ok()?)?;
         }
         let frame = payload.checked_add(8 + 4095)? & !4095;
-        (count <= self.max_batches && payload <= self.max_payload && frame <= self.max_frame)
+        (count <= self.max_batches
+            && payload <= self.max_payload
+            && (alone || payload <= LiveClientConfig::MAX_PAGE_WRITE_BYTES)
+            && frame <= self.max_frame)
             .then_some((count, payload))
     }
 }
