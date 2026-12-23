@@ -95,6 +95,32 @@ reduced queue count.
   queue per controller. MRs are about `queues x queue_size` per controller.
   The measured irdma limit on `z4m` is 16383 MR and 2043 QP.
 
+### Writes per open under an RDMA budget
+
+The writer keeps a controller for every subsystem (1,024 WAL files) it writes
+until the next open. The open shares the controllers left after its own needs
+equally among the owners, and an owner's stream ends where its share does. A
+write that no owner has room for is refused before it gets a version; the
+database stays open and readable. The error is `StorageFull`:
+
+    every owner WAL stream is at the RDMA controller limit of this device; a
+    reopen starts new streams, larger wal_file_bytes or fewer owners per device
+    raise the limit
+
+On irdma (16383 MR, 2043 QP), no archive and the default 4 queues of 128
+(640 MR per controller), each owner can write this much per open:
+
+| `wal_file_bytes` | 1 owner | 5 owners | 10 owners |
+| --- | --- | --- | --- |
+| 256 MiB | 6 TiB | 1 TiB | 512 GiB |
+| 1 GiB | 24 TiB | 4 TiB | 2 TiB |
+| 10 GiB | no limit below 32 TiB | no limit below 32 TiB | 20 TiB |
+
+The refusal starts one write reserve, `4 x (max_pending_bytes +
+fragment_bytes)`, before these sizes. Archived data takes controllers from the
+same budget, so the limit falls as the archive grows. To raise it, use a larger
+`wal_file_bytes` or fewer owners per RDMA device. TCP has no such limit.
+
 ## 4. Measurement: archive queue count on irdma
 
 Host setup: `z4m-highmem-16`, 16 vCPU, 32 Gb/s NIC, irdma RDMA, 5 owners,

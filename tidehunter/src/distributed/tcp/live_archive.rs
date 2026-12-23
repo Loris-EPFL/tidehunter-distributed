@@ -21,6 +21,9 @@ pub(crate) struct ArchiveOpenPlan {
     pub geometry: LiveQueueGeometry,
     pub archive_shards: u32,
     pub write_geometry: LiveQueueGeometry,
+    /// WAL subsystems each owner's writer can connect within the device
+    /// budget; `u64::MAX` without one.
+    pub writer_subsystems: u64,
 }
 
 /// The archive read geometry for `read_geometry` and the optional archive
@@ -90,6 +93,7 @@ pub(crate) fn plan_archive_open(
                 geometry: base_geometry,
                 archive_shards,
                 write_geometry,
+                writer_subsystems: u64::MAX,
             })
             .collect());
     };
@@ -163,6 +167,7 @@ fn plan_archive_open_with_geometry(
             geometry: archive_geometry,
             archive_shards,
             write_geometry,
+            writer_subsystems: 0,
         });
     }
     if used_mr > budget.max_mr || used_qp > budget.max_qp {
@@ -172,6 +177,18 @@ fn plan_archive_open_with_geometry(
             requested: (archive_mr, archive_qp),
             budget,
         });
+    }
+    // The writer keeps every subsystem controller it connects. Each owner has
+    // its planned current ones and spare, and an even share of the rest.
+    let free = ((budget.max_mr - used_mr) / write_mr).min((budget.max_qp - used_qp) / write_qp);
+    let planned = reports
+        .iter()
+        .map(|report| u64::from(report.current_controllers) + 1)
+        .min()
+        .unwrap_or(0);
+    let writer_subsystems = planned + free / reports.len().max(1) as u64;
+    for plan in &mut plans {
+        plan.writer_subsystems = writer_subsystems;
     }
     Ok(plans)
 }

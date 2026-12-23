@@ -116,6 +116,20 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
 }
 
 #[test]
+fn the_writer_shares_the_controllers_left_in_the_budget() {
+    let write = LiveQueueGeometry::default();
+    let subsystems = |owners: usize| {
+        let reports: Vec<_> = (0..owners).map(|_| report(0, 1, 0)).collect();
+        plan_archive_open(&reports, &config(write), irdma()).expect("fits")[0].writer_subsystems
+    };
+    assert_eq!(subsystems(1), 24);
+    assert_eq!(subsystems(5), 4);
+    assert_eq!(subsystems(10), 2);
+    let tcp = plan_archive_open(&[report(0, 1, 0)], &config(write), None).expect("no budget");
+    assert_eq!(tcp[0].writer_subsystems, u64::MAX);
+}
+
+#[test]
 fn cpu_queue_count_is_a_soft_preference() {
     let write = LiveQueueGeometry {
         io_queues: 4,

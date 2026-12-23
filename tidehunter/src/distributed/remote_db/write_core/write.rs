@@ -524,8 +524,7 @@ impl WriteCore {
             .ok_or_else(|| {
                 let full = LocalDbError::with_kind(
                     std::io::ErrorKind::StorageFull,
-                    "every owner WAL stream is full; relocation frees files, a reopen starts \
-                     new streams",
+                    self.room.full_error(),
                 );
                 // A refused copy ends the relocation pass; it must not stop
                 // the database, which still serves reads.

@@ -2,7 +2,9 @@
 //!
 //! A stream ends at [`MAX_STREAM_END`] bytes and holds at most
 //! [`MAX_UNRETIRED_FILES_PER_OWNER`] unretired WAL files. An owner refuses an
-//! extent past either limit, and a refused extent fails the database. New
+//! extent past either limit, and a refused extent fails the database. With an
+//! RDMA device budget, a stream also ends where the writer could connect no
+//! further subsystem controller, which would fail the database too. New
 //! batches therefore stop going to an owner a reserve before its limits.
 //!
 //! Every value here is a hint that publishes no other data, so all accesses
@@ -19,6 +21,8 @@ pub(in crate::distributed::remote_db) struct StreamRoom {
     reserve: AtomicU64,
     byte_limit: AtomicU64,
     file_limit: AtomicU64,
+    /// `byte_limit` comes from the RDMA controller budget.
+    controller_bound: bool,
 }
 
 #[derive(Default)]
@@ -33,13 +37,25 @@ impl StreamRoom {
         owners: usize,
         wal_file_bytes: u64,
         reserve: u64,
+        controller_end: u64,
     ) -> Self {
         Self {
             owners: (0..owners).map(|_| OwnerStream::default()).collect(),
             wal_file_bytes,
             reserve: AtomicU64::new(reserve),
-            byte_limit: AtomicU64::new(MAX_STREAM_END),
+            byte_limit: AtomicU64::new(MAX_STREAM_END.min(controller_end)),
             file_limit: AtomicU64::new(MAX_UNRETIRED_FILES_PER_OWNER),
+            controller_bound: controller_end < MAX_STREAM_END,
+        }
+    }
+
+    /// The refusal of a batch that no owner has room for.
+    pub(in crate::distributed::remote_db) fn full_error(&self) -> &'static str {
+        if self.controller_bound {
+            "every owner WAL stream is at the RDMA controller limit of this device; a reopen \
+             starts new streams, larger wal_file_bytes or fewer owners per device raise the limit"
+        } else {
+            "every owner WAL stream is full; relocation frees files, a reopen starts new streams"
         }
     }
 
@@ -56,9 +72,11 @@ impl StreamRoom {
             return false;
         };
         let reserve = self.reserve.load(Relaxed) >> u32::from(cold);
-        let end = granted_end.saturating_add(reserve);
         let byte_limit = self.byte_limit.load(Relaxed);
         let file_limit = self.file_limit.load(Relaxed);
+        // As for files below: under a small limit the reserve alone would
+        // refuse every batch.
+        let end = granted_end.saturating_add(reserve.min(byte_limit / 4));
         // With small files the reserve alone would fill the file limit, so it
         // counts for at most a quarter of it.
         let files = granted_end
@@ -69,10 +87,14 @@ impl StreamRoom {
             && !stream.warned.load(Relaxed)
             && !stream.warned.swap(true, Relaxed)
         {
+            let remedy = if self.controller_bound {
+                "the byte limit is the RDMA controller limit; a reopen starts a new stream"
+            } else {
+                "relocation frees files, a reopen starts a new stream"
+            };
             eprintln!(
                 "warning: the WAL stream of owner {owner} is 80 percent full ({end} of \
-                 {byte_limit} bytes, {files} of {file_limit} unretired files); relocation frees \
-                 files, a reopen starts a new stream"
+                 {byte_limit} bytes, {files} of {file_limit} unretired files); {remedy}"
             );
         }
         end > byte_limit || files > file_limit
