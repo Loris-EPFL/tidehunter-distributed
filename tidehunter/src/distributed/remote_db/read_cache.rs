@@ -96,6 +96,7 @@
 use crate::distributed::shard_lock::{ShardLockStats, ShardMutex, StableHasher};
 use crate::distributed::types::MutationVersion;
 use minibytes::Bytes;
+use smallvec::SmallVec;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash};
 use std::mem::size_of;
@@ -1090,6 +1091,50 @@ impl ReadCache {
             rejected => {
                 shard.counters.record_rejection(&rejected);
                 false
+            }
+        }
+    }
+
+    /// [`Self::insert_prepared`] for the members of one batch: entries of one
+    /// shard go in under one hold of it, which ends once it copied
+    /// [`COPY_UNDER_LOCK_BYTES`]. A larger value takes its own path, which
+    /// copies outside the lock.
+    pub(super) fn insert_batch(&self, mut prepared: SmallVec<[ShardedPreparation; 1]>) {
+        if !self.enabled {
+            return;
+        }
+        prepared.sort_unstable_by_key(|one| one.shard & self.mask);
+        let small = |one: &ShardedPreparation| {
+            matches!(&one.preparation,
+                InsertPreparation::Prepared(entry) if entry.value.len() <= COPY_UNDER_LOCK_BYTES)
+        };
+        let mut rest = prepared.into_iter().peekable();
+        while let Some(first) = rest.next() {
+            let index = first.shard & self.mask;
+            let InsertPreparation::Prepared(entry) = first.preparation else {
+                self.insert_prepared(first);
+                continue;
+            };
+            if entry.value.len() > COPY_UNDER_LOCK_BYTES {
+                self.insert_prepared(ShardedPreparation {
+                    shard: index,
+                    preparation: InsertPreparation::Prepared(entry),
+                });
+                continue;
+            }
+            let mut copied = entry.value.len();
+            let mut table = self.shards[index].table.lock();
+            table.insert(entry);
+            while copied < COPY_UNDER_LOCK_BYTES {
+                let Some(ShardedPreparation {
+                    preparation: InsertPreparation::Prepared(entry),
+                    ..
+                }) = rest.next_if(|one| one.shard & self.mask == index && small(one))
+                else {
+                    break;
+                };
+                copied += entry.value.len();
+                table.insert(entry);
             }
         }
     }
