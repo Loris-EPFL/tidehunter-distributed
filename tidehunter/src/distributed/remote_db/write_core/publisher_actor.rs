@@ -1287,6 +1287,9 @@ impl PublisherHandle {
         // breaks, parks until the deadline or consumes the one handoff.
         let step = {
             let mut data = slot.data.lock_parking();
+            // Set by the wait that reached the deadline, so no pass reads the
+            // clock.
+            let mut expired = false;
             loop {
                 if core.sequencer.generation(version.sequence) != Some(version.sequence) {
                     break CallerWaitStep::Outcome(Err(LocalDbError::unknown(
@@ -1317,7 +1320,7 @@ impl PublisherHandle {
                 if data.outcome.is_some() {
                     break CallerWaitStep::Outcome(outcome_from_slot(&data, version));
                 }
-                if Instant::now() >= deadline {
+                if expired {
                     data.waiting = false;
                     break CallerWaitStep::Outcome(Err(LocalDbError::unknown(
                         version,
@@ -1328,7 +1331,7 @@ impl PublisherHandle {
                 {
                     core.test_hooks.lock().caller_parks += 1;
                 }
-                let _ = slot.done.wait_until(&mut data, deadline);
+                expired = slot.done.wait_until(&mut data, deadline).timed_out();
                 #[cfg(test)]
                 {
                     core.test_hooks.lock().caller_wakes += 1;

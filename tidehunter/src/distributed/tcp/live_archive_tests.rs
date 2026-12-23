@@ -100,13 +100,45 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
         },
         "the tightest fitting geometry is one I/O queue"
     );
-    let error = plan_archive_open(&reports, &config(write), Some(budget(8319, 65)))
-        .expect_err("one MR below the total must be refused");
-    assert_eq!(error.used.0, 8320, "the reconnect reserve is included");
-    assert_eq!(error.budget.max_mr, 8319);
-    let error = plan_archive_open(&reports, &config(write), Some(budget(8320, 64)))
-        .expect_err("one QP below the total must be refused");
-    assert_eq!(error.used.1, 65, "the reconnect reserve is included");
+    let shallow = plan_archive_open(&reports, &config(write), Some(budget(8319, 65)))
+        .expect("one MR below the total shallows the archive queues");
+    assert_eq!(shallow[0].geometry.queue_size, 64);
+    assert_eq!(shallow[0].write_geometry, write);
+    let fewer = plan_archive_open(&reports, &config(write), Some(budget(8320, 64)))
+        .expect("one QP below the total takes a write queue");
+    assert_eq!(fewer[0].write_geometry.io_queues, 3);
+    // At one queue of 16: 32 MR and 2 QP per controller, so the reconnect
+    // reserve and five owners of a current and an archive controller and a
+    // spare need 512 MR and 32 QP.
+    let error = plan_archive_open(&reports, &config(write), Some(budget(511, 65)))
+        .expect_err("one MR below the smallest total must be refused");
+    assert_eq!(error.used.0, 512, "the reconnect reserve is included");
+    let error = plan_archive_open(&reports, &config(write), Some(budget(512, 31)))
+        .expect_err("one QP below the smallest total must be refused");
+    assert_eq!(error.used.1, 32, "the reconnect reserve is included");
+}
+
+/// Whatever an open lets the writers write opens again, with every file of
+/// every earlier open still archived.
+#[test]
+fn whatever_an_open_lets_the_writers_write_opens_again() {
+    let write = LiveQueueGeometry::default();
+    for owners in 1..=10_usize {
+        let mut archived = 0;
+        let mut opens = 0;
+        loop {
+            let reports: Vec<_> = (0..owners).map(|_| report(archived, 1)).collect();
+            let plans = plan_archive_open(&reports, &config(write), irdma())
+                .unwrap_or_else(|error| panic!("{owners} owners, {archived} files each: {error}"));
+            let subsystems = plans[0].writer_subsystems;
+            if subsystems == 0 {
+                break;
+            }
+            archived += subsystems * 1024;
+            opens += 1;
+            assert!(opens < 1024, "the archive fills the budget");
+        }
+    }
 }
 
 #[test]
@@ -182,7 +214,7 @@ fn budget_exhaustion_is_typed_and_names_the_geometry() {
         error.geometry,
         LiveQueueGeometry {
             io_queues: 1,
-            queue_size: 128,
+            queue_size: 16,
             poll_queues: 0,
         },
         "the refusal names the selected archive geometry"
@@ -263,7 +295,7 @@ fn rdma_like_limit_refuses_before_any_connect() {
         error.geometry,
         LiveQueueGeometry {
             io_queues: 1,
-            queue_size: 128,
+            queue_size: 16,
             poll_queues: 0,
         },
         "the refusal names the smallest archive geometry"

@@ -1473,6 +1473,15 @@ def _argv_value(argv, name):
         return None
 
 
+def _requested_queue_geometry(directory):
+    """The configured queues of a distributed phase, from its saved settings."""
+    try:
+        document = json.loads((directory / "effective-settings.json").read_text())
+        return document["remote_database_config"]["live_nvme"]["queue_geometry"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def _save_phase_settings_evidence(controller, job, argv, directory, is_dist,
                                   environment, api):
     """Copy the engine's resolved settings beside this phase's client log."""
@@ -2257,6 +2266,9 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
             controller, job, argv, directory, is_dist, client_environment, api).name
     except Exception as error:
         parsed["effective_settings_error"] = type(error).__name__ + ": " + str(error)
+    if is_dist:
+        parsed["queue_geometry"] = matched_settings.queue_geometry_evidence(
+            output, _requested_queue_geometry(directory))
     # Publish one final snapshot if the client exited before the loop observed
     # its RAW-phase line; the start marker cannot be reconstructed after exit.
     if (phase_bracket and phase_snapshots_after is None

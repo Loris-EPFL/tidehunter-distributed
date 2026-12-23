@@ -204,6 +204,8 @@ type RelocationCopyPause = (
 #[derive(Default)]
 pub(in crate::distributed::remote_db) struct TestHooks {
     pub after_grant: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// One-shot: between a segment's draws and its slot initialisation.
+    pub before_initialise: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub before_preparation: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     /// One-shot: the encoding of this sequence fails.
     pub fail_prepared_sequence: Option<u64>,
@@ -526,8 +528,10 @@ impl WriteCore {
     }
 
     pub(in crate::distributed::remote_db) fn ensure_healthy(&self) -> Result<(), LocalDbError> {
-        // Acquire observes the first fail-stop transition before control work.
-        if self.concurrent_failure.load(Ordering::Acquire)
+        // SeqCst pairs a writer's draw and then this check with a fail-stop's
+        // flag store and then its sweep's read of the next sequence: a sweep
+        // that misses the draw is seen here. With Acquire both could miss.
+        if self.concurrent_failure.load(Ordering::SeqCst)
             || self.reads.failed()
             || self.stopped.load(Ordering::Acquire)
         {
