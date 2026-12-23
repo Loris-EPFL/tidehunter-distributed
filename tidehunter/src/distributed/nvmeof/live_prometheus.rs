@@ -593,12 +593,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Owner extent allocation seconds",
         ),
         (
-            "lease_namespace_sync_seconds_total",
-            c.lease_namespace_sync_ns,
-            false,
-            "Owner lease namespace persistence seconds",
-        ),
-        (
             "lease_publish_seconds_total",
             c.lease_publish_ns,
             false,

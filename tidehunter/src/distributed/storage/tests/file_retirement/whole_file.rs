@@ -286,48 +286,17 @@ fn seal_root_crash_cuts_leave_every_file_and_recover() {
     }
 }
 
-/// The live frame of `batch(config, sequence)` at `offset`.
-fn frame_of(config: &PartitionConfig, sequence: u64, offset: u64) -> Vec<u8> {
-    let group = CompleteGroup::new(
-        &shape(),
-        vec![batch(config, sequence)],
-        config.batch_limits,
-        config.group_limits,
-    )
-    .unwrap();
-    LiveGroupDescriptor::from_group(&group, &log_stream(config), offset)
-        .unwrap()
-        .1
-}
-
-/// Design §3 step 3: sequences strictly ascend for the stream. A valid frame
-/// replaying an earlier sequence below the durable position is corruption,
-/// both inside one file and across the boundary with the previous seal.
+/// A seal records the last batch sequence adopted into its file, which the
+/// retirement witness compares with the persisted cut.
 #[test]
-fn seal_requires_strictly_ascending_batch_sequences() {
-    // (stream offset of the replaced group, replayed sequence, seals kept)
-    for (offset, replayed, kept) in [(16 * 1024, 0, 0), (FILE, 1, 1)] {
-        let (temp, config, log) = fixture();
-        fill(&log, &config, 0, 6);
-        log.persist_wal_through(log.appended_frontier()).unwrap();
-        let path = temp.path().join("stream");
-        // As long as the frame it replaces: the batches have equal sizes.
-        let frame = frame_of(&config, replayed, offset);
-        write_at(
-            &path.join(format!("wal_{:016x}", offset / FILE)),
-            offset % FILE,
-            &frame,
-        );
-        assert!(matches!(
-            log.seal_ready_files(),
-            Err(StorageError::Invalid(message)) if message.contains("ascend")
-        ));
-        let (seals, pending) = log.file_retirement_state();
-        assert_eq!(seals.len(), kept, "offset {offset}");
-        assert!(pending.is_empty());
-        assert!(seals.iter().all(|seal| seal.last_batch_sequence == Some(1)));
-        assert!(log.state.lock().poison.is_some(), "offset {offset}");
-    }
+fn a_seal_records_the_last_sequence_adopted_into_its_file() {
+    let (_temp, config, log) = fixture();
+    fill(&log, &config, 0, 6);
+    log.persist_wal_through(log.appended_frontier()).unwrap();
+    assert_eq!(log.seal_ready_files().unwrap(), 3);
+    let (seals, _) = log.file_retirement_state();
+    let last: Vec<_> = seals.iter().map(|seal| seal.last_batch_sequence).collect();
+    assert_eq!(last, [Some(1), Some(3), Some(5)]);
 }
 
 #[test]

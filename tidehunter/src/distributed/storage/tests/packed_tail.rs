@@ -218,9 +218,7 @@ fn packed_extent_tail_is_sealed_and_replayed_across_a_rollover() {
     let (_, second_end) = write_packed_extent(&log, &config, &[2, 3]);
     assert!(second_end > first_end);
 
-    // Seal the file the two extents filled. The seal scan walks packed frames,
-    // crosses each extent's zero padding to its marker, and accepts the next
-    // extent's frames.
+    // Seal the file the two extents filled.
     log.persist_wal_through(log.appended_frontier()).unwrap();
     log.seal_ready_files().unwrap();
     drop(log);
@@ -235,6 +233,38 @@ fn packed_extent_tail_is_sealed_and_replayed_across_a_rollover() {
         !recovered.recovery_found_hole(),
         "the packed tail padding is not a hole"
     );
+}
+
+#[test]
+fn a_close_refuses_a_nonzero_byte_in_the_packed_tail_padding() {
+    let temp = tempdir::TempDir::new("packed-close-padding").unwrap();
+    let config = packed_extent_config();
+    let path = temp.path().join("stream");
+    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let (page, fill) = packed_page(&config, extent.start, &frames_of(&config, &[0, 1], None));
+    write_at(
+        &extent.segment.path,
+        extent.start % extent.segment.bytes,
+        &page,
+    );
+    let end = extent.start + fill as u64;
+    assert!(
+        !end.is_multiple_of(4096),
+        "premise: the last page has padding"
+    );
+    write_tail_marker(&extent.segment.path, extent.segment.bytes, end, extent.end);
+    write_at(&extent.segment.path, end % extent.segment.bytes, &[1]);
+
+    let error = log
+        .adopt_live_extent(authority(&config), extent.token, end, true)
+        .unwrap_err();
+
+    assert!(
+        matches!(error, StorageError::IncompleteLiveFrame),
+        "{error:?}"
+    );
+    assert!(log.state.lock().poison.is_some());
 }
 
 /// A skip marker above the persisted strict root proves the extent close drained
@@ -474,8 +504,8 @@ fn packed_extent_with_a_full_last_page_replays_into_its_successor() {
 ///
 /// A packed extent's last frame ends inside a page, so its unused tail is zero
 /// padding up to the marker page at the next page boundary, never the block
-/// layout's page-aligned frame table. The open scan (`recover_wal_replay`) and
-/// the file seal cross that padding; the replay page scan must cross it too, or
+/// layout's page-aligned frame table. The open scan (`recover_wal_replay`)
+/// crosses that padding; the replay page scan must cross it too, or
 /// a reopen whose stored front lies below the rollover refuses the page with
 /// `replay position is not a frame boundary` (the rehearsal's cycle-1 open).
 #[test]
@@ -981,54 +1011,6 @@ fn packed_tail_io_error_fails_recovery() {
             PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
         assert_eq!(recovered.appended_frontier(), second_end, "{read:?}");
         assert_eq!(recovered.receipt_count(), 4, "{read:?}");
-    }
-}
-
-/// An I/O error in the packed tail seal scan is "not sealed", never a poisoned
-/// stream, and a later kick seals the file.
-#[test]
-fn packed_tail_io_error_leaves_the_seal_not_sealed() {
-    use crate::distributed::storage::wal_replay::RecoveryRead;
-
-    for read in [
-        RecoveryRead::PackedPadding,
-        RecoveryRead::ScanHeader,
-        RecoveryRead::SkipSuffix,
-    ] {
-        let temp = tempdir::TempDir::new("packed-seal-eio").unwrap();
-        let config = packed_extent_config();
-        let path = temp.path().join("stream");
-        let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-        let (_, first_end) = write_packed_extent(&log, &config, &[0, 1]);
-        let _ = write_packed_extent(&log, &config, &[2, 3]);
-        let marker = crate::distributed::group::packed::page_ceil(first_end);
-        log.persist_wal_through(log.appended_frontier()).unwrap();
-        let offset = match read {
-            RecoveryRead::PackedPadding => first_end,
-            RecoveryRead::ScanHeader => marker,
-            RecoveryRead::SkipSuffix => marker + 8,
-            _ => unreachable!("only the packed tail reads are tested"),
-        };
-        inject_read_fault(read, offset);
-        let error = log
-            .seal_ready_files()
-            .expect_err("the seal scan must fail with EIO");
-        assert!(
-            matches!(&error, StorageError::Io(io) if io.raw_os_error() == Some(libc::EIO)),
-            "{read:?}: {error}"
-        );
-        assert!(
-            log.state.lock().poison.is_none(),
-            "{read:?}: an I/O error in the seal scan must not poison the stream"
-        );
-        assert!(
-            log.file_retirement_state().0.is_empty(),
-            "{read:?}: the failed seal installs nothing"
-        );
-        assert!(
-            log.seal_ready_files().unwrap() >= 1,
-            "{read:?}: the retried seal succeeds"
-        );
     }
 }
 

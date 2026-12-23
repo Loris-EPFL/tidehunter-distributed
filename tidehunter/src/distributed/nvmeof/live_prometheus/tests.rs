@@ -42,7 +42,6 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
     producer.record_resume_failed_step(3);
     producer.record_lease_profile(crate::distributed::tcp::LeaseProfile {
         reserve_ns: 1_000_000_000,
-        namespace_sync_ns: 2_000_000_000,
         publish_ns: 3_000_000_000,
     });
     producer.record_adopt_profile(crate::distributed::tcp::AdoptProfile {
@@ -115,7 +114,6 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
         ("resume_failed_step_session_total", 1.0),
         ("resume_failed_step_probe_total", 1.0),
         ("lease_reserve_seconds_total", 1.0),
-        ("lease_namespace_sync_seconds_total", 2.0),
         ("lease_publish_seconds_total", 3.0),
         ("lease_profile_samples_total", 1.0),
         ("adopt_owner_seconds_total", 5.0),

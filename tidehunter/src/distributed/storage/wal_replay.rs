@@ -1310,7 +1310,9 @@ impl PartitionLog {
                 durable_end: physical_end,
                 progress: ProgressTail::recovered(physical_end),
                 last_sequence: None,
+                file_last_sequences: Default::default(),
                 namespace_synced_file: None,
+                prepared_file: None,
                 poison: None,
                 sealed: true,
                 stats: PartitionStats::default(),
@@ -1334,8 +1336,6 @@ impl PartitionLog {
             live_stream: live,
             // Set after the scan below.
             recovery_hole: false,
-            #[cfg(test)]
-            fail_inventory_witness: AtomicU8::new(0),
             #[cfg(test)]
             fail_wal_root: AtomicU8::new(0),
             #[cfg(test)]
@@ -1363,6 +1363,8 @@ impl PartitionLog {
             failed_appended_persist: AtomicBool::new(false),
             #[cfg(test)]
             fail_namespace_persist: AtomicBool::new(false),
+            #[cfg(test)]
+            unready_grants: AtomicBool::new(false),
             #[cfg(test)]
             live_pause: Mutex::new(None),
             #[cfg(test)]

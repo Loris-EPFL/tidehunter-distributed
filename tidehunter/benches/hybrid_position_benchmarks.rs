@@ -278,7 +278,6 @@ fn v5_position(i: usize) -> VersionPosition {
         (i as u64) * 64,
         64,
         0,
-        i as u32,
     )
     .expect("valid benchmark position")
 }
@@ -591,7 +590,6 @@ fn bench_read_cache(c: &mut Criterion) {
         0,
         0,
         64,
-        0,
         0,
     )
     .expect("valid miss position");

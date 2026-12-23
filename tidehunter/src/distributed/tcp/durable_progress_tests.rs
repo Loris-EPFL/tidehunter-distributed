@@ -153,7 +153,7 @@ fn nudge_reports_the_captured_tail_only_after_its_sync() {
 
 #[test]
 fn failed_sync_never_advances_the_synced_tail() {
-    for failure in 0..3 {
+    for failure in 0..2 {
         let temp = tempdir::TempDir::new("progress-failed-sync").unwrap();
         let (config, node) = native_node(&temp);
         let log = node.log_for_test(1);
@@ -161,8 +161,7 @@ fn failed_sync_never_advances_the_synced_tail() {
         append(&node, &config, 0);
         match failure {
             0 => log.fail_next_persist(),
-            1 => log.fail_next_namespace_persist(),
-            _ => log.fail_next_inventory_witness(false),
+            _ => log.fail_next_namespace_persist(),
         }
         submit(&node, 2, poll(1, 1, 0, WAIT_MS, true), &completed);
         assert!(receive(&completions, 2).is_err(), "failure {failure}");

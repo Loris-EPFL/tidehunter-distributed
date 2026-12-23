@@ -1,4 +1,4 @@
-//! Control-region V8 and the byte-cadence arithmetic of the hybrid index.
+//! Control-region V9 and the byte-cadence arithmetic of the hybrid index.
 //!
 //! Native Tidehunter stores a [`ControlRegion`] (sentinel, version, bincode)
 //! whose cut is a local WAL offset. The hybrid control region stores the same
@@ -22,7 +22,7 @@
 //! [`IndexCut::CONTROL_REGION_VERSION`]. The native V3 reader refuses it and
 //! this reader refuses every other version (plan invariant I9): a hybrid
 //! directory is never silently reinterpreted as a native one, whose 12-byte
-//! positions would be read as 48-byte positions, and a V8 binary refuses older
+//! positions would be read as 48-byte positions, and a V9 binary refuses older
 //! regions instead of migrating their semantics.
 
 use super::location::{LocationTable, LocationTableBuilder, MAX_LOCATIONS, StreamLocation};
@@ -255,7 +255,7 @@ pub(crate) fn max_region_cells(shape: &KeyShape) -> usize {
         })
 }
 
-/// The V8 control-region file of one hybrid database.
+/// The V9 control-region file of one hybrid database.
 pub(crate) struct HybridRegionStore {
     path: PathBuf,
     last_position: BatchVersion,
@@ -362,7 +362,7 @@ impl HybridRegionStore {
         let found = read_u32(&bytes, 8);
         let expected = <BatchVersion as IndexCut>::CONTROL_REGION_VERSION;
         if found != expected {
-            let reason = if matches!(found, 5..=7) {
+            let reason = if matches!(found, 5..=8) {
                 "an older hybrid format is refused without migration; load the database \
                  again into a new directory"
             } else {

@@ -1523,7 +1523,6 @@ impl KvBackend for TidehunterBackend {
                 "persistence_barriers": stats.persistence_barriers,
                 "wal_file_syncs": stats.wal_file_syncs,
                 "namespace_syncs": stats.namespace_syncs,
-                "inventory_witnesses": stats.inventory_witnesses,
                 "deferred_retirements": stats.deferred_retirements,
                 "scope": "summed over owners; latest epoch handle; cumulative",
             }),

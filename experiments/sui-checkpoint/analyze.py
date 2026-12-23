@@ -821,8 +821,6 @@ def adapter_means(stats):
            ('total', 'serialization_lock_wait', 'state_lock_wait', 'validation', 'publication')},
         'storage_persist_wal_file': 'storage_file_persist_calls',
         'storage_persist_namespace': 'storage_namespace_persist_calls',
-        'storage_persist_inventory_file': 'storage_inventory_file_persist_calls',
-        'storage_persist_inventory_namespace': 'storage_inventory_namespace_persist_calls',
         'connection_control_queue': 'connection_control_queue_samples',
         'connection_control_execution': 'connection_control_execution_samples',
         'polling_request_first_poll_gap': 'polling_request_first_poll_samples',

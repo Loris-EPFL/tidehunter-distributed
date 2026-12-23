@@ -23,8 +23,6 @@ index and writes the owner WAL files directly over NVMe-oF. Paths are under
 - The owner WAL is the only history. There is no separate receipt log
   (`storage/history.rs`).
 
-> Open: log frame format, part 2 (`frame.rs`). The formats below change with it.
-
 ## 2. Write path
 
 1. **Check and choose the owner.** The calling thread draws two candidate
@@ -35,14 +33,13 @@ index and writes the owner WAL files directly over NVMe-oF. Paths are under
 2. **Admit.** The write takes its share of the pending limits: requests, bytes
    and version slots, in total and per owner (section 2.1).
 3. **Allocate and encode.** The batch gets the next version
-   `(epoch, sequence)`. The 16-byte batch id in the header is that version
-   (`types.rs` `BatchId::of_version`). The caller encodes and checksums the
-   batch and queues it for the owner.
+   `(epoch, sequence)`. The caller encodes its records, one CRC-32 per entry,
+   and queues the batch for the owner.
 4. **Submit.** One worker thread per owner groups queued batches into frames
-   and writes them into a leased extent of the owner WAL
+   (section 2.3) and writes them into a leased extent of the owner WAL
    (`remote_db/write_core/worker.rs`, `worker_group.rs`). The next extent is
    leased before the current one is full (`PreleaseLiveExtent`,
-   `tcp/live_client.rs`).
+   `tcp/live_client.rs`). The owner checks every adopted frame.
 5. **Confirm.** A batch is confirmed when its own write to the owner completed.
    Its bytes are then in the owner host's page cache; earlier writes may still
    be in flight. Only an unfinished extent tail marker holds back the writes
@@ -90,24 +87,37 @@ open. An owner's stream ends where its share of the controller budget does; a
 write that no owner has room for is refused with `StorageFull`
 ([read tuning](../distributed-read-tuning.md), section 5).
 
-### 2.3 Frame layout
+### 2.3 Log frames
 
-`frame_packing`, default `pack` (`remote_db.rs`, `group/packed.rs`):
+A frame is `len | crc | body` (`frame.rs`). The body holds whole batches: the
+sequence, the kind (point, range drop or relocated) and the record count, then
+records as the single-node WAL writes them (length, CRC-32, entry).
 
-- `pack`: frames follow each other at their exact length rounded up to
-  8 bytes; the device unit is the 4 KiB page. A page write starts at the page
-  boundary and repeats every byte below its fill point.
-- `off`: every frame starts on a 4 KiB block and is padded to it.
+- The frame CRC covers the log identity (database, partition, epoch), the frame
+  offset and every header, so a frame from another log or place fails. Each
+  entry is covered by its record CRC alone.
+- `frame::accept` is the only test of a frame, for every reader.
+- A batch must fit one frame and a frame one WAL fragment (`group.rs`). The
+  coordinator sends no frame above 64 MiB (`tcp.rs` `HARD_FRAME_LIMIT`).
+- Frames are always packed: they follow each other at their exact length,
+  8-byte aligned. The device unit is the 4 KiB page; a page write starts at the
+  page boundary and repeats every byte below its fill point
+  (`group/packed.rs`).
+
+> Open: values up to 1 GiB (the batch limit).
 
 ### 2.4 Connection breaks
 
 A write can resume after a break to an owner that kept running: same owner
-incarnation, valid coordinator lease, `resume_transient_writes` (default on).
-The coordinator reconnects, asks how far each open extent is adopted and
-rewrites only the rest (`tcp/live_client/resume.rs`). One deadline bounds the
-resume; no retry extends it. With the `pack` layout a break of the **data
-path** (a failed or cancelled device write) is not resumed: the database stops
-and must be reopened (`resume_after_break`).
+incarnation, valid coordinator lease, `resume_transient_writes` (default on)
+(`tcp/live_client/resume.rs`). One deadline bounds the resume; no retry extends
+it.
+
+| Break | Result |
+|---|---|
+| Control session lost, or a write deadline passed | Resumed: the coordinator reconnects, asks how far each extent is adopted and rewrites only the rest |
+| Data queue could not be opened, no write outstanding | Resumed |
+| Data path lost with writes outstanding (a failed or cancelled device write) | The database stops: a late older page image could erase a confirmed frame. Reopen |
 
 ### 2.5 One path per WAL subsystem
 
@@ -127,9 +137,9 @@ and synced on its owner. Details: [write durability](DURABILITY_TIERS.md).
 
 ## 4. Read path
 
-The coordinator resolves a key to a position: batch version, operation index,
-member CRC-32 and the address in an owner stream (`hybrid/position.rs`,
-28 bytes on disk). Values come from:
+The coordinator resolves a key to a position: batch version, operation index
+and the address in an owner stream (`hybrid/position.rs`, 24 bytes on disk).
+Values come from:
 
 1. the per-cell value cache (`value_cache_size`), which holds the latest value
    of a key;
@@ -138,7 +148,9 @@ member CRC-32 and the address in an owner stream (`hybrid/position.rs`,
 3. one read from the owner over NVMe-oF, on the calling thread's own
    `io_uring` ring (`remote_db/pending_read/direct.rs`).
 
-- The member CRC-32 is checked on every read from an owner.
+- A read from an owner checks the record CRC, the record length against the
+  position and the key, as single-node. Addresses are never reused
+  (`hybrid/read.rs`).
 - A file that the database retires is handed over with a reader count and a
   retiring flag, so a reader and a retirement cannot miss each other
   (`tidehunter-sync-core/src/read.rs`).
@@ -149,8 +161,6 @@ member CRC-32 and the address in an owner stream (`hybrid/position.rs`,
 - A multi-key read resolves and reads pages of 256 keys.
 
 Admission and ring sizing: [read tuning](../distributed-read-tuning.md).
-
-> Open: row size 24 bytes.
 
 ### 4.1 Visibility
 
@@ -165,7 +175,7 @@ Admission and ring sizing: [read tuning](../distributed-read-tuning.md).
 
 ## 5. Recovery
 
-The coordinator loads the control region (version 8, `hybrid/region.rs`). It
+The coordinator loads the control region (version 9, `hybrid/region.rs`). It
 names, for each owner stream, where replay starts and the end the owner had
 reported synced. The fence sends both to the owner, which scans an unsealed
 stream from the fragment of the replay start and seals it; a sealed stream is
@@ -179,12 +189,20 @@ ones (`remote_db/durable_cut.rs`). The dropped ends are recorded in
 A stored index whose head lies above the recovered end is refused at open
 (`remote_db.rs`).
 
-An owner syncs a passed file and its directory before it seals it; a failed
-sync poisons the stream (`storage/file_seal.rs`).
+A restarted owner does not open an unsealed stream; every request for it fails
+until a coordinator fences the owner, which scans it and seals it
+(`tcp/inventory.rs`).
+
+A passed file is sealed without reading it again: adoption checked every frame
+and the extent close each tail. The owner syncs the file and its directory,
+then records the seal; a failed sync poisons the stream
+(`storage/file_seal.rs`).
+
+> Open: replay of keys and positions.
 
 ## 6. Control plane
 
-- Wire protocol **50** (`tcp.rs` `PROTOCOL`). A peer with another protocol or
+- Wire protocol **53** (`tcp.rs` `PROTOCOL`). A peer with another protocol or
   transport mode is refused; rebuild all processes together. Request and
   response tags are frozen (`tcp/wire_tag_tests.rs`).
 - Every control request has one deadline: the data timeout, or at least 34.5 s
@@ -215,8 +233,8 @@ are synced side by side, then their directory once. The fence request waits
 
 The owner exports every retained sealed file under new NQNs, up to 1024 per
 shard, and links each shard once. It does not write-protect them: single-node
-does not protect its old WAL files either, and the protection cost tens of
-milliseconds per file. The software guards stay: the coordinator opens a sealed
+does not protect its old WAL files either. The software guards stay: the
+coordinator opens a sealed
 file read-only and sets its host block device read-only (`BLKROSET`), each file
 has its sealed marker, so no later export of it is writable, and the old
 epoch's requests fail the epoch check. The old epoch's subsystems lose their
@@ -224,6 +242,22 @@ port links before `ArchiveReady`, at which the target deletes their controllers
 (`nvmet_port_del_ctrls`); a background thread then disables and removes their
 namespaces, 64 per hold of the lifecycle gate. A file that is deleted or
 exported again meanwhile is revoked first (`nvmeof/live_target.rs`).
+
+The open waits `LIFECYCLE_TIMEOUT` plus 30 s for each archive shard (`tcp.rs`
+`ARCHIVE_SHARD_BUDGET`). Kernel target costs for one subsystem of 256 files,
+total time divided by 256, NVMe/TCP over loopback on a CI runner (run
+51267020458, `nvmeof/kernel_write_protect_tests.rs`
+`measure_per_namespace_operation_costs`):
+
+| Operation | ms per file |
+|---|---|
+| Export each file, then one connect | 1.26 |
+| One connect and scan of the subsystem | 2.05 |
+| Write-protect by Set Features | 0.55 |
+| Disable and enable, host attached (drain) | 6.76 |
+| Sealed marker write and fsync, one by one | 1.70 |
+| Remove the exports | 9.21 |
+| One disconnect of the subsystem | 18.81 |
 
 ## 7. Lifecycle
 
@@ -233,9 +267,12 @@ exported again meanwhile is revoked first (`nvmeof/live_target.rs`).
   start of its stream (`storage/file_retirement.rs`).
 - Provision and drop of a database run over authenticated control with a
   durable drop intent (`remote_db/authority_lifecycle.rs`).
-- Old formats are refused by name: the authority manifest is format 10, the
-  control region version 8, a stream SEAL format 6. Unknown config keys fail at
-  parse.
+- Old formats are refused by name: the authority manifest is format 11, the
+  control region version 9, the owner WAL root format 3, a stream SEAL format 6.
+  Unknown config keys fail at parse.
+
+> Open: syncs of new WAL files.
+> Open: removal of the non-live append path.
 
 ### Stream bound
 
@@ -306,7 +343,7 @@ Gauges: `retained_streams`, `retained_stream_pressure`,
   `dead_wal_files.rs`, `read_cache.rs`).
 - Sui adapter: `sui.rs`, `sui/`.
 - Owners: `storage.rs`, `storage/`, `tcp/`, `nvmeof/`.
-- Shared: `codec.rs`, `group.rs`, `types.rs`, `native_publication.rs`,
-  `durability/`.
+- Shared: `codec.rs`, `frame.rs`, `group.rs`, `types.rs`,
+  `native_publication.rs`, `durability/`.
 - Read and admission cores: `tidehunter-sync-core/src/`; fabric control:
   `tidehunter-fabric/`.

@@ -1510,7 +1510,7 @@ samples retain their existing percentile definitions and tail warnings.
 Coordinator resolution, remote-flight stages, owner-node boundary samples and
 block-request intervals have independent denominators; nested means are not
 additive time shares or evidence of pure wire time. See the
-[instrumentation contract](../../benchmarks/kv-research/ADAPTERS.md#coordinator-acquisition-and-output-decomposition).
+[instrumentation contract](../../benchmarks/kv-research/ADAPTERS.md#measurement-phase-read-diagnostics).
 
 Protocol 14 is required for profiled replies and bounded owner grant telemetry;
 rebuild both client and owners before a future hardware run. This local

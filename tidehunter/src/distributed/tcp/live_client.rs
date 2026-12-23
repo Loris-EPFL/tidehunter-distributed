@@ -775,6 +775,11 @@ impl Extent {
 
     /// Reserve `len` bytes at the front of this grant. `None` when the frame
     /// does not fit: the caller switches or defers, never rewinds (I2).
+    ///
+    /// Reads rely on it: an index position carries no CRC, so within a
+    /// generation an offset is written with one record only. The reservation
+    /// only advances, a resume rewrites no frame, and a data break with writes
+    /// outstanding fail-stops (#601).
     fn reserve(&self, len: u64) -> Option<u64> {
         let mut cursor = self.cursor();
         loop {

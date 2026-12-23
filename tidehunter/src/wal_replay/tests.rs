@@ -223,8 +223,8 @@ fn version_replay_keeps_entries_below_a_stale_empty_cell_frontier() {
         assert!(entry.levels().is_empty(), "premise: it has no levels");
     });
     let version = |sequence| BatchVersion { epoch: 1, sequence };
-    let p4 = VersionPosition::from_parts(version(4), 0, 100, 64, 0, 0).expect("valid position");
-    let p5 = VersionPosition::from_parts(version(5), 0, 200, 64, 0, 0).expect("valid position");
+    let p4 = VersionPosition::from_parts(version(4), 0, 100, 64, 0).expect("valid position");
+    let p5 = VersionPosition::from_parts(version(5), 0, 200, 64, 0).expect("valid position");
     fixture.replay(vec![record(p4, 1), record(p5, 2)]);
     assert_eq!(
         fixture.lookup(1),
@@ -261,8 +261,8 @@ fn version_replay_filters_entries_below_a_non_empty_cell_frontier() {
         assert!(!entry.levels().is_empty(), "premise: it has levels");
     });
     let version = |sequence| BatchVersion { epoch: 1, sequence };
-    let p4 = VersionPosition::from_parts(version(4), 0, 100, 64, 0, 0).expect("valid position");
-    let p5 = VersionPosition::from_parts(version(5), 0, 200, 64, 0, 0).expect("valid position");
+    let p4 = VersionPosition::from_parts(version(4), 0, 100, 64, 0).expect("valid position");
+    let p5 = VersionPosition::from_parts(version(5), 0, 200, 64, 0).expect("valid position");
     fixture.replay(vec![record(p4, 1), record(p5, 2)]);
     fixture.table.with_entry_for_test(context, &cell, |entry| {
         assert_eq!(
@@ -348,7 +348,6 @@ fn version_spill_replay_keeps_entries_below_a_stale_empty_cell_frontier() {
                 10_000 + key,
                 64,
                 0,
-                0,
             )
             .expect("valid position");
             record(position, key)
@@ -363,7 +362,6 @@ fn version_spill_replay_keeps_entries_below_a_stale_empty_cell_frontier() {
         0,
         10_001,
         64,
-        0,
         0,
     )
     .expect("valid position");
@@ -380,7 +378,6 @@ fn version_spill_replay_keeps_entries_below_a_stale_empty_cell_frontier() {
         0,
         10_101,
         64,
-        0,
         0,
     )
     .expect("valid position");

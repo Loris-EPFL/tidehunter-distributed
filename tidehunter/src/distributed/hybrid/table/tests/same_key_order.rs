@@ -65,7 +65,6 @@ fn at(sequence: u64, operation_index: u32) -> VersionPosition {
             value_offset: 14,
             value_len: 2,
         },
-        crc32fast::hash(b"value"),
     )
     .expect("valid test position")
 }
