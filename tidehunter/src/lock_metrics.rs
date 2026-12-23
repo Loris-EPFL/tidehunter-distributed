@@ -1,4 +1,5 @@
-//! Always-on evidence for every lock on the distributed hot paths.
+//! Evidence for every lock on the distributed hot paths, counted while a
+//! write or read profile is armed (see [`arm`]).
 //!
 //! The publisher mutex had a wait/hold/contention split first (`stall.rs`);
 //! this module gives the remaining template locks the same five numbers so a
@@ -17,12 +18,14 @@
 //!   `hold_ns / hold_samples` gives contended holds more than their share: under
 //!   contention it is above the mean hold.
 //!
-//! Cost, per acquisition: one relaxed increment on the acquiring thread's
-//! shard of the class (`SHARDS` lines, so cores at the same lock never write
-//! one line), one clock read on the slow path only, and one clock read when the
-//! acquisition is sampled for its hold. A state that parks on a condition
-//! records its acquisition and wait through [`mutex_lock_parking`] and no hold:
-//! the parked interval is a condition wait, not a hold.
+//! Cost, per acquisition: while disarmed, one relaxed load of a flag that
+//! nothing writes, then the plain lock. While armed, one relaxed increment on
+//! the acquiring thread's shard of the class (`SHARDS` lines, so cores at the
+//! same lock never write one line), one clock read on the slow path only, and
+//! one clock read when the acquisition is sampled for its hold. A state that
+//! parks on a condition records its acquisition and wait through
+//! [`mutex_lock_parking`] and no hold: the parked interval is a condition wait,
+//! not a hold.
 //!
 //! The counters are process-global and cumulative for the life of the process.
 //! They are evidence only: no counter changes a decision, every counter is
@@ -44,7 +47,7 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 use std::cell::Cell;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tidehunter_sync_core::CacheLine;
 
@@ -115,6 +118,35 @@ lock_classes!(
     /// The per-owner `OwnerQueue::order` sequence, once per owner per window.
     OwnerOrder => "owner_queue"; 64,
 );
+
+/// What asked for lock evidence. The locks count while any source is armed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EvidenceSource {
+    WriteProfile = 1,
+    ReadProfile = 2,
+    /// Unit tests of the counters. Never disarmed, so a profile that another
+    /// test finishes does not stop their counting.
+    #[cfg(test)]
+    Test = 4,
+}
+
+/// One bit per armed [`EvidenceSource`]. On its own cache line: every lock
+/// acquisition reads it, and only arming writes it.
+static ARMED: CacheLine<AtomicU8> = CacheLine(AtomicU8::new(0));
+
+/// Starts or stops the evidence of `source`. Arm at a quiescent boundary: an
+/// acquisition that runs concurrently with the change may be counted or not. An
+/// operation issued after `arm` returns sees it, because whatever hands the
+/// operation to a thread orders this write before it.
+pub(crate) fn arm(source: EvidenceSource, on: bool) {
+    // Relaxed: the flag only enables statistics. No data is published through
+    // it, so no access needs to be ordered with this write.
+    if on {
+        ARMED.0.fetch_or(source as u8, Ordering::Relaxed);
+    } else {
+        ARMED.0.fetch_and(!(source as u8), Ordering::Relaxed);
+    }
+}
 
 /// The five exported parts of every class.
 pub(crate) const LOCK_PARTS: usize = 5;
@@ -226,82 +258,91 @@ fn nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// The armed clock of one acquisition. Dropped with its guard, so a caller
-/// cannot take a lock and forget its hold; declared after the guard so the
-/// release itself is inside the hold.
+/// The clock of one acquisition, `None` when it is not timed. Dropped with its
+/// guard, so a caller cannot take a lock and forget its hold; declared after
+/// the guard so the release itself is inside the hold.
 #[must_use = "the hold is recorded when this guard drops"]
-pub(crate) struct LockHold {
-    probe: &'static LockProbe,
-    /// `None` when this acquisition was not sampled.
-    started: Option<Instant>,
-}
+pub(crate) struct LockHold(Option<(&'static LockProbe, Instant)>);
 
 impl LockHold {
-    fn sampled(class: LockClass, probe: &'static LockProbe, acquisitions: u64) -> Self {
-        let started = acquisitions
-            .is_multiple_of(class.hold_stride())
-            .then(Instant::now);
-        Self { probe, started }
-    }
-
-    fn always(probe: &'static LockProbe) -> Self {
-        Self {
-            probe,
-            started: Some(Instant::now()),
-        }
-    }
+    const NONE: Self = Self(None);
 }
 
 impl Drop for LockHold {
     fn drop(&mut self) {
-        let Some(started) = self.started else {
+        let Some((probe, started)) = self.0 else {
             return;
         };
         // Relaxed: independent evidence; no data is published through it.
-        self.probe.hold_samples.fetch_add(1, Ordering::Relaxed);
-        self.probe
+        probe.hold_samples.fetch_add(1, Ordering::Relaxed);
+        probe
             .hold_ns
             .fetch_add(nanos(started.elapsed()), Ordering::Relaxed);
     }
 }
 
-/// Counts one acquisition of `class` and returns its hold-sample index.
-///
-/// The hand-rolled lock types that keep their own guard (the hybrid row shards
-/// carry a contention histogram, the inline flight carries a condition) call
-/// this, then [`contended`] before they block, [`waited`] after the acquisition
-/// and [`sampled_hold`] or [`held_hold`] to arm the hold.
-pub(crate) fn acquisition(class: LockClass) -> u64 {
+/// While armed, counts one acquisition of `class` and returns its hold-sample
+/// index. `None` while disarmed: the caller records nothing for it.
+fn acquisition(class: LockClass) -> Option<u64> {
+    // Relaxed: the flag publishes no data; see [`arm`].
+    if ARMED.0.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
     // Relaxed: independent statistics, not a handoff. The shard is this
     // thread's own cache line, so the increment does not bounce between cores.
-    probe(class).acquisitions.fetch_add(1, Ordering::Relaxed)
+    Some(probe(class).acquisitions.fetch_add(1, Ordering::Relaxed))
 }
 
 /// Counts one acquisition of `class` that found the lock busy. Called before
 /// the caller blocks, so a waiter is visible while it waits.
-pub(crate) fn contended(class: LockClass) {
+fn contended(class: LockClass) {
     // Relaxed: independent statistics, not the lock's own state.
     probe(class).contended.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Records the blocking interval of an acquisition that found `class` busy.
-pub(crate) fn waited(class: LockClass, waited: Duration) {
+fn waited(class: LockClass, waited: Duration) {
     // Relaxed: independent statistics, not the lock's own state.
     probe(class)
         .wait_ns
         .fetch_add(nanos(waited), Ordering::Relaxed);
 }
 
-/// The armed hold of acquisition `index` of `class`: timed when the class's
-/// stride selects it. Drop it with the guard.
-pub(crate) fn sampled_hold(class: LockClass, index: u64) -> LockHold {
-    LockHold::sampled(class, probe(class), index)
+/// The hold of acquisition `index` of `class`: timed when the class's stride
+/// selects it. Drop it with the guard.
+fn sampled_hold(class: LockClass, index: u64) -> LockHold {
+    LockHold(
+        index
+            .is_multiple_of(class.hold_stride())
+            .then(|| (probe(class), Instant::now())),
+    )
 }
 
-/// The armed hold of a contended acquisition of `class`: every contended
+/// The hold of a contended acquisition of `class`: every contended
 /// acquisition is timed, whatever the class's stride.
-pub(crate) fn held_hold(class: LockClass) -> LockHold {
-    LockHold::always(probe(class))
+fn held_hold(class: LockClass) -> LockHold {
+    LockHold(Some((probe(class), Instant::now())))
+}
+
+/// One acquisition of a lock of `class`. Armed, it counts, takes the free path
+/// when `try_lock` succeeds and times a blocking `lock` otherwise; disarmed, it
+/// is the plain `lock`.
+fn charged<G>(
+    class: LockClass,
+    try_lock: impl FnOnce() -> Option<G>,
+    lock: impl FnOnce() -> G,
+) -> (G, LockHold) {
+    let Some(index) = acquisition(class) else {
+        return (lock(), LockHold::NONE);
+    };
+    if let Some(guard) = try_lock() {
+        return (guard, sampled_hold(class, index));
+    }
+    contended(class);
+    let requested = Instant::now();
+    let guard = lock();
+    waited(class, requested.elapsed());
+    (guard, held_hold(class))
 }
 
 /// A `parking_lot::Mutex` acquisition charged to `class`. `Deref` to the
@@ -391,31 +432,19 @@ impl<T> DerefMut for RwWriteProbe<'_, T> {
     }
 }
 
-/// One acquisition of `lock`, charged to `class`: a free `try_lock` first, and
-/// a timed blocking `lock` only when the mutex is busy.
+/// One acquisition of `lock`, charged to `class` while armed.
 pub(crate) fn mutex_lock<'a, T>(class: LockClass, lock: &'a Mutex<T>) -> MutexProbe<'a, T> {
-    let acquisitions = acquisition(class);
-    if let Some(guard) = lock.try_lock() {
-        return MutexProbe {
-            guard,
-            _arm: sampled_hold(class, acquisitions),
-        };
-    }
-    contended(class);
-    let requested = Instant::now();
-    let guard = lock.lock();
-    waited(class, requested.elapsed());
-    MutexProbe {
-        guard,
-        _arm: held_hold(class),
-    }
+    let (guard, _arm) = charged(class, || lock.try_lock(), || lock.lock());
+    MutexProbe { guard, _arm }
 }
 
 /// One acquisition of a mutex whose critical section parks on a condition.
 /// The acquisition and its wait are recorded; no hold is, because the parked
 /// interval releases the mutex and is a condition wait, not a hold.
 pub(crate) fn mutex_lock_parking<'a, T>(class: LockClass, lock: &'a Mutex<T>) -> MutexGuard<'a, T> {
-    acquisition(class);
+    if acquisition(class).is_none() {
+        return lock.lock();
+    }
     if let Some(guard) = lock.try_lock() {
         return guard;
     }
@@ -426,42 +455,16 @@ pub(crate) fn mutex_lock_parking<'a, T>(class: LockClass, lock: &'a Mutex<T>) ->
     guard
 }
 
-/// One read acquisition of `lock`, charged to `class`.
+/// One read acquisition of `lock`, charged to `class` while armed.
 pub(crate) fn rwlock_read<'a, T>(class: LockClass, lock: &'a RwLock<T>) -> RwReadProbe<'a, T> {
-    let acquisitions = acquisition(class);
-    if let Some(guard) = lock.try_read() {
-        return RwReadProbe {
-            guard,
-            _arm: sampled_hold(class, acquisitions),
-        };
-    }
-    contended(class);
-    let requested = Instant::now();
-    let guard = lock.read();
-    waited(class, requested.elapsed());
-    RwReadProbe {
-        guard,
-        _arm: held_hold(class),
-    }
+    let (guard, _arm) = charged(class, || lock.try_read(), || lock.read());
+    RwReadProbe { guard, _arm }
 }
 
-/// One write acquisition of `lock`, charged to `class`.
+/// One write acquisition of `lock`, charged to `class` while armed.
 pub(crate) fn rwlock_write<'a, T>(class: LockClass, lock: &'a RwLock<T>) -> RwWriteProbe<'a, T> {
-    let acquisitions = acquisition(class);
-    if let Some(guard) = lock.try_write() {
-        return RwWriteProbe {
-            guard,
-            _arm: sampled_hold(class, acquisitions),
-        };
-    }
-    contended(class);
-    let requested = Instant::now();
-    let guard = lock.write();
-    waited(class, requested.elapsed());
-    RwWriteProbe {
-        guard,
-        _arm: held_hold(class),
-    }
+    let (guard, _arm) = charged(class, || lock.try_write(), || lock.write());
+    RwWriteProbe { guard, _arm }
 }
 
 /// A snapshot of every class, one row per class in [`LockClass::ALL`] order.
@@ -557,11 +560,9 @@ impl<'de> Deserialize<'de> for LockSnapshot {
 #[cfg(test)]
 mod tests;
 
-/// Sharded row lock for the distributed hybrid's cell rows. It carries the
-/// same evidence as the native `ShardedMutex` used to before the types were
-/// split: every acquisition records one relaxed counter bump and a sampled
-/// hold clock. The native `WalPosition` rows use the upstream plain
-/// `ShardedMutex` with no instrumentation.
+/// Sharded row lock for the distributed hybrid's cell rows. While armed it
+/// counts every acquisition and samples its hold; while disarmed it is the
+/// plain `ShardedMutex` the native `WalPosition` rows use.
 #[doc(hidden)]
 pub struct EvidenceShardedMutex<V>(Box<[Mutex<V>]>);
 
@@ -599,23 +600,29 @@ impl<V> EvidenceShardedMutex<V> {
         metric: &crate::metrics::MetricHistogram,
     ) -> EvidenceShardGuard<'_, V> {
         let mutex = &self.0[n % self.0.len()];
-        let acquisitions = acquisition(LockClass::HybridRows);
+        // Not `charged`: the contention histogram of the native row lock times
+        // a contended wait also while the evidence is disarmed.
+        let index = acquisition(LockClass::HybridRows);
         if let Some(guard) = mutex.try_lock() {
-            return EvidenceShardGuard {
-                guard,
-                _hold: sampled_hold(LockClass::HybridRows, acquisitions),
-            };
+            let hold = index.map_or(LockHold::NONE, |index| {
+                sampled_hold(LockClass::HybridRows, index)
+            });
+            return EvidenceShardGuard { guard, _hold: hold };
         }
-        contended(LockClass::HybridRows);
+        if index.is_some() {
+            contended(LockClass::HybridRows);
+        }
         let now = Instant::now();
         let guard = crate::runtime::block_in_place(|| mutex.lock());
         let waited_for = now.elapsed();
         metric.observe(waited_for.as_micros() as f64);
-        waited(LockClass::HybridRows, waited_for);
-        EvidenceShardGuard {
-            guard,
-            _hold: held_hold(LockClass::HybridRows),
-        }
+        let hold = if index.is_some() {
+            waited(LockClass::HybridRows, waited_for);
+            held_hold(LockClass::HybridRows)
+        } else {
+            LockHold::NONE
+        };
+        EvidenceShardGuard { guard, _hold: hold }
     }
 
     pub fn mutexes(&self) -> &[Mutex<V>] {
