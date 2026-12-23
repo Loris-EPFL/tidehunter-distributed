@@ -1315,6 +1315,7 @@ impl PartitionLog {
                 durable_end: physical_end,
                 progress: ProgressTail::recovered(physical_end),
                 last_sequence: None,
+                file_last_sequences: Default::default(),
                 namespace_synced_file: None,
                 poison: None,
                 sealed: true,

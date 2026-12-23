@@ -453,6 +453,9 @@ struct State {
     /// Sequence of the last batch of the last adopted or recovered frame; a
     /// live frame must start above it.
     last_sequence: Option<u64>,
+    /// Last batch sequence of each live file without a seal yet, by the
+    /// file's start. The file seal records it.
+    file_last_sequences: std::collections::BTreeMap<u64, u64>,
     appended_end: u64,
     durable_end: u64,
     // Versions at the appended and durable ends; moves with them under this lock.
@@ -794,6 +797,7 @@ impl PartitionLog {
                 durable_end: 0,
                 progress: ProgressTail::default(),
                 last_sequence: None,
+                file_last_sequences: Default::default(),
                 namespace_synced_file: None,
                 poison: None,
                 sealed: false,
@@ -2737,6 +2741,11 @@ impl PartitionLog {
             }
         }
         state.last_sequence = group.batches().last().map(|batch| batch.version().sequence);
+        if let Some(last) = state.last_sequence {
+            let size = self.config().wal_file_bytes;
+            let start = position.offset() - position.offset() % size;
+            state.file_last_sequences.insert(start, last);
+        }
         state.stats.appended_groups += 1;
         adoption.receipt_digest = receipt_digest;
         adoption.receipt_count = receipt_count;
