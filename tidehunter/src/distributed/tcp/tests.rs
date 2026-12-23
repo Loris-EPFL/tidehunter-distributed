@@ -32,11 +32,6 @@ pub(super) fn live_fixture_target_config(
     }
 }
 
-#[cfg(feature = "experimental-fabric")]
-pub(super) fn software_transport(security: FabricSecurity) -> Transport {
-    Transport::ofi(FabricBackend::SoftwareTcp, security)
-}
-
 #[test]
 fn default_owner_limits_admit_an_automatic_coordinator_and_its_reopen() {
     use crate::distributed::remote_db::RemoteDatabaseConfig;
@@ -49,68 +44,18 @@ fn default_owner_limits_admit_an_automatic_coordinator_and_its_reopen() {
 }
 
 #[test]
-fn structured_transport_identity_ignores_local_selectors_only() {
-    let left = Transport::Ofi {
-        fabric: FabricConfig {
-            backend: FabricBackend::Verbs,
-            domain: Some("mlx5_0".to_owned()),
-            source_address: Some("10.1.0.1".parse().unwrap()),
-            slots: None,
-        },
-        security: FabricSecurity::MutualTls,
-    };
-    let right_fabric = FabricConfig {
-        backend: FabricBackend::Verbs,
-        domain: Some("mlx5_1".to_owned()),
-        source_address: Some("10.1.0.2".parse().unwrap()),
-        slots: Some(8),
-    };
-    let right = Transport::Ofi {
-        fabric: right_fabric.clone(),
-        security: FabricSecurity::MutualTls,
-    };
-    assert!(left.same_protocol(&right));
-    assert!(!left.same_protocol(&Transport::ofi(
-        FabricBackend::SoftwareTcp,
-        FabricSecurity::MutualTls,
-    )));
-    assert!(!left.same_protocol(&Transport::Ofi {
-        fabric: right_fabric.clone(),
-        security: FabricSecurity::Trusted,
-    }));
-    assert!(!Transport::Tcp.same_protocol(&Transport::TcpTrusted));
-    assert!(Transport::TcpTrusted.same_protocol(&Transport::TcpTrusted));
-    assert_eq!(Transport::default(), Transport::Tcp);
+fn removed_backends_are_rejected_and_their_mode_ids_stay_retired() {
     assert_eq!(
         serde_json::to_value(Transport::Tcp).unwrap(),
         serde_json::json!({"kind": "tcp"}),
     );
-    assert!(serde_json::from_value::<Transport>(serde_json::json!({"kind": "efa"})).is_err());
-}
-
-#[test]
-fn removed_efa_backends_are_rejected_and_their_mode_ids_stay_retired() {
-    let ofi = |backend: &str| {
-        serde_json::from_value::<Transport>(serde_json::json!({
-            "kind": "ofi",
-            "fabric": {"backend": backend},
-            "security": "mutual-tls",
-        }))
-    };
-    assert!(ofi("verbs").is_ok());
-    assert!(ofi("efa").is_err());
-    assert!(ofi("efa-direct").is_err());
-    let mut ids = vec![
-        transport_mode_id(&Transport::Tcp),
-        transport_mode_id(&Transport::TcpTrusted),
-    ];
-    for backend in [FabricBackend::Verbs, FabricBackend::SoftwareTcp] {
-        for security in [FabricSecurity::MutualTls, FabricSecurity::Trusted] {
-            ids.push(transport_mode_id(&Transport::ofi(backend, security)));
-        }
+    for removed in ["ofi", "efa"] {
+        let kind = serde_json::json!({"kind": removed});
+        assert!(serde_json::from_value::<Transport>(kind).is_err());
     }
-    ids.sort_unstable();
-    assert_eq!(ids, [1, 6, 7, 8, 9, 10]);
+    // Ids 2-9 belonged to the removed OFI backends.
+    assert_eq!(transport_mode_id(&Transport::Tcp), 1);
+    assert_eq!(transport_mode_id(&Transport::TcpTrusted), 10);
 }
 fn shape() -> KeyShape {
     KeyShape::new_single(4, 1, KeyType::uniform(1))
@@ -475,23 +420,8 @@ pub(super) fn certificates(root: &Path) -> TlsFiles {
 }
 #[test]
 fn mtls_roundtrip_authentication_and_fencing() {
-    authenticated_roundtrip(Transport::Tcp);
-}
-
-#[cfg(feature = "experimental-fabric")]
-#[test]
-#[ignore = "requires libfabric tcp;ofi_rxm software provider"]
-fn fabric_mtls_authentication_and_fencing() {
-    authenticated_roundtrip(Transport::ofi(
-        FabricBackend::SoftwareTcp,
-        FabricSecurity::MutualTls,
-    ));
-}
-
-fn authenticated_roundtrip(transport: Transport) {
     let temp = tempdir::TempDir::new("tcp-mtls").unwrap();
-    let mut tls = certificates(temp.path());
-    tls.transport = transport.clone();
+    let tls = certificates(temp.path());
     let config = config(&temp.path().join("node"));
     let node = StorageNode::open(config.clone(), metrics()).unwrap();
     node.set_durability(crate::distributed::durability::DurabilityConfig::default())
@@ -554,7 +484,6 @@ fn authenticated_roundtrip(transport: Transport) {
     );
     let alien = tempdir::TempDir::new("tcp-alien-ca").unwrap();
     let mut alien_tls = certificates(alien.path());
-    alien_tls.transport = transport.clone();
     alien_tls.ca = tls.ca.clone(); // Trust server, but client certificate is from an untrusted CA.
     assert!(
         Client::connect(
@@ -568,25 +497,6 @@ fn authenticated_roundtrip(transport: Transport) {
     );
     let mut client =
         Client::connect(&endpoint, &tls, timeout, config.partition.clone(), &shape()).unwrap();
-    #[cfg(feature = "experimental-fabric")]
-    assert_eq!(
-        client.stream.sock.fabric.is_some(),
-        transport != Transport::Tcp
-    );
-    if transport.is_fabric() {
-        let mut fallback = tls.clone();
-        fallback.transport = Transport::Tcp;
-        assert!(
-            Client::connect(
-                &endpoint,
-                &fallback,
-                timeout,
-                config.partition.clone(),
-                &shape(),
-            )
-            .is_err()
-        );
-    }
     client.fence_to(1, Vec::new()).unwrap();
     assert_eq!(client.connection_profile(true, true).unwrap().requests, 0);
     assert_eq!(client.status().unwrap().active_epoch, Some(1));

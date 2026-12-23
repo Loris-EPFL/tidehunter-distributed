@@ -1865,6 +1865,7 @@ def offline_preflight(go):
     _check_config(config, spec, args['surcharge_cents'])
     spec = copy.deepcopy(spec)
     reviewed_jobs = _reviewed_jobs(spec)
+    workflow_input.cloud_campaign.require_launchable(spec.get('selection'))
     expected_cases = expected_case_count(spec)
     config = dict(config, machine_type=config.get('machine_type', 'z4m-highmem-16'))
     if spec.get('native_twin') is not None:
@@ -3110,6 +3111,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     # The reviewed jobs are admitted before the window fields below are
     # normalized; the image trace admission uses this exact list.
     reviewed_jobs = _reviewed_jobs(spec)
+    workflow_input.cloud_campaign.require_launchable(spec.get('selection'))
     expected_cases = expected_case_count(spec)
     host_count = spec.get('owner_hosts', 5) + 1
     config = dict(config, machine_type=config.get('machine_type', 'z4m-highmem-16'))

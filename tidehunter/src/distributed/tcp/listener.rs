@@ -29,7 +29,6 @@ pub(super) fn serve_listener(
     shutdown: Arc<ServeShutdown>,
     handler: SessionHandler,
 ) -> Result<(), TcpError> {
-    tls.transport.validate()?;
     let server = tls.server_config()?;
     let transport = tls.transport;
     listener.set_nonblocking(true)?;
@@ -186,9 +185,8 @@ fn wait_for_connection(
 
 type Verifier = Arc<dyn rustls::server::danger::ClientCertVerifier>;
 
-/// Transport handshake of one accepted socket: mode preface for trusted
-/// transports, otherwise the TLS handshake with client authentication, then
-/// the fabric bootstrap where selected.
+/// Transport handshake of one accepted socket: mode preface for the trusted
+/// transport, otherwise the TLS handshake with client authentication.
 fn accept_session(
     socket: TcpStream,
     config: ServerTlsConfig,
@@ -198,17 +196,7 @@ fn accept_session(
     let mut io = DeadlineIo::new(socket, limits.io_timeout)?;
     if transport.is_native() {
         read_transport_mode(&mut io, transport)?;
-        if !transport.is_fabric() {
-            return Ok((reactor::Session::new_plain(io)?, None));
-        }
-        #[cfg(feature = "experimental-fabric")]
-        {
-            let endpoint = fabric::bootstrap_idle_parking(&mut io, transport)?;
-            io.fabric = Some(endpoint);
-            return Ok((reactor::Session::new_native(io)?, None));
-        }
-        #[cfg(not(feature = "experimental-fabric"))]
-        return Err(TcpError::new("trusted OFI transport was not compiled"));
+        return Ok((reactor::Session::new_plain(io)?, None));
     }
     let server_config = config
         .config
@@ -225,17 +213,6 @@ fn accept_session(
         return Err(TcpError::new("unsupported authenticated protocol"));
     }
     let stream = StreamOwned::new(conn, io);
-    #[cfg(feature = "experimental-fabric")]
-    let mut stream = stream;
-    if transport.is_fabric() {
-        #[cfg(feature = "experimental-fabric")]
-        {
-            let endpoint = fabric::bootstrap_idle_parking(&mut stream, transport)?;
-            stream.sock.fabric = Some(endpoint);
-        }
-        #[cfg(not(feature = "experimental-fabric"))]
-        return Err(TcpError::new("OFI transport was not compiled"));
-    }
     Ok((
         reactor::Session::new(stream.conn.into(), stream.sock)?,
         Some(verifier),
@@ -247,7 +224,6 @@ pub(super) struct ClientSession {
     pub(super) session: reactor::Session,
     pub(super) connect_ns: u64,
     pub(super) tls_ns: u64,
-    pub(super) fabric_ns: Option<u64>,
 }
 
 /// Connect and run the transport handshake of `tls.transport` against one
@@ -257,11 +233,7 @@ pub(super) fn open_client_session(
     tls: &TlsFiles,
     client_config: ClientTlsConfig,
     deadline: Instant,
-    progress: bool,
 ) -> Result<ClientSession, TcpError> {
-    #[cfg(not(feature = "experimental-fabric"))]
-    let _ = progress;
-    tls.transport.validate()?;
     let address: SocketAddr = endpoint.parse().map_err(|_| {
         TcpError::new("endpoint must be numeric IP:port; set TLS server_name separately")
     })?;
@@ -277,29 +249,9 @@ pub(super) fn open_client_session(
     let connect_ns = elapsed_ns(began);
     let mut io = DeadlineIo::new_until(socket, deadline)?;
     let setup_started = Instant::now();
-    if tls.transport.is_native() {
+    let (session, tls_ns) = if tls.transport.is_native() {
         write_transport_mode(&mut io, &tls.transport)?;
-    }
-    let (session, tls_ns, fabric_ns) = if tls.transport.is_native() {
-        if !tls.transport.is_fabric() {
-            (reactor::Session::new_plain(io)?, 0, None)
-        } else {
-            #[cfg(feature = "experimental-fabric")]
-            {
-                let endpoint = if progress {
-                    fabric::bootstrap_progress(&mut io, &tls.transport)?
-                } else {
-                    fabric::bootstrap(&mut io, &tls.transport)?
-                };
-                io.fabric = Some(endpoint);
-                let fabric_ns = Some(elapsed_ns(setup_started));
-                (reactor::Session::new_native(io)?, 0, fabric_ns)
-            }
-            #[cfg(not(feature = "experimental-fabric"))]
-            {
-                return Err(TcpError::new("trusted OFI transport was not compiled"));
-            }
-        }
+        (reactor::Session::new_plain(io)?, 0)
     } else {
         let name = ServerName::try_from(tls.server_name.clone()).map_err(TcpError::component)?;
         let client_tls_config = client_config
@@ -318,32 +270,14 @@ pub(super) fn open_client_session(
             ));
         }
         let stream = StreamOwned::new(conn, io);
-        #[cfg(feature = "experimental-fabric")]
-        let mut stream = stream;
-        #[cfg(feature = "experimental-fabric")]
-        let fabric_ns = if tls.transport.is_fabric() {
-            let began = Instant::now();
-            stream.sock.fabric = Some(if progress {
-                fabric::bootstrap_progress(&mut stream, &tls.transport)?
-            } else {
-                fabric::bootstrap(&mut stream, &tls.transport)?
-            });
-            Some(elapsed_ns(began))
-        } else {
-            None
-        };
-        #[cfg(not(feature = "experimental-fabric"))]
-        let fabric_ns = None;
         (
             reactor::Session::new(stream.conn.into(), stream.sock)?,
             tls_ns,
-            fabric_ns,
         )
     };
     Ok(ClientSession {
         session,
         connect_ns,
         tls_ns,
-        fabric_ns,
     })
 }

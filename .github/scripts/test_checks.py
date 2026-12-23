@@ -261,27 +261,6 @@ class RunnerTests(unittest.TestCase):
         run_shard.assert_called_once()
 
 
-class FabricSelectionTests(unittest.TestCase):
-    def fabric_test(self, listing, plain):
-        listings = [checks.collections.Counter(listing), checks.collections.Counter(plain)]
-        with mock.patch.object(checks, "list_tests", side_effect=listings), \
-                mock.patch.object(checks, "run_shard", return_value=0) as run_shard, \
-                redirect_stdout(io.StringIO()):
-            checks.cargo_fabric_test({}, "tidehunter", "fabric,base", "base", "net::", None)
-        return run_shard.call_args.kwargs["listing"]
-
-    def test_added_and_kept_names_run_and_the_rest_do_not(self):
-        chosen = self.fabric_test(
-            {"cell::shared": 1, "cell::fabric_only": 1, "net::shared": 1, "twice::named": 2},
-            {"cell::shared": 1, "net::shared": 1, "twice::named": 1})
-        self.assertEqual(set(chosen), {"cell::fabric_only", "net::shared", "twice::named"})
-        self.assertEqual(chosen["twice::named"], 2)
-
-    def test_listings_without_a_difference_fail(self):
-        with self.assertRaisesRegex(RuntimeError, "lists no test beyond base"):
-            self.fabric_test({"net::shared": 1}, {"net::shared": 1})
-
-
 class ProfileTests(unittest.TestCase):
     def test_hosted_only_profile_is_not_part_of_all(self):
         self.assertIn("lint-backends", checks.PROFILES)
@@ -294,7 +273,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_every_gated_backend_is_linted(self):
         manifest = tomllib.loads((ROOT / "benchmarks/kv-research/Cargo.toml").read_text())
-        gated = set(manifest["features"]) - {"default", "fabric", "test-utils"}
+        gated = set(manifest["features"]) - {"default", "test-utils"}
         linted = {name for group in checks.BACKEND_FEATURE_SETS for name in group.split(",")}
         self.assertEqual(gated, linted)
 

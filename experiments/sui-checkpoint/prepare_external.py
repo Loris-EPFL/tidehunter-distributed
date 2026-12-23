@@ -21,9 +21,9 @@ def main():
     parser.add_argument('--live-hosts',help='distinct owner NVMe-oF target addresses; defaults to --hosts')
     parser.add_argument('--owners',type=int,help='expected owner count; defaults to the number of --hosts')
     parser.add_argument('--port',type=int,default=24000)
-    parser.add_argument('--transport',choices=('tcp', 'tcp-trusted', *deployment.HARDWARE_TRANSPORTS),default='tcp')
+    parser.add_argument('--transport',choices=('tcp', 'tcp-trusted'),default='tcp')
     parser.add_argument('--live-transport',choices=deployment.LIVE_TRANSPORTS,
-                        help='NVMe-oF transport of the owner targets; EFA defaults to rdma, TCP to tcp')
+                        help='NVMe-oF transport of the owner targets; tcp by default')
     parser.add_argument('--live-io-queues',type=int,default=deployment.DEFAULT_QUEUE_GEOMETRY['io_queues'])
     parser.add_argument('--live-queue-size',type=int,default=deployment.DEFAULT_QUEUE_GEOMETRY['queue_size'])
     parser.add_argument('--live-poll-queues',type=int,default=deployment.DEFAULT_QUEUE_GEOMETRY['poll_queues'])
@@ -48,8 +48,6 @@ def main():
     binary=args.build/'binaries/storage-node'
     if build.digest(binary)!=manifest['binaries']['storage-node'] or manifest['protocol']!=9:
         raise ValueError('storage binary/source binding differs')
-    if args.transport!='tcp' and not manifest['fabric']:
-        raise ValueError('hardware/fabric transport requires a fabric-enabled frozen build')
     transport = deployment.canonical_transport(args.transport)
     trusted = deployment.is_trusted(transport)
     geometry = dict(io_queues=args.live_io_queues, queue_size=args.live_queue_size,
@@ -81,8 +79,7 @@ def main():
                        str(args.guest_root/Path(n['launch']).relative_to(output))] for n in selected],
             ready_files=[n['ready'] for n in selected],stop_files=[n['stop'] for n in selected]))
     build.save(output/'external-manifest.json',dict(schema=1,protocol=9,transport=transport,owners=owners,
-        live_transport=args.live_transport or
-            deployment.live_transport_for(transport, None),owner_wal=args.owner_wal,
+        live_transport=deployment.live_transport_for(args.live_transport),owner_wal=args.owner_wal,
         config_sha256=build.digest(output/'config.json'),build_manifest_sha256=build.digest(args.build/'build-manifest.json'),
         source_archive_sha256=manifest['source_archive_sha256'],storage_binary_sha256=manifest['binaries']['storage-node'],
         shard_cache_bytes=args.shard_cache_mib*deployment.MIB,write_profile_limit=args.write_profile_limit,hosts=host_records,

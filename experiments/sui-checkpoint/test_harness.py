@@ -22,16 +22,6 @@ import run
 import stage3_specs
 
 
-class SoftwareFabricGeometry(unittest.TestCase):
-    def test_excessive_or_invalid_software_receive_geometry_is_rejected(self):
-        for value in ('', '4096', '0'):
-            for transport in deployment.SOFTWARE_TRANSPORTS:
-                with self.subTest(value=value, transport=transport):
-                    with self.assertRaises(ValueError):
-                        deployment.process_environment(
-                            {'FI_OFI_RXM_MSG_RX_SIZE': value}, transport=transport)
-
-
 class NativeProfileContract(unittest.TestCase):
     def test_capability_remains_available_with_zero_sampling_budget(self):
         clean = dict(native_profile_limit=0, native_profile_available=1,
@@ -100,7 +90,7 @@ class DeploymentContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(deployment,'certificates',lambda path,owners:path.mkdir()):
             root=Path(tmp)
             config,nodes=deployment.prepare(root/'deployment',{'live/perpetual':{'key_spaces':[]}},root/'remote',
-                shape_yamls={'live/perpetual':'key_spaces: []\n'},hosts=['10.0.0.'+str(i) for i in range(1,6)],port=24000,transport='efa',
+                shape_yamls={'live/perpetual':'key_spaces: []\n'},hosts=['10.0.0.'+str(i) for i in range(1,6)],port=24000,transport='tcp',
                 coordinator_cache=8388608,shard_cache=8388608,guest_root=Path('/owned/remote'))
             self.assertTrue(config['databases']['live/perpetual']['tls']['key'].startswith(str(root)))
             self.assertTrue(nodes[0]['ready'].startswith('/owned/remote'))
@@ -142,23 +132,6 @@ class DeploymentContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError):
                 deployment.schemas(Path(tmp))
-
-    def test_hardware_transport_cannot_run_loopback(self):
-        for transport in ('efa', 'efa-direct', 'efa-native'):
-            with self.subTest(transport=transport), tempfile.TemporaryDirectory() as tmp:
-                with self.assertRaises(ValueError):
-                    deployment.prepare(Path(tmp)/'x',{},Path(tmp),shape_yamls={},hosts=['127.0.0.1']*5,
-                        port=24000,transport=transport,coordinator_cache=0,shard_cache=0)
-
-    def test_software_fabric_rejects_nonloopback_hosts(self):
-        for transport in ('fabric-tcp', 'fabric-tcp-native'):
-            with self.subTest(transport=transport), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp) / 'deployment'
-                with self.assertRaisesRegex(ValueError, 'loopback-only'):
-                    deployment.prepare(root, {}, Path(tmp), shape_yamls={},
-                        hosts=['127.0.0.1'] * 4 + ['10.0.0.1'], port=24000,
-                        transport=transport, coordinator_cache=0, shard_cache=0)
-                self.assertFalse(root.exists())
 
     def test_invalid_write_profile_budget_fails_before_deployment(self):
         for limit in (-1, 65537, True, 1.0, None):
@@ -260,8 +233,6 @@ class CheckpointSourceBoundaries(unittest.TestCase):
                 (scripts / 'audit').mkdir()
                 for path in Path(run.__file__).resolve().parent.glob('*.py'):
                     shutil.copy2(path, scripts / path.name)
-                shutil.copy2(Path(deployment.__file__).resolve().parent.parent / 'resident_config.py',
-                             base / 'experiments/resident_config.py')
                 shutil.copy2(Path(deployment.__file__).resolve().parent.parent / 'portable_transport.py',
                              base / 'experiments/portable_transport.py')
                 shutil.copy2(Path(deployment.__file__).resolve().parent.parent / 'read_allowance.py',
@@ -296,25 +267,20 @@ class CheckpointSourceBoundaries(unittest.TestCase):
         sources = root / 'inputs/sources'
         engine = sources / 'tidehunter-sharded-wal'
         (engine / 'Cargo.toml').write_text(
-            '[workspace]\nresolver = "2"\nmembers = ["tidehunter", "tidehunter-fabric"]\n'
+            '[workspace]\nresolver = "2"\nmembers = ["tidehunter"]\n'
             'exclude = ["experiments/sui-checkpoint/audit"]\n')
-        for name in ('tidehunter', 'tidehunter-fabric'):
-            crate = engine / name
-            (crate / 'src').mkdir(parents=True)
-            (crate / 'src/lib.rs').write_text('pub const SOURCE: &str = "selected";\n')
-            manifest = f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
-            if name == 'tidehunter':
-                manifest += ('[dependencies]\ntidehunter-fabric = { path = "../tidehunter-fabric", optional = true }\n'
-                    '[features]\nexperimental-distributed = []\ntest-utils = []\n'
-                    'experimental-fabric = ["dep:tidehunter-fabric"]\n')
-            (crate / 'Cargo.toml').write_text(manifest)
+        crate = engine / 'tidehunter'
+        (crate / 'src').mkdir(parents=True)
+        (crate / 'src/lib.rs').write_text('pub const SOURCE: &str = "selected";\n')
+        (crate / 'Cargo.toml').write_text(
+            '[package]\nname = "tidehunter"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[features]\nexperimental-distributed = []\ntest-utils = []\n')
         audit = engine / 'experiments/sui-checkpoint/audit'
         (audit / 'src').mkdir()
         (audit / 'src/lib.rs').write_text('')
         (audit / 'Cargo.toml').write_text(
             '[workspace]\n[package]\nname = "sui-sharded-state-audit"\nversion = "0.1.0"\n'
-            '[dependencies]\ntidehunter = { path = "../../../tidehunter", features = ["experimental-distributed", "test-utils"] }\n'
-            '[features]\nfabric = ["tidehunter/experimental-fabric"]\n')
+            '[dependencies]\ntidehunter = { path = "../../../tidehunter", features = ["experimental-distributed", "test-utils"] }\n')
         published = root / 'published'
         shutil.copytree(engine, published)
         (published / 'tidehunter/src/lib.rs').write_text('pub const SOURCE: &str = "published";\n')
@@ -339,12 +305,10 @@ class CheckpointSourceBoundaries(unittest.TestCase):
             if name == 'typed-store':
                 manifest += ('[target.\'cfg(not(windows))\'.dependencies]\n'
                     f'tidehunter = {{ git = "{published.as_uri()}", rev = "{revision}", version = "=0.1.0", '
-                    'optional = true, features = ["experimental-distributed"] }\n'
-                    '[features]\nsharded-wal-fabric = ["tidehunter", "tidehunter/experimental-fabric"]\n')
+                    'optional = true, features = ["experimental-distributed"] }\n')
             else:
                 manifest += ('[dependencies]\ntyped-store = { path = "../typed-store" }\n'
-                    '[features]\nsharded-wal = ["typed-store/tidehunter"]\n'
-                    'sharded-wal-fabric = ["sharded-wal", "typed-store/sharded-wal-fabric"]\n')
+                    '[features]\nsharded-wal = ["typed-store/tidehunter"]\n')
             (crate / 'Cargo.toml').write_text(manifest)
         commit(sui)
         commit(engine)
@@ -352,58 +316,56 @@ class CheckpointSourceBoundaries(unittest.TestCase):
 
     @patch.dict(os.environ, {'CARGO_NET_OFFLINE': 'false'})
     def test_prepare_selects_staged_engine_over_portable_git_pin_and_hash_binds_inputs(self):
-        for fabric in (False, True):
-            with self.subTest(fabric=fabric), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                sources = self.cargo_sources(root)
-                sui, engine = sources / 'sui', sources / 'tidehunter-sharded-wal'
-                # The published dependency is independently resolvable without a sibling
-                # path patch. Cargo, not a mock, supplies this graph and the staged one.
-                standalone = root / 'standalone.json'
-                with standalone.open('w') as metadata, (root / 'standalone.log').open('w') as log:
-                    build.bounded(['cargo', 'metadata', '--format-version', '1', '--features',
-                        ','.join(build.metadata_features('sui', fabric))],
-                        cwd=sui, stdout=metadata, stderr=log, timeout=60)
-                git_packages = [p for p in json.loads(standalone.read_text())['packages']
-                                if p['name'] == 'tidehunter']
-                self.assertEqual(len(git_packages), 1)
-                self.assertTrue(git_packages[0]['source'].startswith('git+file:'))
-                before = {owner: build.source_files(sources / owner) for owner in ('sui', 'tidehunter-sharded-wal')}
-                output = root / 'prepared'
-                build.prepare(SimpleNamespace(sui=sui, engine=engine, output=output, jobs=2, fabric=fabric))
-                self.assertEqual(before, {owner: build.source_files(sources / owner) for owner in before})
-                manifest = run.read_json(output / 'source-manifest.json')
-                self.assertEqual(set(manifest), {'sui', 'tidehunter-sharded-wal'})
-                staged = output / 'sources'
-                support = staged / 'tidehunter-sharded-wal' / self.support_relative
-                self.assertEqual(manifest['tidehunter-sharded-wal']['files'][self.support_relative]['sha256'],
-                                 build.digest(support))
-                for relative in ('sui', 'tidehunter-sharded-wal', 'tidehunter-sharded-wal/experiments/sui-checkpoint/audit'):
-                    metadata = run.read_json(output / ('resolve-' + relative.replace('/', '-') + '.json'))
-                    packages = {p['name']: p for p in metadata['packages']}
-                    for name in ('tidehunter', 'tidehunter-fabric') if fabric else ('tidehunter',):
-                        self.assertIsNone(packages[name]['source'])
-                        self.assertEqual(Path(packages[name]['manifest_path']),
-                                         staged / 'tidehunter-sharded-wal' / name / 'Cargo.toml')
-                    lock = staged / relative / 'Cargo.lock'
-                    owner, _, subpath = relative.partition('/')
-                    self.assertEqual(manifest[owner]['files'][str(Path(subpath) / 'Cargo.lock')]['sha256'],
-                                     build.digest(lock))
-                    records = [p for p in tomllib.loads(lock.read_text())['package']
-                               if p['name'] in ('tidehunter', 'tidehunter-fabric')]
-                    self.assertTrue(records)
-                    self.assertTrue(all('source' not in p for p in records))
-                self.assertNotEqual(build.digest(sui / 'Cargo.toml'), build.digest(staged / 'sui/Cargo.toml'))
-                self.assertEqual(manifest['sui']['files']['Cargo.toml']['sha256'],
-                                 build.digest(staged / 'sui/Cargo.toml'))
-                build.verify_staged(output, manifest)
-                with tarfile.open(output / 'sources.tar.gz') as archive:
-                    owners = {Path(name).parts[1] for name in archive.getnames() if len(Path(name).parts) > 1}
-                    self.assertEqual(owners, {'sui', 'tidehunter-sharded-wal'})
-                    for owner, identity in manifest.items():
-                        for relative, record in identity['files'].items():
-                            archived = archive.extractfile(f'sources/{owner}/{relative}').read()
-                            self.assertEqual(hashlib.sha256(archived).hexdigest(), record['sha256'])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = self.cargo_sources(root)
+            sui, engine = sources / 'sui', sources / 'tidehunter-sharded-wal'
+            # The published dependency is independently resolvable without a sibling
+            # path patch. Cargo, not a mock, supplies this graph and the staged one.
+            standalone = root / 'standalone.json'
+            with standalone.open('w') as metadata, (root / 'standalone.log').open('w') as log:
+                build.bounded(['cargo', 'metadata', '--format-version', '1', '--features',
+                    ','.join(build.metadata_features('sui'))],
+                    cwd=sui, stdout=metadata, stderr=log, timeout=60)
+            git_packages = [p for p in json.loads(standalone.read_text())['packages']
+                            if p['name'] == 'tidehunter']
+            self.assertEqual(len(git_packages), 1)
+            self.assertTrue(git_packages[0]['source'].startswith('git+file:'))
+            before = {owner: build.source_files(sources / owner) for owner in ('sui', 'tidehunter-sharded-wal')}
+            output = root / 'prepared'
+            build.prepare(SimpleNamespace(sui=sui, engine=engine, output=output, jobs=2))
+            self.assertEqual(before, {owner: build.source_files(sources / owner) for owner in before})
+            manifest = run.read_json(output / 'source-manifest.json')
+            self.assertEqual(set(manifest), {'sui', 'tidehunter-sharded-wal'})
+            staged = output / 'sources'
+            support = staged / 'tidehunter-sharded-wal' / self.support_relative
+            self.assertEqual(manifest['tidehunter-sharded-wal']['files'][self.support_relative]['sha256'],
+                             build.digest(support))
+            for relative in ('sui', 'tidehunter-sharded-wal', 'tidehunter-sharded-wal/experiments/sui-checkpoint/audit'):
+                metadata = run.read_json(output / ('resolve-' + relative.replace('/', '-') + '.json'))
+                packages = {p['name']: p for p in metadata['packages']}
+                self.assertIsNone(packages['tidehunter']['source'])
+                self.assertEqual(Path(packages['tidehunter']['manifest_path']),
+                                 staged / 'tidehunter-sharded-wal/tidehunter/Cargo.toml')
+                lock = staged / relative / 'Cargo.lock'
+                owner, _, subpath = relative.partition('/')
+                self.assertEqual(manifest[owner]['files'][str(Path(subpath) / 'Cargo.lock')]['sha256'],
+                                 build.digest(lock))
+                records = [p for p in tomllib.loads(lock.read_text())['package']
+                           if p['name'] == 'tidehunter']
+                self.assertTrue(records)
+                self.assertTrue(all('source' not in p for p in records))
+            self.assertNotEqual(build.digest(sui / 'Cargo.toml'), build.digest(staged / 'sui/Cargo.toml'))
+            self.assertEqual(manifest['sui']['files']['Cargo.toml']['sha256'],
+                             build.digest(staged / 'sui/Cargo.toml'))
+            build.verify_staged(output, manifest)
+            with tarfile.open(output / 'sources.tar.gz') as archive:
+                owners = {Path(name).parts[1] for name in archive.getnames() if len(Path(name).parts) > 1}
+                self.assertEqual(owners, {'sui', 'tidehunter-sharded-wal'})
+                for owner, identity in manifest.items():
+                    for relative, record in identity['files'].items():
+                        archived = archive.extractfile(f'sources/{owner}/{relative}').read()
+                        self.assertEqual(hashlib.sha256(archived).hexdigest(), record['sha256'])
 
     @patch.dict(os.environ, {'CARGO_NET_OFFLINE': 'false'})
     def test_prepare_rejects_git_version_mismatch_resolved_by_real_cargo(self):
@@ -413,7 +375,7 @@ class CheckpointSourceBoundaries(unittest.TestCase):
             output = root / 'prepared'
             with self.assertRaisesRegex(ValueError, 'outside the selected staged source'):
                 build.prepare(SimpleNamespace(sui=sources / 'sui', engine=sources / 'tidehunter-sharded-wal',
-                    output=output, jobs=2, fabric=True))
+                    output=output, jobs=2))
             resolved = run.read_json(output / 'resolve-sui.json')
             package = next(p for p in resolved['packages'] if p['name'] == 'tidehunter')
             self.assertEqual(package['version'], '0.1.0')
@@ -433,7 +395,7 @@ class CheckpointSourceBoundaries(unittest.TestCase):
             before = build.source_files(sources / 'sui')
             output = root / 'prepared'
             build.prepare(SimpleNamespace(sui=sources / 'sui', engine=sources / 'tidehunter-sharded-wal',
-                output=output, jobs=2, fabric=True))
+                output=output, jobs=2))
             self.assertEqual(before, build.source_files(sources / 'sui'))
             self.assertEqual(build.digest(sources / 'sui/Cargo.toml'),
                              build.digest(output / 'sources/sui/Cargo.toml'))
@@ -461,7 +423,7 @@ class CheckpointSourceBoundaries(unittest.TestCase):
                 with patch.object(build, 'bounded') as cargo:
                     with self.assertRaises(ValueError):
                         build.prepare(SimpleNamespace(sui=sources / 'sui', engine=sources / 'tidehunter-sharded-wal',
-                            output=output, jobs=2, fabric=True))
+                            output=output, jobs=2))
                     cargo.assert_not_called()
                 self.assertFalse((output / 'plan.json').exists())
 
@@ -479,14 +441,14 @@ class CheckpointSourceBoundaries(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     build.prepare(SimpleNamespace(sui=root / 'inputs/sources/sui',
                         engine=root / 'inputs/sources/tidehunter-sharded-wal', output=root / 'prepared',
-                        jobs=2, fabric=False))
+                        jobs=2))
                 cargo.assert_not_called()
 
     def replay_binding(self, root):
         identities = self.source_tree(root)
         build.save(root / 'source-manifest.json', identities)
         (root / 'sources.tar.gz').write_bytes(b'bound archive')
-        manifest = dict(protocol=9, fabric=False,
+        manifest = dict(protocol=9,
             source_archive_sha256=build.digest(root / 'sources.tar.gz'),
             source_manifest_sha256=build.digest(root / 'source-manifest.json'),
             binaries={name: 'unused' for name in ('sui-node-native', 'sui-node-remote',
@@ -1083,7 +1045,7 @@ class CampaignBuildTargets(unittest.TestCase):
                     'sha256': build.digest(path), 'mode': 0o644}
             build.save(root / 'source-manifest.json', identities)
             manifest['source_manifest_sha256'] = build.digest(root / 'source-manifest.json')
-            build.save(root / 'plan.json', dict(manifest, fabric=False, jobs=2,
+            build.save(root / 'plan.json', dict(manifest, jobs=2,
                 native_features=['typed-store/tidehunter'],
                 remote_features=['sui-node/sharded-wal']))
 
@@ -1726,14 +1688,6 @@ class EvidenceBoundaries(unittest.TestCase):
             build.save(root/'receipt.json', {'complete':True, 'evidence_sha256':build.digest(root/'evidence.tar.gz')})
             with analyze.evidence_archive(root) as archive:
                 self.assertEqual(analyze.archived_json(archive, 'experiment/results.json'), {'complete':True})
-
-    def test_external_loopback_fabric_is_rejected_before_writing(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(ValueError, 'loopback'):
-                deployment.prepare(Path(tmp)/'deployment', {}, Path(tmp), shape_yamls={},
-                    hosts=['10.0.0.'+str(i) for i in range(5)], port=24000, transport='fabric-tcp',
-                    coordinator_cache=0, shard_cache=0, guest_root=Path('/owned'))
-            self.assertFalse((Path(tmp)/'deployment').exists())
 
     def test_audit_timeout_kills_owned_descendants(self):
         with tempfile.TemporaryDirectory() as tmp:

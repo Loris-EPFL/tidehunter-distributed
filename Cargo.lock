@@ -2339,19 +2339,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "830b246a0e5f20af87141b25c173cd1b609bd7779a4617d6ec582abaf90870f3"
 
 [[package]]
-name = "ofi-libfabric-sys"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47056fb3f10fb66ce15a354bcfeee9148c92fac577e69ce7cd9f480b1df06691"
-dependencies = [
- "bindgen 0.72.1",
- "cc",
- "libc",
- "pkg-config",
- "walkdir",
-]
-
-[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3943,19 +3930,9 @@ dependencies = [
  "smallvec",
  "strum",
  "tempdir",
- "tidehunter-fabric",
  "tidehunter-sync-core",
  "tokio",
  "typenum",
-]
-
-[[package]]
-name = "tidehunter-fabric"
-version = "0.1.0"
-dependencies = [
- "libc",
- "ofi-libfabric-sys",
- "serde",
 ]
 
 [[package]]

@@ -23,8 +23,8 @@ import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-FEATURES = ["tikv", "cassandra", "foundationdb", "valkey-tcp", "garnet", "kvrocks", "fabric", "test-utils"]
-FOCUSED_FEATURES = ["fabric", "test-utils"]
+FEATURES = ["tikv", "cassandra", "foundationdb", "valkey-tcp", "garnet", "kvrocks", "test-utils"]
+FOCUSED_FEATURES = ["test-utils"]
 ADMISSION_OPTIONS_SOURCES = frozenset({
     "tidehunter/examples/admission_options.rs",
     "tidehunter/benches/admission_options/core.rs",
@@ -64,18 +64,13 @@ FDB_IMAGE = "foundationdb/foundationdb:7.3.77@sha256:559b178a137bbe09272ad6e3752
 # Independently observed from the native client in the pinned server image.
 FDB_SHA256 = "617572467897d0360f76ffc33f24b58090ee691e3273750d2ff334cc71aae3fa"
 FDB_BLAKE2B = "00724ddd562fe794722eefb0acd3fb8ccfcd001500a5c8912aa34ba1b0853350a9da34f47268d4bf514285fa21088c809aa8c2fcf965e253f39498b38deee638"
-EFA = {"installer_version": "1.50.0", "installer_sha256": "fa6dff8593d866866c13cb4640d9059835cd4efa427971f100ab40c97bef2841",
-       "libfabric_version": "2.6.0amzn1.0", "provider_version": "206.0", "rdm_protocol_version": 4, "direct_protocol_version": 1,
-       "upstream_commit": "3cc1095272b07ebeb5cc8f44851af6aa3eb75e41",
-       "runtime_library_dir": "/opt/amazon/efa/lib", "required_environment": {"FI_EFA_USE_DEVICE_RDMA": "1"},
-       "hardware_admission": "provider efa, RDM fabrics efa (MSG|DIRECTED_RECV) and efa-direct (MSG); registered-RAM additionally requires efa-direct RMA|READ|REMOTE_READ; Rust enforces geometry and native device reads; no TCP fallback"}
 NEW_ROOTS = ("benchmarks/kv-research/", "tidehunter/src/distributed/",
              "experiments/kv-comparison/", "experiments/gcp-rdma/", "experiments/nvmeof/", "experiments/portable_transport.py")
 SUFFIXES = {".rs", ".toml", ".lock", ".py", ".json", ".yaml", ".yml", ".sh", ".md", ".c", ".h", ".cpp", ".proto", ".html", ".css", ".js", ".txt", ".patch"}
 EXCLUDED = {".git", "target", "checkpoint-work", "logs", "results", "artifacts", "data", "secrets", "credentials", ".state", "__pycache__", ".aws", ".ssh", "node_modules", ".venv"}
 REQUIRED = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", "benchmarks/kv-research/Cargo.toml",
-            "benchmarks/kv-research/src/main.rs", "tidehunter/Cargo.toml", "tidehunter-fabric/Cargo.toml",
-            "experiments/portable_transport.py", "experiments/resident_config.py",
+            "benchmarks/kv-research/src/main.rs", "tidehunter/Cargo.toml",
+            "experiments/portable_transport.py",
             "experiments/gcp-rdma/gcp_live_qualification.py", "experiments/gcp-rdma/gcp_worker.py",
             "experiments/gcp-rdma/gcp_qualify_bootstrap.py", "experiments/kv-comparison/control_execution.py",
             "experiments/kv-comparison/cloud_package.py", "experiments/kv-comparison/cloud_controller.py",
@@ -142,7 +137,6 @@ ENGINE_COMPILED_PATHS = (
     "Cargo.toml",
     "Cargo.lock",
     "tidehunter",
-    "tidehunter-fabric",
     "tidehunter-sync-core",
     "third-party/minibytes",
 )
@@ -437,9 +431,7 @@ def version_tuple(text):
     return tuple(int(x) for x in text.split("."))
 
 
-def elf_identity(path, provider="aws", *, portable=True):
-    if provider not in ("aws", "gcp"):
-        raise ValueError("unknown runtime provider")
+def elf_identity(path, *, portable=True):
     regular(path)
     header = command(["readelf", "-hW", path])
     if "Advanced Micro Devices X86-64" not in header or "ELF64" not in header:
@@ -465,11 +457,8 @@ def elf_identity(path, provider="aws", *, portable=True):
     needed = re.findall(r"\(NEEDED\).*\[(.*?)\]", dynamic)
     supported = {"libc.so.6", "libm.so.6", "libpthread.so.0", "librt.so.1", "libdl.so.2", "ld-linux-x86-64.so.2",
                  "libgcc_s.so.1", "libstdc++.so.6", "liblzma.so.5", "libz.so.1", "libatomic.so.1",
-                 "libssl.so.3", "libcrypto.so.3", "libfabric.so.1", "libfdb_c.so", "libnuma.so.1",
-                 "libibverbs.so.1", "librdmacm.so.1", "libefa.so.1", "libnl-3.so.200", "libnl-route-3.so.200", "libuuid.so.1", "libaio.so.1"}
-    # Only the qualified GCP runtime image supplies hwloc for verbs libfabric.
-    if provider == "gcp":
-        supported.add("libhwloc.so.15")
+                 "libssl.so.3", "libcrypto.so.3", "libfdb_c.so", "libnuma.so.1",
+                 "libibverbs.so.1", "librdmacm.so.1", "libnl-3.so.200", "libnl-route-3.so.200", "libuuid.so.1", "libaio.so.1"}
     if set(needed) - supported:
         raise ValueError(f"unadmitted Ubuntu24 runtime SONAMEs: {sorted(set(needed) - supported)}")
     return {"identity": identity(path), "needed": needed, "version_requirements": requirements,
@@ -564,7 +553,7 @@ def fdb_identity(prefix):
             "elf": elf_identity(library), "client_version": fdb_client_version(library)}
 
 
-def linked_libraries(path, environment, provider="aws", *, extra_names=()):
+def linked_libraries(path, environment, *, extra_names=()):
     # Build floors constrain shipped artifacts, not compatible newer host libraries.
     # Ask the host loader to check the actual SONAME and symbol-version closure.
     if (not isinstance(extra_names, (list, tuple)) or len(extra_names) > 16
@@ -582,7 +571,7 @@ def linked_libraries(path, environment, provider="aws", *, extra_names=()):
     listing = text.split("Version information:", 1)[0]
     paths = sorted(set(re.findall(r"(?:=>\s+|^\s*)(/[^\s]+)", listing, re.MULTILINE)))
     result = {"ldd": text, "resolved": {str(Path(p).resolve(strict=True)):
-            elf_identity(Path(p).resolve(strict=True), provider, portable=False) for p in paths}}
+            elf_identity(Path(p).resolve(strict=True), portable=False) for p in paths}}
     missing = set(extra_names) - {elf.get("soname") for elf in result["resolved"].values()}
     if missing:
         raise ValueError("unresolved Sui libraries: " + ", ".join(sorted(missing)))
@@ -619,7 +608,7 @@ def valkey_source_identity(source):
 
 
 def admission_options_command(build_command):
-    """Keep the sealed generic target/CPU flags; exclude engine/fabric features."""
+    """Keep the sealed generic target/CPU flags; exclude engine features."""
     return build_command[:build_command.index("-p")] + [
         "-p", "tidehunter", "--example", "admission_options", "--no-default-features"]
 
@@ -633,14 +622,14 @@ def admit_admission_options(receipt, build_command, binary):
     if (not isinstance(receipt, dict) or set(receipt) != {"build_command", "binary"}
             or receipt["build_command"] != admission_options_command(build_command)
             or receipt["binary"] != expected or not binary.stat().st_mode & 0o111
-            or any(name.startswith(("libfabric", "libfdb")) for name in expected["needed"])):
+            or any(name.startswith("libfdb") for name in expected["needed"])):
         raise ValueError("admission-options build command, ELF or dependency binding differs")
     return expected
 
 
 def paper_benchmark_command(build_command):
     """Keep the sealed generic target/CPU flags; the paper stress client builds
-    with its default features: no engine, fabric or rocks features."""
+    with its default features: no engine or rocks features."""
     return build_command[:build_command.index("-p")] + [
         "-p", "paper-benchmark", "--bin", "paper-benchmark"]
 
@@ -654,12 +643,12 @@ def admit_paper_client(receipt, build_command, binary):
     if (not isinstance(receipt, dict) or set(receipt) != {"build_command", "binary"}
             or receipt["build_command"] != paper_benchmark_command(build_command)
             or receipt["binary"] != expected or not binary.stat().st_mode & 0o111
-            or any(name.startswith(("libfabric", "libfdb")) for name in expected["needed"])):
+            or any(name.startswith("libfdb") for name in expected["needed"])):
         raise ValueError("paper-benchmark build command, ELF or dependency binding differs")
     return expected
 
 
-def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_source=None, target_dir=None,
+def build(snapshot_dir, output, fdb_prefix, timeout=5400, valkey_source=None, target_dir=None,
           *, focused=False, focused_valkey=False, admission_options=False, paper_client=False):
     if platform.machine() != "x86_64" or version_tuple(command(["getconf", "GNU_LIBC_VERSION"]).split()[-1]) > MAX_GLIBC:
         raise ValueError("build host must be x86_64 and glibc<=2.39; use Dockerfile.cloud-build")
@@ -676,7 +665,7 @@ def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_
         raise ValueError("focused profiles require exact external-store dependencies")
     profile = "focused_valkey" if focused_valkey else "focused"
     focused = focused or focused_valkey
-    snapshot_dir, fabric_prefix = (p.resolve(strict=True) for p in (snapshot_dir, fabric_prefix))
+    snapshot_dir = snapshot_dir.resolve(strict=True)
     if not focused:
         fdb_prefix = fdb_prefix.resolve(strict=True)
     output = output.absolute()
@@ -697,24 +686,13 @@ def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_
     if focused:
         for key in ("FDB_CLIENT_LIB_DIR", "FDB_CLIENT_LIB_PATH", "LIBRARY_PATH"):
             environment.pop(key, None)
-        environment.update({"PKG_CONFIG_PATH": str(fabric_prefix / "lib/pkgconfig"),
-                            "LD_LIBRARY_PATH": str(fabric_prefix / "lib"),
-                            "CARGO_TARGET_DIR": str(target), "SOURCE_DATE_EPOCH": "0"})
+        environment.update({"CARGO_TARGET_DIR": str(target), "SOURCE_DATE_EPOCH": "0"})
     else:
-        environment.update({"PKG_CONFIG_PATH": str(fabric_prefix / "lib/pkgconfig"),
-                            "FDB_CLIENT_LIB_DIR": str(fdb_prefix / "lib"), "FDB_CLIENT_LIB_PATH": str(fdb_prefix / "lib"),
-                            "LIBRARY_PATH": str(fdb_prefix / "lib"), "LD_LIBRARY_PATH": f"{fdb_prefix}/lib:{fabric_prefix}/lib",
+        environment.update({"FDB_CLIENT_LIB_DIR": str(fdb_prefix / "lib"), "FDB_CLIENT_LIB_PATH": str(fdb_prefix / "lib"),
+                            "LIBRARY_PATH": str(fdb_prefix / "lib"), "LD_LIBRARY_PATH": f"{fdb_prefix}/lib",
                             "CARGO_TARGET_DIR": str(target), "SOURCE_DATE_EPOCH": "0"})
     if valkey:
         environment["VALKEY_SOURCE_DIR"] = str(valkey_source.resolve(strict=True))
-    fabric_version = command(["pkg-config", "--modversion", "libfabric"], env=environment)
-    if fabric_version not in {"2.6.0", EFA["libfabric_version"]}:
-        raise ValueError("build libfabric must match pinned 2.6.0 ABI, not a floating system provider")
-    libdir = Path(command(["pkg-config", "--variable=libdir", "libfabric"], env=environment))
-    if libdir.resolve() != (fabric_prefix / "lib").resolve():
-        raise ValueError("pkg-config selected a different libfabric prefix")
-    fabric_library = (libdir / "libfabric.so.1").resolve(strict=True)
-    fabric = {"version": fabric_version, "path": str(fabric_library), **elf_identity(fabric_library)}
     # Fixed x86-64-v3 CPU (AVX2/BMI2; Z4M Emerald Rapids supports it), frozen
     # lockfile/cache, explicit target; never inherit target-cpu=native.
     flags = ["-C", f"target-cpu={TARGET_CPU}", f"--remap-path-prefix={source}=/tidehunter-src"]
@@ -755,8 +733,7 @@ def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_
                      "binary": elf_identity(output / "paper-benchmark")}
             admit_paper_client(paper, argv, output / "paper-benchmark")
     admit_source(snapshot_dir, source)
-    if ((not focused and fdb_identity(fdb_prefix) != fdb)
-            or elf_identity(fabric_library) != {k: v for k, v in fabric.items() if k not in {"version", "path"}}):
+    if not focused and fdb_identity(fdb_prefix) != fdb:
         raise ValueError("native build dependency changed during compilation")
     if valkey and valkey_source_identity(valkey_source) != valkey:
         raise ValueError("Valkey build dependency changed during compilation")
@@ -768,18 +745,16 @@ def build(snapshot_dir, output, fdb_prefix, fabric_prefix, timeout=5400, valkey_
     if focused:
         if "libfdb_c.so" in binary["needed"] or any(Path(path).name.startswith("libfdb_c.so") for path in resolved):
             raise ValueError("focused executable must not link FoundationDB")
-        if str(fabric_library) not in resolved:
-            raise ValueError("focused executable did not link the admitted libfabric library")
-    elif str((fdb_prefix / "lib/libfdb_c.so").resolve()) not in resolved or str(fabric_library) not in resolved:
-        raise ValueError("executable did not link the admitted FDB and libfabric libraries")
+    elif str((fdb_prefix / "lib/libfdb_c.so").resolve()) not in resolved:
+        raise ValueError("executable did not link the admitted FDB library")
     receipt = {"schema_version": 1, "source_sha256": metadata["snapshot_sha256"], "source_tree_sha256": metadata["tree_sha256"],
                "features": features, "valkey_rdma": valkey, "target": TARGET,
                "cpu": TARGET_CPU, "codegen": dict(CODEGEN),
                "build_command": argv, "rustc": rustc,
                "cargo_target_directory": str(target),
                "cargo": command(["cargo", "--version"], cwd=source, env=environment), "glibc": command(["getconf", "GNU_LIBC_VERSION"]),
-               "binary": binary, "fdb": fdb, "fabric_build": fabric, "linkage": linkage,
-               "build_log": identity(output / "build.log"), "runtime_efa": EFA,
+               "binary": binary, "fdb": fdb, "linkage": linkage,
+               "build_log": identity(output / "build.log"),
                "builder_image": os.environ.get("CLOUD_PACKAGE_BUILDER_IMAGE"),
                "builder_recipe_sha256": metadata["sha256"].get(
                    os.environ.get("CLOUD_PACKAGE_BUILDER_RECIPE", "experiments/kv-comparison/Dockerfile.cloud-build"))}
@@ -809,7 +784,7 @@ def admit_build(snapshot_dir, build_dir, fdb_prefix, valkey_source=None, *, focu
             or receipt.get("source_tree_sha256") != source["tree_sha256"] or receipt.get("features") != features
             or receipt.get("valkey_rdma") != valkey
             or receipt.get("target") != TARGET or receipt.get("cpu") != TARGET_CPU
-            or receipt.get("codegen") != CODEGEN or receipt.get("runtime_efa") != EFA
+            or receipt.get("codegen") != CODEGEN
             or receipt.get("binary") != elf_identity(build_dir / "kv-research")
             or receipt.get("fdb") != (None if focused else fdb_identity(fdb_prefix))
             or receipt.get("build_log") != identity(build_dir / "build.log")):
@@ -1028,7 +1003,7 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
                 "binary_sha256": receipt["binary"]["identity"]["sha256"],
                 "binary_blake2b512": receipt["binary"]["identity"]["blake2b512"], "features": receipt["features"],
                 "paths": {"repository_root": "source", "binary": "runtime/bin/kv-research", "fdb_library_dir": "runtime/lib"},
-                "runtime_efa": EFA, "codegen": dict(receipt["codegen"]),
+                "codegen": dict(receipt["codegen"]),
                 "files": {name: identity(path) for name, path in sorted(files.items())}}
     if focused:
         manifest["build_profile"] = profile
@@ -1066,7 +1041,7 @@ def verify_directory(directory, runtime=False, provider="aws"):
         raise ValueError("focused runtime is only admitted for GCP")
     if (manifest.get("schema_version") != 1
             or manifest.get("features") not in ((FOCUSED_VALKEY_FEATURES if profile == "focused_valkey" else FOCUSED_FEATURES,) if focused else (FEATURES, FEATURES + ["valkey-rdma"]))
-            or manifest.get("runtime_efa") != EFA or len(files) > MAX_FILES):
+            or len(files) > MAX_FILES):
         raise ValueError("runtime manifest schema/features/provider mismatch")
     if manifest.get("paths") != {"repository_root": "source", "binary": "runtime/bin/kv-research", "fdb_library_dir": "runtime/lib"}:
         raise ValueError("runtime manifest paths differ from package interface")
@@ -1114,7 +1089,7 @@ def verify_directory(directory, runtime=False, provider="aws"):
             or build_receipt["source_tree_sha256"] != manifest["source_tree_sha256"]
             or build_receipt.get("target") != TARGET or build_receipt.get("cpu") != TARGET_CPU
             or build_receipt.get("codegen") != CODEGEN
-            or build_receipt.get("runtime_efa") != EFA or build_receipt.get("schema_version") != 1
+            or build_receipt.get("schema_version") != 1
             or build_receipt["binary"]["identity"] != identity(binary) or native != build_receipt["fdb"]
             or manifest["binary_sha256"] != identity(binary)["sha256"]
             or manifest["binary_blake2b512"] != identity(binary)["blake2b512"]
@@ -1175,38 +1150,22 @@ def verify_directory(directory, runtime=False, provider="aws"):
         result["nvmet_fix"] = nvmet_fix
     if runtime:
         environment = clean_environment()
-        environment["LD_LIBRARY_PATH"] = (f"{library.parent.resolve()}:{EFA['runtime_library_dir']}"
-                                          if provider == "aws" else str(library.parent.resolve()))
-        result["linkage"] = linked_libraries(binary, environment, provider)
+        environment["LD_LIBRARY_PATH"] = str(library.parent.resolve())
+        result["linkage"] = linked_libraries(binary, environment)
         for alternate in alternates:
-            linked_libraries(alternate, environment, provider)
+            linked_libraries(alternate, environment)
         if "valkey-rdma" in manifest["features"]:
             result["valkey_runtime_linkage"] = {
-                name: linked_libraries(directory / "runtime/bin" / name, environment, provider)
+                name: linked_libraries(directory / "runtime/bin" / name, environment)
                 for name in ("valkey-server", "valkey-cli", "valkey-benchmark")}
         if spdk is not None:
             spdk_env = dict(environment, LD_LIBRARY_PATH=str(directory / "runtime/spdk/lib"))
-            result["spdk_runtime_linkage"] = linked_libraries(directory / "runtime/spdk/bin/nvmf_tgt", spdk_env, provider)
+            result["spdk_runtime_linkage"] = linked_libraries(directory / "runtime/spdk/bin/nvmf_tgt", spdk_env)
         if focused:
             if any(Path(path).name.startswith("libfdb_c.so") for path in result["linkage"]["resolved"]):
                 raise ValueError("focused runtime loaded FoundationDB")
         elif str(library.resolve()) not in result["linkage"]["resolved"]:
             raise ValueError("runtime linker selected a different FDB client")
-        if provider == "aws":
-            fabric = Path(EFA["runtime_library_dir"]) / "libfabric.so.1"
-            if str(fabric.resolve(strict=True)) not in result["linkage"]["resolved"]:
-                raise ValueError("runtime linker selected a different EFA provider library")
-            result["fabric_version"] = command(["/opt/amazon/efa/bin/fi_info", "--version"], env=environment)
-            if EFA["libfabric_version"] not in result["fabric_version"]:
-                raise ValueError("runtime libfabric differs from pinned AWS installer")
-        else:
-            libraries = [path for path in result["linkage"]["resolved"] if Path(path).name.startswith("libfabric.so")]
-            if len(libraries) != 1:
-                raise ValueError("GCP runtime requires exactly one linked system libfabric")
-            result["fabric_version"] = command(["fi_info", "--version"], env=environment)
-            if "2.6.0" not in result["fabric_version"]:
-                raise ValueError("GCP libfabric version differs from pinned build")
-            result["fabric_library"] = libraries[0]
         # Selecting API730 before the getter is mandatory; never initialize FDB
         # process-global state in the long-lived controller itself.
         if not focused:
@@ -1254,7 +1213,6 @@ def main():
                                 help="seal the standalone pinned admission-model example")
     compile_parser.add_argument("--paper-client", action="store_true",
                                 help="seal the paper stress client binary for the W4 paper windows")
-    compile_parser.add_argument("--fabric-prefix", type=Path, required=True)
     compile_parser.add_argument("--timeout", type=int, default=5400)
     compile_parser.add_argument("--valkey-source", type=Path)
     compile_parser.add_argument("--target-dir", type=Path, help="existing Cargo cache; always rebuild/check frozen inputs")
@@ -1287,7 +1245,7 @@ def main():
     elif args.action == "build":
         if not (args.focused or args.focused_valkey) and args.fdb_prefix is None:
             parser.error("--fdb-prefix is required for a full build")
-        result = build(args.snapshot, args.output, args.fdb_prefix, args.fabric_prefix, args.timeout,
+        result = build(args.snapshot, args.output, args.fdb_prefix, args.timeout,
                        args.valkey_source, args.target_dir, focused=args.focused, focused_valkey=args.focused_valkey,
                        admission_options=args.admission_options, paper_client=args.paper_client)
     elif args.action == "stage":

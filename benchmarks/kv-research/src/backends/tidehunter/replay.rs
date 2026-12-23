@@ -71,9 +71,7 @@ fn options(value: &serde_json::Value) -> BackendResult<Vec<(u16, serde_json::Val
     for (_, _, other) in &result[1..] {
         // Every node DB uses the leased live route (external_remote_config is required).
         let _other_remote = external_config(other)?;
-        if !first.transport.same_protocol(&other.transport)
-            || first.durability_tier != other.durability_tier
-        {
+        if first.transport != other.transport || first.durability_tier != other.durability_tier {
             return Err(
                 "distributed replay node DBs must use the same transport and durability tier"
                     .into(),

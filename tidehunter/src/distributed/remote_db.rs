@@ -73,8 +73,6 @@ mod owner_sessions;
 mod r1_events;
 mod relocation;
 pub use concurrent::ConcurrentRemoteDatabase;
-#[cfg(feature = "experimental-fabric")]
-pub use concurrent::FabricProviderEvidence;
 pub use concurrent::LiveFinalShutdownEvidence;
 pub(crate) use relocation::RelocationReport;
 #[cfg(feature = "test_methods")]
@@ -1164,11 +1162,6 @@ pub struct RecoveryStats {
     pub connect_worker_ns: u64,
     pub status_worker_ns: u64,
     pub tls_worker_ns: u64,
-    pub fabric_worker_ns: Option<u64>,
-    /// Nested fabric setup worker sums. Queue/MTU/version fields are maxima,
-    /// not sums. Absent for TCP and for reused transports with no new endpoint.
-    #[cfg(feature = "experimental-fabric")]
-    pub fabric_open_worker: Option<tidehunter_fabric::OpenProfile>,
     /// Batches above the recovered end that replay rejected.
     pub cut_discarded_batches: u64,
     /// One report per recovered epoch, including newer epochs stopped at their
@@ -1186,35 +1179,6 @@ impl RecoveryStats {
         self.connect_worker_ns += profile.connect_ns;
         self.status_worker_ns += profile.status_ns;
         self.tls_worker_ns += profile.tls_ns;
-        if let Some(ns) = profile.fabric_ns {
-            *self.fabric_worker_ns.get_or_insert(0) += ns;
-        }
-        #[cfg(feature = "experimental-fabric")]
-        if let Some(open) = profile.fabric_open {
-            let total = self.fabric_open_worker.get_or_insert_default();
-            for (counter, ns) in [
-                (&mut total.allocation_ns, open.allocation_ns),
-                (&mut total.discovery_ns, open.discovery_ns),
-                (&mut total.fabric_ns, open.fabric_ns),
-                (&mut total.domain_ns, open.domain_ns),
-                (&mut total.cq_ns, open.cq_ns),
-                (&mut total.av_ns, open.av_ns),
-                (&mut total.endpoint_ns, open.endpoint_ns),
-                (&mut total.bind_enable_ns, open.bind_enable_ns),
-                (&mut total.register_ns, open.register_ns),
-                (&mut total.address_ns, open.address_ns),
-                (&mut total.peer_setup_ns, open.peer_setup_ns),
-                (&mut total.first_progress_ns, open.first_progress_ns),
-            ] {
-                *counter += ns;
-            }
-            total.requested_tx = total.requested_tx.max(open.requested_tx);
-            total.requested_rx = total.requested_rx.max(open.requested_rx);
-            total.selected_tx = total.selected_tx.max(open.selected_tx);
-            total.selected_rx = total.selected_rx.max(open.selected_rx);
-            total.mtu = total.mtu.max(open.mtu);
-            total.provider_version = total.provider_version.max(open.provider_version);
-        }
     }
 }
 
@@ -3637,8 +3601,6 @@ fn trace_worker_dequeue(timeline: &WriteTimeline, partition: u32, command: &Work
 }
 #[derive(Clone)]
 struct ControlHandle {
-    #[cfg(feature = "experimental-fabric")]
-    client: Arc<Mutex<Client>>,
     sender: std::sync::Weak<OwnerSender>,
     worker_wake: std::sync::Weak<std::os::fd::OwnedFd>,
 }
@@ -3889,8 +3851,6 @@ impl ClientWorker {
     }
     fn control_handle(&self) -> ControlHandle {
         ControlHandle {
-            #[cfg(feature = "experimental-fabric")]
-            client: self.client.clone(),
             sender: self.sender.as_ref().map(Arc::downgrade).unwrap_or_default(),
             worker_wake: Arc::downgrade(&self.worker_wake),
         }

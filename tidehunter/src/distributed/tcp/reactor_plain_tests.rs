@@ -43,7 +43,7 @@ fn plain_session_writes_the_codec_frame_bytes_unencrypted() {
         (received, expected)
     });
     drive(Duration::from_secs(2), || {
-        session.progress(None).unwrap();
+        session.progress().unwrap();
         session.output.is_empty().then_some(())
     });
     let (received, expected) = reader.join().unwrap();
@@ -55,7 +55,7 @@ fn plain_session_writes_the_codec_frame_bytes_unencrypted() {
     assert_eq!((frame.protocol, frame.id), (PROTOCOL, 7));
     assert_eq!(frame.body, body);
     let stats = session.transport_stats();
-    assert_eq!((stats.frames_submitted, stats.frames_retired), (1, 1));
+    assert_eq!(stats.frames_submitted, 1);
     assert_eq!(session.output_bytes, 0);
 }
 

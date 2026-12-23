@@ -87,8 +87,6 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
             self.assertGreaterEqual(
                 database['storage']['batch_limits']['max_encoded_bytes'],
                 128 * deployment.MIB + 12)
-            expected_live = 'rdma' if canonical['kind'] == 'ofi' and \
-                canonical['fabric']['backend'] == 'verbs' else 'tcp'
             for node in (row for row in nodes if row['namespace'] == namespace):
                 launch = yaml.safe_load(Path(node['launch']).read_text())
                 self.assertEqual(set(launch), LAUNCH_FIELDS)
@@ -97,7 +95,7 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
                                           if deployment.is_trusted(canonical) else set())
                 self.assertEqual(set(host), required)
                 self.assertEqual(set(host['live_target_pool']), POOL_FIELDS)
-                self.assertEqual(host['live_target_pool']['transport'], expected_live)
+                self.assertEqual(host['live_target_pool']['transport'], 'tcp')
                 self.assertEqual(host['live_target_pool']['address'], node['host'])
                 self.assertEqual(host['wal_member_read_policy'], 'async')
                 self.assertEqual(host['durability'], {
@@ -147,26 +145,23 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
 
     def test_every_generated_document_parses_as_the_current_schema(self):
         binary = self.binary()
-        cases = [('tcp', 2, 'harness'),
-                 ('tcp', 2, 'paper'),
-                 ('tcp-trusted', 2, 'engine_default'),
-                 ('efa', 2, 'harness'),
-                 ('efa-native', 5, 'engine_default'),
-                 ('fabric-tcp-native', 2, 'harness')]
-        for transport, owners, wal in cases:
-            with self.subTest(transport=transport, owners=owners, wal=wal):
+        cases = [('tcp', 2, 'harness', False),
+                 ('tcp', 2, 'paper', False),
+                 ('tcp-trusted', 2, 'engine_default', False),
+                 ('tcp', 2, 'harness', True),
+                 ('tcp-trusted', 5, 'engine_default', True)]
+        for transport, owners, wal, external in cases:
+            with self.subTest(transport=transport, owners=owners, wal=wal, external=external):
                 with tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     schema = {name: {'key_spaces': []} for name in CAMPAIGN_NAMESPACES}
-                    hardware = transport in deployment.HARDWARE_TRANSPORTS
-                    software = transport in deployment.SOFTWARE_TRANSPORTS
                     hosts = ([f'10.0.0.{index + 2}' for index in range(owners)]
-                             if hardware else ['127.0.0.1'] * owners)
+                             if external else ['127.0.0.1'] * owners)
                     config, nodes = deployment.prepare(root / 'deployment', schema,
                         root / 'remote', shape_yamls={name: 'key_spaces: []\n' for name in schema},
                         hosts=hosts, owners=owners, port=24000, transport=transport,
                         coordinator_cache=8 * deployment.MIB, shard_cache=0,
-                        guest_root=root / 'guest' if hardware and not software else None,
+                        guest_root=root / 'guest' if external else None,
                         owner_wal=wal)
                     self.assert_documents(root / 'deployment', config, nodes,
                                           transport=transport, owners=owners, wal=wal)

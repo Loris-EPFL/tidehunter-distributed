@@ -45,9 +45,6 @@ impl WorkProfile {
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct SocketProfile {
-    /// Local TX completion drain, separate from queue submission. No durability implication.
-    pub fabric_drain_ns: u64,
-    pub fabric_drains: u64,
     pub read_ns: u64,
     pub write_ns: u64,
     pub timeout_setup_ns: u64,
@@ -60,8 +57,6 @@ pub struct SocketProfile {
 
 impl SocketProfile {
     pub(crate) fn add(&mut self, other: Self) {
-        self.fabric_drain_ns += other.fabric_drain_ns;
-        self.fabric_drains += other.fabric_drains;
         self.read_ns += other.read_ns;
         self.write_ns += other.write_ns;
         self.timeout_setup_ns += other.timeout_setup_ns;

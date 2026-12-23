@@ -1,32 +1,23 @@
-//! Static RF1 storage transport with authenticated TCP/OFI and explicit trusted
-//! (no-TLS) TCP and OFI modes.
+//! Static RF1 storage transport with authenticated TCP and an explicit trusted
+//! (no-TLS) TCP mode.
 //!
 //! The Tidehunter paper's complete-batch replay and values-in-WAL rules remain
 //! the authority boundary. Transport is not a global log or consensus service.
 //! TLS modes require a dedicated CA and validate both peers with rustls.
-//! Trusted TCP and trusted OFI modes omit application authentication and
-//! encryption; deployment isolation is required. WAL integrity, fencing and
-//! durability checks remain. A trusted mode is always an explicit opt-in
-//! (`Transport::TcpTrusted`, `FabricSecurity::Trusted`), never a default,
+//! The trusted mode omits application authentication and encryption; deployment
+//! isolation is required. WAL integrity, fencing and durability checks remain.
+//! It is always an explicit opt-in (`Transport::TcpTrusted`), never a default,
 //! fallback or downgrade, and receipts record `Transport::security_label()`.
-//!
-//! Fair experiments pair like with like: `Transport::Tcp` against OFI with
-//! `FabricSecurity::MutualTls` (both mutual TLS), and `Transport::TcpTrusted`
-//! against OFI with `FabricSecurity::Trusted` (both trusted-network/no-TLS).
+//! Fair experiments never compare across the two security classes.
 
 mod capacity;
 pub mod checkpoint;
 mod diagnostics;
-mod fabric;
 mod reactor;
+mod transport;
 pub(crate) use client_profile::ClientTlsConfig;
 pub use client_profile::{ClientConnectProfile, LiveInlineExportStats};
-pub use fabric::{FabricBackend, FabricConfig, FabricSecurity, Transport, TransportProgressStats};
-mod owner_transport;
-pub(crate) use owner_transport::OwnerTransportCounters;
-pub use owner_transport::OwnerTransportStats;
-#[cfg(feature = "experimental-fabric")]
-pub use tidehunter_fabric::ProviderInfo;
+pub use transport::{Transport, TransportProgressStats};
 mod archive_retirement_wait;
 mod client_profile;
 mod control;
@@ -195,26 +186,22 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// 54 sends each replayed batch without its values, and no export grant or
 /// pin with the page.
 /// 55 adds the optional scan cut of RelocationPage (payload change in place).
-const PROTOCOL: u32 = 55;
+/// 59 removes the OFI transport: its mode ids, its counters in the statistics
+/// and profile replies and the owner transport counters of PartitionStats.
+const PROTOCOL: u32 = 59;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
 pub(super) const APPEND_SESSION_BYTES: usize = reactor::SESSION_BYTES;
 const MODE_MAGIC: [u8; 4] = *b"THDP";
 
-/// Mode ids 2-5 were the removed EFA and EFA-direct backends (MutualTls and
-/// Trusted each). They stay retired and are never reassigned, so a preface from
-/// a binary that still had them can never match a current mode.
+/// Mode ids 2-9 were the removed OFI backends. They stay retired and are never
+/// reassigned, so a preface from a binary that still had them can never match a
+/// current mode.
 fn transport_mode_id(transport: &Transport) -> u8 {
     match transport {
         Transport::Tcp => 1,
         Transport::TcpTrusted => 10,
-        Transport::Ofi { fabric, security } => match (&fabric.backend, security) {
-            (FabricBackend::Verbs, FabricSecurity::MutualTls) => 6,
-            (FabricBackend::Verbs, FabricSecurity::Trusted) => 7,
-            (FabricBackend::SoftwareTcp, FabricSecurity::MutualTls) => 8,
-            (FabricBackend::SoftwareTcp, FabricSecurity::Trusted) => 9,
-        },
     }
 }
 
@@ -295,8 +282,8 @@ fn default_wal_prewrite() -> bool {
 fn default_async_read_policy() -> super::storage::WalMemberReadPolicy {
     super::storage::WalMemberReadPolicy::Async
 }
-/// TLS credentials and transport selection. Trusted TCP and trusted OFI require
-/// empty credential paths; mutual-TLS modes require a dedicated CA.
+/// TLS credentials and transport selection. Trusted TCP requires empty
+/// credential paths; mutual TLS requires a dedicated CA.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsFiles {
@@ -315,12 +302,9 @@ pub struct TlsFiles {
 
 /// Network-owner scheduling only, not a whole-system lock-free guarantee.
 /// Adaptive waits for socket readiness only when a TCP owner is fully drained;
-/// arrivals wake it without an idle-sleep floor. Active TCP yields. An idle
-/// fabric owner parks on the provider CQ wait object when the provider grants
-/// one (software RxM; `verbs` through a wait fd) and otherwise keeps bounded
-/// spin/yield CQ progress (no TCP readiness dependency).
-/// Busy keeps bounded sweeps and all shutdown, deadline and peer checks, but
-/// never explicitly sleeps/yields while driving the established connection.
+/// arrivals wake it without an idle-sleep floor. Active TCP yields.
+/// Busy keeps bounded sweeps and all shutdown and deadline checks, but never
+/// explicitly sleeps/yields while driving the established connection.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PollingPolicy {
@@ -1216,13 +1200,10 @@ impl Receipt {
         DurableBatch::from_validated_parts(self.id, self.version, self.address)
     }
 }
-/// Owner persistence counters plus owner transport counters (`PartitionStats`).
+/// Owner persistence and control counters (`PartitionStats`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PartitionStatsReply {
     pub partition: PartitionStats,
-    /// Owner-side OFI transport counters summed over open and closed sessions;
-    /// zero without an OFI transport.
-    pub transport: OwnerTransportStats,
     /// Owner control counters: liveness evidence for a stalled storage path.
     pub control: ControlStats,
 }
@@ -1406,7 +1387,6 @@ impl StorageNode {
             persistence_failed,
             recoverable_live_failure: AtomicBool::new(false),
             poison_gate: Mutex::new(()),
-            transport: Arc::default(),
             live_control_gate: Mutex::new(()),
             archive_revoker: Mutex::new(Vec::new()),
             failed_archive_revoke: Mutex::new(Vec::new()),
@@ -1983,7 +1963,7 @@ struct ServerTlsConfig {
     verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
 }
 
-/// Persistent multiplexed connection with explicit TLS or trusted-fabric mode.
+/// Persistent multiplexed connection with explicit TLS or trusted-TCP mode.
 /// Synchronous control APIs drive the same correlated protocol as the read owner.
 /// Lost replies do not imply rejected writes; failed connections are not retried in place.
 pub struct Client {
@@ -2280,16 +2260,6 @@ impl Client {
 
     pub(crate) fn connect_profile(&self) -> ClientConnectProfile {
         self.connect_profile
-    }
-    /// Returns setup-time provider evidence for the selected OFI endpoint.
-    /// TCP sessions have no provider metadata; no provider query occurs per request.
-    #[cfg(feature = "experimental-fabric")]
-    pub fn provider_info(&self) -> Option<&tidehunter_fabric::ProviderInfo> {
-        self.stream
-            .sock
-            .fabric
-            .as_ref()
-            .map(tidehunter_fabric::Endpoint::provider_info)
     }
     fn request(&mut self, request: Request) -> Result<Response, TcpError> {
         self.request_inner(request, None)
@@ -2690,7 +2660,7 @@ impl Client {
     pub fn stats(&mut self) -> Result<PartitionStats, TcpError> {
         self.partition_stats().map(|reply| reply.partition)
     }
-    /// Owner persistence counters with the owner's OFI transport counters.
+    /// Owner persistence counters with the owner's control counters.
     pub fn partition_stats(&mut self) -> Result<PartitionStatsReply, TcpError> {
         match self.request(Request::PartitionStats)? {
             Response::PartitionStats(reply) => Ok(*reply),
@@ -2701,7 +2671,6 @@ impl Client {
 
 impl TlsFiles {
     fn trusted_mode(&self) -> Result<bool, TcpError> {
-        self.transport.validate()?;
         let trusted = self.transport.is_native();
         if trusted
             && [&self.ca, &self.cert, &self.key]
@@ -2782,7 +2751,7 @@ impl TlsFiles {
             .with_client_cert_verifier(verifier.clone())
             .with_single_cert(cert, key)
             .map_err(TcpError::component)?;
-        config.alpn_protocols = self.transport.server_alpn();
+        config.alpn_protocols = vec![self.transport.alpn()];
         Ok(ServerTlsConfig {
             config: Some(Arc::new(config)),
             verifier: Some(verifier),

@@ -119,8 +119,7 @@ fn entry() -> BackendResult<()> {
                 println!(
                     "Usage: kv-research --config FILE --output FRESH_DIR [--validate-config]\n\
                     External owner prep: kv-research --prepare-external-case INPUT.json --output FRESH_DIR\n\
-                    Backends: native, tidehunter (structured TCP/OFI transport), valkey_tcp (feature valkey-tcp), valkey_rdma (feature valkey-rdma), garnet, kvrocks, rocksdb, tikv, cassandra, foundationdb.\n\
-                    OFI requires the fabric feature and never falls back to TCP."
+                    Backends: native, tidehunter (structured TCP transport), valkey_tcp (feature valkey-tcp), valkey_rdma (feature valkey-rdma), garnet, kvrocks, rocksdb, tikv, cassandra, foundationdb."
                 );
                 return Ok(());
             }

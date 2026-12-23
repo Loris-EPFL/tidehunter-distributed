@@ -7,7 +7,6 @@ No instances, servers, disks, or images are created by this command.
 """
 import argparse
 import ctypes
-import hashlib
 import ipaddress
 import json
 import os
@@ -15,7 +14,6 @@ from pathlib import Path
 import platform
 import re
 import resource
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -203,13 +201,6 @@ def guest(package, peer, peer_instance, rdma_device, expected_manifest_sha, *, q
             outputs['nvme_modules'][module] = command(['modinfo', module])
         except RuntimeError:
             pass
-    providers = {}
-    for provider, name in (('verbs', 'verbs;ofi_rxm'), ('tcp', 'tcp;ofi_rxm')):
-        providers[provider] = command(['fi_info', '-p', name])
-    outputs['libfabric_version'] = command(['fi_info', '--version'])
-    if not re.search(r'\b2\.6\.0\b', outputs['libfabric_version']):
-        raise ValueError('libfabric 2.6.0 required')
-    outputs['providers'] = providers
     outputs['containers'] = {image: json.loads(command(['docker', 'image', 'inspect', image]))
                              for image in sorted(gcp_image.required_containers(focused=qualification_profile == 'focused'))}
     # The diagnostics import above already added the packaged KV helpers.
@@ -221,22 +212,6 @@ def guest(package, peer, peer_instance, rdma_device, expected_manifest_sha, *, q
     manifest = json.loads((package / 'manifest.json').read_text())
     admit_package(manifest, proof, qualification_profile)
     outputs['package'] = proof
-    fabric = Path(proof['fabric_library']).resolve(strict=True)
-    outputs['libfabric_sha256'] = hashlib.sha256(fabric.read_bytes()).hexdigest()
-    fi_info = shutil.which('fi_info')
-    if not fi_info:
-        raise ValueError('fi_info executable missing')
-    fi_ldd = command(['ldd', fi_info])
-    found = re.findall(r'(?m)^\s*libfabric\.so[^ ]*\s+=>\s+(/[^\s]+)', fi_ldd)
-    if len(found) != 1 or Path(found[0]).resolve(strict=True) != fabric or 'not found' in fi_ldd:
-        raise ValueError('fi_info and benchmark resolve different libfabric libraries')
-    probe = 'import ctypes,sys; x=ctypes.CDLL(sys.argv[1]); x.fi_version.restype=ctypes.c_uint; print(x.fi_version())'
-    api_version = int(command([gcp_runtime.GUEST_PYTHON, '-c', probe, fabric]))
-    if api_version <= 0:
-        raise ValueError('actual linked libfabric API version is invalid')
-    outputs['fi_info_ldd'] = fi_ldd
-    outputs['fi_info_fabric'] = str(fabric)
-    outputs['libfabric_api_version'] = api_version
     outputs['rdma_commands'] = {}
     for op, port in (('read', '18515'), ('send', '18516')):
         argv = ['ib_' + op + '_lat', '-R', '-d', rdma_device, '-p', port, '-s', '1024', '-n', '1000', peer]

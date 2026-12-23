@@ -236,8 +236,7 @@ RxM allocates provider buffers per endpoint, outside the application slot
 limits. The task-owned six-process transport qualification used 4,096 MiB,
 sampled 2,281,836,544 aggregate RSS bytes and observed no swap-in/out increments.
 This is not a larger default CI budget, a cloud per-host budget change, or a
-software/hardware performance result. See the
-[pinned source and local evidence](../../tidehunter-fabric/DESIGN.md#local-qualification-27-october-2026).
+software/hardware performance result.
 
 TiKV total hard server caps: 7 CPU / 5 GiB; Cassandra: 6 CPU / 4.5 GiB;
 FDB: 3 CPU / 2.25 GiB; Valkey, Garnet or Kvrocks: 10 CPU / 7.5 GiB each.
@@ -365,12 +364,6 @@ Any unconfirmed teardown retains the fixture for proof-driven recovery.
 Local Valkey port preflight permits reusable TCP TIME_WAIT sockets from a
 previous owned cluster, but still rejects active listeners and verifies each
 endpoint's process identity before issuing commands.
-Local Tidehunter units set `FI_UNIVERSE_SIZE=6` for the six logical hosts.
-Libfabric RxM otherwise sizes its internal completion queue for 1024 peers,
-which exceeds Soft-RoCE's 32767-entry CQ limit. This local setting does not
-change cloud provider configuration. The local library directory must contain
-a verbs-enabled libfabric and an rdma-core ABI that matches the host's RXE
-provider; a TCP-only build library is not sufficient.
 Five local live SPDK daemons use disjoint two-CPU pairs, so this route requires
 at least ten CPUs in the runner's affinity. A daemon startup failure quarantines
 the run immediately; it cannot continue to later cases with retained daemons.
@@ -899,7 +892,7 @@ and source/config/deployment artifacts remain the evidence.
 
 `.github/workflows/kv-comparison.yaml` is a cheap credential-free PR/manual/scheduled job:
 pinned existing action SHAs, Cargo dependency cache, explicit native dependencies,
-`cargo test --locked -p kv-research --features tikv,cassandra,foundationdb,fabric,valkey-tcp`, fixed
+`cargo test --locked -p kv-research --features tikv,cassandra,foundationdb,valkey-tcp`, fixed
 job/step deadlines, sequential real native/Tidehunter-TCP/TiKV/Cassandra/FDB/Valkey qualification under
 `--observe`, and actual Prometheus/Grafana datasource plus concurrent provisioned
 dashboard query verification after each backend (`stack.py verify --output JSON`).
@@ -954,28 +947,6 @@ Release preparation probes `rustc` and records `cargo` from the extracted source
 directory, just like compilation. This makes its admitted `rust-toolchain.toml`
 select Rust 1.90 instead of a hosted runner's unrelated default toolchain.
 
-EFA startup admission follows the Rust endpoint hints, not the transport label:
-
-| Path | Provider | Fabric | Requested capabilities | Requested mode |
-| --- | --- | --- | --- | --- |
-| Ordinary EFA messages | `efa` | `efa` | `FI_MSG\|FI_DIRECTED_RECV` | `FI_CONTEXT` |
-| Direct messages, including EFA-native without resident reads | `efa` | `efa-direct` | `FI_MSG` | `FI_CONTEXT2` |
-| Registered-RAM reads | `efa` | `efa-direct` | `FI_MSG\|FI_RMA\|FI_READ\|FI_REMOTE_READ` | `FI_CONTEXT2\|FI_RX_CQ_DATA` |
-
-`fi_info -p` selects a **provider**; `-f` selects a **fabric**. Passing
-`efa-direct` to `-p` rejected the first fleet before any measurement.
-The [pinned CLI implementation](https://github.com/ofiwg/libfabric/blob/3cc1095272b07ebeb5cc8f44851af6aa3eb75e41/util/info.c),
-[provider rules](https://github.com/ofiwg/libfabric/blob/3cc1095272b07ebeb5cc8f44851af6aa3eb75e41/man/fi_efa.7.md)
-and [Rust hints](../../tidehunter-fabric/src/endpoint/resources.rs#L540)
-define these selectors and masks. The pinned direct-RMA provider requires
-hardware read **and write** support to advertise RMA.
-[AWS lists both capabilities for all four permitted machine types](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa.html#efa-instance-types);
-this establishes type eligibility, not actual device or endpoint admission.
-Native-read, registration and geometry checks remain mandatory. No TCP fallback
-is introduced. Each host retains a source/binary/host-bound
-`fabric-admission.json`, including passed observations before a later failure;
-discovery alone does not certify endpoint operation or performance.
-
 `campaign-validation.json` reports benchmark validity separately from resource
 closure. A startup export without `matrix.json` remains incomplete, with its
 original controller error and unknown completed-case count; it does not acquire
@@ -1012,25 +983,24 @@ client dependencies or FoundationDB read-merge-write semantics.
 
 `cloud_package.py` performs **local packaging only**; it never calls AWS or
 launches a fleet. The release target is Ubuntu24.04 x86_64, Rust1.90.0, with
-`tikv,cassandra,foundationdb,fabric` in one executable. RocksDB is not needed for the
-cloud matrix. `fabric` enables the real engine fabric feature, including direct
-and device-RMA code; it does not install or qualify EFA hardware.
+`tikv,cassandra,foundationdb` in one executable. RocksDB is not needed for the
+cloud matrix.
 
 The protected AWS workflow selects **one** suite through
 `../aws-sharded-wal/suite.json` (default `kv-comparison`), with an explicit manual
 override for the original `sui-transport` suite. It does not run both campaigns.
 Its KV compiler job is credential-free, `contents: read` only, and never checks
 out Sui or downloads a checkpoint fixture. The pinned Rust toolchain, locked
-Cargo sources, checksum-pinned libfabric 2.6.0 and digest/hash-pinned FDB client
+Cargo sources and digest/hash-pinned FDB client
 feed the maintained `cloud_package` release build. Its mandatory features include
-`tikv,cassandra,foundationdb,valkey-tcp,garnet,kvrocks,fabric,nvmeof,test-utils`.
+`tikv,cassandra,foundationdb,valkey-tcp,garnet,kvrocks,test-utils`.
 
 The protected cloud workflow accepts a `backends` comma-separated
 `workflow_dispatch` override. Blank leaves the tracked
 `experiments/kv-comparison/cloud-campaign.json` backend list in effect;
 push/default runs therefore select eleven backend/transport IDs and 310
 one-repetition cases. A nonempty value selects an explicit
-supported subset (for example `tidehunter_tcp,tidehunter_efa`); invalid,
+supported subset (for example `native,tidehunter_tcp`); invalid,
 duplicate, or empty elements are rejected before cloud resource allocation.
 The selected IDs and expanded jobs are frozen into campaign artifacts.
 
@@ -1041,9 +1011,9 @@ It freezes, builds and seals the existing package, then runs that actual release
 against native, five-owner loopback Tidehunter TCP, and real local
 TiKV/Cassandra/FDB qualification servers. Complete same-binary receipts, raw
 result hashes and source identities are required before readiness. These
-software API checks are not EFA hardware, throughput or physical-HA evidence.
-The existing observability/harness and software-provider tests run before the
-release preparation; actual EFA hardware admission remains on the fleet.
+software API checks are not throughput or physical-HA evidence.
+The existing observability/harness tests run before the
+release preparation.
 
 `ci_prepare.py package --inputs PATH --output ARCHIVE` transports only
 `READY.json`, the sealed `bundle.tar.gz`, and bounded ordinary qualification
@@ -1077,7 +1047,6 @@ Freeze **after all source changes land**. Every output directory must be new:
 ```sh
 PACK="$PWD/checkpoint-work/kv-comparison/cloud-package"
 FDB="$PWD/checkpoint-work/kv-comparison/fdb-client-7.3.77"
-FABRIC="$HOME/.cache/tidehunter/libfabric-2.6.0"
 mkdir -p "$PACK"
 # If absent, prepare the native client using the existing digest-pinned image:
 # python3 experiments/kv-comparison/local.py prepare-fdb --prefix "$FDB"
@@ -1085,7 +1054,7 @@ python3 -B experiments/kv-comparison/cloud_package.py snapshot \
   --output "$PACK/snapshot-v1"
 python3 -B experiments/kv-comparison/cloud_package.py build \
   --snapshot "$PACK/snapshot-v1" --output "$PACK/build-v1" \
-  --fdb-prefix "$FDB" --fabric-prefix "$FABRIC" --timeout 5400
+  --fdb-prefix "$FDB" --timeout 5400
 python3 -B experiments/kv-comparison/cloud_package.py stage \
   --snapshot "$PACK/snapshot-v1" --build "$PACK/build-v1" \
   --fdb-prefix "$FDB" --output "$PACK/stage-v1"
@@ -1095,7 +1064,7 @@ python3 -B experiments/kv-comparison/cloud_package.py verify \
 
 The actual Cargo command uses `--release --frozen --target
 x86_64-unknown-linux-gnu -p kv-research --no-default-features --features
-tikv,cassandra,foundationdb,fabric,valkey-tcp`, two build jobs, generic `target-cpu=x86-64`,
+tikv,cassandra,foundationdb,valkey-tcp`, two build jobs, generic `target-cpu=x86-64`,
 generic C/C++ flags, and source-path remapping. Inherited Rust native-CPU flags
 are discarded. It builds the **extracted frozen bytes**, not the mutable checkout,
 and admits the source again after compilation. `--frozen` will fail rather than
@@ -1114,9 +1083,8 @@ are also rejected rather than uploaded blindly.
 `Dockerfile.cloud-build` supplies a real local Ubuntu24 build environment:
 amd64 base manifest
 `sha256:a2d43bffc46670d7108bb3c0468c67c5557c4c92e83e1e34cbff1322ad1b94dc`,
-signed Ubuntu package snapshot `20251001T000000Z`, and the existing
-checksum-pinned AWS EFA1.50.0 installer. Setup commands have finite deadlines.
-It does not fetch a Rust toolchain or floating libfabric. Mount the existing
+and signed Ubuntu package snapshot `20251001T000000Z`. Setup commands have finite
+deadlines. It does not fetch a Rust toolchain. Mount the existing
 Rust1.90.0 toolchain and Cargo registry cache read-only, then perform the actual
 release build without networking:
 
@@ -1139,14 +1107,14 @@ timeout --kill-after=30 5700 docker run --rm --platform linux/amd64 \
   --mount "type=bind,src=$FDB,dst=/fdb,readonly" \
   --env "CLOUD_PACKAGE_BUILDER_IMAGE=$BUILDER" \
   "$BUILDER" --snapshot /work/snapshot-v1 --output /work/build-v1 \
-  --fdb-prefix /fdb --fabric-prefix /opt/amazon/efa --timeout 5400
+  --fdb-prefix /fdb --timeout 5400
 ```
 
 The builder image ID and source-bound recipe hash are retained in `build.json`.
 The recipe/commands are implementation, **not an observed successful build**:
 run them and retain their actual receipts before declaring any artifact ready.
 Missing cached crates, Docker availability, installer/setup failures and actual
-provider/ABI admission failures remain hard failures, not synthetic readiness.
+ABI admission failures remain hard failures, not synthetic readiness.
 
 ### Immutable interfaces and deployment admission
 
@@ -1156,16 +1124,16 @@ All manifests use `schema_version:1`:
   (relative source path → SHA256), `tree_sha256` (canonical inventory hash), and
   `snapshot_sha256` (exact deterministic `source.zip` SHA256). Tracked dirty
   files and new comparison-framework files are included. Workspace manifests,
-  Cargo.lock, native engine/fabric/examples/support sources and controller
+  Cargo.lock, native engine/examples/support sources and controller
   helpers are required. Unrelated untracked notes, databases/checkpoints,
   compiler caches, keys/credentials and symlinks are excluded. Suspected private
   credential bytes in otherwise permitted source files fail admission.
 * `build.json`: frozen source/archive identities, exact feature/CPU/target and
   Cargo command, Rust/Cargo versions, executable SHA256/Blake2b-512, FDB identity,
-  build-time libfabric identity, `ldd` mapped library hashes and ELF version
+  `ldd` mapped library hashes and ELF version
   requirements. The build log is hashed. A receipt is written only after success.
 * `manifest.json`: source identities, executable `binary_sha256` and
-  `binary_blake2b512`, `features`, `runtime_efa`, fixed relative `paths` and
+  `binary_blake2b512`, `features`, fixed relative `paths` and
   `files` (relative path → `{bytes,sha256,blake2b512}`).
 * `bundle.json`: caller-admitted outer archive and manifest identities, each
   `{bytes,sha256,blake2b512}`. It is written only after the actual archive passes
@@ -1195,14 +1163,13 @@ locally retained `bundle.json` (never derive the trusted hash from the download)
 python3 -B experiments/kv-comparison/cloud_package.py verify \
   --archive "$PACK/stage-v1/bundle.tar.gz" --sha256 "$ADMITTED_BUNDLE_SHA256" \
   --extract-to "$PACK/admitted-v1"
-# On the real EFA guest after bootstrap, using its installed Python helper:
+# On the real guest after bootstrap, using its installed Python helper:
 python3 -B "$STAGE/source/experiments/kv-comparison/cloud_package.py" verify \
   --directory "$STAGE" --runtime
 ```
 
 `verify --runtime` verifies actual loader resolution to the staged native FDB
-client and `/opt/amazon/efa/lib`, mapped library ABIs, installed fabric version
-and the FDB client's own version API. Do not set `LD_PRELOAD`/`LD_AUDIT`.
+client, mapped library ABIs and the FDB client's own version API. Do not set `LD_PRELOAD`/`LD_AUDIT`.
 The getter requires successful `fdb_select_api_version_impl(730,730)` first;
 calling it before API selection can crash natively. Both local `fdb_identity`
 (build/stage admission) and guest runtime admission use the same isolated Python
@@ -1212,9 +1179,6 @@ initialize/reselect process-global FDB API state in the long-lived parent and
 never start FDB networking. The actual returned `client_version` is retained in
 the FDB receipt and compared again on the guest, so local admission exercises
 native initialization before any fleet launch.
-Hardware `fi_info`/endpoint/RMA admission and real workload checks remain the
-controller's responsibility: a local software provider is **not** EFA evidence.
-
 The FDB7.3.77/API730 client from the pinned image was inspected directly:
 SHA256 `617572467897d0360f76ffc33f24b58090ee691e3273750d2ff334cc71aae3fa`,
 Blake2b-512
@@ -1224,20 +1188,6 @@ glibc/pthread/rt/dl/math, liblzma5 and zlib1, **not** dynamic libstdc++ or OpenS
 the final executable's separate dependencies still require their own admission.
 Package validation checks both native-client hashes rather than trusting only
 `client.json` or a library filename.
-
-The pinned bootstrap EFA installer is1.50.0 with SHA256
-`fa6dff8593d866866c13cb4640d9059835cd4efa427971f100ab40c97bef2841`.
-[AWS's release table](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa-changelog.html)
-explicitly maps1.50.0 to libfabric2.6.0amzn1.0/rdma-core64.0.
-Do **not** update to current1.51.0/libfabric2.7.0amzn2.0: the engine's strict
-provider206.0 negotiation has not admitted that newer provider.
-The engine's actual checked contract is AWS libfabric2.6.0amzn1.0,
-provider206.0: ordinary EFA protocol4, direct-EFA protocol1, with exact progress/
-mode/queue/MTU checks in the engine. The locally cached upstream2.6.0 may compile
-the matching ABI, but is deliberately **not** packaged as the AWS runtime.
-Guests require the pinned AWS provider, `FI_EFA_USE_DEVICE_RDMA=1`, real device
-RMA capabilities and no TCP fallback. No successful native/EFA build or
-hardware qualification is claimed from packaging source alone.
 
 Focused offline tests for the integrating agent:
 `python3 -B -m unittest discover -s experiments/kv-comparison -p test_cloud_package.py`.
@@ -1583,7 +1533,7 @@ The manual cloud path is separate from the existing local/CI campaign:
 | `cloud-campaign.json` | One development repetition, five value sizes, eleven backends: 298 ordinary, five write diagnostics and twelve read diagnostics, totaling 315 cases. Three repetitions give 945 cases; the 1200-case admission cap allows them without changing the 10,800-second absolute bound or 600-second export reserve. |
 | `cloud_campaign.py` | Identical common profile order per repetition, typed configurations and JSON/CSV/Markdown raw-sample reports. |
 | `cloud_package.py` | Dirty-source snapshot, frozen generic-x86 release build, exact hashes and immutable runtime archive. |
-| `cloud_bootstrap.py` | Creation-only termination timer before installation, pinned EFA/runtime admission, ready markers and automatic controller startup. |
+| `cloud_bootstrap.py` | Creation-only termination timer before installation, pinned runtime admission, ready markers and automatic controller startup. |
 | `cloud_controller.py` | Guest-side bounded SSM/S3 orchestration, physical admission, case gates, exports and termination in `finally`. It does not allocate EC2. |
 | `cloud_layout.py` | Exact-owned node-local preparation, live readiness, export, stop and explicit data reset. |
 | `cloud_mcp_budget.py` | Existing conditional-write budget ledger through MCP; no alternate ledger or local AWS credential fallback. |

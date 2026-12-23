@@ -188,11 +188,10 @@ class ImageAdmissionTests(unittest.TestCase):
         def record(instance, peer):
             value = 'f' * 32
             local_ip, peer_ip = (('10.20.0.1', '10.20.0.2') if instance == '101' else ('10.20.0.2', '10.20.0.1'))
-            fabric = '/lib/libfabric.so.1'
             defs = {'GLIBC': ['2.34'], 'GLIBCXX': [], 'CXXABI': [], 'OPENSSL': []}
-            resolved = {fabric: {'identity': {'sha256': 'a' * 64}, 'soname': 'libfabric.so.1', 'version_definitions': defs},
+            resolved = {'/lib/libibverbs.so.1': {'identity': {'sha256': 'a' * 64}, 'soname': 'libibverbs.so.1', 'version_definitions': defs},
                         '/lib/libfdb_c.so': {'identity': {'sha256': 'a' * 64}, 'soname': 'libfdb_c.so', 'version_definitions': defs}}
-            linkage = {'ldd': 'libfabric.so.1 => /lib/libfabric.so.1', 'resolved': resolved}
+            linkage = {'ldd': 'libibverbs.so.1 => /lib/libibverbs.so.1', 'resolved': resolved}
             latency = 'rdma_cm QPs : ON\n#bytes #iterations t_min t_max t_typical t_avg t_stdev p99 p999\n1024 1000 7.65 11.12 7.72 7.75 0.12 8.00 11.12'
             return {'kind': 'guest-diagnostic', 'image': identity, 'recipes': recipes,
                     'instance_id': instance, 'peer_instance_id': peer,
@@ -206,15 +205,11 @@ class ImageAdmissionTests(unittest.TestCase):
                                 'io_uring_workload': {'jobs': [{'error': 0, 'read': {'io_bytes': 4096}}]},
                                 'nvme_ioctl': {'local-ssd-0': 'NVMe Identify Controller'},
                                 'package': {'manifest_sha256': runtime, 'runtime_checked': True,
-                                            'abi': {'needed': ['libfabric.so.1'], 'version_requirements': defs},
-                                            'fabric_library': fabric, 'linkage': linkage,
+                                            'abi': {'needed': ['libibverbs.so.1'], 'version_requirements': defs},
+                                            'linkage': linkage,
                                             'valkey_runtime_linkage': {'valkey-server': linkage, 'valkey-cli': linkage, 'valkey-benchmark': linkage}},
-                                'libfabric_sha256': 'a' * 64, 'fi_info_fabric': fabric,
-                                'fi_info_ldd': 'libfabric.so.1 => /lib/libfabric.so.1',
-                                'libfabric_api_version': 65541, 'kernel': '6.12',
+                                'kernel': '6.12',
                                 'installed_rpms': ['kmod-idpf-irdma-0:1-1.x86_64'],
-                                'libfabric_version': 'fi_info: 2.6.0',
-                                'providers': {'verbs': 'provider: verbs;ofi_rxm', 'tcp': 'provider: tcp;ofi_rxm'},
                                 'rdma_links': 'link irdma0/1 state ACTIVE',
                                 'nvme_modules': {x: 'filename: module' for x in ('irdma', 'idpf', 'rdma_cm', 'nvme', 'nvmet', 'nvme_fabrics', 'nvme_rdma', 'nvmet_rdma')},
                                 'openssl': 'OpenSSL 3.2', 'python': '3.12.0',
@@ -251,7 +246,7 @@ class ImageAdmissionTests(unittest.TestCase):
                 del item['outputs']['package']['linkage']['resolved']['/lib/libfdb_c.so']
             gcp_image.validate_pair(focused, identity, runtime, self.config['service_account'],
                                     qualification_profile='focused')
-            gcp_image.admit_abi({'_records': focused}, {'needed': ['libfabric.so.1'],
+            gcp_image.admit_abi({'_records': focused}, {'needed': ['libibverbs.so.1'],
                 'version_requirements': {'GLIBC': ['2.34'], 'GLIBCXX': [], 'CXXABI': [], 'OPENSSL': []}})
             with self.assertRaisesRegex(ValueError, 'focused proof'):
                 gcp_image.validate_pair(focused, identity, runtime, self.config['service_account'])
@@ -367,13 +362,13 @@ class ImageAdmissionTests(unittest.TestCase):
                 guest[field] = original
             qualification = {'_records': records}
             versions = {'GLIBC': ['2.34'], 'GLIBCXX': [], 'CXXABI': [], 'OPENSSL': []}
-            gcp_image.admit_abi(qualification, {'needed': ['libfabric.so.1'], 'version_requirements': versions})
+            gcp_image.admit_abi(qualification, {'needed': ['libibverbs.so.1'], 'version_requirements': versions})
             with self.assertRaisesRegex(ValueError, 'SONAME'):
                 gcp_image.admit_abi(qualification, {'needed': ['libmissing.so'], 'version_requirements': versions})
             with self.assertRaisesRegex(ValueError, 'GLIBC versions'):
-                gcp_image.admit_abi(qualification, {'needed': ['libfabric.so.1'], 'version_requirements': {**versions, 'GLIBC': ['2.35']}})
+                gcp_image.admit_abi(qualification, {'needed': ['libibverbs.so.1'], 'version_requirements': {**versions, 'GLIBC': ['2.35']}})
             with self.assertRaisesRegex(ValueError, 'families'):
-                gcp_image.admit_abi(qualification, {'needed': ['libfabric.so.1'], 'version_requirements': {**versions, 'OTHER': []}})
+                gcp_image.admit_abi(qualification, {'needed': ['libibverbs.so.1'], 'version_requirements': {**versions, 'OTHER': []}})
             records[1]['peer_instance_id'] = '103'
             with self.assertRaisesRegex(ValueError, 'reciprocal'):
                 gcp_image.validate_pair(records, identity, runtime, self.config['service_account'])
@@ -391,9 +386,6 @@ class ImageAdmissionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'linkage'):
                 gcp_image.validate_pair(records, identity, runtime, self.config['service_account'])
             records[0]['outputs']['package']['linkage'] = records[1]['outputs']['package']['linkage']
-            records[0]['outputs']['fi_info_fabric'] = '/wrong/libfabric.so.1'
-            with self.assertRaisesRegex(ValueError, 'fi_info'):
-                gcp_image.validate_pair(records, identity, runtime, self.config['service_account'])
 
 
 

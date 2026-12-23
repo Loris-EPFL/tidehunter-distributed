@@ -46,7 +46,7 @@ use tidehunter::distributed::storage::{
     LocalInventoryConfig, NATIVE_FRAGMENT_BYTES, NATIVE_WAL_FILE_BYTES,
 };
 use tidehunter::distributed::sui;
-use tidehunter::distributed::tcp::{FabricSecurity, LiveTargetPool, PollingPolicy, Transport};
+use tidehunter::distributed::tcp::{LiveTargetPool, PollingPolicy, Transport};
 use tidehunter::key_shape::{KeyShape, KeySpaceConfig, KeyType};
 use tidehunter::minibytes::Bytes;
 
@@ -297,21 +297,6 @@ fn backend_name(transport: &Transport) -> &'static str {
     match transport {
         Transport::Tcp => "tidehunter_tcp",
         Transport::TcpTrusted => "tidehunter_tcp_trusted",
-        Transport::Ofi { fabric, security } => match (&fabric.backend, security) {
-            (tidehunter::distributed::tcp::FabricBackend::Verbs, FabricSecurity::MutualTls) => {
-                "tidehunter_verbs"
-            }
-            (tidehunter::distributed::tcp::FabricBackend::Verbs, FabricSecurity::Trusted) => {
-                "tidehunter_verbs_native"
-            }
-            (
-                tidehunter::distributed::tcp::FabricBackend::SoftwareTcp,
-                FabricSecurity::MutualTls,
-            ) => "tidehunter_software_tcp",
-            (tidehunter::distributed::tcp::FabricBackend::SoftwareTcp, FabricSecurity::Trusted) => {
-                "tidehunter_software_tcp_native"
-            }
-        },
     }
 }
 fn select_owner_transports(
@@ -322,28 +307,13 @@ fn select_owner_transports(
     let transports = match owner_transports {
         Some(transports) if transports.len() == owner_count => transports,
         Some(_) => return Err("owner_transports must contain one transport per owner".into()),
-        None => {
-            if matches!(
-                coordinator,
-                Transport::Ofi { fabric, .. } if fabric.source_address.is_some()
-            ) {
-                return Err(
-                    "owner_transports is required when coordinator transport binds a source address"
-                        .into(),
-                );
-            }
-            vec![coordinator.clone(); owner_count]
-        }
+        None => vec![coordinator.clone(); owner_count],
     };
     for (partition, transport) in transports.iter().enumerate() {
-        transport
-            .validate()
-            .map_err(|error| format!("owner transport {partition} unavailable: {error}"))?;
-        if !coordinator.same_protocol(transport) {
-            return Err(format!(
-                "owner transport {partition} must match coordinator provider/security"
-            )
-            .into());
+        if transport != coordinator {
+            return Err(
+                format!("owner transport {partition} must match coordinator security").into(),
+            );
         }
     }
     Ok(transports)
@@ -470,10 +440,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     if addresses.iter().collect::<HashSet<_>>().len() != addresses.len() {
         return Err("external case addresses must be unique".into());
     }
-    input
-        .transport
-        .validate()
-        .map_err(|error| format!("external case transport unavailable: {error}"))?;
     let owner_transports =
         select_owner_transports(&input.transport, input.owner_transports, addresses.len())?;
     let storage = LocalInventoryConfig {
@@ -985,7 +951,7 @@ async fn open_with_shape_and_index(
     if let Some(native) = index_override {
         remote_config = remote_config.with_native_index(&native);
     }
-    if !remote_config.tls.transport.same_protocol(&transport) {
+    if remote_config.tls.transport != transport {
         return Err(format!(
             "{} requires transport {}",
             backend_name(&transport),
@@ -1061,7 +1027,7 @@ async fn open_with_shape_and_index(
         "live_queue_geometry": remote_config.live_nvme.queue_geometry,
         "transport": transport.label(),
         "transport_security": transport.security_label(),
-        // Full serialized selector, so every transport knob (provider, domain, slots) is receipted.
+        // Full serialized selector, so the receipt holds the exact selection.
         "transport_config": serde_json::to_value(&transport)?,
         "owner_count": options.owners,
         "replication_factor": 1,
@@ -1206,36 +1172,6 @@ async fn open_with_shape_and_index(
     }
     if let Some(private) = isolated_registry.as_ref().filter(|_| metrics_enabled) {
         forward_engine_registry(registry, private);
-    }
-    #[cfg(feature = "fabric")]
-    {
-        effective_configuration["fabric_provider_evidence"] =
-            match db.fabric_provider_evidence() {
-                Some(rows) => serde_json::Value::Array(
-                    rows.into_iter()
-                        .map(|evidence| {
-                            serde_json::json!({
-                                "partition": evidence.partition,
-                                "scope": "owner-monitor connection; not all lanes",
-                                "provider": evidence.provider,
-                                "open_profile": evidence.open_profile.map(|open| serde_json::json!({
-                                    "requested_tx": (open.requested_tx != 0).then_some(open.requested_tx),
-                                    "requested_rx": (open.requested_rx != 0).then_some(open.requested_rx),
-                                    "selected_tx": open.selected_tx,
-                                    "selected_rx": open.selected_rx,
-                                    "mtu": (open.mtu != 0).then_some(open.mtu),
-                                    "provider_version": (open.provider_version != 0).then_some(open.provider_version),
-                                })),
-                                "hardware_qp_send_wqes": null,
-                                "hardware_qp_receive_wqes": null,
-                                "hardware_cq_capacity": null,
-                                "hardware_geometry_observation": "not exposed by OFI endpoint setup",
-                            })
-                        })
-                        .collect(),
-                ),
-                None => serde_json::Value::Null,
-            };
     }
     let database = db
         .remote_database_id()

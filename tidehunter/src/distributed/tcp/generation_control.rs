@@ -6,7 +6,6 @@
 //! install fails instead of mixing two ledgers. Trim is a cold lifecycle
 //! request: readiness first (`CheckTrimGeneration`), then the fenced deletion
 //! (`TrimGeneration`), both on the control owner under the lifecycle gate.
-//! TCP and OFI dispatch the same `Request`/`Response` variants.
 
 use super::*;
 

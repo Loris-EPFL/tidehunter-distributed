@@ -56,8 +56,7 @@ LIVE_CLIENT_FIELDS = _fields(_LIVE_CLIENT, "LiveClientConfigInput",
 OWNER_IDENTITY_FIELDS = _fields(_LIVE_CLIENT, "LiveInitiatorIdentity")
 HYBRID_INDEX_FIELDS = _fields(DISTRIBUTED + "/hybrid/config.rs", "HybridIndexConfig")
 # The transport is a hand-written enum parser, not a struct.
-TRANSPORT_FIELDS = frozenset({"kind", "fabric", "security", "source_address"})
-FABRIC_FIELDS = frozenset({"backend", "source_address"})
+TRANSPORT_FIELDS = frozenset({"kind"})
 
 # Owner storage-node launch YAML.
 LAUNCH_FIELDS = _fields(CLUSTER, "NodeLaunch")
@@ -97,7 +96,6 @@ def check_transport(name, value):
     if isinstance(value, str):
         return
     _require_keys(name, value, TRANSPORT_FIELDS)
-    _require_nested(name, value, "fabric", FABRIC_FIELDS)
 
 
 def check_batch_limits(name, value):

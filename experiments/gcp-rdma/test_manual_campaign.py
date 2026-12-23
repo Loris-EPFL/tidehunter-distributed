@@ -1882,6 +1882,9 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                    'manifest_sha256': 'c' * 64, 'sha256': 'd' * 64}
         spec = manual.REVIEWED_SPECS['nvmeof_path_core']
         operations = []
+        launchable = patch.object(manual.workflow_input.cloud_campaign, 'require_launchable')
+        launchable.start()
+        self.addCleanup(launchable.stop)
 
         async def execute(argv):
             operations.append(tuple(argv))

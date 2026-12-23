@@ -133,8 +133,7 @@ fn connect_session(
         session,
         connect_ns,
         tls_ns,
-        fabric_ns,
-    } = listener::open_client_session(endpoint, tls, client_config, deadline, progress.is_some())?;
+    } = listener::open_client_session(endpoint, tls, client_config, deadline)?;
     let shape = shape.clone();
     let mut client = Client {
         stream: session,
@@ -151,10 +150,7 @@ fn connect_session(
         connect_profile: ClientConnectProfile {
             connect_ns,
             tls_ns,
-            fabric_ns,
             status_ns: 0,
-            #[cfg(feature = "experimental-fabric")]
-            fabric_open: None,
         },
         polling: PollingPolicy::Adaptive,
         route,
@@ -206,16 +202,5 @@ fn connect_session(
     client.reactor.control_cap = None;
     client.connected_status = Some(status?);
     client.connect_profile.status_ns = elapsed_ns(began);
-    #[cfg(feature = "experimental-fabric")]
-    {
-        // Provider setup may defer bounded resources until its first CQ
-        // progress, inside status rather than endpoint creation.
-        client.connect_profile.fabric_open = client
-            .stream
-            .sock
-            .fabric
-            .as_ref()
-            .map(tidehunter_fabric::Endpoint::open_profile);
-    }
     Ok(client)
 }

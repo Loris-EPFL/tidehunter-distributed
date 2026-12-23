@@ -1812,7 +1812,7 @@ class ContainerMode:
 
     def environment(self):
         libs = self.config["fdb_library_dir"]
-        return {"LD_LIBRARY_PATH": libs + ":/opt/amazon/efa/lib",
+        return {"LD_LIBRARY_PATH": libs,
                 "FDB_CLIENT_LIB_DIR": libs, "FDB_CLIENT_LIB_PATH": libs}
 
     def exec_capture(self, argv, timeout, *, check=False):
@@ -1873,7 +1873,7 @@ class ContainerMode:
         launch = yaml.safe_load(launch_path.read_text())
         self.cloud.bind_owner_wal_prewrite(job, launch)
         launch_path.write_text(yaml.safe_dump(launch, sort_keys=False))
-        self.cloud.validate_launch(self.config, launch, case, index, planning_job=job)
+        self.cloud.validate_launch(self.config, launch, case, index)
         if self.record_launch is not None:
             # The owner creates these host objects in setup and links the
             # commissioning one only for the span of one publish. Record them
@@ -1952,8 +1952,7 @@ class ContainerMode:
             # The owner removes its nvmet objects on stop; record the host NQNs
             # its scoped subsystems allow while they still exist.
             self.record()
-        self.cloud.validate_launch(self.config, launch, case, index,
-                                   planning_job=self.planning_job(case))
+        self.cloud.validate_launch(self.config, launch, case, index)
         Path(launch["stop_file"]).touch(exist_ok=True)
         returned = process.wait(60)
         decision = self.stop_decision(returned)
@@ -2877,7 +2876,7 @@ def run_rehearsal(args, scope, spec, cells):
         os.environ[gcp_api.REHEARSAL_ENDPOINT] = f"http://127.0.0.1:{server.port}"
         binary = Path(args.binary).resolve(strict=True)
         libs = Path(args.libs).resolve(strict=True)
-        env = {"LD_LIBRARY_PATH": str(libs) + ":/opt/amazon/efa/lib",
+        env = {"LD_LIBRARY_PATH": str(libs),
                "FDB_CLIENT_LIB_DIR": str(libs), "FDB_CLIENT_LIB_PATH": str(libs)}
         image = docker("image", "inspect", "-f", "{{.Id}}", args.image).stdout.strip()
         interface_created = create_dummy_interface(scope)

@@ -1,5 +1,4 @@
-//! Real rustls framing with a deterministic partial transport writer. The native
-//! endpoint tests separately drive actual generated provider callbacks/CQEs.
+//! Real rustls framing with a deterministic partial transport writer.
 use super::super::tests::certificates;
 use super::replay_page::ReplayStages;
 use super::*;
@@ -252,7 +251,7 @@ fn output_budget_is_shared_across_the_two_turns_of_one_sweep() {
         pair.session.queue(id, &id, 1024).unwrap();
     }
     let submitted_before = pair.session.stats.frames_submitted;
-    pair.session.progress(None).unwrap();
+    pair.session.progress().unwrap();
     let submitted_after = pair.session.stats.frames_submitted;
     assert_eq!(
         submitted_after - submitted_before,
@@ -332,7 +331,6 @@ fn reused_server_authentication_rejects_expired_client_credentials() {
 #[derive(Default)]
 struct Wire {
     bytes: Vec<u8>,
-    accepted: u64,
     allowance: usize,
 }
 impl Write for Wire {
@@ -343,14 +341,14 @@ impl Write for Wire {
         let n = bytes.len().min(self.allowance);
         self.bytes.extend_from_slice(&bytes[..n]);
         self.allowance -= n;
-        self.accepted += 1;
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
-fn step(session: &mut Session, wire: &mut Wire, completed: u64) {
+/// One write turn into `wire`: at most the front frame.
+fn step(session: &mut Session, wire: &mut Wire) {
     session.write_plaintext(PROGRESS_BYTES).unwrap();
     if session.wants_tls_write() {
         match session.conn.as_mut().unwrap().write_tls(wire) {
@@ -359,12 +357,12 @@ fn step(session: &mut Session, wire: &mut Wire, completed: u64) {
             Err(error) => panic!("unexpected TLS write error: {error}"),
         }
     }
-    session.finish_output(wire.accepted, completed);
+    session.finish_output();
 }
-fn submit_frames(session: &mut Session, wire: &mut Wire, count: usize) {
+fn drain_frames(session: &mut Session, wire: &mut Wire) {
     for _ in 0..4096 {
-        step(session, wire, 0);
-        if session.submitted == count {
+        step(session, wire);
+        if session.output.is_empty() {
             return;
         }
     }
@@ -372,7 +370,7 @@ fn submit_frames(session: &mut Session, wire: &mut Wire, count: usize) {
 }
 
 #[test]
-fn later_tls_frame_submits_before_earlier_fence_and_preserves_stream_order() {
+fn later_frame_waits_for_blocked_ciphertext_and_preserves_stream_order() {
     let mut pair = pair();
     pair.session.configure_transport_stats(true, true);
     pair.session.queue(1, &vec![11u8; 8192], 16 * 1024).unwrap();
@@ -388,28 +386,22 @@ fn later_tls_frame_submits_before_earlier_fence_and_preserves_stream_order() {
         allowance: 17,
         ..Wire::default()
     };
-    step(&mut pair.session, &mut wire, 0);
+    step(&mut pair.session, &mut wire);
     assert!(pair.session.wants_tls_write());
-    assert_eq!(pair.session.submitted, 0);
+    assert!(pair.session.output_pending(1));
     assert_eq!(pair.session.output[1].offset, 0);
     assert_eq!(pair.session.output_bytes, retained);
     assert!(pair.session.transport_stats().frame_gate_stalls > 0);
     // The next sweep cannot advance the second frame while ciphertext is blocked.
-    step(&mut pair.session, &mut wire, 0);
+    step(&mut pair.session, &mut wire);
     assert_eq!(pair.session.output[1].offset, 0);
     wire.allowance = usize::MAX;
-    submit_frames(&mut pair.session, &mut wire, 2);
-    assert!(pair.session.output_pending(1) && pair.session.output_pending(2));
-    assert_eq!(pair.session.output_bytes, retained);
-    assert_eq!(pair.session.transport_stats().frames_retired, 0);
-    assert_eq!(pair.session.transport_stats().awaiting_retirement_frames, 2);
-    let timing = pair.session.transport_stats();
-    assert_eq!(timing.output_queue_samples, 2);
-    assert_eq!(timing.output_submit_samples, 2);
-    assert_eq!(timing.output_retire_samples, 0);
-    let first_fence = pair.session.output[0].fence.unwrap();
-    let second_fence = pair.session.output[1].fence.unwrap();
-    assert!(second_fence > first_fence);
+    drain_frames(&mut pair.session, &mut wire);
+    assert_eq!(pair.session.output_bytes, 0);
+    let stats = pair.session.transport_stats();
+    assert_eq!(stats.frames_submitted, 2);
+    assert_eq!(stats.output_queue_samples, 2);
+    assert_eq!(stats.output_submit_samples, 2);
 
     let mut ciphertext = Cursor::new(wire.bytes);
     let mut plaintext = Vec::new();
@@ -428,14 +420,6 @@ fn later_tls_frame_submits_before_earlier_fence_and_preserves_stream_order() {
             .unwrap();
     }
     assert_eq!(plaintext, expected);
-    pair.session.finish_output(second_fence, first_fence);
-    assert!(!pair.session.output_pending(1));
-    assert!(pair.session.output_pending(2));
-    assert_eq!(pair.session.transport_stats().output_retire_samples, 1);
-    pair.session.finish_output(second_fence, second_fence);
-    assert!(pair.session.output.is_empty());
-    assert_eq!(pair.session.output_bytes, 0);
-    assert_eq!(pair.session.transport_stats().output_retire_samples, 2);
 }
 
 /// One pending owner reply with the fields the output path reads. The read
@@ -459,7 +443,7 @@ fn pending_reply(charge: usize, response_queued: bool, deadline: Instant) -> Ser
 }
 
 #[test]
-fn stalled_fences_bound_output_and_keep_actual_reply_leases() {
+fn unsent_replies_bound_output_and_keep_their_reply_leases() {
     let mut pair = pair();
     let mut pending = HashMap::new();
     let mut retained = 0;
@@ -474,13 +458,9 @@ fn stalled_fences_bound_output_and_keep_actual_reply_leases() {
         pair.session.stats.retained_reply_credit_bytes += charge as u64;
     }
     let owned = pair.session.output_bytes;
-    let mut wire = Wire {
-        allowance: usize::MAX,
-        ..Wire::default()
-    };
-    submit_frames(&mut pair.session, &mut wire, SESSION_REQUESTS);
+    let mut wire = Wire::default();
     for _ in 0..64 {
-        step(&mut pair.session, &mut wire, 0);
+        step(&mut pair.session, &mut wire);
         retire_responses(
             &mut pair.session,
             &mut pending,
@@ -503,8 +483,8 @@ fn stalled_fences_bound_output_and_keep_actual_reply_leases() {
         pair.session.transport_stats().retained_reply_credit_bytes,
         retained as u64
     );
-    let first_fence = pair.session.output[0].fence.unwrap();
-    pair.session.finish_output(wire.accepted, first_fence);
+    wire.allowance = usize::MAX;
+    step(&mut pair.session, &mut wire);
     retire_responses(
         &mut pair.session,
         &mut pending,
@@ -514,7 +494,7 @@ fn stalled_fences_bound_output_and_keep_actual_reply_leases() {
     );
     assert_eq!(pending.len(), SESSION_REQUESTS - 1);
     assert_eq!(retained, (SESSION_REQUESTS - 1) * 4096);
-    pair.session.finish_output(wire.accepted, wire.accepted);
+    drain_frames(&mut pair.session, &mut wire);
     retire_responses(
         &mut pair.session,
         &mut pending,
@@ -531,50 +511,14 @@ fn stalled_fences_bound_output_and_keep_actual_reply_leases() {
 }
 
 #[test]
-fn abort_cancels_delivery_without_pretending_send_fences_completed() {
+fn abort_discards_unsent_output() {
     let mut pair = pair();
     pair.session.queue(1, &vec![42u8; 4096], 8192).unwrap();
-    let mut wire = Wire {
-        allowance: usize::MAX,
-        ..Wire::default()
-    };
-    submit_frames(&mut pair.session, &mut wire, 1);
-    assert_eq!(pair.session.stats.frames_retired, 0);
     pair.session.abort();
     assert!(pair.session.output.is_empty());
-    assert_eq!(pair.session.transport_stats().frames_retired, 0);
-    assert!(pair.session.progress(None).is_err());
+    assert_eq!(pair.session.transport_stats().frames_submitted, 0);
+    assert!(pair.session.progress().is_err());
     assert!(pair.session.queue(2, &0u8, 1024).is_err());
-}
-
-#[test]
-fn tcp_output_retires_at_ciphertext_acceptance_without_fabric_cq() {
-    let mut pair = pair();
-    pair.session.configure_transport_stats(true, true);
-    pair.session.queue(1, &vec![7u8; 4096], 8192).unwrap();
-    let mut wire = Wire {
-        allowance: usize::MAX,
-        ..Wire::default()
-    };
-    for _ in 0..4096 {
-        pair.session.write_plaintext(PROGRESS_BYTES).unwrap();
-        pair.session
-            .conn
-            .as_mut()
-            .unwrap()
-            .write_tls(&mut wire)
-            .unwrap();
-        // Ordinary socket writes transfer ownership immediately: fence zero.
-        pair.session.finish_output(0, 0);
-        if pair.session.output.is_empty() {
-            assert_eq!(pair.session.transport_stats().frames_retired, 1);
-            assert_eq!(pair.session.transport_stats().cq_polls, 0);
-            assert_eq!(pair.session.transport_stats().output_retire_samples, 1);
-            assert_eq!(pair.session.transport_stats().output_retire_ns, 0);
-            return;
-        }
-    }
-    panic!("TCP frame failed to retire");
 }
 
 #[test]
@@ -591,62 +535,6 @@ fn previous_wire_protocol_is_rejected_before_request_dispatch() {
     client.write_tls(&mut hello).unwrap();
     server.read_tls(&mut Cursor::new(hello)).unwrap();
     assert!(server.process_new_packets().is_err());
-}
-
-#[test]
-fn fabric_control_health_is_separate_and_detects_death_at_its_bound() {
-    let pair = pair();
-    let start = Instant::now();
-    let mut health = ControlPeerHealth { next_check: start };
-    assert!(
-        health
-            .check(&pair.session.sock.socket, start, false)
-            .unwrap()
-    );
-    pair._control_peer.shutdown(Shutdown::Both).unwrap();
-    for _ in 0..1024 {
-        assert!(
-            !health
-                .check(
-                    &pair.session.sock.socket,
-                    start + CONTROL_PEER_CHECK_INTERVAL / 2,
-                    false,
-                )
-                .unwrap()
-        );
-    }
-    let error = health
-        .check(
-            &pair.session.sock.socket,
-            start + CONTROL_PEER_CHECK_INTERVAL,
-            false,
-        )
-        .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-}
-
-#[test]
-fn fabric_control_health_rejects_unexpected_bytes_and_force_bypasses_gate() {
-    let mut pair = pair();
-    let start = Instant::now();
-    let mut health = ControlPeerHealth { next_check: start };
-    assert!(
-        health
-            .check(&pair.session.sock.socket, start, false)
-            .unwrap()
-    );
-    pair._control_peer
-        .write_all(b"invalid control traffic")
-        .unwrap();
-    assert!(
-        !health
-            .check(&pair.session.sock.socket, start, false)
-            .unwrap()
-    );
-    let error = health
-        .check(&pair.session.sock.socket, start, true)
-        .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]
@@ -799,60 +687,30 @@ fn idle_socket_wait_wakes_on_owner_shutdown_without_a_deadline() {
 }
 
 #[test]
-fn only_fabric_spins_and_each_empty_burst_is_bounded() {
-    let mut polling = ActivePoll::default();
-    for expected in 1..=64 {
+fn an_idle_sweep_yields_only_under_adaptive_polling() {
+    for progressed in [false, true] {
         assert_eq!(
-            polling.pause(PollingPolicy::Adaptive, true, false),
-            (false, true)
+            poll_pause(PollingPolicy::Busy, progressed),
+            (false, !progressed)
         );
-        assert_eq!(polling.spins, expected);
-    }
-    assert_eq!(
-        polling.pause(PollingPolicy::Adaptive, true, false),
-        (true, false)
-    );
-    assert_eq!(polling.spins, 0);
-    assert_eq!(
-        polling.pause(PollingPolicy::Adaptive, false, false),
-        (true, false)
-    );
-    assert_eq!(polling.spins, 0);
-    polling.pause(PollingPolicy::Adaptive, true, false);
-    polling.pause(PollingPolicy::Adaptive, true, true);
-    assert_eq!(polling.spins, 0);
-}
-
-#[test]
-fn busy_polling_never_requests_scheduler_yield_for_either_transport() {
-    let mut polling = ActivePoll::default();
-    for fabric in [false, true] {
-        for _ in 0..256 {
-            assert_eq!(
-                polling.pause(PollingPolicy::Busy, fabric, false),
-                (false, true)
-            );
-        }
         assert_eq!(
-            polling.pause(PollingPolicy::Busy, fabric, true),
-            (false, false)
+            poll_pause(PollingPolicy::Adaptive, progressed),
+            (!progressed, false)
         );
     }
 }
 
 #[test]
-fn ready_output_turn_does_not_poll_receive_or_cq() {
+fn ready_output_turn_does_not_poll_receive() {
     let mut pair = pair();
     pair.session.configure_transport_stats(true, true);
     pair.session.queue(1, &vec![7_u8; 32], 1024).unwrap();
     assert!(pair.session.progress_output().unwrap());
     let stats = pair.session.transport_stats();
-    assert_eq!(stats.frames_retired, 1);
+    assert_eq!(stats.frames_submitted, 1);
     assert_eq!(stats.output_queue_samples, 1);
     assert_eq!(stats.output_submit_samples, 1);
-    assert_eq!(stats.output_retire_samples, 1);
     assert_eq!(stats.tls_read.calls, 0);
-    assert_eq!(stats.cq_polls, 0);
     pair.session.abort();
     assert!(pair.session.progress_output().is_err());
 }
@@ -863,16 +721,16 @@ fn reset_drops_timing_not_live_output_ownership() {
     pair.session.configure_transport_stats(true, true);
     pair.session.queue(1, &vec![7_u8; 32], 1024).unwrap();
     let mut wire = Wire {
-        allowance: usize::MAX,
+        allowance: 17,
         ..Wire::default()
     };
-    submit_frames(&mut pair.session, &mut wire, 1);
-    assert_eq!(pair.session.transport_stats().output_submit_samples, 1);
+    step(&mut pair.session, &mut wire);
     pair.session.configure_transport_stats(true, true);
     assert!(pair.session.output_pending(1));
-    pair.session.finish_output(wire.accepted, wire.accepted);
-    assert_eq!(pair.session.transport_stats().frames_retired, 1);
-    assert_eq!(pair.session.transport_stats().output_retire_samples, 0);
+    wire.allowance = usize::MAX;
+    drain_frames(&mut pair.session, &mut wire);
+    assert_eq!(pair.session.transport_stats().frames_submitted, 1);
+    assert_eq!(pair.session.transport_stats().output_submit_samples, 0);
     pair.session.configure_transport_stats(false, false);
     pair.session.queue(2, &vec![8_u8; 32], 1024).unwrap();
     assert!(pair.session.progress_output().unwrap());
@@ -882,10 +740,9 @@ fn reset_drops_timing_not_live_output_ownership() {
 
 /// Ported from the owner-RPC read-completion test (removed route): a ready
 /// reply past its owner deadline closes the session without queueing, and a
-/// queued reply keeps its charge until transport retirement, not TLS
-/// acceptance.
+/// queued reply keeps its charge until the socket accepted it.
 #[test]
-fn ready_reply_deadline_and_retirement_follow_transport_fences() {
+fn ready_reply_keeps_its_charge_until_the_socket_accepted_it() {
     for expired in [false, true] {
         let mut pair = pair();
         let charge = 4096;
@@ -919,11 +776,6 @@ fn ready_reply_deadline_and_retirement_follow_transport_fences() {
         let frame = pair.session.output.front().unwrap().flatten()[4..].to_vec();
         let reply: Envelope<Response> = pair.session.decode(&frame, 4096).unwrap();
         assert!(matches!(reply.body, Response::Error(message) if message.message == "ready reply"));
-        let mut wire = Wire {
-            allowance: usize::MAX,
-            ..Wire::default()
-        };
-        submit_frames(&mut pair.session, &mut wire, 1);
         let mut retained = charge;
         retire_responses(
             &mut pair.session,
@@ -932,8 +784,12 @@ fn ready_reply_deadline_and_retirement_follow_transport_fences() {
             None,
             &mut ReplayStages::new(),
         );
-        assert_eq!(pending.len(), 1, "TLS acceptance is not CQ retirement");
-        pair.session.finish_output(wire.accepted, wire.accepted);
+        assert_eq!(pending.len(), 1, "a queued reply keeps its charge");
+        let mut wire = Wire {
+            allowance: usize::MAX,
+            ..Wire::default()
+        };
+        drain_frames(&mut pair.session, &mut wire);
         retire_responses(
             &mut pair.session,
             &mut pending,

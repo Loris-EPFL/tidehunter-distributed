@@ -2583,20 +2583,18 @@ impl super::Client {
     }
 
     fn wait_leased_adoption(&mut self) -> Result<(), super::TcpError> {
-        let mut polling = super::reactor::ActivePoll::default();
         // The existing control slot has a deadline; progress enforces it.
         while self.live_leased.pending.is_some() {
             self.progress_session()?;
             self.harvest_leased_adoption()?;
             if self.live_leased.pending.is_some() {
-                self.pause_session_poll(&mut polling)?;
+                self.pause_session_poll()?;
             }
         }
         Ok(())
     }
 
     fn wait_closing_extent(&mut self, require_next: bool) -> Result<(), super::TcpError> {
-        let mut polling = super::reactor::ActivePoll::default();
         while self.live_leased.closing.is_some()
             || (require_next && self.live_leased.next.is_none())
         {
@@ -2619,7 +2617,7 @@ impl super::Client {
             if self.live_leased.closing.is_some()
                 || (require_next && self.live_leased.next.is_none())
             {
-                self.pause_session_poll(&mut polling)?;
+                self.pause_session_poll()?;
             }
         }
         Ok(())

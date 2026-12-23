@@ -245,7 +245,6 @@ def source_snapshot(output):
     paths = local.command(["git", "ls-files", "-z"]).split("\0")
     framework = ["experiments/kv-comparison", "experiments/portable_transport.py",
                  "benchmarks/kv-research", "tidehunter/src", "tidehunter/examples",
-                 "tidehunter-fabric/src", "tidehunter-fabric/tests",
                  ".github/workflows/kv-comparison.yaml", ":(glob).github/scripts/kv-comparison*",
                  "docs/distributed/KV_COMPARISON_PROTOCOL.md"]
     paths += local.command(["git", "ls-files", "--others", "--exclude-standard", "-z", "--", *framework]).split("\0")

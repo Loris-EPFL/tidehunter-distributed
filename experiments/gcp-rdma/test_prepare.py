@@ -36,7 +36,7 @@ class CheckoutAdmissionTest(unittest.TestCase):
             spec.write_text('{}')
             with patch.object(prepare, 'checkout'), patch.object(prepare.cloud_package, 'inventory', return_value={}):
                 with self.assertRaisesRegex(ValueError, 'exact reviewed manual spec'):
-                    prepare.prepare(prepare.ROOT, Path(directory) / 'out', 'a' * 40, None, 1800,
+                    prepare.prepare(prepare.ROOT, Path(directory) / 'out', 'a' * 40, 1800,
                                     spec, manual_allow_dirty=True)
 
     def test_revision_must_be_full_commit(self):
@@ -47,7 +47,7 @@ class CheckoutAdmissionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             tool = Path(directory) / 'sui-tool'
             argv = ['prepare.py', '--output', str(Path(directory) / 'out'),
-                    '--revision', 'a' * 40, '--fabric-prefix', directory,
+                    '--revision', 'a' * 40,
                     '--sui-tool', str(tool)]
             with patch.object(sys, 'argv', argv), \
                  patch.object(prepare, 'prepare', return_value={}) as run, \
@@ -83,9 +83,9 @@ class CheckoutAdmissionTest(unittest.TestCase):
                  patch.object(prepare.cloud_package, 'snapshot', return_value={'sha256': {}}), \
                  patch.object(prepare, 'container_build', side_effect=RuntimeError('captured')) as build:
                 with self.assertRaisesRegex(ValueError, 'requires --build-container'):
-                    prepare.prepare(prepare.ROOT, Path(directory) / 'host', 'a' * 40, None, 1800, spec)
+                    prepare.prepare(prepare.ROOT, Path(directory) / 'host', 'a' * 40, 1800, spec)
                 with self.assertRaisesRegex(RuntimeError, 'captured'):
-                    prepare.prepare(prepare.ROOT, Path(directory) / 'out', 'a' * 40, None, 1800,
+                    prepare.prepare(prepare.ROOT, Path(directory) / 'out', 'a' * 40, 1800,
                                     spec, build_container='builder')
                 self.assertEqual(build.call_args.kwargs, {'focused': True, 'admission_options': True})
 

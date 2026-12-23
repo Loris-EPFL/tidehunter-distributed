@@ -202,7 +202,7 @@ def wants_paper_client(spec, paper_client=None):
     return cloud_campaign.requires_paper_client(spec.get('selection'))
 
 
-def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, build_container=None,
+def prepare(engine, output, revision, deadline_seconds, spec_path=None, build_container=None,
             manual_allow_dirty=False, nvmet_fix_prefix=None, paper_client=None, sui_tool=None,
             sui_tool_native=None, desktop_limits=False):
     engine = Path(engine).resolve(strict=True)
@@ -250,12 +250,6 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
     output = Path(output).absolute()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     deadline = time.monotonic() + deadline_seconds
-    if build_container:
-        if fabric is not None:
-            raise ValueError('--fabric-prefix cannot be combined with --build-container')
-        fabric = output / 'fabric'
-    else:
-        fabric = Path(fabric).resolve(strict=True)
     valkey_source = None
     spec = None
     if spec_path is not None:
@@ -289,13 +283,12 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
         container_build(engine, output, build_container, remaining, deadline, valkey_source is not None,
                         **profile_args, **build_args, **limits)
     else:
-        cloud_package.build(snapshot, build, fdb, fabric, timeout=remaining, valkey_source=valkey_source,
+        cloud_package.build(snapshot, build, fdb, timeout=remaining, valkey_source=valkey_source,
                             **profile_args, **build_args)
     if build_container:
         built = json.loads((build / 'build.json').read_text())
         admit_rocky9_abi(cloud_package.abi_requirements(
-            ([built['binary'], built['fabric_build']] if focused else
-             [built['binary'], built['fdb']['elf'], built['fabric_build']]) +
+            ([built['binary']] if focused else [built['binary'], built['fdb']['elf']]) +
             ([built['valkey_rdma']['server_elf'], built['valkey_rdma']['cli_elf'],
               built['valkey_rdma']['benchmark_elf']] if valkey_source else []) +
             ([built['admission_options']['binary']] if admission_options else []) +
@@ -320,11 +313,9 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
     if focused:
         for key in ('FDB_CLIENT_LIB_DIR', 'FDB_CLIENT_LIB_PATH', 'LIBRARY_PATH'):
             env.pop(key, None)
-        env.update({'LD_LIBRARY_PATH': str(fabric / 'lib'), 'FI_PROVIDER': 'tcp;ofi_rxm'})
     else:
-        shutil.copy2((fabric / 'lib/libfabric.so.1').resolve(strict=True), fdb / 'lib/libfabric.so.1')
         env.update({'FDB_CLIENT_LIB_DIR': str(fdb / 'lib'), 'FDB_CLIENT_LIB_PATH': str(fdb / 'lib'),
-                    'LD_LIBRARY_PATH': f'{fdb}/lib:{fabric}/lib', 'FI_PROVIDER': 'tcp;ofi_rxm'})
+                    'LD_LIBRARY_PATH': str(fdb / 'lib')})
     raw = output / 'qualification-raw'
     qualification_command = [sys.executable, engine / 'experiments/kv-comparison/campaign.py', '--manifest',
                              engine / 'experiments/kv-comparison/ci.json', '--binary', package / 'runtime/bin/kv-research',
@@ -407,8 +398,7 @@ def main():
     parser.add_argument('--engine', type=Path, default=ROOT)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--revision', required=True)
-    parser.add_argument('--fabric-prefix', type=Path)
-    parser.add_argument('--build-container', help='local Rocky 9 build image; builds fabric and Valkey inside it')
+    parser.add_argument('--build-container', help='local Rocky 9 build image; builds the package and Valkey inside it')
     parser.add_argument('--desktop-limits', action='store_true',
                         help='required for a container build on the shared desktop (20 MB/s, 300 IOPS); '
                              'start the command through ~/th/run-slot.sh')
@@ -439,9 +429,7 @@ def main():
     if args.admit_transfer:
         result = admit_transfer(args.output, args.revision)
     else:
-        if bool(args.fabric_prefix) == bool(args.build_container):
-            parser.error('KV preparation requires exactly one of --fabric-prefix and --build-container')
-        result = prepare(args.engine, args.output, args.revision, args.fabric_prefix, args.deadline, args.spec,
+        result = prepare(args.engine, args.output, args.revision, args.deadline, args.spec,
                          args.build_container, manual_allow_dirty=args.manual_allow_dirty,
                          nvmet_fix_prefix=args.nvmet_fix_prefix, sui_tool=args.sui_tool,
                          sui_tool_native=args.sui_tool_native, desktop_limits=args.desktop_limits)

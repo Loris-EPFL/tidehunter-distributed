@@ -24,7 +24,7 @@ class FocusedPackageTest(unittest.TestCase):
 
     def test_focused_valkey_cli_propagates_profile(self):
         argv = ['cloud_package.py', 'build', '--snapshot', 'snapshot', '--output', 'build',
-                '--fabric-prefix', 'fabric', '--valkey-source', 'valkey', '--focused-valkey']
+                '--valkey-source', 'valkey', '--focused-valkey']
         with patch('sys.argv', argv), patch.object(package, 'build', return_value={}) as build, \
                 patch('builtins.print'):
             package.main()
@@ -51,14 +51,13 @@ class FocusedPackageTest(unittest.TestCase):
             root = Path(directory)
             (root / 'kv-research').write_bytes(b'binary')
             (root / 'build.log').write_bytes(b'build')
-            binary = {'identity': package.identity(root / 'kv-research'), 'needed': ['libfabric.so.1']}
+            binary = {'identity': package.identity(root / 'kv-research'), 'needed': ['libibverbs.so.1']}
             source = {'snapshot_sha256': 'a' * 64, 'tree_sha256': 'b' * 64}
             valkey = {'source_commit': package.VALKEY_COMMIT}
             receipt = {'schema_version': 1, 'source_sha256': source['snapshot_sha256'],
                        'source_tree_sha256': source['tree_sha256'],
                        'features': package.FOCUSED_VALKEY_FEATURES, 'valkey_rdma': valkey,
                        'target': package.TARGET, 'cpu': package.TARGET_CPU, 'codegen': dict(package.CODEGEN),
-                       'runtime_efa': package.EFA,
                        'binary': binary, 'fdb': None, 'build_log': package.identity(root / 'build.log'),
                        'build_profile': 'focused_valkey',
                        'build_command': ['cargo', '--no-default-features', '--features',
@@ -81,12 +80,12 @@ class FocusedPackageTest(unittest.TestCase):
             root = Path(directory)
             (root / 'kv-research').write_bytes(b'binary')
             (root / 'build.log').write_bytes(b'build')
-            binary = {'identity': package.identity(root / 'kv-research'), 'needed': ['libfabric.so.1']}
+            binary = {'identity': package.identity(root / 'kv-research'), 'needed': ['libibverbs.so.1']}
             source = {'snapshot_sha256': 'a' * 64, 'tree_sha256': 'b' * 64}
             receipt = {'schema_version': 1, 'source_sha256': source['snapshot_sha256'],
                        'source_tree_sha256': source['tree_sha256'], 'features': package.FOCUSED_FEATURES,
                        'valkey_rdma': None, 'target': package.TARGET, 'cpu': package.TARGET_CPU,
-                       'codegen': dict(package.CODEGEN), 'runtime_efa': package.EFA,
+                       'codegen': dict(package.CODEGEN),
                        'binary': binary, 'fdb': None, 'build_log': package.identity(root / 'build.log'),
                        'build_profile': 'focused',
                        'build_command': ['cargo', '--no-default-features', '--features', ','.join(package.FOCUSED_FEATURES)]}
@@ -111,7 +110,7 @@ class FocusedPackageTest(unittest.TestCase):
             binary.chmod(0o755)
             families = {name: [] for name in ('GLIBC', 'GLIBCXX', 'CXXABI', 'OPENSSL')}
             def elf(path, *args, **kwargs):
-                return {'identity': package.identity(path), 'needed': ['libfabric.so.1'],
+                return {'identity': package.identity(path), 'needed': ['libibverbs.so.1'],
                         'version_requirements': families, 'version_definitions': families,
                         'soname': None, 'rpaths': []}
             source = {'snapshot_sha256': 'a' * 64, 'tree_sha256': 'b' * 64,
@@ -119,7 +118,7 @@ class FocusedPackageTest(unittest.TestCase):
                       'sha256': dict.fromkeys(package.FOCUSED_SOURCE_CLOSURE, 'd' * 64)}
             build = {'schema_version': 1, 'source_sha256': source['snapshot_sha256'],
                      'source_tree_sha256': source['tree_sha256'], 'features': package.FOCUSED_FEATURES,
-                     'target': package.TARGET, 'cpu': package.TARGET_CPU, 'runtime_efa': package.EFA,
+                     'target': package.TARGET, 'cpu': package.TARGET_CPU,
                      'codegen': dict(package.CODEGEN),
                      'binary': elf(binary), 'fdb': None, 'valkey_rdma': None,
                      'build_profile': 'focused',
@@ -131,15 +130,14 @@ class FocusedPackageTest(unittest.TestCase):
                         'source_tree_sha256': source['tree_sha256'], 'binary_sha256': package.identity(binary)['sha256'],
                         'binary_blake2b512': package.identity(binary)['blake2b512'],
                         'features': package.FOCUSED_FEATURES, 'build_profile': 'focused',
-                        'codegen': dict(package.CODEGEN), 'runtime_efa': package.EFA,
+                        'codegen': dict(package.CODEGEN),
                         'paths': {'repository_root': 'source', 'binary': 'runtime/bin/kv-research',
                                   'fdb_library_dir': 'runtime/lib'}, 'files': files}
             (root / 'manifest.json').write_text(json.dumps(manifest))
-            linkage = {'resolved': {'/usr/lib/libfabric.so.1': {}}, 'ldd': 'libfabric.so.1'}
+            linkage = {'resolved': {'/usr/lib/libibverbs.so.1': {}}, 'ldd': 'libibverbs.so.1'}
             with patch.object(package, 'admit_source', return_value=source), \
                     patch.object(package, 'elf_identity', side_effect=elf), \
                     patch.object(package, 'linked_libraries', return_value=linkage), \
-                    patch.object(package, 'command', return_value='fi_info 2.6.0'), \
                     patch.object(package, 'fdb_client_version', side_effect=AssertionError('FDB probe')):
                 proof = package.verify_directory(root, runtime=True, provider='gcp')
                 self.assertEqual(proof['build_profile'], 'focused')
@@ -151,7 +149,7 @@ class FocusedPackageTest(unittest.TestCase):
                     package.verify_directory(root)
                 (root / 'manifest.json').write_text(json.dumps(manifest))
                 def fdb_elf(path, *args, **kwargs):
-                    return {**elf(path), 'needed': ['libfabric.so.1', 'libfdb_c.so']}
+                    return {**elf(path), 'needed': ['libibverbs.so.1', 'libfdb_c.so']}
                 with patch.object(package, 'elf_identity', side_effect=fdb_elf):
                     with self.assertRaisesRegex(ValueError, 'ELF dependencies'):
                         package.verify_directory(root)

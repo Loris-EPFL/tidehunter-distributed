@@ -18,8 +18,8 @@ index and writes the owner WAL files directly over NVMe-oF. Paths are under
   `tcp/host/identity.rs`).
 - Owners export their WAL files as file-backed NVMe-oF namespaces with
   buffered I/O (`nvmeof/live_target.rs`).
-- Control requests run over TCP with mTLS, trusted TCP, or OFI (verbs or
-  software TCP) (`tcp.rs` `Transport`).
+- Control requests run over TCP with mTLS or trusted TCP (`tcp.rs`
+  `Transport`).
 - The owner WAL is the only history. There is no separate receipt log
   (`storage/history.rs`).
 
@@ -372,5 +372,4 @@ Gauges: `retained_streams`, `retained_stream_pressure`,
 - Owners: `storage.rs`, `storage/`, `tcp/`, `nvmeof/`.
 - Shared: `codec.rs`, `frame.rs`, `group.rs`, `types.rs`,
   `native_publication.rs`, `durability/`.
-- Read and admission cores: `tidehunter-sync-core/src/`; fabric control:
-  `tidehunter-fabric/`.
+- Read and admission cores: `tidehunter-sync-core/src/`.

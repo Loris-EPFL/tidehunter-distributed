@@ -23,19 +23,13 @@ pub struct LiveInlineExportStats {
     pub resolve: u64,
 }
 
-/// Primary setup spans exclude shared TLS parsing; fabric_open is nested.
+/// Primary setup spans exclude shared TLS parsing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ClientConnectProfile {
     pub connect_ns: u64,
     pub tls_ns: u64,
-    /// None for TCP; Some measures fabric bootstrap, including native mode setup.
-    pub fabric_ns: Option<u64>,
-    /// Fresh status RPC; reuse also includes certificate/control revalidation
-    /// and retirement of already-owned transport fences.
+    /// Fresh status RPC; reuse also includes certificate/control revalidation.
     pub status_ns: u64,
-    /// Fine-grained local endpoint creation spans; None for TCP/reused lanes.
-    #[cfg(feature = "experimental-fabric")]
-    pub fabric_open: Option<tidehunter_fabric::OpenProfile>,
 }
 
 /// Transport config and optional TLS identity built from one credential snapshot.

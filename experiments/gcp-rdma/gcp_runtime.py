@@ -1,6 +1,5 @@
 """GCP runtime identities and immutable, source-bound guest mailbox."""
 import asyncio
-import copy
 import base64
 import hashlib
 import ipaddress
@@ -799,25 +798,6 @@ def monitoring_access(config, proofs=()):
             'hosts': [{'name': h['name'], 'address': h['internal_ip']} for h in config['platform']['runtime']['fleet']]}
 
 
-def prepare_transport(config, preparation):
-    """Bind generic verbs to each admitted host, not its management NIC."""
-    result = copy.deepcopy(preparation)
-    transport = result['transport']
-    if transport.get('fabric', {}).get('backend') == 'verbs':
-        fleet = config['fleet']
-        transport['fabric']['source_address'] = fleet['coordinator']['rdma_address']
-        result['owner_transports'] = []
-        selected_hosts = fleet['nodes']
-        if 'addresses' in result:
-            hosts = {host['address']: host for host in fleet['nodes']}
-            selected_hosts = [hosts[endpoint.rsplit(':', 1)[0]] for endpoint in result['addresses']]
-        for host in selected_hosts:
-            owner = copy.deepcopy(transport)
-            owner['fabric']['source_address'] = host['rdma_address']
-            result['owner_transports'].append(owner)
-    return result
-
-
 # The PCI sysfs ABI names each entry `<irq>` under msi_irqs and keeps the MSI
 # type (`msi`/`msix`) as the content, so the file name is the IRQ number.
 # irdma action names differ by kernel generation: bare `CEQ`/`AEQCEQ` (5.15),
@@ -976,8 +956,7 @@ def admit_fabrics(config, index, clients, root):
     nvme_live = (live_mode(config['spec'])
                  and (nvme_requested or nvme_tcp_requested))
     valkey_requested = 'valkey_rdma' in backends
-    requested = nvme_requested or valkey_requested or bool(
-        backends & {'tidehunter_verbs', 'tidehunter_verbs_native'})
+    requested = nvme_requested or valkey_requested
     irq_affinity = config['spec'].get('irq_affinity', False)
     if not isinstance(irq_affinity, bool):
         raise RuntimeSafetyError('irq_affinity must be a boolean')
@@ -1060,6 +1039,24 @@ def bootstrap_controller(controller):
         controller.root / 'observability/access.json', monitoring_access(controller.config, proofs)), retain_receipt=False)
 
 
+def rdma_device_limits(raw):
+    """`max_mr` and `max_qp` of each device in `ibv_devinfo -v` output.
+
+    The engine reads the same fields and an RDMA owner does not start without them.
+    """
+    devices, name = {}, None
+    for line in raw.splitlines():
+        key, _, value = line.strip().partition(':')
+        if key == 'hca_id':
+            name = value.strip()
+            devices[name] = {}
+        elif name is not None and key in ('max_mr', 'max_qp'):
+            devices[name][key] = int(value.strip(), 0)
+    if not devices or any(len(limits) != 2 for limits in devices.values()):
+        raise RuntimeSafetyError('ibv_devinfo -v lacks max_mr or max_qp for an RDMA device')
+    return devices
+
+
 def admit_guest_unit(config, index):
     """Exercise the actual benchmark transient-unit constructor before any case."""
     import cloud_controller
@@ -1068,11 +1065,18 @@ def admit_guest_unit(config, index):
     role = 'client' if index == -1 else 'storage-' + str(index)
     case = 'startup-runtime-admission'
     name = cloud_controller.unit_name(config, case, role)
+    # An RDMA owner does not start without its card's limits, which it reads with
+    # `ibv_devinfo -v` on the unit's PATH: run exactly that in the same unit.
+    rdma = 'tidehunter_nvme_rdma' in config['spec']['backends']
+    probe = ("(lambda p: [p.returncode,p.stdout,p.stderr[-500:]])(subprocess.run("
+             "['ibv_devinfo','-v'],capture_output=True,text=True,timeout=10))"
+             " if shutil.which('ibv_devinfo') else None") if rdma else "None"
     script = (
-        "import json,resource,sys,yaml; "
+        "import json,resource,shutil,subprocess,sys,yaml; "
         "print(json.dumps({'executable':sys.executable,'yaml':yaml.__version__,"
         "'yaml_check':yaml.safe_load('x: 1'),"
-        "'nofile':list(resource.getrlimit(resource.RLIMIT_NOFILE))}))"
+        "'nofile':list(resource.getrlimit(resource.RLIMIT_NOFILE)),"
+        "'ibv_devinfo':" + probe + "}))"
     )
     fleet = config['fleet']
     argv = cloud_controller.systemd_argv(
@@ -1097,12 +1101,19 @@ def admit_guest_unit(config, index):
             if (status.get('ExecMainStatus') != '0' or status.get('LimitNOFILE') != '524288'
                     or status.get('LimitNOFILESoft') != '524288'):
                 raise RuntimeSafetyError('transient unit exit or NOFILE properties do not match admission')
-            if not proof_path.is_file() or proof_path.is_symlink() or proof_path.stat().st_size > 16384:
+            if not proof_path.is_file() or proof_path.is_symlink() or proof_path.stat().st_size > 1 << 20:
                 raise RuntimeSafetyError('transient unit runtime proof is missing or invalid')
             proof = json.loads(proof_path.read_text())
             if (proof.get('executable') != GUEST_PYTHON or proof.get('yaml') != '6.0.2'
                     or proof.get('yaml_check') != {'x': 1} or proof.get('nofile') != [524288, 524288]):
                 raise RuntimeSafetyError('transient unit guest Python or effective NOFILE admission failed')
+            devinfo = proof.pop('ibv_devinfo', None)
+            if rdma:
+                if devinfo is None:
+                    raise RuntimeSafetyError(f'{role}: ibv_devinfo is not on the owner service PATH')
+                if devinfo[0] != 0:
+                    raise RuntimeSafetyError(f'{role}: ibv_devinfo -v failed: {devinfo[2].strip()}')
+                proof['rdma_limits'] = rdma_device_limits(devinfo[1])
             return {'process': proof, 'unit': status}
         finally:
             subprocess.run(['systemctl', 'stop', name], check=True, capture_output=True, timeout=10)

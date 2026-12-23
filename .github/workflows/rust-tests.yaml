@@ -374,10 +374,9 @@ jobs:
     runs-on: ubuntu-24.04
     # Each profile carries its own cap. The leased profiles split their test
     # suites into name shards: the distributed profile into four (the longest
-    # measured 38 minutes against 72 for the whole profile), the fabric profile,
-    # which runs only what its features add and the transport tests, into two.
-    # The old 120-minute wall killed both jobs with every test passing (runs
-    # 45472973711 and 45478909841, attempt 1).
+    # measured 38 minutes against 72 for the whole profile). The old 120-minute
+    # wall killed leased jobs with every test passing (runs 45472973711 and
+    # 45478909841, attempt 1).
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
@@ -426,24 +425,6 @@ jobs:
             shard: 3
             shards: 4
             timeout: 75
-          - profile: fabric
-            name: Leased OFI Tests shard 0
-            setup: fabric
-            shard: 0
-            shards: 2
-            timeout: 75
-          - profile: fabric
-            name: Leased OFI Tests shard 1
-            setup: fabric
-            shard: 1
-            shards: 2
-            timeout: 75
-          - profile: software-fabric
-            name: Software OFI Tests
-            setup: fabric
-            shard: 0
-            shards: 1
-            timeout: 20
           - profile: harness
             name: Harness Tests
             shard: 0
@@ -466,10 +447,6 @@ jobs:
           toolchain: "1.90"
           components: rustfmt, clippy
 
-      - name: Select isolated software provider prefix
-        if: matrix.setup == 'fabric'
-        run: echo "TIDEHUNTER_LIBFABRIC_PREFIX=$RUNNER_TEMP/tidehunter-libfabric-2.6.0" >> "$GITHUB_ENV"
-
       - name: Cache Cargo dependencies
         if: matrix.profile != 'harness'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -487,13 +464,6 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-rust-1.90-${{ matrix.profile }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('**/*.rs', '**/Cargo.toml', 'rust-toolchain.toml', '.cargo/**', '.github/scripts/**') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-rust-1.90-${{ matrix.profile }}-${{ hashFiles('Cargo.lock') }}-
-
-      - name: Cache pinned software libfabric
-        if: matrix.setup == 'fabric'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.TIDEHUNTER_LIBFABRIC_PREFIX }}
-          key: ${{ runner.os }}-${{ runner.arch }}-libfabric-2.6.0-${{ hashFiles('.github/scripts/setup.sh') }}
 
       - name: Prepare selected profile
         if: matrix.profile != 'harness'
@@ -601,7 +571,7 @@ jobs:
           retention-days: 7
 
       - name: Report hardware-only exclusions
-        if: always() && matrix.shard == 0 && (matrix.profile == 'distributed' || matrix.profile == 'fabric')
+        if: always() && matrix.shard == 0 && matrix.profile == 'distributed'
         run: |
           echo "::notice::Kernel NVMe-oF/RDMA campaigns are excluded: they need an owned nvmet target, initiator modules and RDMA hardware."
           echo "Local-file LiveIo and write_model exercise leased I/O; no kernel target is needed." >> "$GITHUB_STEP_SUMMARY"

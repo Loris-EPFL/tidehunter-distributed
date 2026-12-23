@@ -128,17 +128,20 @@ def record_kernel_admission(prepared, live_transport):
                   .get('loaded_nvmet') or {})
         if loaded.get('srcversion') != gcp_manual_compute.NVMET_SRCVERSION:
             raise ValueError(f'{name}: the worker recorded no pinned nvmet srcversion')
+        initiator = {
+            'live_transport': live_transport,
+            'device': gcp_manual_compute.INITIATOR_DEVICE,
+            'char_device': True,
+            'modules': {module: {'srcversion': 'rehearsal-record',
+                                 'vermagic': gcp_manual_compute.KERNEL_RELEASE}
+                        for module in modules}}
+        if live_transport == 'rdma':
+            initiator['rdma_limits'] = {'rehearsal-record': {'max_mr': 16383, 'max_qp': 2044}}
         hosts[name] = {
             'kernel': gcp_manual_compute.KERNEL_RELEASE,
             'nvmet_srcversion': loaded['srcversion'],
             'nvmet_build_id': loaded['build_id'],
-            'initiator': {
-                'live_transport': live_transport,
-                'device': gcp_manual_compute.INITIATOR_DEVICE,
-                'char_device': True,
-                'modules': {module: {'srcversion': 'rehearsal-record',
-                                     'vermagic': gcp_manual_compute.KERNEL_RELEASE}
-                            for module in modules}}}
+            'initiator': initiator}
     return {'kernel_release': gcp_manual_compute.KERNEL_RELEASE,
             'nvmet_srcversion': gcp_manual_compute.NVMET_SRCVERSION,
             'nvmet_build_id': gcp_manual_compute.NVMET_BUILD_ID,

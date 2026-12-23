@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-tidehunter-fabric = { path = "../tidehunter-fabric" }
 tidehunter-sync-core = { path = "../tidehunter-sync-core" }
 arc-swap = { version = "1.6.0", features = ["weak"] }
 memmap2 = "0.7.0"
@@ -53,7 +52,6 @@ serde_json = "1.0.140"
 tokio = { version = "1.36.0", features = ["rt-multi-thread", "sync", "time"] }
 
 [features]
-experimental-fabric = ["experimental-distributed", "tidehunter-fabric/native"]
 # Always includes the leased live NVMe-oF route. It runs on Linux only: remote
 # and owner opens on other targets fail with a named error.
 experimental-distributed = ["dep:blake2b_simd", "dep:rustls", "dep:io-uring", "dep:serde_json"]

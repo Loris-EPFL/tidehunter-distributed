@@ -1163,6 +1163,10 @@ class OwnerCountTests(unittest.TestCase):
         config = config_fixture()
         config["fleet"]["nodes"] = config["fleet"]["nodes"][:1]
         config["spec"].update(mode="focused", selection="nvmeof_path_core")
+        # The dispatch checks under test; the selection itself no longer launches.
+        launchable = patch.object(controller.cloud_campaign, "require_launchable")
+        launchable.start()
+        self.addCleanup(launchable.stop)
         runtime = controller.Controller(config, clients_fixture(config))
         runtime.run_floor_case = Mock()
         runtime.run_fio_case = Mock()
@@ -1763,6 +1767,10 @@ class OwnerCountTests(unittest.TestCase):
         self.assertEqual(sorted(call.args[0] for call in runtime.request.call_args_list), [-1, 0])
 
     def test_compact_accepts_native_and_leased_cases_without_extra_hosts(self):
+        # The compact dispatch under test; the selection itself no longer launches.
+        launchable = patch.object(controller.cloud_campaign, "require_launchable")
+        launchable.start()
+        self.addCleanup(launchable.stop)
         config = config_fixture()
         config["fleet"]["nodes"] = config["fleet"]["nodes"][:1]
         config["spec"].update(mode="focused", selection="nvmeof_path_core")
@@ -2430,12 +2438,11 @@ class ConfigTests(unittest.TestCase):
         argv = controller.systemd_argv(config, "0000-test", "storage-0", 4, 8192, 60, [config["binary"], "launch.yaml"])
         for expected in ("--property=CPUQuota=400%", "--property=MemoryMax=8192M", "--property=MemorySwapMax=0",
                          "--property=LimitMEMLOCK=infinity", "--property=RuntimeMaxSec=60",
-                         "--setenv=LD_LIBRARY_PATH=" + config["fdb_library_dir"] + ":/opt/amazon/efa/lib",
+                         "--setenv=LD_LIBRARY_PATH=" + config["fdb_library_dir"],
                          "--property=IOAccounting=yes",
                          "--property=RemainAfterExit=yes", "--property=CPUAccounting=yes", "--property=MemoryAccounting=yes"):
             self.assertIn(expected, argv)
         self.assertNotIn("--scope", argv)  # The service manager, not SSM, is the long-lived parent.
-        self.assertFalse(any("FI_EFA_USE_DEVICE_RDMA" in item for item in argv))
         argv = controller.systemd_argv(config, "0000-test", "storage-0", 4, 8192, 60, ["node"],
                                       setenv={"TIDEHUNTER_HISTORY_DIAGNOSTICS": "1"})
         self.assertIn("--setenv=TIDEHUNTER_HISTORY_DIAGNOSTICS=1", argv)
@@ -3380,16 +3387,10 @@ class CapsuleAndExportTests(unittest.TestCase):
             mutation(broken)
             with self.assertRaises(controller.SafetyError):
                 controller.validate_launch(config, broken, case, 0)
-        trusted = copy.deepcopy(launch)
-        trusted["tls"].update(
-            transport=controller.cloud_campaign.CONTROL_TRANSPORTS[controller.cloud_campaign.OFI_CONTROL],
-            ca="", cert="", key="")
-        controller.validate_launch(config, trusted, case, 0)
-        for field in ("ca", "cert", "key"):
-            broken = copy.deepcopy(trusted)
-            broken["tls"][field] = str(root / "tls/ca.der")
-            with self.subTest(field=field), self.assertRaises(controller.SafetyError):
-                controller.validate_launch(config, broken, case, 0)
+        broken = copy.deepcopy(launch)
+        broken["tls"].update(transport={"kind": "tcp-trusted"}, ca="", cert="", key="")
+        with self.assertRaisesRegex(controller.SafetyError, "planned leased owner control protocol"):
+            controller.validate_launch(config, broken, case, 0)
 
     def test_live_launch_rejects_changed_target_identity_and_state(self):
         config = config_fixture()

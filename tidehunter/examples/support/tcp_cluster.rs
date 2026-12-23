@@ -54,15 +54,11 @@ pub fn prepare_external_case(
             io::Error::other("invalid external case root/endpoints/owner transports").into(),
         );
     }
-    transport.validate()?;
-    for owner_transport in owner_transports {
-        owner_transport.validate()?;
-        if !transport.same_protocol(owner_transport) {
-            return Err(io::Error::other(
-                "owner transport provider/security differs from coordinator transport",
-            )
-            .into());
-        }
+    if owner_transports.iter().any(|owner| *owner != transport) {
+        return Err(io::Error::other(
+            "owner transport security differs from coordinator transport",
+        )
+        .into());
     }
     fs::create_dir(directory)?;
     #[cfg(unix)]
@@ -512,7 +508,6 @@ pub fn maybe_run_storage_node() -> Result<bool> {
             database
                 .validate()
                 .map_err(|e| io::Error::other(format!("{namespace}: {e}")))?;
-            database.tls.transport.validate()?;
         }
         let mut count = 0;
         for file in args.take(81) {
@@ -526,7 +521,6 @@ pub fn maybe_run_storage_node() -> Result<bool> {
                 .validate()
                 .map_err(|e| io::Error::other(format!("{file}: {e}")))?;
             launch.limits.validate()?;
-            launch.tls.transport.validate()?;
         }
         if count == 0 {
             return Err(io::Error::other("missing owner configurations").into());

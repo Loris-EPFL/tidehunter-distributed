@@ -73,7 +73,6 @@ class FakeBuild:
                      'checkpoint_support.py', 'disk_collector.py',
                      'campaign_ledger.py'):
             shutil.copy2(CHECKPOINT / name, scripts / name)
-        shutil.copy2(EXPERIMENTS / 'resident_config.py', sources / 'resident_config.py')
         shutil.copy2(EXPERIMENTS / 'portable_transport.py', sources / 'portable_transport.py')
         shutil.copy2(EXPERIMENTS / 'read_allowance.py', sources / 'read_allowance.py')
         # Keep the real validator importable for the fake runner.
@@ -94,7 +93,7 @@ class FakeBuild:
         owner.chmod(0o755)
         (root / 'source-manifest.json').write_text(json.dumps(
             {'tidehunter-sharded-wal': {'files': {}}, 'sui': {'files': {}}}))
-        manifest = {'protocol': 9, 'fabric': True,
+        manifest = {'protocol': 9,
                     'source_archive_sha256': 'a' * 64,
                     'source_manifest_sha256': digest(root / 'source-manifest.json'),
                     'binaries': {path.name: digest(path) for path in self.binaries.iterdir()}}
@@ -202,32 +201,23 @@ class FleetAddresses(unittest.TestCase):
     def test_tcp_control_uses_the_default_subnet_and_rdma_uses_the_fabric(self):
         control, live = manual_sui.fleet_hosts(
             FLEET, [FLEET[1]['name'], FLEET[2]['name']],
-            transport='tcp', live_transport='rdma')
+            live_transport='rdma')
         self.assertEqual(control, ['10.128.0.5', '10.128.0.6'])
         self.assertEqual(live, ['10.20.0.22', '10.20.0.23'])
 
-    def test_a_verbs_control_fabric_binds_the_irdma_address(self):
-        control, live = manual_sui.fleet_hosts(
-            FLEET, [FLEET[1]['name'], FLEET[2]['name']],
-            transport='efa', live_transport='rdma')
-        self.assertEqual(control, ['10.20.0.22', '10.20.0.23'])
-        self.assertEqual(live, control)
-
     def test_a_tcp_live_transport_stays_on_the_default_subnet(self):
         control, live = manual_sui.fleet_hosts(
-            FLEET, [FLEET[1]['name']], transport='tcp', live_transport='tcp')
+            FLEET, [FLEET[1]['name']], live_transport='tcp')
         self.assertEqual(control, ['10.128.0.5'])
         self.assertEqual(live, control)
 
     def test_a_rehearsal_keeps_the_addresses_it_was_given(self):
-        self.assertEqual(manual_sui.fleet_hosts(None, ['10.0.0.2'], transport='tcp',
-                                                live_transport='rdma'),
+        self.assertEqual(manual_sui.fleet_hosts(None, ['10.0.0.2'], live_transport='rdma'),
                          (['10.0.0.2'], ['10.0.0.2']))
 
     def test_an_unknown_host_is_refused(self):
         with self.assertRaisesRegex(ValueError, 'not a host of this fleet'):
-            manual_sui.fleet_hosts(FLEET, ['owner-x'], transport='tcp',
-                                   live_transport='rdma')
+            manual_sui.fleet_hosts(FLEET, ['owner-x'], live_transport='rdma')
 
 
 class LauncherShape(unittest.TestCase):
@@ -271,7 +261,7 @@ class LauncherHandshake(unittest.TestCase):
             output=base / 'run', guest_root=self.root / 'guest',
             stage_dir=base / 'stages', config_dir=base / 'external-config',
             resources=base / 'resources.json', owners=2,
-            deadline=900, transport='efa', live_transport='rdma', schema=self.schema,
+            deadline=900, transport='tcp', live_transport='rdma', schema=self.schema,
             cleanup_root=self.root / 'nvmet')
         values.update(overrides)
         return manual_sui.SuiLauncher(**values)
@@ -349,7 +339,7 @@ class LauncherHandshake(unittest.TestCase):
         remote = MailboxDouble(self.root, self.root / 'guest', fleet=FLEET)
         # The campaign control transport is TCP on the default subnet; the live
         # NVMe-oF target is exported on the falcon-rdma subnet.
-        launcher = self.launcher(remote=remote, transport='tcp')
+        launcher = self.launcher(remote=remote)
         launcher.run(manual_sui.plan(FLEET[0]['name'],
                                      [FLEET[1]['name'], FLEET[2]['name']]))
         prepare = next(command for command in launcher.local_commands
@@ -363,14 +353,6 @@ class LauncherHandshake(unittest.TestCase):
         self.assertIn('listen: 10.128.0.6:9401', launches[1].read_text())
         self.assertIn('address: 10.20.0.22', launches[0].read_text())
         self.assertIn('address: 10.20.0.23', launches[1].read_text())
-
-    def test_a_verbs_cell_listens_on_the_irdma_address(self):
-        remote = MailboxDouble(self.root, self.root / 'guest', fleet=FLEET)
-        launcher = self.launcher(remote=remote)
-        launcher.run(manual_sui.plan(FLEET[0]['name'],
-                                     [FLEET[1]['name'], FLEET[2]['name']]))
-        launches = sorted(launcher.config_dir.glob('*/node-*/launch.yaml'))
-        self.assertIn('listen: 10.20.0.22:9400', launches[0].read_text())
 
     def test_run_command_repeats_the_shared_knobs_once_and_matches_the_config(self):
         launcher = self.launcher(coordinator_cache_mib=0, shard_cache_mib=0)
@@ -545,8 +527,6 @@ class ControlTransport(unittest.TestCase):
 
     def test_the_default_control_transport_is_the_manifest_topology(self):
         with mock.patch.object(sys, 'argv', self.argv()), \
-             mock.patch.object(manual_sui.deployment, 'canonical_transport',
-                               return_value={'fabric': {'backend': 'tcp'}}), \
              mock.patch.object(manual_sui.mailbox_exec, 'dispatch',
                                return_value=0) as dispatch:
             self.assertEqual(manual_sui.main(), 0)
@@ -571,7 +551,7 @@ class ControlTransport(unittest.TestCase):
                 manual_sui.main()
 
     def test_a_control_transport_outside_the_topology_is_refused(self):
-        with mock.patch.object(sys, 'argv', self.argv('efa')), \
+        with mock.patch.object(sys, 'argv', self.argv('tcp-trusted')), \
              mock.patch.object(manual_sui.mailbox_exec, 'dispatch') as dispatch, \
              self.assertRaisesRegex(SystemExit, 'differs from the campaign topology'):
             manual_sui.main()
@@ -718,7 +698,7 @@ class FailureEvidence(unittest.TestCase):
             fixture=fixture, output=self.root / 'run', guest_root=self.root / 'guest',
             stage_dir=self.root / 'stages', config_dir=self.root / 'external-config',
             resources=self.root / 'resources.json', owners=2,
-            deadline=900, transport='efa', live_transport='rdma', schema=schema,
+            deadline=900, transport='tcp', live_transport='rdma', schema=schema,
             cleanup_root=self.root / 'nvmet',
             ledger=ledger, cell_id='S1-1-native', store=store,
             bucket='mysten-research-bench-artifacts', prefix=prefix,
@@ -754,7 +734,7 @@ class FailureEvidence(unittest.TestCase):
             fixture=fixture, output=self.root / 'run', guest_root=self.root / 'guest',
             stage_dir=self.root / 'stages', config_dir=self.root / 'external-config',
             resources=self.root / 'resources.json', owners=2,
-            deadline=900, transport='efa', live_transport='rdma', schema=schema,
+            deadline=900, transport='tcp', live_transport='rdma', schema=schema,
             cleanup_root=self.root / 'nvmet')
         launcher.config_dir.mkdir(parents=True)
         (launcher.config_dir / 'host-0.tar.gz').write_bytes(b'archive')

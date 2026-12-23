@@ -1057,22 +1057,15 @@ class GuestStarter:
         if network:
             self.metadata.add(control_ip, identity)
         self.addresses.append(metadata_ip)
-        fabric = self.seal / 'fabric'
         shim = self.engine / 'experiments/gcp-rdma/rehearse_systemd.py'
-        for path, what in ((fabric / 'bin/fi_info', 'fi_info'),
-                           (fabric / 'lib/libfabric.so.1', 'libfabric'),
-                           (shim, 'the systemd shim')):
-            if not Path(path).exists():
-                raise RehearsalError('the rehearsal needs ' + what + ': ' + str(path))
+        if not shim.exists():
+            raise RehearsalError('the rehearsal needs the systemd shim: ' + str(shim))
         host_mount = ['-v', f'{self.engine}:{self.engine}:ro',
                       '-v', f'{self.engine}/experiments/gcp-rdma/rehearsal-harness:/rehearsal/harness:ro',
                       '-v', f'{directory}:/rehearsal/work',
                       '-v', f'{directory}/mnt:/mnt/tidehunter',
                       '-v', f'{directory}/data:/mnt/tidehunter-kv-comparison',
                       '-v', f'{directory}/units:/run/tidehunter-rehearsal-units',
-                      '-v', f'{fabric}/bin/fi_info:/usr/local/bin/fi_info:ro',
-                      '-v', f'{fabric}/lib/libfabric.so.1:/usr/lib64/libfabric.so.1:ro',
-                      '-v', f'{fabric}/lib/libfabric.so.1:/usr/local/lib/libfabric.so.1:ro',
                       '-v', f'{shim}:/usr/local/sbin/systemd-run:ro',
                       '-v', f'{shim}:/usr/local/sbin/systemctl:ro',
                       '-v', f'{shim}:/usr/local/sbin/journalctl:ro',
@@ -1457,9 +1450,6 @@ def stage_s1(args, work, engine, seal, revision):
             'src/' + name not in artifacts for name in
             ('valkey-server', 'valkey-cli', 'valkey-benchmark')):
         raise RehearsalError('sealed Valkey RDMA runtime inventory is incomplete')
-    fabric = seal_dir / 'fabric' / 'lib' / 'libfabric.so.1'
-    if not fabric.is_file():
-        raise RehearsalError('sealed libfabric is absent')
     ensure_image(HERE.parents[1], args.image)
     tools = run(['docker', 'run', '--rm', '--network', 'none',
                  '--memory', NODE_MEMORY, '--memory-swap', NODE_MEMORY,
@@ -1471,7 +1461,6 @@ def stage_s1(args, work, engine, seal, revision):
                  'required_files': {name: files[name]['sha256'] for name in required},
                  'valkey_linkage': sorted(artifacts),
                  'gate_runtime': gate.get('runtime'),
-                 'fabric_sha256': sha256_file(fabric),
                  'tools': tools.stdout.split()}
     (work / 'S1' / 'inventory.json').write_text(
         json.dumps(inventory, indent=2, sort_keys=True) + '\n')
@@ -1682,16 +1671,6 @@ def stage_s2(args, work, engine, seal, revision):
               'rdma_live_target_gap': ('nvmet-rdma creates its CM id in init_net; '
                                        'live NVMe-oF RDMA target was not rehearsed '
                                        'locally, TCP live proof used'),
-              'backend_libfabric_gap': (
-                  'the submitted five-owner campaign uses backend '
-                  'tidehunter_nvme_rdma (kernel NVMe-oF RDMA data path, TCP '
-                  'control), not the OFI verbs backend '
-                  '(tidehunter_verbs_native). The sealed CI libfabric has no '
-                  'verbs provider (built --enable-only --enable-tcp '
-                  '--enable-rxm); it is used only by the fi_info image probe, '
-                  'which records -61 FI_ENODATA and the debug reason in its '
-                  'substitutions. The cloud probe uses the image\'s '
-                  'verbs-enabled libfabric (launch #2 passed on irdma).'),
               'backend_execution_gap': (
                   'the rehearsal rewrites every reviewed live cell to '
                   'tidehunter_nvme_tcp (rehearse_kv.prepare_cell), because '
@@ -2286,7 +2265,7 @@ def native_quick_check(seal, spec, jobs, work, revision):
             return document
         shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True, exist_ok=False)
-    library_path = ':'.join((str(libs), str(Path(seal) / 'fabric' / 'lib')))
+    library_path = str(libs)
     previous = os.environ.get('LD_LIBRARY_PATH')
     os.environ['LD_LIBRARY_PATH'] = (library_path + ':' + previous
                                      if previous else library_path)
@@ -2741,11 +2720,6 @@ class KernelSession:
         libs.mkdir(parents=True, exist_ok=True)
         shutil.copy2(package / 'runtime' / 'lib' / 'libfdb_c.so',
                      libs / 'libfdb_c.so')
-        fabric = (self.seal / 'fabric' / 'lib' / 'libfabric.so.1').resolve(strict=True)
-        target = libs / 'libfabric.so.1'
-        if target.exists():
-            target.unlink()
-        shutil.copy2(fabric, target)
         return binary, libs
 
     def _cells(self):

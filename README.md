@@ -23,27 +23,15 @@ Each key space has a name and some parameters are configured per key space.
 ## Distributed transport
 
 The sharded-WAL path keeps its WAL, index, read-grant protocol, durability
-receipts, and existing locks independent of transport. A common engine
-`Transport` selects the default TCP path or explicit OFI endpoint; OFI then
-selects generic verbs or software TCP. IB, RoCE, and Falcon share the verbs API
-when supported by the local provider, but are not interchangeable network
-technologies.
-
-Configuration is structured, for example:
-
-```json
-{"kind":"ofi","fabric":{"backend":"verbs","domain":"mlx5_0","source_address":"10.1.0.2"},"security":"trusted"}
-```
-
-`domain` and `source_address` are optional local selectors and may vary per
-host; peers must agree on provider and security. Explicit transport selection
-never silently downgrades to TCP. TCP remains the default, and native libfabric
-linkage is opt-in. See
-[`tidehunter-fabric/DESIGN.md`](tidehunter-fabric/DESIGN.md) and the
+receipts, and existing locks independent of transport. Data moves over standard
+Linux NVMe-oF (TCP or RDMA). Control sessions run over TCP with mutual TLS
+(`{"kind":"tcp"}`, the default) or, as an explicit opt-in for an isolated
+network, without TLS (`{"kind":"tcp-trusted"}`). A mutual-TLS peer and a trusted
+peer cannot connect to each other. See the
 [distributed comparison protocol](docs/distributed/KV_COMPARISON_PROTOCOL.md)
-for capability, evidence, and benchmark-label requirements.
+for evidence and benchmark-label requirements.
 
-The control protocol is number 53. A peer with another protocol number or
+The control protocol is number 59. A peer with another protocol number or
 transport mode is refused, so rebuild all participants together. See the
 [distributed architecture](docs/distributed/ARCHITECTURE.md).
 

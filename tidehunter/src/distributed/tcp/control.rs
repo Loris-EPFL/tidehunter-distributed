@@ -124,9 +124,6 @@ pub(super) struct ControlContext {
     pub(super) persistence_failed: Arc<AtomicBool>,
     pub(super) recoverable_live_failure: AtomicBool,
     pub(super) poison_gate: Mutex<()>,
-    /// Owner OFI transport counters, reported by `PartitionStats`. Sessions
-    /// write their own cache-line shard (relaxed); a snapshot is not atomic.
-    pub(super) transport: Arc<OwnerTransportCounters>,
     /// Data-free live-control gate. Lock order: this gate, then the lifecycle
     /// gate, then the inventory, then `readers`. Fence, seal, generation trim,
     /// older-stream retirement, live read publication, live pin release and
@@ -3197,7 +3194,6 @@ impl ControlContext {
                 };
                 Ok(Response::PartitionStats(Box::new(PartitionStatsReply {
                     partition,
-                    transport: self.transport.snapshot(),
                     control: self.control_stats(),
                 })))
             }

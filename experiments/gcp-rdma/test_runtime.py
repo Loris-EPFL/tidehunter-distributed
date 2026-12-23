@@ -806,26 +806,6 @@ class MailboxTests(unittest.TestCase):
              self.assertRaisesRegex(runtime.RuntimeSafetyError, 'configfs or initiator'):
             runtime.admit_fabrics(config, 0, {}, '/tmp')
 
-    def test_verbs_binds_each_host_without_mutating_case_defaults(self):
-        transport = {'kind': 'ofi', 'fabric': {'backend': 'verbs'}, 'security': 'trusted'}
-        config = {'fleet': {'coordinator': {'rdma_address': '10.1.0.1'},
-                            'nodes': [{'address': f'10.0.0.{i+2}', 'rdma_address': f'10.1.0.{i+2}'} for i in range(5)]}}
-        prepared = runtime.prepare_transport(config, {'transport': transport})
-        self.assertEqual(prepared['transport']['fabric']['source_address'], '10.1.0.1')
-        self.assertEqual([value['fabric']['source_address'] for value in prepared['owner_transports']],
-                         [f'10.1.0.{i+2}' for i in range(5)])
-        single = runtime.prepare_transport(config, {'transport': transport, 'addresses': ['10.0.0.2:9400']})
-        self.assertEqual([value['fabric']['source_address'] for value in single['owner_transports']],
-                         ['10.1.0.2'])
-        colocated = runtime.prepare_transport(config, {'transport': transport,
-            'addresses': ['10.0.0.2:' + str(9400 + i) for i in range(16)]})
-        self.assertEqual(len(colocated['owner_transports']), 16)
-        self.assertEqual({owner['fabric']['source_address'] for owner in colocated['owner_transports']}, {'10.1.0.2'})
-        self.assertEqual(transport, {'kind': 'ofi', 'fabric': {'backend': 'verbs'}, 'security': 'trusted'})
-        self.assertEqual(runtime.prepare_transport(config, {'transport': {'kind': 'tcp'}}),
-                         {'transport': {'kind': 'tcp'}})
-
-
     def test_valkey_rdma_requires_cm_and_its_admitted_nic(self):
         config = {'spec': {'backends': ['valkey_tcp', 'valkey_rdma']},
                   'platform': {'runtime': {'fleet': fleet()}}}
@@ -980,6 +960,7 @@ class MailboxTests(unittest.TestCase):
         import cloud_controller
         config = {'prefix': 'bench-0123456789abcdef',
                   'repository_root': '/tmp/source',
+                  'spec': {'backends': ['tidehunter_nvme_tcp']},
                   'fleet': {'client_cpus': 1, 'server_cpus': 1,
                             'client_memory_mib': 512, 'server_memory_mib': 512}}
         valid = {'executable': runtime.GUEST_PYTHON, 'yaml': '6.0.2',
@@ -1005,6 +986,21 @@ class MailboxTests(unittest.TestCase):
                         runtime.admit_guest_unit(config, -1)
                 self.assertEqual(run.call_args.args[0], ['systemctl', 'stop',
                     cloud_controller.unit_name(config, 'startup-runtime-admission', 'client')])
+            # An RDMA campaign records each host's card limits and refuses a host
+            # whose owner unit cannot read them.
+            config['spec']['backends'] = ['tidehunter_nvme_rdma']
+            limits = 'hca_id:\tirdma0\n\tmax_qp:\t\t2044\n\tmax_mr:\t\t16383\n'
+            for devinfo, error in (([0, limits, ''], None), (None, 'owner service PATH'),
+                                   ([1, '', 'No IB devices found'], 'No IB devices'),
+                                   ([0, 'hca_id:\tirdma0\n\tmax_qp:\t\t2044\n', ''], 'max_mr')):
+                with self.subTest(devinfo=devinfo), patch.object(
+                        Path, 'read_text', return_value=json.dumps({**valid, 'ibv_devinfo': devinfo})):
+                    if error is None:
+                        proof = runtime.admit_guest_unit(config, 0)['process']
+                        self.assertEqual(proof['rdma_limits'], {'irdma0': {'max_qp': 2044, 'max_mr': 16383}})
+                    else:
+                        with self.assertRaisesRegex(runtime.RuntimeSafetyError, error):
+                            runtime.admit_guest_unit(config, 0)
 
 
 

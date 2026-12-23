@@ -9,10 +9,8 @@ import yaml
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from resident_config import software_fabric_environment
 from read_allowance import coordinator_read_allowance_bytes
-from portable_transport import (validate_transport, select_transports,
-                                is_trusted, is_software, is_fabric)
+from portable_transport import validate_transport, select_transports, is_trusted
 
 MIB = 1024 * 1024
 # Owner Value-WAL geometry that matches the native 1 GiB / 10 GiB layout with
@@ -25,10 +23,6 @@ PAPER_WAL_FILE_BYTES = 10 * PAPER_FRAGMENT_BYTES
 MAX_BATCH_BYTES = 128 * MIB + 4096
 MAX_GROUP_BYTES = MAX_BATCH_BYTES + 4096
 VALUE_FRAGMENT_BYTES = 160 * MIB
-HARDWARE_TRANSPORTS = ('efa', 'efa-direct', 'efa-native')
-SOFTWARE_TRANSPORTS = ('fabric-tcp', 'fabric-tcp-native')
-TRUSTED_TRANSPORTS = ('efa-native', 'fabric-tcp-native')
-TRANSPORTS = ('tcp', *HARDWARE_TRANSPORTS, *SOFTWARE_TRANSPORTS)
 LIVE_TRANSPORTS = ('tcp', 'rdma')
 DEFAULT_QUEUE_GEOMETRY = dict(io_queues=4, queue_size=128, poll_queues=0)
 OWNER_MAX_PENDING_COMPLETIONS = 4096
@@ -46,11 +40,6 @@ COORDINATOR_MAX_INFLIGHT_REQUESTS = 32
 LABEL_TRANSPORTS = {
     'tcp': {'kind': 'tcp'},
     'tcp-trusted': {'kind': 'tcp-trusted'},
-    'efa': {'kind': 'ofi', 'fabric': {'backend': 'verbs'}, 'security': 'mutual-tls'},
-    'efa-direct': {'kind': 'ofi', 'fabric': {'backend': 'verbs'}, 'security': 'mutual-tls'},
-    'efa-native': {'kind': 'ofi', 'fabric': {'backend': 'verbs'}, 'security': 'trusted'},
-    'fabric-tcp': {'kind': 'ofi', 'fabric': {'backend': 'software-tcp'}, 'security': 'mutual-tls'},
-    'fabric-tcp-native': {'kind': 'ofi', 'fabric': {'backend': 'software-tcp'}, 'security': 'trusted'},
 }
 
 
@@ -65,11 +54,6 @@ def canonical_transport(value):
 def select_owner_transports(client, owner_transports, count):
     """Select host-local owner transports through the shared protocol validator."""
     return select_transports(canonical_transport(client), owner_transports, count)
-
-
-def process_environment(environment, *, transport):
-    transport = canonical_transport(transport)
-    return software_fabric_environment(environment, software=is_software(transport))
 
 
 def dump(path, value):
@@ -155,15 +139,13 @@ def live_deployment(live_nvme, geometry):
     return value
 
 
-def live_transport_for(transport, live_transport):
-    if live_transport is not None:
-        if live_transport not in LIVE_TRANSPORTS:
-            raise ValueError('live NVMe-oF transport must be tcp or rdma')
-        return live_transport
-    transport = canonical_transport(transport)
-    if transport['kind'] == 'ofi' and transport['fabric']['backend'] == 'verbs':
-        return 'rdma'
-    return 'tcp'
+def live_transport_for(live_transport):
+    """The NVMe-oF transport of the owner targets; TCP when none is chosen."""
+    if live_transport is None:
+        return 'tcp'
+    if live_transport not in LIVE_TRANSPORTS:
+        raise ValueError('live NVMe-oF transport must be tcp or rdma')
+    return live_transport
 
 
 def live_target_pool(address, transport, partition, database):
@@ -236,10 +218,6 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
         raise ValueError('control port overlaps the live target port or service range')
     transport = canonical_transport(transport)
     owner_transports = select_owner_transports(transport, owner_transports, owners)
-    if is_software(transport) and (guest_root is not None or any(host != '127.0.0.1' for host in hosts)):
-        raise ValueError('software fabric is loopback-only in the native engine')
-    if is_fabric(transport) and not is_software(transport) and guest_root is None:
-        raise ValueError('hardware fabric needs explicit external mode')
     if (guest_root is not None or any(host != '127.0.0.1' for host in hosts)) and len(set(hosts)) != owners:
         raise ValueError(f'exactly {owners} distinct external hosts are required')
     # The control listen address and the live NVMe-oF target address are
@@ -258,7 +236,7 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
             f'the 64-port partition window holds at most '
             f'{MAX_DATABASES_PER_PARTITION} databases at a two-port stride')
     live = live_deployment(live_nvme, live_geometry)
-    live_transport = live_transport_for(transport, live_transport)
+    live_transport = live_transport_for(live_transport)
     directory.mkdir(mode=0o700)
     if not is_trusted(transport):
         certificates(directory / 'tls', owners)

@@ -92,24 +92,6 @@ class OperationScalingTests(unittest.TestCase):
             evidence["missing"].append({"role": "tikv", "reason": "identity unavailable"})
             with self.assertRaises(RuntimeError):
                 mode.owned_processes(-1, job)
-    def test_runtime_environment_applies_peer_limit_to_subprocesses(self):
-        import os
-        with mock.patch.dict(os.environ, {"FI_UNIVERSE_SIZE": "1024"}):
-            local_dry_run.configure_runtime_environment("/fixture/runtime")
-            self.assertEqual(cloud_controller.environment({"fdb_library_dir": "/fixture/runtime/lib"})["FI_UNIVERSE_SIZE"], "6")
-            self.assertEqual(os.environ["LD_LIBRARY_PATH"], "/fixture/runtime/lib")
-
-    def test_provider_log_level_reaches_local_units(self):
-        import os
-        with mock.patch.dict(os.environ, {"FI_LOG_LEVEL": "info"}):
-            argv = ["systemd-run", "--unit=owned"]
-            local_dry_run.local_fabric_unit_environment(argv)
-            self.assertIn("--setenv=FI_LOG_LEVEL=info", argv)
-            self.assertIn("--setenv=FI_UNIVERSE_SIZE=6", argv)
-        with mock.patch.dict(os.environ, {"FI_LOG_LEVEL": "unexpected"}):
-            with self.assertRaises(ValueError):
-                local_dry_run.local_fabric_unit_environment(["systemd-run"])
-
     def test_outstanding_nvme_is_quarantined_even_without_owner_flag(self):
         controller = mock.Mock(tide_cleanup_forbidden=False, active_nvme=None)
         self.assertFalse(local_dry_run.owner_or_nvme_quarantined(controller))

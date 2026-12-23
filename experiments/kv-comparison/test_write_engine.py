@@ -459,9 +459,10 @@ class WriteEngineTests(unittest.TestCase):
         for job in campaign.make_focused_matrix(SELECTION):
             arms.add((job["arm"], job["owner_wal_prewrite"]))
             node = Path(config["fleet"]["data_root"]) / "cells" / job["case_id"] / "node-0"
-            transport = campaign.CONTROL_TRANSPORTS[campaign.OFI_CONTROL]
+            transport = campaign.CONTROL_TRANSPORT
             self.assertEqual(controller.owner_control_settings(job)["owner_transport"], transport)
-            tls = {"transport": transport, "ca": "", "cert": "", "key": ""}
+            tls = {"transport": transport, "ca": str(node / "tls/ca.der"),
+                   "cert": str(node / "tls/tidehunter-node-0.der"), "key": str(node / "tls/tidehunter-node-0.pk8")}
             for prepared_prewrite in (True, False, None):
                 prepared = {"ready_file": str(node / "ready"), "stop_file": str(node / "stop"),
                             "listen": "10.0.0.1:9400", "node": {"root": str(node / "storage")}, "tls": tls}
@@ -475,7 +476,7 @@ class WriteEngineTests(unittest.TestCase):
                 with patch.object(controller, "guarded", side_effect=lambda path, *_args, **_kwargs: Path(path)), \
                      patch.object(controller, "logical_owner_hosts", return_value=[{"address": "10.0.0.1"}]):
                     controller.validate_launch(config, launch, job["case_id"], 0)
-                    wrong = dict(launch, tls=dict(tls, transport=campaign.CONTROL_TRANSPORTS[campaign.TCP_CONTROL]))
+                    wrong = dict(launch, tls=dict(tls, transport={"kind": "tcp-trusted"}))
                     with self.assertRaisesRegex(controller.SafetyError, "planned leased owner control protocol"):
                         controller.validate_launch(config, wrong, job["case_id"], 0)
         self.assertEqual(arms, {("file", False), ("prewritten", True)})
@@ -523,12 +524,10 @@ class WriteEngineTests(unittest.TestCase):
                 config = {"spec": {"selection": selection},
                           "fleet": {"data_root": "/tmp/engine", "nodes": [{}] * hosts}}
                 node = Path(config["fleet"]["data_root"]) / "cells" / job["case_id"] / "node-0"
-                transport = campaign.CONTROL_TRANSPORTS[campaign.owner_control_backend(job)]
-                trusted = controller.is_trusted(controller.validate_transport(transport))
-                tls = {"transport": transport}
+                tls = {"transport": campaign.CONTROL_TRANSPORT}
                 for field, name in (("ca", "ca.der"), ("cert", "tidehunter-node-0.der"),
                                     ("key", "tidehunter-node-0.pk8")):
-                    tls[field] = "" if trusted else str(node / "tls" / name)
+                    tls[field] = str(node / "tls" / name)
                 for prepared_prewrite in (True, False, None):
                     prepared = {"ready_file": str(node / "ready"), "stop_file": str(node / "stop"),
                                 "listen": "10.0.0.1:9400", "node": {"root": str(node / "storage")},

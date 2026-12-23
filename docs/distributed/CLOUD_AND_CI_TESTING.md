@@ -1,6 +1,6 @@
 # Local, Codex Cloud and GitHub test environments
 
-This guide separates software correctness from real verbs-hardware validation.
+This guide separates software correctness from real RDMA-hardware validation.
 The shared entry points do not launch cloud resources, use cloud credentials,
 run the large benchmark campaign or change production transport selection.
 
@@ -9,19 +9,17 @@ run the large benchmark campaign or change production transport selection.
 | Environment / suite | What it exercises | What it does not establish |
 |---|---|---|
 | Native and distributed Rust tests | WAL/recovery/publication rules, TCP/mTLS, cache and adapter behavior | Independent-device scaling or datacenter latency |
-| Fabric native unit tests | Actual packet/window/CQ state fixtures, CRC/order/credits, EAGAIN and registered-slot ownership | A real verbs NIC or provider data path |
-| Libfabric `tcp;ofi_rxm` loopback | Real software-provider calls, stream transfer, partial buffers and completion progress | RDMA or verbs hardware traffic |
 | GCP campaign (`experiments/gcp-rdma`) | Distributed-KV comparison — native, TCP, portable verbs, Valkey TCP/RDMA, Garnet and Kvrocks — on separate hosts, with activity and state proofs | Anything not explicitly measured in that campaign; Sui replay; cluster latency |
 | Offline Python harness tests | Source/config identity, result validation, supervisor lifecycle and cleanup decisions without cloud calls | Actual allocation, device access or cluster shutdown |
 
 
-No verbs device is assumed in a Codex Cloud container or standard GitHub runner.
+No RDMA device is assumed in a Codex Cloud container or standard GitHub runner.
 A Cloud task can orchestrate an explicitly authorized external hardware campaign,
-but the verbs peers must execute on the suitable hosts. An Internet/VPN connection
-does not turn the Cloud container into a verbs peer.
+but the RDMA peers must execute on the suitable hosts. An Internet/VPN connection
+does not turn the Cloud container into an RDMA peer.
 
 Do not run every ignored test in Cloud. Hardware absence must not be hidden by a
-software/TCP fallback or reported as a passing hardware test.
+TCP fallback or reported as a passing hardware test.
 
 ## Kernel NVMe/TCP recovery in GitHub Actions
 
@@ -51,30 +49,20 @@ python3 .github/scripts/checks.py distributed
 python3 .github/scripts/checks.py harness
 ```
 
-Prepare native fabric build dependencies before requesting fabric profiles:
-
-```sh
-bash .github/scripts/setup.sh fabric
-python3 .github/scripts/checks.py fabric
-python3 .github/scripts/checks.py software-fabric
-```
-
 Profiles:
 
 | Profile | Requested coverage |
 |---|---|
 | `format` | Repository Rust formatting check |
-| `lint` | Strict default/distributed engine lint plus the feature-disabled fabric crate |
+| `lint` | Strict default/distributed engine lint |
 | `native` | Native/default Rust tests |
 | `distributed` | Experimental distributed engine tests with TCP and existing local fixtures |
-| `fabric` | Strict native-fabric/engine-fabric lint, fabric/engine unit tests and default missing-provider rejection integration |
-| `software-fabric` | Explicit selected ignored software-provider stream cases (`SOFTWARE_STREAM_TESTS`); not the real-verbs test |
 | `harness` | Existing offline kv-comparison and GCP harness/analysis unit suites |
-| `all` | The shared check set, including the explicitly requested software-provider coverage |
+| `all` | The shared check set |
 
-Preparation is explicit. Ordinary checks must not install packages, rewrite a
-lockfile or silently download/build a missing provider. A requested profile fails
-when its dependencies, selected tests or software provider are unavailable.
+Preparation is explicit. Ordinary checks must not install packages or rewrite a
+lockfile. A requested profile fails when its dependencies or selected tests are
+unavailable.
 A reduced environment may intentionally request a smaller profile set, but must
 report exactly that coverage rather than claim `all` passed.
 
@@ -104,32 +92,11 @@ existing test decorators; their skipped counts are not executed coverage. The
 offline profile rejects `TH_TEST_SYSTEMD=1` rather than touching a real service.
 
 Cargo checks use `--locked --offline`. Dependency fetching and toolchain preparation
-belong to `setup.sh`, not a timed test or hidden fallback. The software installer
-verifies the official [libfabric 2.6.0 release](https://github.com/ofiwg/libfabric/releases/tag/v2.6.0)
-archive against its published SHA-512 and installs only TCP/RXM into an owned
-prefix.
-An unrelated `LD_LIBRARY_PATH` is retained without preventing prepared-provider
-discovery; explicit incompatible/missing prefixes still fail.
+belong to `setup.sh`, not a timed test or hidden fallback.
 
 Formatting and strict linting can reveal unrelated pre-existing work in a dirty
 checkout. Do not format or relax inherited runtime code merely to hide a failure;
 identify and report it, and keep the scope of any fix explicit.
-
-### Preparing an independent local libfabric
-
-Prepare the software provider in its owned cache, outside every source checkout:
-
-```sh
-bash .github/scripts/setup.sh fabric
-python3 .github/scripts/checks.py software-fabric
-```
-
-The default prefix is
-`${XDG_CACHE_HOME:-$HOME/.cache}/tidehunter/libfabric-2.6.0`.
-An explicit `TIDEHUNTER_LIBFABRIC_PREFIX` still selects another prepared prefix.
-No middleware checkout or archived build output is searched. Do not export the
-software-provider selection into a cloud verbs benchmark shell or replace its pinned
-hardware installation. Software setup does not install or qualify a verbs NIC driver.
 
 ## Codex Cloud setup
 
@@ -137,13 +104,12 @@ hardware installation. Software setup does not install or qualify a verbs NIC dr
    validate uncommitted laptop files or implicitly read sibling repositories.
 2. Connect/select `Loris-EPFL/tidehunter-distributed` and the intended branch/commit.
 3. Create a Cloud environment and configure its install step to run
-   `bash .github/scripts/setup.sh fabric` from the engine checkout root.
+   `bash .github/scripts/setup.sh core` from the engine checkout root.
 4. Permit dependency downloads during preparation. Publish the tested environment.
    In the current Cloud UI, use the prepared Install script; the legacy GitHub
    integration environment calls this a setup script.
 5. Start a fresh task against the intended commit and run the desired shared
-   profiles. Loopback software-provider/TCP cases require permission to create
-   local sockets. If that is prohibited, report the requested suite failure;
+   profiles. Loopback TCP cases require permission to create local sockets. If that is prohibited, report the requested suite failure;
    do not call skipped integration work a pass.
 6. Keep cloud credentials and paid-cluster permission out of this correctness
    environment. Native Codex GitHub code review is enabled separately in account/
@@ -179,7 +145,6 @@ must not redefine them. Enter literal values without shell quotes or `export`.
 | `LIBCLANG_PATH` | `/usr/lib/llvm-19/lib` |
 | `PROTOC` | `/workspace/cloud-setup/native-tools/bin/protoc` |
 | `BINDGEN_EXTRA_CLANG_ARGS` | `-resource-dir=/workspace/cloud-setup/sysroot/usr/lib/llvm-19/lib/clang/19` |
-| `TIDEHUNTER_LIBFABRIC_PREFIX` | `/workspace/cloud-setup/libfabric-2.6.0` |
 
 The complete `PROTOC` and `BINDGEN_EXTRA_CLANG_ARGS` values above must be present,
 even when the UI truncates their display. Keep `sh.rustup.rs` allowed for a fresh
@@ -199,7 +164,6 @@ set -euo pipefail
 
 : "${CARGO_HOME:?Set CARGO_HOME in the Cloud UI}"
 : "${RUSTUP_HOME:?Set RUSTUP_HOME in the Cloud UI}"
-: "${TIDEHUNTER_LIBFABRIC_PREFIX:?Set TIDEHUNTER_LIBFABRIC_PREFIX in the Cloud UI}"
 export PATH="$CARGO_HOME/bin:$PATH"
 
 mkdir -p /workspace/cloud-setup
@@ -249,10 +213,7 @@ done
 cat > /workspace/cloud-setup/env.sh <<'ENV'
 : "${CARGO_HOME:?Set CARGO_HOME in the Cloud UI}"
 : "${RUSTUP_HOME:?Set RUSTUP_HOME in the Cloud UI}"
-: "${TIDEHUNTER_LIBFABRIC_PREFIX:?Set TIDEHUNTER_LIBFABRIC_PREFIX in the Cloud UI}"
 export PATH="$CARGO_HOME/bin:/workspace/cloud-setup/native-tools/bin:$PATH"
-export PKG_CONFIG_PATH="$TIDEHUNTER_LIBFABRIC_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-export LD_LIBRARY_PATH="$TIDEHUNTER_LIBFABRIC_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ENV
 
 . /workspace/cloud-setup/env.sh
@@ -262,11 +223,11 @@ command -v gcc g++ make pkg-config cmake ninja protoc
 
 cd /workspace/tidehunter-distributed
 
-# Reuse the native prerequisites above. This adds rustfmt/clippy,
-# fetches locked engine dependencies and builds software libfabric.
-TIDEHUNTER_SETUP_SKIP_APT=1 bash .github/scripts/setup.sh fabric
+# Reuse the native prerequisites above. This adds rustfmt/clippy and
+# fetches locked engine dependencies.
+TIDEHUNTER_SETUP_SKIP_APT=1 bash .github/scripts/setup.sh core
 
-# Engine readiness includes distributed and software-provider coverage.
+# Engine readiness includes distributed coverage.
 python3 .github/scripts/checks.py all
 
 cd /workspace/sui-tidehunter-distributed
@@ -277,8 +238,6 @@ USE_TIDEHUNTER=1 SUI_SKIP_SIMTESTS=1 \
 ```
 
 The exact interpreter used by the shared runner must be Python 3.11 or newer.
-The prepared libfabric contains TCP/RXM software providers, not verbs hardware. Do not
-export this software library selection into a cloud hardware benchmark shell.
 The install script does not launch cloud resources, start a validator or alter project
 manifests/lockfiles. A missing native prerequisite must be reported rather than
 hidden by skipping a requested check.
@@ -306,11 +265,10 @@ changes and follow the applicable AGENTS.md instructions.
 For Tidehunter, run the shared check runner from its checkout root:
   python3 .github/scripts/checks.py PROFILE
 
-Profiles are format, lint, native, distributed, fabric,
-software-fabric, harness and all. Run the profiles relevant to the
-change. Run all before claiming full engine readiness. These checks
-use locked, offline Cargo dependencies. Do not run every ignored test:
-the software-fabric profile selects the supported software cases.
+Profiles are format, lint, native, distributed, harness and all. Run
+the profiles relevant to the change. Run all before claiming full
+engine readiness. These checks use locked, offline Cargo dependencies.
+Do not run every ignored test.
 
 For the native Sui storage baseline, run from the Sui checkout:
   USE_TIDEHUNTER=1 SUI_SKIP_SIMTESTS=1 cargo test --locked \
@@ -328,8 +286,8 @@ Use the environment Install script if dependencies need refreshing.
 Do not alter manifests or lockfiles merely to make preparation pass.
 Do not rerun the full installation at every task startup.
 
-Cloud software-provider tests do not prove verbs/RDMA hardware behavior
-or cluster performance. Use the GCP campaign pipeline
+Cloud software tests do not prove RDMA hardware behavior or cluster
+performance. Use the GCP campaign pipeline
 (`experiments/gcp-rdma`) for those measurements, subject to user authorization.
 Do not launch GCP
 resources as part of environment setup. Full validator, frontend
@@ -384,8 +342,7 @@ are not proof that this complete Cloud installation has succeeded.
 The maintained workflows use the same commands, not a second test implementation.
 CI correctness jobs use ordinary Linux runners, bounded execution and read-only
 repository permissions. They do not receive AWS credentials or execute privileged
-untrusted-PR checkouts. Fabric preparation supplies the optional native library;
-software-provider integration is named separately from hardware validation.
+untrusted-PR checkouts.
 
 The existing large native benchmark workflow is a manual operation, separate from
 required PR CI. Configure the `benchmarks` GitHub environment with the required
@@ -422,9 +379,9 @@ For the next explicitly authorized hardware campaign:
 
 - Rebuild and hash-bind the current engine, native/remote Sui and audit/transport
   binaries. Verify their source/config/provider identities on the target hosts.
-- Use separate storage hosts/NVMe devices and the actual verbs provider.
+- Use separate storage hosts/NVMe devices and real RDMA NICs.
   Preserve positive per-host hardware activity proof and complete replay/state
-  audits. A software-provider result cannot replace either proof.
+  audits. A software result cannot replace either proof.
 - Keep native controls, durability guarantees, cache modes and clean/profiled
   populations matched. The shared laptop SSD and Cloud container timings are
   not independent-NVMe or hardware-RDMA performance measurements.

@@ -288,13 +288,10 @@ def snapshot(source, target):
             'files': before}
 
 
-def bind_staged_engine(sources, identities, fabric):
+def bind_staged_engine(sources, identities):
     """Patch only the frozen Sui workspace, never its portable Git dependency."""
     engine = sources / 'tidehunter-sharded-wal'
     manifests = {'tidehunter': engine / 'tidehunter/Cargo.toml'}
-    fabric_manifest = engine / 'tidehunter-fabric/Cargo.toml'
-    if fabric or fabric_manifest.exists():
-        manifests['tidehunter-fabric'] = fabric_manifest
     for name, path in manifests.items():
         if path.is_symlink() or not path.is_file():
             raise ValueError(f'selected engine package manifest must be an ordinary file: {path}')
@@ -323,9 +320,9 @@ def bind_staged_engine(sources, identities, fabric):
                     raise ValueError(f'pre-existing engine source patch is ambiguous: {path}')
         for alias, spec in dependencies(document):
             name = spec.get('package', alias) if isinstance(spec, dict) else alias
-            if name not in ('tidehunter', 'tidehunter-fabric'):
+            if name != 'tidehunter':
                 continue
-            if not isinstance(spec, dict) or name not in manifests:
+            if not isinstance(spec, dict):
                 raise ValueError(f'unsupported engine dependency source: {path}: {alias}')
             if spec.get('workspace') is True:
                 continue  # The workspace declaration is inspected separately.
@@ -356,16 +353,16 @@ def bind_staged_engine(sources, identities, fabric):
     return manifests
 
 
-def verify_engine_metadata(metadata, manifests, fabric):
+def verify_engine_metadata(metadata, manifests):
     """Admit Cargo's resolved package graph, not just manifest override text."""
-    expected = {'tidehunter'} | ({'tidehunter-fabric'} if fabric else set())
+    expected = {'tidehunter'}
     selected = {}
     for package in metadata['packages']:
         name = package['name']
-        if name not in ('tidehunter', 'tidehunter-fabric'):
+        if name != 'tidehunter':
             continue
-        manifest = manifests.get(name)
-        if (manifest is None or name in selected or package['source'] is not None
+        manifest = manifests[name]
+        if (name in selected or package['source'] is not None
                 or Path(package['manifest_path']).resolve(strict=True) != manifest.resolve(strict=True)):
             raise ValueError(f'Cargo resolved an engine package outside the selected staged source: {name}')
         selected[name] = package['id']
@@ -385,13 +382,12 @@ def verify_engine_metadata(metadata, manifests, fabric):
         raise ValueError('Cargo dependency graph does not select the staged engine packages')
 
 
-def metadata_features(relative, fabric):
+def metadata_features(relative):
     if relative == 'sui':
-        return ['typed-store/tidehunter', 'sui-node/sharded-wal' + ('-fabric' if fabric else '')]
+        return ['typed-store/tidehunter', 'sui-node/sharded-wal']
     if relative == 'tidehunter-sharded-wal':
-        return ['tidehunter/experimental-distributed', 'tidehunter/test-utils'] + (
-            ['tidehunter/experimental-fabric'] if fabric else [])
-    return ['fabric'] if fabric else []
+        return ['tidehunter/experimental-distributed', 'tidehunter/test-utils']
+    return []
 
 
 def prepare(args):
@@ -401,20 +397,20 @@ def prepare(args):
     identities = {name: snapshot(path.resolve(strict=True), sources / name)
                   for name, path in [('sui', args.sui), ('tidehunter-sharded-wal', args.engine)]}
     verify_staged(output, identities)
-    manifests = bind_staged_engine(sources, identities, args.fabric)
+    manifests = bind_staged_engine(sources, identities)
     # Resolve only in owned copies, then archive the actual build inputs. Cargo
     # metadata preserves existing pins where possible and accommodates new paths.
     for relative in ('sui', 'tidehunter-sharded-wal', 'tidehunter-sharded-wal/experiments/sui-checkpoint/audit'):
         workspace = sources / relative
         stem = 'resolve-' + relative.replace('/', '-')
         metadata_path = output / (stem + '.json')
-        features = metadata_features(relative, args.fabric)
+        features = metadata_features(relative)
         command = ['cargo', 'metadata', '--format-version', '1']
         if features:
             command.extend(['--features', ','.join(features)])
         with metadata_path.open('x') as metadata, (output / (stem + '.log')).open('xb') as log:
             bounded(command, cwd=workspace, stdout=metadata, stderr=log, timeout=900)
-        verify_engine_metadata(json.loads(metadata_path.read_text()), manifests, args.fabric)
+        verify_engine_metadata(json.loads(metadata_path.read_text()), manifests)
         lock = workspace / 'Cargo.lock'
         owner, _, subpath = relative.partition('/')
         lock_relative = str(Path(subpath) / 'Cargo.lock')
@@ -424,9 +420,9 @@ def prepare(args):
     with tarfile.open(output / 'sources.tar.gz', 'w:gz') as archive:
         archive.add(sources, arcname='sources')
     save(output / 'plan.json', {'schema': 1, 'source_archive_sha256': digest(output / 'sources.tar.gz'),
-          'source_manifest_sha256': digest(output / 'source-manifest.json'), 'fabric': args.fabric,
+          'source_manifest_sha256': digest(output / 'source-manifest.json'),
           'jobs': args.jobs, 'profile': 'release', 'protocol': 9,
-          'native_features': ['typed-store/tidehunter'], 'remote_features': ['sui-node/sharded-wal' + ('-fabric' if args.fabric else '')]})
+          'native_features': ['typed-store/tidehunter'], 'remote_features': ['sui-node/sharded-wal']})
     print(output / 'plan.json')
 
 
@@ -536,12 +532,11 @@ def build(args):
     compile_one('sui-node-native', sui, ['-p', 'sui-node', '--features', ','.join(plan['native_features'])], 'sui-node')
     compile_one('sui-node-remote', sui, ['-p', 'sui-node', '--features', ','.join(plan['remote_features'])], 'sui-node')
     compile_one('rocksdb-audit', sui, ['-p', 'sui-node', '--features', ','.join([*plan['native_features'], 'sui-node/testing']), '--example', 'distributed_storage_local_audit'], 'examples/distributed_storage_local_audit')
-    owner_features = ['test-utils'] + (['fabric'] if plan['fabric'] else [])
     compile_one('storage-node', engine, ['-p', 'kv-research', '--bin', 'kv-research',
-                '--features', ','.join(owner_features)], 'kv-research')
+                '--features', 'test-utils'], 'kv-research')
     # The transport floor example was deleted by the NVMe-oF-only refactor and
     # has no current equivalent; the owner role is a kv-research mode.
-    compile_one('state-audit', engine / 'experiments/sui-checkpoint/audit', ['--features', 'fabric'] if plan['fabric'] else [], 'sui-sharded-state-audit')
+    compile_one('state-audit', engine / 'experiments/sui-checkpoint/audit', [], 'sui-sharded-state-audit')
     verify_staged(root, identities)
     portability = {}
     guest_requirements, guest_failures = {}, []
@@ -587,7 +582,6 @@ def main():
     prep.add_argument('--sui', type=Path, required=True)
     prep.add_argument('--engine', type=Path, required=True)
     prep.add_argument('--output', type=Path, required=True)
-    prep.add_argument('--fabric', action='store_true')
     prep.add_argument('--jobs', type=int, default=2)
     compile_parser = sub.add_parser('build')
     compile_parser.add_argument('--output', type=Path, required=True)

@@ -664,7 +664,6 @@ fn failed_setup_joins_owned_workers_and_next_open_reserves_a_new_epoch() {
     );
     let db = fixture.open();
     assert_eq!(db.epoch(), 2);
-    assert_eq!(db.recovery_stats().fabric_worker_ns, None);
     on_owner(4, || db.write_batch(vec![checkpoint_put(8, 9)])).unwrap();
     db.shutdown().unwrap();
 }

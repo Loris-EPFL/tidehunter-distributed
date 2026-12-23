@@ -164,5 +164,5 @@ class FocusedAdmissionTest(unittest.TestCase):
                 spec['matrix_sha256'] = 'f' * 64
                 spec_path.write_text(json.dumps(spec))
                 with self.assertRaisesRegex(ValueError, 'exact reviewed manual spec'):
-                    prepare.prepare(prepare.ROOT, Path(directory) / 'out', 'a' * 40, None, 1800,
+                    prepare.prepare(prepare.ROOT, Path(directory) / 'out', 'a' * 40, 1800,
                                     spec_path, manual_allow_dirty=True)

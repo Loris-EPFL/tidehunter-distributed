@@ -1,18 +1,10 @@
 #!/usr/bin/env bash
-# Guest-ABI simulation of the image's /usr/local/lib libfabric 2.6.0 layout,
-# then the full-profile admission gate. Runs inside tidehunter-gcp-build.
+# Guest-ABI full-profile admission gate. Runs inside tidehunter-gcp-build.
 set -euo pipefail
 package=$1
-fabric=$2
-json_out=$3
-ldd_out=$4
-cp -a "$fabric"/lib/libfabric.so* /usr/local/lib/
-cp -a "$fabric"/bin/fi_info /usr/local/bin/
-printf '/usr/local/lib\n' > /etc/ld.so.conf.d/zz-tidehunter-libfabric.conf
-ldconfig
-export PATH="/usr/local/bin:$PATH"
+json_out=$2
+ldd_out=$3
 export PYTHONDONTWRITEBYTECODE=1
-fi_info --version | grep -q '2\.6\.0'
 : > "$ldd_out"
 for name in kv-research valkey-server valkey-cli valkey-benchmark; do
     path="$package/runtime/bin/$name"

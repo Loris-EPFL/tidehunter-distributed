@@ -328,6 +328,11 @@ class FleetAdmissionTests(unittest.TestCase):
 
 class ReservationWindowTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        # These cases exercise the window of a reviewed spec whose selection the
+        # launch gate now refuses on its own.
+        launchable = mock.patch.object(manual.workflow_input.cloud_campaign, 'require_launchable')
+        launchable.start()
+        self.addCleanup(launchable.stop)
         # The paid-step gate has its own tests; these cases exercise the window.
         credentials = mock.patch.object(
             manual.gcp_api, 'require_paid_credentials',

@@ -254,18 +254,6 @@ class PackageTests(unittest.TestCase):
         with patch.object(package, "command", side_effect=[header, "(NEEDED) [libc.so.6]", "Version needs section GLIBC_2.39"]):
             self.assertEqual(package.elf_identity(library)["version_requirements"]["GLIBC"], ["2.39"])
 
-    def test_hwloc_is_admitted_only_for_gcp_resolved_closure(self):
-        library = self.root / "fabric"
-        library.write_bytes(b"fixture")
-        header = "ELF64 Advanced Micro Devices X86-64"
-        dynamic = "(NEEDED) Shared library: [libhwloc.so.15]"
-        with patch.object(package, "command", side_effect=[header, dynamic, ""]):
-            self.assertIn("libhwloc.so.15", package.elf_identity(library, "gcp")["needed"])
-        for provider in ("aws", "other"):
-            with self.subTest(provider=provider), patch.object(package, "command", side_effect=[header, dynamic, ""]):
-                with self.assertRaises(ValueError):
-                    package.elf_identity(library, provider)
-
     def test_newer_host_is_not_silently_packaged_as_portable(self):
         with patch.object(package.platform, "machine", return_value="x86_64"), patch.object(package, "command", return_value="glibc 2.40"):
             with self.assertRaisesRegex(ValueError, "container|Dockerfile"):
@@ -438,14 +426,12 @@ class PaperClientAdmissionTests(unittest.TestCase):
                                                   self.build_command, self.binary)
         self.assertEqual(admitted, identity)
 
-    def test_refuses_a_paper_binary_linked_to_fabric_or_fdb(self):
-        for bad in (["libfabric.so.1"], ["libfdb_c.so"]):
-            identity = self._identity(["libc.so.6"] + bad)
-            with self.subTest(needed=bad), \
-                    patch.object(package, "elf_identity", return_value=identity):
-                with self.assertRaisesRegex(ValueError, "binding differs"):
-                    package.admit_paper_client(self._receipt(identity),
-                                               self.build_command, self.binary)
+    def test_refuses_a_paper_binary_linked_to_fdb(self):
+        identity = self._identity(["libc.so.6", "libfdb_c.so"])
+        with patch.object(package, "elf_identity", return_value=identity):
+            with self.assertRaisesRegex(ValueError, "binding differs"):
+                package.admit_paper_client(self._receipt(identity),
+                                           self.build_command, self.binary)
 
     def test_refuses_an_unbound_binary_that_exists(self):
         with self.assertRaisesRegex(ValueError, "unbound paper-benchmark"):

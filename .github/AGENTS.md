@@ -6,7 +6,7 @@ root `AGENTS.md` or the containing project's working rules.
 ## Entry points
 
 - Shared checks: `python3 .github/scripts/checks.py PROFILE`, from any directory.
-- Environment preparation: `bash .github/scripts/setup.sh core` or `fabric`.
+- Environment preparation: `bash .github/scripts/setup.sh core`.
 - Use the repository Rust toolchain and committed lockfiles. Ordinary checks must
   not install packages, fetch a new provider, rewrite lockfiles or launch AWS.
 - Read `docs/distributed/CLOUD_AND_CI_TESTING.md` for profile coverage, setup,
@@ -16,15 +16,13 @@ root `AGENTS.md` or the containing project's working rules.
 
 ### Truthful transport coverage
 
-- Keep deterministic protocol tests, loopback software-provider tests and real
-  EFA hardware tests distinct. A software result is not RDMA latency evidence.
-- Never run all ignored tests in a Cloud/PR job: the existing integration target
-  also contains an explicitly ignored real-EFA test.
-- A requested suite must fail if its provider/dependencies or selected tests are
-  unavailable. Do not treat zero matched tests as a pass or silently fall back
-  from EFA/direct to TCP.
-- Do not label a libfabric compile or endpoint-open check as an end-to-end hardware
-  validation. That requires the existing multi-host activity and state proofs.
+- Keep deterministic protocol tests and kernel NVMe-oF/RDMA hardware tests
+  distinct. A software result is not RDMA latency evidence.
+- Never run all ignored tests in a Cloud/PR job: some need hardware.
+- A requested suite must fail if its dependencies or selected tests are
+  unavailable. Do not treat zero matched tests as a pass.
+- End-to-end hardware validation requires the existing multi-host activity and
+  state proofs.
 
 ### Trust and cost
 

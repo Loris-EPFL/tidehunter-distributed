@@ -22,6 +22,11 @@ from test_manual_campaign import CONFIG, QUOTAS
 
 class AdmissionRefusalTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        # These cases exercise admission of a reviewed spec whose selection the
+        # launch gate now refuses on its own.
+        launchable = mock.patch.object(workflow_input.cloud_campaign, 'require_launchable')
+        launchable.start()
+        self.addCleanup(launchable.stop)
         # The paid-step gate has its own tests; these cases exercise admission.
         credentials = mock.patch.object(
             manual_campaign.gcp_api, 'require_paid_credentials',

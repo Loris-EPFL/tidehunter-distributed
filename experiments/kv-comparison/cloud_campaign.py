@@ -29,16 +29,15 @@ from q0_campaign import SELECTION as Q0_SELECTION
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from read_allowance import (MAX_COORDINATOR_READ_ALLOWANCE_BYTES, READ_PENDING_BYTES,
                             coordinator_read_allowance_bytes, live_inflight_bytes)
-from portable_transport import runtime_backend, transport_for_case, validate_transport, protocol_key, select_backends
+from portable_transport import runtime_backend, transport_for_case, validate_transport, select_backends
 from nvmeof import spdk_measurement
 
 BACKENDS = ("native", "tikv", "cassandra", "foundationdb", "valkey_tcp", "garnet", "kvrocks")
 PORTABLE_BACKENDS = {"valkey_rdma"}
 NVME_BACKENDS = {"tidehunter_nvme_tcp", "tidehunter_nvme_rdma"}
 TCP_CONTROL = "tidehunter_tcp"
-OFI_CONTROL = "tidehunter_verbs_native"
-CONTROL_TRANSPORTS = {name: transport_for_case(name) for name in (TCP_CONTROL, OFI_CONTROL)}
-TRANSPORTS = {name: CONTROL_TRANSPORTS[TCP_CONTROL] for name in NVME_BACKENDS}
+CONTROL_TRANSPORT = transport_for_case(TCP_CONTROL)
+TRANSPORTS = {name: CONTROL_TRANSPORT for name in NVME_BACKENDS}
 MIX_FIELDS = ("read", "put", "delete", "missing_read", "get_many", "put_batch")
 # Owner acknowledgement tier of every Tidehunter case. `native` (the default: the native Tidehunter
 # contract) acks after the page-cache write and matches only native `page_cache`; `synchronous`
@@ -137,11 +136,14 @@ RELOCATION_EVIDENCE = {
 
 
 
-def owner_control_backend(job):
-    if (job["backend"] == "tidehunter_nvme_rdma" and job.get("selection") in
-            ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS)):
-        return OFI_CONTROL
-    return TCP_CONTROL
+def require_launchable(selection):
+    """Refuse a selection that ran TideHunter control over libfabric verbs.
+
+    The engine has TCP control only. Their plans and checks stay so that their
+    recorded evidence still reads.
+    """
+    if selection == "valkey_rdma_reads" or selection in NVMEOF_PATH_SELECTIONS:
+        raise ValueError(f"{selection} ran control over libfabric, which the engine no longer has")
 
 
 def durability_tier(job):
@@ -3682,7 +3684,7 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
         else:
             if "durability_tier" in node_options:
                 raise ValueError("durability_tier was removed from the main line")
-            node_options["transport"] = CONTROL_TRANSPORTS[owner_control_backend(job)]
+            node_options["transport"] = CONTROL_TRANSPORT
             backend = {"kind": "tidehunter_tcp", "options": {
                 "databases": [{"db_id": 0, "options": node_options}]}}
         config = {
@@ -3741,10 +3743,9 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
     if job["backend"] in TRANSPORTS:
         if "durability_tier" in options:
             raise ValueError("durability_tier was removed from the main line")
-        expected = CONTROL_TRANSPORTS[owner_control_backend(job)]
-        selected = validate_transport(options.get("transport", expected))
-        if protocol_key(selected) != protocol_key(expected):
-            raise ValueError("runtime transport differs from research case provider/security")
+        selected = validate_transport(options.get("transport", CONTROL_TRANSPORT))
+        if selected != CONTROL_TRANSPORT:
+            raise ValueError("runtime transport differs from research case security")
         options["transport"] = selected
     fair_selection = (isinstance(job.get("selection"), str)
                       and job["selection"].startswith("fair_"))

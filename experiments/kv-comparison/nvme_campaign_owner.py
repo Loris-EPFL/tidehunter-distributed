@@ -337,13 +337,7 @@ def execute(config, request, *, command, validate_launch, unit_status, unit_name
             stop_proof.unlink()
             remaining()
             env = {key: value for key, value in runtime_environment().items()
-                   if key in ('LD_LIBRARY_PATH', 'FDB_CLIENT_LIB_DIR', 'FDB_CLIENT_LIB_PATH', 'FI_EFA_USE_DEVICE_RDMA')}
-            if local_qualification:
-                # Restarted cohosted owners need the same RXE CQ bound as initial units.
-                env['FI_UNIVERSE_SIZE'] = '6'
-                level = os.environ.get('FI_LOG_LEVEL')
-                if level in ('info', 'debug'):
-                    env['FI_LOG_LEVEL'] = level
+                   if key in ('LD_LIBRARY_PATH', 'FDB_CLIENT_LIB_DIR', 'FDB_CLIENT_LIB_PATH')}
             argv = ['systemd-run', '--unit=' + name, '--service-type=exec',
                     '--property=CPUQuota=' + str(fleet['server_cpus'] * 100) + '%',
                     '--property=MemoryMax=' + str(int(fleet['server_memory_mib'])) + 'M',

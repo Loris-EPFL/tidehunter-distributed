@@ -662,14 +662,6 @@ impl Admission {
     }
 }
 
-/// Setup evidence from one owner-monitor connection.
-#[cfg(feature = "experimental-fabric")]
-pub struct FabricProviderEvidence {
-    pub partition: u32,
-    pub provider: Option<tidehunter_fabric::ProviderInfo>,
-    pub open_profile: Option<tidehunter_fabric::OpenProfile>,
-}
-
 type LiveTargetReports = Vec<(u32, super::super::nvmeof::LiveTargetStats)>;
 
 /// Evidence collected only after the final sealed authority and initiator drain.
@@ -935,22 +927,6 @@ impl ConcurrentRemoteDatabase {
         export.leased_tail = Some(leased_tail);
         Ok(export)
     }
-    /// Setup-time evidence for the existing owner-monitor connections only.
-    #[cfg(feature = "experimental-fabric")]
-    pub fn fabric_provider_evidence(&self) -> Vec<FabricProviderEvidence> {
-        self.io_clients
-            .iter()
-            .map(|(partition, client)| {
-                let client = client.client.lock();
-                FabricProviderEvidence {
-                    partition: *partition,
-                    provider: client.provider_info().cloned(),
-                    open_profile: client.connect_profile().fabric_open,
-                }
-            })
-            .collect()
-    }
-
     pub fn register_nvmeof_metrics(
         &self,
         registry: &prometheus::Registry,

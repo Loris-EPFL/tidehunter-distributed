@@ -182,9 +182,6 @@ class Rehearsal:
         self.package = Path(args.package)
         # The cell whose output tree `wall()` may read; set by `reset_cell`.
         self.current_cell = None
-        # The guests mount the sealed libfabric prefix from the first package:
-        # a re-create rebinds the archive and runtime, never the fabric.
-        self.fabric = Path(args.package) / 'fabric'
 
     # ---- reporting -----------------------------------------------------
     def step(self, name, ok, detail=''):
@@ -211,8 +208,6 @@ class Rehearsal:
             command = [sys.executable, ENGINE / 'experiments/sui-checkpoint/build.py',
                        'prepare', '--sui', self.args.sui, '--engine', ENGINE,
                        '--output', target, '--jobs', '2']
-            if old.get('fabric'):
-                command.append('--fabric')
             run(command)
             plan = json.loads((target / 'plan.json').read_text())
             shutil.copytree(source / 'binaries', target / 'binaries')
@@ -299,15 +294,6 @@ class Rehearsal:
                    '-v', str(directory) + ':/rehearsal/work',
                    '-v', str(directory / 'mnt') + ':/mnt/tidehunter',
                    '-v', str(directory / 'data') + ':' + gcp_runtime.RUN_DATA_ROOT,
-                   # The guest image installs libfabric 1.50 into the default
-                   # loader path; the rehearsal mounts the sealed prefix there,
-                   # because the worker replaces LD_LIBRARY_PATH with the
-                   # package's own runtime/lib.
-                   '-v', str(self.fabric) + ':/rehearsal/fabric:ro',
-                   '-v', str(self.fabric / 'lib/libfabric.so.1')
-                   + ':/usr/lib64/libfabric.so.1:ro',
-                   '-v', str(self.fabric / 'bin/fi_info')
-                   + ':/usr/local/bin/fi_info:ro',
                    '-e', 'REHEARSAL_IDENTITY=/rehearsal/work/identity.json',
                    '-e', gcp_api.REHEARSAL_ENDPOINT + '=' + guest_endpoint,
                    IMAGE, '/opt/tidehunter-python/bin/python3',

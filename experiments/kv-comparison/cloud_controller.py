@@ -59,7 +59,7 @@ import physical_storage
 import rdma_diagnostics
 import resource_accounting
 import q0_campaign
-from portable_transport import is_trusted, protocol_key, validate_transport
+from portable_transport import validate_transport
 from control_execution import MAX_JSON_BYTES, execute_at_most_once
 
 ACCOUNT = "354775971805"
@@ -1626,7 +1626,11 @@ def validate_config(config):
     if not isinstance(config, dict) or set(config) != required:
         raise SafetyError("runtime config requires its exact documented schema")
     if set(config.get("spec", {}).get("backends", ())) & cloud_campaign.PORTABLE_BACKENDS:
-        raise SafetyError("AWS EFA does not admit portable verbs or Valkey RDMA backends")
+        raise SafetyError("AWS does not admit portable Valkey RDMA backends")
+    try:
+        cloud_campaign.require_launchable(config.get("spec", {}).get("selection"))
+    except ValueError as error:
+        raise SafetyError(str(error)) from error
     fleet = cloud_layout.validate_fleet(config["fleet"])
     if fleet.get("qualification_only", False):
         raise SafetyError("cloud controller refuses nonphysical qualification fleets")
@@ -1726,14 +1730,9 @@ def verify_package(config):
 
 def environment(config):
     result = dict(os.environ)
-    for key in ("LD_PRELOAD", "LD_AUDIT", "FI_EFA_USE_DEVICE_RDMA"):
+    for key in ("LD_PRELOAD", "LD_AUDIT"):
         result.pop(key, None)
-    library_path = config["fdb_library_dir"]
-    if not platform_module(config):
-        # The sealed AWS package still links libfabric from the pinned installer.
-        # Its path is linkage provenance, not an EFA transport selection.
-        library_path += ":/opt/amazon/efa/lib"
-    result.update(LD_LIBRARY_PATH=library_path,
+    result.update(LD_LIBRARY_PATH=config["fdb_library_dir"],
                   FDB_CLIENT_LIB_DIR=config["fdb_library_dir"],
                   FDB_CLIENT_LIB_PATH=config["fdb_library_dir"])
     return result
@@ -1753,7 +1752,7 @@ def admit_fabrics(config, index, clients, root):
     host = config["fleet"]["coordinator"] if index == -1 else config["fleet"]["nodes"][index]
     receipt = {"complete": True, "run_id": config["prefix"], "instance_id": host["instance_id"],
                "source_sha256": config["source_sha256"], "binary_sha256": config["binary_sha256"],
-               "scope": "TCP control; no OFI provider probes required", "probes": {}}
+               "scope": "TCP control; no fabric provider probes", "probes": {}}
     dump(Path(root) / "fabric-admission.json", receipt)
     key = config["prefix"] + ("/results/fabric-admission.json" if index == -1
                               else f"/results/cells/startup/storage/{index}/fabric-admission.json")
@@ -2680,12 +2679,9 @@ def planned_write_batches_per_partition(job):
 
 def owner_control_settings(job):
     """Keep owner preparation and its receipt on the same control transport."""
-    backend = cloud_campaign.owner_control_backend(job)
-    transport = cloud_campaign.CONTROL_TRANSPORTS[backend]
     return {"owner_polling": job.get("owner_polling", "adaptive"),
-            "owner_control_backend": backend, "owner_transport": copy.deepcopy(transport),
-            "owner_transport_security_label":
-                "trusted_network_no_tls" if is_trusted(transport) else "mutual_tls"}
+            "owner_transport": copy.deepcopy(cloud_campaign.CONTROL_TRANSPORT),
+            "owner_transport_security_label": "mutual_tls"}
 
 
 def admitted_live_campaign(config, case):
@@ -2937,14 +2933,8 @@ def load_owner_launch(job, launch_path):
     return launch
 
 
-def validate_launch(config, launch, case, index, polling=None, planning_job=None):
-    """Validate one prepared owner launch against its case and its planning job.
-
-    The planning job is the job that the controller prepared the launch from.
-    A cloud case passes the reviewed matrix job. A local functional case passes
-    its own job, which can select a control transport that differs from the
-    reviewed case whose topology it reuses.
-    """
+def validate_launch(config, launch, case, index, polling=None):
+    """Validate one prepared owner launch against its case."""
     root = Path(config["fleet"]["data_root"]) / "cells" / case
     node = root / f"node-{index}"
     if polling is not None and launch.get("limits", {}).get("polling") != polling:
@@ -2959,9 +2949,6 @@ def validate_launch(config, launch, case, index, polling=None, planning_job=None
         raise SafetyError("typed database root escapes exact case/node")
     guarded(node / "storage", root)
     job = case_owner_job(config, case)
-    if planning_job is not None and planning_job.get("case_id") != case:
-        raise SafetyError("planning job names a different case")
-    planned = job if planning_job is None else planning_job
     actual_prewrite = owner.get("wal_prewrite")
     if type(actual_prewrite) is not bool:
         raise SafetyError("owner launch must carry an explicit boolean wal_prewrite")
@@ -2995,23 +2982,14 @@ def validate_launch(config, launch, case, index, polling=None, planning_job=None
         transport = validate_transport(tls.get("transport"))
     except ValueError as error:
         raise SafetyError("invalid typed transport") from error
-    expected_transport = (owner_control_settings(planned)["owner_transport"]
-                          if planned.get("backend") in cloud_campaign.NVME_BACKENDS else None)
-    if expected_transport is not None and protocol_key(transport) != protocol_key(expected_transport):
+    if transport != cloud_campaign.CONTROL_TRANSPORT:
         raise SafetyError("typed transport differs from the planned leased owner control protocol")
-    if protocol_key(transport) not in {
-            protocol_key(value) for value in cloud_campaign.CONTROL_TRANSPORTS.values()}:
-        raise SafetyError("typed transport is not admitted for leased owner control")
-    if is_trusted(transport):
-        if any(tls.get(field) != "" for field in ("ca", "cert", "key")):
-            raise SafetyError("trusted native transport must have empty TLS paths")
-    else:
-        expected_tls = {"ca": "ca.der", "cert": f"tidehunter-node-{index}.der",
-                        "key": f"tidehunter-node-{index}.pk8"}
-        for field, name in expected_tls.items():
-            if tls.get(field) != str(node / "tls" / name):
-                raise SafetyError("node capsule may contain only CA certificate and its own leaf identity")
-            guarded(tls[field], node)
+    expected_tls = {"ca": "ca.der", "cert": f"tidehunter-node-{index}.der",
+                    "key": f"tidehunter-node-{index}.pk8"}
+    for field, name in expected_tls.items():
+        if tls.get(field) != str(node / "tls" / name):
+            raise SafetyError("node capsule may contain only CA certificate and its own leaf identity")
+        guarded(tls[field], node)
 
 
 def bounded_capture(argv, *, max_bytes, timeout):
@@ -4603,10 +4581,10 @@ def guest_operation(config, request, clients, *, local_mode=None):
         target = json.loads(command([sys.executable, "-B", script, "observe", "--state",
                                      capsule_root / "live-spdk-daemon"], timeout=30))
         return {"case_id": case, "index": index, "target": target}
-    if action in ("tide_evidence", "tide_provider_facts", "live_case_snapshot"):
+    if action in ("tide_evidence", "live_case_snapshot"):
         if not isinstance(case, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", case):
             raise SafetyError("unsafe evidence case identity")
-        if action in ("tide_evidence", "tide_provider_facts") and index < 0:
+        if action == "tide_evidence" and index < 0:
             raise SafetyError("owner evidence requires a storage index")
         launch = None
         if index >= 0:
@@ -4614,22 +4592,6 @@ def guest_operation(config, request, clients, *, local_mode=None):
             launch_path = guarded(capsule_root / "launch.yaml", capsule_root, must_exist=True)
             launch = yaml.safe_load(launch_path.read_text())
             validate_launch(config, launch, case, index)
-        if action == "tide_provider_facts":
-            name = unit_name(config, case, "storage-" + str(index))
-            capture = bounded_capture(
-                ["journalctl", "--no-pager", "--unit", name, "--output=cat",
-                 "--grep=TIDEHUNTER_FABRIC_PROVIDER_FACTS "],
-                max_bytes=1048576, timeout=15)
-            facts = []
-            if capture["available"]:
-                for line in capture["text"].splitlines():
-                    prefix = "TIDEHUNTER_FABRIC_PROVIDER_FACTS "
-                    if line.startswith(prefix):
-                        facts.append(json.loads(line[len(prefix):]))
-            return {"case_id": case, "index": index, "unit_name": name,
-                    "available": capture["available"] and not capture["truncated"],
-                    "truncated": capture["truncated"], "records": facts,
-                    "scope": "exact owner session journal through collection; may include earlier shared-owner cases"}
         if action == "live_case_snapshot":
             if not admitted_live_campaign(config, case):
                 raise SafetyError("live boundary observation requires live campaign")
@@ -5657,8 +5619,6 @@ class Controller:
         prep = external_prepare_input(self.config, job, guest_root,
                                       storage_batches=storage_batches, binary_seal=binary_seal)
         receipts, nonces = {}, {}
-        if platform_module(self.config):
-            prep = platform_module(self.config).prepare_transport(self.config, prep)
         dump(directory / "prepare-input.json", prep)
         prepared = directory / "prepared"
         command([str(executable), "--prepare-external-case", directory / "prepare-input.json", "--output", prepared],
@@ -5703,7 +5663,7 @@ class Controller:
         def start(index):
             launch_path = prepared / f"node-{index}" / "launch.yaml"
             launch = load_owner_launch(job, launch_path)
-            validate_launch(self.config, launch, case, index, polling, planning_job=job)
+            validate_launch(self.config, launch, case, index, polling)
             if job.get("nvmeof_route") == "live" and "host" in launch:
                 if (launch["host"].get("live_target_pool")
                         != live_target_pool_for_owner(self.config, case, index, live_transport)):
@@ -5765,7 +5725,7 @@ class Controller:
                 # The prepared-case document a paper stress client reads carries
                 # the same control transport the owners were prepared with; the
                 # research path revalidates this row in make_run_config.
-                "transport": cloud_campaign.CONTROL_TRANSPORTS[cloud_campaign.owner_control_backend(job)],
+                "transport": cloud_campaign.CONTROL_TRANSPORT,
                 "external_owner_durability_receipts": receipt_paths}
         if job.get("value_cache_size"):
             options["value_cache_size"] = job["value_cache_size"]
@@ -6011,11 +5971,7 @@ class Controller:
     def prepared_tide_options(self, job, directory, spans=None):
         def shared_identity(candidate):
             source = candidate["sealed_dataset"]["source_id"]
-            focused_hybrid = (candidate.get("case_kind") is not None
-                              and candidate["backend"] in cloud_campaign.NVME_BACKENDS
-                              and candidate.get("nvmeof_route") == "sealed_read")
-            transport = ("tidehunter_verbs_native" if focused_hybrid else
-                         "tcp" if candidate["backend"] == "tidehunter_tcp"
+            transport = ("tcp" if candidate["backend"] == "tidehunter_tcp"
                          or candidate["backend"] in cloud_campaign.NVME_BACKENDS
                          else candidate["backend"])
             return (source, transport, candidate.get("owner_polling", "adaptive"))
@@ -6376,29 +6332,6 @@ class Controller:
         except Exception as exc:
             receipt["failure_coordinator_evidence"] = {
                 "available": False, "reason": type(exc).__name__ + ": " + str(exc)[:300]}
-
-    def provider_facts(self, directory):
-        """Capture bounded provider facts from the exact owned sessions."""
-        if not self.active_tide:
-            return None
-        owner_job, _, indices = self.active_tide
-        owner_case = owner_job["case_id"]
-        deadline = self.cleanup_deadline()
-        def capture(index):
-            try:
-                row = self.request(index, {"action": "tide_provider_facts", "case_id": owner_case},
-                                   case=owner_case, timeout=self.cleanup_timeout(deadline, 35), export=True)
-                if not isinstance(row, dict) or row.get("case_id") != owner_case or row.get("index") != index:
-                    raise ValueError("provider facts owner identity differs")
-                return row
-            except Exception as exc:
-                return {"case_id": owner_case, "index": index, "available": False,
-                        "reason": (type(exc).__name__ + ": " + str(exc))[:300]}
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            rows = list(pool.map(capture, sorted(set(indices))))
-        path = directory / "owner-provider-facts.json"
-        dump(path, {"owners": rows})
-        return {"path": path.name, "sha256": digest(path)}
 
     def live_boundaries(self, case, boundary, directory, expected, *, export=False):
         """Every host has an independent best-effort frame and receipt."""
@@ -8113,11 +8046,6 @@ class Controller:
                         receipt["valkey_diagnostics"] = diagnostics
                 except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                     receipt["partial_valkey_diagnostics_error"] = type(exc).__name__ + ": " + str(exc)
-            if self.active_tide:
-                try:
-                    receipt["owner_provider_facts"] = self.provider_facts(directory)
-                except (OSError, ValueError, RuntimeError) as exc:
-                    receipt["owner_provider_facts"] = {"available": False, "reason": str(exc)[:300]}
             # Publish the terminal snapshot while exact-owned cgroups still
             # exist. The scrape barrier and CSV reduction are outside API timers.
             if "case_kind" in job:

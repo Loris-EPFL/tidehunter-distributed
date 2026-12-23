@@ -316,16 +316,10 @@ fn controller_live_preparation_input() -> serde_json::Value {
             "polled_writes": false
         },
         "max_batches_per_partition": 16384,
-        "owner_transports": [{
-            "fabric": {"backend": "verbs", "source_address": "10.20.15.197"},
-            "kind": "ofi", "security": "trusted"
-        }],
+        "owner_transports": [{"kind": "tcp-trusted"}],
         "owner_wal_geometry": "native_default", "owner_wal_member_read": "async",
         "polling": "adaptive",
-        "transport": {
-            "fabric": {"backend": "verbs", "source_address": "10.20.15.196"},
-            "kind": "ofi", "security": "trusted"
-        }
+        "transport": {"kind": "tcp-trusted"}
     })
 }
 
@@ -365,7 +359,6 @@ fn external_live_input_defaults_write_settings_when_absent() {
     assert_eq!(live.leased_write_window, None);
 }
 
-#[cfg(feature = "fabric")]
 #[test]
 fn controller_live_input_preserves_write_settings_and_owner_documents() {
     let guard = tempfile::TempDir::with_prefix("kv-controller-live-settings-").expect("test tree");
@@ -658,60 +651,13 @@ fn one_owner_receipt_cannot_confirm_several_partitions_or_foreign_identities() {
 }
 
 #[test]
-fn owner_transport_selection_never_reuses_a_bound_coordinator_source() {
-    let coordinator = Transport::Ofi {
-        fabric: tidehunter::distributed::tcp::FabricConfig {
-            backend: tidehunter::distributed::tcp::FabricBackend::Verbs,
-            domain: Some("mlx5_0".into()),
-            source_address: Some(std::net::IpAddr::from([10, 0, 0, 1])),
-            slots: None,
-        },
-        security: FabricSecurity::Trusted,
-    };
-    assert!(select_owner_transports(&coordinator, None, 2).is_err());
+fn owner_transport_selection_requires_one_matching_transport_per_owner() {
     assert!(select_owner_transports(&Transport::Tcp, Some(vec![Transport::Tcp]), 2).is_err());
+    let mixed = vec![Transport::Tcp, Transport::TcpTrusted];
+    assert!(select_owner_transports(&Transport::Tcp, Some(mixed), 2).is_err());
 
     let tcp = select_owner_transports(&Transport::Tcp, None, 2).unwrap();
     assert_eq!(tcp, [Transport::Tcp, Transport::Tcp]);
-}
-
-#[cfg(feature = "fabric")]
-#[test]
-fn owner_transport_selection_preserves_host_local_bindings() {
-    use tidehunter::distributed::tcp::{FabricBackend, FabricConfig};
-
-    let coordinator = Transport::Ofi {
-        fabric: FabricConfig {
-            backend: FabricBackend::Verbs,
-            domain: Some("coordinator0".into()),
-            source_address: Some(std::net::IpAddr::from([10, 0, 0, 1])),
-            slots: None,
-        },
-        security: FabricSecurity::Trusted,
-    };
-    let owner_transports = vec![
-        Transport::Ofi {
-            fabric: FabricConfig {
-                backend: FabricBackend::Verbs,
-                domain: Some("owner0".into()),
-                source_address: Some(std::net::IpAddr::from([10, 1, 0, 1])),
-                slots: None,
-            },
-            security: FabricSecurity::Trusted,
-        },
-        Transport::Ofi {
-            fabric: FabricConfig {
-                backend: FabricBackend::Verbs,
-                domain: Some("owner1".into()),
-                source_address: Some(std::net::IpAddr::from([10, 2, 0, 1])),
-                slots: None,
-            },
-            security: FabricSecurity::Trusted,
-        },
-    ];
-    let selected =
-        select_owner_transports(&coordinator, Some(owner_transports.clone()), 2).unwrap();
-    assert_eq!(selected, owner_transports);
 }
 
 #[test]
@@ -743,26 +689,6 @@ fn coordinator_interval_requires_monotone_complete_boundary_snapshots() {
     let mut reset = end;
     reset.insert(COORDINATOR_INTERVAL_COUNTERS[0], 9);
     assert!(coordinator_interval_delta(&baseline, &reset).is_err());
-}
-
-#[cfg(not(feature = "fabric"))]
-#[test]
-fn rejects_selected_ofi_before_services_when_feature_is_disabled() {
-    // parse_options rejects a missing external_remote_config (and, without
-    // nvmeof, the whole backend) before it reaches the transport, so check
-    // the transport guard it then applies directly.
-    let transport: Transport = serde_json::from_value(serde_json::json!({
-        "kind": "ofi",
-        "fabric": {"backend": "verbs", "domain": "mlx5_0"},
-        "security": "mutual-tls"
-    }))
-    .unwrap();
-    let error = transport.validate().unwrap_err().to_string();
-    assert!(
-        error.contains("OFI transport requires experimental-fabric"),
-        "{error}"
-    );
-    assert!(Transport::Tcp.validate().is_ok());
 }
 
 #[test]

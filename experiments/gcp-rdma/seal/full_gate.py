@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Full-profile package gate for the KV campaigns.
 
-Runs inside the guest-ABI container with libfabric 2.6.0 installed at
-/usr/local/lib (the guest image layout). Calls the exact guest admission
+Runs inside the guest-ABI container. Calls the exact guest admission
 (gcp_image_qualify.admit_package(..., 'full')), verifies every runtime path the
 full qualification profile uses, and records the static dependency walk.
 """
@@ -121,7 +120,7 @@ result = {
     'runtime_abi_max_glibc': abi_glibc,
     'runtime': runtime,
     'static_dependencies': static,
-    'proof': {key: proof[key] for key in ('manifest_sha256', 'binary_sha256', 'fabric_library', 'fabric_version')},
+    'proof': {key: proof[key] for key in ('manifest_sha256', 'binary_sha256')},
 }
 output.write_text(json.dumps(result, indent=2, sort_keys=True) + '\n')
 print(json.dumps({'admit_package_full': 'pass', 'max_glibc': abi_glibc,

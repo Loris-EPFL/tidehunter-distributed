@@ -36,19 +36,8 @@ fn trusted_tcp_is_explicit_recorded_and_never_a_default() {
         json!({"kind": "tcp-trusted"})
     );
     assert_eq!(selected.label(), "tcp-trusted");
-    assert!(selected.is_native() && !selected.is_fabric());
+    assert!(selected.is_native());
     assert_eq!(selected.security_label(), "trusted_network_no_tls");
-
-    // Like-for-like partners carry the same security class.
-    assert_eq!(
-        Transport::ofi(FabricBackend::Verbs, FabricSecurity::MutualTls).security_label(),
-        Transport::Tcp.security_label()
-    );
-    assert_eq!(
-        Transport::ofi(FabricBackend::Verbs, FabricSecurity::Trusted).security_label(),
-        Transport::TcpTrusted.security_label()
-    );
-    assert!(!Transport::Tcp.same_protocol(&Transport::TcpTrusted));
 }
 
 #[test]

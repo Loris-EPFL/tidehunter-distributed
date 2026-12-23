@@ -378,8 +378,7 @@ there is no external helper-directory argument or import from middleware.
 ## Freeze and build
 
 Requires Linux, Python 3 with PyYAML, OpenSSL, Rust/Cargo and the Sui build
-prerequisites; fabric builds additionally require the existing libfabric
-installation. Paths below are examples from the repository root. Use fresh
+prerequisites. Paths below are examples from the repository root. Use fresh
 output directories outside either source checkout and retain failed outputs.
 
 ```sh
@@ -392,7 +391,6 @@ python3 tidehunter-sharded-wal/experiments/sui-checkpoint/build.py build \
   --target /absolute/repository/sui/target --deadline 10800
 ```
 
-Add `--fabric` to `prepare` for `sharded-wal-fabric`/`experimental-fabric` builds.
 Preparation snapshots the exact tracked and nonignored untracked working files,
 including dirty edits and tracked deletions. It refuses escaping symlinks and
 source mutation during copying. Cargo metadata resolves the new local dependency
@@ -402,7 +400,7 @@ are archived before the build. Upstream checkouts are not modified.
 Builds run serially with bounded jobs/deadlines, `USE_TIDEHUNTER=1`, `--locked`,
 and `GIT_REVISION` set to the frozen Sui revision (Git metadata is not copied).
 The native Sui node and RocksDB auditor both enable `typed-store/tidehunter`;
-the remote node enables `sui-node/sharded-wal` (or `-fabric`). The storage
+the remote node enables `sui-node/sharded-wal`. The storage
 executable is the `kv-research` binary
 (`-p kv-research --bin kv-research --features test-utils`) in its real
 `--experimental-storage-node` mode; no benchmark workload runs in that mode. The
@@ -422,8 +420,8 @@ Frozen Python imports disable bytecode writes so they cannot mutate the source
 inventory. `build-bundle.tar.gz` includes source archive, binaries and build
 evidence; `build-receipt.json` binds the bundle.
 `portability.json` records `readelf --version-info` and `ldd` for each executable.
-Before uploading to an existing Ubuntu/apt guest, compare its glibc/libstdc++ and
-libfabric against those requirements; do not assume AL2023 or portability from
+Before uploading to an existing Ubuntu/apt guest, compare its glibc/libstdc++
+against those requirements; do not assume AL2023 or portability from
 the laptop. Dynamic system libraries are not silently substituted or bundled.
 
 ## Paired local replay
@@ -469,13 +467,6 @@ publication/index authority per DB, not a global WAL or NVMe-oF layer.
 Loopback is **one process per requested owner per selected DB**, not processes
 shared across unrelated DB identities. It is one laptop SSD/RAM pool, not a
 multi-NVMe or RDMA performance claim.
-
-Use `--local-transport fabric-tcp` (TLS) or `--local-transport fabric-tcp-native`
-(explicit trusted, no TLS) with a `--fabric` build for a complete paired replay
-through libfabric's loopback software provider. TCP/TLS remains the default.
-Both software-fabric modes reject non-loopback hosts and external guest roots;
-they validate correctness, not EFA hardware or RDMA speed.
-The runtime must find the same libfabric ABI used for the build.
 
 The main line has one durability and recovery contract: native page-cache
 acknowledgement and native CRC-prefix recovery, matching Sui's production
@@ -649,7 +640,7 @@ python3 /absolute/owned/checkpoint-build/sources/tidehunter-sharded-wal/experime
   --db-root /absolute/owned/cloud-run/remote/full_node_db/94970e38de08 \
   --guest-root /absolute/owned/unique-storage-run \
   --hosts 10.0.1.10,10.0.1.11 --owners 2 \
-  --transport efa --coordinator-cache-mib 8 --shard-cache-mib 0
+  --transport tcp --coordinator-cache-mib 8 --shard-cache-mib 0
 ```
 
 `external-manifest.json` contains every launch argv, ready/stop path, binary,
@@ -845,97 +836,8 @@ confirmation; no human `ssm:DescribeInstanceInformation` permission is needed.
 
 ### Native/TCP/EFA matrix
 
-The cloud supervisor accepts `transports: ["tcp", "efa"]`, `repetitions: 4`,
-`read_profile_limits: [0, 4096, 4096, 0]`,
-`write_profile_limits: [0, 128, 128, 0]`, and
-`native_write_profile_limits: [0, 640, 640, 0]`. Each repetition's limits apply
-equally to its two remote transports. Order alternates TCP/EFA and EFA/TCP;
-**each cell includes its own native control**, which remains first to export the
-authoritative shape. The first and last repetitions measure speed without
-opt-in RPC profiling; the middle two collect bounded diagnostic spans.
-Each transport therefore has two clean and two diagnostic observations with
-both transport orders represented. Report their observed difference, not an
-exact causal overhead estimate from so few samples. Always-on adapter timing
-and existing scrape diagnostics remain enabled; profiling is not free.
-
-Every cell gets new namespace UUIDs, coordinator/storage roots, systemd units,
-config hashes, resource receipts and S3 prefixes. All cells use the same source,
-six executable hashes, frozen fixture, per-cell cache budgets and durability settings.
-The previous cell's exact units and PID/start-time identities must be stopped
-before the next cell. The original fleet deadline is never extended.
-
-Admission verifies six same-type hosts in the named run-owned **cluster**
-placement group and exact availability zone. EFA cells require attached EFA
-interfaces, the exact hardware `efa` `FI_EP_RDM` provider, and positive
-`send_bytes` **and** `recv_bytes` deltas from sysfs devices bound to the `efa`
-driver on the controller and all five storage hosts. Raw before/after snapshots
-are retained. These counters establish host-wide hardware activity, not pure
-wire latency or per-process traffic attribution. Software or TCP fallback
-cannot qualify as EFA.
-
-The bootstrap records verbose `fi_info -v` output (`prov_name: efa`); replay
-preflight records summary output (`provider: efa`). The shared admission check
-accepts both formats but requires every reported provider to be exactly `efa`
-and the endpoint type to include `FI_EP_RDM`. This does not replace the six-host
-hardware traffic proof or permit software/layered fallback.
-
-#### Explicit EFA-direct comparison
-
-The optional `transports: ["tcp", "efa", "efa-direct"]` matrix alternates the listed
-order and its reverse between repetitions. The two-transport default is unchanged.
-`prepare_external.py --transport efa-direct` generates separately labeled hardware
-deployments. Local `run.py` remains TCP or software-fabric only: it never presents
-loopback as EFA-direct. Rebuild all six executables with `--fabric` before use.
-
-`efa-direct` selects fabric **`efa-direct` under provider `efa`**, not provider
-`efa-direct` and not the ordinary EFA message protocol. The new path has its own
-MTU fragmentation, bounded ordering and peer-consumption credits beneath the
-existing authenticated TLS stream. See the
-[transport contract](../../tidehunter-fabric/DESIGN.md). It is a two-sided message
-transport, not one-sided WAL access or NVMe-oF, and has no production fallback.
-
-`efa-native` uses the same direct message adapter **without software TLS or
-application peer authentication**. It is not one-sided RMA or NVMe-oF.
-Its `ca`, `cert` and `key` paths must be empty; preparation generates and exports
-no certificates for these cells. Network isolation and trusted members are
-required. Default TCP and both older EFA modes retain TLS.
-
-The protected full CI configuration now requests
-`transports: ["tcp", "efa", "efa-direct", "efa-native"]`, with a separate native
-control in every cell. The manual schema's two-transport default is unchanged.
-Before paid allocation, CI must rebuild and complete a same-source real-checkpoint
-`fabric-tcp-native` local replay and full-state audit. This prerequisite is wired
-but is not a claim that a new Sui replay or hardware run occurred locally.
-
-See the [implemented native message contract](../../tidehunter-fabric/DESIGN.md#trusted-native-message-mode-21-october)
-and [one-sided WAL design](../../docs/distributed/ONE_SIDED_WAL_READS_2026-10-21.md).
-
-New cell payloads bind `fabric_preflight_transport` in expected evidence. Their
-preflight runs `fi_info -p efa -f <fabric> -t FI_EP_RDM`; `efa-native` selects
-fabric `efa-direct`, not a fabric named `efa-native`. Every provider/fabric/endpoint
-must match. Both direct modes always require exact proof and positive device
-traffic on all six hosts. Historical ordinary-EFA receipts are not rewritten.
-
-Analysis emits all available matched pairs among TCP, EFA, EFA-direct and
-EFA-native using generic reference/candidate transport fields. Each pair requires matching
-source, workload, budgets, profile limits and repetition; every remote cell has
-its own native control. Software protocol checks do not establish hardware
-availability, EFA-direct latency, or improvement over regular EFA.
-
-
-The controller role needs `ec2:DescribePlacementGroups` in addition to the
-existing exact-run EC2/SSM permissions. Storage partition `i` may read only
-`<prefix>/deploy/cells/*/storage-i.tar.gz` and read/write its own
-`<prefix>/results/cells/*/storage/i/*` output objects, plus the shared bootstrap
-input. It must not receive other partitions' private keys.
-
-The controller archive retains `results/cells/<cell-id>/` with each paired
-replay, full audit, cell receipt, resource evidence, raw logs and node archives.
-EFA cells also retain provider output and raw counter proofs. Top-level
-`campaign-receipt.json` lists every requested cell; `placement-proof.json` binds
-the raw placement inventory to the source. Missing cells or failed proofs make
-the whole matrix incomplete, while completed and partial cell evidence is still
-exported before the exact-owned fleet termination attempt.
+The October 2026 EFA matrix ran control over libfabric, which the engine no
+longer has. Its recorded evidence stays readable with `analyze.py`.
 
 ## Metrics and interpretation
 

@@ -3,9 +3,9 @@
 //! client (`Client::exchange_correlated`) while its request runs on the owner.
 //! Primitives and the design reference are in `progress_wait`.
 //!
-//! Each loop keeps its single owner of transport, CQ and frame state; no thread,
-//! queue, shared CQ consumer or lock is added. A loop waits only when its sweep
-//! made no progress and no local work can need another sweep. Under
+//! Each loop keeps its single owner of transport and frame state; no thread,
+//! queue or lock is added. A loop waits only when its sweep made no progress and
+//! no local work can need another sweep. Under
 //! `PollingPolicy::Busy` only the durable-progress long poll waits.
 use super::super::progress_wait::{CompletionNotify, CompletionWake, WaitSet, WakeFd, Woke};
 use super::*;
@@ -56,7 +56,7 @@ pub(super) fn admission_deadline(name: Option<&'static str>) -> TcpError {
 
 impl Session {
     /// No buffered input or output that a readiness wait could leave unprocessed:
-    /// every frame retired (so no write interest), no decrypted plaintext pending
+    /// every frame written (so no write interest), no decrypted plaintext pending
     /// and no observed peer close. A partial frame or TLS record needs more
     /// socket bytes, which is exactly what the wait observes.
     fn wait_quiet(&self) -> bool {
@@ -66,13 +66,9 @@ impl Session {
             && !self.peer_closed
     }
 
-    /// Adds this session's transport readiness to `set`. `Ok(false)`: the OFI
-    /// provider has queued work (`fi_trywait` returned `-FI_EAGAIN`) or the
-    /// endpoint is not quiescent; the caller returns to its normal progress.
-    /// The idle wait for a drained session. For TCP, an initialized session
-    /// waits without a deadline on its socket and stop wakes; an initial
-    /// handshake or partial frame keeps its I/O deadline. A fabric session
-    /// keeps the provider's bounded CQ wait.
+    /// The idle wait for a drained session. An initialized session waits without
+    /// a deadline on its socket and stop wakes; an initial handshake or partial
+    /// frame keeps its I/O deadline.
     pub(super) fn idle_wait(
         &self,
         limits: TcpLimits,
@@ -90,12 +86,6 @@ impl Session {
             || self.peer_closed
         {
             return IdleWait::Skip;
-        }
-        if self.is_fabric() {
-            if !initialized || self.input_started.is_some() || !self.supports_fabric_idle_wait() {
-                return IdleWait::Skip;
-            }
-            return IdleWait::Until(Instant::now() + IDLE_SHUTDOWN_CHECK_INTERVAL);
         }
         let handshake = (!initialized).then(|| idle_since + limits.io_timeout);
         let partial = self.input_started.map(|began| began + limits.io_timeout);
@@ -128,36 +118,12 @@ impl Session {
             return Ok(false);
         }
         let began = profile.as_ref().map(|_| Instant::now());
-        if set.wait().map_err(TcpError::wait_unavailable)? == Woke::Transport {
-            self.check_control_peer(true)?;
-        }
+        set.wait().map_err(TcpError::wait_unavailable)?;
         if let Some(profile) = profile {
             profile.polling.idle_wait_calls += 1;
             profile.polling.idle_wait_ns += began.map_or(0, elapsed_ns);
         }
         Ok(true)
-    }
-
-    fn add_transport(&mut self, set: &mut WaitSet) -> Result<bool, TcpError> {
-        #[cfg(feature = "experimental-fabric")]
-        if let Some(endpoint) = self.sock.fabric.as_mut() {
-            // `OwnerProgress::refusal` keeps an owner endpoint without a wait fd
-            // out of here; a lost capability (`Unsupported` or a fatal arm) is a
-            // transport error of this session.
-            return set.armed_cq(endpoint.arm_wait_fd(), &self.sock.socket);
-        }
-        set.socket(&self.sock.socket)?;
-        Ok(true)
-    }
-
-    /// Whether [`Self::add_transport`] can watch this transport at all: an OFI
-    /// endpoint without a completion queue wait fd cannot.
-    fn can_wait(&self) -> bool {
-        #[cfg(feature = "experimental-fabric")]
-        if let Some(endpoint) = self.sock.fabric.as_ref() {
-            return endpoint.has_wait_fd();
-        }
-        true
     }
 }
 
@@ -211,30 +177,6 @@ impl<'a> OwnerProgress<'a> {
         self.completion.notify().map(Some)
     }
 
-    /// A durable-progress poll this session cannot park without spinning: its
-    /// OFI endpoint has no CQ wait fd. The session refuses the poll before
-    /// control admission with a correlated `Response::Error` (an existing
-    /// variant) and stays open, so the coordinator can tell this refusal from
-    /// peer loss (`TcpError::is_wait_unavailable`) and stop selecting the route.
-    pub(super) fn refusal(stream: &Session, request: &Request) -> Option<String> {
-        #[cfg(feature = "experimental-fabric")]
-        if matches!(request, Request::DurableProgress { .. })
-            && let Some(endpoint) = stream.sock.fabric.as_ref()
-            && !endpoint.has_wait_fd()
-        {
-            let provider = endpoint.provider_info();
-            return Some(format!(
-                "{}: owner provider {} has no completion queue wait fd ({})",
-                super::super::progress_wait::WAIT_UNAVAILABLE,
-                provider.provider,
-                provider.geometry.cq_wait
-            ));
-        }
-        #[cfg(not(feature = "experimental-fabric"))]
-        let _ = (stream, request);
-        None
-    }
-
     /// The control owner admitted durable-progress request `id`.
     pub(super) fn submitted(&mut self, id: u64) {
         self.long_poll = Some(id);
@@ -252,9 +194,8 @@ impl<'a> OwnerProgress<'a> {
     }
 
     /// End of a sweep. Returns `true` when the sweep ended in a readiness wait;
-    /// `false` keeps the session's ordinary idle or active path (including an
-    /// OFI CQ that could not be armed now). `quiet`: no held, deferred or
-    /// queued request. `workers`: requests on the control workers. Each of them
+    /// `false` keeps the session's ordinary idle or active path. `quiet`: no
+    /// held, deferred or queued request. `workers`: requests on the control workers. Each of them
     /// signals the completion eventfd after it published its reply, so when
     /// every pending request is on a worker, only such a reply, the peer, a
     /// stop or the earliest request deadline can give this session work. Under
@@ -295,7 +236,6 @@ impl<'a> OwnerProgress<'a> {
             // A partial request frame keeps its own I/O deadline on the active
             // path; our clients send nothing while they wait for a reply.
             || stream.input_started.is_some()
-            || !stream.can_wait()
         {
             return Ok(false);
         }
@@ -307,9 +247,7 @@ impl<'a> OwnerProgress<'a> {
         };
         // The owner deadline backs up a long poll's own reply at its deadline.
         let mut set = WaitSet::new(deadline);
-        if !stream.add_transport(&mut set)? {
-            return Ok(false);
-        }
+        set.socket(&stream.sock.socket)?;
         set.completion(completion)?;
         set.stop(self.shutdown)?;
         set.stop(self.close)?;
@@ -321,11 +259,7 @@ impl<'a> OwnerProgress<'a> {
         // Every outcome sweeps again: shutdown is the loop condition, a
         // completion is harvested, transport readiness is read, and an expired
         // deadline is reported by the deadline checks.
-        if set.wait().map_err(TcpError::wait_unavailable)? == Woke::Transport {
-            // An OFI liveness socket is readable only at peer close or on
-            // unexpected data; check it now, not after its periodic interval.
-            stream.check_control_peer(true)?;
-        }
+        set.wait().map_err(TcpError::wait_unavailable)?;
         if let Some(profile) = profile {
             profile.polling.idle_wait_calls += 1;
             profile.polling.idle_wait_ns += began.map_or(0, elapsed_ns);
@@ -337,10 +271,9 @@ impl<'a> OwnerProgress<'a> {
 impl Client {
     /// Wait for readiness instead of the active pause while control request
     /// `id` awaits its reply, at most until the exchange deadline. Returns
-    /// `true` when this sweep ended in a wait, `false` when local work
-    /// remains, the policy is Busy or the transport cannot be watched. The stop
-    /// wake of a progress client ends the exchange with an error; it never
-    /// certifies or skips anything.
+    /// `true` when this sweep ended in a wait, `false` when local work remains
+    /// or the policy is Busy. The stop wake of a progress client ends the
+    /// exchange with an error; it never certifies or skips anything.
     pub(super) fn park_reply(&mut self, id: u64) -> Result<bool, TcpError> {
         match self.wait_reply(id) {
             Ok(Some(Woke::Stop)) => {
@@ -369,11 +302,8 @@ impl Client {
                 return Ok(None);
             }
         }
-        // A progress client's exchange exists to wait, under either policy. Its
-        // owner refuses the poll when the transport cannot be watched.
-        if self.progress_wait.is_none()
-            && (self.polling == PollingPolicy::Busy || !self.stream.can_wait())
-        {
+        // A progress client's exchange exists to wait, under either policy.
+        if self.progress_wait.is_none() && self.polling == PollingPolicy::Busy {
             return Ok(None);
         }
         let Some((control, deadline)) = self.reactor.control else {
@@ -387,65 +317,38 @@ impl Client {
             return Ok(None);
         }
         let mut set = WaitSet::new(deadline);
-        if !self.stream.add_transport(&mut set)? {
-            return Ok(None);
-        }
+        set.socket(&self.stream.sock.socket)?;
         if let Some(wait) = &self.progress_wait {
             set.stop(&wait.stop)?;
             #[cfg(test)]
             set.instrument(wait.hook.as_ref(), id);
         }
-        let woke = set.wait().map_err(TcpError::wait_unavailable)?;
-        if woke == Woke::Transport {
-            self.stream.check_control_peer(true)?;
-        }
-        Ok(Some(woke))
-    }
-
-    /// Whether this session's transport has a descriptor a wait can watch.
-    pub(crate) fn session_can_wait(&self) -> bool {
-        self.stream.can_wait()
+        Ok(Some(set.wait().map_err(TcpError::wait_unavailable)?))
     }
 
     /// Park until the pending correlated session exchange's reply or `wake_fd`
     /// becomes readable, bounded only by that exchange's existing deadline.
-    /// `Ok(false)` means the session is not quiet (buffered output or a
-    /// transport without a wait fd), so the caller must progress instead of
-    /// parking.
+    /// Without such an exchange, or with buffered output, it returns at once:
+    /// the caller progresses instead of parking.
     pub(crate) fn wait_session_reply_or_wake(
         &mut self,
         wake_fd: std::os::fd::RawFd,
-    ) -> Result<bool, TcpError> {
+    ) -> Result<(), TcpError> {
         let Some((_, deadline)) = self.reactor.control else {
-            return Ok(false);
+            return Ok(());
         };
         if !self.stream.wait_quiet() {
-            return Ok(false);
+            return Ok(());
         }
         let mut set = WaitSet::new(deadline);
-        let transport = match self.stream.add_transport(&mut set) {
-            Ok(transport) => transport,
-            Err(error) if error.is_wait_unavailable() => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        if !transport {
-            return Ok(false);
-        }
+        set.socket(&self.stream.sock.socket)?;
         set.wake_fd(wake_fd).map_err(TcpError::wait_unavailable)?;
-        match set.wait().map_err(TcpError::wait_unavailable)? {
-            Woke::Transport => {
-                // A lost peer must resume here as it does in
-                // `progress_session`, not end the database.
-                if let Err(error) = self.stream.check_control_peer(true) {
-                    self.session_failed("session_wait", error)?;
-                }
-            }
-            Woke::Completion => {
-                crate::distributed::sys::consume_eventfd(wake_fd).map_err(TcpError::component)?;
-            }
-            Woke::Stop | Woke::Deadline | Woke::Spurious => {}
+        // A lost peer shows in the next progress turn, which resumes a
+        // transport break.
+        if set.wait().map_err(TcpError::wait_unavailable)? == Woke::Completion {
+            crate::distributed::sys::consume_eventfd(wake_fd).map_err(TcpError::component)?;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Test hook: instrument this client's progress-lane waits.

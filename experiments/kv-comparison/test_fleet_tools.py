@@ -460,7 +460,7 @@ class FleetToolsTests(unittest.TestCase):
         command = ['cargo', '--config', 'build.rustflags=["-C","target-cpu=x86-64"]',
                    'build', '--release', '--frozen', '--target', cloud_package.TARGET,
                    '-p', 'kv-research', '--bin', 'kv-research', '--no-default-features',
-                   '--features', 'fabric,test-utils']
+                   '--features', 'test-utils']
         expected = command[:command.index('-p')] + ['-p', 'tidehunter', '--example',
                                                     'admission_options', '--no-default-features']
         self.assertEqual(cloud_package.admission_options_command(command), expected)
@@ -475,10 +475,10 @@ class FleetToolsTests(unittest.TestCase):
                 self.assertEqual(cloud_package.admit_admission_options(receipt, command, path), elf)
                 with self.assertRaisesRegex(ValueError, 'unbound'):
                     cloud_package.admit_admission_options(None, command, path)
-                bad = copy.deepcopy(receipt); bad['build_command'] += ['--features', 'fabric']
+                bad = copy.deepcopy(receipt); bad['build_command'] += ['--features', 'test-utils']
                 with self.assertRaises(ValueError):
                     cloud_package.admit_admission_options(bad, command, path)
-                bad = copy.deepcopy(elf); bad['needed'] += ['libfabric.so.1']
+                bad = copy.deepcopy(elf); bad['needed'] += ['libfdb_c.so']
                 with patch.object(cloud_package, 'elf_identity', return_value=bad):
                     with self.assertRaises(ValueError):
                         cloud_package.admit_admission_options(dict(build_command=expected, binary=bad), command, path)

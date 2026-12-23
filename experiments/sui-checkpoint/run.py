@@ -613,10 +613,6 @@ def validate_resources(resources, manifest, binding, stages):
             raise ValueError('external healthy samples do not span remote replay')
 
 
-def is_fabric_transport(value):
-    return deployment.canonical_transport(value)['kind'] == 'ofi'
-
-
 def validate_profiles(counters, databases, write_limit):
     for name, stats in counters.items():
         expected = len(databases[name]['endpoints'])
@@ -636,10 +632,6 @@ def validate_profiles(counters, databases, write_limit):
                 or any(stats.get('write_profile_storage_' + field) != 0
                        for field in ('append_errors', 'persist_errors'))):
             raise ValueError(f'bounded write profile lacks complete successful append/persistence coverage: {name}')
-        if (is_fabric_transport(databases[name]['tls']['transport'])
-                and any((stats.get(prefix + 'cq_timed_calls') or 0) <= 0
-                        for prefix in ('write_profile_client_transport_', 'write_profile_transport_'))):
-            raise ValueError('fabric write completion-queue profiling is unavailable')
 
 
 def validate_native_profiles(counters, limit):
@@ -1393,8 +1385,6 @@ def main():
                         default=campaign_ledger.DEFAULT_COORDINATOR_CACHE_MIB,
                         help='coordinator read cache in MiB; the campaign default is 0 (off)')
     parser.add_argument('--shard-cache-mib', type=int, default=0)
-    parser.add_argument('--local-transport', choices=('tcp', *deployment.SOFTWARE_TRANSPORTS), default='tcp',
-                        help='loopback correctness provider; never hardware EFA evidence')
     parser.add_argument('--owners', type=int, default=2,
                         help='distinct RF1 owner processes/hosts per database (default 2; no five-owner assumption)')
     parser.add_argument('--fragment-mib', type=int,
@@ -1510,8 +1500,6 @@ def main():
         raise ValueError(floor_error)
     if not 1 <= args.tail_checkpoints <= 1024:
         raise ValueError('tail checkpoint sample must be 1..1024')
-    if args.external_config and args.local_transport != 'tcp':
-        raise ValueError('local transport cannot override an external deployment')
     build_root, fixture, root = args.build.resolve(strict=True), args.fixture.resolve(strict=True), args.output.resolve()
     manifest = read_json(build_root / 'build-manifest.json')
     if manifest['protocol'] != 9 or build.digest(build_root/'sources.tar.gz') != manifest['source_archive_sha256']:
@@ -1526,8 +1514,6 @@ def main():
             raise ValueError(blob_error)
     if set(manifest['binaries']) != {'sui-node-native','sui-node-remote','storage-node','state-audit','rocksdb-audit'}:
         raise ValueError('build manifest lacks the exact required executable set')
-    if args.local_transport in deployment.SOFTWARE_TRANSPORTS and not manifest['fabric']:
-        raise ValueError('software fabric validation requires a fabric-enabled build')
     sources = read_json(build_root/'source-manifest.json')
     if build.digest(build_root/'source-manifest.json') != manifest['source_manifest_sha256']:
         raise ValueError('source manifest differs')
@@ -1598,7 +1584,6 @@ def main():
         read_profile_limit=args.read_profile_limit,
         native_write_profile_limit=args.native_write_profile_limit,
         mutex_count=mutex_count)
-    env = deployment.process_environment(env, transport='tcp' if args.external_config else args.local_transport)
     owned=Owned(output,env,shutdown_grace=args.shutdown_grace_seconds)
     producer_env = checkpoint.source_environment(prior)
     result=dict(schema=1,metrics_schema=3,protocol=9,backend='tidehunter-sharded-wal',cell_id=args.cell_id,
@@ -1607,7 +1592,7 @@ def main():
         checkpoint_digest=replay_digest,source_checkpoint_digest=expected_digest,
         build_manifest_sha256=build.digest(build_root/'build-manifest.json'),source_archive_sha256=manifest['source_archive_sha256'],
         binaries=manifest['binaries'],configurations=configs,
-        environment={k:v for k,v in env.items() if k.startswith(('RUST_LOG','TOKIO_','USE_TIDEHUNTER','TH_','SUI_TH_','SUI_CHECKPOINT_','LD_LIBRARY_PATH','FI_'))},
+        environment={k:v for k,v in env.items() if k.startswith(('RUST_LOG','TOKIO_','USE_TIDEHUNTER','TH_','SUI_TH_','SUI_CHECKPOINT_','LD_LIBRARY_PATH'))},
         knobs=dict(driver_concurrency=args.driver_concurrency, pacing_ms=args.pacing_ms,
                    pacing_available=pacing_available, checkpoints=args.checkpoints,
                    checkpoint_limit=tip, source_checkpoint_limit=source_tip,
@@ -1639,7 +1624,6 @@ def main():
         cache=dict(coordinator_bytes=args.coordinator_cache_mib*deployment.MIB,shard_bytes=args.shard_cache_mib*deployment.MIB),
         owners=args.owners,
         topology=f'{args.owners} physical owners per database; '+('external hosts' if args.external_config else 'loopback, one SSD/shared host memory'),
-        local_transport=None if args.external_config else args.local_transport,
         read_profile_limit=args.read_profile_limit,write_profile_limit=args.write_profile_limit,
         native_write_profile_limit=args.native_write_profile_limit,
         started_unix=time.time())
@@ -1682,8 +1666,6 @@ def main():
             if Path(config['root']) != remote_root or set(config['databases']) != set(schema):
                 raise ValueError('external namespace/root coverage differs')
             for name, database in config['databases'].items():
-                if deployment.is_software(database['tls']['transport']):
-                    raise ValueError('external software fabric is loopback-only in the native engine')
                 if (len(database['endpoints']) != args.owners
                         or len(set(e['address'].rsplit(':',1)[0] for e in database['endpoints'])) != args.owners):
                     raise ValueError(f'external mode requires {args.owners} distinct storage hosts per DB')
@@ -1707,7 +1689,7 @@ def main():
             config,nodes=deployment.prepare(config_path.parent,schema,remote_root,
                 shape_yamls={name:(output/'native-schema'/name/'shape.yaml').read_text() for name in schema},
                 hosts=['127.0.0.1']*args.owners, owners=args.owners,
-                port=args.port,transport=args.local_transport,coordinator_cache=result['cache']['coordinator_bytes'],
+                port=args.port,transport='tcp',coordinator_cache=result['cache']['coordinator_bytes'],
                 shard_cache=result['cache']['shard_bytes'],write_profile_limit=args.write_profile_limit,
                 live_transport='tcp')
             for index,node in enumerate(nodes):

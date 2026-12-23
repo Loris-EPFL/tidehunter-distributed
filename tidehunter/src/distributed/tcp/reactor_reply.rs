@@ -79,16 +79,6 @@ pub(super) fn answer_session_probe(
     Ok(true)
 }
 
-/// Removes the front output frame once its completion fence has retired.
-/// Check and removal share one borrow, so no unreachable `pop_front` result exists.
-pub(super) fn pop_retired(output: &mut VecDeque<Output>, completed: u64) -> Option<Output> {
-    if output.front()?.fence? <= completed {
-        output.pop_front()
-    } else {
-        None
-    }
-}
-
 // Stable diagnostic codes, independent of bincode enum discriminants and
 // features; codes of removed requests are never reused. The table is
 // documented in owner_events.rs. The macro defines the match, the code list
@@ -259,7 +249,7 @@ pub(super) fn retire_responses(
     mut diagnostics: Option<&mut ConnectionProfile>,
     replay_stages: &mut super::replay_page::ReplayStages,
 ) {
-    // Completion of plaintext/TLS submission alone never refunds reply leases.
+    // A reply's credit is refunded once the socket accepted its whole frame.
     pending.retain(|id, request| {
         let keep = !request.response_queued || stream.output_pending(*id);
         if !keep {

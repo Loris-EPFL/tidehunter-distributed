@@ -66,9 +66,6 @@ def make_seal(root, engine, campaigns=ALL_CAMPAIGNS):
     }
     write(root / 'full-profile-gate.json', gate)
     (root / 'full-profile-ldd.txt').write_text('ok\n')
-    (root / 'fabric/lib').mkdir(parents=True)
-    (root / 'fabric/lib/libfabric.so.1.32.0').write_bytes(b'fabric')
-    (root / 'fabric/lib/libfabric.so.1').symlink_to('libfabric.so.1.32.0')
     sealed = {}
     for name in campaigns:
         spec = {'suite': 'kv', 'name': name}

@@ -281,8 +281,6 @@ pub(crate) fn visit_write_connection_profile(
     fields!(
         "write_profile_client_socket_",
         profile.client.socket;
-        fabric_drain_ns,
-        fabric_drains,
         read_ns,
         write_ns,
         timeout_setup_ns,
@@ -295,8 +293,6 @@ pub(crate) fn visit_write_connection_profile(
     fields!(
         "write_profile_server_socket_",
         profile.socket;
-        fabric_drain_ns,
-        fabric_drains,
         read_ns,
         write_ns,
         timeout_setup_ns,
@@ -310,63 +306,18 @@ pub(crate) fn visit_write_connection_profile(
         "write_profile_client_transport_",
         profile.client_transport;
         frame_gate_stalls,
-        retirement_stalls,
         frames_submitted,
-        frames_retired,
         output_frames,
         peak_output_frames,
         output_bytes,
         peak_output_bytes,
-        awaiting_retirement_frames,
         retained_reply_credit_bytes,
         peak_retained_reply_credit_bytes,
-        cq_polls,
-        cq_empty_polls,
-        cq_completions,
-        cq_max_poll_gap_ns,
-        control_peer_checks,
         output_queue_ns,
         output_queue_samples,
         output_submit_ns,
         output_submit_samples,
-        output_retire_ns,
-        output_retire_samples,
-        send_copy_ns,
-        send_copy_calls,
-        send_copy_bytes,
-        receive_copy_ns,
-        receive_copy_calls,
-        receive_copy_bytes,
-        send_post_ns,
-        send_post_calls,
-        send_post_bytes,
-        send_post_would_block,
-        send_post_errors,
-        receive_post_ns,
-        receive_post_calls,
-        receive_post_bytes,
-        receive_post_would_block,
-        receive_post_errors,
-        cq_call_ns,
-        cq_timed_calls,
-        cq_error_call_ns,
-        cq_error_calls,
-        cq_dispatch_ns,
-        cq_dispatch_calls,
-        cq_dispatch_errors,
-        cq_poll_gap_ns,
-        cq_poll_gap_samples,
-        cq_poll_gap_max_ns,
     );
-    if profile.client_transport.cq_timed_calls != 0 {
-        fields!(
-            "write_profile_client_transport_",
-            profile.client_transport;
-            tx_all_slots_pending_polls,
-            rx_no_posted_slots_polls,
-            rx_unread_slots_polls,
-        );
-    }
     work!(
         "write_profile_client_transport_frame_encode_",
         profile.client_transport.frame_encode
@@ -403,63 +354,18 @@ pub(crate) fn visit_write_connection_profile(
         "write_profile_transport_",
         profile.transport;
         frame_gate_stalls,
-        retirement_stalls,
         frames_submitted,
-        frames_retired,
         output_frames,
         peak_output_frames,
         output_bytes,
         peak_output_bytes,
-        awaiting_retirement_frames,
         retained_reply_credit_bytes,
         peak_retained_reply_credit_bytes,
-        cq_polls,
-        cq_empty_polls,
-        cq_completions,
-        cq_max_poll_gap_ns,
-        control_peer_checks,
         output_queue_ns,
         output_queue_samples,
         output_submit_ns,
         output_submit_samples,
-        output_retire_ns,
-        output_retire_samples,
-        send_copy_ns,
-        send_copy_calls,
-        send_copy_bytes,
-        receive_copy_ns,
-        receive_copy_calls,
-        receive_copy_bytes,
-        send_post_ns,
-        send_post_calls,
-        send_post_bytes,
-        send_post_would_block,
-        send_post_errors,
-        receive_post_ns,
-        receive_post_calls,
-        receive_post_bytes,
-        receive_post_would_block,
-        receive_post_errors,
-        cq_call_ns,
-        cq_timed_calls,
-        cq_error_call_ns,
-        cq_error_calls,
-        cq_dispatch_ns,
-        cq_dispatch_calls,
-        cq_dispatch_errors,
-        cq_poll_gap_ns,
-        cq_poll_gap_samples,
-        cq_poll_gap_max_ns,
     );
-    if profile.transport.cq_timed_calls != 0 {
-        fields!(
-            "write_profile_transport_",
-            profile.transport;
-            tx_all_slots_pending_polls,
-            rx_no_posted_slots_polls,
-            rx_unread_slots_polls,
-        );
-    }
     work!(
         "write_profile_transport_frame_encode_",
         profile.transport.frame_encode
@@ -1246,17 +1152,6 @@ impl Db {
             Backend::Native(_) => None,
         }
     }
-    /// Provider setup evidence from owner-monitor connections, not all lanes.
-    #[cfg(feature = "experimental-fabric")]
-    pub fn fabric_provider_evidence(
-        &self,
-    ) -> Option<Vec<super::remote_db::FabricProviderEvidence>> {
-        match &self.backend {
-            Backend::Remote(remote) => Some(remote.db.fabric_provider_evidence()),
-            Backend::Native(_) => None,
-        }
-    }
-
     /// Snapshot sampled owner spans by configured partition without network I/O.
     /// Native backends have no remote owner partitions.
     pub fn visit_read_profile_partitions(&self, mut set: impl FnMut(u32, &'static str, u64)) {
@@ -1367,7 +1262,6 @@ impl Db {
         set("read_profile_enabled", 0);
         set("read_profile_server_available", 0);
         set("read_profile_transport_progress_available", 0);
-        set("read_profile_transport_cq_available", 0);
         set("scalar_read_ns_available", 0);
         set("bulk_read_ns_available", 0);
         set("read_index_ns_available", 0);
@@ -1587,7 +1481,6 @@ impl Db {
         set("read_profile_enabled", 0);
         set("read_profile_server_available", 0);
         set("read_profile_transport_progress_available", 0);
-        set("read_profile_transport_cq_available", 0);
         set("scalar_read_ns_available", 0);
         set("bulk_read_ns_available", 0);
         set("read_index_ns_available", 0);

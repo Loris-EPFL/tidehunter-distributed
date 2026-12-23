@@ -13,27 +13,14 @@ use super::super::host::{DatabaseProvisionSpec, HostCore, HostStatus};
 use super::super::progress_wait::{WaitSet, Woke};
 use super::*;
 
-/// Bound of one fallback sleep when the fabric provider does not park.
-const HOST_FABRIC_WAIT: Duration = Duration::from_millis(1);
-
-/// Wait for host-session I/O readiness or shutdown. TCP arms the socket and the
-/// stop wake. A fabric session uses the provider's bounded CQ wait; without a
-/// provider wait capability it keeps the short host sleep.
+/// Wait for host-session I/O readiness or shutdown: the socket and the stop
+/// wake.
 fn wait_host_io(
     stream: &mut Session,
     deadline: Option<Instant>,
     shutdown: Option<&ServeShutdown>,
     write: bool,
 ) -> Result<(), TcpError> {
-    if stream.is_fabric() {
-        let wait_deadline =
-            deadline.unwrap_or_else(|| Instant::now() + IDLE_SHUTDOWN_CHECK_INTERVAL);
-        let (progressed, waited) = stream.progress(Some(wait_deadline))?;
-        if !progressed && waited.is_none() && !shutdown.is_some_and(ServeShutdown::is_stopped) {
-            thread::sleep(HOST_FABRIC_WAIT);
-        }
-        return Ok(());
-    }
     let mut set = WaitSet::new_until(deadline);
     if write {
         set.socket_write(&stream.sock.socket)?;
@@ -81,7 +68,7 @@ fn receive_request(
                 "owner I/O deadline expired: a request frame stayed incomplete",
             ));
         }
-        let (progressed, _) = stream.progress(None)?;
+        let progressed = stream.progress()?;
         match stream.receive(limits.max_frame_bytes) {
             Ok(Some((frame, frame_len))) => {
                 let envelope = stream.decode(&frame[..frame_len], limits.max_frame_bytes)?;
@@ -123,7 +110,7 @@ fn send_response(
                 "owner I/O deadline expired while sending a host response",
             ));
         }
-        let (progressed, _) = stream.progress(None)?;
+        let progressed = stream.progress()?;
         if !progressed {
             wait_host_io(stream, Some(deadline), Some(shutdown), true)?;
             if shutdown.is_stopped() {
@@ -395,7 +382,6 @@ impl HostClient {
             tls,
             client_config,
             Instant::now() + timeout,
-            false,
         )?
         .session;
         let mut client = Self {
@@ -513,7 +499,7 @@ impl HostClient {
                     ),
                 ));
             }
-            let (progressed, _) = self.stream.progress(None)?;
+            let progressed = self.stream.progress()?;
             let Some((frame, frame_len)) = self.stream.receive(self.frame_limit)? else {
                 if !progressed {
                     let writable = !self.stream.output.is_empty();

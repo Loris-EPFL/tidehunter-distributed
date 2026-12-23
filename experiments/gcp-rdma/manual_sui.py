@@ -127,13 +127,13 @@ def write_json(path, value):
     os.replace(temporary, path)
 
 
-def fleet_hosts(fleet, names, *, transport, live_transport):
+def fleet_hosts(fleet, names, *, live_transport):
     """Resolve owner fleet names to their control and live-target addresses.
 
     A campaign guest has two NICs: `internal_ip` on the default subnet and
-    `rdma_ip` on the falcon-rdma subnet. TCP uses the default subnet. A verbs
-    control fabric and NVMe/RDMA use the falcon-rdma subnet, because the verbs
-    provider binds the IRDMA NIC and `nvmet` exports its target there.
+    `rdma_ip` on the falcon-rdma subnet. TCP control uses the default subnet.
+    NVMe/RDMA uses the falcon-rdma subnet, because `nvmet` exports its target
+    on the IRDMA NIC there.
     `prepare_external.py` writes the control listen address and, separately,
     the live target pool address from these two lists.
     """
@@ -142,8 +142,7 @@ def fleet_hosts(fleet, names, *, transport, live_transport):
         # A rehearsal passes reachable addresses instead of fleet names.
         return names, names
     by_name = {host['name']: host for host in fleet if isinstance(host, dict)}
-    verbs = deployment.canonical_transport(transport).get('fabric', {}).get('backend') == 'verbs'
-    control_key = 'rdma_ip' if verbs else 'internal_ip'
+    control_key = 'internal_ip'
     live_key = 'rdma_ip' if live_transport == 'rdma' else 'internal_ip'
     control, live = [], []
     for name in names:
@@ -174,7 +173,7 @@ def plan(coordinator, owners):
 class SuiLauncher:
     def __init__(self, *, remote, build_root, fixture, output, guest_root, stage_dir,
                  config_dir, resources, owners=2,
-                 fragment_mib=None, deadline=900, extra_run=(), transport='efa',
+                 fragment_mib=None, deadline=900, extra_run=(), transport='tcp',
                  live_transport='rdma', coordinator_cache_mib=None, shard_cache_mib=0,
                  schema=None, disk_sample_seconds=10, port=OWNER_CONTROL_PORT,
                  ledger=None, cell_id='sui-replay', stage='stage1', resume=False,
@@ -287,7 +286,6 @@ class SuiLauncher:
     def endpoints(self):
         """The owner control and live-target addresses this replay dials."""
         return fleet_hosts(getattr(self.remote, 'fleet', None), self.hosts,
-                           transport=self.transport,
                            live_transport=self.live_transport)
 
     def install(self):
@@ -894,8 +892,7 @@ def main():
     parser.add_argument('--stage', default='stage1')
     parser.add_argument('--list', nargs='?', const='all', choices=('stage1', 'stage2', 'all'),
                         help='print the reviewed manual_sui cell table and exit')
-    parser.add_argument('--transport', choices=('tcp', 'tcp-trusted',
-                        *deployment.HARDWARE_TRANSPORTS), default='tcp')
+    parser.add_argument('--transport', choices=('tcp', 'tcp-trusted'), default='tcp')
     parser.add_argument('--live-transport', choices=deployment.LIVE_TRANSPORTS,
                         default='rdma')
     parser.add_argument('--fragment-mib', type=int,

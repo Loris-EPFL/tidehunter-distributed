@@ -203,73 +203,30 @@ The pinned release/reference sources are [foundationdb-rs 0.11.0 prerequisites a
 
 ## Evidence boundary
 
-Build the optional OFI benchmark path with the Cargo feature `fabric` (engine
-and example targets use `experimental-fabric`). Ordinary TCP/native builds do
-not link libfabric. Feature selection does not install or qualify a provider;
-runtime/provider admission remains explicit and fails rather than downgrading.
-
-The constructors query live metadata. Actual-server qualification must retain the deployment receipt, executable/configuration identities and full-payload/ordered-group checks; compilation and mocked configuration tests are not live-server evidence. The separate five-host `cloud_layout.py` contract also verifies physical placement and effective acknowledgement controls. Local loopback qualification does not establish independent-NVMe or EFA performance. Cloud measurements require the source-bound release package and real hardware admission described in `experiments/kv-comparison/README.md`.
+The constructors query live metadata. Actual-server qualification must retain the deployment receipt, executable/configuration identities and full-payload/ordered-group checks; compilation and mocked configuration tests are not live-server evidence. The separate five-host `cloud_layout.py` contract also verifies physical placement and effective acknowledgement controls. Local loopback qualification does not establish independent-NVMe or RDMA performance. Cloud measurements require the source-bound release package and real hardware admission described in `experiments/kv-comparison/README.md`.
 
 For `kv-research`, invoke a run with the ordinary `--config`/`--output`
 interface; select backend kind `tidehunter` and provide `backend.options.transport`
-as a structured engine `Transport` object. The example transport configuration
-is:
-
-```json
-{"kind":"ofi","fabric":{"backend":"verbs","domain":"mlx5_0","source_address":"10.1.0.2"},"security":"trusted"}
-```
+as a structured engine `Transport` object: `{"kind":"tcp"}` or
+`{"kind":"tcp-trusted"}`.
 
 Transport configuration for the Tidehunter example/benchmark harness uses
 `--transport-config JSON_FILE`.
 
-Historical `tidehunter_efa`, `tidehunter_efa_direct`, `tidehunter_efa_native`
-and `tidehunter_efa_trusted` remain immutable case labels in existing result
-artifacts only: the EFA and EFA-direct backends were removed and remain in the
-`archive/multi-design` tag. The runtime backend kind is `tidehunter`, with
-selection in `backend.options.transport`; do not introduce separate verbs
-runtime kinds or reinterpret historical results.
+Historical `tidehunter_efa*`, `tidehunter_verbs*` and `tidehunter_software_tcp*`
+remain immutable case labels in existing result artifacts only: the EFA and OFI
+control transports were removed. The runtime backend kind is `tidehunter`, with
+selection in `backend.options.transport`; do not reinterpret historical results.
 
 ## Tidehunter transport adapters and external owner preparation
 
 The distributed adapter runtime uses one backend kind, `tidehunter`, one
 engine `Transport`, and the shared `tidehunter/examples/support/tcp_cluster.rs`
-harness. It preserves the same keyshape, owner protocol, WAL acknowledgement
-and RF1 semantics across transports. Historical case identifiers remain
-reporting labels, not transport/configuration aliases:
-
-| Case ID (existing result labels stay historical; other IDs are explicit selections) | Structured engine selection | Security/data path |
-|---|---|---|
-| `tidehunter_tcp` | `{"kind":"tcp"}` | Existing TCP with mutual TLS; default and no native library linkage. |
-| `tidehunter_verbs` / `tidehunter_verbs_native` | `{"kind":"ofi","fabric":{"backend":"verbs"},"security":"mutual-tls"}` / same with `trusted` | Generic verbs path; distinct trust labels. |
-| `tidehunter_software_tcp` / `tidehunter_software_tcp_native` | `{"kind":"ofi","fabric":{"backend":"software-tcp"},"security":"mutual-tls"}` / same with `trusted` | Software OFI provider; correctness control, never hardware proof. |
-
-The canonical `Transport` configuration is an object, not a backend string.
-For a host-bound selection, add that host's optional `domain` and
-`source_address` inside `fabric`; selectors can differ by host, but provider
-and security must agree between peers. Source-IP support is provider-specific:
-verbs accepts IPv4 only because the pinned RxM layer
-lists `FI_SOCKADDR`/`FI_SOCKADDR_IN` (regardless of core verbs IPv6 support);
-software-tcp accepts IPv4/IPv6 when the returned OFI address supports it.
-No source selector means provider-default selection. Metadata reports the
-selected parseable source; an explicit selector must match it.
-
-```json
-{"kind":"ofi","fabric":{"backend":"verbs","domain":"mlx5_0","source_address":"10.1.0.2"},"security":"trusted"}
-```
-
-The native feature is opt-in; configuration-only builds do not link libfabric.
-An explicit OFI selection fails when the feature/provider/device is unavailable
-and never falls back to TCP. Transport does not fork the WAL/index protocol or
-change locks, RF1, durable receipts, or acknowledgement semantics. The engine
-transport is `tidehunter/src/distributed/tcp/fabric.rs`; provider configuration
-and endpoint setup are in `tidehunter-fabric/src/config.rs` and
-`tidehunter-fabric/src/endpoint.rs`; adapter construction is in
-`benchmarks/kv-research/src/backends/tidehunter.rs`.
-Provider setup reports actual metadata; requested configuration alone is not
-provider evidence, and a successful OFI open or provider label does not
-establish a hardware data path. Software OFI correctness does not qualify
-hardware or performance. Exercised local checks and explicit hardware limits
-are recorded in the [27 October fabric qualification](../../tidehunter-fabric/DESIGN.md#local-qualification-27-october-2026).
+harness. `tidehunter_tcp` is `{"kind":"tcp"}` (mutual TLS, the default) and
+`tidehunter_tcp_trusted` is `{"kind":"tcp-trusted"}` (no TLS). Both use the same
+keyshape, owner protocol, WAL acknowledgement and RF1 semantics. The engine
+transport is `tidehunter/src/distributed/tcp/transport.rs`; adapter
+construction is in `benchmarks/kv-research/src/backends/tidehunter.rs`.
 
 Distributed adapters require `external_remote_config` with `live_nvme`, except
 on Linux builds with `test-utils`: `tidehunter_tcp_trusted` can omit it to
@@ -282,12 +239,9 @@ the same authority recover its provisioned identity; dropping it removes
 owner state before the path can provision a new identity.
 
 The coordinator's `external_remote_config` serializes its engine `Transport`
-under its `tls` settings; each owner's launch serializes its
-own selected `Transport`. Prep input `owner_transports` supplies the per-owner
-transport vector and its selectors for generated launch/config metadata; it is
-not a field added to `RemoteDatabaseConfig`. Client and owner provider/security
-must agree, while local selectors may differ. The adapter rejects a selected
-OFI transport if native fabric support is unavailable.
+under its `tls` settings; each owner's launch serializes its own selected `Transport`. Prep input `owner_transports` lists one per owner
+for the generated launch/config metadata; it is not a field added to
+`RemoteDatabaseConfig`, and each entry must equal the coordinator's.
 The coordinator cache budget is configured by
 `coordinator_read_cache_bytes`; when absent, the external adapter preserves the
 budget in `external_remote_config.read_cache_bytes` (engine default 8 MiB).
@@ -295,18 +249,6 @@ Effective JSON retains transport, security, coordinator cache settings, owner
 storage/read configuration, and placement evidence. External topology is not
 asserted to use independent NVMe unless deployment evidence establishes it.
 
-With feature `fabric`, effective JSON includes `fabric_provider_evidence` for
-the existing owner-monitor connections. Provider identity, domain and fabric
-are selected values; the open profile includes selected TX/RX capacities,
-MTU and provider version when observed. Null means unavailable, including
-unspecified zero queue hints and reused connections without an open profile.
-These are OFI capacities, not hardware WQE or CQ occupancy. They cover monitor
-connections only. Sampled read and write profile counter maps
-include the application-slot CQ-poll samples described in the
-[fabric design](../../tidehunter-fabric/DESIGN.md); absent fields mean no timed
-fabric CQ samples, not zero pressure. The existing Sui adapter Prometheus
-collector exports these same visitor fields; the KV benchmark's `metrics.prom`
-does not itself export this profile map.
 
 Use the built binary's pure prep mode to generate engine-native external configs instead of reconstructing their YAML in deployment code:
 
@@ -444,8 +386,7 @@ The redis-rs based `valkey_tcp` adapter has no pool or poison state: it clones o
 multiplexed handle and a timed-out request only drops its own waiter.
 
 **Transport receipts.** The Tidehunter adapter deserializes the engine `Transport` directly.
-`transport.kind` is `tcp` (mutual TLS), `tcp-trusted` (no TLS) or `ofi`; an `ofi`
-selector accepts `fabric.slots` (omitted means the engine default). The effective
+`transport.kind` is `tcp` (mutual TLS) or `tcp-trusted` (no TLS). The effective
 configuration receipt carries `transport_config` (the full
 serialized selector) and `transport_security`, so every transport knob of a run is recorded.
 
