@@ -3,6 +3,7 @@
 //! acknowledged frame; a kernel crash may lose only a clean unsynced suffix.
 use super::*;
 use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
+use crate::distributed::storage::live_append::{live_fixture_extent, write_live_fixture};
 use std::path::PathBuf;
 
 /// Zero `len` bytes at log offset `offset`, modelling pages the kernel never
@@ -41,7 +42,7 @@ fn crashed(
     // Frame `n` gets its own extent, at `n * 4096`: recovery reaches it only
     // through the tail marker of the extent before.
     let append = |n| {
-        live_fixture_extent(&log, &config, config.fragment_bytes);
+        live_fixture_extent(&log, authority(&config), config.fragment_bytes).unwrap();
         append_live_fixture(&log, &config, n)
     };
     let mut receipts = Vec::new();
@@ -173,7 +174,7 @@ fn write_unfinished(
         config.group_limits,
     )
     .unwrap();
-    let (extent, offset) = live_fixture_extent(log, config, group.len() as u64);
+    let (extent, offset) = live_fixture_extent(log, authority(config), group.len() as u64).unwrap();
     let (_, frame) = LiveGroupDescriptor::from_group(&group, &log_stream(config), offset).unwrap();
     write_live_fixture(&extent, offset, &frame);
     let item = &group.batches()[0];

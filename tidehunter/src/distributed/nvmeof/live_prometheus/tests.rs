@@ -36,7 +36,6 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
     producer.record_adoption_history_full_settle();
     producer.record_resume_attempt();
     producer.record_resume_attempt();
-    producer.record_resume_rewrite(3);
     producer.record_resume_refused();
     producer.record_resume_failed_step(1);
     producer.record_resume_failed_step(3);
@@ -108,8 +107,6 @@ fn scrape_aggregates_counters_and_latest_nonfixture_fence() {
         ("adoption_settle_samples_total", 3.0),
         ("adoption_history_full_settles_total", 1.0),
         ("resume_attempts_total", 2.0),
-        ("resume_rewrites_total", 1.0),
-        ("resume_frames_total", 3.0),
         ("resume_refused_total", 1.0),
         ("resume_failed_step_session_total", 1.0),
         ("resume_failed_step_probe_total", 1.0),

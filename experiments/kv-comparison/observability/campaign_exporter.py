@@ -85,9 +85,9 @@ LIVE_NVMEOF_EXTRA_FIELDS = (
     "owner_drain_stop_limit", "owner_drain_stop_credit", "leased_submit_ready_left",
     "leased_submit_ready_left_batches", "leased_submit_ready_left_full",
     "leased_submit_ready_left_full_batches", "leased_deferred_submits",
-    # W1 write resume: monotonic attempt, rewrite, frame and refusal counts
-    # (fetch_add in live_metrics.rs), so they are measurement deltas too.
-    "resume_attempts", "resume_rewrites", "resume_frames", "resume_refused",
+    # W1 write resume: monotonic attempt and refusal counts (fetch_add in
+    # live_metrics.rs), so they are measurement deltas too.
+    "resume_attempts", "resume_refused",
     # Publication actor (hand-off lag, busy time, passes) and the leased frame
     # shape (members per frame, window occupancy), the adoption request queue
     # wait and the control wait behind an adoption. All are monotonic sums or
@@ -179,9 +179,10 @@ ARCHIVE_LIVE_NVME_STAGES = ("owner_completion", "allocation", "persistence",
 ARCHIVE_LIVE_NVME_PEAKS = ("max_publication_queue_depth", "max_leased_flush_covered_frames",
                            "max_native_commits_in_flight", "lane_inflight_request_max",
                            "lane_inflight_op_max")
-# Lane occupancy, grant cache hits and the lock classes of the removed read
-# actors: nothing recorded them any more.
-ARCHIVE_LIVE_NVME_REMOVED_FIELDS = ("grant_hits", "lane_inflight_samples",
+# Lane occupancy, grant cache hits, the lock classes of the removed read
+# actors and the frame rewrite of a write resume: nothing records them any more.
+ARCHIVE_LIVE_NVME_REMOVED_FIELDS = ("resume_rewrites", "resume_frames",
+                                    "grant_hits", "lane_inflight_samples",
                                     "lane_inflight_request_sum",
                                     "lane_inflight_op_sum",
                                     "lease_namespace_sync_ns") + tuple(

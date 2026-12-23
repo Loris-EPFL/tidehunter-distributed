@@ -1,6 +1,8 @@
+use super::super::progress_wait_tests::{fence_live, open_live_node};
 use super::super::tests::{batch, config, metrics};
 use super::*;
 use crate::distributed::storage::RetirementOutcome;
+use crate::distributed::storage::live_append::append_frame;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 
 // Mirror the production ownership-preserving admission API without boxing.
@@ -262,13 +264,14 @@ fn active_commands_retain_both_queue_bounds() {
 #[test]
 fn retirement_controls_require_current_authority_and_an_older_sealed_stream() {
     let temp = tempdir::TempDir::new("control-retirement-authority").unwrap();
-    let config = config(&temp.path().join("node"));
-    let node = StorageNode::open(config.clone(), metrics()).unwrap();
-    node.inventory.lock().fence_to(1).unwrap();
+    let mut config = config(&temp.path().join("node"));
+    let node = open_live_node(&mut config, temp.path());
+    fence_live(&node, 1);
     let log = node.inventory.lock().active(1).unwrap();
-    log.append_complete_batch(
+    append_frame(
+        &log,
         crate::distributed::types::RequestAuthority { epoch: 1 },
-        &batch(&config, 1, 0),
+        vec![batch(&config, 1, 0)],
     )
     .unwrap();
     log.persist_appended().unwrap();
@@ -380,20 +383,17 @@ fn retirement_controls_require_current_authority_and_an_older_sealed_stream() {
 #[test]
 fn live_resolution_rejects_foreign_address_and_stale_authority() {
     let temp = tempdir::TempDir::new("live-owner-reference").unwrap();
-    let config = config(&temp.path().join("node"));
-    let node = StorageNode::open(config.clone(), metrics()).unwrap();
-    node.inventory.lock().fence_to(1).unwrap();
+    let mut config = config(&temp.path().join("node"));
+    let node = open_live_node(&mut config, temp.path());
+    fence_live(&node, 1);
     let (completed, completions) = mpsc::sync_channel(1);
-    let appended = node
-        .inventory
-        .lock()
-        .active(1)
-        .unwrap()
-        .append_complete_batch(
-            crate::distributed::types::RequestAuthority { epoch: 1 },
-            &batch(&config, 1, 0),
-        )
-        .unwrap();
+    let log = node.inventory.lock().active(1).unwrap();
+    let appended = append_frame(
+        &log,
+        crate::distributed::types::RequestAuthority { epoch: 1 },
+        vec![batch(&config, 1, 0)],
+    )
+    .unwrap()[0];
     let reference = batch(&config, 1, 0)
         .record_reference(appended.address(), 0)
         .unwrap();
@@ -487,14 +487,15 @@ fn a_live_pin_release_takes_no_owner_flush_barrier() {
 #[test]
 fn diagnostics_reply_while_the_owner_flush_barrier_is_blocked() {
     let temp = tempdir::TempDir::new("diagnostics-blocked-flush").unwrap();
-    let config = config(&temp.path().join("node"));
-    let node = StorageNode::open(config.clone(), metrics()).unwrap();
-    node.inventory.lock().fence_to(1).unwrap();
+    let mut config = config(&temp.path().join("node"));
+    let node = open_live_node(&mut config, temp.path());
+    fence_live(&node, 1);
     let log = node.stream_log_for_test(1);
     let (persist_entered, persist_resume) = log.pause_next_persist();
-    log.append_complete_batch(
+    append_frame(
+        &log,
         crate::distributed::types::RequestAuthority { epoch: 1 },
-        &batch(&config, 1, 0),
+        vec![batch(&config, 1, 0)],
     )
     .unwrap();
     log.frontier().unwrap().request_sync().unwrap();
@@ -553,13 +554,14 @@ fn partition_stats_exports_deferred_retirements() {
 #[test]
 fn a_live_pin_release_does_not_wait_for_active_stream_work() {
     let temp = tempdir::TempDir::new("live-pin-release-stream").unwrap();
-    let config = config(&temp.path().join("node"));
-    let node = StorageNode::open(config.clone(), metrics()).unwrap();
-    node.inventory.lock().fence_to(1).unwrap();
+    let mut config = config(&temp.path().join("node"));
+    let node = open_live_node(&mut config, temp.path());
+    fence_live(&node, 1);
     let log = node.inventory.lock().active(1).unwrap();
-    log.append_complete_batch(
+    append_frame(
+        &log,
         crate::distributed::types::RequestAuthority { epoch: 1 },
-        &batch(&config, 1, 0),
+        vec![batch(&config, 1, 0)],
     )
     .unwrap();
     // A durable-progress poll is a stream request: it holds the append ticket
@@ -614,16 +616,17 @@ fn a_live_pin_release_does_not_wait_for_active_stream_work() {
 #[test]
 fn native_tier_controls_flush_the_appended_frontier_first() {
     let temp = tempdir::TempDir::new("control-native-tier").unwrap();
-    let config = config(&temp.path().join("node"));
-    let node = StorageNode::open(config.clone(), metrics()).unwrap();
+    let mut config = config(&temp.path().join("node"));
+    let node = open_live_node(&mut config, temp.path());
     assert_eq!(node.durability(), DurabilityConfig::default());
-    node.inventory.lock().fence_to(1).unwrap();
+    fence_live(&node, 1);
     let log = node.inventory.lock().active(1).unwrap();
     let (entered, release) = log.pause_next_persist();
     let (completed, completions) = mpsc::sync_channel(4);
-    log.append_complete_batch(
+    append_frame(
+        &log,
         crate::distributed::types::RequestAuthority { epoch: 1 },
-        &batch(&config, 1, 0),
+        vec![batch(&config, 1, 0)],
     )
     .unwrap();
     node.control.shared.frontier_for(&log).unwrap();
@@ -633,34 +636,19 @@ fn native_tier_controls_flush_the_appended_frontier_first() {
         let _ = barrier_enqueued.try_send(());
     }));
     // A control flushes everything acknowledged before it runs; the held sync
-    // therefore holds the control.
-    assert!(
-        command(
-            &node,
-            2,
-            Request::Fence {
-                epoch: 2,
-                starts: Vec::new(),
-                unsynced_bytes: 0,
-            },
-            1,
-            &completed
-        )
-        .is_ok()
-    );
+    // therefore holds the control. SEAL keeps this log object, a fence would
+    // recover a new one.
+    assert!(command(&node, 2, Request::Seal { epoch: 1 }, 1, &completed).is_ok());
     entered.recv_timeout(PROGRESS_CAP).unwrap();
     barrier_rx
         .recv_timeout(PROGRESS_CAP)
-        .expect("the fence reached the owner flush barrier");
+        .expect("the seal reached the owner flush barrier");
     assert!(
         completions.try_recv().is_err(),
-        "the fence completed while the syncer was still parked"
+        "the seal completed while the syncer was still parked"
     );
     release.send(()).unwrap();
-    assert!(matches!(
-        receive(&completions, 2).response.unwrap(),
-        Response::Status(_)
-    ));
+    receive(&completions, 2).response.unwrap();
     assert_eq!(log.synced_frontier(), log.appended_frontier());
 }
 
@@ -688,16 +676,15 @@ fn position_root_does_not_replace_read_barriers() {
         let mut config = config(&temp.path().join("node"));
         config.partition.fragment_bytes = 128 * 1024;
         config.partition.wal_file_bytes = 256 * 1024;
-        let node = StorageNode::open(config.clone(), metrics()).unwrap();
-        node.inventory.lock().fence_to(1).unwrap();
+        let node = open_live_node(&mut config, temp.path());
+        fence_live(&node, 1);
         let log = node.inventory.lock().active(1).unwrap();
         // Seed completely written bytes without a receipt barrier. The
         // position barrier must leave this adopted frontier behind even in
         // synchronous policy.
         let first = batch(&config, 1, 0);
-        let receipt = log
-            .append_complete_batch(RequestAuthority { epoch: 1 }, &first)
-            .unwrap();
+        let receipt =
+            append_frame(&log, RequestAuthority { epoch: 1 }, vec![first.clone()]).unwrap()[0];
         node.control.shared.frontier_for(&log).unwrap();
         let cut = log.appended_frontier();
         let reference = first.record_reference(receipt.address(), 0).unwrap();
@@ -715,8 +702,13 @@ fn position_root_does_not_replace_read_barriers() {
             assert!(entry.file_type().unwrap().is_file());
             std::fs::copy(entry.path(), image.path().join(entry.file_name())).unwrap();
         }
-        let recovered =
-            PartitionLog::recover_sealed(image.path(), &config.partition, metrics()).unwrap();
+        let recovered = PartitionLog::recover_live_sealed(
+            image.path(),
+            &config.partition,
+            metrics(),
+            || Ok(()),
+        )
+        .unwrap();
         assert_eq!(
             recovered.read_record(&reference).unwrap(),
             first.mutations()[0]
@@ -3263,7 +3255,7 @@ fn max_reads_and_live_resolution_follow_the_negotiated_limit() {
     for (name, limits, expected) in [("wire", wire, 256), ("narrow", narrow, 64)] {
         let mut config = defaults.clone();
         config.root = temp.path().join(name);
-        let node = StorageNode::open(config.clone(), metrics()).unwrap();
+        let node = open_live_node(&mut config, &temp.path().join(format!("{name}-target")));
         let Response::Status(StatusReply::Database(status)) = node
             .handle(
                 Request::Status {
@@ -3278,17 +3270,14 @@ fn max_reads_and_live_resolution_follow_the_negotiated_limit() {
         };
         assert_eq!(status.max_reads, expected, "{name}");
         {
-            node.inventory.lock().fence_to(1).unwrap();
-            let appended = node
-                .inventory
-                .lock()
-                .active(1)
-                .unwrap()
-                .append_complete_batch(
-                    crate::distributed::types::RequestAuthority { epoch: 1 },
-                    &batch(&config, 1, 0),
-                )
-                .unwrap();
+            fence_live(&node, 1);
+            let log = node.inventory.lock().active(1).unwrap();
+            let appended = append_frame(
+                &log,
+                crate::distributed::types::RequestAuthority { epoch: 1 },
+                vec![batch(&config, 1, 0)],
+            )
+            .unwrap()[0];
             let reference = batch(&config, 1, 0)
                 .record_reference(appended.address(), 0)
                 .unwrap();

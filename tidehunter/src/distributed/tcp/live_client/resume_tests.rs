@@ -165,10 +165,6 @@ fn session_reset_mid_flight_resumes_without_a_rewrite() {
     assert_eq!(released.len(), 4, "every in-flight frame was released");
     let counts = counters(&fixture);
     assert_eq!(counts.resume_attempts, 1, "exactly one resume attempt");
-    assert_eq!(
-        counts.resume_rewrites, 0,
-        "a session break rewrites nothing"
-    );
     assert_eq!(counts.resume_refused, 0, "the resume was not refused");
     assert_released_read_back(&fixture, &released);
 }
@@ -481,7 +477,6 @@ fn new_incarnation_is_refused() {
         counts.resume_attempts, 1,
         "the identity gate stops at one attempt"
     );
-    assert_eq!(counts.resume_rewrites, 0, "nothing was rewritten");
     assert_eq!(counts.resume_refused, 1, "the refusal is counted");
 }
 
@@ -513,7 +508,6 @@ fn lapsed_lease_is_refused() {
         "the refusal names the break that triggered the resume: {text}"
     );
     let counts = counters(&fixture);
-    assert_eq!(counts.resume_rewrites, 0, "a lapse rewrites nothing");
     assert_eq!(counts.resume_refused, 1, "the refusal is counted");
 }
 
@@ -545,7 +539,6 @@ fn lapsed_lease_refuses_before_a_resume_episode() {
     );
     let counts = counters(&fixture);
     assert_eq!(counts.resume_attempts, 0, "no resume episode ran");
-    assert_eq!(counts.resume_rewrites, 0, "nothing was rewritten");
 }
 
 fn controller_pool() -> (
@@ -635,7 +628,6 @@ fn eio_with_a_live_controller_fail_stops() {
     assert!(client.live_write_failed, "the writer fail-stops");
     let counts = counters(&fixture);
     assert_eq!(counts.resume_attempts, 0, "no resume episode ran");
-    assert_eq!(counts.resume_rewrites, 0, "nothing was rewritten");
 }
 
 /// `EREMOTEIO` is a typed target or media rejection. It stays fatal even when
@@ -668,7 +660,6 @@ fn eremoteio_fail_stops_even_when_the_controller_is_gone() {
     assert!(client.live_write_failed, "the writer fail-stops");
     let counts = counters(&fixture);
     assert_eq!(counts.resume_attempts, 0, "no resume episode ran");
-    assert_eq!(counts.resume_rewrites, 0, "nothing was rewritten");
 }
 
 /// A leased write that fails `-ENOSPC` while the kernel tears its namespace
@@ -734,7 +725,6 @@ fn enospc_with_a_live_controller_fail_stops() {
     assert!(client.live_write_failed, "the writer fail-stops");
     let counts = counters(&fixture);
     assert_eq!(counts.resume_attempts, 0, "no resume episode ran");
-    assert_eq!(counts.resume_rewrites, 0, "nothing was rewritten");
 }
 
 /// An open break evicts the lost controller before it reopens: the pool caches
@@ -976,7 +966,6 @@ fn poisoned_owner_is_refused_without_retry() {
         "the recovery-clean gate stops at one attempt"
     );
     assert_eq!(counts.resume_refused, 1, "the refusal is counted");
-    assert_eq!(counts.resume_rewrites, 0, "nothing was rewritten");
 }
 
 /// A link that flaps without carrying a frame cannot live forever: three

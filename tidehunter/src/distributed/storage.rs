@@ -65,6 +65,8 @@ mod durable_progress;
 pub use durable_progress::LogDurableProgress;
 use durable_progress::ProgressTail;
 mod file_inventory_page;
+#[cfg(test)]
+pub(crate) mod live_append;
 mod local_types;
 pub use local_types::{LocalDbError, LocalDbStats, LocalInventoryConfig};
 mod retired_files;
@@ -2705,200 +2707,6 @@ impl PartitionLog {
         Ok(())
     }
 
-    /// Construct a one-batch group. Callers that need throughput group several
-    /// batches into one `append_group` call to amortize persistence.
-    pub fn append_complete_batch(
-        &self,
-        authority: RequestAuthority,
-        batch: &CompleteBatch,
-    ) -> Result<AppendedBatch, StorageError> {
-        let shape = self.shape.load();
-        let group = CompleteGroup::new(
-            shape.as_ref(),
-            vec![batch.clone()],
-            self.config().batch_limits,
-            self.config().group_limits,
-        )?;
-        Ok(self.append_group(authority, &group)?.remove(0))
-    }
-
-    /// Append whole application batches under one recoverable group frame.
-    /// Every batch becomes recovery-eligible together, never via an inner CRC
-    /// frame alone. A bounded suffix of complete groups may await persistence;
-    /// the durable frontier advances only after a serial flusher syncs its
-    /// captured prefix. All-existing retries return their original receipts.
-    /// Mixed old/new groups are rejected before effects.
-    pub fn append_group(
-        &self,
-        authority: RequestAuthority,
-        group: &CompleteGroup,
-    ) -> Result<Vec<AppendedBatch>, StorageError> {
-        self.append_group_impl(authority, group, None)
-    }
-
-    /// Identical append semantics with opt-in, accumulating local stage timings.
-    pub fn append_group_profiled(
-        &self,
-        authority: RequestAuthority,
-        group: &CompleteGroup,
-        profile: &mut StorageWriteProfile,
-    ) -> Result<Vec<AppendedBatch>, StorageError> {
-        self.append_group_impl(authority, group, Some(profile))
-    }
-
-    fn append_group_impl(
-        &self,
-        authority: RequestAuthority,
-        group: &CompleteGroup,
-        profile: Option<&mut StorageWriteProfile>,
-    ) -> Result<Vec<AppendedBatch>, StorageError> {
-        let mut timing = WriteTiming::new(profile, true);
-        timing.stage(Some(WriteStage::AppendBasicValidation));
-        let config = self.config();
-        if authority.epoch != config.inventory.epoch {
-            return Err(StorageError::Fenced);
-        }
-        timing.stage(Some(WriteStage::AppendLock));
-        let mut state = self.state.lock();
-        timing.stage(Some(WriteStage::AppendBasicValidation));
-        if state.poison.is_some() {
-            return Err(StorageError::Poisoned);
-        }
-        if state.sealed {
-            return Err(StorageError::Sealed);
-        }
-        if state.live {
-            return Err(StorageError::Invalid(
-                "ordinary append forbidden in live WAL stream",
-            ));
-        }
-        // The typed group's immutable bytes were verified by its private
-        // constructor/decoder. Recheck schema and admission limits here without
-        // hashing/copying all values again under the partition's admission lock.
-        // Raw network/disk bytes must still use the complete group decoder.
-        let shape = self.shape.load();
-        group.validate_for(shape.as_ref(), config.batch_limits, config.group_limits)?;
-        let mut previous = Vec::new();
-        for batch in group.batches() {
-            timing.stage(Some(WriteStage::AppendBasicValidation));
-            validate_batch(config, batch)?;
-            timing.stage(Some(WriteStage::AppendConflictLookup));
-            let found = self.references.lookup_version(batch.version());
-            timing.record(|profile| profile.count_lookup());
-            // The same rule as adoption: a version names one batch.
-            match found {
-                Some(receipt) if receipt.id != batch.id() => {
-                    return Err(StorageError::VersionConflict);
-                }
-                Some(receipt) => previous.push(receipt),
-                None => {}
-            }
-        }
-        if previous.len() == group.batches().len() {
-            timing.record(|profile| {
-                profile.append_retries = profile.append_retries.saturating_add(1);
-            });
-            timing.success(previous.len());
-            return Ok(previous);
-        }
-        if !previous.is_empty() {
-            return Err(StorageError::MixedRetry);
-        }
-        timing.stage(Some(WriteStage::AppendGeometryCapacity));
-        self.receipt_count()
-            .checked_add(group.batches().len())
-            .ok_or(StorageError::Capacity)?;
-        let descriptor_count = group.batches().iter().try_fold(0usize, |count, batch| {
-            count
-                .checked_add(batch.record_descriptors().len())
-                .ok_or(StorageError::Capacity)
-        })?;
-        ReferenceDirectory::check_fresh_total_capacity(
-            config.max_batches.min(1024),
-            config.max_reference_metadata_bytes,
-            group.batches().len(),
-            descriptor_count,
-        )?;
-        timing.stage(Some(WriteStage::AppendDescriptorPreparation));
-        let stream = log_stream(config);
-        // Refuse a frame that would reach the 45-bit stream offset bound before
-        // any state change or provisional poison.
-        let next = state
-            .writer
-            .as_ref()
-            .ok_or(StorageError::Sealed)?
-            .position();
-        let aligned = self.config().layout().align(group.len() as u64);
-        check_stream_end(next, aligned)?;
-        // Native allocation can advance before a write panics. parking_lot does
-        // not poison on unwind: retain this explicit poison until all storage
-        // and metadata effects finish. Otherwise a caller catching a panic could
-        // append an acknowledged group behind an unrecoverable allocation hole.
-        // The held state lock keeps this provisional poison private on success.
-        state.poison = Some(WriterPoison::Fatal);
-        timing.stage(Some(WriteStage::AppendWal));
-        #[cfg(test)]
-        crate::failpoints::write_model::boundary("append_before");
-        let mut encoded = Ok(());
-        let guard = match state
-            .writer
-            .as_ref()
-            .ok_or(StorageError::Sealed)?
-            .write_with(group.len(), |offset, frame| {
-                encoded = group.encode_into(&stream, offset, frame);
-            }) {
-            Ok(guard) => guard,
-            Err(error) => {
-                state.poison = Some(WriterPoison::Fatal);
-                return Err(StorageError::Unknown(error));
-            }
-        };
-        let position = *guard.wal_position();
-        let group_end = position.offset() + position.frame_len() as u64;
-        drop(guard); // Native storage copy only, never native index publication.
-        // The group was checked against the frame writer's rules above; the
-        // poison stays if it still refused.
-        encoded?;
-        #[cfg(test)]
-        crate::failpoints::write_model::boundary("append_after");
-        timing.stage(Some(WriteStage::AppendPublication));
-        let receipts: Vec<_> = group
-            .batches()
-            .iter()
-            .zip(group.batch_offsets())
-            .map(|(batch, offset)| {
-                receipt_for(config, batch, member_position(position, *offset, batch))
-            })
-            .collect();
-        // The directory validates all members before publishing one group prefix.
-        // Any unexpected post-append error is UNKNOWN and forces sealed recovery.
-        if let Err(error) = state.references.publish_group(&receipts, group_end) {
-            state.poison = Some(WriterPoison::Fatal);
-            return Err(StorageError::Unknown(WalError::Io(io::Error::other(error))));
-        }
-        state.appended_end = group_end;
-        if let Some(last) = group.batches().last() {
-            state.progress.appended(last.version());
-        }
-        if let Some(frontier) = self.frontier.get()
-            && frontier
-                .publish_appended(group_end, group.batches().len() as u64)
-                .is_err()
-        {
-            // The WAL bytes exist but the frontier cannot cover them.
-            return Err(StorageError::Unknown(WalError::Io(io::Error::other(
-                "durability frontier rejected an appended group",
-            ))));
-        }
-        state.stats.appended_groups += 1;
-        state.poison = None;
-        timing.record(|profile| {
-            profile.appended_groups = profile.appended_groups.saturating_add(1);
-        });
-        timing.success(receipts.len());
-        Ok(receipts)
-    }
-
     /// Persist the fully appended prefix captured by the serialized flusher.
     /// Later concurrent appends are not covered by this publication.
     /// Allocation alone never promotes durability.
@@ -3202,7 +3010,7 @@ impl PartitionLog {
         profile: Option<&mut StorageWriteProfile>,
     ) -> Result<(), StorageError> {
         let receipt_count = scope.len();
-        let mut timing = WriteTiming::new(profile, false);
+        let mut timing = WriteTiming::new(profile);
         timing.record(|profile| profile.persistence_capture = None);
         if receipt_count == Some(0) {
             timing.record(|profile| {
@@ -3212,9 +3020,9 @@ impl PartitionLog {
             return Ok(());
         }
 
-        timing.stage(Some(WriteStage::PersistStateLock));
+        timing.stage(Some(WriteStage::StateLock));
         let state = self.state.lock();
-        timing.stage(Some(WriteStage::PersistValidation));
+        timing.stage(Some(WriteStage::Validation));
         let pending = pending_scope(&state, scope)?;
         drop(state);
         if pending.is_none() {
@@ -3225,16 +3033,16 @@ impl PartitionLog {
             return Ok(());
         }
 
-        timing.stage(Some(WriteStage::PersistSerializationLock));
+        timing.stage(Some(WriteStage::SerializationLock));
         let _persistence = self.persistence.lock();
         #[cfg(test)]
         if matches!(scope, PersistScope::Appended) {
             self.pause_live_at(LivePausePoint::AppendedPersistenceLocked);
         }
-        timing.stage(Some(WriteStage::PersistStateLock));
+        timing.stage(Some(WriteStage::StateLock));
         let (start, end, namespace_synced_file, captured, wal_root) = {
             let mut state = self.state.lock();
-            timing.stage(Some(WriteStage::PersistValidation));
+            timing.stage(Some(WriteStage::Validation));
             let Some(requested_end) = pending_scope(&state, scope)? else {
                 timing.record(|profile| {
                     profile.persist_noops = profile.persist_noops.saturating_add(1);
@@ -3323,7 +3131,7 @@ impl PartitionLog {
                 timing.record(|profile| {
                     profile.file_persist_calls = profile.file_persist_calls.saturating_add(1);
                 });
-                timing.stage(Some(WriteStage::PersistFile));
+                timing.stage(Some(WriteStage::File));
                 #[cfg(test)]
                 crate::failpoints::write_model::boundary("file_sync_before");
                 self.wal.persist_frame_file(WalPosition::new(offset, 1))?;
@@ -3340,7 +3148,7 @@ impl PartitionLog {
                     profile.namespace_persist_calls =
                         profile.namespace_persist_calls.saturating_add(1);
                 });
-                timing.stage(Some(WriteStage::PersistNamespace));
+                timing.stage(Some(WriteStage::Namespace));
                 #[cfg(test)]
                 if self.fail_namespace_persist.swap(false, Ordering::AcqRel) {
                     return Err(io::Error::other(
@@ -3360,9 +3168,9 @@ impl PartitionLog {
             Ok(())
         })();
 
-        timing.stage(Some(WriteStage::PersistStateLock));
+        timing.stage(Some(WriteStage::StateLock));
         let mut state = self.state.lock();
-        timing.stage(Some(WriteStage::PersistPublication));
+        timing.stage(Some(WriteStage::Publication));
         if result.is_ok() {
             state.stats.wal_file_syncs += wal_file_syncs;
         }
@@ -4814,10 +4622,8 @@ pub enum StorageError {
     WrongDatabase,
     Fenced,
     Sealed,
-    VersionConflict,
     Capacity,
     NeedsPersistence,
-    MixedRetry,
     Poisoned,
     /// Unresolved external bytes failed frame/identity validation; no no-effect
     /// result is implied. Revocation and frontier-based recovery are required.

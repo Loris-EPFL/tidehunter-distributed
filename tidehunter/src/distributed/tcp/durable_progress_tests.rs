@@ -1,8 +1,10 @@
+use super::super::progress_wait_tests::{fence_live, open_live_node};
 use super::super::tests::{batch, certificates, config, metrics};
 use super::*;
 use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::durability::frontier::FrontierError;
 use crate::distributed::storage::LivePausePoint;
+use crate::distributed::storage::live_append::append_frame;
 use std::collections::HashMap;
 
 fn submit(
@@ -33,12 +35,12 @@ fn submit(
 /// adopted leased frame does (the owner-RPC append was removed with the
 /// payload route). Native tier: nothing waits for a sync.
 fn append(node: &StorageNode, config: &NodeConfig, sequence: u64) {
-    node.stream_log_for_test(1)
-        .append_complete_batch(
-            crate::distributed::types::RequestAuthority { epoch: 1 },
-            &batch(config, 1, sequence),
-        )
-        .unwrap();
+    append_frame(
+        &node.stream_log_for_test(1),
+        crate::distributed::types::RequestAuthority { epoch: 1 },
+        vec![batch(config, 1, sequence)],
+    )
+    .unwrap();
 }
 
 fn poll(authority_epoch: u64, epoch: u64, after: u64, max_wait_ms: u32, sync: bool) -> Request {
@@ -81,11 +83,11 @@ fn version(sequence: u64) -> BatchVersion {
 /// A native-tier node with active epoch 1. Native fragments are large, so a sync below
 /// a fragment happens only on demand.
 fn native_node(temp: &tempdir::TempDir) -> (NodeConfig, Arc<StorageNode>) {
-    let config = config(&temp.path().join("node"));
-    let node = StorageNode::open(config.clone(), metrics()).unwrap();
+    let mut config = config(&temp.path().join("node"));
+    let node = open_live_node(&mut config, temp.path());
     node.set_durable_progress_cap_for_test(LONG_CAP);
     assert_eq!(node.durability(), DurabilityConfig::default());
-    node.inventory.lock().fence_to(1).unwrap();
+    fence_live(&node, 1);
     (config, node)
 }
 
@@ -200,6 +202,9 @@ fn stale_authority_and_unknown_epoch_fail_and_a_sealed_stream_reports_its_seal()
     submit(&node, 2, poll(1, 7, 0, 0, false), &completed);
     assert!(receive(&completions, 2).is_err());
     append(&node, &config, 0);
+    // The current authority seals the stream; the fence keeps the sealed log.
+    submit(&node, 3, Request::Seal { epoch: 1 }, &completed);
+    receive(&completions, 3).unwrap();
     submit(
         &node,
         4,
@@ -356,7 +361,7 @@ fn every_owner_open_is_a_new_incarnation() {
 #[test]
 fn failed_sync_is_unclean_until_the_owner_restarts() {
     let temp = tempdir::TempDir::new("progress-unclean").unwrap();
-    let (config, node) = native_node(&temp);
+    let (mut config, node) = native_node(&temp);
     let incarnation = node.status().unwrap().incarnation;
     let log = node.log_for_test(1);
     let (completed, completions) = mpsc::sync_channel(4);
@@ -406,7 +411,7 @@ fn failed_sync_is_unclean_until_the_owner_restarts() {
             .load(Ordering::Acquire)
     );
     drop(node);
-    let reopened = StorageNode::open(config, metrics()).unwrap();
+    let reopened = open_live_node(&mut config, temp.path());
     let status = reopened.status().unwrap();
     assert_ne!(status.incarnation, incarnation);
     assert!(status.recovery_clean);
@@ -416,8 +421,8 @@ fn failed_sync_is_unclean_until_the_owner_restarts() {
 fn client_polls_over_a_dedicated_connection() {
     let temp = tempdir::TempDir::new("progress-client").unwrap();
     let tls = certificates(temp.path());
-    let config = config(&temp.path().join("node"));
-    let node = StorageNode::open(config.clone(), metrics()).unwrap();
+    let mut config = config(&temp.path().join("node"));
+    let node = open_live_node(&mut config, temp.path());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
     let shutdown = Arc::new(ServeShutdown::new().unwrap());

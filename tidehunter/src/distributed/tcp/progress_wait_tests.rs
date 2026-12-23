@@ -2,6 +2,7 @@
 //! client and owner session loops over loopback mTLS, instrumented by test-only
 //! wait hooks, plus scripted CQ-arm fixtures. Every assertion follows an issued
 //! event; the watchdog only detects a hang.
+use super::inventory::NodeInventory;
 use super::progress_wait::{
     HookEvent, SPIN_LIMIT, ScriptStep, WAIT_UNAVAILABLE, WaitHook, WaitSet, WakeFd, Woke,
 };
@@ -9,7 +10,9 @@ use super::progress_wait::{
 use super::tests::software_transport;
 use super::tests::{batch, certificates, config, metrics};
 use super::*;
+use crate::distributed::storage::live_append::append_frame;
 use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 /// The owner hub never ends a parked poll by time in these tests (except where a
@@ -19,6 +22,36 @@ const LONG_CAP: Duration = Duration::from_secs(3600);
 const WATCHDOG: Duration = Duration::from_secs(120);
 /// Data timeout of both ends; above the watchdog, so a hang is reported by it.
 const IO_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// Point `config` at a journal-only live target under `root` and return its
+/// configfs tree. The logs an owner fences with it are live.
+pub(super) fn live_fixture(config: &mut NodeConfig, root: &Path) -> PathBuf {
+    let configfs = root.join("configfs");
+    for name in ["hosts", "ports", "subsystems"] {
+        std::fs::create_dir_all(configfs.join(name)).unwrap();
+    }
+    let state_dir = root.join("target");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    config.live_target = Some(super::tests::live_fixture_target_config(
+        &config.partition,
+        state_dir,
+    ));
+    configfs
+}
+
+/// An owner with the live target of [`live_fixture`].
+pub(super) fn open_live_node(config: &mut NodeConfig, root: &Path) -> Arc<StorageNode> {
+    let configfs = live_fixture(config, root);
+    StorageNode::bench_open_live_fixture(config.clone(), metrics(), configfs).unwrap()
+}
+
+/// Fence a live owner through its lifecycle gate.
+pub(super) fn fence_live(node: &StorageNode, epoch: u64) {
+    node.with_lifecycle(|inventory, slot| {
+        NodeInventory::fence(inventory, slot, epoch, &[], false, |_| Ok(()))
+    })
+    .unwrap();
+}
 
 fn submit(
     node: &StorageNode,
@@ -171,10 +204,10 @@ impl Lane {
         if let Some(transport) = transport {
             tls.transport = transport;
         }
-        let config = config(&temp.path().join("node"));
-        let node = StorageNode::open(config.clone(), metrics()).unwrap();
+        let mut config = config(&temp.path().join("node"));
+        let node = open_live_node(&mut config, temp.path());
         node.set_durable_progress_cap_for_test(LONG_CAP);
-        node.inventory.lock().fence_to(1).unwrap();
+        fence_live(&node, 1);
         let (owner, owner_events) = WaitHook::new();
         *node.progress_wait_hook.lock() = Some(owner.clone());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -244,13 +277,12 @@ impl Lane {
     fn advance(&mut self) {
         let sequence = self.next_sequence;
         self.next_sequence += 1;
-        self.node
-            .stream_log_for_test(1)
-            .append_complete_batch(
-                crate::distributed::types::RequestAuthority { epoch: 1 },
-                &batch(&self.config, 1, sequence),
-            )
-            .unwrap();
+        append_frame(
+            &self.node.stream_log_for_test(1),
+            crate::distributed::types::RequestAuthority { epoch: 1 },
+            vec![batch(&self.config, 1, sequence)],
+        )
+        .unwrap();
         let nudge = Request::DurableProgress {
             authority_epoch: 1,
             epoch: 1,
@@ -1000,9 +1032,10 @@ fn nudged_barrier_outliving_the_cap_then_reports_the_synced_target() {
     // One appended batch, unsynced: the nudge below has a lag to cover.
     let sequence = lane.next_sequence;
     lane.next_sequence += 1;
-    log.append_complete_batch(
+    append_frame(
+        &log,
         crate::distributed::types::RequestAuthority { epoch: 1 },
-        &batch(&lane.config, 1, sequence),
+        vec![batch(&lane.config, 1, sequence)],
     )
     .unwrap();
     lane.node.set_durable_progress_cap_for_test(CAP);

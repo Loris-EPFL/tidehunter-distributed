@@ -349,8 +349,8 @@ impl PartitionLog {
             through,
             0,
         );
-        let mut timing = WriteTiming::new(profile, false);
-        timing.stage(Some(WriteStage::PersistValidation));
+        let mut timing = WriteTiming::new(profile);
+        timing.stage(Some(WriteStage::Validation));
         let (snapshot, lifecycle) = {
             let state = self.state.lock();
             // Fail closed: after a Fatal poison the in-memory root may lag a
@@ -399,7 +399,7 @@ impl PartitionLog {
             for id in snapshot.scan_from / size..=through.saturating_sub(1) / size {
                 let start = id * size;
                 if !snapshot.retired.contains(start) {
-                    timing.stage(Some(WriteStage::PersistFile));
+                    timing.stage(Some(WriteStage::File));
                     timing.record(|profile| profile.file_persist_calls += 1);
                     let proof_file_sync_span = super::super::owner_events::OwnerEventSpan::new(
                         super::super::owner_events::OwnerEventKind::ProofFileSyncStart,
@@ -414,7 +414,7 @@ impl PartitionLog {
                     timing.stage(None);
                 }
             }
-            timing.stage(Some(WriteStage::PersistNamespace));
+            timing.stage(Some(WriteStage::Namespace));
             timing.record(|profile| profile.namespace_persist_calls += 1);
             let proof_namespace_sync_span = super::super::owner_events::OwnerEventSpan::new(
                 super::super::owner_events::OwnerEventKind::ProofNamespaceSyncStart,
@@ -432,9 +432,9 @@ impl PartitionLog {
         self.fail_position_at(5)?;
         #[cfg(test)]
         self.pause_live_at(LivePausePoint::PositionBeforeRoot);
-        timing.stage(Some(WriteStage::PersistSerializationLock));
+        timing.stage(Some(WriteStage::SerializationLock));
         let _persistence = self.persistence.lock();
-        timing.stage(Some(WriteStage::PersistValidation));
+        timing.stage(Some(WriteStage::Validation));
         let current = {
             let state = self.state.lock();
             // Recheck under `persistence`: every root writer sets a Fatal
@@ -467,7 +467,7 @@ impl PartitionLog {
                 .generation
                 .checked_add(1)
                 .ok_or(StorageError::Capacity)?;
-            timing.stage(Some(WriteStage::PersistPublication));
+            timing.stage(Some(WriteStage::Publication));
             self.install_wal_root(&root)?;
             let synced_end = root.synced_end;
             self.state.lock().wal_root = Some(Arc::new(root));
