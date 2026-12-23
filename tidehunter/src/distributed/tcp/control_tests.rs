@@ -292,6 +292,7 @@ fn retirement_controls_require_current_authority_and_an_older_sealed_stream() {
         receive(&completions, 2).response.unwrap(),
         Response::Status(_)
     ));
+    let barriers = node.flush_barriers_sent();
     assert!(
         command(
             &node,
@@ -311,6 +312,11 @@ fn retirement_controls_require_current_authority_and_an_older_sealed_stream() {
         panic!("wrong retirement page response")
     };
     assert_eq!(files.len(), 1);
+    assert_eq!(
+        node.flush_barriers_sent(),
+        barriers,
+        "a file listing took the owner-wide flush barrier"
+    );
     let proof = |file_start| crate::distributed::storage::RetireProof {
         file_start,
         inode: None,
@@ -3236,7 +3242,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 56);
+    assert_eq!(PROTOCOL, 57);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
@@ -4914,6 +4920,7 @@ fn a_fence_and_its_archive_open_list_and_stat_each_retained_file_once() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -4942,6 +4949,64 @@ fn a_fence_and_its_archive_open_list_and_stat_each_retained_file_once() {
         fenced,
         "the archive open takes the listing of the fence"
     );
+    live_fencing::shutdown(&node, 2);
+}
+
+#[test]
+fn a_retirement_after_the_fence_drops_its_listing() {
+    let temp = tempdir::TempDir::new("archive-listing-retired").unwrap();
+    let (config, node) = live_fencing::open_live(temp.path());
+    let Response::LiveLeased(_) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    node.stop_file_preparers_for_test();
+    fs::write(
+        config
+            .root
+            .join("epoch_0000000000000001/wal_0000000000000001"),
+        vec![0u8; config.partition.wal_file_bytes as usize],
+    )
+    .unwrap();
+    let Response::Status(_) = live_fencing::extent_exchange(
+        &node,
+        Request::Fence {
+            epoch: 2,
+            starts: Vec::new(),
+            unsynced_bytes: 0,
+        },
+    ) else {
+        panic!("expected fence status");
+    };
+    let Response::Retired(_) = live_fencing::extent_exchange(
+        &node,
+        Request::RetireWalFiles {
+            authority_epoch: 2,
+            epoch: 1,
+            files: vec![crate::distributed::storage::RetireProof {
+                file_start: 0,
+                inode: None,
+                seal_generation: None,
+            }],
+            witness: None,
+        },
+    ) else {
+        panic!("expected retirement");
+    };
+    let geometry = LiveQueueGeometry::default();
+    let Response::LiveArchiveReady(ready) = live_fencing::extent_exchange(
+        &node,
+        Request::OpenLiveArchive {
+            epoch: 2,
+            geometry,
+            archive_shards: 1,
+            write_geometry: geometry,
+        },
+    ) else {
+        panic!("expected archive ready");
+    };
+    assert_eq!(ready.entry_count, 1, "the retired file is not exported");
     live_fencing::shutdown(&node, 2);
 }
 

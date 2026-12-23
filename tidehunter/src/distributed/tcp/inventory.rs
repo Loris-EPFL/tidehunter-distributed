@@ -1804,21 +1804,6 @@ impl NodeInventory {
             .ok_or_else(|| TcpError::new("retirement stream absent"))
     }
 
-    pub(super) fn retirement_files(
-        &self,
-        authority_epoch: u64,
-        epoch: u64,
-        after: Option<u64>,
-        limit: usize,
-    ) -> Result<Vec<u64>, TcpError> {
-        if !(1..=256).contains(&limit) {
-            return Err(TcpError::new("retirement page exceeds bound"));
-        }
-        self.retirement_log(authority_epoch, epoch)?
-            .wal_file_page(after, limit)
-            .map_err(TcpError::component)
-    }
-
     /// Owner incarnation created when this owner opened.
     pub(super) fn incarnation(&self) -> [u8; 16] {
         self.incarnation
