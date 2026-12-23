@@ -1,26 +1,35 @@
-//! The sessions of one maintenance operation (a relocation pass with its
-//! retirements, or one retry of left files): at most one per owner, opened at
-//! its first use and dropped with the operation. They are apart from the
-//! write, read, lease and durable-poll sessions.
+//! Owner sessions beside the write, read, lease and durable-poll sessions: at
+//! most one per owner, opened at its first use. A maintenance operation (a
+//! relocation pass with its retirements, or one retry of left files) drops its
+//! sessions with itself; the database keeps one set for its counter reads.
 
 use super::write_core::core::WriteCore;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::tcp::{Client, ClientTlsConfig};
+use std::ops::Deref;
 
-pub(super) struct OwnerSessions<'a> {
-    core: &'a WriteCore,
+pub(super) struct OwnerSessions<C> {
+    core: C,
     /// Loads the identity files once, at the first session.
     tls: Option<ClientTlsConfig>,
     /// One slot per endpoint, in endpoint order.
     sessions: Box<[Option<Client>]>,
 }
 
-impl<'a> OwnerSessions<'a> {
-    pub(super) fn new(core: &'a WriteCore) -> Self {
+impl<C: Deref<Target = WriteCore>> OwnerSessions<C> {
+    pub(super) fn new(core: C) -> Self {
+        let sessions = core.config.endpoints.iter().map(|_| None).collect();
         Self {
             core,
             tls: None,
-            sessions: core.config.endpoints.iter().map(|_| None).collect(),
+            sessions,
+        }
+    }
+
+    /// Drops the session of the owner at `node`; its next use opens a new one.
+    pub(super) fn close(&mut self, node: usize) {
+        if let Some(slot) = self.sessions.get_mut(node) {
+            *slot = None;
         }
     }
 
