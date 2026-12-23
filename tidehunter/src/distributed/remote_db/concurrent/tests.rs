@@ -3,8 +3,10 @@
 use super::super::pipeline_tests::Fixture;
 use super::super::write_core::write::owner_pin::on_owner;
 use super::*;
+use crate::cell::CellId;
 use crate::distributed::hybrid::{SnapshotConfig, spawn_snapshot_thread};
 use crate::distributed::tcp::HeldWrite;
+use crate::key_shape::{KeyShape, KeyType};
 use crate::metrics::get_histogram_sum_count;
 use std::time::{Duration, Instant};
 
@@ -27,6 +29,42 @@ fn get(db: &ConcurrentRemoteDatabase, key: u32) -> Option<Vec<u8>> {
     db.get(KeySpace(0), &key.to_be_bytes())
         .unwrap()
         .map(|value| value.to_vec())
+}
+
+/// Relocation keeps several copy batches in flight. With fewer admission slots
+/// than that, it finishes its oldest copy instead of waiting for a slot that it
+/// holds itself.
+#[test]
+fn relocation_copies_above_the_admission_window_all_publish() {
+    const WINDOW: u32 = 4;
+    let fixture = Fixture::new_with_config(
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            config.max_pending_batches = WINDOW as usize;
+            config.fixed_window = true;
+            config.storage.batch_limits.max_operations = 1;
+        },
+    );
+    let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
+    let copies: Vec<_> = (0..4 * WINDOW)
+        .map(|key| {
+            (
+                Bytes::copy_from_slice(&key.to_be_bytes()),
+                Bytes::from(vec![7; 32]),
+                BatchVersion {
+                    epoch: 0,
+                    sequence: 0,
+                },
+            )
+        })
+        .collect();
+    let (members, _) = db
+        .write_relocated_batch(KeySpace(0), &CellId::Integer(0), &copies)
+        .unwrap();
+    assert_eq!(members.len(), copies.len());
+    db.shutdown().unwrap();
 }
 
 /// A terminal read failure is one fail-stop state: it fences reads, cached-read
@@ -1017,6 +1055,7 @@ fn snapshot_cadence_baseline_is_the_stored_replay_from_when_a_cell_lags() {
 #[test]
 fn sui_timing_visitors_export_authority_split_counters() {
     use crate::distributed::sui::Db;
+    crate::lock_metrics::arm(crate::lock_metrics::EvidenceSource::Test, true);
     let fixture = Fixture::new();
     let db = Db::open_remote_local_fixture(
         &fixture.temp.path().join("authority"),
@@ -1060,6 +1099,7 @@ fn sui_timing_visitors_export_authority_split_counters() {
 
 #[test]
 fn authority_split_counters_cover_single_and_multiple_batch_windows() {
+    crate::lock_metrics::arm(crate::lock_metrics::EvidenceSource::Test, true);
     for batches in [1, 4] {
         let fixture = scalar_window_fixture();
         let original = fixture.open();
@@ -1095,6 +1135,7 @@ fn authority_split_counters_cover_single_and_multiple_batch_windows() {
 
 #[test]
 fn submit_many_window_keeps_admission_order() {
+    crate::lock_metrics::arm(crate::lock_metrics::EvidenceSource::Test, true);
     let mut fixture = scalar_window_fixture();
     // One owner's share holds the whole window of one owner.
     fixture.config.max_pending_batches = 80;

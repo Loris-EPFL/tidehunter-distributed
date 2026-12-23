@@ -1484,9 +1484,18 @@ impl<P: IndexPosition> IndexTable<P> {
     ///
     /// Returns whether any entry was dropped or turned into a tombstone.
     pub fn retain_above_position(&mut self, cut: P::Cut, keep_tombstones: bool) -> bool {
+        self.retain_positions(|position| position.at_or_above_cut(cut), keep_tombstones)
+    }
+
+    /// [`Self::retain_above_position`] for any floor: `kept` says whether the
+    /// record at a position is still there.
+    pub(crate) fn retain_positions(
+        &mut self,
+        kept: impl Fn(P) -> bool,
+        keep_tombstones: bool,
+    ) -> bool {
         let keep = |iwp: &IndexWalPosition<P>| {
-            P::tagged_position(*iwp).at_or_above_cut(cut)
-                || (keep_tombstones && P::tagged_is_removed(*iwp))
+            kept(P::tagged_position(*iwp)) || (keep_tombstones && P::tagged_is_removed(*iwp))
         };
         let mut changed = false;
         self.retain_flat(|_, iwp| {

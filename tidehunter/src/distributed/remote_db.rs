@@ -1282,6 +1282,7 @@ pub(crate) fn set_archive_open_hook(database: [u8; 16], hook: Option<ArchiveOpen
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PipelineStats {
     pub prepare_calls: u64,
+    /// The encode times are counted while a profile is armed.
     pub prepare_wall_ns: u64,
     /// Sum of worker elapsed durations: overlaps; not process CPU time.
     pub prepare_task_ns: u64,
@@ -1306,6 +1307,8 @@ pub struct PipelineStats {
 
 /// Monotonic diagnostic spans. Background checkpoint lifetimes overlap foreground
 /// work; task sums and parent spans are not additive critical-path clocks.
+/// The write path reads the clock for `storage_wait_ns`, `authority_prepare_ns`
+/// and `authority_admit_ns` only while a profile is armed.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AuthorityWriteStats {
     pub storage_wait_ns: u64,
@@ -2456,6 +2459,7 @@ impl RemoteDatabase {
             &histories,
             epoch,
         )?;
+        callback_starts::publish_retired_starts(table.locations(), &callback_starts, &manifest);
         // One dedicated renewal session per owner. It is opened like the
         // durable-cut poller's (a plain session over the epoch-1 inventory the
         // owner registered with), and its handshake is interruptible by the
@@ -2704,7 +2708,7 @@ impl RemoteDatabase {
         let reader = &self.reader;
         let resolve = || table.resolve_value(ks, at, cut);
         if descriptor.need_check_index_key() {
-            let entry = reader.read_entry_with_resolve(ks, at, position, resolve, false)?;
+            let entry = reader.read_entry_with_resolve(ks, at, position, resolve)?;
             let Some((full_key, value)) = entry else {
                 return Ok(None);
             };
@@ -2727,7 +2731,7 @@ impl RemoteDatabase {
             }
             return Ok(Some(value));
         }
-        let value = reader.read_with_resolve(ks, key, position, resolve, false)?;
+        let value = reader.read_with_resolve(ks, key, position, resolve)?;
         if let Some(stamp) = refill
             && let Some(value) = &value
         {
@@ -2745,8 +2749,8 @@ impl RemoteDatabase {
 
     /// One key: an index lookup, then either the value the native per-cell LRU
     /// holds or the owner read of the member frame the position names. The owner
-    /// may retire the file between the two, so the value path re-resolves exactly
-    /// once (see `ValueReader`).
+    /// may retire the file between the two, so the value path looks a missing
+    /// record up again (see `ValueReader`).
     ///
     /// `refill` is the caller's statement that this is a live read which may
     /// seed the LRU (see [`Self::read_value`]); a checkpoint view passes `false`.
@@ -2813,7 +2817,12 @@ impl RemoteDatabase {
         let Some(resolved) = resolved else {
             return Ok(false);
         };
-        if !self.core.table.ks_desc(ks).need_check_index_key() {
+        // An entry may name a reclaimed record, which only a read can tell:
+        // native `exists` answers absent for an unreachable position.
+        if !self.core.table.ks_desc(ks).need_check_index_key()
+            && !matches!(&resolved, ResolvedValue::Position(position)
+                if self.reader.may_be_reclaimed(*position))
+        {
             return Ok(true);
         }
         // Native `exists` never refills the LRU: presence is not a value read.
@@ -2873,7 +2882,7 @@ impl RemoteDatabase {
     }
 
     /// Both batch reads. A failed owner page is re-read through the scalar path
-    /// per slot, which re-resolves each key exactly once and reports the error
+    /// per slot, which looks each missing record up again and reports the error
     /// only on the slot whose member failed, matching native `multi_get`. A
     /// page deadline fails only the keys that needed the read that missed it.
     fn get_many_with<K: AsRef<[u8]>>(
