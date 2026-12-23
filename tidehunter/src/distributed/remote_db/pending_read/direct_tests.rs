@@ -836,7 +836,7 @@ fn a_failed_enter_fails_the_read_and_drops_the_ring() {
 
 #[test]
 fn a_deadline_with_nothing_sent_blames_no_owner() {
-    // One ring and one request credit: the next read needs both back.
+    // One ring: the next read needs it back.
     let case = Case::build(2, 1, WAIT);
     read_first(&case).expect("warm the grant");
     case.reads
@@ -856,7 +856,7 @@ fn a_deadline_with_nothing_sent_blames_no_owner() {
     let deadline = Instant::now() + Duration::from_millis(500);
     let error = case
         .reads
-        .read_member_before(0, &address, 0, deadline, None)
+        .read_member_before(0, &address, deadline, None)
         .expect_err("the refused submission misses the deadline");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     assert!(
@@ -865,7 +865,7 @@ fn a_deadline_with_nothing_sent_blames_no_owner() {
         error.late_owners()
     );
     assert_eq!(timeouts(), timeouts_before, "no owner timeout is counted");
-    // The ring was dropped with its entry: the slot and the credit are free.
+    // The ring was dropped with its entry: the slot is free.
     assert_next_reads_serve(&case);
     assert_eq!(
         case.reads.direct_rings_created_for_test(),
@@ -891,10 +891,6 @@ fn entries_taken_before_a_failed_enter_wait_in_the_reaper() {
         error.to_string().contains("live read ring enter"),
         "the error names the enter: {error}"
     );
-    assert!(
-        case.reads.state.retained_requests() > 0,
-        "the taken entry keeps the credits"
-    );
     assert_eq!(
         case.reads.direct_checked_out_rings_for_test(),
         1,
@@ -902,13 +898,10 @@ fn entries_taken_before_a_failed_enter_wait_in_the_reaper() {
     );
     direct.hold_reaper_for_test(false);
     let deadline = Instant::now() + WAIT;
-    while case.reads.state.retained_requests() > 0
-        || case.reads.direct_checked_out_rings_for_test() > 0
-    {
+    while case.reads.direct_checked_out_rings_for_test() > 0 {
         assert!(
             Instant::now() < deadline,
-            "the reaper harvests the entry: {} requests retained",
-            case.reads.state.retained_requests()
+            "the reaper harvests the entry and frees the slot"
         );
         std::thread::yield_now();
     }
@@ -936,13 +929,10 @@ fn entries_never_sent_leave_the_reaper_with_the_sent_ones() {
     read().expect_err("the failed enter fails the read");
     // Well before the 30 s drain bound, which would stop the process.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while case.reads.state.retained_requests() > 0
-        || case.reads.direct_checked_out_rings_for_test() > 0
-    {
+    while case.reads.direct_checked_out_rings_for_test() > 0 {
         assert!(
             Instant::now() < deadline,
-            "the reaper releases the ring: {} requests retained",
-            case.reads.state.retained_requests()
+            "the reaper releases the ring slot"
         );
         std::thread::yield_now();
     }
@@ -1488,7 +1478,7 @@ fn more_callers_than_rings_each_read_their_own_member() {
 
 #[test]
 fn the_reaper_releases_a_read_that_timed_out_in_flight() {
-    // One ring and one request credit: the next read needs both back.
+    // One ring: the next read needs it back.
     let case = Case::build(2, 1, WAIT);
     let (paused, resume) = case.reads.direct.pause_next_submitted_read_for_test();
     let reader = spawn_read(&case, 0);
