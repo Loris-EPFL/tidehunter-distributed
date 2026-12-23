@@ -166,17 +166,19 @@ impl LeaseValidity {
             .saturating_duration_since(Instant::now())
     }
 
-    /// The bound of one renewal exchange: the cadence, and at most half of what
-    /// is left of the right, so that another attempt still fits when this one
-    /// gets no answer.
+    /// The bound of one renewal exchange: the cadence, cut to what is left of
+    /// the right.
     fn exchange_budget(&self, cadence: Duration) -> Duration {
-        cadence.min(self.left() / 2).max(MIN_RENEW_EXCHANGE)
+        cadence.min(self.left()).max(MIN_RENEW_EXCHANGE)
     }
 
-    /// The bound of one reconnect: that of an exchange, and never past the end
-    /// of the right.
-    fn connect_budget(&self, cadence: Duration) -> Duration {
-        self.exchange_budget(cadence).min(self.left())
+    /// The bound of one reconnect: half of what is left of the right, so that
+    /// another attempt still fits when this one gets no answer, and never past
+    /// its end. The cadence does not cap it: an owner that needs longer than
+    /// that to connect must still be reached.
+    fn connect_budget(&self) -> Duration {
+        let left = self.left();
+        (left / 2).max(MIN_RENEW_EXCHANGE).min(left)
     }
 
     /// Install a grant measured from `sent`. The deadline ends
@@ -480,8 +482,7 @@ fn renew_loop(
                     // the database closes the owner may have sealed already, so
                     // its refusal is expected and a new session buys nothing.
                     if !closing.load(Ordering::Acquire)
-                        && let Ok(mut fresh) =
-                            connect(wake.clone(), validity.connect_budget(cadence))
+                        && let Ok(mut fresh) = connect(wake.clone(), validity.connect_budget())
                     {
                         let sent = base.elapsed();
                         if let Ok(granted) = fresh.renew_coordinator_lease_within(
