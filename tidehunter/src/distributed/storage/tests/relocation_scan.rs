@@ -96,6 +96,35 @@ fn relocation_page_reads_whole_groups_and_names_batches_below_the_end() {
     assert_eq!(behind.available_end, available);
 }
 
+/// A reply that ends inside its read resumes at a frame already decoded, so
+/// paging one fragment reply by reply decodes each group once per reply, never
+/// the fragment again from its start.
+#[test]
+fn split_relocation_replies_decode_their_fragment_linearly() {
+    let temp = tempdir::TempDir::new("relocation-page-linear").unwrap();
+    let mut config = config(vec![3], 3);
+    // Every group in one fragment: the boundary walk starts at its front.
+    (config.fragment_bytes, config.wal_file_bytes) = (64 * 1024, 128 * 1024);
+    let (log, receipts) = grouped_log(&temp.path().join("stream"), &config);
+    let end = end_of(&receipts[11]);
+    assert!(end < config.fragment_bytes);
+    let before = log.replay_decodes.load(Ordering::Relaxed);
+    let mut from = RelocationCursor::at(0);
+    let (mut replies, mut versions) = (0, Vec::new());
+    loop {
+        // A frame of one byte: every reply holds one batch and reads one group.
+        let page = log.relocation_page(from, end, None, 256, 1).unwrap();
+        replies += 1;
+        versions.extend(page.batches.iter().map(|batch| batch.version.sequence));
+        let Some(next) = page.next else { break };
+        assert!(next > from);
+        from = next;
+    }
+    assert_eq!(versions, (0..12).collect::<Vec<_>>());
+    assert_eq!(replies, 12);
+    assert_eq!(log.replay_decodes.load(Ordering::Relaxed) - before, replies);
+}
+
 /// With a scan cut the owner names only the first batch at or above it,
 /// whether it is reached in one page or after several bounded ones, and reads
 /// nothing of a stream whose generation is below the cut's epoch.
