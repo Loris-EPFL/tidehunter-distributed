@@ -466,7 +466,7 @@ fn client_polls_over_a_dedicated_connection() {
 fn leased_owner_reports_the_adopted_and_synced_prefix() {
     use crate::distributed::write_timeline::WriteTimeline;
     let fixture = live_client::leased_tests::Fixture::new(16384);
-    let mut writer = fixture.writer_without_ahead();
+    let mut writer = fixture.writer();
     for sequence in 0..2 {
         writer
             .submit_and_drain_leased_group(

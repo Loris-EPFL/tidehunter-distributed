@@ -193,7 +193,7 @@ fn per_owner_rebind_route_names_the_opened_member() {
 #[test]
 fn leased_full_extents_roll_into_a_new_file_without_skip_or_stale_binding() {
     let fixture = leased_tests::Fixture::new(16384);
-    let mut client = fixture.writer_without_ahead();
+    let mut client = fixture.writer();
     let mut receipts = Vec::with_capacity(9);
     for sequence in 0..9 {
         let batch = fixture.batch(sequence);
@@ -214,7 +214,8 @@ fn leased_full_extents_roll_into_a_new_file_without_skip_or_stale_binding() {
             .matches(&current.lease.binding)
     );
     assert_eq!(fixture.metrics.snapshot().counts.leased_skip_markers, 0);
-    assert_eq!(fixture.metrics.snapshot().counts.adoption_sync_exchanges, 2);
+    // Each switch used a pre-leased successor.
+    assert_eq!(fixture.metrics.snapshot().counts.adoption_sync_exchanges, 0);
     for (sequence, receipt) in receipts.into_iter().enumerate() {
         let batch = fixture.batch(sequence as u64);
         let reference = batch

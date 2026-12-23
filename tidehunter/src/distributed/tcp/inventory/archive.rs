@@ -311,7 +311,7 @@ impl NodeInventory {
             }
             inventory
                 .live_bindings
-                .insert(key, (segment, binding, false));
+                .insert(key, (segment, binding, BindingAccess::ReadOnly));
         }
         let state = LiveArchiveState {
             epoch,

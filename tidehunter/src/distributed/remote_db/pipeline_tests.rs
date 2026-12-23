@@ -54,7 +54,6 @@ pub(super) fn live_config() -> LiveClientConfig {
         max_inflight_bytes: 4 * 1024 * 1024,
         connect_timeout_ms: PROGRESS_CAP.as_millis() as u64,
         io_timeout_ms: PROGRESS_CAP.as_millis() as u64,
-        lease_ahead: true,
         polled_writes: false,
         queue_geometry: Default::default(),
         archive_io_queues: None,
@@ -98,7 +97,6 @@ pub(super) fn coordinator_config(
         inbox_spin_us: 0,
         ack_spin_us: 0,
         owner_append_occupancy: DEFAULT_OWNER_APPEND_OCCUPANCY,
-        pipelined_writes: true,
         leased_submit_redrain: true,
         target_inflight: None,
         max_wait_us: 0,
@@ -1112,7 +1110,6 @@ fn lost_append_response_blocks_cached_reads_and_reopen_recovers_uncertain_group(
     let hits = db.read_cache_stats().hits;
     assert!(db.get(KeySpace(0), &0u32.to_be_bytes()).is_err());
     assert_eq!(db.read_cache_stats().hits, hits);
-    assert!(db.get_profiled(KeySpace(0), &0u32.to_be_bytes()).is_err());
     assert!(on_owner(2, || db.submit(vec![put(2, 3)])).is_err());
     assert!(db.shutdown().is_err());
     drop(db);
@@ -1162,7 +1159,6 @@ fn observed_stale_epoch_read_stops_authority_before_any_later_cache_hit() {
     assert!(db.core.ensure_healthy().is_err());
     let hits = db.read_cache_stats().hits;
     assert!(db.get(KeySpace(0), &0u32.to_be_bytes()).is_err());
-    assert!(db.get_profiled(KeySpace(0), &0u32.to_be_bytes()).is_err());
     assert_eq!(db.read_cache_stats().hits, hits);
     assert!(db.shutdown().is_err());
 }

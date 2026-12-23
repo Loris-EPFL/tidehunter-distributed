@@ -402,6 +402,11 @@ impl Client {
         Ok(Some(woke))
     }
 
+    /// Whether this session's transport has a descriptor a wait can watch.
+    pub(crate) fn session_can_wait(&self) -> bool {
+        self.stream.can_wait()
+    }
+
     /// Park until the pending correlated session exchange's reply or `wake_fd`
     /// becomes readable, bounded only by that exchange's existing deadline.
     /// `Ok(false)` means the session is not quiet (buffered output or a

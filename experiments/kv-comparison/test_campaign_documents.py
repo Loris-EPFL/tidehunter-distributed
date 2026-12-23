@@ -90,7 +90,6 @@ def _sample_remote(profile, owners=1):
         "max_admitted_batches": 16384,
         "max_pending_batches": 128,
         "max_pending_bytes": 256 * 1024 ** 2,
-        "pipelined_writes": True,
         "read_cache_bytes": 0,
         "read_memory_allowance_bytes": values.get("read_memory_allowance_bytes",
                                                   512 * 1024 ** 2),
@@ -301,7 +300,7 @@ class CampaignDocumentsTest(unittest.TestCase):
                 "phase_end_index_save": "clean_close",
                 "effective_settings": "effective-settings.json",
                 "read_counters": {},
-                "grant_hits": 0, "submit_samples": 0,
+                "grant_misses": 0, "submit_samples": 0,
             })
         # Row order failure is a postcheck failure and is caught first.
         result["phases"][0], result["phases"][1] = (

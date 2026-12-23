@@ -145,27 +145,9 @@ fn read_grants_per_owner_defaults_and_validates_bounds() {
 }
 
 #[test]
-fn removed_read_lane_settings_fail_with_named_errors() {
+fn the_removed_inline_route_selector_fails_at_parse() {
     let fixture = Fixture::new();
-    let base = serde_json::to_value(&fixture.config).unwrap();
-    for (key, value) in [
-        ("read_lanes", serde_json::json!(1)),
-        ("read_grants_per_lane", serde_json::json!(32)),
-        ("read_pins_per_lane", serde_json::json!(64)),
-        ("max_inline_reads_per_lane", serde_json::json!(8)),
-        ("pin_read_lanes", serde_json::json!(true)),
-    ] {
-        let mut value_map = base.clone();
-        value_map[key] = value;
-        let error = serde_json::from_value::<RemoteDatabaseConfig>(value_map)
-            .expect_err("a removed read-lane key must fail at parse")
-            .to_string();
-        assert!(
-            error.contains(key) && error.contains("was removed"),
-            "{key}: {error}"
-        );
-    }
-    let mut nested = base;
+    let mut nested = serde_json::to_value(&fixture.config).unwrap();
     nested["live_nvme"]["inline_reads"] = serde_json::json!(true);
     let error = serde_json::from_value::<RemoteDatabaseConfig>(nested)
         .expect_err("the removed inline route selector must fail at parse")
@@ -175,18 +157,6 @@ fn removed_read_lane_settings_fail_with_named_errors() {
         "{error}"
     );
     let serialized = serde_json::to_value(&fixture.config).unwrap();
-    for key in [
-        "read_lanes",
-        "read_grants_per_lane",
-        "read_pins_per_lane",
-        "max_inline_reads_per_lane",
-        "pin_read_lanes",
-    ] {
-        assert!(
-            serialized.get(key).is_none(),
-            "removed key {key} is written"
-        );
-    }
     assert!(serialized["live_nvme"].get("inline_reads").is_none());
 }
 
@@ -449,41 +419,6 @@ fn empty_owner_identity_map_preserves_manifest_bytes() {
     drop(db);
 }
 
-#[cfg(all(target_os = "linux", feature = "test-utils"))]
-#[test]
-fn benchmark_owner_lookup_uses_authoritative_reference_and_reports_absence() {
-    let fixture = Fixture::new();
-    let db = fixture.open();
-    let key = 11u32.to_be_bytes();
-    on_owner(0, || db.write_batch(vec![checkpoint_put(11, 1)])).unwrap();
-    db.drain().unwrap();
-    let partition = db
-        .partition_for_key_for_benchmark(KeySpace(0), &key)
-        .unwrap()
-        .unwrap();
-    assert!(fixture.config.storage.partitions.contains(&partition));
-    assert_eq!(
-        db.partition_for_key_for_benchmark(KeySpace(0), &12u32.to_be_bytes())
-            .unwrap(),
-        None
-    );
-
-    on_owner(1, || {
-        db.write_batch(vec![Mutation::Delete {
-            keyspace: KeySpace(0),
-            key: key.to_vec().into(),
-        }])
-    })
-    .unwrap();
-    db.drain().unwrap();
-    assert_eq!(
-        db.partition_for_key_for_benchmark(KeySpace(0), &key)
-            .unwrap(),
-        None
-    );
-    db.shutdown().unwrap();
-}
-
 #[test]
 fn checkpoint_restores_overwrite_and_delete_tail() {
     let fixture = Fixture::new();
@@ -646,7 +581,7 @@ fn a_damaged_referenced_value_is_never_served_as_absence() {
 }
 
 #[test]
-fn unchanged_checkpoint_is_a_noop_and_shutdown_clocks_are_retained() {
+fn unchanged_checkpoint_is_a_noop_and_shutdown_joins_the_workers() {
     let fixture = Fixture::new();
     let db = fixture.open();
     on_owner(0, || db.write_batch(vec![checkpoint_put(7, 42)])).unwrap();
@@ -664,9 +599,6 @@ fn unchanged_checkpoint_is_a_noop_and_shutdown_clocks_are_retained() {
     );
     assert_eq!(db.storage_stats().unwrap().persistence_barriers, barriers);
     db.shutdown().unwrap();
-    let closed = db.shutdown_stats();
-    assert!(closed.seal_ns > 0);
-    assert!(closed.join_ns > 0);
     assert!(db.core.stopped.load(std::sync::atomic::Ordering::Acquire));
     assert!(
         db.core
@@ -681,7 +613,6 @@ fn unchanged_checkpoint_is_a_noop_and_shutdown_clocks_are_retained() {
         "shutdown of an unchanged database stores no root"
     );
     db.shutdown().unwrap();
-    assert_eq!(db.shutdown_stats().join_ns, closed.join_ns);
 }
 
 #[test]
@@ -807,7 +738,6 @@ fn live_frame_can_fill_one_fragment() {
     config.storage.wal_file_bytes = 8192;
     config.storage.group_limits.max_encoded_bytes = 4088;
     config.live_nvme = super::super::tcp::LiveClientConfig {
-        lease_ahead: true,
         polled_writes: false,
         host_nqn: "nqn.2014-08.org.nvmexpress:uuid:11111111-1111-1111-1111-111111111111".into(),
         host_id: [1; 16],

@@ -44,7 +44,7 @@ fn replay_live_wal_page_reads_frames_through_namespace_fixture() {
     use crate::distributed::tcp::live_client::leased_tests::Fixture;
     use crate::distributed::write_timeline::WriteTimeline;
     let fixture = Fixture::new(16384);
-    let mut client = fixture.writer_without_ahead();
+    let mut client = fixture.writer();
     let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
     let receipts = client
         .submit_and_drain_leased_group(1, batches.clone(), &WriteTimeline::default(), 1)
@@ -124,7 +124,7 @@ impl PageSource {
         // owner event of this source carries it.
         let fixture = Fixture::new_with_partitions(16384, vec![partition]);
         let (through, live_config, writer) = {
-            let mut writer = fixture.writer_without_ahead();
+            let mut writer = fixture.writer();
             let through = if separate_groups {
                 let mut through = 0;
                 for n in 0..batch_count {
@@ -942,6 +942,76 @@ fn replay_page_controlled_uses_one_shared_deadline_and_cancellation() {
         "first producer lost its controller",
         "cancelled producers must surface the stored primary failure"
     );
+}
+
+/// A later generation's producers start only after the earlier one is applied,
+/// so that apply time must not count against the owner deadline.
+#[test]
+fn replay_of_the_next_generation_is_not_charged_the_apply_of_the_one_before() {
+    use crate::distributed::hybrid::config::HybridIndexConfig;
+    use crate::distributed::hybrid::loader::CutSources;
+    use crate::distributed::hybrid::region::StreamFront;
+    use crate::distributed::hybrid::replay::{ReplayTransport, replay_into};
+    use crate::distributed::hybrid::table::HybridTable;
+    use crate::key_shape::{KeyShape, KeySpaceConfig, KeyType};
+    use crate::wal_replay::hooks;
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    const APPLY: Duration = Duration::from_millis(2500);
+
+    let mut source = PageSource::new_with_separate_groups(PARTITION_SPILL, 2);
+    // Seal generation 2 as well, with its two batches.
+    let through = source.append_serving_batch(4);
+    source
+        .fixture
+        .node
+        .log_for_test(2)
+        .persist_wal_through(through)
+        .unwrap();
+    source
+        .writer
+        .close_leased_extent(&mut Vec::new(), None)
+        .unwrap();
+    source.writer.fence_to(3).unwrap();
+    let mut client = source.client();
+    open_archive(&mut client, 3);
+    let mut clients = [client];
+    let partitions = [PARTITION_SPILL];
+    let shape = Arc::new(KeyShape::new_single_config(
+        4,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::default().with_max_dirty_keys(1),
+    ));
+    let dir = tempdir::TempDir::new("replay-deadline-generation").expect("scratch directory");
+    let live_streams = [(PARTITION_SPILL, 1), (PARTITION_SPILL, 2)];
+    let table = HybridTable::open_with_partitions(
+        dir.path(),
+        shape,
+        &HybridIndexConfig::default(),
+        CutSources::new(1),
+        crate::metrics::Metrics::new(),
+        &partitions,
+        &live_streams,
+    )
+    .expect("open table");
+    let fronts = [1, 2].map(|generation| StreamFront {
+        partition: PARTITION_SPILL,
+        generation,
+        replay_from: 0,
+    });
+    let _hook = hooks::install(move |_| std::thread::sleep(APPLY));
+    let mut transport = ReplayTransport {
+        clients: &mut clients,
+        partitions: &partitions,
+        page_limit: 1,
+        authority_epoch: 3,
+        fragment_bytes: source.fixture.config.partition.fragment_bytes,
+        recovery_timeout: TIMEOUT,
+    };
+    let report = replay_into(&table, &mut transport, |_| true, &fronts, &live_streams)
+        .expect("applying generation 1 must not expire the deadline of generation 2");
+    assert_eq!(report.tail_batches, 4, "both generations are replayed");
 }
 
 #[test]

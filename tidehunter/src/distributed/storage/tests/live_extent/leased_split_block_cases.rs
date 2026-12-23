@@ -494,7 +494,6 @@ fn position_root_does_not_authorize_an_above_cut_read() {
         .record_reference(receipt.address(), 0)
         .unwrap();
     let record_read = log.read_record(&reference);
-    let profiled_read = log.read_record_profiled(&reference);
     let batch_read = log.read_batch(receipt);
     let lease_read = log.resolve_live_batch(receipt);
 
@@ -505,7 +504,6 @@ fn position_root_does_not_authorize_an_above_cut_read() {
     );
     assert_eq!(lease_read.unwrap().len, receipt.address().len);
     assert_eq!(record_read.unwrap(), batch(&config, 1).mutations()[0]);
-    assert_eq!(profiled_read.unwrap().0, batch(&config, 1).mutations()[0]);
 
     assert_eq!(
         log.receipt_count(),

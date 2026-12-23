@@ -46,8 +46,6 @@ mod progress_wait;
 pub(crate) use progress_wait::WakeFd;
 #[cfg(test)]
 mod progress_wait_tests;
-#[cfg(any(test, feature = "test-utils"))]
-pub use host::DatabaseOpenHook;
 pub(crate) use host::identity as host_identity;
 pub use host::{
     DatabaseLiveTarget, DatabaseProvisionSpec, HostDurabilityDefaults, HostStatus, LiveTargetPool,
@@ -179,8 +177,10 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// 47 makes the live adoption proof a running CRC-32 (`u32`, was a 32 byte
 /// BLAKE2b digest) over each batch's version, address and member-frame CRC
 /// (payload change in place).
-/// 49 adds to Fence the scan start of each retained generation (48 is taken by
-/// a change that is not merged yet).
+/// 48 removes `lease_next` from AdoptLiveExtent and the successor lease from
+/// its reply (payloads change in place).
+/// 49 adds to Fence the scan start of each retained generation and removes the
+/// live-frontier counters of the statistics replies (payloads change in place).
 const PROTOCOL: u32 = 49;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
@@ -332,11 +332,15 @@ pub(crate) const STALE_AUTHORITY: &str = "stale or sealed request authority";
 /// `StorageNode::live_inline_export_stats` counts how often each one did.
 /// Other data requests do not use it.
 ///
-/// A fence also drains every namespace of the epoch it seals. A write that
-/// still waits for its data from a lost controller holds that drain until the
-/// target tears the controller down: at its keep-alive expiry, at most twice
-/// the 5 s the coordinator requests (`live_connect::keep_alive_tmo`), well
-/// below this bound.
+/// A fence also drains the namespaces still in use of the epoch it seals,
+/// which waits for the writes the target admitted. For a lost host that sends
+/// nothing, the target ends that wait at keep-alive expiry, at most twice the
+/// 5 s the coordinator requests (`live_connect::keep_alive_tmo`). No such
+/// bound holds while the host's keep-alives continue and one I/O queue stalls,
+/// while a write is blocked on the owner's disk, or for a controller whose
+/// keep-alive was raised to 60..=255 s for its delete
+/// (`delete_keep_alive_tmo`). This timeout does not stop a drain: the request
+/// fails and the owner goes on with the fence.
 pub const LIFECYCLE_TIMEOUT: Duration = Duration::from_millis(34_500);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -955,7 +959,6 @@ enum Request {
         token: [u8; 16],
         through: u64,
         close: bool,
-        lease_next: bool,
     },
     /// Tag 19.
     OpenLiveExports { authority_epoch: u64 },
@@ -1144,8 +1147,8 @@ impl Request {
             // fence revokes every export). The grant itself is memory work and
             // stays short.
             | Self::LeaseLiveExtent { .. } => true,
-            Self::AdoptLiveExtent { lease_next, .. } => *lease_next,
-            Self::ReleaseLiveEpochPin { .. }
+            Self::AdoptLiveExtent { .. }
+            | Self::ReleaseLiveEpochPin { .. }
             | Self::LiveTargetStats
             | Self::ProcessResources { .. } => false,
             Self::ReadEvidence { evict, .. } => *evict,
@@ -1549,7 +1552,8 @@ impl StorageNode {
 
     /// Owner-process R1 seal/retirement counters and the grant-path gate
     /// waits they must not cause. Not part of the wire protocol.
-    pub fn file_maintenance_stats(&self) -> FileMaintenanceStats {
+    #[cfg(test)]
+    pub(crate) fn file_maintenance_stats(&self) -> FileMaintenanceStats {
         self.inventory.lock().file_maintenance
     }
 
@@ -1607,22 +1611,9 @@ impl StorageNode {
     pub(crate) fn bench_live_grant_profiles(&self) -> serde_json::Value {
         self.control.grant_profiles()
     }
-    /// Install the ordinary-file live target fixture before serving any requests.
-    /// This exercises the protocol, not a kernel NVMe target.
-    #[cfg(feature = "test-utils")]
-    pub fn set_live_target_fixture(
-        &self,
-        config: super::nvmeof::LiveTargetConfig,
-        configfs: std::path::PathBuf,
-    ) -> Result<(), TcpError> {
-        self.install_live_target(
-            super::nvmeof::live_target::LiveTargetManager::open_fixture(config, configfs)
-                .map_err(TcpError::component)?,
-        )
-    }
     /// Install a live target manager after open: the gate owns the manager and
     /// the inventory records that one is installed.
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(test)]
     pub(crate) fn install_live_target(
         &self,
         target: super::nvmeof::live_target::LiveTargetManager,
@@ -2107,10 +2098,6 @@ impl Client {
         )
     }
 
-    /// The node's authenticated policy, adopted by ordinary read/control drivers.
-    pub fn polling_policy(&self) -> PollingPolicy {
-        self.polling
-    }
     /// Outstanding leased transport groups, distinct from worker-local queued
     /// groups.
     #[cfg(test)]
@@ -2290,7 +2277,8 @@ impl Client {
     /// Whether this client retains a locally usable session, not a live peer
     /// health probe. A broken client returns `None`: its underlying session may
     /// have been aborted or merely marked unusable, so absence is not proven.
-    pub fn session_present(&self) -> Option<bool> {
+    #[cfg(test)]
+    pub(crate) fn session_present(&self) -> Option<bool> {
         (!self.broken).then_some(true)
     }
 

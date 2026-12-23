@@ -102,7 +102,7 @@ The native `Db` WAL format and ordinary native append path are not replaced. The
 
 ## Durability and unknown writes
 
-Each live stream has one unresolved external reservation at a time. In leased mode with `lease_ahead` (default on) the stream holds one open extent and at most one pre-leased next extent; see "Lease-ahead" below. A timeout, failed completion or invalid external frame is not proof that nothing was written. The stream cannot allocate a later frame behind that uncertainty.
+Each live stream has one unresolved external reservation at a time. In leased mode the stream holds one open extent and at most one pre-leased next extent; see "Lease-ahead" below. A timeout, failed completion or invalid external frame is not proof that nothing was written. The stream cannot allocate a later frame behind that uncertainty.
 
 A live-only, CRC-protected durable-frontier root records the captured completed end and terminal-frame identity. Persistence captures that prefix under the state lock, persists the WAL and required file witnesses, then writes and fsyncs a small new root, atomically renames it, and fsyncs the containing directory. Durable receipts follow all required barriers. A concurrent later append cannot extend the captured root.
 
@@ -161,9 +161,9 @@ The root is the **synced** frontier and the checkpoint cut. It is written only b
 
 The launch file and the owner durability receipt always record `history_persistence`. A result measured with `memory_only` excludes the cost of recovery and must say so.
 
-### Lease-ahead (`lease_ahead`, default on in leased mode)
+### Lease-ahead (leased mode)
 
-Without lease-ahead, the group that does not fit the open extent waits for the skip marker, the adoption settle, the close and the next lease (run 12: 17.6 ms mean for a 128 MiB fragment). With lease-ahead the coordinator asks for the next extent (`PreleaseLiveExtent`) after each install. The switch on the put path is: write the skip marker, use the pre-leased extent, write the frame. The close of the old extent and the next pre-lease run after the reply. If the pre-lease is late, the switch waits for it (`extent_switch_waits`). The paper keeps a buffer of pre-allocated maps for the same reason (section 3.1).
+The coordinator asks for the next extent (`PreleaseLiveExtent`) after each install, so that a group that does not fit the open extent does not wait for the adoption settle, the close and the next lease (run 12 without lease-ahead: 17.6 ms mean for a 128 MiB fragment). The switch on the put path is: write the skip marker, use the pre-leased extent, write the frame. The close of the old extent and the next pre-lease run after the reply. If the pre-lease is late, the switch waits for it (`extent_switch_waits`). The paper keeps a buffer of pre-allocated maps for the same reason (section 3.1).
 
 The owner holds one open extent and one pre-leased extent. A close promotes the pre-leased extent. A seal or a control command with an unused pre-leased extent skips that fragment (no data is written into it). Recovery scans bytes: an empty pre-leased extent is an unwritten tail.
 
@@ -199,7 +199,7 @@ sequenceDiagram
     O--)C: Cumulative count and digest
 ```
 
-**Stream layout.** An extent is one native external allocation: the rest of the current WAL fragment. A stream has at most one open extent. The coordinator writes a gap-free sequence of v3 frames into it. When the next frame does not fit, it writes one 4096-byte block that starts with the native skip marker and continues in the next fragment after one `AdoptLiveExtent{close, lease_next}` exchange. No frame type, hole record or format version was added.
+**Stream layout.** An extent is one native external allocation: the rest of the current WAL fragment. A stream has at most one open extent. The coordinator writes a gap-free sequence of v3 frames into it. When the next frame does not fit, it writes one 4096-byte block that starts with the native skip marker and continues in the pre-leased next fragment; `AdoptLiveExtent{close}` closes the old one after the switch. No frame type, hole record or format version was added.
 
 **Acknowledgement.** One write is in flight for each stream. A command is acknowledged when its frame's write and every earlier write of the stream completed. Any failed, short, timed-out or cancelled write is an unknown outcome: the authority is poisoned, the write is never retried and the range is never reused. An operation whose acknowledgement was lost can be present after recovery.
 

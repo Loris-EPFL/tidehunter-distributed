@@ -1469,17 +1469,17 @@ fn run(shared: &Shared) {
                     let prelog_started = Instant::now();
                     let log = shared.context.active_log(epoch)?;
                     #[cfg(test)]
-                    let prelog_inventory_ns = prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    let prelog_inventory_ns =
+                        prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     #[cfg(test)]
                     let prelog_started = Instant::now();
                     let frontier = shared.frontier_for(&log)?;
                     #[cfg(test)]
-                    let prelog_frontier_ns = prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    let adoption = matches!(&request, Request::AdoptLiveExtent { ..
-});
+                    let prelog_frontier_ns =
+                        prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    let adoption = matches!(&request, Request::AdoptLiveExtent { .. });
                     let closes_extent =
-                        matches!(&request, Request::AdoptLiveExtent { close: true, ..
-});
+                        matches!(&request, Request::AdoptLiveExtent { close: true, .. });
                     // frontier_for freezes this authoritative policy before
                     // any extent can be returned to the coordinator.
                     let reply = shared.context.handle_live_extent(request)?;
@@ -1487,7 +1487,6 @@ fn run(shared: &Shared) {
                     {
                         let lease = match &reply {
                             Response::LiveLeased(leased) => Some(leased),
-                            Response::LiveAdopted(adopted) => adopted.next.as_ref(),
                             _ => None,
                         };
                         if let Some(leased) = lease {
@@ -1495,7 +1494,10 @@ fn run(shared: &Shared) {
                             let mut profiles = shared.grant_profiles.lock();
                             if profiles.0.len() < 64 {
                                 let file_index = leased.extent.segment.file_index;
-                                let new_file = profiles.0.last().is_none_or(|last| last.file_index != file_index);
+                                let new_file = profiles
+                                    .0
+                                    .last()
+                                    .is_none_or(|last| last.file_index != file_index);
                                 profiles.0.push(TestGrantProfile {
                                     envelope_id: id,
                                     file_index,
@@ -1512,9 +1514,7 @@ fn run(shared: &Shared) {
                             }
                         }
                     }
-                    if matches!(&reply, Response::LiveLeased(_))
-                        || matches!(&reply, Response::LiveAdopted(adopted) if adopted.next.is_some())
-                    {
+                    if matches!(&reply, Response::LiveLeased(_)) {
                         shared.trigger_file_preparation(&log);
                     }
                     // Adoption itself requests no per-frame sync. Extent close
@@ -2550,18 +2550,8 @@ impl ControlContext {
                 token,
                 through,
                 close,
-                lease_next,
             } => {
-                if lease_next && !close {
-                    return Err(TcpError::new("next live extent requires close"));
-                }
                 let log = self.active_log(epoch)?;
-                // A rollover that would start past the cap is refused before
-                // the adoption is applied, so the request is all or nothing.
-                if lease_next {
-                    log.check_next_grant_file_cap()
-                        .map_err(|error| self.map_lease_error(error))?;
-                }
                 let (adoption, profile) = log
                     .adopt_live_extent(RequestAuthority { epoch }, token, through, close)
                     .map_err(|error| {
@@ -2583,27 +2573,7 @@ impl ControlContext {
                         }
                         TcpError::component(error)
                     })?;
-                // A close-and-successor pair whose owner reply was lost is not
-                // replayed by resume; if the owner applied the close, probing
-                // Current as closed is refused as a mismatch before any second
-                // grant. If the owner had not applied it, the retried pair can
-                // overlap the old session and lose at live extent already open,
-                // which is a fail-stop, not a double grant. This pair is used
-                // only when lease_ahead is false; the campaign default is true.
-                let next = if lease_next {
-                    Some(self.lease_live_published(
-                        epoch,
-                        None,
-                        super::inventory::InlineExport::Rollover,
-                    )?)
-                } else {
-                    None
-                };
-                Ok(Response::LiveAdopted(LiveAdopted {
-                    adoption,
-                    next,
-                    profile,
-                }))
+                Ok(Response::LiveAdopted(LiveAdopted { adoption, profile }))
             }
             _ => Err(TcpError::new("not a live extent control request")),
         }

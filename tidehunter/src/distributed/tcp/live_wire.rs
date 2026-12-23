@@ -164,7 +164,6 @@ pub struct LiveLeased {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiveAdopted {
     pub adoption: LiveAdoption,
-    pub next: Option<LiveLeased>,
     pub profile: AdoptProfile,
 }
 
