@@ -1042,7 +1042,7 @@ impl NodeInventory {
                 .filter(|e| e.state == EpochState::Active)
                 .map(|e| e.epoch);
             if let Some(sealing) = sealing {
-                Self::protect_live_targets(inventory, target, sealing)?;
+                Self::fence_live_targets(inventory, target, sealing)?;
             }
             // The new authority keeps every live pin. A pin holds only the
             // file's read-pin counters, never the old log, so the old stream
@@ -1380,6 +1380,31 @@ impl NodeInventory {
         Ok((binding, true))
     }
 
+    /// Stop every write to the files of `epoch` before its log is scanned:
+    /// write-protect the writable bindings, then drain every binding of the
+    /// epoch, also one that a lease lapse already protected. A write the target
+    /// admitted before the protection would otherwise land behind the scan.
+    /// Exports stay alive and readable. Same gate contract and failure state
+    /// as `protect_live_targets`.
+    fn fence_live_targets<H: InventoryAccess>(
+        inventory: &mut H,
+        target: &mut LiveTarget,
+        epoch: u64,
+    ) -> Result<(), TcpError> {
+        Self::protect_live_targets(inventory, target, epoch)?;
+        let bindings: Vec<_> = inventory
+            .live_bindings
+            .iter()
+            .filter(|((binding_epoch, _), _)| *binding_epoch == epoch)
+            .map(|(_, (_, binding, _))| binding.clone())
+            .collect();
+        let result = inventory.released(|| target.drain(&bindings));
+        if result.is_err() {
+            inventory.healthy = false;
+        }
+        result.map_err(TcpError::component)
+    }
+
     /// Write-protect every writable binding of `epoch` and mark it read-only.
     /// Exports stay alive and readable. The caller holds the lifecycle gate;
     /// the target's configfs and controller work runs with the inventory
@@ -1582,7 +1607,7 @@ impl NodeInventory {
         inventory.healthy = false;
         inventory.readers.write().invalidate();
         if let Some(target) = target {
-            Self::protect_live_targets(inventory, target, epoch)?;
+            Self::fence_live_targets(inventory, target, epoch)?;
             inventory.released(|| {
                 drain_log(&log)?;
                 log.seal_live_epoch(RequestAuthority { epoch }, || Ok(()))

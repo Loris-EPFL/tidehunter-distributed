@@ -139,9 +139,41 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
         Some(&file),
         "write protection must leave a durable sealed marker"
     );
+    // A fence drains the namespace by disabling and enabling it. The kernel
+    // must keep the protection across that, also for a controller that
+    // connects afterwards.
+    manager
+        .drain(std::slice::from_ref(&binding))
+        .expect("drain the protected namespace under an attached controller");
     controller
         .disconnect(Instant::now() + Duration::from_secs(20))
         .expect("disconnect the remote controller");
+    let (mut controller, namespace) = connections
+        .connect(
+            &target,
+            &config.host_nqn,
+            rand::random::<[u8; 16]>(),
+            LiveNamespaceAccess::ReadWrite,
+            ControllerAdoption::Fresh {
+                owner_incarnation: None,
+            },
+            Instant::now() + Duration::from_secs(20),
+        )
+        .expect("connect after the drain");
+    let drained_path = namespace.namespace_path.clone();
+    drop(namespace);
+    assert!(
+        write_block(&drained_path, 0xef).is_err(),
+        "a drained namespace lost its write protection"
+    );
+    assert_eq!(
+        &read_block(&drained_path).expect("read after the drain")[..16],
+        &[0xab; 16],
+        "the drained namespace lost the last durable bytes"
+    );
+    controller
+        .disconnect(Instant::now() + Duration::from_secs(20))
+        .expect("disconnect the second controller");
     manager.shutdown().expect("shut the target down");
 
     let scope = format!("{NQN_PREFIX}{}", subsystem_scope(&database, partition));
