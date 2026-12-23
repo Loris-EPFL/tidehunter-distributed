@@ -37,6 +37,7 @@ for path in (HERE, REPO / "experiments/gcp-rdma",
 import cloud_campaign
 import cloud_controller
 import cold_device_trace
+import fabric_counters
 import device_ra_campaign
 import paper_campaign
 
@@ -272,6 +273,17 @@ def local_prepare_options(job, *, coordinator, remote, receipt_path):
     }
 
 
+def _owner_process_sample(pid):
+    """The fields of the guest's owner sample, read from the local owner process."""
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    ticks = int(fields[11]) + int(fields[12])
+    anon = next((int(line.split()[1]) * 1024 for line
+                 in Path(f"/proc/{pid}/status").read_text().splitlines()
+                 if line.startswith("RssAnon:")), None)
+    return {"cpu_usage_nsec": ticks * 10**9 // os.sysconf("SC_CLK_TCK"),
+            "rss_anon_bytes": anon, "fabric": fabric_counters.sample()}
+
+
 class LocalHarnessController:
     """One-owner TCP local harness controller like the desktop rehearsal."""
 
@@ -413,7 +425,7 @@ class LocalHarnessController:
         if action == "case_telemetry":
             return _device_snapshot(self.data_path)
         if action == "owner_anon_sample":
-            return {"rss_anon_bytes": 0}
+            return _owner_process_sample(self.owner.pid)
         raise RuntimeError("unsupported local request: " + str(request))
 
     def count_wal_files(self):
@@ -438,11 +450,11 @@ def verify_rows(case, job, rows, phases):
         raise RuntimeError(f"{case}: post-write plain read missing")
     checks = {"row_order": True, "rows": []}
     for row, phase in zip(rows, phases):
-        for name in ("grant_hits", "grant_misses", "grant_evictions",
+        for name in ("grant_misses", "grant_evictions",
                      "submit_samples", "read_enters", "lane_cpu_share"):
             if name not in row:
                 raise RuntimeError(f"{case}/{row['workload']}: missing {name}")
-        if row.get("grant_hits") is None or row.get("submit_samples") is None:
+        if row.get("grant_misses") is None or row.get("submit_samples") is None:
             raise RuntimeError(f"{case}/{row['workload']}: counter bracket missing")
         snapshots = phase.get("read_counters")
         if not isinstance(snapshots, dict) or "before" not in snapshots \

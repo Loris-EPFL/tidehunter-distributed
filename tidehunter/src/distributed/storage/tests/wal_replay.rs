@@ -27,27 +27,17 @@ fn wal_replay_window_evicts_oldest_and_keeps_recent_retries() {
     for n in 0..=4096 {
         append(&log, &config, n);
     }
-    assert!(matches!(
-        log.references
-            .lookup_conflict(
-                id_for(&config, 0),
-                batch(&config, 0).version(),
-                &mut LookupWork::default()
-            )
-            .unwrap(),
-        ConflictLookup::Free
-    ));
+    assert_eq!(
+        log.lookup_version(batch(&config, 0).version()).unwrap(),
+        None
+    );
     for n in 1..=4096 {
-        assert!(matches!(
-            log.references
-                .lookup_conflict(
-                    id_for(&config, n),
-                    batch(&config, n).version(),
-                    &mut LookupWork::default()
-                )
-                .unwrap(),
-            ConflictLookup::Existing(_)
-        ));
+        let found = log.lookup_version(batch(&config, n).version()).unwrap();
+        assert_eq!(
+            found.map(|receipt| receipt.id()),
+            Some(id_for(&config, n)),
+            "batch {n} is inside the window"
+        );
     }
     assert_eq!(log.receipt_count(), 4097);
     assert!(matches!(
@@ -152,7 +142,7 @@ fn wal_replay_missing_nonretired_file_below_scan_position_fails() {
 }
 
 #[test]
-fn wal_replay_read_authority_decodes_member_from_wal_after_eviction() {
+fn wal_replay_read_decodes_the_member_of_a_batch_outside_the_window() {
     let temp = tempdir::TempDir::new("wal-member-authority").unwrap();
     let config = window_config();
     let path = temp.path().join("stream");
@@ -163,7 +153,6 @@ fn wal_replay_read_authority_decodes_member_from_wal_after_eviction() {
         append(&log, &config, n);
     }
     log.persist_appended().unwrap();
-    log.evict_authority_cache();
     assert_eq!(log.lookup(first.id()).unwrap(), None);
     assert_eq!(
         log.read_record(&reference).unwrap(),
@@ -649,7 +638,9 @@ fn position_recheck_rejects_a_direct_lifecycle_change_during_data_sync() {
     let (entered, release) = log.pause_live(LivePausePoint::PositionBeforeRoot);
     let owner = log.clone();
     let proof = std::thread::spawn(move || owner.persist_wal_through(through));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered
+        .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
+        .unwrap();
     // A storage caller outside the node scheduler deliberately breaks the
     // lifecycle exclusion. The proof must fail, not silently install its cut.
     let sealed = log.seal_epoch(authority(&config));

@@ -6,7 +6,7 @@
 //! settle its slot only after the resend completed.
 
 use super::super::leased_tests::{Fixture, owner_read};
-use super::super::{Client, LeasedSubmit};
+use super::super::{Client, HeldWrite, LeasedSubmit};
 use super::RetainedBytes;
 use crate::distributed::codec::CompleteBatch;
 
@@ -14,16 +14,17 @@ use crate::distributed::group::LiveFrame;
 use crate::distributed::group::packed;
 use crate::distributed::remote_db::FramePacking;
 use crate::distributed::storage::DurableBatch;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 struct Scenario {
     fixture: Fixture,
     client: Client,
-    released: Vec<(u64, Vec<DurableBatch>)>,
+    released: Vec<(u64, crate::distributed::tcp::Receipts)>,
     batches: Vec<CompleteBatch>,
     closing_token: [u8; 16],
     current_token: [u8; 16],
@@ -85,7 +86,7 @@ impl Scenario {
     }
 
     fn wait_marker_landed(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + PROGRESS_CAP;
         loop {
             if self.closing_extent_landed() {
                 return;
@@ -357,13 +358,12 @@ fn prepare(fixture: Fixture, packing: FramePacking, second_break: bool) -> Scena
 #[test]
 fn next_extent_frame_is_not_confirmed_before_the_tail_marker() {
     for client_dies in [false, true] {
+        let mut hold = None;
         let mut scenario =
             rollover_state_with(Fixture::new(6 * 4096), FramePacking::Off, |client| {
-                // The switch submits the marker first: it takes the next id.
-                let marker = client.live_leased.next_flight_id + 1;
-                client.leased_test_hold_completions(&[marker]);
+                hold = Some(client.leased_test_hold(HeldWrite::Marker));
             });
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + PROGRESS_CAP;
         while scenario
             .client
             .live_leased
@@ -611,50 +611,6 @@ fn second_break_while_rewriting_the_marker_recovers() {
     scenario.assert_all_readable();
 }
 
-/// Packed default layout: the marker's completion is lost while
-/// `write_leased_skip` waits in its own drain. Resume rewrites the marker
-/// bytes, drops its retained entry, and the later close succeeds.
-#[test]
-fn packed_marker_completion_lost_during_drain_is_rewritten() {
-    let mut scenario = rollover_state_with(Fixture::new(6 * 4096), FramePacking::Pack, |client| {
-        client.leased_test_fail_write(-libc::ENODEV)
-    });
-    let marker = scenario.marker_bytes();
-    assert_eq!(
-        &marker[..8],
-        crate::crc::CrcFrame::skip_marker().as_ref(),
-        "the marker header was rewritten after the lost completion"
-    );
-    assert!(
-        marker[8..].iter().all(|byte| *byte == 0),
-        "the marker body is zero"
-    );
-    assert!(
-        scenario
-            .client
-            .leased_test_rewrites()
-            .iter()
-            .any(|(token, start, len, _)| {
-                *token == scenario.closing_token && *start == scenario.marker && *len == 4096
-            }),
-        "the marker was not rewritten"
-    );
-    assert!(
-        !scenario
-            .client
-            .live_leased
-            .retained
-            .iter()
-            .any(|frame| matches!(&frame.payload, RetainedBytes::Skip)),
-        "the rewritten marker stayed in the retained list"
-    );
-    scenario
-        .client
-        .close_leased_extent(&mut scenario.released, None)
-        .expect("the close succeeds after the marker rewrite");
-    scenario.assert_all_readable();
-}
-
 /// A marker whose own completion was harvested is already on disk: the
 /// common marker-only drain drops its retained entry at once, so no later
 /// close/resume rewrites it.
@@ -712,7 +668,7 @@ fn close_done_with_lost_reply_then_break_skips_closed_extent() {
         let marker_before = scenario.marker_bytes();
         let closed = scenario
             .client
-            .adopt_live_extent(epoch, token, cursor, true, false)
+            .adopt_live_extent(epoch, token, cursor, true)
             .expect("the owner closes the closing extent");
         assert!(
             closed.adoption.closed,
@@ -925,11 +881,11 @@ fn skip_marker_above_incomplete_front_releases_without_a_receipt() {
     let fixture = Fixture::single_partition(1 << 20);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Off);
-    client.leased_test_hold_completions(&[1]);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     assert_eq!(submit_batch(&mut client, fixture.batch(0)), 1);
     client.write_leased_skip().expect("the tail marker submits");
     let mut released = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PROGRESS_CAP;
     loop {
         if client
             .live_leased

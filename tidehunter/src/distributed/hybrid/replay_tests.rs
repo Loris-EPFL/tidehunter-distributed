@@ -84,7 +84,6 @@ fn batch_of(epoch: u64, sequence: u64, keys: &[([u8; 4], &[u8])]) -> CompleteBat
         limits(),
     )
     .expect("valid batch")
-    .into_canonical_owned()
 }
 
 fn address(partition: u32, offset: u64, batch: &CompleteBatch) -> PhysicalValueAddress {
@@ -197,6 +196,32 @@ fn locations_for(fronts: &[StreamFront], live_streams: &[(u32, u64)]) -> Locatio
     partitions.sort_unstable();
     partitions.dedup();
     LocationTable::from_stored(&streams, &partitions).expect("location table")
+}
+
+/// Replay holds the pages of one fencing generation at a time, so its memory
+/// does not grow with the number of retained generations.
+#[test]
+fn a_later_generation_is_not_read_before_the_earlier_one_is_merged() {
+    let fronts = [front(0, 1, 0), front(1, 1, 0), front(0, 2, 0)];
+    // No page for generation 2: any read of it fails.
+    let pages = ScriptedPages::new()
+        .page(0, 1, 0, vec![(batch(1, &[([0; 4], b"a")]), 0)], None)
+        .page(1, 1, 0, vec![(batch(2, &[([1; 4], b"b")]), 0)], None);
+    let mut replay = source(pages, |_| true, &fronts).expect("open reads generation 1 only");
+    let mut entries = 0;
+    let error = loop {
+        match replay.next() {
+            Ok(Some(ReplayFrame::Entry { .. })) => entries += 1,
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("generation 2 was not read"),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(entries, 2, "generation 1 was merged before the read");
+    assert!(
+        error.to_string().contains("unexpected page request"),
+        "{error}"
+    );
 }
 
 /// A source with every front live, a page limit of 8 and no region cut.
@@ -546,12 +571,12 @@ fn the_replay_plan_serves_a_partitions_generations_in_version_order() {
         .collect();
     assert_eq!(
         order,
-        vec![(0, 9), (1, 6), (1, 7)],
-        "plan groups by owner and ascends within one"
+        vec![(1, 6), (1, 7), (0, 9)],
+        "plan groups by generation, in version order"
     );
     assert_eq!(
         starts.iter().map(|stream| stream.from).collect::<Vec<_>>(),
-        vec![4096, 4096, 8192],
+        vec![4096, 8192, 4096],
         "each stream keeps its own stored start"
     );
 }
@@ -780,8 +805,7 @@ fn a_range_clear_is_one_lone_entry_and_never_a_buffered_position() {
         }],
         limits(),
     )
-    .expect("range clear")
-    .into_canonical_owned();
+    .expect("range clear");
     let pages = ScriptedPages::new().page(0, 1, 0, vec![(clear, 0)], None);
     let mut source = source(pages, |_| true, &[front(0, 1, 0)]).expect("source");
     let first = source
@@ -867,7 +891,6 @@ fn relocated_batch(sequence: u64, keys: &[([u8; 4], &[u8])]) -> CompleteBatch {
         limits(),
     )
     .expect("valid relocated batch")
-    .into_canonical_owned()
 }
 
 /// Folds the frames the index would receive into "which version wrote each key
@@ -938,8 +961,7 @@ fn replay_counts_relocated_copies_and_excludes_range_clears() {
         }],
         limits(),
     )
-    .expect("range clear")
-    .into_canonical_owned();
+    .expect("range clear");
     let expected = u64::from(address(0, 0, &ordinary).len) + u64::from(address(0, 128, &copy).len);
     let pages = ScriptedPages::new().page(
         0,
@@ -1073,6 +1095,74 @@ fn the_cut_skip_follows_the_version_b_filter_and_the_relocated_check() {
     assert_eq!(outcome.merged, 4);
 }
 
+/// A batch that deletes `key`.
+fn delete_batch(sequence: u64, key: [u8; 4]) -> CompleteBatch {
+    let shape = shape();
+    let keyspace = shape.iter_ks().next().expect("one keyspace").id();
+    CompleteBatch::new(
+        &shape,
+        BatchId {
+            database: [7; 16],
+            operation: [sequence as u8; 16],
+        },
+        version(sequence),
+        vec![Mutation::Delete {
+            keyspace,
+            key: key.to_vec().into(),
+        }],
+        limits(),
+    )
+    .expect("valid delete batch")
+}
+
+/// [`published_put`] for a delete.
+fn published_delete(
+    table: &HybridTable,
+    shape: &KeyShape,
+    sequence: u64,
+    key: [u8; 4],
+    partition: u32,
+    offset: u64,
+) {
+    let keyspace = shape.iter_ks().next().expect("one keyspace").id();
+    let position = VersionPosition::member(
+        version(sequence),
+        partition,
+        PhysicalValueAddress {
+            partition,
+            segment_generation: 1,
+            offset,
+            len: 64,
+        },
+        0,
+        RecordDescriptor {
+            operation_index: 0,
+            offset: 8,
+            len: 24,
+            keyspace: 0,
+            kind: RecordKind::Delete,
+            key_len: 4,
+            value_offset: 14,
+            value_len: 0,
+            checksum: MemberChecksum(0),
+        },
+        crc32fast::hash(b"value"),
+    )
+    .expect("valid published position");
+    table
+        .insert_published(
+            &[super::table::PublishedMutation {
+                keyspace,
+                key: &key,
+                kind: RecordKind::Delete,
+                position,
+                value: None,
+            }],
+            64,
+        )
+        .expect("publish");
+}
+
 /// One put of `key` at `sequence` published into `table`, whose value frame is
 /// at `offset` of stream `partition`.
 fn published_put(
@@ -1145,7 +1235,6 @@ fn disk_after_a_store_at_cut_3(
     }
     cuts.set_applied(version(3));
     cuts.set_published(version(3));
-    cuts.set_durable(version(3));
     let stored = table.snapshot_for_relocation(version(3)).expect("store");
     assert!(stored.stored, "{stored:?}");
     assert_eq!(stored.cut, version(3));
@@ -1169,6 +1258,130 @@ fn indexed(table: &HybridTable, key: [u8; 4]) -> Option<VersionPosition> {
     let shape = shape();
     let keyspace = shape.iter_ks().next().expect("one keyspace").id();
     table.get(keyspace, &key, version(10)).expect("lookup")
+}
+
+/// Two writes of one key, on two owners, applied newer first or older first,
+/// then a crash. The newer is a put or a delete. Recovery reads the owner logs
+/// in version order: the newer wins whichever owner holds it and whatever the
+/// stored cut covered, except when a lost frame ends the durable prefix below it.
+#[test]
+fn replay_orders_same_key_writes_of_two_owners_by_version() {
+    #[derive(Clone, Copy, Debug)]
+    enum Crash {
+        /// Both applied; the store's cut (3) lies between them, so the older is
+        /// in the blob and the newer only in memory.
+        CutBetween,
+        /// The older is still held at the store (cut 2), the newer applied.
+        OlderHeld,
+        /// The older's frame never became durable, so neither write survives:
+        /// recovery stops below it.
+        OlderLost,
+        /// Only the newer's frame is lost: the older survives.
+        NewerLost,
+    }
+    for (older_stream, newer_is_delete) in [(0u32, false), (0, true), (1, false), (1, true)] {
+        for crash in [
+            Crash::CutBetween,
+            Crash::OlderHeld,
+            Crash::OlderLost,
+            Crash::NewerLost,
+        ] {
+            let case = format!(
+                "older on stream {older_stream}, newer is delete {newer_is_delete}, {crash:?}"
+            );
+            let newer_stream = 1 - older_stream;
+            let shape = Arc::new(shape());
+            let dir = tempdir::TempDir::new("hybrid-replay-same-key").expect("scratch directory");
+            let cuts = super::loader::CutSources::new(1);
+            let table = HybridTable::open(
+                dir.path(),
+                shape.clone(),
+                &super::config::HybridIndexConfig::default(),
+                cuts.clone(),
+                crate::metrics::Metrics::new(),
+                &[0, 1],
+            )
+            .expect("open table");
+            let advance = |applied: u64| {
+                cuts.set_published(version(applied));
+                cuts.set_applied(version(applied));
+            };
+            published_put(&table, &shape, 1, KEY, 0, 0);
+            advance(2);
+            if newer_is_delete {
+                published_delete(&table, &shape, 3, KEY, newer_stream, 256);
+            } else {
+                published_put(&table, &shape, 3, KEY, newer_stream, 256);
+            }
+            // The applied prefix holds the stored cut; everything at or above it
+            // that is not covered by the blobs comes from replay.
+            let store_cut = match crash {
+                Crash::CutBetween | Crash::NewerLost => 3,
+                Crash::OlderHeld | Crash::OlderLost => 2,
+            };
+            if !matches!(crash, Crash::OlderHeld) {
+                published_put(&table, &shape, 2, KEY, older_stream, 128);
+                advance(store_cut);
+            }
+            let stored = table
+                .snapshot_for_relocation(version(store_cut))
+                .expect("store");
+            assert!(stored.stored, "{case}: {stored:?}");
+            assert_eq!(stored.cut, version(store_cut), "{case}");
+            drop(table);
+            let table = reopen(&dir, &cuts);
+
+            let frames = |stream: u32| {
+                let mut frames = Vec::new();
+                if stream == 0 {
+                    frames.push((batch(1, &[(KEY, b"base")]), 0));
+                }
+                if stream == older_stream && !matches!(crash, Crash::OlderLost) {
+                    frames.push((batch(2, &[(KEY, b"older")]), 128));
+                }
+                if stream == newer_stream && !matches!(crash, Crash::NewerLost) {
+                    let newer = if newer_is_delete {
+                        delete_batch(3, KEY)
+                    } else {
+                        batch(3, &[(KEY, b"newer")])
+                    };
+                    frames.push((newer, 256));
+                }
+                frames
+            };
+            let pages =
+                ScriptedPages::new()
+                    .page(0, 1, 0, frames(0), None)
+                    .page(1, 1, 0, frames(1), None);
+            let fronts = [front(0, 1, 0), front(1, 1, 0)];
+            let acknowledged = match crash {
+                Crash::OlderLost => 2,
+                Crash::NewerLost => 3,
+                Crash::CutBetween | Crash::OlderHeld => 4,
+            };
+            replay_pages(
+                &table,
+                pages,
+                below(acknowledged),
+                &fronts,
+                &live_of(&fronts),
+                8,
+                64,
+            )
+            .expect("replay");
+
+            let expected = match crash {
+                Crash::CutBetween | Crash::OlderHeld => {
+                    (!newer_is_delete).then_some((version(3), newer_stream))
+                }
+                Crash::OlderLost => Some((version(1), 0)),
+                Crash::NewerLost => Some((version(2), older_stream)),
+            };
+            let found =
+                indexed(&table, KEY).map(|position| (position.batch(), position.location_id()));
+            assert_eq!(found, expected, "{case}");
+        }
+    }
 }
 
 #[test]
@@ -1286,7 +1499,6 @@ fn the_cut_comes_from_the_region_loaded_at_open_not_from_a_later_store() {
     published_put(&table, &shape(), 3, [5, 0, 0, 0], 1, 128);
     cuts.set_applied(version(5));
     cuts.set_published(version(5));
-    cuts.set_durable(version(5));
     let later = table
         .snapshot_for_relocation(version(5))
         .expect("later store");
@@ -1322,7 +1534,6 @@ fn a_range_clear_below_the_cut_is_skipped_and_resurrects_no_key() {
             .expect("range clear");
         cuts.set_applied(version(3));
         cuts.set_published(version(3));
-        cuts.set_durable(version(3));
         let stored = table.snapshot_for_relocation(version(3)).expect("store");
         assert!(stored.stored && stored.cut == version(3), "{stored:?}");
         assert!(indexed(&table, KEY).is_none(), "the clear is live");

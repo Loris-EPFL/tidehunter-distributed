@@ -51,9 +51,6 @@ SUI_PROFILE = "desktop_sui_rehearsal"
 RESTORE_CASE_IDS = {campaign.W2: "REH-SUIR-r0", campaign.W2N: "REH-SUIRN-r0"}
 REHEARSAL_ENTRIES = 1200
 REHEARSAL_WRITE_THREADS = 4
-REHEARSAL_WORKLOADS = (
-    "read-c1", "mix50-c8", "write-batch-k4-c16", "read-c16-post",
-)
 REHEARSAL_MEMORY_MIB = 101 * 1024
 PARAMETERS_NAME = "rehearsal-parameters.yaml"
 
@@ -62,13 +59,6 @@ def _small_job(selection, value_size):
     source = next(job for job in campaign.fleet_cells(selection)
                   if job["value_size"] == value_size)
     job = copy.deepcopy(source)
-    workloads = {workload["name"]: workload
-                 for workload in job["paper"]["workloads"]}
-    missing = [name for name in REHEARSAL_WORKLOADS if name not in workloads]
-    if missing:
-        raise RuntimeError(f"{selection} {value_size} lacks rehearsal rows: {missing}")
-    job["paper"]["workloads"] = [copy.deepcopy(workloads[name])
-                                 for name in REHEARSAL_WORKLOADS]
     entries = REHEARSAL_ENTRIES
     if entries % REHEARSAL_WRITE_THREADS:
         raise RuntimeError("rehearsal entries must divide by write threads")
@@ -104,7 +94,7 @@ def _small_job(selection, value_size):
 
 
 def rehearsal_jobs():
-    """The six next-fleet paper cells at rehearsal size, both arms."""
+    """The six next-fleet paper cells at rehearsal size: every row, both arms."""
     jobs = []
     for selection in campaign.PAPER_SELECTIONS:
         for value_size, _ in campaign.FLEET_BY_SELECTION[selection]["fills"]:
@@ -315,7 +305,7 @@ def _postcheck_result(job, receipt, result):
         if job["backend"] != "native":
             if not isinstance(phase.get("read_counters"), dict):
                 raise RuntimeError(f"{job['case_id']}/{name}: read bracket missing")
-            for field in ("grant_hits", "submit_samples"):
+            for field in ("grant_misses", "submit_samples"):
                 if phase.get(field) is None:
                     raise RuntimeError(f"{job['case_id']}/{name}: {field} missing")
     rows = paper_campaign._paper_phase_rows(result, _row_context(job), job)

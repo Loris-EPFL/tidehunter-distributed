@@ -8,6 +8,7 @@
 
 use super::pipeline_tests::Fixture;
 use super::tests::{checkpoint_put, fail_stop_without_checkpoint};
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::distributed::tcp::StorageNode;
 use crate::distributed::test_bounds::PROGRESS_CAP;
@@ -28,12 +29,11 @@ fn value_of(key: u32) -> [u8; 32] {
     [key as u8 + 1; 32]
 }
 
-fn write_keys(fixture: &Fixture, db: &RemoteDatabase, first_seed: u64) {
+fn write_keys(db: &RemoteDatabase) {
     for key in 0..KEYS {
-        db.write_batch(
-            fixture.operation(key % 2, first_seed + u64::from(key)),
-            vec![checkpoint_put(key, key as u8 + 1)],
-        )
+        on_owner(key % 2, || {
+            db.write_batch(vec![checkpoint_put(key, key as u8 + 1)])
+        })
         .expect("write");
     }
 }
@@ -63,7 +63,7 @@ fn manifest_of(fixture: &Fixture) -> AuthorityManifest {
 fn open_write_reopen_read(fixture: Fixture) {
     let db = fixture.open();
     let writing = db.epoch();
-    write_keys(&fixture, &db, 1);
+    write_keys(&db);
     for key in 0..KEYS {
         let position = db
             .core
@@ -105,8 +105,7 @@ fn open_write_reopen_read(fixture: Fixture) {
         "the clean shutdown stored a control region"
     );
     // New writes land in the new generation and read next to the old ones.
-    db.write_batch(fixture.operation(0, 100), vec![checkpoint_put(KEYS, 9)])
-        .expect("write after reopen");
+    on_owner(0, || db.write_batch(vec![checkpoint_put(KEYS, 9)])).expect("write after reopen");
     let position = db
         .core
         .table
@@ -129,6 +128,23 @@ fn open_write_reopen_read_on_the_native_tier() {
     open_write_reopen_read(Fixture::new());
 }
 
+/// The open starts flat promotion once recovery is done, as native `Db::open`:
+/// without it the overlay of a written cell is never compacted.
+#[test]
+fn an_open_database_runs_flat_promotion() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    write_keys(&db);
+    let deadline = std::time::Instant::now() + PROGRESS_CAP;
+    while db.core.table.metrics().flat_promotion_job_time_mcs.get() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no flat promotion pass ran"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// The previous serving generation is still Active at the crash: no shutdown
 /// snapshot, so the reopen has no stored front for it and replays it from its
 /// start. The owner seals it at the new fence; asking for its pages before
@@ -136,7 +152,7 @@ fn open_write_reopen_read_on_the_native_tier() {
 /// sealed immutable epoch".
 fn crash_then_reopen(fixture: Fixture) {
     let db = fixture.open();
-    write_keys(&fixture, &db, 1);
+    write_keys(&db);
     fail_stop_without_checkpoint(db);
     let mut db = fixture.open();
     assert_reads_back(&mut db);
@@ -165,7 +181,7 @@ fn sealed_and_abandoned_older_generations_both_reopen() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let sealed = db.epoch();
-    write_keys(&fixture, &db, 1);
+    write_keys(&db);
     db.shutdown().expect("shutdown");
     drop(db);
 
@@ -207,7 +223,7 @@ fn sealed_and_abandoned_older_generations_both_reopen() {
             && states.contains(&(sealed + 2, GenerationState::Served)),
         "the sealed and the serving generation are both recorded: {states:?}"
     );
-    db.write_batch(fixture.operation(0, 200), vec![checkpoint_put(KEYS, 7)])
+    on_owner(0, || db.write_batch(vec![checkpoint_put(KEYS, 7)]))
         .expect("the third generation serves writes");
 }
 
@@ -300,7 +316,7 @@ fn recovery_stats_report_the_control_region_load() {
         db.core.table.region_load_ns(),
         "the stat is the table's measured load time"
     );
-    write_keys(&fixture, &db, 1);
+    write_keys(&db);
     db.shutdown().expect("shutdown");
     drop(db);
     let db = fixture.open();
@@ -352,16 +368,12 @@ fn owner_exports(fixture: &Fixture) -> Vec<(u64, u64, u64)> {
 /// current file, and the archive open re-exports the retained sealed files of
 /// the previous generation read-only (one archive namespace per archived file);
 /// reads of the sealed generation then reuse those permanent exports and create
-/// no new export. `flush` certifies every batch at the owners before the close
-/// on the native tier; the synchronous tier has nothing unsynced, so it needs
-/// none and never tracks a durable cut.
-fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
+/// no new export. The flush certifies every batch at the owners before close.
+fn clean_restart(fixture: Fixture, label: &str) {
     let db = fixture.open();
     let epoch = db.epoch();
-    write_keys(&fixture, &db, 1);
-    if flush {
-        db.core.flush_durable().expect("flush");
-    }
+    write_keys(&db);
+    db.core.flush_durable().expect("flush");
     db.shutdown().expect("clean shutdown");
     drop(db);
     for node in &fixture.nodes {
@@ -381,24 +393,17 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
         recovery.checkpoint_loaded,
         "{label}: the clean close stored a control region"
     );
-    if track_cut {
-        assert_eq!(
-            recovery.recovered_epochs,
-            [RecoveredCut {
-                epoch,
-                recovered_end: u64::from(KEYS),
-                last_persisted_cut: None,
-                recovered_below_last: false,
-                reason: RecoveryReason::None,
-            }],
-            "{label}: the recovered epoch ends after the replayed prefix: {recovery:?}"
-        );
-    } else {
-        assert!(
-            recovery.recovered_epochs.is_empty(),
-            "{label}: an untracked epoch writes no recovery report: {recovery:?}"
-        );
-    }
+    assert_eq!(
+        recovery.recovered_epochs,
+        [RecoveredCut {
+            epoch,
+            recovered_end: u64::from(KEYS),
+            last_persisted_cut: None,
+            recovered_below_last: false,
+            reason: RecoveryReason::None,
+        }],
+        "{label}: the recovered epoch ends after the replayed prefix: {recovery:?}"
+    );
     assert_eq!(
         recovery.cut_discarded_batches, 0,
         "{label}: the reopen discarded no batch: {recovery:?}"
@@ -485,12 +490,7 @@ fn clean_restart(fixture: Fixture, flush: bool, track_cut: bool, label: &str) {
 
 #[test]
 fn clean_restart_replays_only_the_tail_and_creates_no_export() {
-    clean_restart(
-        Fixture::new(),
-        true,
-        true,
-        "native, flushed before the close",
-    );
+    clean_restart(Fixture::new(), "flushed before the close");
 }
 
 #[test]
@@ -617,7 +617,7 @@ fn a_failed_first_owner_fails_the_open_and_the_next_open_recovers() {
     ] {
         let fixture = Fixture::new();
         let db = fixture.open();
-        write_keys(&fixture, &db, 1);
+        write_keys(&db);
         db.shutdown().expect("shutdown");
         drop(db);
 
@@ -630,7 +630,7 @@ fn a_failed_first_owner_fails_the_open_and_the_next_open_recovers() {
 
         let mut db = fixture.open();
         assert_reads_back(&mut db);
-        db.write_batch(fixture.operation(0, 100), vec![checkpoint_put(KEYS, 9)])
+        on_owner(0, || db.write_batch(vec![checkpoint_put(KEYS, 9)]))
             .expect("write after the failed open");
         db.shutdown().expect("shutdown");
     }

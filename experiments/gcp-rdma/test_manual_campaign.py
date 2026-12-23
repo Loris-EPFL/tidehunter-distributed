@@ -260,7 +260,7 @@ class ManualCampaignTest(unittest.TestCase):
                 self.assertEqual(spec['matrix_sha256'], {
                     'nvmeof_path_compact': 'd830e7c32fd715a794328445a26c2d9e62a76188d5dbd12a9471712a90212772',
                     'nvmeof_path_core': 'f59942def5dc313b09c41dffa0df4d604f57e110f359dd12b2af75f5deea121c',
-                    'nvmeof_path_fix': 'a6c9f07e1d9b60c3145e261014250fb61e655517268c6755585100078303f9ae',
+                    'nvmeof_path_fix': '0945ea33732adc6b701b2e437ac379111afbcd8bed423662fe0047091335f2c3',
                     'nvmeof_first_put': 'bc17406e8712b9ad7f49662554bcca316cff7c87774216c39c5cc42aebe1efdc',
                     'nvmeof_contracts_crossing2': 'a51a42c7606fbc98afa436fca1695ce621cce20603f6497b9baa2b75a4af2ea9',
                     'nvmeof_parallel_writes': '64def2342711b6f17b65796ff907fcc6b390c9d7cee9e93ed85d8623c8e32aa4',
@@ -1166,11 +1166,11 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
 
         def write():
             entered.set()
-            release.wait(5)
+            release.wait(120)
             finished.set()
 
         task = asyncio.create_task(manual._blocking(write))
-        self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+        self.assertTrue(await asyncio.to_thread(entered.wait, 120))
         task.cancel()
         await asyncio.sleep(0)
         self.assertFalse(task.done())
@@ -1195,14 +1195,14 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
                         def head(self, key):
                             if '/slow/' in key:
                                 entered.set()
-                                if not release.wait(5):
+                                if not release.wait(120):
                                     raise TimeoutError('test release missing')
                                 finished.set()
                                 if outcome == 'peer-io-failure':
                                     raise io_failure
                                 return {'generation': '1'}
                             if '/bad/' in key:
-                                if not entered.wait(5):
+                                if not entered.wait(120):
                                     raise TimeoutError('test waiter did not enter')
                                 failed.set()
                                 raise first
@@ -1220,11 +1220,11 @@ class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
 
                     task = asyncio.create_task(run_phase())
                     try:
-                        self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                        self.assertTrue(await asyncio.to_thread(entered.wait, 120))
                         if outcome == 'cancel':
                             task.cancel()
                         else:
-                            self.assertTrue(await asyncio.to_thread(failed.wait, 2))
+                            self.assertTrue(await asyncio.to_thread(failed.wait, 120))
                         with self.assertRaises(TimeoutError):
                             await asyncio.wait_for(asyncio.shield(task), 0.05)
                         self.assertEqual(cleanup, [])

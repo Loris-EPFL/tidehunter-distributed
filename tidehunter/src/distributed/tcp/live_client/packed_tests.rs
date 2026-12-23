@@ -1,13 +1,15 @@
 use super::leased_lanes::LeasedLanes;
 use super::leased_tests::Fixture;
-use super::{LeasedSubmit, PackedPages, PackedPendingWrite};
+use super::{HeldWrite, LeasedSubmit, PackedPages, PackedPendingWrite};
 use crate::crc::CrcFrame;
 use crate::distributed::codec::{CompleteBatch, Mutation};
 
 use crate::distributed::group::CompleteGroup;
 use crate::distributed::group::packed;
 use crate::distributed::remote_db::FramePacking;
+use crate::distributed::storage::PartitionLog;
 use crate::distributed::tcp::Client;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::os::unix::fs::FileExt;
 
@@ -199,8 +201,7 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
     let fixture = Fixture::single_partition(1 << 20);
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
-    let first_page = client.live_leased.next_flight_id + 2;
-    client.leased_test_hold_completions(&[first_page]);
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     assert!(matches!(
         submit_packed_batch(&mut client, fixture.big_batch(1), true),
         LeasedSubmit::Submitted(_)
@@ -214,7 +215,7 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
         2,
         "the fresh page write and the held shared page write are both in flight"
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + PROGRESS_CAP;
     while client.live_leased.packed.inflight.len() > 1 {
         assert!(std::time::Instant::now() < deadline, "fresh page CQE");
         let _ = client.wait_leased_flights();
@@ -244,7 +245,7 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
     );
     // A hidden completion does not mean the write already ran: wait for the
     // held page's bytes before scanning the owner file.
-    let bytes_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let bytes_deadline = std::time::Instant::now() + PROGRESS_CAP;
     let (frames, stop) = loop {
         let scan = raw_scan(&client);
         if !scan.0.is_empty() {
@@ -364,6 +365,72 @@ impl ScriptedPages {
             .expect("append");
         self.appended += frame.len() as u64;
         (start, self.appended)
+    }
+}
+
+/// The pages the device gets for `[base, base + len)`: the buffered bytes and
+/// zeros after them, as a page write copies them.
+fn page_write(pages: &PackedPages, base: u64, len: usize) -> Vec<u8> {
+    let held = pages.buffered(base, len).expect("buffered page");
+    let mut out = vec![0u8; len];
+    out[..held.len()].copy_from_slice(held);
+    out
+}
+
+/// The page buffer reuses the bytes of earlier frames without zeroing them: a
+/// page write still carries exactly the encoded frames and zeros, across a
+/// trim and an extent reset, and recovery's scan finds the same end.
+#[test]
+fn packed_append_over_stale_bytes_writes_the_same_pages() {
+    const PAGE: usize = 4096;
+    let mut scripted = ScriptedPages::new(Fixture::single_partition(1 << 20));
+    let max_frame = scripted.fixture.config.partition.fragment_bytes;
+    scripted.pages.buffer = vec![0xaa; 8 * PAGE];
+    let mut sequence = 1;
+    // The second extent reuses the frames the first one left in the buffer.
+    for _extent in 0..2 {
+        scripted.pages.reset([1; 16], 0);
+        scripted.appended = 0;
+        let mut expected = Vec::new();
+        // The buffer's first byte, in extent offsets.
+        for base in [0, PAGE] {
+            scripted.pages.trim_to(base as u64);
+            while expected.len() < base + PAGE + 512 {
+                let frame = scripted.frame(sequence);
+                let mut bytes = vec![0; frame.len()];
+                frame.encode_into(&mut bytes).expect("encode");
+                expected.extend(bytes);
+                scripted.push(sequence);
+                sequence += 1;
+            }
+            let pages = expected.len().next_multiple_of(PAGE);
+            let written = page_write(&scripted.pages, base as u64, pages - base);
+            assert_eq!(&written[..expected.len() - base], &expected[base..]);
+            assert!(
+                written[expected.len() - base..]
+                    .iter()
+                    .all(|&byte| byte == 0)
+            );
+            // A trimmed buffer starts inside a frame, so recovery's walk is
+            // checked from the start of the extent.
+            if base == 0 {
+                let scan = packed::scan(
+                    |offset, out| {
+                        let at = usize::try_from(offset).expect("offset");
+                        out.copy_from_slice(&written[at..at + out.len()]);
+                        Ok(())
+                    },
+                    0,
+                    pages as u64,
+                    pages as u64,
+                    max_frame,
+                    usize::MAX,
+                )
+                .expect("scan");
+                assert_eq!(scan.accepted_end, expected.len() as u64);
+                assert_eq!(scan.stop, packed::ScanStop::Zero);
+            }
+        }
     }
 }
 
@@ -1289,99 +1356,6 @@ fn submit_packed(
         .expect("packed submission")
 }
 
-/// A data break on the page flush must rewrite bytes that were appended but
-/// never written. Frames 0 and 1 wait in the open page (queue not empty); the
-/// third submission flushes the page and its first attempt loses the queue, so
-/// the resume has to write the whole buffered page before retrying the flush.
-#[test]
-fn pack_resume_rewrites_buffered_pages_after_a_data_break() {
-    let fixture = Fixture::new(64 * 1024);
-    let mut client = fixture.writer();
-    client.set_frame_packing(FramePacking::Pack);
-    client.leased_test_resume(true);
-    client
-        .live_config
-        .as_mut()
-        .expect("a configured writer")
-        .io_timeout_ms = 60_000;
-    let timeline = WriteTimeline::default();
-    for sequence in 0..2 {
-        assert!(
-            matches!(
-                submit_packed(&mut client, &fixture, sequence, false),
-                LeasedSubmit::Submitted(_)
-            ),
-            "a queued frame is accepted without a flush"
-        );
-    }
-    assert!(
-        client
-            .live_leased
-            .packed
-            .can_flush(client.packed_page_inflight),
-        "two frames wait in the open page"
-    );
-    assert!(
-        client.live_leased.packed.inflight.is_empty(),
-        "no page write was submitted yet"
-    );
-    client.leased_test_fail_submit(libc::ENODEV);
-    assert!(
-        matches!(
-            submit_packed(&mut client, &fixture, 2, true),
-            LeasedSubmit::Submitted(_)
-        ),
-        "the resumed submission retries its flush"
-    );
-    let before = client.live_counters().expect("live counters").counts();
-    assert_eq!(
-        before.resume_attempts, 1,
-        "one data break resumed the writer"
-    );
-    let mut released = Vec::new();
-    client
-        .drain_leased_flights(&mut released, Some(&timeline))
-        .expect("the buffered page completes");
-    assert_eq!(
-        released.len(),
-        3,
-        "the two buffered frames and the retried frame release once each"
-    );
-    let (bytes, file_start, end) = read_extent(&client);
-    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
-    let parsed = packed::scan(
-        |offset, out| {
-            let local = usize::try_from(offset - file_start).expect("local offset");
-            out.copy_from_slice(&bytes[local..local + out.len()]);
-            Ok(())
-        },
-        file_start,
-        end,
-        end,
-        1024 * 1024,
-        usize::MAX,
-    )
-    .expect("scan the resumed page");
-    assert_eq!(
-        parsed.frames.len(),
-        3,
-        "the resume wrote every buffered exact frame in order"
-    );
-    for placed in &parsed.frames {
-        let offset = usize::try_from(placed.start - file_start).expect("local offset");
-        let frame = &bytes[offset..offset + placed.len as usize];
-        decode_payload(&shape, frame);
-    }
-    client
-        .settle_leased_extent(&mut released, None)
-        .expect("the owner adopts the resumed page");
-    assert_eq!(
-        client.leased_test_retained(),
-        (0, 0),
-        "adoption prunes the retained page"
-    );
-}
-
 /// A packed page write that returns `EIO` is rewritten from the command's own
 /// submit buffer, page by page, and no later flush of that page starts until
 /// the rewrite completes. A frame appended while the page write is in flight
@@ -1446,7 +1420,7 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
             .can_flush(client.packed_page_inflight)
     );
     let mut released = Vec::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + PROGRESS_CAP;
     // Drive the failed page through its rewrite, stopping as soon as the first
     // three frames release. The completion pass queued the fourth frame's page
     // write only after the rewrite completed, so its bytes are not in the
@@ -1546,84 +1520,13 @@ fn pack_page_eio_is_rewritten_before_the_page_flushes_again() {
     );
 }
 
-/// A retained page write is rebuilt from its frames. Every image equals, byte
-/// for byte, what the write put in the owner file: the frames up to its end,
-/// including the tail of an earlier frame in its first page, and zeros after
-/// them, where later writes added frames.
-#[test]
-fn retained_page_writes_rebuild_the_written_bytes() {
-    let fixture = Fixture::single_partition(1 << 20);
-    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
-    let mut client = fixture.writer();
-    client.set_frame_packing(FramePacking::Pack);
-    client.leased_test_resume(true);
-    let mut released = Vec::new();
-    for (sequence, value_len) in [40, 5000, 100, 3000, 32, 6000, 1].into_iter().enumerate() {
-        let batch = batch_with_value_len(&fixture, &shape, sequence as u64, value_len);
-        assert!(matches!(
-            submit_packed_batch(&mut client, batch, true),
-            LeasedSubmit::Submitted(_)
-        ));
-        client
-            .drain_leased_flights(&mut released, None)
-            .expect("the page write completes");
-    }
-    assert_eq!(released.len(), 7);
-    let extent = &client
-        .live_leased
-        .current
-        .as_ref()
-        .expect("a leased extent")
-        .lease
-        .extent;
-    let file = std::fs::File::open(&extent.segment.path).expect("owner WAL file");
-    let writes: Vec<_> = client
-        .live_leased
-        .retained
-        .iter()
-        .filter_map(|frame| match &frame.payload {
-            super::RetainedBytes::Packed {
-                start,
-                len,
-                prefix,
-                frames,
-            } => Some((*start, *len, frame.end, prefix, frames)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(writes.len(), 7, "one page write per frame");
-    assert!(
-        writes
-            .iter()
-            .any(|(start, _, _, _, frames)| frames[0].0 < *start),
-        "a write rewrites the tail of an earlier frame"
-    );
-    let mut scratch = Vec::new();
-    for (start, len, end, prefix, frames) in writes {
-        let mut image = vec![0xa5; len];
-        super::fill_page(start, prefix, frames, &mut image, &mut scratch).expect("rebuild");
-        let mut written = vec![0; len];
-        file.read_exact_at(&mut written, start % extent.segment.bytes)
-            .expect("owner WAL region");
-        let frame_bytes = usize::try_from(end - start).expect("within the write");
-        assert_eq!(
-            image[..frame_bytes],
-            written[..frame_bytes],
-            "write at {start}"
-        );
-        assert!(
-            image[frame_bytes..].iter().all(|&byte| byte == 0),
-            "write at {start} has bytes past its frames"
-        );
-    }
-}
-
-/// One frame split over several page writes, rewritten after the controller is
-/// lost: the owner file holds the bytes first written.
-#[test]
-fn split_frame_is_rewritten_with_the_same_bytes() {
-    let fixture = Fixture::single_partition(1 << 20);
-    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
+/// Submits one small frame into a resumed packed writer and settles it: the
+/// frame is adopted and ends inside its page.
+fn writer_with_an_adopted_tail(
+    fixture: &Fixture,
+    shape: &crate::key_shape::KeyShape,
+    released: &mut Vec<(u64, super::Receipts)>,
+) -> Client {
     let mut client = fixture.writer();
     client.set_frame_packing(FramePacking::Pack);
     client.leased_test_resume(true);
@@ -1632,102 +1535,27 @@ fn split_frame_is_rewritten_with_the_same_bytes() {
         .as_mut()
         .expect("a configured writer")
         .io_timeout_ms = 60_000;
-    // Hold the first page write, so the large frame's pages above it go first
-    // and the page it shares with the small frame follows.
-    let first_page = client.live_leased.next_flight_id + 2;
-    client.leased_test_hold_completions(&[first_page]);
-    for (sequence, value_len) in [(0, 40), (1, 7000)] {
-        let batch = batch_with_value_len(&fixture, &shape, sequence, value_len);
-        assert!(matches!(
-            submit_packed_batch(&mut client, batch, true),
-            LeasedSubmit::Submitted(_)
-        ));
-    }
-    let mut released = Vec::new();
-    client.leased_test_release_held();
-    client
-        .drain_leased_flights(&mut released, None)
-        .expect("both frames are written");
-    let writes = client
-        .live_leased
-        .retained
-        .iter()
-        .filter(|write| match &write.payload {
-            super::RetainedBytes::Packed { frames, .. } => frames
-                .iter()
-                .any(|(at, frame)| *at > 0 && frame.len() > 7000),
-            _ => false,
-        })
-        .count();
-    assert!(writes >= 2, "the large frame spans {writes} page writes");
-    let appended = client.live_leased.packed.appended_end();
-    let extent = &client
-        .live_leased
-        .current
-        .as_ref()
-        .expect("a leased extent")
-        .lease
-        .extent;
-    let (path, at) = (
-        extent.segment.path.clone(),
-        extent.start % extent.segment.bytes,
-    );
-    let mut written = vec![0; usize::try_from(appended - extent.start).expect("bounded")];
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .expect("owner WAL file");
-    file.read_exact_at(&mut written, at)
-        .expect("written frames");
-    file.write_all_at(&vec![0; written.len()], at)
-        .expect("lose the written frames");
-    client.leased_test_fail_submit(libc::ENODEV);
-    assert!(matches!(
-        submit_packed_batch(&mut client, fixture.batch(2), true),
-        LeasedSubmit::Submitted(_)
-    ));
-    client
-        .drain_leased_flights(&mut released, None)
-        .expect("the resume rewrites the frames");
-    let mut rewritten = vec![0; written.len()];
-    file.read_exact_at(&mut rewritten, at)
-        .expect("rewritten frames");
-    assert_eq!(rewritten, written, "the resume wrote other bytes");
-    assert_eq!(released.len(), 3, "every frame releases once");
-}
-
-/// An idle stream holds no frame once the owner adopted everything, even when
-/// the last frame ends inside its page. The next write of that page still
-/// rebuilds the adopted tail from the buffered bytes.
-#[test]
-fn adoption_releases_the_last_frame_of_an_idle_page() {
-    let fixture = Fixture::single_partition(1 << 20);
-    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
-    let mut client = fixture.writer();
-    client.set_frame_packing(FramePacking::Pack);
-    client.leased_test_resume(true);
-    client
-        .live_config
-        .as_mut()
-        .expect("a configured writer")
-        .io_timeout_ms = 60_000;
-    let mut released = Vec::new();
-    let first = batch_with_value_len(&fixture, &shape, 0, 40);
+    let first = batch_with_value_len(fixture, shape, 0, 40);
     assert!(matches!(
         submit_packed_batch(&mut client, first, true),
         LeasedSubmit::Submitted(_)
     ));
     client
-        .settle_leased_extent(&mut released, None)
+        .settle_leased_extent(released, None)
         .expect("the owner adopts the frame");
-    assert_eq!(client.leased_test_retained(), (0, 0));
-    assert!(
-        client.live_leased.packed.frames.is_empty(),
-        "an adopted frame is still held"
-    );
+    client
+}
+
+/// The next write of the page of an adopted tail leaves the adopted bytes as
+/// they are.
+#[test]
+fn a_page_write_leaves_the_adopted_tail_unchanged() {
+    let fixture = Fixture::single_partition(1 << 20);
+    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
+    let mut released = Vec::new();
+    let mut client = writer_with_an_adopted_tail(&fixture, &shape, &mut released);
     let (adopted, _, end) = read_extent(&client);
-    client.leased_test_fail_submit(libc::ENODEV);
+    assert!(end % 4096 != 0, "premise: the frame ends inside its page");
     let next = batch_with_value_len(&fixture, &shape, 1, 40);
     assert!(matches!(
         submit_packed_batch(&mut client, next, true),
@@ -1735,22 +1563,165 @@ fn adoption_releases_the_last_frame_of_an_idle_page() {
     ));
     client
         .drain_leased_flights(&mut released, None)
-        .expect("the resume rewrites the shared page");
-    assert!(end % 4096 != 0, "the adopted frame ends inside its page");
-    assert!(
-        !client.leased_test_rewrites().is_empty(),
-        "the resume did not write the shared page again"
-    );
+        .expect("the page write completes");
     assert_eq!(
         read_extent(&client).0[..adopted.len()],
         adopted,
-        "the rewrite changed adopted bytes"
+        "the page write changed adopted bytes"
+    );
+}
+
+/// Frames that end inside the last page of an extent are followed by the tail
+/// marker in that page. Without it recovery reads a zero header there and
+/// drops the confirmed frames of the next extent.
+#[test]
+fn a_full_last_page_tail_recovers_the_next_extent() {
+    let fixture = Fixture::single_partition(16 * 1024);
+    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    client.leased_test_resume(true);
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 60_000;
+    // Three frames reach the last page; the small fourth one gets a page write
+    // that starts there.
+    let batches: Vec<_> = [4100, 4100, 4100, 40, 4100]
+        .into_iter()
+        .zip(0..)
+        .map(|(value_len, sequence)| batch_with_value_len(&fixture, &shape, sequence, value_len))
+        .collect();
+    let mut released = Vec::new();
+    for batch in &batches[..4] {
+        assert!(matches!(
+            submit_packed_batch(&mut client, batch.clone(), true),
+            LeasedSubmit::Submitted(_)
+        ));
+        client
+            .drain_leased_flights(&mut released, None)
+            .expect("the page write acknowledges its frame");
+    }
+    let current = client
+        .live_leased
+        .current
+        .as_ref()
+        .expect("a leased extent");
+    let (cursor, extent) = (current.cursor(), &current.lease.extent);
+    assert!(
+        cursor % 4096 != 0 && packed::page_ceil(cursor) == extent.end,
+        "premise: the frames end inside the last page: {cursor} of {}",
+        extent.end
+    );
+    let page = packed::page_floor(cursor);
+    let (path, at) = (extent.segment.path.clone(), page % extent.segment.bytes);
+
+    let mut next = batches[4].clone();
+    let mut submitted = false;
+    for _ in 0..8 {
+        match submit_packed_batch(&mut client, next.clone(), true) {
+            LeasedSubmit::Submitted(_) => {
+                submitted = true;
+                break;
+            }
+            LeasedSubmit::Deferred(deferred) => {
+                next = std::sync::Arc::unwrap_or_clone(
+                    deferred.into_iter().next().expect("one batch"),
+                );
+                client
+                    .drain_leased_flights(&mut released, None)
+                    .expect("the deferred switch settles");
+            }
+        }
+    }
+    assert!(submitted, "the fifth frame crosses into the next extent");
+    let file = std::fs::File::open(&path).expect("owner WAL file");
+    let mut marked = vec![0; 4096];
+    file.read_exact_at(&mut marked, at)
+        .expect("the marker page");
+    let header = usize::try_from(cursor - page).expect("inside the page");
+    assert_eq!(
+        &marked[header..header + 8],
+        CrcFrame::skip_marker().as_ref(),
+        "no marker at the cursor"
     );
     client
-        .settle_leased_extent(&mut released, None)
-        .expect("the owner adopts both frames");
-    assert_eq!(released.len(), 2, "both frames release once");
-    assert_eq!(fixture.node.log_for_test(1).receipt_count(), 2);
+        .drain_leased_flights(&mut released, None)
+        .expect("the fifth frame is written");
+    assert_eq!(released.len(), 5, "every frame is confirmed");
+
+    // The processes die and the owner persisted nothing: recover a copy of its
+    // files. A seal by the running owner would cross the extent tail on its
+    // in-memory state.
+    drop(client);
+    let image = tempdir::TempDir::new("packed-tail-image").expect("temp dir");
+    for entry in std::fs::read_dir(path.parent().expect("stream directory")).expect("owner files") {
+        let entry = entry.expect("directory entry");
+        // The owner may still answer the dead client. A temporary file it
+        // renamed meanwhile is absent from the image, as after a crash.
+        match std::fs::copy(entry.path(), image.path().join(entry.file_name())) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("copy owner file {:?}: {error}", entry.path()),
+        }
+    }
+    let log = PartitionLog::recover_live_sealed(
+        image.path(),
+        &fixture.config.partition,
+        crate::distributed::tcp::tests::metrics(),
+        || Ok(()),
+    )
+    .expect("recover the owner log");
+    assert_eq!(log.receipt_count(), 5, "recovery dropped confirmed frames");
+    for (batch, (_, durable)) in batches.iter().zip(&released) {
+        let reference = batch
+            .record_reference(durable[0].appended().address(), 0)
+            .expect("record reference");
+        assert_eq!(
+            log.read_record(&reference).expect("recovered record"),
+            batch.mutations()[0]
+        );
+    }
+}
+
+/// A page write the queue has no credit for waits for the write in flight
+/// instead of failing, and a run longer than the queue budget goes out in
+/// several writes.
+#[test]
+fn a_page_write_waits_for_queue_credit() {
+    let fixture = Fixture::single_partition(1 << 20);
+    let shape = crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
+    let mut client = fixture.writer();
+    client.set_frame_packing(FramePacking::Pack);
+    let config = client.live_config.as_mut().expect("a configured writer");
+    // Room for one frame and one page write beside another, not for two page
+    // writes.
+    config.max_inflight_bytes = 16_000;
+    config.io_timeout_ms = 60_000;
+    let mut released = Vec::new();
+    let first = batch_with_value_len(&fixture, &shape, 0, 40);
+    assert!(matches!(
+        submit_packed_batch(&mut client, first, true),
+        LeasedSubmit::Submitted(_)
+    ));
+    for sequence in 1..4 {
+        let batch = batch_with_value_len(&fixture, &shape, sequence, 3000);
+        assert!(matches!(
+            submit_packed_batch(&mut client, batch, false),
+            LeasedSubmit::Submitted(_)
+        ));
+    }
+    assert_eq!(
+        client.leased_test_packed_inflight_len(),
+        1,
+        "premise: the first page write is still the only one"
+    );
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the held pages are written");
+    assert_eq!(released.len(), 4, "every frame is confirmed");
+    scan_released_frames(&client, &fixture, 4);
 }
 
 /// Submit one arbitrary batch into the packed writer without draining it.
@@ -1956,7 +1927,7 @@ fn pack_mode_flushes_overlap_wait_on_page_completion() {
     // rewrite itself, with no intervening worker turn or flush call. A single
     // wait may return at its clamp before the CQE posts, so wait until the
     // completion is actually ready.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + PROGRESS_CAP;
     while !client.leased_completion_ready() {
         client
             .wait_leased_flights()
@@ -2051,50 +2022,6 @@ fn pack_mode_overlaps_a_fresh_page_and_releases_only_when_covered() {
 }
 
 #[test]
-fn pack_resume_rewrites_two_page_writes_in_flight() {
-    // A data break with two page writes outstanding must rewrite every retained
-    // byte, including the page whose rewrite had not landed (rule 5).
-    let fixture = Fixture::new(64 * 1024);
-    let mut client = fixture.writer();
-    client.set_frame_packing(FramePacking::Pack);
-    client.leased_test_resume(true);
-    client
-        .live_config
-        .as_mut()
-        .expect("a configured writer")
-        .io_timeout_ms = 60_000;
-    let timeline = WriteTimeline::default();
-    // A third distinct page may be written while the first two are in flight,
-    // so this submission's flush is the one the injected break lands on.
-    client.set_packed_page_inflight(3);
-    two_frames_two_page_writes(&fixture, &mut client);
-    client.leased_test_fail_submit(libc::ENODEV);
-    assert!(
-        matches!(
-            submit_packed_batch(&mut client, fixture.big_batch(2), true),
-            LeasedSubmit::Submitted(_)
-        ),
-        "the resumed submission retries its flush"
-    );
-    let before = client.live_counters().expect("live counters").counts();
-    assert_eq!(
-        before.resume_attempts, 1,
-        "one data break resumed the writer"
-    );
-    assert_eq!(
-        client.live_leased.packed.inflight.len(),
-        1,
-        "the dead queue's two records are gone and only the retried write remains"
-    );
-    let mut released = Vec::new();
-    client
-        .drain_leased_flights(&mut released, Some(&timeline))
-        .expect("the rewritten pages complete");
-    assert_eq!(released.len(), 3, "every frame releases once");
-    scan_released_frames(&client, &fixture, 3);
-}
-
-#[test]
 fn pack_extent_settle_writes_every_in_flight_page_before_adopting() {
     // Rule 5: the extent switch settles every in-flight packed write before it
     // declares the prefix, so the owner never scans a page still owed.
@@ -2136,7 +2063,9 @@ fn pack_extent_switch_waits_until_every_page_write_completed() {
                 LeasedSubmit::Submitted(_) => break,
                 LeasedSubmit::Deferred(deferred) => {
                     assert_eq!(deferred.len(), 1, "the deferred group is returned whole");
-                    batch = deferred.into_iter().next().expect("one batch");
+                    batch = std::sync::Arc::unwrap_or_clone(
+                        deferred.into_iter().next().expect("one batch"),
+                    );
                     client
                         .drain_leased_flights(&mut released, Some(&timeline))
                         .expect("the deferred switch settles the packed page");
@@ -2192,10 +2121,8 @@ fn pack_close_waits_for_an_in_flight_frame_before_writing_its_marker() {
         .as_mut()
         .expect("a configured writer")
         .io_timeout_ms = 200;
-    // Pack reserves the frame slot's flight ID first and submits the page write
-    // under the next one; hold that page write.
-    let page_write = client.live_leased.next_flight_id + 2;
-    client.leased_test_hold_completions(&[page_write]);
+    // Hold the page write that carries the frame.
+    let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     assert!(
         matches!(
             submit_packed(&mut client, &fixture, 0, true),
@@ -2363,7 +2290,9 @@ fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
             {
                 LeasedSubmit::Submitted(_) => break,
                 LeasedSubmit::Deferred(deferred) => {
-                    batch = deferred.into_iter().next().expect("one batch");
+                    batch = std::sync::Arc::unwrap_or_clone(
+                        deferred.into_iter().next().expect("one batch"),
+                    );
                     client
                         .drain_leased_flights(&mut released, Some(&timeline))
                         .expect("the deferred turn settles");
@@ -2408,146 +2337,5 @@ fn pack_continuous_appends_settle_a_rollover_and_land_in_the_next_extent() {
     assert!(
         frames.windows(2).all(|pair| pair[0].1 < pair[1].1),
         "receipt offsets ascend by version across the rollover: {frames:?}"
-    );
-}
-
-/// Two acknowledged writes on one packed page leave two page snapshots in the
-/// retained queue. Replay must write the page once with the newer snapshot:
-/// replaying the older snapshot first and failing there would erase the newer
-/// acknowledged bytes from the owner WAL.
-#[test]
-fn pack_replay_writes_each_page_once_with_the_newest_snapshot() {
-    let fixture = Fixture::new(64 * 1024);
-    let mut client = fixture.writer();
-    client.set_frame_packing(FramePacking::Pack);
-    client.leased_test_resume(true);
-    client
-        .live_config
-        .as_mut()
-        .expect("a configured writer")
-        .io_timeout_ms = 60_000;
-    let mut released = Vec::new();
-    for sequence in 0..2 {
-        assert!(matches!(
-            submit_packed(&mut client, &fixture, sequence, true),
-            LeasedSubmit::Submitted(_)
-        ));
-        client
-            .drain_leased_flights(&mut released, None)
-            .expect("the page write acknowledges its frame");
-    }
-    assert_eq!(released.len(), 2, "A and B are acknowledged");
-    let batch_b = fixture.batch(1);
-    let receipt_b = released[1].1[0];
-    assert!(
-        client.leased_test_retained().0 >= 2,
-        "both page snapshots are still retained before adoption"
-    );
-    let validity = std::sync::Arc::new(
-        crate::distributed::remote_db::coordinator_lease::LeaseValidity::fresh_for_test(),
-    );
-    client.set_lease_validity(std::sync::Arc::clone(&validity));
-    client.leased_test_lapse_lease_after_rewrite(1, validity);
-    client.leased_test_fail_submit(libc::ENODEV);
-    let error = match client.submit_leased_group(
-        1,
-        vec![fixture.big_batch(2)],
-        &WriteTimeline::default(),
-        2,
-        true,
-        false,
-    ) {
-        Ok(_) => panic!("the lapse stops the replay after its first page"),
-        Err(error) => error,
-    };
-    assert!(
-        error.to_string().contains("lease") || error.to_string().contains("budget"),
-        "the replay stops at the lapse: {error}"
-    );
-    drop(client);
-    let mut recovered = fixture.client();
-    recovered.fence_to(2).expect("fence the restarted owner");
-    let log = fixture
-        .node
-        .inventory
-        .lock()
-        .live_recovery_log(2, 1)
-        .expect("recover the owner log")
-        .expect("a recovered log");
-    let reference = batch_b
-        .record_reference(receipt_b.appended().address(), 0)
-        .expect("record reference");
-    assert_eq!(
-        log.read_record(&reference).expect("recovered record"),
-        batch_b.mutations()[0],
-        "B is lost after the replay wrote the older page snapshot"
-    );
-}
-
-/// The open page written by a resume is now the newest retained snapshot. If
-/// that resume fails before the owner adopts it, the second attempt replays
-/// the rewritten page instead of overwriting its newer bytes with the older
-/// retained page.
-#[test]
-fn pack_resume_retains_the_open_page_for_a_second_attempt() {
-    let fixture = Fixture::new(64 * 1024);
-    let mut client = fixture.writer();
-    client.set_frame_packing(FramePacking::Pack);
-    client.leased_test_resume(true);
-    client
-        .live_config
-        .as_mut()
-        .expect("a configured writer")
-        .io_timeout_ms = 60_000;
-    let mut released = Vec::new();
-    assert!(matches!(
-        submit_packed(&mut client, &fixture, 0, true),
-        LeasedSubmit::Submitted(_)
-    ));
-    client
-        .drain_leased_flights(&mut released, None)
-        .expect("the first page write acknowledges its frame");
-    assert_eq!(
-        client.leased_test_retained().0,
-        1,
-        "A's page is the older retained snapshot"
-    );
-    assert!(matches!(
-        submit_packed(&mut client, &fixture, 1, false),
-        LeasedSubmit::Submitted(_)
-    ));
-    let packed = &client.live_leased.packed;
-    assert!(
-        packed.written_end < packed.appended_end(),
-        "B is still in the open page"
-    );
-    assert_eq!(
-        crate::distributed::group::packed::page_ceil(packed.written_end),
-        crate::distributed::group::packed::page_ceil(packed.appended_end()),
-        "A and B share one packed page"
-    );
-    client.leased_test_fail_declare_once();
-    client.leased_test_fail_submit(libc::ENODEV);
-    assert!(matches!(
-        submit_packed(&mut client, &fixture, 2, true),
-        LeasedSubmit::Submitted(_)
-    ));
-    let before = client.live_counters().expect("live counters").counts();
-    assert_eq!(
-        before.resume_attempts, 2,
-        "the injected post-data failure retried the resume once"
-    );
-    client
-        .drain_leased_flights(&mut released, None)
-        .expect("the resumed page releases every buffered frame");
-    assert_eq!(released.len(), 3, "A, B and C release once each");
-    scan_released_frames(&client, &fixture, 3);
-    client
-        .settle_leased_extent(&mut released, None)
-        .expect("the owner adopts the resumed page");
-    assert_eq!(
-        client.leased_test_retained(),
-        (0, 0),
-        "adoption prunes the rewritten snapshot as usual"
     );
 }

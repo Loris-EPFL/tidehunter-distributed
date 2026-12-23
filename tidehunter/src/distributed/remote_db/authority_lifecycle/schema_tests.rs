@@ -1,9 +1,9 @@
 use super::super::pipeline_tests::Fixture;
+use super::super::write_core::write::owner_pin::on_owner;
 use super::{AuthorityStep, drop_tx, read_authority_manifest, set_step_hook};
 use crate::Decision;
 use crate::db::DbError;
 use crate::distributed::codec::Mutation;
-use crate::distributed::durability::DurableCutConfig;
 use crate::distributed::remote_db::{MANIFEST, OpenInterruption, RemoteDatabase};
 use crate::distributed::sui::Db;
 use crate::key_shape::{KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType};
@@ -236,9 +236,7 @@ fn owner_restart_after_partial_adoption_converges() {
         RemoteDatabase::open_local_live_fixture(&path, &extended, fixture.config.clone())
             .expect("the restarted owners converge on the appended shape");
     assert_eq!(read_remote(&mut reopened, 0, 1), Some(11));
-    reopened
-        .write_batch(fixture.operation(1, 2), vec![put(1, 2, 22)])
-        .expect("write the appended table");
+    on_owner(1, || reopened.write_batch(vec![put(1, 2, 22)])).expect("write the appended table");
     assert_eq!(read_remote(&mut reopened, 1, 2), Some(22));
     reopened.shutdown().expect("close");
 }
@@ -367,12 +365,7 @@ fn client_crash_and_reopen_with_appended_table_keeps_confirmed_write() {
         128,
         initial.clone(),
         2,
-        |config| {
-            config.durable_cut = DurableCutConfig {
-                lag_ms: 3_600_000,
-                ..DurableCutConfig::default()
-            };
-        },
+        |_| {},
         |_| {},
     );
     let db = RemoteDatabase::open_local_live_fixture(
@@ -381,12 +374,10 @@ fn client_crash_and_reopen_with_appended_table_keeps_confirmed_write() {
         fixture.config.clone(),
     )
     .expect("open the initial database");
-    db.write_batch(fixture.operation(0, 1), vec![put(0, 1, 1)])
-        .expect("write the flushed prefix");
+    on_owner(0, || db.write_batch(vec![put(0, 1, 1)])).expect("write the flushed prefix");
     db.core.flush_durable().expect("flush the prefix");
-    let tail = db
-        .write_batch(fixture.operation(0, 2), vec![put(0, 3, 3)])
-        .expect("write the confirmed tail");
+    let tail =
+        on_owner(0, || db.write_batch(vec![put(0, 3, 3)])).expect("write the confirmed tail");
     assert_eq!(tail.sequence, 1);
     db.core.test_hooks.lock().skip_shutdown_checkpoint = true;
     db.shutdown()
@@ -407,8 +398,7 @@ fn client_crash_and_reopen_with_appended_table_keeps_confirmed_write() {
         Some(3),
         "a confirmed batch above the aborted version must survive the appended table reopen"
     );
-    db.write_batch(fixture.operation(0, 4), vec![put(1, 7, 9)])
-        .expect("write the appended table");
+    on_owner(0, || db.write_batch(vec![put(1, 7, 9)])).expect("write the appended table");
     assert_eq!(read_remote(&mut db, 1, 7), Some(9));
     db.shutdown().expect("close");
 }
@@ -421,9 +411,7 @@ fn owner_shape_crash_between_two_streams_converges_without_new_incarnation() {
     let first = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
         .expect("open");
     let database = first.database_id();
-    first
-        .write_batch(fixture.operation(0, 1), vec![put(0, 1, 11)])
-        .expect("write");
+    on_owner(0, || first.write_batch(vec![put(0, 1, 11)])).expect("write");
     first.shutdown().expect("close first generation");
     drop(first);
     let second = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
@@ -452,9 +440,7 @@ fn owner_shape_crash_between_two_streams_converges_without_new_incarnation() {
         RemoteDatabase::open_local_live_fixture(&path, &extended, fixture.config.clone())
             .expect("reopen converges the two streams");
     assert_eq!(read_remote(&mut reopened, 0, 1), Some(11));
-    reopened
-        .write_batch(fixture.operation(0, 2), vec![put(1, 2, 22)])
-        .expect("write the appended table");
+    on_owner(0, || reopened.write_batch(vec![put(1, 2, 22)])).expect("write the appended table");
     assert_eq!(read_remote(&mut reopened, 1, 2), Some(22));
     let node = fixture.hosts[0]
         .database(&database)
@@ -475,9 +461,7 @@ fn owner_restart_after_mixed_stream_adoption_converges() {
     let database = fixture.config.storage.database;
     let first = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
         .expect("open first generation");
-    first
-        .write_batch(fixture.operation(0, 1), vec![put(0, 1, 11)])
-        .expect("write the old table");
+    on_owner(0, || first.write_batch(vec![put(0, 1, 11)])).expect("write the old table");
     first.shutdown().expect("close first generation");
     drop(first);
     let second = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
@@ -506,9 +490,7 @@ fn owner_restart_after_mixed_stream_adoption_converges() {
         RemoteDatabase::open_local_live_fixture(&path, &extended, fixture.config.clone())
             .expect("restarted owners converge with the appended table");
     assert_eq!(read_remote(&mut reopened, 0, 1), Some(11));
-    reopened
-        .write_batch(fixture.operation(1, 2), vec![put(1, 2, 22)])
-        .expect("write the appended table");
+    on_owner(1, || reopened.write_batch(vec![put(1, 2, 22)])).expect("write the appended table");
     assert_eq!(read_remote(&mut reopened, 1, 2), Some(22));
     reopened.shutdown().expect("close");
 }
@@ -555,8 +537,7 @@ fn failed_shape_adopt_manifest_install_retries() {
         RemoteDatabase::open_local_live_fixture(&path, &extended, fixture.config.clone())
             .expect("retry installs the extended manifest");
     assert_eq!(read_remote(&mut reopened, 0, 1), Some(11));
-    reopened
-        .write_batch(fixture.operation(1, 2), vec![put(1, 2, 22)])
+    on_owner(1, || reopened.write_batch(vec![put(1, 2, 22)]))
         .expect("write the appended table after retry");
     assert_eq!(read_remote(&mut reopened, 1, 2), Some(22));
     reopened.shutdown().expect("close");

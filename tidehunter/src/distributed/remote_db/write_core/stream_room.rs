@@ -1,0 +1,99 @@
+//! Room left in each owner's serving stream.
+//!
+//! A stream ends at [`MAX_STREAM_END`] bytes and holds at most
+//! [`MAX_UNRETIRED_FILES_PER_OWNER`] unretired WAL files. An owner refuses an
+//! extent past either limit, and a refused extent fails the database. New
+//! batches therefore stop going to an owner a reserve before its limits.
+//!
+//! Every value here is a hint that publishes no other data, so all accesses
+//! are `Relaxed`; the reserve covers a stale read.
+
+use crate::distributed::nvmeof::MAX_UNRETIRED_FILES_PER_OWNER;
+use crate::distributed::storage::MAX_STREAM_END;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+pub(in crate::distributed::remote_db) struct StreamRoom {
+    owners: Box<[OwnerStream]>,
+    wal_file_bytes: u64,
+    /// Bytes that batches already admitted may still need.
+    reserve: AtomicU64,
+    byte_limit: AtomicU64,
+    file_limit: AtomicU64,
+}
+
+#[derive(Default)]
+struct OwnerStream {
+    /// Files of the serving stream retired so far.
+    retired_files: AtomicU64,
+    warned: AtomicBool,
+}
+
+impl StreamRoom {
+    pub(in crate::distributed::remote_db) fn new(
+        owners: usize,
+        wal_file_bytes: u64,
+        reserve: u64,
+    ) -> Self {
+        Self {
+            owners: (0..owners).map(|_| OwnerStream::default()).collect(),
+            wal_file_bytes,
+            reserve: AtomicU64::new(reserve),
+            byte_limit: AtomicU64::new(MAX_STREAM_END),
+            file_limit: AtomicU64::new(MAX_UNRETIRED_FILES_PER_OWNER),
+        }
+    }
+
+    /// Whether the stream of `owner`, granted up to `granted_end`, takes no
+    /// more batches. `cold` batches (relocation copies, cell drops) free space
+    /// and keep only half the reserve. Warns once at 80 percent of a limit.
+    pub(in crate::distributed::remote_db) fn full(
+        &self,
+        owner: usize,
+        granted_end: u64,
+        cold: bool,
+    ) -> bool {
+        let Some(stream) = self.owners.get(owner) else {
+            return false;
+        };
+        let reserve = self.reserve.load(Relaxed) >> u32::from(cold);
+        let end = granted_end.saturating_add(reserve);
+        let byte_limit = self.byte_limit.load(Relaxed);
+        let file_limit = self.file_limit.load(Relaxed);
+        // With small files the reserve alone would fill the file limit, so it
+        // counts for at most a quarter of it.
+        let files = granted_end
+            .div_ceil(self.wal_file_bytes)
+            .saturating_add(reserve.div_ceil(self.wal_file_bytes).min(file_limit / 4))
+            .saturating_sub(stream.retired_files.load(Relaxed));
+        if (end > byte_limit / 5 * 4 || files.saturating_mul(5) > file_limit.saturating_mul(4))
+            && !stream.warned.load(Relaxed)
+            && !stream.warned.swap(true, Relaxed)
+        {
+            eprintln!(
+                "warning: the WAL stream of owner {owner} is 80 percent full ({end} of \
+                 {byte_limit} bytes, {files} of {file_limit} unretired files); relocation frees \
+                 files, a reopen starts a new stream"
+            );
+        }
+        end > byte_limit || files > file_limit
+    }
+
+    /// Records that `files` files of the serving stream of `owner` are retired.
+    pub(in crate::distributed::remote_db) fn retired(&self, owner: usize, files: u64) {
+        if let Some(stream) = self.owners.get(owner) {
+            stream.retired_files.fetch_max(files, Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn set_limits_for_test(
+        &self,
+        byte_limit: u64,
+        file_limit: u64,
+        reserve: u64,
+    ) {
+        self.byte_limit.store(byte_limit, Relaxed);
+        self.file_limit.store(file_limit, Relaxed);
+        self.reserve.store(reserve, Relaxed);
+    }
+}

@@ -8,7 +8,6 @@ fn spec(root: PathBuf, owners: Vec<FixtureOwner>) -> FixtureSpec {
         wal_file_bytes: 64 * MIB as u64,
         max_admitted_batches: 262_144,
         index: None,
-        durable_cut: None,
     }
     .spec(root, owners)
 }
@@ -35,7 +34,7 @@ fn benchmark_spec_translates_to_the_leased_per_owner_route() {
         let config = spec.remote_config().unwrap();
         let live = &config.live_nvme;
         assert_eq!(live.leased_write_window, Some(1));
-        assert!(live.lease_ahead && !live.polled_writes);
+        assert!(!live.polled_writes);
         assert_eq!(live.host_id, spec.host_id);
         assert_eq!(config.read_cache_bytes, 0);
         assert_eq!(config.max_admitted_batches, 262_144);

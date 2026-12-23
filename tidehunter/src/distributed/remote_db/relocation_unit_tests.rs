@@ -42,6 +42,7 @@ fn cursor(
         next: None,
         scan,
         buffer,
+        members: VecDeque::new(),
         start: Some(start),
         // Callers that only classify positions never cross the scan cut.
         above_cut: false,
@@ -264,7 +265,7 @@ fn callback_starts_only_move_up() {
         &adopted,
         &proposed,
         &[vec![1]],
-        &HashMap::from([(0, 0)]),
+        &[(0, 0)].into_iter().collect(),
         FILE,
     )
     .unwrap();
@@ -280,7 +281,7 @@ fn callback_starts_reject_a_misaligned_or_unretained_stream() {
             &adopted,
             &misaligned,
             &[vec![1]],
-            &HashMap::from([(0, 0)]),
+            &[(0, 0)].into_iter().collect(),
             FILE
         )
         .is_err()
@@ -291,7 +292,7 @@ fn callback_starts_reject_a_misaligned_or_unretained_stream() {
             &adopted,
             &unretained,
             &[vec![1]],
-            &HashMap::from([(0, 0)]),
+            &[(0, 0)].into_iter().collect(),
             FILE
         )
         .is_err()

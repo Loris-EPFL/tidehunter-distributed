@@ -181,27 +181,6 @@ impl Ring {
         self.ring.submitter().register_files_update(offset, files)
     }
 
-    /// Register `bufs` for fixed-buffer submissions.
-    ///
-    /// # Safety
-    /// Every region must stay mapped and must not be released or handed to
-    /// another owner until it is unregistered; the kernel pins and DMAs into
-    /// it by address.
-    #[expect(
-        dead_code,
-        reason = "fixed-buffer submissions await the Main decision on the fixed-buffer contract"
-    )]
-    pub(crate) unsafe fn register_buffers(&self, bufs: &[libc::iovec]) -> io::Result<()> {
-        // SAFETY: the caller upholds the lifetime and ownership contract of
-        // the registered regions; this wrapper adds no aliasing.
-        unsafe { self.ring.submitter().register_buffers(bufs) }
-    }
-
-    #[expect(dead_code, reason = "pairs with `register_buffers`")]
-    pub(crate) fn unregister_buffers(&self) -> io::Result<()> {
-        self.ring.submitter().unregister_buffers()
-    }
-
     pub(crate) fn register_eventfd(&self, fd: RawFd) -> io::Result<()> {
         self.ring.submitter().register_eventfd(fd)
     }
@@ -295,6 +274,20 @@ impl Ring {
             wait_nr as usize,
             &types::SubmitArgs::new().timespec(&timespec),
         )
+    }
+
+    /// Enter once for the first `count` queued entries only, as a kernel that
+    /// takes part of a submission does.
+    #[cfg(test)]
+    pub(crate) fn submit_first(&mut self, count: u32) -> io::Result<usize> {
+        // SAFETY: the entries were queued by `push`, which published them and
+        // whose caller keeps their buffers and descriptors valid until
+        // completion; no argument pointer is passed.
+        unsafe {
+            self.ring
+                .submitter()
+                .enter::<libc::sigset_t>(count, 0, 0, None)
+        }
     }
 
     /// Submit queued entries; `reap` also enters the kernel with nothing

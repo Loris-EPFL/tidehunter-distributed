@@ -20,13 +20,15 @@ use crate::distributed::hybrid::snapshot::rebuild_control_region;
 use crate::distributed::hybrid::table::{
     HybridTable, PublishedMutation, RelocationApply, ResolvedValue,
 };
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeySpace, KeySpaceConfig, KeyType};
 use crate::metrics::Metrics;
 use crate::relocation::Decision;
-use minibytes::Bytes;
+use minibytes::{Bytes, BytesOwner};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 /// One keyspace `root` of 4-byte keys over `cells` uniform cells, with a native
 /// per-cell value cache of `cache` entries (`0` is native's "no cache").
@@ -56,7 +58,6 @@ struct Cached {
     _dir: tempdir::TempDir,
     table: HybridTable,
     metrics: Arc<Metrics>,
-    cuts: CutSources,
 }
 
 impl Cached {
@@ -76,7 +77,7 @@ impl Cached {
             dir.path(),
             shape,
             &HybridIndexConfig::default(),
-            cuts.clone(),
+            cuts,
             metrics.clone(),
             &[0],
         )
@@ -85,7 +86,6 @@ impl Cached {
             _dir: dir,
             table,
             metrics,
-            cuts,
         }
     }
 
@@ -140,8 +140,8 @@ impl Cached {
     /// Forces one snapshot pass that flushes every dirty cell and unloads it,
     /// leaving the published value only in the native per-cell LRU.
     fn flush_to_unloaded(&self, cut: BatchVersion) {
-        self.cuts.set_durable(cut);
-        rebuild_control_region(&self.table, true, Some(cut), &[], &[]).expect("forced flush");
+        rebuild_control_region(&self.table, true, Some(cut), &[], &[], |_| Ok(true))
+            .expect("forced flush");
     }
 
     /// The value the LRU holds for `key`, failing the test when the index names
@@ -324,6 +324,10 @@ fn dropping_a_cell_clears_its_resident_values() {
         fixture.lookup(0, version(3)).is_none(),
         "a dropped cell never serves its cached value",
     );
+    assert!(
+        fixture.lookup(0, fixture.table.live_cut()).is_none(),
+        "a live read of a dropped cell reads the value cache first and finds nothing",
+    );
     assert_eq!(
         fixture.resident_value(255, version(3)).as_deref(),
         Some(&b"right"[..]),
@@ -355,6 +359,10 @@ fn a_relocation_filter_drop_leaves_no_stale_resident_value() {
     assert!(
         fixture.lookup(1, version(3)).is_none(),
         "a filtered key is not-found before the LRU is consulted",
+    );
+    assert!(
+        fixture.lookup(1, fixture.table.live_cut()).is_none(),
+        "the filter drop evicted the key a live read would answer from",
     );
 }
 
@@ -398,6 +406,206 @@ fn a_publish_without_a_resident_value_inserts_nothing() {
         fixture.lookup(2, version(3)).is_none(),
         "a refused publish inserted nothing",
     );
+}
+
+/// A batch buffer whose `Arc` tells whether any slice still holds it.
+struct BatchBuffer {
+    bytes: Vec<u8>,
+    _held: Arc<()>,
+}
+
+impl AsRef<[u8]> for BatchBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl BytesOwner for BatchBuffer {}
+
+/// Values of a published batch are slices of its encoded buffer. The LRU keeps
+/// its own copy of each, so one small cached member does not keep the rest of
+/// the batch resident, and the charged bytes are the retained ones.
+#[test]
+fn a_cached_member_does_not_keep_its_batch_buffer() {
+    let fixture = Cached::new("hybrid-cache-retention", 16, 1);
+    let ks = fixture.ks();
+    let held = Arc::new(());
+    let buffer = Bytes::from_owner(BatchBuffer {
+        bytes: vec![7; 64 * 1024],
+        _held: held.clone(),
+    });
+    let small = buffer.slice(..3);
+    let large = buffer.slice(3..);
+    let member = |key: &'static [u8], offset: u64| PublishedMutation {
+        keyspace: ks,
+        key,
+        kind: RecordKind::Put,
+        position: position(2, offset),
+        value: None,
+    };
+    fixture
+        .table
+        .insert_published(
+            &[
+                PublishedMutation {
+                    value: Some(&small),
+                    ..member(&[1; 4], 1_000)
+                },
+                PublishedMutation {
+                    value: Some(&large),
+                    ..member(&[2; 4], 2_000)
+                },
+            ],
+            64,
+        )
+        .expect("publish");
+    fixture.table.advance_applied(version(3));
+    // The lookup promotes the pending batch; the delete evicts the large member.
+    assert_eq!(fixture.value_now(1).as_deref(), Some(&[7u8; 3][..]));
+    fixture.publish(RecordKind::Delete, 2, 4, b"");
+    fixture.table.advance_applied(version(5));
+    drop((small, large, buffer));
+    assert_eq!(Arc::strong_count(&held), 1, "the batch buffer is freed");
+    assert_eq!(fixture.value_now(1).as_deref(), Some(&[7u8; 3][..]));
+    let name = fixture.table.ks_desc(ks).name();
+    assert_eq!(
+        fixture
+            .metrics
+            .value_cache_size
+            .with_label_values(&[name])
+            .get(),
+        4 + 4 + 3,
+        "the cache charges the key, the full key and the value it holds",
+    );
+
+    // A single-member batch inserts without a pending entry.
+    let held = Arc::new(());
+    let buffer = Bytes::from_owner(BatchBuffer {
+        bytes: vec![9; 64 * 1024],
+        _held: held.clone(),
+    });
+    let value = buffer.slice(..3);
+    fixture
+        .table
+        .insert_published(
+            &[PublishedMutation {
+                keyspace: ks,
+                key: &[3; 4],
+                kind: RecordKind::Put,
+                position: position(6, 3_000),
+                value: Some(&value),
+            }],
+            64,
+        )
+        .expect("publish");
+    fixture.table.advance_applied(version(7));
+    drop((value, buffer));
+    assert_eq!(Arc::strong_count(&held), 1, "the batch buffer is freed");
+    assert_eq!(fixture.value_now(3).as_deref(), Some(&[9u8; 3][..]));
+}
+
+/// A live hit answers from the value cache without reading the index; a cut
+/// read resolves the index. The index entry is removed while the cached value
+/// stays, a state no write path leaves, so the two answers show which one read
+/// the index.
+#[test]
+fn a_live_hit_answers_from_the_value_cache_without_reading_the_index() {
+    let fixture = Cached::new("hybrid-cache-live-order", 16, 1);
+    fixture.publish(RecordKind::Put, 1, 2, b"one");
+    fixture.table.advance_applied(version(3));
+    let ks = fixture.ks();
+    fixture
+        .table
+        .large_table()
+        .update_cell_index(
+            fixture.table.contexts().ks_context(ks),
+            &fixture.cell(1),
+            fixture.table.loader(),
+            |index, _| {
+                *index = Default::default();
+                Ok(((), true))
+            },
+        )
+        .expect("clear the cell index");
+    match fixture.lookup(1, fixture.table.live_cut()) {
+        Some(ResolvedValue::Resident { value, .. }) => assert_eq!(value.as_ref(), b"one"),
+        other => panic!("a live hit reads only the value cache, got {other:?}"),
+    }
+    assert!(
+        fixture.lookup(1, version(3)).is_none(),
+        "a cut read resolves the index, which no longer names the key",
+    );
+}
+
+/// A live read answers from the value cache alone, so the cache must never hold
+/// a value older than a put that returned, also while a fetch of a superseded
+/// position refills it.
+#[test]
+fn a_live_read_never_returns_a_value_older_than_a_returned_put() {
+    const LAST: u64 = 2_002;
+    let fixture = Cached::new("hybrid-cache-live-refill-race", 16, 1);
+    fixture.publish(RecordKind::Put, 1, 2, &2u64.to_be_bytes());
+    fixture.table.advance_applied(version(3));
+    let ks = fixture.ks();
+    let visible = AtomicU64::new(2);
+    // A writer that panics stops `visible`; the loops must still end.
+    let deadline = Instant::now() + PROGRESS_CAP;
+    std::thread::scope(|scope| {
+        let (fixture, visible) = (&fixture, &visible);
+        scope.spawn(move || {
+            for sequence in 3..=LAST {
+                fixture.publish(RecordKind::Put, 1, sequence, &sequence.to_be_bytes());
+                // Release pairs with the readers' Acquire: a reader that sees
+                // `sequence` sees its publication.
+                visible.store(sequence, Ordering::Release);
+            }
+        });
+        scope.spawn(move || {
+            let key = Bytes::from_static(&[1; 4]);
+            loop {
+                let returned = visible.load(Ordering::Acquire);
+                // The fetch of a put this one superseded completes late.
+                let old = returned - 1;
+                fixture.table.refill_value(
+                    ks,
+                    key.clone(),
+                    position(old, 1_000),
+                    key.clone(),
+                    Bytes::copy_from_slice(&old.to_be_bytes()),
+                );
+                if returned == LAST {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the writer stopped at {returned}"
+                );
+            }
+        });
+        scope.spawn(move || {
+            loop {
+                let returned = visible.load(Ordering::Acquire);
+                let seen = match fixture.lookup(1, fixture.table.live_cut()) {
+                    Some(ResolvedValue::Resident { value, .. }) => {
+                        u64::from_be_bytes(value.as_ref().try_into().expect("eight bytes"))
+                    }
+                    Some(ResolvedValue::Position(position)) => position.batch().sequence,
+                    None => panic!("the key is always present"),
+                };
+                assert!(
+                    seen >= returned,
+                    "a live read after put {returned} returned {seen}",
+                );
+                if returned == LAST {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the writer stopped at {returned}"
+                );
+            }
+        });
+    });
 }
 
 /// The bound is native's: one `LruCache` of `value_cache_size` entries per cell,

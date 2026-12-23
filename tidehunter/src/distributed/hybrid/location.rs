@@ -11,12 +11,15 @@
 //! is used only at the cold boundaries (publication, replay, relocation) that
 //! translate an owner `(partition, generation)` to a location ID.
 
+use crate::distributed::remote_db::pending_read::PositionHashBuilder;
 use crate::distributed::storage::LocalDbError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// 19-bit location ID bound: 524,288 distinct `(partition, generation)` streams.
+/// IDs are never reused and every open that stores a region takes one per
+/// owner, so a database has `524,288 / owners` such opens: 16,384 at 32 owners.
 pub(crate) const MAX_LOCATIONS: usize = 1 << 19;
 /// Largest valid location ID.
 pub(crate) const MAX_LOCATION_ID: u32 = (MAX_LOCATIONS - 1) as u32;
@@ -48,7 +51,7 @@ pub struct LocationEntry {
 #[derive(Debug)]
 pub struct LocationTable {
     entries: Vec<LocationEntry>,
-    reverse: HashMap<(u32, u64), u32>,
+    reverse: HashMap<(u32, u64), u32, PositionHashBuilder>,
 }
 
 impl LocationTable {
@@ -102,7 +105,7 @@ impl LocationTable {
 #[derive(Debug)]
 pub(crate) struct LocationTableBuilder {
     stored: Vec<StreamLocation>,
-    reverse: HashMap<(u32, u64), u32>,
+    reverse: HashMap<(u32, u64), u32, PositionHashBuilder>,
 }
 
 impl LocationTableBuilder {
@@ -113,7 +116,7 @@ impl LocationTableBuilder {
                 stored.len()
             )));
         }
-        let mut reverse = HashMap::with_capacity(stored.len());
+        let mut reverse = HashMap::with_capacity_and_hasher(stored.len(), PositionHashBuilder);
         for (index, location) in stored.iter().enumerate() {
             let id =
                 u32::try_from(index).map_err(|_| LocalDbError::new("location id exceeds u32"))?;

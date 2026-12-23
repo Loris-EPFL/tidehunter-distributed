@@ -79,7 +79,8 @@ fn freeze(src: &Path, dst: &Path) {
         } else if entry.file_name().to_string_lossy().starts_with("wal_") {
             fs::hard_link(&from, &to)
         } else {
-            fs::copy(&from, &to).map(drop)
+            super::crash_image::copy_file(&from, &to);
+            Ok(())
         };
         match result {
             Ok(()) => {}
@@ -164,14 +165,11 @@ fn shape() -> KeyShape {
 /// One marker suffices: it stays above every later write, and the pass never
 /// needs to reclaim past it.
 fn stop_marker(db: &ConcurrentRemoteDatabase) {
-    db.write_batch(
-        0x5354_4f50_0000_0000_0000_0000_0000_0001u128.to_le_bytes(),
-        vec![Mutation::Put {
-            keyspace: KeySpace(1),
-            key: b"stop-mkr".to_vec().into(),
-            value: vec![1; 64].into(),
-        }],
-    )
+    db.write_batch(vec![Mutation::Put {
+        keyspace: KeySpace(1),
+        key: b"stop-mkr".to_vec().into(),
+        value: vec![1; 64].into(),
+    }])
     .unwrap();
 }
 
@@ -239,11 +237,11 @@ impl Fixture {
             admission_timeout: None,
             max_admitted_batches: 8192,
             max_pending_batches: 64,
+            fixed_window: false,
             max_pending_bytes: 32 * 1024 * KIB as usize,
             inbox_spin_us: 0,
             ack_spin_us: 0,
             owner_append_occupancy: 16,
-            pipelined_writes: true,
             leased_submit_redrain: true,
             target_inflight: None,
             max_wait_us: 0,
@@ -262,7 +260,6 @@ impl Fixture {
             coordinator_lease_ms: 30_000,
             resume_transient_writes: true,
             live_nvme: LiveClientConfig {
-                lease_ahead: true,
                 polled_writes: false,
                 host_nqn: "nqn.2026-01.test:r1-dead-files".into(),
                 host_id: [3; 16],
@@ -279,7 +276,6 @@ impl Fixture {
                 archive_queue_size: None,
                 archive_read_io_cap: None,
             },
-            durable_cut: Default::default(),
             frame_packing: Default::default(),
             index: HybridIndexConfig {
                 relocation_max_reclaim_pct: 100,
@@ -444,14 +440,11 @@ fn value(sequence: usize) -> Vec<u8> {
 
 fn churn(db: &ConcurrentRemoteDatabase, first: usize, count: usize) {
     for sequence in first..first + count {
-        db.write_batch(
-            (sequence as u128 + 1).to_le_bytes(),
-            vec![Mutation::Put {
-                keyspace: KeySpace(0),
-                key: key(sequence).into(),
-                value: value(sequence).into(),
-            }],
-        )
+        db.write_batch(vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: key(sequence).into(),
+            value: value(sequence).into(),
+        }])
         .unwrap();
     }
 }
@@ -483,9 +476,20 @@ fn logical_state(db: &ConcurrentRemoteDatabase) -> BTreeMap<Vec<u8>, Vec<u8>> {
 /// One production relocation pass: copy and re-point the survivors of the
 /// oldest files, store the index, adopt the callback start, and retire every
 /// dead sealed file under the retirement gate.
+/// One relocation pass. As native, a pass reclaims only when a record lies above
+/// its scan cut `Q` (or a filter stops), so `Q` is held below one later delete
+/// of an absent key.
 fn retire(db: &ConcurrentRemoteDatabase) -> Result<(), LocalDbError> {
-    db.relocation_pass(false, &AtomicBool::new(false))
-        .map(|_| ())
+    let (_, latch) = db.hybrid_table().pin_checkpoint();
+    db.write_batch(vec![Mutation::Delete {
+        keyspace: KeySpace(0),
+        key: vec![0xff; 32].into(),
+    }])?;
+    let result = db
+        .relocation_pass(false, &AtomicBool::new(false))
+        .map(|_| ());
+    drop(latch);
+    result
 }
 
 /// No-GC control: identical writes with no relocation pass at all, so no
@@ -573,7 +577,8 @@ fn dead_sealed_serving_file_is_unlinked_while_writes_continue() {
         stop_marker(&db);
         let mut written = INITIAL_WRITES;
         let mut retired_while_writing = None;
-        for _ in 0..ROUNDS {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while retired_while_writing.is_none() {
             // The writer appends into the open (later) file while the pass
             // pages, proves and unlinks dead sealed files.
             let retired_before = fixture.node().file_maintenance_stats().retired_files;
@@ -584,15 +589,19 @@ fn dead_sealed_serving_file_is_unlinked_while_writes_continue() {
             });
             written += ROUND_WRITES;
             let retired = fixture.node().file_maintenance_stats().retired_files;
-            if retired > retired_before && retired_while_writing.is_none() {
+            if retired > retired_before {
                 retired_while_writing = fixture.wal_files(generation).last().copied();
             }
+            assert!(
+                Instant::now() < deadline,
+                "no dead sealed file was retired while writes continued (wrote {written})"
+            );
         }
         // Keep writing past the file that was open at the first retirement.
         churn(&db, written, 2 * ROUND_WRITES);
         written += 2 * ROUND_WRITES;
         let highest_at_retirement =
-            retired_while_writing.unwrap_or_else(|| panic!("no dead sealed file was retired"));
+            retired_while_writing.expect("the progress loop ended on a retirement");
         let files = fixture.wal_files(generation);
         assert!(!files.contains(&0), "file 0 still present: {files:?}");
         // Writes went on into files after the one open at the retirement.
@@ -953,8 +962,10 @@ fn coordinator_pass_crash_cuts_match_the_no_gc_control() {
             .node()
             .source_log_for_test(generation, generation)
             .arm_crash_cut(cut);
-        let mut fired = false;
-        for _ in 0..ROUNDS {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut round = 0usize;
+        loop {
+            round += 1;
             churn(&db, written, ROUND_WRITES);
             written += ROUND_WRITES;
             match retire(&db) {
@@ -969,12 +980,15 @@ fn coordinator_pass_crash_cuts_match_the_no_gc_control() {
                         "{cut:?}: {error:?}"
                     );
                     assert!(db.ensure_healthy().is_ok(), "{cut:?}");
-                    fired = true;
                     break;
                 }
             }
+            assert!(
+                round < 200 && Instant::now() < deadline,
+                "{cut:?}: no retirement reached the boundary after {round} rounds \
+                 ({written} writes)"
+            );
         }
-        assert!(fired, "{cut:?}: no retirement reached the boundary");
         let db = fixture.crash(db);
         let files = fixture.wal_files(generation);
         let state = logical_state(&db);
@@ -1238,16 +1252,24 @@ fn fence_waits_for_a_parked_serving_retirement() {
                 let fenced = fencer.fence_to(generation + 1);
                 (fencer, fenced)
             });
-            // Give the fence time to reach the owner while the retirement is
-            // parked; it must still be waiting when released.
-            let window = Instant::now() + Duration::from_secs(2);
-            while !fence.is_finished() && Instant::now() < window {
-                thread::sleep(Duration::from_millis(10));
+            // The owner accepted the fence and queues it behind the parked
+            // retirement; it must still be waiting when the retirement is
+            // released.
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while !fixture.node().queued_fence_for_test() {
+                assert!(
+                    !fence.is_finished(),
+                    "fence completed while the retirement was parked"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "the owner did not accept the fence while the retirement was parked"
+                );
+                thread::yield_now();
             }
             assert!(
                 !fence.is_finished(),
-                "fence did not wait for the parked retirement: {:?}",
-                fence.join().unwrap().1
+                "fence completed before the parked retirement was released"
             );
             resume.send(()).unwrap();
             retirement.join().unwrap().unwrap();
@@ -1327,17 +1349,35 @@ fn live_exports_wait_for_a_retirement_parked_after_its_revoke() {
                     .send(client.open_live_exports(generation))
                     .expect("test receiver dropped");
             });
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while !fixture.node().queued_live_exports_for_test() {
+                match exports.try_recv() {
+                    Ok(result) => panic!(
+                        "the export completed between a retirement's revoke and its root: \
+                         {result:?}"
+                    ),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        panic!("the export worker ended without a reply")
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the owner did not accept the export request while the retirement was parked"
+                );
+                thread::yield_now();
+            }
             assert!(
                 matches!(
-                    exports.recv_timeout(Duration::from_millis(500)),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    exports.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
                 ),
-                "the export ran between a retirement's revoke and its root"
+                "the export completed before the retirement root"
             );
             resume.send(()).unwrap();
             retirement.join().unwrap().unwrap();
             exports
-                .recv_timeout(Duration::from_secs(30))
+                .recv_timeout(Duration::from_secs(120))
                 .unwrap()
                 .expect("the export failed after the retirement");
             checked = true;

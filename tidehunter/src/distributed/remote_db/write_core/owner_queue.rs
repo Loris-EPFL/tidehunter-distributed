@@ -1,7 +1,10 @@
 use crate::distributed::codec::CompleteBatch;
 use crate::lock_metrics::{LockClass, MutexProbe, ProbedMutex};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use smallvec::SmallVec;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tidehunter_sync_core::wake::{ParkedAt, WaitAt};
 
 const ALLOCATED: u64 = 1;
 const READY: u64 = 2;
@@ -22,7 +25,7 @@ struct OwnerEntry {
     /// The sequence, the batch and whether the put that queued it carries an
     /// armed stage sample. The sample rides the handoff so the frame that ends
     /// up carrying the batch is the cohort of that put.
-    batch: Mutex<Option<(u64, CompleteBatch, bool)>>,
+    batch: Mutex<Option<(u64, Arc<CompleteBatch>, bool)>>,
 }
 
 /// One worker consumes this bounded ring; callers reserve while holding the
@@ -35,11 +38,12 @@ pub(crate) struct OwnerQueue {
     order: ProbedMutex<u64>,
     entries: Box<[OwnerEntry]>,
     head: AtomicU64,
-    parked: AtomicBool,
+    parked: ParkedAt,
 }
 
 pub(super) struct LockedOwnerOrders<'a> {
-    owners: Vec<(usize, &'a OwnerQueue, MutexProbe<'a, u64>)>,
+    /// Inline for the one or two owners a put or small window locks.
+    owners: SmallVec<[(usize, &'a OwnerQueue, MutexProbe<'a, u64>); 2]>,
 }
 
 impl LockedOwnerOrders<'_> {
@@ -69,18 +73,17 @@ impl OwnerQueue {
                 })
                 .collect(),
             head: AtomicU64::new(1),
-            parked: AtomicBool::new(false),
+            parked: ParkedAt::default(),
         }
     }
 
-    /// Window allocation follows identity shards and key shards, each ascending.
-    /// Freeze all selected owner orders last, also ascending and deduplicated,
-    /// so preflight can fail without allocating any member of the window.
+    /// Freezes all selected owner orders, ascending and deduplicated, so
+    /// preflight can fail without allocating any member of the window.
     pub(super) fn with_owners<T>(
         owners: &[(usize, &Self)],
         allocate: impl FnOnce(&mut LockedOwnerOrders<'_>) -> T,
     ) -> T {
-        let mut owners = owners.to_vec();
+        let mut owners: SmallVec<[(usize, &Self); 2]> = SmallVec::from_slice(owners);
         owners.sort_unstable_by_key(|entry| entry.0);
         owners.dedup_by_key(|entry| entry.0);
         let owners = owners
@@ -132,30 +135,26 @@ impl OwnerQueue {
         &self,
         owner_sequence: u64,
         sequence: u64,
-        batch: CompleteBatch,
+        batch: impl Into<Arc<CompleteBatch>>,
         sampled: bool,
-    ) -> bool {
+    ) -> Option<WaitAt> {
+        // Converted before the entry lock: an owned batch allocates here.
+        let batch = batch.into();
         let entry = self.entry(owner_sequence);
         *entry.batch.lock() = Some((sequence, batch, sampled));
         // Batch handoff: the batch mutex orders the payload, and the SeqCst
-        // READY store followed by parked.load is the producer's Dekker half.
+        // READY store followed by the claim is the producer's Dekker half.
         entry
             .state
             .store((owner_sequence << 2) | READY, Ordering::SeqCst);
-        self.take_wake()
-    }
-
-    fn take_wake(&self) -> bool {
-        // SeqCst pairs with worker parked.store followed by head state reload:
-        // at least one side observes the other, so a wake cannot be lost.
-        self.parked.load(Ordering::SeqCst) && self.parked.swap(false, Ordering::SeqCst)
+        self.parked.claim()
     }
 
     #[cfg(test)]
     pub(crate) fn take_ready(
         &self,
         fits: impl FnMut(&CompleteBatch) -> bool,
-    ) -> Option<(u64, CompleteBatch, bool)> {
+    ) -> Option<(u64, Arc<CompleteBatch>, bool)> {
         self.take_ready_before(u64::MAX, fits)
     }
 
@@ -163,7 +162,7 @@ impl OwnerQueue {
         &self,
         before_owner_seq: u64,
         mut fits: impl FnMut(&CompleteBatch) -> bool,
-    ) -> Option<(u64, CompleteBatch, bool)> {
+    ) -> Option<(u64, Arc<CompleteBatch>, bool)> {
         // Only this owner worker changes head. Acquire also supports park's
         // independent diagnostic/readiness observation without stale data.
         let head = self.head.load(Ordering::Acquire);
@@ -216,20 +215,16 @@ impl OwnerQueue {
         run
     }
 
-    /// True means the worker may block on its existing bounded command/wake
-    /// route. A producer ignores a full wake channel: a command is already ready
-    /// and the worker must check this queue before its next blocking wait.
-    pub(crate) fn park(&self) -> bool {
-        // Worker half of Dekker: SeqCst parked store, then head state reload.
-        self.parked.store(true, Ordering::SeqCst);
-        let head = self.head.load(Ordering::Acquire);
-        let state = self.entry(head).state.load(Ordering::SeqCst);
-        if state >> 2 == head && state & 3 == READY {
-            self.unpark();
-            false
-        } else {
-            true
-        }
+    /// True means the worker may block at `at`: a READY entry published from
+    /// now on wakes that place. A control send wakes both places, and the
+    /// worker must check this queue before its next blocking wait.
+    pub(crate) fn park(&self, at: WaitAt) -> bool {
+        // Worker half of Dekker: the published place, then head state reload.
+        self.parked.publish(at, || {
+            let head = self.head.load(Ordering::Acquire);
+            let state = self.entry(head).state.load(Ordering::SeqCst);
+            state >> 2 == head && state & 3 == READY
+        })
     }
 
     /// Whether the head entry is drainable now (READY), without taking a lock.
@@ -270,8 +265,7 @@ impl OwnerQueue {
     }
 
     pub(crate) fn unpark(&self) {
-        // SeqCst preserves the same parking/wakeup order on every wake route.
-        self.parked.store(false, Ordering::SeqCst);
+        self.parked.clear();
     }
 
     /// Stable test observation while the worker's client mutex prevents drain.

@@ -1,6 +1,7 @@
 use super::*;
 
 use crate::distributed::tcp::live_client::leased_tests::Fixture;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,7 +44,7 @@ fn replay_live_wal_page_reads_frames_through_namespace_fixture() {
     use crate::distributed::tcp::live_client::leased_tests::Fixture;
     use crate::distributed::write_timeline::WriteTimeline;
     let fixture = Fixture::new(16384);
-    let mut client = fixture.writer_without_ahead();
+    let mut client = fixture.writer();
     let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
     let receipts = client
         .submit_and_drain_leased_group(1, batches.clone(), &WriteTimeline::default(), 1)
@@ -123,7 +124,7 @@ impl PageSource {
         // owner event of this source carries it.
         let fixture = Fixture::new_with_partitions(16384, vec![partition]);
         let (through, live_config, writer) = {
-            let mut writer = fixture.writer_without_ahead();
+            let mut writer = fixture.writer();
             let through = if separate_groups {
                 let mut through = 0;
                 for n in 0..batch_count {
@@ -268,14 +269,14 @@ fn replay_page_waits_behind_a_running_exclusive_control() {
     }));
     let fence = std::thread::spawn(move || fencer.fence_to(3));
     assert!(
-        entered_rx.recv_timeout(WAIT_CAP).is_ok(),
+        entered_rx.recv_timeout(PROGRESS_CAP).is_ok(),
         "the held fence never started, so no exclusive control owns the slot"
     );
     blocked.reactor.control_cap = Some(WAIT_CAP);
     let page = std::thread::spawn(move || blocked.replay_live_wal_page(2, 1, 0, 1, through));
     // Follow observed progress: the owner holds the fence and now holds the
     // page request too, so the page waits for the exclusive slot.
-    let admitted_by = Instant::now() + WAIT_CAP;
+    let admitted_by = Instant::now() + PROGRESS_CAP;
     while source.fixture.node.control.pending_requests_for_test() < 2 {
         assert!(
             Instant::now() < admitted_by,
@@ -421,7 +422,7 @@ fn replay_page_completes_while_a_stream_request_is_active() {
         })
     });
     assert!(
-        stream_entered.recv_timeout(WAIT_CAP).is_ok(),
+        stream_entered.recv_timeout(PROGRESS_CAP).is_ok(),
         "the position proof never took its append ticket"
     );
     let (before, dropped) = owner_events::snapshot();
@@ -435,7 +436,7 @@ fn replay_page_completes_while_a_stream_request_is_active() {
     let page = std::thread::spawn(move || page_reader.replay_live_wal_page(2, 1, 0, 1, through));
     // Follow observed progress: the owner starts the page control and replies
     // to it while the position proof still holds its append ticket.
-    let replied_by = Instant::now() + WAIT_CAP;
+    let replied_by = Instant::now() + PROGRESS_CAP;
     let page_id = loop {
         let (events, dropped) = owner_events::snapshot();
         assert_eq!(
@@ -553,7 +554,7 @@ fn a_full_flush_queue_rejects_one_control_and_keeps_the_owner_answering() {
         .node
         .control
         .set_flush_barrier_cap_for_test(WAIT_CAP);
-    let answered_by = Instant::now() + WAIT_CAP;
+    let answered_by = Instant::now() + PROGRESS_CAP;
     let mut answered = false;
     let mut id = flush_queue + 5;
     while Instant::now() < answered_by {
@@ -622,7 +623,7 @@ fn a_shutdown_barrier_does_not_hold_the_queue_lock() {
     let probe_node = source.fixture.node.clone();
     let (probe_tx, probe_rx) = std::sync::mpsc::sync_channel(1);
     let probe = std::thread::spawn(move || {
-        let by = Instant::now() + WAIT_CAP;
+        let by = Instant::now() + PROGRESS_CAP;
         let mut seen = false;
         while Instant::now() < by {
             if probe_node.control.stopped_for_test() {
@@ -633,7 +634,7 @@ fn a_shutdown_barrier_does_not_hold_the_queue_lock() {
         }
         let _ = probe_tx.send(seen);
     });
-    let seen = probe_rx.recv_timeout(WAIT_CAP).unwrap_or(false);
+    let seen = probe_rx.recv_timeout(PROGRESS_CAP).unwrap_or(false);
     // Release the flusher on every path, so a failed probe cannot strand the
     // shutdown thread.
     persist_resume.send(()).expect("the paused flush is live");
@@ -941,6 +942,76 @@ fn replay_page_controlled_uses_one_shared_deadline_and_cancellation() {
         "first producer lost its controller",
         "cancelled producers must surface the stored primary failure"
     );
+}
+
+/// A later generation's producers start only after the earlier one is applied,
+/// so that apply time must not count against the owner deadline.
+#[test]
+fn replay_of_the_next_generation_is_not_charged_the_apply_of_the_one_before() {
+    use crate::distributed::hybrid::config::HybridIndexConfig;
+    use crate::distributed::hybrid::loader::CutSources;
+    use crate::distributed::hybrid::region::StreamFront;
+    use crate::distributed::hybrid::replay::{ReplayTransport, replay_into};
+    use crate::distributed::hybrid::table::HybridTable;
+    use crate::key_shape::{KeyShape, KeySpaceConfig, KeyType};
+    use crate::wal_replay::hooks;
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    const APPLY: Duration = Duration::from_millis(2500);
+
+    let mut source = PageSource::new_with_separate_groups(PARTITION_SPILL, 2);
+    // Seal generation 2 as well, with its two batches.
+    let through = source.append_serving_batch(4);
+    source
+        .fixture
+        .node
+        .log_for_test(2)
+        .persist_wal_through(through)
+        .unwrap();
+    source
+        .writer
+        .close_leased_extent(&mut Vec::new(), None)
+        .unwrap();
+    source.writer.fence_to(3).unwrap();
+    let mut client = source.client();
+    open_archive(&mut client, 3);
+    let mut clients = [client];
+    let partitions = [PARTITION_SPILL];
+    let shape = Arc::new(KeyShape::new_single_config(
+        4,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::default().with_max_dirty_keys(1),
+    ));
+    let dir = tempdir::TempDir::new("replay-deadline-generation").expect("scratch directory");
+    let live_streams = [(PARTITION_SPILL, 1), (PARTITION_SPILL, 2)];
+    let table = HybridTable::open_with_partitions(
+        dir.path(),
+        shape,
+        &HybridIndexConfig::default(),
+        CutSources::new(1),
+        crate::metrics::Metrics::new(),
+        &partitions,
+        &live_streams,
+    )
+    .expect("open table");
+    let fronts = [1, 2].map(|generation| StreamFront {
+        partition: PARTITION_SPILL,
+        generation,
+        replay_from: 0,
+    });
+    let _hook = hooks::install(move |_| std::thread::sleep(APPLY));
+    let mut transport = ReplayTransport {
+        clients: &mut clients,
+        partitions: &partitions,
+        page_limit: 1,
+        authority_epoch: 3,
+        fragment_bytes: source.fixture.config.partition.fragment_bytes,
+        recovery_timeout: TIMEOUT,
+    };
+    let report = replay_into(&table, &mut transport, |_| true, &fronts, &live_streams)
+        .expect("applying generation 1 must not expire the deadline of generation 2");
+    assert_eq!(report.tail_batches, 4, "both generations are replayed");
 }
 
 #[test]

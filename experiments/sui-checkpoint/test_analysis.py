@@ -103,7 +103,14 @@ class TimingPopulations(unittest.TestCase):
         means = analyze.adapter_means(stats)
         self.assertEqual(means['scalar_read']['mean_us'], 2)
         self.assertEqual(means['bulk_read']['mean_us'], 5)
+        unarmed = analyze.adapter_means(stats | {'bulk_read_ns_available': 0})
+        self.assertIsNone(unarmed['bulk_read']['mean_us'])
         self.assertEqual(means['write_commit']['mean_us'], 3)
+        # Only commits under an armed write sample add to write_commit_ns.
+        stats.update(write_commit_calls=10, write_commit_timed_calls=3)
+        self.assertEqual(analyze.adapter_means(stats)['write_commit']['mean_us'], 3)
+        stats.update(write_commit_ns=0, write_commit_timed_calls=0)
+        self.assertIsNone(analyze.adapter_means(stats)['write_commit']['mean_us'])
         self.assertIsNone(analyze.adapter_means({'remote_timing_available': 0})['scalar_read']['mean_us'])
 
     def test_missing_availability_does_not_preserve_stale_diagnostics(self):

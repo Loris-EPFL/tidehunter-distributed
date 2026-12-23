@@ -29,16 +29,16 @@ impl LiveGroupBudget {
 
     /// Counters of a group after adding `extra`, or `None` if it would exceed the
     /// owner's reservation limits (batch count, payload, aligned frame size).
-    pub(crate) fn extend(
+    pub(crate) fn extend<B: std::borrow::Borrow<CompleteBatch>>(
         &self,
         count: usize,
         payload: usize,
-        extra: &[CompleteBatch],
+        extra: &[B],
     ) -> Option<(usize, usize)> {
         use crate::distributed::group::CompleteGroup;
         let count = count.checked_add(extra.len())?;
         let mut payload = payload;
-        for batch in extra {
+        for batch in extra.iter().map(std::borrow::Borrow::borrow) {
             payload = payload
                 .checked_add(CompleteGroup::encoded_member_len(batch.encoded().len()).ok()?)?;
         }
@@ -101,6 +101,8 @@ pub(super) fn record_write_io(
     before: &crate::distributed::nvmeof::live_io::LiveIoStats,
     after: &crate::distributed::nvmeof::live_io::LiveIoStats,
 ) {
+    use crate::distributed::nvmeof::live_io::WriteStats;
+    let (before, after) = (WriteStats::from(before), WriteStats::from(after));
     counters.record_write(
         after
             .completed_write_ops
@@ -109,7 +111,7 @@ pub(super) fn record_write_io(
             .completed_write_bytes
             .saturating_sub(before.completed_write_bytes),
     );
-    record_write_timing(counters, before, after);
+    record_write_timing(counters, &before, &after);
 }
 
 /// Publish the submit and completion timing stages of one harvested pass.
@@ -118,8 +120,8 @@ pub(super) fn record_write_io(
 /// must not add queue, submit or completion latency samples.
 pub(super) fn record_write_timing(
     counters: &crate::distributed::nvmeof::live_metrics::LiveNvmeCounters,
-    before: &crate::distributed::nvmeof::live_io::LiveIoStats,
-    after: &crate::distributed::nvmeof::live_io::LiveIoStats,
+    before: &crate::distributed::nvmeof::live_io::WriteStats,
+    after: &crate::distributed::nvmeof::live_io::WriteStats,
 ) {
     use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
     let ns = |n: u128| n.min(u64::MAX as u128) as u64;

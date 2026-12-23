@@ -252,14 +252,12 @@ impl FingerprintTable {
         }
     }
 
-    /// Model-only weakened publish, kept so the shuttle model can show what
-    /// the scheduling-only model cannot see: shuttle executes every atomic
-    /// operation as `SeqCst` (`shuttle-std 0.1.5`, `sync/atomic/mod.rs`), so a
-    /// `Relaxed` store is indistinguishable from the production `Release`
-    /// store and no schedule exposes the difference. The detectable failure
-    /// mode is the publication *order* (key before flight), which
-    /// `slots/model_tests.rs` injects instead.
-    #[cfg(feature = "shuttle")]
+    /// Model-only weakened publish. The Loom model (`slots/loom_tests.rs`)
+    /// rejects it. Shuttle cannot: it executes every atomic operation as
+    /// `SeqCst` (`shuttle-std 0.1.5`, `sync/atomic/mod.rs`), so the shuttle
+    /// model keeps it as evidence of that blind spot and injects the
+    /// publication *order* (key before flight) instead.
+    #[cfg(any(feature = "shuttle", feature = "loom"))]
     pub fn publish_relaxed(&self, local: usize, key: u64) {
         self.publish_with(local, key, Ordering::Relaxed);
     }
@@ -281,7 +279,9 @@ impl FingerprintTable {
     }
 }
 
+#[cfg(all(test, feature = "loom"))]
+mod loom_tests;
 #[cfg(all(test, feature = "shuttle"))]
 mod model_tests;
-#[cfg(all(test, not(feature = "shuttle")))]
+#[cfg(all(test, not(any(feature = "shuttle", feature = "loom"))))]
 mod tests;

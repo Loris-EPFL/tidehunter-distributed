@@ -303,16 +303,10 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Publication passes the actor ran",
         ),
         (
-            "actor_spin_hits_total",
-            c.actor_spin_hits,
-            false,
-            "Control messages the publication actor took during its pre-park spin",
-        ),
-        (
             "actor_parks_total",
             c.actor_parks,
             false,
-            "Pre-park spins that found nothing and fell back to the blocking control receive",
+            "Blocking control receives of the publication actor after its linger window",
         ),
         (
             "inline_installs_total",
@@ -715,42 +709,6 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
     );
     values.extend([
         (
-            "lane_inflight_samples_total",
-            c.lane_inflight_samples,
-            false,
-            "Lane in-flight occupancy samples, one per flight submission",
-        ),
-        (
-            "lane_inflight_requests_sum_total",
-            c.lane_inflight_request_sum,
-            false,
-            "Sum of requests in flight at each sample; divide by samples for the mean",
-        ),
-        (
-            "lane_inflight_operations_sum_total",
-            c.lane_inflight_op_sum,
-            false,
-            "Sum of member operations in flight at each sample; divide by samples for the mean",
-        ),
-        (
-            "lane_inflight_requests_max",
-            c.lane_inflight_request_max,
-            true,
-            "Largest requests in flight on any lane",
-        ),
-        (
-            "lane_inflight_operations_max",
-            c.lane_inflight_op_max,
-            true,
-            "Largest member operations in flight on any lane",
-        ),
-        (
-            "grant_hits_total",
-            c.grant_hits,
-            false,
-            "Live reads that found their file grant cached",
-        ),
-        (
             "grant_misses_total",
             c.grant_misses,
             false,
@@ -1033,7 +991,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "Namespace resolutions that fell back from kernel uevents to bounded sysfs rescans",
         ),
     ]);
-    // Always-on lock evidence of the whole process: one row per class and part,
+    // Lock evidence of the whole process: one row per class and part,
     // named exactly as the JSON delta fields, so a scrape and an artifact rank
     // the same locks.
     lock_metrics::visit(&s.locks, &mut |name, value| {

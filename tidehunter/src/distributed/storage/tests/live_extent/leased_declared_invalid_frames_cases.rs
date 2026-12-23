@@ -1,20 +1,20 @@
 use super::*;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 
 #[test]
 fn leased_declared_invalid_frames_poison_only_the_unvalidated_suffix() {
-    for defect in ["middle", "crc", "epoch", "database", "identity", "version"] {
+    for defect in ["middle", "crc", "epoch", "database", "version"] {
         let (_temp, config, log) = fixture();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let (_, frame) = encoded(&config, vec![batch(&config, 0)]);
         write(&extent, 0, &frame);
         let mut item = batch(&config, 1);
-        if ["epoch", "database", "identity", "version"].contains(&defect) {
+        if ["epoch", "database", "version"].contains(&defect) {
             let mut id = item.id();
             let mut version = item.version();
             match defect {
                 "epoch" => version.epoch += 1,
                 "database" => id.database = [99; 16],
-                "identity" => id = batch(&config, 0).id(),
                 "version" => version = batch(&config, 0).version(),
                 _ => unreachable!(),
             }
@@ -51,6 +51,153 @@ fn leased_declared_invalid_frames_poison_only_the_unvalidated_suffix() {
             log.lease_live_extent(authority(&config)),
             Err(StorageError::Poisoned)
         ));
+    }
+}
+
+/// Adoption and the recovery scan apply one version check to one window: a
+/// repeated version cuts the same prefix live and after a crash, and SEAL
+/// counts the batches a graceful seal counts.
+#[test]
+fn leased_repeated_version_cuts_the_same_prefix_live_and_after_reopen() {
+    let seal_count = |temp: &tempdir::TempDir| {
+        read_metadata::<SealedEnd>(&temp.path().join("stream").join(SEAL))
+            .unwrap()
+            .frame_count
+    };
+    let (temp, config, log) = fixture();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    for n in 0..3 {
+        let (_, frame) = encoded(&config, vec![batch(&config, n)]);
+        write(&extent, n * 4096, &frame);
+    }
+    log.adopt_live_extent(authority(&config), extent.token, 3 * 4096, false)
+        .unwrap();
+    log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
+    assert_eq!(seal_count(&temp), 3);
+
+    let (temp, config, log) = fixture();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let repeated = CompleteBatch::new(
+        &shape(),
+        id_for(&config, 9),
+        batch(&config, 0).version(),
+        batch(&config, 3).mutations().to_vec(),
+        config.batch_limits,
+    )
+    .unwrap();
+    for (slot, item) in (0..3)
+        .map(|n| batch(&config, n))
+        .chain([repeated])
+        .enumerate()
+    {
+        let (_, frame) = encoded(&config, vec![item]);
+        write(&extent, slot as u64 * 4096, &frame);
+    }
+    assert!(matches!(
+        log.adopt_live_extent(authority(&config), extent.token, 4 * 4096, false),
+        Err(StorageError::IncompleteLiveFrame)
+    ));
+    let version = batch(&config, 0).version();
+    let first = log.lookup_version(version).unwrap();
+    assert_eq!(log.receipt_count(), 3);
+    drop(log);
+    let recovered =
+        PartitionLog::recover_live_sealed(&temp.path().join("stream"), &config, metrics(), || {
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(recovered.receipt_count(), 3);
+    assert_eq!(recovered.lookup_version(version).unwrap(), first);
+    assert_eq!(seal_count(&temp), 3);
+}
+
+/// A replay page of a crashed stream leases exactly the stored member frames,
+/// for a suffix beyond the persisted root position and below it.
+#[test]
+fn leased_recovered_replay_page_leases_the_stored_frames() {
+    for persisted in [false, true] {
+        let (temp, config, log) = fixture();
+        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let items = [batch(&config, 0), batch(&config, 1), batch(&config, 2)];
+        for (slot, item) in items.iter().enumerate() {
+            let (_, frame) = encoded(&config, vec![item.clone()]);
+            write(&extent, slot as u64 * 4096, &frame);
+        }
+        log.adopt_live_extent(authority(&config), extent.token, 3 * 4096, false)
+            .unwrap();
+        if persisted {
+            log.persist_appended().unwrap();
+        }
+        drop(log);
+        let recovered = Arc::new(
+            PartitionLog::recover_live_sealed(
+                &temp.path().join("stream"),
+                &config,
+                metrics(),
+                || Ok(()),
+            )
+            .unwrap(),
+        );
+        let page = recovered.replay_page(0, 16, 1 << 20, 0).unwrap();
+        let mut leased = Vec::new();
+        for decoded in &page.groups {
+            for &receipt in &decoded.receipts {
+                let lease = recovered
+                    .lease_replayed_batch(receipt, decoded.frame_end)
+                    .unwrap();
+                assert_eq!(lease.len, receipt.address().len, "persisted={persisted}");
+                let mut bytes = vec![0; lease.len as usize];
+                lease
+                    ._plan
+                    .member
+                    .file
+                    .read_exact_at(&mut bytes, lease.offset)
+                    .unwrap();
+                leased.push(bytes.split_off(8));
+            }
+        }
+        assert_eq!(
+            leased,
+            items
+                .iter()
+                .map(|item| item.encoded().to_vec())
+                .collect::<Vec<_>>(),
+            "persisted={persisted}"
+        );
+    }
+}
+
+/// A write admitted before the fence can reach the file after the SEAL: every
+/// reopen reads up to the sealed end only, also when the synced prefix ends
+/// above the SEAL.
+#[test]
+fn leased_frame_behind_the_seal_is_not_recovered() {
+    for synced_above in [false, true] {
+        let (temp, config, log) = fixture();
+        let path = temp.path().join("stream");
+        let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+        let (_, first) = encoded(&config, vec![batch(&config, 0)]);
+        write(&extent, 0, &first);
+        log.adopt_live_extent(authority(&config), extent.token, first.len() as u64, false)
+            .unwrap();
+        log.persist_appended().unwrap();
+        if synced_above {
+            let through = extent.end;
+            assert_eq!(log.persist_wal_through(through).unwrap(), through);
+        }
+        log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
+        drop(log);
+        let (_, late) = encoded(&config, vec![batch(&config, 1)]);
+        write(&extent, first.len() as u64, &late);
+        for open in 0..2 {
+            let recovered =
+                PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+            assert_eq!(
+                recovered.receipt_count(),
+                1,
+                "synced_above={synced_above} open={open}"
+            );
+        }
     }
 }
 
@@ -448,7 +595,7 @@ fn leased_namespace_persistence_exposes_no_transient_poison_and_preserves_termin
         let (entered, resume) = log.pause_next_persist();
         let worker = log.clone();
         let lease = std::thread::spawn(move || worker.lease_live_extent(authority(&config)));
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
         // The syncer validates state before acquiring persistence ownership.
         // A temporarily marked Fatal here would permanently fail its frontier.
         assert!(log.state.lock().poison.is_none());
@@ -510,7 +657,7 @@ fn leased_large_fragment_skip_does_not_charge_an_unadoptable_gap_as_metadata_pre
 }
 
 #[test]
-fn leased_header_probe_changes_never_publish_a_different_tail_crc() {
+fn leased_bytes_changed_after_the_round_read_never_publish_a_different_tail_crc() {
     for declared in [false, true] {
         let (temp, config, log) = fixture();
         let log = Arc::new(log);
@@ -519,7 +666,7 @@ fn leased_header_probe_changes_never_publish_a_different_tail_crc() {
         let mut unfinished = frame.clone();
         unfinished[4] ^= 1;
         write(&extent, 0, &unfinished);
-        let (entered, resume) = log.pause_live(LivePausePoint::FrameProbe);
+        let (entered, resume) = log.pause_live(LivePausePoint::RoundRead);
         let worker = log.clone();
         let token = extent.token;
         let auth = authority(&config);
@@ -532,7 +679,7 @@ fn leased_header_probe_changes_never_publish_a_different_tail_crc() {
                 worker.self_adopt_live_extent()
             }
         });
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
         write(&extent, 0, &frame);
         resume.send(()).unwrap();
         let result = scan.join().unwrap();
@@ -578,7 +725,7 @@ fn leased_stale_opportunistic_scan_tolerates_close_and_two_rollovers() {
         let (entered, resume) = log.pause_live(LivePausePoint::ScanSnapshot);
         let worker = log.clone();
         let scan = std::thread::spawn(move || worker.sync_for_frontier());
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
         log.adopt_live_extent(authority(&config), first.token, 4096, true)
             .unwrap();
         for _ in 0..rollovers {
@@ -639,12 +786,12 @@ fn leased_large_close_releases_state_and_excludes_other_extent_mutations() {
     let auth = authority(&config);
     let token = extent.token;
     let close = std::thread::spawn(move || worker.adopt_live_extent(auth, token, 4096, true));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     // Capacity one; the stats reader owns the send and closes it on exit.
     let (sent, received) = std::sync::mpsc::sync_channel(1);
     let reader = log.clone();
     let stats = std::thread::spawn(move || sent.send(reader.stats().appended_groups).unwrap());
-    assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+    assert_eq!(received.recv_timeout(PROGRESS_CAP).unwrap(), 1);
     stats.join().unwrap();
     assert!(matches!(
         log.lease_live_extent(authority(&config)),
@@ -712,17 +859,18 @@ fn leased_crash_after_reference_publication_recovers_the_same_complete_prefix() 
 #[test]
 fn leased_concurrent_reader_and_control_match_independent_canonical_receipt_digest() {
     use bincode::Options;
-    use blake2::{Blake2b, Digest, digest::consts::U32};
     for _ in 0..8 {
         let (_temp, config, log) = fixture();
         let log = Arc::new(log);
         log.attach_frontier(&DurabilityConfig::default()).unwrap();
         let extent = log.lease_live_extent(authority(&config)).unwrap().0;
         let mut receipts = Vec::new();
+        let mut crcs = Vec::new();
         let mut reference = None;
         for n in 0..3 {
             let (group, frame) = encoded(&config, vec![batch(&config, n)]);
             write(&extent, n * 4096, &frame);
+            crcs.push(crc32fast::hash(group.batches()[0].encoded()));
             let receipt = expected(&config, &group, n * 4096, frame.len())[0];
             reference = Some(
                 group.batches()[0]
@@ -731,19 +879,17 @@ fn leased_concurrent_reader_and_control_match_independent_canonical_receipt_dige
             );
             receipts.push(receipt);
         }
-        let mut independent = [0; 32];
-        for receipt in &receipts {
-            // Independent serializer, not the production digest field arithmetic.
+        let mut independent = 0;
+        for (receipt, crc) in receipts.iter().zip(crcs) {
+            // Independent serializer, not the production field arithmetic.
             let encoding = bincode::DefaultOptions::new()
                 .with_fixint_encoding()
                 .with_little_endian()
-                .serialize(receipt)
+                .serialize(&(receipt.version(), receipt.address(), crc))
                 .unwrap();
-            let mut hash = Blake2b::<U32>::new();
-            hash.update(b"tidehunter-live-extent-receipt-v1");
-            hash.update(independent);
-            hash.update(encoding);
-            independent = hash.finalize().into();
+            let mut hash = crc32fast::Hasher::new_with_initial(independent);
+            hash.update(&encoding);
+            independent = hash.finalize();
         }
         let barrier = std::sync::Barrier::new(3);
         std::thread::scope(|scope| {
@@ -791,11 +937,11 @@ fn leased_seal_and_flush_scan_past_a_concurrent_adopter() {
             0 => target.seal_live_epoch(auth, || Ok(())),
             _ => target.persist_appended().map(|_| ()),
         });
-        snapshot.recv_timeout(Duration::from_secs(5)).unwrap();
+        snapshot.recv_timeout(PROGRESS_CAP).unwrap();
         let (between, resume_reader) = log.pause_live(LivePausePoint::AfterFrame);
         let reader = log.clone();
         let read = std::thread::spawn(move || reader.read_record(&reference.unwrap()));
-        between.recv_timeout(Duration::from_secs(5)).unwrap();
+        between.recv_timeout(PROGRESS_CAP).unwrap();
         // The hook runs after the completed round releases its gate.
         assert_eq!(log.appended_frontier(), 8192);
         resume_snapshot.send(()).unwrap();
@@ -831,7 +977,7 @@ fn leased_seal_refuses_an_unlocked_close_without_poisoning_it() {
     let auth = authority(&config);
     let token = extent.token;
     let close = std::thread::spawn(move || closer.adopt_live_extent(auth, token, 4096, true));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(matches!(
         log.seal_live_epoch(authority(&config), || {
             panic!("revocation must not run while close owns the extent")
@@ -865,7 +1011,7 @@ fn leased_close_in_progress_is_typed_and_retryable() {
     let token = extent.token;
     let close = std::thread::spawn(move || worker.adopt_live_extent(auth, token, 4096, true));
     entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the close reached its suffix scan");
     // The close dropped the state lock: its frontier is readable, its outcome is
     // not. Both a repeated close and a probe past the frontier are the same
@@ -1147,7 +1293,7 @@ fn repeated_prelease_waits_for_the_namespace_witness() {
                 .unwrap();
         });
         syncing
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PROGRESS_CAP)
             .expect("the first prelease reaches its namespace sync");
         let (waiting, release_wait) = log.pause_live(LivePausePoint::LeaseWaitingForPersistence);
         let owner = log.clone();
@@ -1158,7 +1304,7 @@ fn repeated_prelease_waits_for_the_namespace_witness() {
                 .unwrap();
         });
         waiting
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PROGRESS_CAP)
             .expect("the repeated prelease waits for the namespace witness");
         assert!(
             matches!(
@@ -1170,10 +1316,10 @@ fn repeated_prelease_waits_for_the_namespace_witness() {
         release_wait.send(()).unwrap();
         release_sync.send(()).unwrap();
         let first = first_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PROGRESS_CAP)
             .expect("the first prelease finishes");
         let second = second_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(PROGRESS_CAP)
             .expect("the repeated prelease finishes");
         first_thread.join().unwrap();
         second_thread.join().unwrap();
@@ -1208,7 +1354,7 @@ fn repeated_prelease_waits_during_unlocked_preparation() {
             .unwrap();
     });
     preparing
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the first prelease enters the unlocked preparation");
     let (waiting, release_wait) = log.pause_live(LivePausePoint::LeaseWaitingForPersistence);
     let owner = log.clone();
@@ -1219,7 +1365,7 @@ fn repeated_prelease_waits_during_unlocked_preparation() {
             .unwrap();
     });
     waiting
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the repeated prelease waits behind the preparation");
     assert!(
         matches!(
@@ -1231,11 +1377,11 @@ fn repeated_prelease_waits_during_unlocked_preparation() {
     release_wait.send(()).unwrap();
     release_preparing.send(()).unwrap();
     let first = first_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the first prelease finishes")
         .expect("the first prelease succeeds");
     let second = second_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the repeated prelease finishes")
         .expect("the repeated prelease succeeds");
     first_thread.join().unwrap();
@@ -1267,7 +1413,7 @@ fn repeated_prelease_answers_a_successor_prepared_during_the_first_preparation()
             .unwrap();
     });
     preparing
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the first prelease enters the unlocked preparation");
     let preparer = log
         .state
@@ -1285,7 +1431,7 @@ fn repeated_prelease_answers_a_successor_prepared_during_the_first_preparation()
     assert!(second_granted, "the second request creates the reservation");
     release_preparing.send(()).unwrap();
     let (first, _profile, first_granted) = first_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the first prelease finishes")
         .expect("the first prelease answers the existing reservation");
     first_thread.join().unwrap();

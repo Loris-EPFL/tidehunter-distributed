@@ -9,6 +9,7 @@ use super::live_namespace::{
     identity_error, lost_if_vanished,
 };
 use crate::distributed::sys;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
@@ -16,7 +17,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 mod registry;
@@ -50,6 +51,7 @@ pub(crate) fn resolve_namespace_fixture_for_test(
         namespace_watch: Some(namespace_watch),
         test_binding_file: Some(test_binding_file),
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+        disks: Mutex::default(),
     };
     resolver.resolve_namespace(
         expected_nsid,
@@ -298,12 +300,24 @@ fn with_context(operation: &str, path: &Path, error: io::Error) -> io::Error {
     )
 }
 
+/// What a connect worker that outlived its caller left behind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LateReturn {
+    /// No controller and no intent remain.
+    Gone,
+    /// A controller may remain, named by its durable intent.
+    MayRemain,
+}
+
+/// Set by the worker when it returns.
+pub(crate) type LateConnect = Arc<OnceLock<LateReturn>>;
+
 /// A connect whose worker may still create a controller after the caller
-/// stopped waiting. Its durable intent must not be cleared or reused until a
-/// process restart reconciles it: a late worker could otherwise create a
-/// controller no reopen can retire.
+/// stopped waiting. Until the worker returns its durable intent must not be
+/// cleared or reused: a late worker could otherwise create a controller no
+/// reopen can retire.
 #[derive(Debug)]
-pub(crate) struct ConnectWorkerUncertain;
+pub(crate) struct ConnectWorkerUncertain(LateConnect);
 
 impl std::fmt::Display for ConnectWorkerUncertain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -313,26 +327,20 @@ impl std::fmt::Display for ConnectWorkerUncertain {
 
 impl std::error::Error for ConnectWorkerUncertain {}
 
-fn worker_uncertain_error(kind: io::ErrorKind) -> io::Error {
-    io::Error::new(kind, ConnectWorkerUncertain)
+fn worker_uncertain_error(kind: io::ErrorKind, late: &LateConnect) -> io::Error {
+    io::Error::new(kind, ConnectWorkerUncertain(Arc::clone(late)))
 }
 
-/// Whether `error` reports a connect whose worker may still create a
-/// controller. Walks the source chain, so a context wrapper still classifies;
-/// never matches a message.
-pub(crate) fn connect_worker_uncertain(error: &io::Error) -> bool {
-    let Some(cause) = error.get_ref() else {
-        return false;
-    };
-    let mut current: &(dyn std::error::Error + 'static) = cause;
+/// The return slot of a connect whose worker may still create a controller.
+/// Walks the source chain, so a context wrapper still classifies; never
+/// matches a message.
+pub(crate) fn connect_worker_uncertain(error: &io::Error) -> Option<LateConnect> {
+    let mut current: &(dyn std::error::Error + 'static) = error.get_ref()?;
     loop {
-        if current.downcast_ref::<ConnectWorkerUncertain>().is_some() {
-            return true;
+        if let Some(uncertain) = current.downcast_ref::<ConnectWorkerUncertain>() {
+            return Some(Arc::clone(&uncertain.0));
         }
-        match current.source() {
-            Some(next) => current = next,
-            None => return false,
-        }
+        current = current.source()?;
     }
 }
 
@@ -665,6 +673,20 @@ pub(crate) struct LiveNamespaceResolver {
     test_binding_file: Option<PathBuf>,
     /// The keep-alive the connect requested for this controller.
     keep_alive_tmo: u32,
+    /// Disks of this controller found by earlier scans.
+    disks: Mutex<DiskIndex>,
+}
+
+/// What earlier disk scans learned, so that an attach of a known namespace reads
+/// four attributes of one disk instead of every block device of the host.
+#[derive(Default)]
+struct DiskIndex {
+    /// The `nvme<N>n` prefix that the disks of this controller share: the
+    /// kernel names them after the subsystem (multipath) or the controller.
+    prefix: Option<String>,
+    /// Disk name and sysfs path by namespace id. An entry is a hint: a hit is
+    /// checked against the disk's attributes.
+    by_nsid: HashMap<u32, (String, PathBuf)>,
 }
 impl LiveController {
     /// Controller instance returned by the Linux fabrics control response.
@@ -847,19 +869,25 @@ impl LiveController {
         let worker_registry = registry.clone();
         let target_copy = intent.target;
         let worker_host_nqn = intent.host_nqn;
+        // What a late return needs to remove what it left.
+        let (late_target, late_host_nqn) = (target_copy.clone(), worker_host_nqn.clone());
+        let late_registry = registry.clone();
+        let late = LateConnect::default();
+        let late_slot = Arc::clone(&late);
         let (tx, rx) = mpsc::sync_channel(0);
         std::thread::Builder::new()
             .name("live-nvme-connect".into())
             .spawn(move || {
                 #[cfg(test)]
                 let result = match worker_registry.pause_worker() {
-                    Ok(()) => Self::create(
+                    Ok(false) => Self::create(
                         target_copy,
                         worker_host_nqn,
                         host_id,
                         worker_registry,
                         intent_path,
                     ),
+                    Ok(true) => Self::late_for_test(&worker_registry, intent_path, &target_copy),
                     Err(error) => Err(error),
                 };
                 #[cfg(not(test))]
@@ -870,19 +898,26 @@ impl LiveController {
                     worker_registry,
                     intent_path,
                 );
-                if let Err(mpsc::SendError(Ok(mut controller))) = tx.send(result)
-                    && let Err(error) =
-                        controller.disconnect_inner(Instant::now() + CLEANUP_TIMEOUT)
-                {
-                    eprintln!("late NVMe controller cleanup failed; intent quarantined: {error}");
+                if let Err(mpsc::SendError(result)) = tx.send(result) {
+                    // The caller stopped waiting. Remove what this connect
+                    // left and report it, which ends the pool's block.
+                    let returned = Self::settle_late_connect(
+                        result,
+                        &late_registry,
+                        &late_target,
+                        &late_host_nqn,
+                        host_id,
+                    );
+                    // The only writer of this slot.
+                    let _ = late_slot.set(returned);
                 }
             })?;
         // The worker exists from here on: a timeout is a worker whose outcome
         // is unknown, not a connect that completed without effect. Recompute
         // the wait after spawn, so thread startup time is charged to the
         // caller's deadline.
-        let wait =
-            remaining_at(deadline, now()).map_err(|error| worker_uncertain_error(error.kind()))?;
+        let wait = remaining_at(deadline, now())
+            .map_err(|error| worker_uncertain_error(error.kind(), &late))?;
         let mut controller = match rx.recv_timeout(wait) {
             Ok(Ok(controller)) => controller,
             Ok(Err(error)) => {
@@ -901,12 +936,12 @@ impl LiveController {
                 return Err(error);
             }
             // The worker may still create a controller: its intent must stay
-            // sealed for reconciliation, not be cleared by a recovery retry.
+            // sealed until it returns, not be cleared by a recovery retry.
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(worker_uncertain_error(io::ErrorKind::TimedOut));
+                return Err(worker_uncertain_error(io::ErrorKind::TimedOut, &late));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(worker_uncertain_error(io::ErrorKind::InvalidData));
+                return Err(worker_uncertain_error(io::ErrorKind::InvalidData, &late));
             }
         };
         match controller.verify_queue_geometry() {
@@ -917,6 +952,53 @@ impl LiveController {
             )),
         }
     }
+    /// Remove the controller and intent of a connect that returned after its
+    /// caller gave up.
+    fn settle_late_connect(
+        result: io::Result<Self>,
+        registry: &LiveConnectionRegistry,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+    ) -> LateReturn {
+        let gone = match result {
+            Ok(mut controller) => controller
+                .disconnect_inner(Instant::now() + CLEANUP_TIMEOUT)
+                .map_err(|error| {
+                    eprintln!("late NVMe controller cleanup failed; intent kept: {error}");
+                })
+                .is_ok(),
+            // `-EALREADY` created no controller; a rejected fabrics write
+            // may prove the same.
+            Err(error) if fabrics_write_failed(&error) && !already_connected(&error) => matches!(
+                registry.resolve_definitive_connect_failure(target, host_nqn, host_id),
+                Ok(true)
+            ),
+            Err(_) => matches!(registry.has_intent(&target.nqn, host_nqn), Ok(false)),
+        };
+        if gone {
+            LateReturn::Gone
+        } else {
+            LateReturn::MayRemain
+        }
+    }
+
+    /// A late success for tests: a controller that is already gone and owns
+    /// the real intent.
+    #[cfg(test)]
+    fn late_for_test(
+        registry: &LiveConnectionRegistry,
+        intent_path: PathBuf,
+        target: &LiveConnectTarget,
+    ) -> io::Result<Self> {
+        let directory = intent_path
+            .parent()
+            .ok_or_else(|| invalid("intent without a directory"))?;
+        let mut controller = Self::deleted_for_test(registry, directory, target)?;
+        controller.intent_path = intent_path;
+        Ok(controller)
+    }
+
     fn create(
         target: LiveConnectTarget,
         host_nqn: String,
@@ -982,6 +1064,7 @@ impl LiveController {
                 #[cfg(test)]
                 test_binding_file: None,
                 keep_alive_tmo,
+                disks: Mutex::default(),
             }),
             instance,
             deletion: DeletionState::NotStarted,
@@ -1264,36 +1347,11 @@ impl LiveNamespaceResolver {
                 }
                 return Err(error);
             }
-            let ctrl = std::fs::canonicalize(self.pinned()).map_err(lost_if_vanished)?;
-            let mut candidates = Vec::new();
-            for OwnedDisk { name, sysfs: p, .. } in
-                owned_visible_disks(&self.block_root, &ctrl, &self.name)
-                    .map_err(lost_if_vanished)?
-            {
-                let Some(nsid) = scan_attribute(&p.join("nsid"))? else {
-                    continue;
-                };
-                let nsid = nsid
-                    .parse::<u32>()
-                    .map_err(|_| invalid("invalid namespace id"))?;
-                if nsid != expected_nsid {
-                    continue;
-                }
-                let Some(actual_uuid) = scan_attribute(&p.join("uuid"))? else {
-                    continue;
-                };
-                let Some(wwid) = scan_attribute(&p.join("wwid"))? else {
-                    continue;
-                };
-                let uuid = uuid_string(expected_uuid);
-                if actual_uuid != uuid || wwid != format!("uuid.{uuid}") {
-                    return Err(invalid("namespace UUID mismatch"));
-                }
-                let Some(dev) = scan_attribute(&p.join("dev"))? else {
-                    continue;
-                };
-                candidates.push((Path::new("/dev").join(name), dev));
+            if let Some(known) = self.indexed_disk(expected_nsid, expected_uuid)? {
+                return Ok(known);
             }
+            let ctrl = std::fs::canonicalize(self.pinned()).map_err(lost_if_vanished)?;
+            let mut candidates = self.scan_disks(&ctrl, expected_nsid, expected_uuid)?;
             if candidates.len() > 1 {
                 return Err(invalid("ambiguous namespace"));
             }
@@ -1323,6 +1381,85 @@ impl LiveNamespaceResolver {
             }
         }
     }
+    /// The indexed disk of `nsid`, if its attributes still name the expected
+    /// namespace. A stale entry is dropped and the caller scans.
+    fn indexed_disk(&self, nsid: u32, uuid: [u8; 16]) -> io::Result<Option<(PathBuf, String)>> {
+        let known = self.disk_index()?.by_nsid.get(&nsid).cloned();
+        let Some((name, p)) = known else {
+            return Ok(None);
+        };
+        let uuid = uuid_string(uuid);
+        let current = scan_attribute(&p.join("nsid"))?.is_some_and(|id| id.parse() == Ok(nsid))
+            && scan_attribute(&p.join("uuid"))?.is_some_and(|actual| actual == uuid)
+            && scan_attribute(&p.join("wwid"))?.is_some_and(|wwid| wwid == format!("uuid.{uuid}"));
+        let dev = if current {
+            scan_attribute(&p.join("dev"))?
+        } else {
+            None
+        };
+        if dev.is_none() {
+            self.disk_index()?.by_nsid.remove(&nsid);
+        }
+        Ok(dev.map(|dev| (Path::new("/dev").join(name), dev)))
+    }
+
+    /// Scan for this controller's disks, index all of them, and return the ones
+    /// that are the expected namespace.
+    fn scan_disks(
+        &self,
+        ctrl: &Path,
+        expected_nsid: u32,
+        expected_uuid: [u8; 16],
+    ) -> io::Result<Vec<(PathBuf, String)>> {
+        let prefix = self.disk_index()?.prefix.clone();
+        let disks = owned_visible_disks(&self.block_root, ctrl, &self.name, |name| {
+            prefix
+                .as_ref()
+                .is_none_or(|prefix| name.starts_with(prefix))
+        })
+        .map_err(lost_if_vanished)?;
+        let mut candidates = Vec::new();
+        for OwnedDisk { name, sysfs: p, .. } in disks {
+            let Some(nsid) = scan_attribute(&p.join("nsid"))? else {
+                continue;
+            };
+            let nsid = nsid
+                .parse::<u32>()
+                .map_err(|_| invalid("invalid namespace id"))?;
+            {
+                let mut index = self.disk_index()?;
+                if index.prefix.is_none() {
+                    index.prefix = name.rfind('n').map(|end| name[..=end].to_owned());
+                }
+                index.by_nsid.insert(nsid, (name.clone(), p.clone()));
+            }
+            if nsid != expected_nsid {
+                continue;
+            }
+            let Some(actual_uuid) = scan_attribute(&p.join("uuid"))? else {
+                continue;
+            };
+            let Some(wwid) = scan_attribute(&p.join("wwid"))? else {
+                continue;
+            };
+            let uuid = uuid_string(expected_uuid);
+            if actual_uuid != uuid || wwid != format!("uuid.{uuid}") {
+                return Err(invalid("namespace UUID mismatch"));
+            }
+            let Some(dev) = scan_attribute(&p.join("dev"))? else {
+                continue;
+            };
+            candidates.push((Path::new("/dev").join(name), dev));
+        }
+        Ok(candidates)
+    }
+
+    fn disk_index(&self) -> io::Result<MutexGuard<'_, DiskIndex>> {
+        self.disks
+            .lock()
+            .map_err(|_| invalid("namespace disk index poisoned"))
+    }
+
     /// Locks every visible namespace disk of this controller for teardown. A
     /// controller already gone has no paths left whose removal a scan could race.
     fn lock_owned_disks(&self, deadline: Instant) -> io::Result<Vec<File>> {
@@ -1381,15 +1518,6 @@ impl LiveController {
             .queue
             .set(observed)
             .map_err(|_| invalid("controller queue geometry recorded twice"))
-    }
-    /// Set and read back namespace write protection on the owned controller.
-    /// This is a point-in-time guard under the trusted-initiator assumption.
-    pub fn set_read_only(&mut self, nsid: u32, deadline: Instant) -> io::Result<()> {
-        if nsid != self.resolver.target.nsid {
-            return Err(invalid("namespace id mismatch"));
-        }
-        let uuid = self.resolver.target.uuid;
-        self.set_read_only_admin(nsid, uuid, deadline)
     }
     /// Write-protect another namespace of the same subsystem. The namespace is
     /// identified through this controller's admin queue, never through the
@@ -1515,7 +1643,12 @@ impl LiveController {
             }
         };
         let mut nsids = std::collections::BTreeSet::new();
-        for disk in owned_visible_disks(&self.resolver.block_root, &ctrl, &self.resolver.name)? {
+        for disk in owned_visible_disks(
+            &self.resolver.block_root,
+            &ctrl,
+            &self.resolver.name,
+            |_| true,
+        )? {
             if let Some(nsid) = scan_attribute(&disk.sysfs.join("nsid"))?
                 && let Ok(nsid) = nsid.parse::<u32>()
             {
@@ -1610,8 +1743,12 @@ impl LiveController {
                     return Err(with_context("resolve owned controller", &pinned, error));
                 }
             };
-            for disk in owned_visible_disks(&self.resolver.block_root, &ctrl, &self.resolver.name)?
-            {
+            for disk in owned_visible_disks(
+                &self.resolver.block_root,
+                &ctrl,
+                &self.resolver.name,
+                |_| true,
+            )? {
                 if scan_attribute(&disk.sysfs.join("nsid"))?.as_deref() == Some(nsid.as_str()) {
                     return Ok(());
                 }
@@ -1701,6 +1838,7 @@ impl LiveController {
                 #[cfg(test)]
                 test_binding_file: None,
                 keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+                disks: Mutex::default(),
             }),
             instance: 0,
             deletion: DeletionState::Gone,
@@ -1768,6 +1906,7 @@ impl LiveController {
             #[cfg(test)]
             test_binding_file: None,
             keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
+            disks: Mutex::default(),
         });
         Ok(controller)
     }

@@ -18,8 +18,8 @@
 
 use super::leased_tests::Fixture;
 use super::leased_wait_tests::WakeFd;
-
 use crate::distributed::tcp::LeasedSubmit;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::time::{Duration, Instant};
 
@@ -76,7 +76,7 @@ fn leased_wait_no_wake_reaction() {
     let fixture = Fixture::new(4 * 1024 * 1024);
     let wake = WakeFd::new();
     let mut client = fixture.writer();
-    client.leased_test_hold_completions(&[]);
+    client.leased_test_open_queue();
     client.set_worker_wake(wake.registration());
     client.leased_test_skip_wait_spin(true);
     let timeline = WriteTimeline::default();
@@ -107,7 +107,7 @@ fn leased_wait_no_wake_reaction() {
             .io
             .wait(Duration::ZERO)
             .expect("a zero-timeout enter is not an error");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PROGRESS_CAP;
         while !client
             .live_writer
             .as_mut()
@@ -184,7 +184,7 @@ fn leased_wait_no_wake_reaction() {
             .expect("the live completion is delivered");
         // A wake can belong to an earlier frame's completion, which progress
         // already harvested; keep waiting for this frame's reply within a bound.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PROGRESS_CAP;
         while released.is_empty() {
             assert!(
                 Instant::now() < deadline,

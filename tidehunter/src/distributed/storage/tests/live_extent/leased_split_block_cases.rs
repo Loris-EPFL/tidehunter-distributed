@@ -1,4 +1,5 @@
 use super::*;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 
 #[test]
 fn leased_split_block_reads_keep_a_high_water_buffer_and_exact_receipts() {
@@ -6,7 +7,7 @@ fn leased_split_block_reads_keep_a_high_water_buffer_and_exact_receipts() {
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let mut end = extent.start;
     let mut high_water = 0;
-    let mut digest = [0; 32];
+    let mut digest = 0;
     let mut receipts = Vec::new();
     for (sequence, size) in [5000, 64, 14000, 64, 5000].into_iter().enumerate() {
         let (group, frame) = encoded(&config, vec![sized_batch(&config, sequence as u64, size)]);
@@ -14,7 +15,7 @@ fn leased_split_block_reads_keep_a_high_water_buffer_and_exact_receipts() {
         write(&extent, end, &frame);
         end += frame.len() as u64;
         high_water = high_water.max(frame.len());
-        digest = extend_live_receipt_digest(digest, receipt);
+        digest = chain(digest, &group, &[receipt]);
         receipts.push(receipt);
         let adopted = log
             .adopt_live_extent(authority(&config), extent.token, end, false)
@@ -344,7 +345,7 @@ fn owner_read_of_preleased_extent_frame_while_old_extent_closes() {
         let close = std::thread::spawn(move || {
             closer.adopt_live_extent(auth, first.token, first.start + 4096, true)
         });
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
         assert!(log.state.lock().open_live_extent.as_ref().unwrap().closing);
 
         let plan = log.plan_record_read(&reference).unwrap();
@@ -397,7 +398,7 @@ fn position_crash_cuts_with_interleaved_adoption_recover() {
         let (entered, release) = log.pause_live(LivePausePoint::PositionBeforeData);
         let proof_log = log.clone();
         let proof = std::thread::spawn(move || proof_log.persist_wal_through(4096));
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
         // Adoption moves beyond the captured cut while the proof has no lock.
         let adopted = log.self_adopt_live_extent();
         log.fail_wal_root.store(phase, Ordering::Release);
@@ -491,7 +492,6 @@ fn position_root_does_not_authorize_an_above_cut_read() {
         .record_reference(receipt.address(), 0)
         .unwrap();
     let record_read = log.read_record(&reference);
-    let profiled_read = log.read_record_profiled(&reference);
     let batch_read = log.read_batch(receipt);
     let lease_read = log.resolve_live_batch(receipt);
 
@@ -502,7 +502,6 @@ fn position_root_does_not_authorize_an_above_cut_read() {
     );
     assert_eq!(lease_read.unwrap().len, receipt.address().len);
     assert_eq!(record_read.unwrap(), batch(&config, 1).mutations()[0]);
-    assert_eq!(profiled_read.unwrap().0, batch(&config, 1).mutations()[0]);
 
     assert_eq!(
         log.receipt_count(),
@@ -530,7 +529,7 @@ fn leased_prelease_completes_and_opportunistic_scan_waits_during_validation() {
     let auth = authority(&config);
     let token = extent.token;
     let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, through, false));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     // Capacity one, one result per worker; dropping the receiver ends the send.
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let grant_log = log.clone();
@@ -538,7 +537,7 @@ fn leased_prelease_completes_and_opportunistic_scan_waits_during_validation() {
         tx.send(grant_log.prelease_live_extent(auth, token))
             .unwrap();
     });
-    let granted = rx.recv_timeout(Duration::from_secs(5));
+    let granted = rx.recv_timeout(PROGRESS_CAP);
     if granted.is_err() {
         resume.send(()).unwrap();
         grant.join().unwrap();
@@ -554,14 +553,14 @@ fn leased_prelease_completes_and_opportunistic_scan_waits_during_validation() {
         let result = scanner.self_adopt_live_extent();
         tx.send((result, scanner.receipt_count())).unwrap();
     });
-    snapshot.recv_timeout(Duration::from_secs(5)).unwrap();
+    snapshot.recv_timeout(PROGRESS_CAP).unwrap();
     resume_snapshot.send(()).unwrap();
     assert!(matches!(
         rx.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Empty)
     ));
     resume.send(()).unwrap();
-    let (result, count) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (result, count) = rx.recv_timeout(PROGRESS_CAP).unwrap();
     result.unwrap();
     assert_eq!(count, 2);
     scan.join().unwrap();
@@ -634,12 +633,15 @@ fn leased_round_validation_publishes_only_the_prefix_before_corruption() {
             let mut end = 0;
             let mut corrupt_start = 0;
             let mut prefix = Vec::new();
+            let mut digest = 0;
             // Frame 7 fails after seven valid frames of the same round.
             for sequence in 0..12 {
                 let (group, mut frame) =
                     encoded(&config, vec![sized_batch(&config, sequence, 64 * 1024)]);
                 if sequence < 7 {
-                    prefix.extend(expected(&config, &group, end, frame.len()));
+                    let receipts = expected(&config, &group, end, frame.len());
+                    digest = chain(digest, &group, &receipts);
+                    prefix.extend(receipts);
                 }
                 if sequence == 7 {
                     corrupt_start = end;
@@ -690,10 +692,6 @@ fn leased_round_validation_publishes_only_the_prefix_before_corruption() {
                 corrupt_start
             );
             assert_eq!(log.receipt_page(0, 16).unwrap(), prefix);
-            let digest = prefix
-                .iter()
-                .copied()
-                .fold([0; 32], extend_live_receipt_digest);
             assert_eq!(
                 log.state
                     .lock()
@@ -731,7 +729,7 @@ fn leased_concurrent_declared_adopters_share_one_round_and_publish_once() {
     let token = extent.token;
     let first_log = log.clone();
     let first = std::thread::spawn(move || first_log.adopt_live_extent(auth, token, end, false));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     assert_eq!(active.load(Ordering::Relaxed), 1);
     assert!(gate.try_lock().is_none());
     let barrier = Arc::new(std::sync::Barrier::new(2));
@@ -768,7 +766,7 @@ fn leased_close_during_validation_discards_the_stale_round() {
     let token = extent.token;
     let auth = authority(&config);
     let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, 8192, false));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     let (closing, close_resume) = log.pause_live(LivePausePoint::CloseSuffix);
     let closer = log.clone();
     let close = std::thread::spawn(move || {
@@ -778,7 +776,7 @@ fn leased_close_during_validation_discards_the_stale_round() {
             &mut crate::distributed::tcp::AdoptProfile::default(),
         )
     });
-    closing.recv_timeout(Duration::from_secs(5)).unwrap();
+    closing.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(matches!(
         log.lease_live_extent(auth),
         Err(StorageError::Invalid(_))
@@ -816,11 +814,11 @@ fn leased_seal_during_validation_discards_the_stale_round() {
     let token = extent.token;
     let auth = authority(&config);
     let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, 8192, false));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     let (sealing, resume_seal) = log.pause_live(LivePausePoint::ScanSnapshot);
     let sealer = log.clone();
     let seal = std::thread::spawn(move || sealer.seal_live_epoch(auth, || Ok(())));
-    sealing.recv_timeout(Duration::from_secs(5)).unwrap();
+    sealing.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(log.state.lock().is_sealing());
     resume.send(()).unwrap();
     assert!(matches!(
@@ -856,7 +854,7 @@ fn leased_crash_after_validation_before_publication_recovers_acknowledged_bytes(
     let token = extent.token;
     let auth = authority(&config);
     let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, end, false));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     assert_eq!(log.receipt_count(), 0);
     let image = temp.path().join("crash-image");
     fs::create_dir(&image).unwrap();

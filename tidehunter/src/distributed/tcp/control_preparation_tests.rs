@@ -5,7 +5,7 @@ fn preparation_triggers_coalesce_when_the_worker_is_busy() {
     use crate::distributed::storage::LivePausePoint;
     use crate::distributed::tcp::leased_tests::Fixture;
     let fixture = Fixture::new(16 * 1024);
-    let _client = fixture.writer_without_ahead();
+    let _client = fixture.writer();
     let log = fixture.node.log_for_test(1);
     // Fencing the epoch starts the first-file preparation in the background.
     // Let it publish before leasing: reserving the first fragment then makes
@@ -28,7 +28,9 @@ fn preparation_triggers_coalesce_when_the_worker_is_busy() {
     let (entered, release) = log.pause_live(LivePausePoint::PrepareBeforePublish);
     let shared = &fixture.node.control.shared;
     shared.trigger_file_preparation(&log);
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered
+        .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
+        .unwrap();
     for _ in 0..128 {
         shared.trigger_file_preparation(&log);
     }

@@ -42,6 +42,8 @@ pub(super) struct Intent {
 pub(super) struct WorkerPause {
     entered: std::sync::mpsc::SyncSender<()>,
     release: std::sync::mpsc::Receiver<()>,
+    /// The released worker reports a controller instead of a timeout.
+    succeeds: bool,
 }
 
 /// A pre-existing intent kept by `enforce_adopt_budget` with the resources
@@ -761,19 +763,46 @@ impl LiveConnectionRegistry {
         std::sync::mpsc::Receiver<()>,
         std::sync::mpsc::SyncSender<()>,
     ) {
+        self.push_worker_pause(false)
+    }
+
+    /// As [`Self::block_next_connect_worker`], but the released worker reports
+    /// a controller, as a connect that succeeded late does.
+    #[cfg(test)]
+    pub(crate) fn block_next_connect_worker_that_succeeds(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        self.push_worker_pause(true)
+    }
+
+    #[cfg(test)]
+    fn push_worker_pause(
+        &self,
+        succeeds: bool,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
         let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
         let (release_tx, release) = std::sync::mpsc::sync_channel(1);
         self.inner
             .worker_pauses
             .lock()
             .expect("worker pause lock")
-            .push_back(WorkerPause { entered, release });
+            .push_back(WorkerPause {
+                entered,
+                release,
+                succeeds,
+            });
         (entered_rx, release_tx)
     }
 
     /// Test only: hold a connect worker if a pause is armed.
     #[cfg(test)]
-    pub(super) fn pause_worker(&self) -> io::Result<()> {
+    pub(super) fn pause_worker(&self) -> io::Result<bool> {
         let pause = self
             .inner
             .worker_pauses
@@ -781,11 +810,17 @@ impl LiveConnectionRegistry {
             .map_err(|_| invalid("worker pause poisoned"))?
             .pop_front();
         let Some(pause) = pause else {
-            return Ok(());
+            return Ok(false);
         };
         let _ = pause.entered.send(());
         let _ = pause.release.recv();
-        Err(worker_uncertain_error(io::ErrorKind::TimedOut))
+        if pause.succeeds {
+            return Ok(true);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "test: the released connect worker fails",
+        ))
     }
 
     /// Test only: replace the clock used by connect deadline checks.
@@ -950,6 +985,7 @@ impl LiveConnectionRegistry {
                 #[cfg(test)]
                 test_binding_file: None,
                 keep_alive_tmo: self.inner.keep_alive_tmo,
+                disks: Mutex::default(),
             }),
             instance: m.instance,
             deletion,

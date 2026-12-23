@@ -203,7 +203,6 @@ pub fn prepare_external_case(
         ack_spin_us: 0,
         owner_append_occupancy: RemoteDatabaseConfig::DEFAULT_OWNER_APPEND_OCCUPANCY,
         live_nvme,
-        pipelined_writes: true,
         leased_submit_redrain: true,
         target_inflight: None,
         max_wait_us: 0,
@@ -219,7 +218,6 @@ pub fn prepare_external_case(
         write_profile_limit: 0,
         coordinator_lease_ms: 5_000,
         resume_transient_writes: true,
-        durable_cut: Default::default(),
         frame_packing: Default::default(),
         index: Default::default(),
     };

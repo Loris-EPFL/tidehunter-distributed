@@ -1,8 +1,8 @@
 //! Bounded controller sharing. Connection setup and shutdown are blocking and
 //! must run outside the reactor. A cached lease needs no pool lock to open I/O.
 use super::live_connect::{
-    ControllerAdoption, DELETE_MAX_DEADLINE_SECS, LiveConnectTarget, LiveConnectionRegistry,
-    LiveController, LiveNamespaceResolver,
+    ControllerAdoption, DELETE_MAX_DEADLINE_SECS, LateConnect, LateReturn, LiveConnectTarget,
+    LiveConnectionRegistry, LiveController, LiveNamespaceResolver,
 };
 use super::live_metrics::LiveControllerEvidence;
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess, LiveNamespaceBinding};
@@ -11,6 +11,7 @@ use super::{LiveQueueGeometry, NvmeofTransport};
 use crate::distributed::tcp::checkpoint::RetirementResult;
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -121,10 +122,6 @@ fn resource_bound_error(
     )
 }
 
-/// Bound the parallel controller teardown so a wide pool cannot spawn one
-/// thread per controller.
-const SHUTDOWN_WORKERS: usize = 8;
-
 #[derive(Clone)]
 struct Identity {
     target: LiveConnectTarget,
@@ -162,8 +159,8 @@ pub struct LiveControllerLease {
     pin: Arc<()>,
     instance: u32,
     resolver: Arc<LiveNamespaceResolver>,
-    // Cold-path lock only: first file open is serialized and bounded by the
-    // connect deadline. In-flight reads hold an Arc and never take this lock.
+    // Cold-path lock only, never held while a member is resolved or opened.
+    // In-flight reads hold an Arc and never take this lock.
     namespaces: Mutex<LeaseNamespaces>,
     #[cfg(any(test, feature = "test-utils"))]
     local_fixture: bool,
@@ -226,24 +223,17 @@ impl LiveControllerLease {
         );
     }
 
-    pub fn open_namespace(&self) -> io::Result<LiveNamespace> {
-        #[cfg(any(test, feature = "test-utils"))]
-        if self.local_fixture {
-            let mut namespace = LiveNamespace::open_local_file(
-                &self.binding.namespace_path,
-                self.binding.bytes,
-                self.binding.block_size,
-                self.binding.access,
-            )?;
-            namespace.controller_lease = Some(self.pin.clone());
-            return Ok(namespace);
+    /// Forget a cached member handle after a read on it failed: the next
+    /// [`Self::namespace`] opens the device again.
+    pub(crate) fn forget_namespace(&self, failed: &Arc<LiveNamespace>) {
+        if let Ok(mut namespaces) = self.namespaces.lock() {
+            namespaces.retain(|_, (cached, _)| !Arc::ptr_eq(cached, failed));
         }
-        let mut namespace = LiveNamespace::open(&self.binding)?;
-        namespace.controller_lease = Some(self.pin.clone());
-        Ok(namespace)
     }
+
     /// Opens one member of a shared subsystem. Returns the handle and the
-    /// binding of that member, which route evidence must name.
+    /// binding of that member, which route evidence must name. The map is not
+    /// locked while the kernel shows the member, so a slow one delays no other.
     pub fn namespace(
         &self,
         nsid: u32,
@@ -251,12 +241,8 @@ impl LiveControllerLease {
         access: LiveNamespaceAccess,
         deadline: Instant,
     ) -> io::Result<(Arc<LiveNamespace>, LiveNamespaceBinding)> {
-        let mut namespaces = self
-            .namespaces
-            .lock()
-            .map_err(|_| invalid("namespace map poisoned"))?;
         let key = (nsid, access == LiveNamespaceAccess::ReadWrite);
-        if let Some((namespace, binding)) = namespaces.get(&key) {
+        if let Some((namespace, binding)) = self.open_namespaces()?.get(&key) {
             return Ok((namespace.clone(), binding.clone()));
         }
         // The ordinary-file fixture has no kernel controller to resolve a
@@ -294,17 +280,33 @@ impl LiveControllerLease {
                 access,
                 ..self.binding.clone()
             };
-            namespaces.insert(key, (namespace.clone(), binding.clone()));
-            return Ok((namespace, binding));
+            return self.keep_namespace(key, namespace, binding);
         }
         let binding = self
             .resolver
             .resolve_namespace(nsid, uuid, access, deadline)?;
         let mut namespace = LiveNamespace::open(&binding)?;
         namespace.controller_lease = Some(self.pin.clone());
-        let namespace = Arc::new(namespace);
-        namespaces.insert(key, (namespace.clone(), binding.clone()));
-        Ok((namespace, binding))
+        self.keep_namespace(key, Arc::new(namespace), binding)
+    }
+
+    /// Keep the first handle opened for `key`: a concurrent opener's duplicate
+    /// is dropped.
+    fn keep_namespace(
+        &self,
+        key: (u32, bool),
+        namespace: Arc<LiveNamespace>,
+        binding: LiveNamespaceBinding,
+    ) -> io::Result<(Arc<LiveNamespace>, LiveNamespaceBinding)> {
+        let mut namespaces = self.open_namespaces()?;
+        let (namespace, binding) = namespaces.entry(key).or_insert((namespace, binding));
+        Ok((namespace.clone(), binding.clone()))
+    }
+
+    fn open_namespaces(&self) -> io::Result<MutexGuard<'_, LeaseNamespaces>> {
+        self.namespaces
+            .lock()
+            .map_err(|_| invalid("namespace map poisoned"))
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -374,9 +376,9 @@ fn cache_local_member(
         );
     Ok(())
 }
-/// Why a connect outcome remains quarantined. Only a completed connect can be
-/// cleared by a fresh recovery acquisition; an outcome whose worker may still
-/// run, or whose durable intent could not be read, stays sealed.
+/// Why a connect outcome remains quarantined. The next connect clears a
+/// completed one, and one whose durable intent can be read again; an outcome
+/// whose worker may still run stays sealed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QuarantineCause {
     /// The connect finished with an error and left its durable intent.
@@ -398,6 +400,8 @@ enum Entry {
     /// accounting until the entry is reconciled.
     Quarantined {
         cause: QuarantineCause,
+        /// Where a `WorkerUncertain` connect reports its return.
+        late: Option<LateConnect>,
         identity: Identity,
     },
     /// An idle controller whose deletion runs outside the pool lock. The entry
@@ -415,6 +419,26 @@ enum Entry {
         last_used: u64,
     },
 }
+/// End the block of each connect that returned after its caller gave up: with
+/// nothing left the entry goes, otherwise its intent is that of a completed
+/// failed connect.
+fn settle_returned(state: &mut State) {
+    state.entries.retain(|_, entry| {
+        let Entry::Quarantined { cause, late, .. } = entry else {
+            return true;
+        };
+        match late.as_deref().and_then(OnceLock::get) {
+            None => true,
+            Some(LateReturn::Gone) => false,
+            Some(LateReturn::MayRemain) => {
+                *cause = QuarantineCause::Completed;
+                *late = None;
+                true
+            }
+        }
+    });
+}
+
 struct State {
     entries: HashMap<PoolKey, Entry>,
     clock: u64,
@@ -428,7 +452,9 @@ struct State {
 }
 pub struct LiveControllerPool {
     registry: LiveConnectionRegistry,
-    capacity: usize,
+    /// Controller entries the pool keeps before it evicts idle ones. Raised at
+    /// open when the database needs more grants than configured.
+    capacity: AtomicUsize,
     max_pending: usize,
     /// Explicit MR/QP budget override; `None` resolves lazily on the first
     /// RDMA acquire and never probes for TCP targets.
@@ -568,6 +594,11 @@ impl LiveControllerPool {
         Self::with_resource_budget(registry, max_controllers, max_pending, None)
     }
 
+    pub(crate) fn raise_capacity(&self, controllers: usize) {
+        // Relaxed: raised during open, before the threads that read it start.
+        self.capacity.fetch_max(controllers, Ordering::Relaxed);
+    }
+
     pub(crate) fn with_resource_budget(
         registry: LiveConnectionRegistry,
         max_controllers: usize,
@@ -580,7 +611,7 @@ impl LiveControllerPool {
         registry.enforce_adopt_budget(resource_budget, max_controllers)?;
         Ok(Self {
             registry,
-            capacity: max_controllers,
+            capacity: AtomicUsize::new(max_controllers),
             max_pending,
             resource_budget,
             rdma_budget: OnceLock::new(),
@@ -971,7 +1002,8 @@ impl LiveControllerPool {
 
     /// Must run on a bounded setup worker, never the reactor. Existing in-flight
     /// requests for this exact target wait for the one shared connection.
-    pub fn get_or_connect(
+    #[cfg(test)]
+    pub(crate) fn get_or_connect(
         &self,
         target: &LiveConnectTarget,
         host_nqn: &str,
@@ -1101,7 +1133,9 @@ impl LiveControllerPool {
         if *checked == Some(budget) {
             return Ok(());
         }
-        self.registry.enforce_adopt_budget(budget, self.capacity)?;
+        // Relaxed: see `raise_capacity`.
+        self.registry
+            .enforce_adopt_budget(budget, self.capacity.load(Ordering::Relaxed))?;
         *checked = Some(budget);
         Ok(())
     }
@@ -1150,7 +1184,21 @@ impl LiveControllerPool {
             if Instant::now() >= deadline {
                 return Err(timeout());
             }
+            settle_returned(&mut state);
             match state.entries.get(&key) {
+                Some(Entry::Ready {
+                    lease,
+                    usable: false,
+                    ..
+                }) if idle(lease) => {
+                    // A delete failed and kept the controller: try it again.
+                    let controller = Self::begin_close(&mut state, &key)?;
+                    let (next, result) =
+                        self.finish_close(state, &key, controller, |c| c.disconnect(deadline))?;
+                    state = next;
+                    result?;
+                    continue;
+                }
                 Some(Entry::Ready {
                     identity: current,
                     lease,
@@ -1202,12 +1250,14 @@ impl LiveControllerPool {
                     }
                 }
                 Some(Entry::Quarantined { cause, .. }) => {
-                    // A fresh recovery connect may clear only a completed
-                    // outcome. A worker that may still run, or an unreadable
-                    // registry, can hold a controller whose intent must stay
-                    // sealed until a process restart reconciles it.
-                    if matches!(adoption, ControllerAdoption::Adopt { .. })
-                        || *cause != QuarantineCause::Completed
+                    // The next connect clears a completed outcome: it adopts
+                    // the controller its intent names, or retires it. A worker
+                    // that still runs can create a controller: its intent
+                    // stays sealed until it returns. A registry that could not
+                    // be read is read again.
+                    if *cause == QuarantineCause::WorkerUncertain
+                        || (*cause == QuarantineCause::RegistryUnknown
+                            && self.registry.has_intent(&target.nqn, host_nqn).is_err())
                     {
                         return Err(invalid("connection outcome remains quarantined"));
                     }
@@ -1270,7 +1320,8 @@ impl LiveControllerPool {
                         result?;
                         continue;
                     }
-                    if state.entries.len() >= self.capacity {
+                    // Relaxed: see `raise_capacity`.
+                    if state.entries.len() >= self.capacity.load(Ordering::Relaxed) {
                         let idle = state
                             .entries
                             .iter()
@@ -1348,7 +1399,8 @@ impl LiveControllerPool {
                 // Every failure after intent publication can leave a controller
                 // or a late worker, not just timeouts. An unreadable registry
                 // is also unknown; release capacity only on confirmed absence.
-                let cause = if super::live_connect::connect_worker_uncertain(&error) {
+                let late = super::live_connect::connect_worker_uncertain(&error);
+                let cause = if late.is_some() {
                     // A late worker can still create a controller even when
                     // the intent currently reads absent.
                     QuarantineCause::WorkerUncertain
@@ -1370,9 +1422,14 @@ impl LiveControllerPool {
                         Err(_) => QuarantineCause::RegistryUnknown,
                     }
                 };
-                state
-                    .entries
-                    .insert(key, Entry::Quarantined { cause, identity });
+                state.entries.insert(
+                    key,
+                    Entry::Quarantined {
+                        cause,
+                        late,
+                        identity,
+                    },
+                );
                 self.notify_changed();
                 Err(error)
             }
@@ -1493,6 +1550,7 @@ impl LiveControllerPool {
             identity.target.nqn.clone(),
             Entry::Quarantined {
                 cause: QuarantineCause::Completed,
+                late: None,
                 identity,
             },
         );
@@ -1595,11 +1653,8 @@ impl LiveControllerPool {
         )
     }
 
-    fn shutdown_worker_count(items: usize) -> usize {
-        items.min(SHUTDOWN_WORKERS)
-    }
-
-    fn validate_shutdown(state: &State) -> io::Result<()> {
+    fn validate_shutdown(state: &mut State) -> io::Result<()> {
+        settle_returned(state);
         for entry in state.entries.values() {
             match entry {
                 Entry::Pending(_) | Entry::Quarantined { .. } | Entry::Closing { .. } => {
@@ -1631,7 +1686,7 @@ impl LiveControllerPool {
             let validation_error = if only_idle {
                 None
             } else {
-                Self::validate_shutdown(&state).err()
+                Self::validate_shutdown(&mut state).err()
             };
             if validation_error.is_none() {
                 state.closing = true;
@@ -1699,7 +1754,9 @@ impl LiveControllerPool {
             self.changed.notify_all();
             return Err(error);
         }
-        let worker_count = Self::shutdown_worker_count(items.len());
+        // One thread per controller: a delete blocks in the kernel for every
+        // namespace of its controller, and the pool capacity bounds the count.
+        let worker_count = items.len();
         let results_capacity = items.len();
         let queue = Mutex::new(VecDeque::from(items));
         let results = Mutex::new(Vec::with_capacity(results_capacity));

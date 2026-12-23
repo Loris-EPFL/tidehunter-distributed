@@ -188,8 +188,6 @@ struct ExternalLiveNvmeof {
     archive_queue_size: Option<u32>,
     #[serde(default)]
     archive_read_io_cap: Option<u32>,
-    #[serde(default = "default_resident_first")]
-    lease_ahead: bool,
     #[serde(default)]
     polled_writes: bool,
     #[serde(
@@ -266,15 +264,11 @@ struct ExternalPreparationInput {
     cpu_dma_latency: bool,
 }
 
-fn default_resident_first() -> bool {
-    true
-}
-
 /// Engine direct-read constants: one private ring per pending read, one
 /// owner-wide grant table and one owner-wide pin table.
 const LIVE_READ_GRANT_METADATA_BYTES: usize = 8192 + 256;
 const LIVE_READ_PIN_METADATA_BYTES: usize = 128;
-const OWNER_LIVE_PIN_CAPACITY: usize = 1024 - 64;
+const OWNER_LIVE_PIN_CAPACITY: usize = 16 * 1024 - 64;
 const DEFAULT_PENDING_READS: usize = 256;
 const READ_RING_RETAIN_BYTES: usize = 64 * 1024;
 const READ_PENDING_BYTES: usize = 64 * 1024 * 1024;
@@ -544,7 +538,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     }).collect();
     let (host_id, host_nqn) = &live_identities[0];
     let live_client = tidehunter::distributed::tcp::LiveClientConfig {
-        lease_ahead: live.lease_ahead,
         polled_writes: live.polled_writes,
         host_nqn: host_nqn.clone(),
         host_id: *host_id,
@@ -647,7 +640,7 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
 }
 // Checkpoint phase sums are charged on completion, including work begun before
 // the measurement boundary. They are not per-request latency or network clocks.
-const COORDINATOR_INTERVAL_COUNTERS: [&str; 18] = [
+const COORDINATOR_INTERVAL_COUNTERS: [&str; 17] = [
     "write_storage_wait_ns",
     "write_publication_ns",
     "write_dispatch_ns",
@@ -665,7 +658,6 @@ const COORDINATOR_INTERVAL_COUNTERS: [&str; 18] = [
     "write_append_requests",
     "write_concurrent_admitted",
     "write_out_of_prefix_published_batches",
-    "write_dependency_wait_batches",
 ];
 
 fn coordinator_counter_snapshot(db: &sui::Db) -> BTreeMap<&'static str, u64> {
@@ -992,7 +984,6 @@ async fn open_with_shape_and_index(
                 options.max_batches_per_partition,
                 options.batch_limits,
                 LocalFixtureTuning {
-                    durable_cut: options.durable_cut,
                     geometry: options.local_geometry,
                     index: options.index,
                 },
@@ -1144,7 +1135,6 @@ async fn open_with_shape_and_index(
             "max_pending_batches": remote_config.max_pending_batches,
             "max_pending_bytes": remote_config.max_pending_bytes,
             "owner_append_occupancy": remote_config.owner_append_occupancy,
-            "pipelined_writes": remote_config.pipelined_writes,
             "leased_submit_redrain": remote_config.leased_submit_redrain,
             "target_inflight": remote_config.target_inflight,
             "max_wait_us": remote_config.max_wait_us,
@@ -1186,7 +1176,6 @@ async fn open_with_shape_and_index(
     };
     effective_configuration["live_leased_write_window_bound"] =
         serde_json::json!(live.max_inflight_requests.min(occupancy));
-    effective_configuration["live_lease_ahead"] = serde_json::json!(live.lease_ahead);
     effective_configuration["live_polled_writes"] = serde_json::json!(live.polled_writes);
     let live_write_evidence = serde_json::json!({
         "acknowledgement_contract": tidehunter::distributed::tcp::LiveClientConfig::acknowledgement(),
@@ -1285,7 +1274,6 @@ async fn open_with_shape_and_index(
     });
     effective_configuration["durability_tier"] =
         serde_json::json!(options.durability_tier.as_str());
-    effective_configuration["durable_cut"] = serde_json::to_value(options.durable_cut)?;
     effective_configuration["durability"] = durability_receipt;
     effective_configuration["live_write"] = live_write_evidence.clone();
     effective_configuration["durability"]["live_write"] = live_write_evidence;
@@ -1311,7 +1299,6 @@ async fn open_with_shape_and_index(
 /// Coordinator and owner WAL tuning of the local ordinary-file fixture.
 #[cfg(all(feature = "test-utils", target_os = "linux"))]
 struct LocalFixtureTuning {
-    durable_cut: Option<tidehunter::distributed::durability::DurableCutConfig>,
     geometry: Option<LocalGeometry>,
     index: Option<FixtureIndexGeometry>,
 }
@@ -1343,11 +1330,7 @@ fn open_local_fixture(
         Some(_) => return Err("local leased fixture owner count changed on reopen".into()),
         None => fresh_owners(u32::try_from(owner_count)?)?,
     };
-    let LocalFixtureTuning {
-        durable_cut,
-        geometry,
-        index,
-    } = tuning;
+    let LocalFixtureTuning { geometry, index } = tuning;
     let geometry = geometry.unwrap_or(LocalGeometry {
         fragment_bytes: NATIVE_FRAGMENT_BYTES,
         wal_file_bytes: NATIVE_WAL_FILE_BYTES,
@@ -1356,7 +1339,6 @@ fn open_local_fixture(
         fragment_bytes: geometry.fragment_bytes,
         wal_file_bytes: geometry.wal_file_bytes,
         max_admitted_batches: max_batches,
-        durable_cut,
         index,
     }
     .spec(root, addresses);
@@ -1559,7 +1541,6 @@ impl KvBackend for TidehunterBackend {
                 "live_frontier_installs": stats.live_frontier_installs,
                 "live_frontier_bytes": stats.live_frontier_bytes,
                 "live_frontier_deferred": stats.live_frontier_deferred,
-                "read_persist_requests": stats.read_persist_requests,
                 "deferred_retirements": stats.deferred_retirements,
                 "live_frontier_file_syncs": stats.live_frontier_file_syncs,
                 "live_frontier_namespace_syncs": stats.live_frontier_namespace_syncs,

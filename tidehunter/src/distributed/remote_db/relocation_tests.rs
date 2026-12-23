@@ -20,7 +20,7 @@ use crate::distributed::tcp::{LiveClientConfig, ServeShutdown, TcpLimits, Transp
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use crate::{Decision, RelocationObservation, RelocationTestError};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const KIB: u64 = 1024;
 const FILE: u64 = 1024 * KIB;
@@ -183,11 +183,11 @@ impl Fixture {
             admission_timeout: None,
             max_admitted_batches: 8192,
             max_pending_batches: 64,
+            fixed_window: false,
             max_pending_bytes: 32 * 1024 * KIB as usize,
             inbox_spin_us: 0,
             ack_spin_us: 0,
             owner_append_occupancy: 16,
-            pipelined_writes: true,
             leased_submit_redrain: true,
             target_inflight: None,
             max_wait_us: 0,
@@ -204,7 +204,6 @@ impl Fixture {
             coordinator_lease_ms: 5_000,
             resume_transient_writes: true,
             live_nvme: LiveClientConfig {
-                lease_ahead: true,
                 polled_writes: false,
                 host_nqn: "nqn.2026-01.test:r1-relocation".into(),
                 host_id: [5; 16],
@@ -219,7 +218,6 @@ impl Fixture {
                 archive_queue_size: None,
                 archive_read_io_cap: None,
             },
-            durable_cut: Default::default(),
             frame_packing: Default::default(),
             // These fixtures exercise full-budget relocation against
             // native_config's 100%; the production default of 5% is pinned
@@ -406,6 +404,54 @@ fn visible(db: &Db, keyspace: KeySpace, writes: u64) -> Vec<(u64, u8)> {
         .flat_map(|sequence| (0..2).map(move |member| (sequence, member)))
         .filter(|&(sequence, member)| exists(db, keyspace, sequence, member))
         .collect()
+}
+
+/// A filter read that fails on a deadline or a refused request defers the
+/// pass. A short read stops the database, as in single-node.
+#[test]
+fn a_filter_read_error_defers_or_stops_the_pass_by_kind() {
+    let policy = Policy::new();
+    let fixture = Fixture::new(1, shape(&policy, &["a"]));
+    let db = fixture.open();
+    let a = db.ks("a");
+    for sequence in 0..8 {
+        write(&db, sequence, &[a]);
+    }
+    db.flush().unwrap();
+    let remote = db.remote_for_test();
+    let cancel = AtomicBool::new(false);
+    // The filter values come from a page read; when it fails, the pass reads
+    // each record alone and classifies that read's error.
+    remote
+        .value_reader()
+        .set_read_many_fault_for_test(Some(std::io::ErrorKind::TimedOut));
+    for kind in [
+        std::io::ErrorKind::TimedOut,
+        std::io::ErrorKind::NotConnected,
+        std::io::ErrorKind::Other,
+    ] {
+        remote.value_reader().set_read_fault_for_test(Some(kind));
+        remote.background_relocation_pass(&cancel);
+        remote
+            .ensure_healthy()
+            .unwrap_or_else(|error| panic!("{kind:?} only defers the pass: {error}"));
+    }
+    assert_eq!(
+        remote
+            .value_reader()
+            .service_for_test()
+            .relocation_deferrals_for_test(),
+        3,
+        "each deferred pass is counted once"
+    );
+    remote
+        .value_reader()
+        .set_read_fault_for_test(Some(std::io::ErrorKind::UnexpectedEof));
+    remote.background_relocation_pass(&cancel);
+    assert!(
+        remote.ensure_healthy().is_err(),
+        "a short filter read stops the database"
+    );
 }
 
 /// Callbacks follow the global logical order across owners, and the first

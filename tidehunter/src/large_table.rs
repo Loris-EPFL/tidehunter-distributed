@@ -172,6 +172,12 @@ pub struct LargeTableEntry<P: IndexPosition = WalPosition> {
     /// - `None`: No flush is pending
     /// - `Some(pos)`: Async flush is in progress, will update `last_processed` to `pos` when complete
     pending_last_processed: Option<<P as IndexPosition>::Cut>,
+    /// The highest version a relocation re-pointed or dropped here that no blob
+    /// holds yet. A re-point is in no WAL, so a store that relocation retires
+    /// files on must find none. Only a flush whose own cut admits it clears it:
+    /// a flush below it keeps the entry in memory only.
+    #[cfg(feature = "experimental-distributed")]
+    unflushed_repoint: Option<<P as IndexPosition>::Cut>,
     /// Cadence and memory fields that only a version-carrying position needs.
     /// Native uses a zero-sized extra and reads the cadence from the cut.
     extra: <P as IndexPosition>::Extra,
@@ -1039,8 +1045,10 @@ impl<P: IndexPosition> LargeTable<P> {
                         .remove(reduced_key.clone(), *position, transaction);
                 }
             }
-            context.pending_table_len.add(1);
         }
+        // One update of the shared gauge per group, under the row lock: every
+        // decrement of these entries takes that lock too.
+        context.pending_table_len.add(ops.len() as i64);
         self.ks_table(&context.ks_config).pending_dirty[mutex_idx].store(true, Ordering::Release);
     }
 
@@ -1179,9 +1187,6 @@ impl<P: IndexPosition> LargeTable<P> {
         }
         // drop row to avoid holding mutex during IO
         drop(row);
-        for reader in &index_readers {
-            loader.validate_index_reader(reader)?;
-        }
 
         Ok(self.lookup_disk_levels(context, index_readers, k))
     }
@@ -1354,9 +1359,6 @@ impl<P: IndexPosition> LargeTable<P> {
         }
         // drop row to avoid holding mutex during IO
         drop(row);
-        for reader in &index_readers {
-            loader.validate_index_reader(reader)?;
-        }
 
         Ok(self.lookup_disk_levels(context, index_readers, k))
     }
@@ -1490,6 +1492,7 @@ impl<P: IndexPosition> LargeTable<P> {
                 // Phase 3: re-acquire lock — write back promoted table only if the entry was
                 // not modified while we were outside the lock, then update metrics.
                 if !promoted.is_empty() {
+                    self.fp.fp_promote_flat_before_write_back();
                     let mut row = mutex.lock();
                     for (cell, arc, promoted_table) in promoted {
                         let Some(entry) = row.try_entry_mut(&cell) else {
@@ -1727,12 +1730,7 @@ impl<P: IndexPosition> LargeTable<P> {
             below_l0.len() <= 1 || entry.levels().is_sharded(),
             "levels below L0 must be one L1 blob or the shards"
         );
-        let view = CellAsOfView { top, below_l0 };
-        drop(row);
-        for reader in &view.below_l0 {
-            loader.validate_index_reader(reader)?;
-        }
-        Ok(Some(view))
+        Ok(Some(CellAsOfView { top, below_l0 }))
     }
 
     /// Flushes a cell for relocation and returns once the cell's levels
@@ -1795,7 +1793,7 @@ impl<P: IndexPosition> LargeTable<P> {
             context,
             cell_id,
             marker_taken: false,
-            _in_flight: in_flight,
+            _in_flight: Some(in_flight),
         };
         let flushed = handle_command(
             loader,
@@ -1827,8 +1825,9 @@ impl<P: IndexPosition> LargeTable<P> {
     /// (a relocation or compaction pass of a versioned engine); not for new
     /// writes, which must go through [`Self::insert`] / [`Self::remove`] so the
     /// cell's frontier is anchored. The cell is locked waiting out any async
-    /// flush, its pending table is promoted, and an unloaded L0 is loaded and
-    /// merged first, so `f` sees the full current index of the cell.
+    /// flush, its pending table is promoted, and the L0 blob of an unloaded
+    /// cell is merged first, so `f` sees the full current index of the cell. An
+    /// unchanged unloaded cell stays unloaded.
     ///
     /// The wait for an in-flight flush is load-bearing, not a convenience:
     /// [`IndexTable::unmerge_flushed`] matches flushed entries to live ones by
@@ -1845,20 +1844,10 @@ impl<P: IndexPosition> LargeTable<P> {
     /// an entry (an empty cell). The cell is never created.
     ///
     /// `f` also receives the entry's current [`IndexLevels`], read under the
-    /// same cell lock, so an update that must reach entries the in-memory table
-    /// does not hold can load the L1 blob or the shard blobs first. The
-    /// distributed hybrid uses this for relocation: a post-promote
-    /// `[INVALID, L1]` cell, or a sharded cell, holds no entry for such a key in
-    /// the in-memory table, so a compare-and-set over `f`'s table alone would
-    /// silently skip it. Native `flusher.rs` `handle_command` pre-loads those
-    /// rows for the same reason before `RelocationUpdates::apply`.
-    ///
-    /// `f` may load index blobs under the cell lock. That matches the native
-    /// relocation path, which loads them under the same row lock
-    /// (`sync_flush_for_relocation` -> `sync_flush` -> `handle_command`), and
-    /// [`Self::maybe_load`] already loads the L0 blob there. Loading before the
-    /// lock is not equivalent: a concurrent promote can replace the levels
-    /// between the load and the update.
+    /// same cell lock. Index blobs are read without the row lock, as a native
+    /// relocation flush reads them (see [`Self::sync_flush_for_relocation`]):
+    /// the cell is marked with a pending flush meanwhile, so its levels do not
+    /// change, a drop of the cell waits, and writes stay in the overlay.
     #[cfg(feature = "experimental-distributed")]
     #[cfg_attr(
         not(test),
@@ -1874,38 +1863,86 @@ impl<P: IndexPosition> LargeTable<P> {
         loader: &L,
         f: impl FnOnce(&mut IndexTable<P>, &IndexLevels) -> Result<(R, bool), L::Error>,
     ) -> Result<Option<R>, CellUpdateError<L::Error>> {
-        self.update_cell_index_with_cleanup(context, cell, loader, f, |_, _| {})
+        type NoRead<P, E> = fn(Option<&IndexTable<P>>, &IndexLevels) -> Result<(), E>;
+        self.update_cell_index_with_cleanup(
+            context,
+            cell,
+            loader,
+            |_, _| None::<NoRead<P, L::Error>>,
+            |index, levels, _| f(index, levels),
+            |_, _| {},
+        )
     }
 
-    /// [`Self::update_cell_index`] with a cleanup step that still runs under
-    /// the same row lock after the update, so a derived cache (the value LRU)
-    /// is invalidated without releasing and reacquiring the row.
+    /// [`Self::update_cell_index`] with reads of the levels below L0 and a
+    /// cleanup step.
+    ///
+    /// `below` sees the in-memory table under the row lock and returns the read
+    /// that `f` needs, if any. That read runs without the row lock and gets the
+    /// L0 blob of an unloaded cell; `f` gets its result. `cleanup` runs under
+    /// the same row lock as `f`, so a derived cache (the value LRU) is
+    /// invalidated without releasing and reacquiring the row.
     #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn update_cell_index_with_cleanup<L: Loader<Position = P>, R>(
+    pub(crate) fn update_cell_index_with_cleanup<L, B, D, R>(
         &self,
         context: &KsContext,
         cell: &CellId,
         loader: &L,
-        f: impl FnOnce(&mut IndexTable<P>, &IndexLevels) -> Result<(R, bool), L::Error>,
+        below: impl FnOnce(&IndexTable<P>, &IndexLevels) -> Option<B>,
+        f: impl FnOnce(&mut IndexTable<P>, &IndexLevels, Option<D>) -> Result<(R, bool), L::Error>,
         cleanup: impl FnOnce(&mut LargeTableEntry<P>, &R),
-    ) -> Result<Option<R>, CellUpdateError<L::Error>> {
+    ) -> Result<Option<R>, CellUpdateError<L::Error>>
+    where
+        L: Loader<Position = P>,
+        B: FnOnce(Option<&IndexTable<P>>, &IndexLevels) -> Result<D, L::Error>,
+    {
         let mut row = self
             .lock_cell_waiting_for_flush_checked(context, cell)
             .map_err(CellUpdateError::Background)?;
         let Some(entry) = row.try_entry_mut(cell) else {
             return Ok(None);
         };
+        // Read before `promote_pending`, as a flush does (see
+        // `unload_if_ks_enabled`).
+        let last_processed = loader.last_processed();
         entry.promote_pending(loader);
         if entry.state.is_empty() {
             return Ok(None);
         }
+        let below = below(&entry.data, &entry.levels);
+        let l0 = entry.as_unloaded_state().and_then(|_| entry.levels.l0());
+        let (mut row, l0, read) = if below.is_none() && l0.is_none() {
+            (row, None, None)
+        } else {
+            entry.pending_last_processed = Some(last_processed);
+            let levels = entry.levels.clone();
+            drop(row);
+            let mark = PendingRelocationFlush {
+                table: self,
+                context,
+                cell_id: cell,
+                marker_taken: false,
+                _in_flight: None,
+            };
+            let l0 = l0
+                .map(|position| loader.load(&context.ks_config, position))
+                .transpose()
+                .map_err(CellUpdateError::Loader)?;
+            let read = below
+                .map(|read| read(l0.as_ref(), &levels))
+                .transpose()
+                .map_err(CellUpdateError::Loader)?;
+            (mark.unmark(), l0, read)
+        };
+        let Some(entry) = row.try_entry_mut(cell) else {
+            return Ok(None);
+        };
+        entry.promote_pending(loader);
         let result = entry
-            .update_index(loader, f)
+            .update_index(l0, |index, levels| f(index, levels, read))
             .map_err(CellUpdateError::Loader)?;
-        if let Some(result) = &result {
-            cleanup(entry, result);
-        }
-        Ok(result)
+        cleanup(entry, &result);
+        Ok(Some(result))
     }
 
     fn ks_rows(&self, ks: &KeySpaceDesc) -> &<P as IndexPosition>::Rows<Row<P>> {
@@ -1975,27 +2012,7 @@ impl<P: IndexPosition> LargeTable<P> {
                     (loader.last_processed(), 0)
                 };
                 entry.promote_pending(loader);
-                // For clean entries, advance last_processed to the current WAL position so
-                // that replay_from in the snapshot reflects the actual WAL frontier rather
-                // than the stale position from when the entry was last written. Never
-                // lower it: the frontier is monotone, and a loader that reports a lower
-                // cut (a versioned engine inside its pinned-NONE window) must not drag
-                // a cell, and with it `replay_from`, back below what is already stored.
-                // Not while a flush is pending: its completion sets last_processed to
-                // the frontier the flush captured, below this one, and the next
-                // snapshot's replay_from would go backwards.
-                if !entry.state.is_dirty()
-                    && !entry.state.is_empty()
-                    && entry.pending_last_processed.is_none()
-                {
-                    if P::SEPARATE_CADENCE {
-                        if loader_last_processed >= entry.last_processed {
-                            entry.set_last_processed(loader_last_processed, loader_flushed_at);
-                        }
-                    } else {
-                        entry.last_processed = loader_last_processed;
-                    }
-                }
+                entry.advance_clean_frontier(loader_last_processed, loader_flushed_at);
                 // `entry.levels()` is the full on-disk level list for this
                 // cell. Today it's always len 0 or 1; persisting it verbatim
                 // means the snapshot shape will grow with no extra work once
@@ -2070,11 +2087,6 @@ impl<P: IndexPosition> LargeTable<P> {
                     caches,
                 )?
             };
-            if let Some(plan) = &plan {
-                for reader in &plan.readers {
-                    loader.validate_index_reader(reader)?;
-                }
-            }
 
             // Phase 2 (no lock): k-way merge across the snapshot and the
             // on-disk readers. Disk I/O happens here without holding the row
@@ -2348,13 +2360,14 @@ impl<P: IndexPosition> LargeTable<P> {
     }
 
     /// Drops cells in the range for the hybrid. The publisher's DropCells
-    /// barrier admits no uncommitted batch during a drop: every lower sequence
-    /// is already Published and every higher sequence is deferred, so pending
-    /// updates in these cells are COMMITTED or REVERTED. Discard them under the
-    /// row lock before `row.remove_entry(cell)`. For a tree cell `remove_entry`
-    /// removes the entry and drops any PENDING updates still in it, which the
-    /// barrier makes unreachable; for an array cell it clears the entry.
-    /// Native `drop_cells_in_range` is unchanged.
+    /// barrier admits no uncommitted batch with a row in these cells during a
+    /// drop: every lower sequence is already Published and every higher batch
+    /// with a row in these cells is deferred, so pending updates in them are
+    /// COMMITTED or REVERTED. Discard them under the row lock before
+    /// `row.remove_entry(cell)`. For a tree cell `remove_entry` removes the
+    /// entry and drops any PENDING updates still in it, which the barrier makes
+    /// unreachable; for an array cell it clears the entry. Native
+    /// `drop_cells_in_range` is unchanged.
     #[cfg(feature = "experimental-distributed")]
     pub(crate) fn drop_cells_in_range_hybrid(
         &self,
@@ -2908,6 +2921,11 @@ impl<P: IndexPosition> LargeTable<P> {
                         (loader.last_processed(), 0)
                     };
                     entry.promote_pending(loader);
+                    // A write that reaches a cell clean since an older store would
+                    // else pull `replay_from` below the frontier for this store.
+                    if P::SEPARATE_CADENCE {
+                        entry.advance_clean_frontier(loader_last_processed, loader_flushed_at);
+                    }
                     for pos in entry.levels.iter() {
                         let file_id = layout.locate_file(pos.offset());
                         *accumulator.entry(file_id).or_insert(0) += pos.frame_len() as u64;
@@ -2923,6 +2941,20 @@ impl<P: IndexPosition> LargeTable<P> {
             }
         }
         accumulator
+    }
+
+    /// Whether any cell holds a relocation re-point or drop that no blob holds.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn has_unflushed_repoint(&self) -> bool {
+        self.table.iter().any(|ks_table| {
+            ks_table.rows.mutexes().iter().any(|mutex| {
+                mutex
+                    .lock()
+                    .entries
+                    .iter()
+                    .any(|entry| entry.unflushed_repoint.is_some())
+            })
+        })
     }
 
     /// Pass 2 of the two-pass snapshot flush: queue force-relocation flushes for
@@ -3054,13 +3086,34 @@ pub(crate) type LevelPositions = SmallVec<[WalPosition; INLINE_LEVELS]>;
 /// flush) clears the cell's pending-flush marker and leaves the cell as it
 /// was, so later flushes and waits on the cell do not wedge. Holds
 /// `LargeTable::relocation_flushes` shared until then.
+///
+/// `update_cell_index_with_cleanup` uses it too, to mark a cell while it reads
+/// index blobs without the row lock. It writes none, so it takes no
+/// `relocation_flushes`.
 struct PendingRelocationFlush<'a, P: IndexPosition> {
     table: &'a LargeTable<P>,
     context: &'a KsContext,
     cell_id: &'a CellId,
     /// Set by the completion once it has taken the cell's pending marker.
     marker_taken: bool,
-    _in_flight: RwLockReadGuard<'a, ()>,
+    _in_flight: Option<RwLockReadGuard<'a, ()>>,
+}
+
+#[cfg(feature = "experimental-distributed")]
+impl<'a, P: IndexPosition> PendingRelocationFlush<'a, P> {
+    /// Locks the cell's row and clears the marker: the blob reads are done.
+    fn unmark(mut self) -> RowGuard<'a, P> {
+        let (table, context, cell_id) = (self.table, self.context, self.cell_id);
+        let mutex = context.ks_config.mutex_for_cell(cell_id);
+        let mut row = table
+            .ks_rows(&context.ks_config)
+            .lock(mutex, &context.large_table_contention);
+        if let Some(entry) = row.try_entry_mut(cell_id) {
+            entry.abort_relocation_flush();
+        }
+        self.marker_taken = true;
+        row
+    }
 }
 
 impl<P: IndexPosition> PendingRelocationFlush<'_, P> {
@@ -3125,13 +3178,6 @@ pub trait Loader {
     /// blob as one whole frame.
     fn index_scan_reader(&self, position: WalPosition) -> Result<WalRandomRead, Self::Error> {
         self.index_reader(position)
-    }
-
-    /// Validates a lazily checked index reader after the row lock is released.
-    /// Native readers are fully resolved by `index_reader`, so the default is
-    /// a no-op; the hybrid validates its deferred V5 tag here.
-    fn validate_index_reader(&self, _reader: &WalRandomRead) -> Result<(), Self::Error> {
-        Ok(())
     }
 
     fn flush_supported(&self) -> bool;
@@ -3276,6 +3322,8 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             pending_last_processed: None,
             last_processed: P::Cut::NONE,
             extra: P::Extra::default(),
+            #[cfg(feature = "experimental-distributed")]
+            unflushed_repoint: None,
             value_lru,
             last_reported_key_bytes: 0,
             last_reported_flat_bytes: 0,
@@ -3329,12 +3377,40 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         }
     }
 
+    /// Advances a clean cell's frontier to `cut`, so that `replay_from` in a
+    /// snapshot reflects the WAL frontier rather than the position of its last
+    /// write. A version cut never moves back: a loader inside its pinned-NONE
+    /// window must not drag a cell below what is already stored. Not while a
+    /// flush is pending: its completion sets the frontier the flush captured,
+    /// below this one, and the next snapshot's `replay_from` would go back.
+    fn advance_clean_frontier(&mut self, cut: P::Cut, flushed_at: u64) {
+        if self.state.is_dirty() || self.state.is_empty() || self.pending_last_processed.is_some() {
+            return;
+        }
+        if !P::SEPARATE_CADENCE {
+            self.last_processed = cut;
+        } else if cut >= self.last_processed {
+            self.set_last_processed(cut, flushed_at);
+        }
+    }
+
+    /// Records that relocation re-pointed or dropped entries of this cell up to
+    /// `version`, not yet in a blob.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn note_repoint(&mut self, version: P::Cut) {
+        self.unflushed_repoint = self.unflushed_repoint.max(Some(version));
+    }
+
     /// The commit half of a flush: the cell's durable frontier becomes the
     /// position type's [`IndexPosition::committed_cut`] of its current frontier
     /// and the cut the flush wrote below, and the byte cadence (`flushed_at`)
     /// takes the new flush's value.
     #[inline]
     fn commit_flushed_cut(&mut self, cut: P::Cut, flushed_at: u64) {
+        #[cfg(feature = "experimental-distributed")]
+        if self.unflushed_repoint.is_some_and(|version| version < cut) {
+            self.unflushed_repoint = None;
+        }
         if P::SEPARATE_CADENCE {
             self.set_last_processed(P::committed_cut(self.last_processed, cut), flushed_at);
         } else {
@@ -4109,16 +4185,18 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         Ok(())
     }
 
-    /// The locked half of [`LargeTable::update_cell_index`]: loads the cell if
-    /// needed, runs `f` on the merged table and marks the entry dirty when `f`
-    /// changed it. The entry is not `Empty` (the caller treats that as absent),
-    /// so the `Loaded -> DirtyLoaded` edge here never needs a frontier anchor.
+    /// The locked half of [`LargeTable::update_cell_index`]: runs `f` on the
+    /// merged table of the cell and marks the entry dirty when `f` changed it.
+    /// An unloaded cell merges `l0`, its L0 blob, with the overlay, and keeps
+    /// the result only if it changed or its key space never unloads. The entry
+    /// is not `Empty` (the caller treats that as absent), so the edge to
+    /// `DirtyLoaded` here never needs a frontier anchor.
     #[cfg(feature = "experimental-distributed")]
-    fn update_index<L: Loader<Position = P>, R>(
+    fn update_index<R, E>(
         &mut self,
-        loader: &L,
-        f: impl FnOnce(&mut IndexTable<P>, &IndexLevels) -> Result<(R, bool), L::Error>,
-    ) -> Result<Option<R>, L::Error> {
+        l0: Option<IndexTable<P>>,
+        f: impl FnOnce(&mut IndexTable<P>, &IndexLevels) -> Result<(R, bool), E>,
+    ) -> Result<R, E> {
         debug_assert!(!self.state.is_empty(), "update_index on an empty entry");
         // `unmerge_flushed` identifies flushed entries logically, so a mutation
         // while a flush is in flight could be unmerged away at its completion.
@@ -4126,15 +4204,34 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             self.pending_last_processed.is_none(),
             "update_index while an async flush is in flight"
         );
-        self.maybe_load(loader)?;
-        // Disjoint fields: `data` is the table `f` mutates, `levels` is the
-        // read-only description of the blobs below it.
-        let (result, changed) = f(self.data.make_mut(), &self.levels)?;
-        if changed {
-            self.state.mark_dirty();
+        let Some(unloaded) = self.as_unloaded_state() else {
+            // Disjoint fields: `data` is the table `f` mutates, `levels` is the
+            // read-only description of the blobs below it.
+            let (result, changed) = f(self.data.make_mut(), &self.levels)?;
+            if changed {
+                self.state.mark_dirty();
+            }
+            self.report_loaded_keys_count();
+            return Ok(result);
+        };
+        debug_assert_eq!(
+            l0.is_some(),
+            self.levels.l0().is_some(),
+            "an unloaded cell is updated with its L0 blob"
+        );
+        let mut merged = l0.unwrap_or_default();
+        merged.merge_dirty_no_clean(&self.data);
+        let (result, changed) = f(&mut merged, &self.levels)?;
+        if changed || self.context.ks_config.unloading_disabled() {
+            self.data = ArcCow::new_owned(merged);
+            self.state = if changed || matches!(unloaded, UnloadedState::Dirty) {
+                LargeTableEntryState::DirtyLoaded
+            } else {
+                LargeTableEntryState::Loaded
+            };
+            self.report_loaded_keys_count();
         }
-        self.report_loaded_keys_count();
-        Ok(Some(result))
+        Ok(result)
     }
 
     /// Pass 1 helper: queues a normal async flush if this entry is dirty and its
@@ -4377,6 +4474,8 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             self.data.make_mut().rebase_on_as_of(blob, last_processed);
         }
         self.clear_after_flush(new_levels, last_processed, true);
+        #[cfg(feature = "experimental-distributed")]
+        self.clear_repoint_mark_if_clean();
         Ok(())
     }
 
@@ -4629,6 +4728,17 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                 .with_label_values(&["unmerge"])
                 .inc();
         }
+        #[cfg(feature = "experimental-distributed")]
+        self.clear_repoint_mark_if_clean();
+    }
+
+    /// A completed flush that leaves the cell clean wrote all of it, also a
+    /// re-point at or above its cut: flat entries are written whatever the cut.
+    #[cfg(feature = "experimental-distributed")]
+    fn clear_repoint_mark_if_clean(&mut self) {
+        if !self.state.is_dirty() {
+            self.unflushed_repoint = None;
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -4665,6 +4775,11 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             .unwrap_or(0);
         self.apply_lru_change(None, -freed);
         // A cleared cell is a fresh empty one: no cadence yet, as in `new_empty`.
+        // A range drop is a logged batch, so no re-point of it is left to write.
+        #[cfg(feature = "experimental-distributed")]
+        {
+            self.unflushed_repoint = None;
+        }
         self.last_processed = P::Cut::NONE;
         if P::SEPARATE_CADENCE {
             self.extra.set_flushed_at(0);
@@ -5004,6 +5119,9 @@ pub(crate) struct LargeTableFailPointsInner {
     /// Hit by a pending-promotion thread on wakeup, before it takes any row
     /// lock, so a test can keep a committed batch pending.
     pub fp_promote_dirty_pending: crate::failpoints::FailPoint,
+    /// Hit by `promote_flat_job` between compacting a cell outside the row
+    /// lock and writing it back.
+    pub fp_promote_flat_before_write_back: crate::failpoints::FailPoint,
     /// Hit by the snapshot walk after it releases each row's lock, so a test
     /// can park the walk between two rows.
     pub fp_snapshot_after_row: crate::failpoints::FailPoint,
@@ -5041,6 +5159,8 @@ impl LargeTableFailPoints {
     pub fn fp_waiting_for_flush(&self) {}
 
     pub fn fp_promote_dirty_pending(&self) {}
+
+    pub fn fp_promote_flat_before_write_back(&self) {}
 
     pub fn fp_snapshot_after_row(&self) {}
 
@@ -5082,6 +5202,10 @@ impl LargeTableFailPoints {
 
     pub fn fp_promote_dirty_pending(&self) {
         self.0.read().fp_promote_dirty_pending.fp();
+    }
+
+    pub fn fp_promote_flat_before_write_back(&self) {
+        self.0.read().fp_promote_flat_before_write_back.fp();
     }
 
     pub fn fp_snapshot_after_row(&self) {

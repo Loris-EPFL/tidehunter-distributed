@@ -20,7 +20,7 @@ import deployment
 
 CONFIG_FIELDS = {'root', 'databases'}
 DATABASE_FIELDS = {'storage', 'endpoints', 'tls', 'timeout', 'max_admitted_batches',
-                   'max_pending_batches', 'max_pending_bytes', 'pipelined_writes',
+                   'max_pending_batches', 'max_pending_bytes',
                    'write_profile_limit', 'read_cache_bytes', 'read_memory_allowance_bytes',
                    'max_pending_reads', 'max_pending_read_bytes', 'live_nvme'}
 STORAGE_FIELDS = {'partitions', 'batch_limits', 'group_limits', 'fragment_bytes',
@@ -42,19 +42,20 @@ REMOVED = {'preparation_workers', 'scan_prefetch_pages', 'max_index_bytes',
            'durability_tier', 'leased_durability', 'leased_sync',
            'leased_flush_min_frame_bytes', 'recovery', 'visibility',
            'parallel_publication', 'publication_defer_finalize',
-           'publication_combine_budget_us'}
+           'publication_combine_budget_us', 'read_lanes', 'pin_read_lanes'}
 
 
 class GeneratedDocumentsAreCurrent(unittest.TestCase):
     def binary(self):
+        """The engine binary for the admission step, or None when none is built."""
         candidate = os.environ.get('KV_RESEARCH_BIN')
         if candidate:
             path = Path(candidate)
-        else:
-            path = Path(__file__).resolve().parents[3] / 'target/release/kv-research'
-        if not path.is_file():
-            self.fail(f'build kv-research (or set KV_RESEARCH_BIN); {path} is missing')
-        return path
+            if not path.is_file():
+                self.fail(f'KV_RESEARCH_BIN names a missing file: {path}')
+            return path
+        path = Path(__file__).resolve().parents[2] / 'target/release/kv-research'
+        return path if path.is_file() else None
 
     def assert_documents(self, directory, config, nodes, *, transport, owners, wal):
         config = json.loads((directory / 'config.json').read_text())
@@ -167,7 +168,11 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
                     self.assert_documents(root / 'deployment', config, nodes,
                                           transport=transport, owners=owners, wal=wal)
                     self.assert_pools(config, nodes)
-                    self.validate_with_engine(binary, root / 'deployment', config, nodes)
+                    if binary is not None:
+                        self.validate_with_engine(binary, root / 'deployment', config, nodes)
+        if binary is None:
+            self.skipTest('documents checked; engine admission needs a kv-research binary: '
+                          'build it in target/release or set KV_RESEARCH_BIN')
 
     def test_the_campaign_never_shares_a_pool_on_one_host(self):
         """Three databases and two owners: six processes, six distinct pools."""

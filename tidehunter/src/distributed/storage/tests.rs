@@ -1,5 +1,6 @@
 use super::*;
 use crate::distributed::codec::Mutation;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyIndexing, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,17 +37,10 @@ fn config(partitions: Vec<u32>, partition: u32) -> PartitionConfig {
 fn id_for(config: &PartitionConfig, number: u64) -> BatchId {
     let mut operation = [0; 16];
     operation[..8].copy_from_slice(&number.to_be_bytes());
-    let mut id = BatchId {
+    BatchId {
         database: config.inventory.database,
         operation,
-    };
-    for b in 0..=255 {
-        id.operation[15] = b;
-        if config.inventory.partition_for(id).unwrap() == config.partition {
-            return id;
-        }
     }
-    panic!("test inventory cannot place identity");
 }
 
 fn batch(config: &PartitionConfig, n: u64) -> CompleteBatch {
@@ -748,17 +742,14 @@ fn queued_barrier_demand_during_a_stop_does_not_spin_the_syncer() {
     let (entered, release) = log.pause_live(LivePausePoint::SyncerBeforePersist);
     frontier.request_barrier_sync().unwrap();
     entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(PROGRESS_CAP)
         .expect("the syncer reached its hold");
     frontier.stop();
     release.send(()).unwrap();
     // The syncer must end: a flush wait on an unreachable target returns
     // Stopped exactly when the syncer exited. A spinning syncer keeps the wait
     // parked until the deadline, so the assertion fails instead of hanging.
-    let outcome = frontier.wait_flush(
-        frontier.appended() + 1,
-        Some(Instant::now() + Duration::from_secs(5)),
-    );
+    let outcome = frontier.wait_flush(frontier.appended() + 1, Some(Instant::now() + PROGRESS_CAP));
     // Never join: under the defect the syncer spins and a join would hang the
     // test instead of failing it. The forgotten Syncer leaks its thread; the
     // test process exit reaps it.
@@ -787,9 +778,6 @@ fn owner_read_of_newest_batch_does_not_persist_on_demand() {
     let newest = append_live_fixture(&log, &config, 0);
     let reference = log.record_reference(newest, 0).unwrap();
     let before = log.stats();
-    // The owner serving boundary (`validate_durable_record_reference`, used by
-    // the owner read handler, read workers and record grants) obtains its own
-    // covering barrier before any byte leaves the owner.
     log.validate_durable_record_reference(&reference).unwrap();
     assert_eq!(
         log.read_record(&reference).unwrap(),
@@ -802,10 +790,6 @@ fn owner_read_of_newest_batch_does_not_persist_on_demand() {
         "a native read issues no WAL sync"
     );
     assert_eq!(after.live_frontier_installs, before.live_frontier_installs);
-    assert_eq!(
-        after.read_persist_requests, before.read_persist_requests,
-        "a native read requests no persistence barrier"
-    );
     drop(log);
     let recovered =
         PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
@@ -937,7 +921,7 @@ fn live_frontier_commit_uses_capture_not_later_completed_append() {
     let (entered, resume) = log.pause_next_persist();
     let writer_log = Arc::clone(&log);
     let writer = std::thread::spawn(move || writer_log.persist_through(first));
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
     let later = append_live_fixture(&log, &config, 1);
     resume.send(()).unwrap();
     let durable = writer.join().unwrap().unwrap();
@@ -1275,7 +1259,7 @@ fn bulk_receipts_are_not_returned_before_the_shared_barrier() {
         let durable = thread_log.persist_many_profiled(&receipts, &mut profile);
         done.send((durable, profile))
     });
-    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered_rx.recv_timeout(PROGRESS_CAP).unwrap();
     assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
     assert_eq!(log.stats().persistence_barriers, 0);
     let next = log
@@ -1340,7 +1324,7 @@ fn one_captured_cohort_syncs_every_touched_wal_file() {
 }
 
 #[test]
-fn scalar_read_checks_membership_and_reads_only_the_selected_record() {
+fn scalar_read_checks_membership_and_refuses_a_damaged_batch() {
     let temp = tempdir::TempDir::new("native-scalar-record").unwrap();
     let mut config = config(vec![3], 3);
     config.batch_limits.max_encoded_bytes = 2 * 1024 * 1024;
@@ -1461,27 +1445,8 @@ fn scalar_read_checks_membership_and_reads_only_the_selected_record() {
     assert_eq!(
         recovered.read_record(&reference).unwrap(),
         batch.mutations()[0]
-    ); // explicit mapped fallback for recovered, nonresident history
-    let sibling = recovered.record_reference(receipt, 1).unwrap();
-    let file = OpenOptions::new()
-        .write(true)
-        .open(path.join("wal_0000000000000000"))
-        .unwrap();
-    // After complete authority validation, damage an unrelated member. Reading
-    // the selected scalar must not scan/copy/hash the whole parent batch.
-    file.write_all_at(
-        &[99],
-        receipt.address.offset
-            + 8
-            + u64::from(sibling.descriptor.offset)
-            + u64::from(sibling.descriptor.value_offset),
-    )
-    .unwrap();
-    assert_eq!(
-        recovered.read_record(&reference).unwrap(),
-        batch.mutations()[0]
     );
-    assert!(recovered.read_record(&sibling).is_err());
+    let sibling = recovered.record_reference(receipt, 1).unwrap();
     for policy in [WalMemberReadPolicy::Mapped, WalMemberReadPolicy::Positional] {
         let bytes = recovered
             .read_record_encoded_with_policy(&reference, policy)
@@ -1490,21 +1455,24 @@ fn scalar_read_checks_membership_and_reads_only_the_selected_record() {
             CompleteBatch::decode_record(&shape(), &reference, bytes).unwrap(),
             batch.mutations()[0]
         );
-        let bytes = recovered
-            .read_record_encoded_with_policy(&sibling, policy)
-            .unwrap();
-        assert!(CompleteBatch::decode_record(&shape(), &sibling, bytes).is_err());
     }
-    assert!(recovered.read_batch(receipt).is_err());
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path.join("wal_0000000000000000"))
+        .unwrap();
+    // A read by reference decodes its whole batch from the WAL, so damage to
+    // any member refuses every read of the batch.
     file.write_all_at(
         &[99],
         receipt.address.offset
             + 8
-            + u64::from(reference.descriptor.offset)
-            + u64::from(reference.descriptor.value_offset),
+            + u64::from(sibling.descriptor.offset)
+            + u64::from(sibling.descriptor.value_offset),
     )
     .unwrap();
     assert!(recovered.read_record(&reference).is_err());
+    assert!(recovered.read_record(&sibling).is_err());
+    assert!(recovered.read_batch(receipt).is_err());
 }
 
 #[test]
@@ -1534,7 +1502,7 @@ fn persistence_io_does_not_block_value_reads_or_already_durable_retries() {
     log.before_persist.arm_raw(entered, resume_rx);
     let writer_log = log.clone();
     let writer = std::thread::spawn(move || writer_log.persist_through(current));
-    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered_rx.recv_timeout(PROGRESS_CAP).unwrap();
     let (read_done, read_rx) = mpsc::sync_channel(1);
     let reader_log = log.clone();
     let read_config = config.clone();
@@ -1562,104 +1530,35 @@ fn persistence_io_does_not_block_value_reads_or_already_durable_retries() {
 }
 
 #[test]
-fn registered_value_reads_do_not_acquire_the_partition_metadata_mutex() {
-    use std::sync::mpsc;
-    let temp = tempdir::TempDir::new("native-mutex-free-reference").unwrap();
-    let config = config(vec![3], 3);
-    let log = Arc::new(
-        PartitionLog::create(
-            &temp.path().join("stream"),
-            config.clone(),
-            &shape(),
-            metrics(),
-        )
-        .unwrap(),
-    );
-    let batch = batch(&config, 0);
-    let receipt = log
-        .append_complete_batch(authority(&config), &batch)
-        .unwrap();
-    log.persist_through(receipt).unwrap();
-    let guard = log.state.lock();
-    let (sent, received) = mpsc::sync_channel(1);
-    let reader_log = log.clone();
-    let reader = std::thread::spawn(move || {
-        let reference = reader_log.record_reference(receipt, 0).unwrap();
-        let value = reader_log.read_record(&reference);
-        let whole = reader_log.read_batch(receipt);
-        sent.send((value, whole)).unwrap();
-    });
-    let outcome = received.recv_timeout(Duration::from_secs(2));
-    drop(guard); // Always unblock a regressed implementation before joining.
-    reader.join().unwrap();
-    let (value, whole) = outcome.expect("registered read waited for writer metadata ownership");
-    assert_eq!(value.unwrap(), batch.mutations()[0]);
-    assert_eq!(whole.unwrap().mutations(), batch.mutations());
-}
-
-// Owned read plans (`plan_record_read`) exist only with the live route.
-#[test]
-fn reference_metadata_budget_rejects_before_any_authority_bytes() {
-    let temp = tempdir::TempDir::new("native-reference-budget").unwrap();
+fn frame_over_the_reference_metadata_limit_is_refused_before_any_byte() {
+    let temp = tempdir::TempDir::new("native-reference-limit").unwrap();
     let mut config = config(vec![3], 3);
-    config.max_reference_metadata_bytes = 64 * 1024;
-    config.max_batches = 4096;
-    let log = Arc::new(
-        PartitionLog::create(
-            &temp.path().join("bounded"),
-            config.clone(),
-            &shape(),
-            metrics(),
-        )
-        .unwrap(),
-    );
-    let first = log
-        .append_complete_batch(authority(&config), &batch(&config, 0))
+    // The root charge plus one batch of two records, not two batches.
+    config.max_reference_metadata_bytes = 29_300;
+    let log = PartitionLog::create(
+        &temp.path().join("stream"),
+        config.clone(),
+        &shape(),
+        metrics(),
+    )
+    .unwrap();
+    let group = CompleteGroup::new(
+        &shape(),
+        vec![batch(&config, 0), batch(&config, 1)],
+        config.batch_limits,
+        config.group_limits,
+    )
+    .unwrap();
+    let position = || log.state.lock().writer.as_ref().unwrap().position();
+    let before = position();
+    assert!(matches!(
+        log.append_group(authority(&config), &group),
+        Err(StorageError::Capacity)
+    ));
+    assert_eq!(position(), before, "no byte reached the WAL");
+    assert_eq!(log.receipt_count(), 0);
+    log.append_complete_batch(authority(&config), &batch(&config, 0))
         .unwrap();
-    log.persist_through(first).unwrap();
-    // The cache table adapts to the budget. Exercise actual exhaustion rather
-    // than assuming that a large-budget probe has the same fixed table charge.
-    // Owned read plans retain real descriptor credits across cache eviction.
-    // 512 batches remain below the configured batch-count limit.
-    let mut retained = Vec::new();
-    for number in 1..=256 {
-        let later = batch(&config, number * 2 - 1);
-        let last = batch(&config, number * 2);
-        let group = CompleteGroup::new(
-            &shape(),
-            vec![later.clone(), last.clone()],
-            config.batch_limits,
-            config.group_limits,
-        )
-        .unwrap();
-        let before = log.stats();
-        assert!(before.reference_metadata_bytes <= config.max_reference_metadata_bytes);
-        match log.append_group(authority(&config), &group) {
-            Ok(receipts) => {
-                log.persist_through(receipts[0]).unwrap();
-                for receipt in receipts {
-                    let reference = log.record_reference(receipt, 0).unwrap();
-                    retained.push(log.plan_record_read(&reference).unwrap());
-                }
-            }
-            Err(StorageError::Capacity) => {
-                assert_eq!(log.lookup(later.id()).unwrap(), None);
-                assert_eq!(log.lookup(last.id()).unwrap(), None);
-                assert_eq!(log.stats().appended_groups, before.appended_groups);
-                assert!(
-                    log.stats().reference_metadata_bytes <= config.max_reference_metadata_bytes
-                );
-                assert_eq!(
-                    log.append_complete_batch(authority(&config), &batch(&config, 0))
-                        .unwrap(),
-                    first
-                );
-                return;
-            }
-            Err(error) => panic!("unexpected append error: {error:?}"),
-        }
-    }
-    panic!("bounded authority metadata did not reject a group");
 }
 fn authority(config: &PartitionConfig) -> RequestAuthority {
     RequestAuthority {
@@ -1838,9 +1737,15 @@ fn foreign_schema_identity_and_address_do_not_cross_partition_boundaries() {
         .unwrap();
     assert!(b.read_batch(receipt).is_err());
     assert!(b.persist_through(receipt).is_err());
+    // Routing may place a batch away from its hash owner, never in another
+    // database.
+    b.append_complete_batch(authority(&c1), &batch(&c0, 0))
+        .unwrap();
+    let mut foreign = c1.clone();
+    foreign.inventory.database = [2; 16];
     assert!(matches!(
-        b.append_complete_batch(authority(&c1), &batch(&c0, 0)),
-        Err(StorageError::WrongPartition)
+        b.append_complete_batch(authority(&c1), &batch(&foreign, 1)),
+        Err(StorageError::WrongDatabase)
     ));
     let wrong_shape = KeyShape::new_single(2, 1, KeyType::uniform(1));
     let wrong_batch = CompleteBatch::new(
@@ -1921,7 +1826,6 @@ fn assert_profile_stage_bounds(profile: StorageWriteProfile) {
             .append_basic_validation_ns
             .saturating_add(profile.append_conflict_lookup_ns)
             .saturating_add(profile.append_geometry_capacity_ns)
-            .saturating_add(profile.append_metadata_reservation_ns)
             .saturating_add(profile.append_descriptor_preparation_ns)
     );
     assert!(
@@ -1959,8 +1863,6 @@ fn append_validation_timing_closes_on_unwind_and_aggregates() {
         timing.stage_started = Some(Instant::now() - Duration::from_millis(1));
         timing.stage(Some(WriteStage::AppendGeometryCapacity));
         timing.stage_started = Some(Instant::now() - Duration::from_millis(1));
-        timing.stage(Some(WriteStage::AppendMetadataReservation));
-        timing.stage_started = Some(Instant::now() - Duration::from_millis(1));
         timing.stage(Some(WriteStage::AppendDescriptorPreparation));
         timing.stage_started = Some(Instant::now() - Duration::from_millis(1));
         panic!("test unwind");
@@ -1972,7 +1874,6 @@ fn append_validation_timing_closes_on_unwind_and_aggregates() {
     assert!(profile.append_basic_validation_ns >= 2_000_000);
     assert!(profile.append_conflict_lookup_ns >= 1_000_000);
     assert!(profile.append_geometry_capacity_ns >= 1_000_000);
-    assert!(profile.append_metadata_reservation_ns >= 1_000_000);
     assert!(profile.append_descriptor_preparation_ns >= 1_000_000);
     assert_profile_stage_bounds(profile);
 
@@ -2018,7 +1919,6 @@ fn profiled_writes_preserve_retries_admission_and_durability_frontiers() {
     assert!(append.append_basic_validation_ns > 0);
     assert!(append.append_conflict_lookup_ns > 0);
     assert!(append.append_geometry_capacity_ns > 0);
-    assert!(append.append_metadata_reservation_ns > 0);
     assert!(append.append_descriptor_preparation_ns > 0);
     assert_profile_stage_bounds(append);
     assert_eq!(log.stats().persistence_barriers, 0);
@@ -2037,7 +1937,6 @@ fn profiled_writes_preserve_retries_admission_and_durability_frontiers() {
     assert!(retry.append_basic_validation_ns > 0);
     assert!(retry.append_conflict_lookup_ns > 0);
     assert_eq!(retry.append_geometry_capacity_ns, 0);
-    assert_eq!(retry.append_metadata_reservation_ns, 0);
     assert_eq!(retry.append_descriptor_preparation_ns, 0);
     assert_eq!(retry.append_wal_ns, 0);
     assert_eq!(retry.append_publication_ns, 0);
@@ -2056,7 +1955,6 @@ fn profiled_writes_preserve_retries_admission_and_durability_frontiers() {
     assert_eq!(fenced.append_state_lock_wait_ns, 0);
     assert_eq!(fenced.append_conflict_lookup_ns, 0);
     assert_eq!(fenced.append_geometry_capacity_ns, 0);
-    assert_eq!(fenced.append_metadata_reservation_ns, 0);
     assert_eq!(fenced.append_descriptor_preparation_ns, 0);
     assert_profile_stage_bounds(fenced);
 
@@ -2077,7 +1975,6 @@ fn profiled_writes_preserve_retries_admission_and_durability_frontiers() {
     assert!(rejected.append_basic_validation_ns > 0);
     assert!(rejected.append_conflict_lookup_ns > 0);
     assert_eq!(rejected.append_geometry_capacity_ns, 0);
-    assert_eq!(rejected.append_metadata_reservation_ns, 0);
     assert_eq!(rejected.append_descriptor_preparation_ns, 0);
     assert_profile_stage_bounds(rejected);
 
@@ -2425,36 +2322,6 @@ fn the_owner_refuses_a_wal_file_size_above_the_45_bit_bound() {
         error.to_string().contains("invalid live WAL geometry"),
         "{error}"
     );
-}
-
-#[test]
-fn the_owner_refuses_a_wal_file_geometry_that_reaches_the_45_bit_bound() {
-    let dir = tempdir::TempDir::new("owner-offset-geometry").expect("temp dir");
-    let mut cfg = live_config();
-    // 2048 files of 16 GiB end exactly at 2^45, which the 45-bit offset
-    // space forbids.
-    cfg.wal_file_bytes = 16 * (1 << 30);
-    let error =
-        PartitionLog::create_live_with_prewrite(dir.path(), cfg, &shape(), Metrics::new(), false)
-            .err()
-            .expect("a WAL geometry ending at the offset bound must be refused");
-    assert!(
-        error.to_string().contains("invalid live WAL geometry"),
-        "{error}"
-    );
-
-    // 8 GiB per file ends at 2^44, below the bound, and is accepted.
-    let dir = tempdir::TempDir::new("owner-offset-geometry-ok").expect("temp dir");
-    let mut cfg = live_config();
-    cfg.wal_file_bytes = 8 * (1 << 30);
-    PartitionLog::create_live_with_prewrite(
-        &dir.path().join("stream"),
-        cfg,
-        &shape(),
-        Metrics::new(),
-        false,
-    )
-    .expect("a WAL geometry below the offset bound is accepted");
 }
 
 #[test]

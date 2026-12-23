@@ -76,15 +76,12 @@ impl Db {
         if first_cell > last_cell {
             return Err(error("drop_cells_in_range: reversed cell range"));
         }
-        let _guard = self.shared_write_gate();
-        let sequence = self.operations.fetch_add(1, Ordering::Relaxed);
-        let mut operation = [0u8; 16];
-        operation[..8].copy_from_slice(&remote.epoch.to_le_bytes());
-        operation[8..].copy_from_slice(&sequence.to_le_bytes());
-        remote.write_commit.run(|| {
+        let _guard = self.commit_gate();
+        self.operations.fetch_add(1, Ordering::Relaxed);
+        self.run_commit(&remote.write_commit, || {
             remote
                 .db
-                .drop_cells(operation, ks, first_cell, last_cell)
+                .drop_cells(ks, first_cell, last_cell)
                 .map(|_| ())
                 .map_err(error)
         })

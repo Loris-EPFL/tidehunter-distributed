@@ -4,13 +4,15 @@ use super::super::{
 };
 use super::completion::{AppendCompletion, DrainStop, GroupCompletion, WorkerAccounting};
 use super::owner_queue::{HeadStop, OwnerQueue};
-use crate::distributed::group::{CompleteGroup, GROUP_HEADER_LEN};
+use crate::distributed::group::{CompleteGroup, FrameBatches, GROUP_HEADER_LEN};
+use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 pub(in crate::distributed::remote_db) struct WorkerPolicy {
     pub storage: PartitionConfig,
-    pub max_pending_batches: usize,
+    /// Unfinished batches of this owner: the owner queue capacity.
+    pub window: usize,
     pub append_occupancy: usize,
     pub append_bytes: AppendByteBudget,
     /// `RemoteDatabaseConfig::leased_submit_redrain`; only leased live writes
@@ -26,7 +28,7 @@ pub(in crate::distributed::remote_db) struct WorkerPolicy {
 impl WorkerPolicy {
     pub(in crate::distributed::remote_db) fn new(
         storage: PartitionConfig,
-        max_pending_batches: usize,
+        window: usize,
         append_occupancy: usize,
         leased_submit_redrain: bool,
         seal: LeasedSealPolicy,
@@ -45,7 +47,7 @@ impl WorkerPolicy {
         .map_err(LocalDbError::new)?;
         Ok(Self {
             storage,
-            max_pending_batches,
+            window,
             append_occupancy,
             append_bytes,
             leased_submit_redrain,
@@ -86,8 +88,8 @@ pub(in crate::distributed::remote_db) fn take_ready_group(
     let mut payload = GROUP_HEADER_LEN;
     let mut records = 0usize;
     let mut charge = 64usize;
-    let mut batches = Vec::new();
-    let mut sequences = Vec::new();
+    let mut batches = FrameBatches::new();
+    let mut sequences = SmallVec::<[u64; 1]>::new();
     let mut sampled = false;
     let mut rejected = false;
     let mut credit_blocked = false;

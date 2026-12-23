@@ -162,8 +162,8 @@ class CampaignModeTests(unittest.TestCase):
                 'live_queue_geometry': {'io_queues': 1, 'queue_size': 32, 'poll_queues': 0},
                 'live_write': {
                                'acknowledgement_contract': 'leased extent: page-cache write'}}}
-        info['configuration'].update({key: job[key] for key in ('live_lease_ahead', 'live_polled_writes')
-                                      if key in job})
+        if 'live_polled_writes' in job:
+            info['configuration']['live_polled_writes'] = job['live_polled_writes']
         if job['selection'] in ('nvmeof_parallel_writes', 'nvmeof_single_caller', 'nvmeof_f6', 'nvmeof_f6b', 'nvmeof_f8', 'nvmeof_f7_highmem32', 'nvmeof_reads_geometry', 'nvmeof_reads_geometry_rest', 'nvmeof_reads_geometry_rest2'):
             window = job.get('live_leased_write_window')
             info['configuration'].update(live_leased_write_window=window,
@@ -174,12 +174,12 @@ class CampaignModeTests(unittest.TestCase):
             bad['configuration'][field] = None
             with self.assertRaisesRegex(ValueError, 'live export mode or queue geometry differs'):
                 cloud_campaign.admit_live_write_contract(job, bad)
-        for field, value in (('live_lease_ahead', False), ('live_polled_writes', True)):
+        for field, value in (('live_polled_writes', True),):
             bad = copy.deepcopy(info)
             bad['configuration'][field] = value
             with self.assertRaisesRegex(ValueError, 'live export mode or queue geometry differs'):
                 cloud_campaign.admit_live_write_contract(job, bad)
-        for field, default in (('live_lease_ahead', True), ('live_polled_writes', False)):
+        for field, default in (('live_polled_writes', False),):
             explicit_job = dict(job, **{field: default})
             missing_info = copy.deepcopy(info)
             missing_info['configuration'].pop(field, None)
@@ -221,7 +221,7 @@ class CampaignModeTests(unittest.TestCase):
                        and j.get('live_write_mode') == 'leased')
             configuration = dict(live_export_mode=job['live_export_mode'],
                 live_queue_geometry=dict(io_queues=1, queue_size=32, poll_queues=0),
-                live_lease_ahead=True, live_polled_writes=False,
+                live_polled_writes=False,
                 live_leased_write_window=window, live_leased_write_window_bound=31 if window is None else window,
                 live_write=dict(write_mode='leased', acknowledgement_contract='leased extent: page-cache write'))
             cloud_campaign.admit_live_write_contract(job, dict(configuration=configuration))
@@ -242,7 +242,7 @@ class CampaignModeTests(unittest.TestCase):
         prep = {'max_inflight_requests': 32, 'max_inflight_bytes': 16777216,
                 'connect_timeout_ms': 30000, 'io_timeout_ms': 30000,
                 'export_mode': 'per_owner',
-                'lease_ahead': True, 'polled_writes': False,
+                'polled_writes': False,
                 'queue_geometry': {'io_queues': 1, 'queue_size': 32, 'poll_queues': 0}}
         client = {**prep, 'host_nqn': host_nqn,
                   'host_id': controller.live_host_identity(host_nqn)}
@@ -279,7 +279,7 @@ class CampaignModeTests(unittest.TestCase):
         job = next(j for j in jobs if j['group'] == 'G18R' and j['concurrency'] == 1
                    and j['mix']['read'] == 100)
         info = {'configuration': {
-            'live_export_mode': job['live_export_mode'], 'live_lease_ahead': True,
+            'live_export_mode': job['live_export_mode'],
             'live_polled_writes': False,
             'live_queue_geometry': {'io_queues': job['live_io_queues'],
                                     'queue_size': job['live_io_queue_size'],
@@ -463,6 +463,33 @@ class ControllerBoundaryTests(unittest.TestCase):
         with self.assertRaises(controller.InfrastructureError):
             self.c.owner_batch('nvme_owner_stop', 'case')
         self.assertEqual({call.args[0] for call in self.c.request.call_args_list}, set(range(5)))
+
+    def test_call_every_runs_queued_calls_after_a_failure_and_notes_the_others(self):
+        called = []
+        def call(item):
+            called.append(item)
+            if item in (0, 3):
+                raise ValueError(item)
+            return item
+        # One worker: the later calls are still queued when the first one fails.
+        with self.assertRaises(ValueError) as raised:
+            controller.call_every(call, range(5), workers=1)
+        self.assertEqual(called, list(range(5)))
+        self.assertEqual(raised.exception.args, (0,))
+        self.assertEqual(raised.exception.__notes__, ['also failed: ValueError(3)'])
+
+    def test_a_failed_stop_still_reaches_every_host(self):
+        def request(index, *a, **kw):
+            if index == -1:
+                raise controller.InfrastructureError('coordinator stop failed')
+            return {'complete': True}
+        self.c.request.side_effect = request
+        pool = controller.ThreadPoolExecutor
+        # One worker: every later host is still queued when the first one fails.
+        with patch.object(controller, 'ThreadPoolExecutor', lambda max_workers: pool(max_workers=1)):
+            with self.assertRaises(controller.InfrastructureError):
+                self.c.all_hosts({'action': 'thread_cpu_stop', 'case_id': 'case'}, case='case')
+        self.assertEqual(sorted(call.args[0] for call in self.c.request.call_args_list), list(range(-1, 5)))
 
     def test_guest_owner_cleanup_accepts_only_exact_s3_proof_location(self):
         import nvme_campaign_owner

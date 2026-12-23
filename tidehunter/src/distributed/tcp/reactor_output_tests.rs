@@ -735,7 +735,9 @@ fn idle_socket_wait_wakes_on_data_without_consuming_it() {
     let (start, started) = mpsc::sync_channel(1);
     let mut peer = pair._control_peer.try_clone().unwrap();
     let sender = thread::spawn(move || {
-        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        started
+            .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
+            .unwrap();
         peer.write_all(b"wake").unwrap();
     });
     start.send(()).unwrap();
@@ -750,15 +752,15 @@ fn idle_socket_wait_wakes_on_data_without_consuming_it() {
     assert_ne!(available, 0);
     assert_eq!(&bytes[..available], &b"wake"[..available]);
     // Readiness is level-triggered, not an edge that can be lost before parking.
+    let deadline = Instant::now() + crate::distributed::test_bounds::PROGRESS_CAP;
     assert!(
         pair.session
-            .wait_idle(
-                Some(Instant::now() + Duration::from_secs(2)),
-                &shutdown,
-                &close,
-                None
-            )
+            .wait_idle(Some(deadline), &shutdown, &close, None)
             .unwrap()
+    );
+    assert!(
+        Instant::now() < deadline,
+        "the idle wait returned at its deadline instead of on readiness"
     );
 }
 
@@ -789,7 +791,9 @@ fn idle_socket_wait_wakes_on_owner_shutdown_without_a_deadline() {
     });
     shutdown.stop();
     assert!(
-        result.recv_timeout(Duration::from_secs(2)).is_ok(),
+        result
+            .recv_timeout(crate::distributed::test_bounds::PROGRESS_CAP)
+            .is_ok(),
         "owner shutdown must wake an idle socket wait without a timer"
     );
 }
@@ -1000,4 +1004,20 @@ fn owner_timeline_maximal_record_fits_minimum_wire_frame() {
         },
     };
     assert!(wire_codec(1024).serialized_size(&minimum_frame).unwrap() <= 1024);
+}
+
+/// A lease or an adoption must not reserve a whole frame of session credit, or
+/// a few of them fill the session.
+#[test]
+fn a_request_with_a_small_reply_reserves_less_than_a_frame() {
+    let max = super::super::HARD_FRAME_LIMIT;
+    let lease = Request::LeaseLiveExtent { epoch: 1 };
+    assert_eq!(request_charge(&lease, 64, max), SPARE_OUTPUT_BYTES + 512);
+    // A reply that can fill a frame reserves one.
+    assert_eq!(request_charge(&Request::Stats, 64, max), max + 512);
+    // A request larger than its reply is charged its own frame.
+    let large = 2 * SPARE_OUTPUT_BYTES;
+    assert_eq!(request_charge(&lease, large, max), large + 512);
+    // A small frame limit bounds the reply too.
+    assert_eq!(request_charge(&lease, 64, 4096), 4096 + 512);
 }

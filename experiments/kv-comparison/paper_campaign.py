@@ -26,12 +26,14 @@ import re
 import signal
 import statistics
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
 from pathlib import Path
 
 import cloud_campaign
+import fabric_counters
 import matched_settings
 
 # The W4 paper scale: no memory cap on any host. Every host keeps its full RAM
@@ -771,15 +773,8 @@ METRICS_URL = "http://127.0.0.1:9092/metrics"
 # Live-engine counters bracketed at the same open-complete/RAW markers as the
 # device counters.
 READ_COUNTER_METRICS = {
-    "grant_hits": "tidehunter_nvmeof_live_grant_hits_total",
     "grant_misses": "tidehunter_nvmeof_live_grant_misses_total",
     "grant_evictions": "tidehunter_nvmeof_live_grant_evictions_total",
-    "lane_inflight_samples":
-        "tidehunter_nvmeof_live_lane_inflight_samples_total",
-    "lane_inflight_requests_sum":
-        "tidehunter_nvmeof_live_lane_inflight_requests_sum_total",
-    "lane_inflight_operations_sum":
-        "tidehunter_nvmeof_live_lane_inflight_operations_sum_total",
     "submit_samples": "tidehunter_nvmeof_live_submit_samples_total",
     "submit_seconds": "tidehunter_nvmeof_live_submit_seconds_total",
     "read_enters": "tidehunter_nvmeof_live_read_enters_total",
@@ -801,6 +796,25 @@ READ_COUNTER_METRICS = {
     "leased_packed_page_overlap_wait_seconds":
         "tidehunter_nvmeof_live_leased_packed_page_overlap_wait_seconds_total",
 }
+# Bytes and requests the engine itself submits to storage, over the fabric to
+# the owners (distributed) or to local files, bracketed like the read counters.
+ENGINE_IO_METRICS = {
+    "fabric_write_bytes": "tidehunter_nvmeof_live_completed_write_bytes_total",
+    "fabric_write_requests": "tidehunter_nvmeof_live_completed_write_ops_total",
+    "fabric_read_bytes": "tidehunter_nvmeof_live_completed_read_bytes_total",
+    "fabric_read_requests": "tidehunter_nvmeof_live_completed_read_ops_total",
+    "fabric_recovery_read_bytes": "tidehunter_nvmeof_live_recovery_read_bytes_total",
+    "fabric_control_requests": "tidehunter_nvmeof_live_metadata_requests_total",
+    "fabric_lease_exchanges": "tidehunter_nvmeof_live_lease_exchanges_total",
+    "fabric_adoption_async_exchanges": "tidehunter_nvmeof_live_adoption_async_exchanges_total",
+    "fabric_adoption_sync_exchanges": "tidehunter_nvmeof_live_adoption_sync_exchanges_total",
+    "local_wal_write_bytes": "wal_written_bytes_type",
+    "local_index_flush_bytes": "flushed_bytes",
+    "local_read_bytes": "read_bytes",
+    "local_index_lookup_bytes": "lookup_io_bytes",
+}
+# Vectors that export no series before their first use.
+_LAZY_ENGINE_IO = ("local_index_flush_bytes", "local_read_bytes")
 WRITE_STALL_RAW_KEYS = (
     "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits", "leased_packed_page_overlap_wait_ns",
@@ -885,7 +899,8 @@ def _scrape_read_counters():
             body = response.read().decode("utf-8", "ignore")
     except Exception:
         return None
-    by_metric = {metric: name for name, metric in READ_COUNTER_METRICS.items()}
+    by_metric = {metric: name for name, metric in
+                 (*READ_COUNTER_METRICS.items(), *ENGINE_IO_METRICS.items())}
     values = {}
     for line in body.splitlines():
         line = line.strip()
@@ -907,6 +922,25 @@ def _scrape_read_counters():
     return values or None
 
 
+def _engine_io_deltas(before, after):
+    """Engine byte and request deltas; a quantity the client lacks is absent.
+
+    A lazy vector that was never used exports nothing; it is zero when the same
+    scrape carries the engine's WAL byte vector, which exists from the start.
+    """
+    if before is None or after is None:
+        return None
+    output = {}
+    for field in ENGINE_IO_METRICS:
+        first, second = before.get(field), after.get(field)
+        if field in _LAZY_ENGINE_IO and "local_wal_write_bytes" in after:
+            first, second = first or 0.0, second or 0.0
+        if first is None or second is None or second < first:
+            continue
+        output[field] = int(round(second - first))
+    return output
+
+
 def _read_counter_deltas(before, after):
     """Counter deltas from one bracket; seconds become integer nanoseconds."""
     if before is None or after is None:
@@ -922,9 +956,7 @@ def _read_counter_deltas(before, after):
         delta = after[field] - before[field]
         if field.endswith("_seconds"):
             output[field[:-len("_seconds")] + "_ns"] = int(round(delta * 1e9))
-        elif field in ("grant_hits", "grant_misses", "grant_evictions",
-                       "lane_inflight_samples", "lane_inflight_requests_sum",
-                       "lane_inflight_operations_sum", "submit_samples",
+        elif field in ("grant_misses", "grant_evictions", "submit_samples",
                        "read_enters", "read_io_samples",
                        "read_io_inline_samples", "copy_bytes_avoided",
                        "read_eio_retries", "read_eio_exhausted",
@@ -1834,6 +1866,26 @@ def _read_delta(before, after):
             for index in before}
 
 
+def _between_phase_sample(controller, job, owner_count):
+    """This host's network counters and each owner's CPU and network counters."""
+    owners = []
+    for owner in range(owner_count):
+        try:
+            sample = controller.request(
+                owner, {"action": "owner_anon_sample", "case_id": job["case_id"]},
+                case=job["case_id"], timeout=30)
+            owners.append({"cpu_usage_nsec": sample.get("cpu_usage_nsec"),
+                           "fabric": sample.get("fabric")})
+        except Exception as exc:
+            owners.append({"error": repr(exc)[:256]})
+    coordinator = fabric_counters.sample()
+    if coordinator["missing"]:
+        # A warning only: the report prints what is missing as not measured.
+        print("WARNING: network counters not available: " + "; ".join(coordinator["missing"][:4]),
+              file=sys.stderr, flush=True)
+    return {"coordinator_fabric": coordinator, "owners": owners}
+
+
 def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
               db_label=None, owner_anon_samples=0, owner_count=0,
               diskstats_hosts=None, read_fraction=None, cache_off=False):
@@ -1856,6 +1908,8 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
         # controller a clear phase failure.
         fabrics_before = _fabrics_controllers()
     memory_before = _meminfo_kib(("MemFree", "MemAvailable"))
+    # Owner CPU and network counters are read only before and after a phase.
+    between_before = _between_phase_sample(controller, job, owner_count if is_dist else 0)
     clock = os.sysconf("SC_CLK_TCK") or 100
     started = time.monotonic()
     timed_out = False
@@ -2139,6 +2193,7 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
             (directory / "owners-after.json").write_text(
                 json.dumps({"coordinator": coordinator, "owners": owners,
                             "owner_kernel_queues": owner_queues}))
+    between_after = _between_phase_sample(controller, job, owner_count if is_dist else 0)
     parsed = _parse_report(output)
     raw = _parse_raw(output)
     if raw is not None:
@@ -2331,6 +2386,9 @@ def run_phase(controller, job, paper, argv, log_path, api, *, deadline,
         dmesg = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=10).stdout
         kernel_oom = _kernel_oom_lines(dmesg.splitlines())
     result = {"argv": argv, "exit_status": status, "clean_exit": clean,
+              "between_phase": {"before": between_before, "after": between_after},
+              "engine_io": _engine_io_deltas(phase_read_counters_before,
+                                             phase_read_counters_after),
               "elapsed_seconds": time.monotonic() - started,
               "cpu_seconds": cpu_seconds, "thread_cpu": thread_cpu,
               "client_cpu_seconds": cpu_at_measure,
@@ -3025,13 +3083,11 @@ PARALLEL_REPORT_COLUMNS = (
     "leased_window_bound", "leased_window_frames_mean",
     "leased_window_frames_max", "leased_window_samples",
     "frame_packing",
-    "grant_hits", "grant_misses", "grant_evictions",
+    "grant_misses", "grant_evictions",
     "lane_cpu_share", "lane_cpu_seconds", "submit_samples", "submit_ns",
     "read_enters", "read_io_samples", "read_io_ns",
     "read_io_inline_samples", "read_io_inline_ns", "copy_bytes_avoided",
     "read_eio_retries", "read_eio_exhausted",
-    "lane_inflight_samples", "lane_inflight_requests_sum",
-    "lane_inflight_operations_sum",
     "leased_packed_page_deferrals", "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits",
     "leased_packed_page_overlap_wait_ns",
@@ -3263,7 +3319,6 @@ def _paper_phase_rows(result, spec, job):
             "leased_window_frames_max": phase.get("leased_window_frames_max"),
             "leased_window_samples": phase.get("leased_window_samples"),
             "frame_packing": job.get("frame_packing", "off"),
-            "grant_hits": phase.get("grant_hits"),
             "grant_misses": phase.get("grant_misses"),
             "grant_evictions": phase.get("grant_evictions"),
             "lane_cpu_share": phase.get("lane_cpu_share"),
@@ -3278,11 +3333,6 @@ def _paper_phase_rows(result, spec, job):
             "copy_bytes_avoided": phase.get("copy_bytes_avoided"),
             "read_eio_retries": phase.get("read_eio_retries"),
             "read_eio_exhausted": phase.get("read_eio_exhausted"),
-            "lane_inflight_samples": phase.get("lane_inflight_samples"),
-            "lane_inflight_requests_sum":
-                phase.get("lane_inflight_requests_sum"),
-            "lane_inflight_operations_sum":
-                phase.get("lane_inflight_operations_sum"),
             "leased_packed_page_deferrals":
                 phase.get("leased_packed_page_deferrals"),
             "leased_packed_page_deferral_ns":

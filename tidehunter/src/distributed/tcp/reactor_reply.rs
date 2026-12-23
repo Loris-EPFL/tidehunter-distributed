@@ -159,6 +159,29 @@ request_kind_codes! {
     Request::WaitLiveArchiveRetirementStatus { .. } => (61, "wait_live_archive_retirement_status"),
 }
 
+/// Bytes a request reserves in its session and in the owner queue until its
+/// reply left: its frame or the largest reply it can produce, whichever is
+/// larger. A reply of one record reserves the recycled output buffer, which it
+/// may be written into; every other reply may fill a frame.
+pub(super) fn request_charge(
+    request: &Request,
+    frame_bytes: usize,
+    max_frame_bytes: usize,
+) -> usize {
+    let reply = match request {
+        Request::LeaseLiveExtent { .. }
+        | Request::PreleaseLiveExtent { .. }
+        | Request::AdoptLiveExtent { .. }
+        | Request::DurableProgress { .. }
+        | Request::RenewCoordinatorLease { .. }
+        | Request::SessionProbe { .. }
+        | Request::ReleaseLiveEpochPin { .. }
+        | Request::Seal { .. } => max_frame_bytes.min(super::SPARE_OUTPUT_BYTES),
+        _ => max_frame_bytes,
+    };
+    frame_bytes.max(reply).saturating_add(512)
+}
+
 pub(super) fn queue_response(
     pending: &mut HashMap<u64, ServerPending>,
     id: u64,
@@ -190,19 +213,22 @@ pub(super) fn flush_responses(
 ) -> Result<bool, TcpError> {
     let mut progressed = false;
     for (&id, request) in pending.iter_mut() {
-        if request.ready_response.is_some() {
-            // Check the deadline while the reply is still present, so the
-            // stage note can name a reply that was ready but not queued.
-            let now = Instant::now();
-            if now >= request.deadline {
-                return Err(request.deadline_error(
-                    control,
-                    id,
-                    "had a response ready to send",
-                    now,
-                    replay_stages.describe(id, request, now),
-                ));
-            }
+        // `take` on an empty option still copies the whole response, and this
+        // runs for every pending request on every sweep.
+        if request.ready_response.is_none() {
+            continue;
+        }
+        // Check the deadline while the reply is still present, so the stage
+        // note can name a reply that was ready but not queued.
+        let now = Instant::now();
+        if now >= request.deadline {
+            return Err(request.deadline_error(
+                control,
+                id,
+                "had a response ready to send",
+                now,
+                replay_stages.describe(id, request, now),
+            ));
         }
         let Some(response) = request.ready_response.take() else {
             continue;

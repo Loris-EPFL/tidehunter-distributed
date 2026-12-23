@@ -1504,16 +1504,18 @@ fn result_directory(name: &str) -> tempfile::TempDir {
         .expect("create the result directory")
 }
 
-/// Hang guard for a test task that waits on a marker file another task
-/// writes. The measurement gate bounds its own release wait with
-/// `timeout_seconds`, so this cap only stops a stuck test: it is never the
-/// expected wait and it must stay far above the gate timeout.
-const MARKER_WAIT_HANG_GUARD: Duration = Duration::from_secs(120);
+/// Hang guard for a wait on an event of the run under test. It only stops a
+/// stuck test and is never the expected wait, so a slow host cannot reach it.
+const HANG_GUARD: Duration = Duration::from_secs(120);
+
+/// Measurement-gate timeout for cases whose release must arrive: the same hang
+/// guard in the configuration's unit.
+const GATE_HANG_GUARD_SECS: u64 = HANG_GUARD.as_secs();
 
 /// Wait until another task creates `marker`. The poll observes progress
 /// (the file appears); only the cap treats a missing file as a failure.
 async fn wait_for_marker(marker: &Path) {
-    let waited = tokio::time::timeout(MARKER_WAIT_HANG_GUARD, async {
+    let waited = tokio::time::timeout(HANG_GUARD, async {
         while !marker.exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -1521,7 +1523,7 @@ async fn wait_for_marker(marker: &Path) {
     .await;
     assert!(
         waited.is_ok(),
-        "marker {} was not created within {MARKER_WAIT_HANG_GUARD:?}",
+        "marker {} was not created within {HANG_GUARD:?}",
         marker.display()
     );
 }
@@ -1878,7 +1880,7 @@ async fn stalled_sample_writer_fails_interference_without_delaying_admission_or_
     let oracle = Arc::new(KeyOracle::new(false, 0, false).unwrap());
     let recorder = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
     let (result, status) = tokio::time::timeout(
-        Duration::from_secs(2),
+        HANG_GUARD,
         run_interference_phase(
             &backend,
             &config,
@@ -2175,13 +2177,13 @@ async fn idle_worker_starts_replacement_while_first_request_is_gated() {
 
     pool.try_dispatch(read(0), "measurement", 0, deadline, false, None)
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), slow_started_rx)
+    tokio::time::timeout(HANG_GUARD, slow_started_rx)
         .await
         .unwrap()
         .unwrap();
     pool.try_dispatch(read(1), "measurement", 0, deadline, false, None)
         .unwrap();
-    let fast = tokio::time::timeout(Duration::from_secs(5), pool.receive())
+    let fast = tokio::time::timeout(HANG_GUARD, pool.receive())
         .await
         .unwrap()
         .unwrap();
@@ -2190,7 +2192,7 @@ async fn idle_worker_starts_replacement_while_first_request_is_gated() {
 
     pool.try_dispatch(read(2), "measurement", 0, deadline, false, None)
         .unwrap();
-    let replacement = tokio::time::timeout(Duration::from_secs(5), pool.receive()).await;
+    let replacement = tokio::time::timeout(HANG_GUARD, pool.receive()).await;
     let (replacement, completed_while_slow_pending) = match replacement {
         Ok(Ok(completion)) => {
             let completion_id = completion.id;
@@ -3315,7 +3317,7 @@ async fn write_snapshot_precedes_completion_gate_without_finishing_profile() {
     config.measurement_completion_gate = Some(crate::config::MeasurementGateConfig {
         ready_file: ready.clone(),
         release_file: release.clone(),
-        timeout_seconds: 2,
+        timeout_seconds: GATE_HANG_GUARD_SECS,
     });
     let controller = tokio::spawn(async move {
         wait_for_marker(&ready).await;
@@ -3539,7 +3541,7 @@ async fn failed_drain_and_stalled_finalizer_still_publish_terminal_artifacts() {
     config.limits.deadline_seconds = 1;
     config.limits.shutdown_grace_seconds = 1;
     let outcome = tokio::time::timeout(
-        Duration::from_secs(5),
+        HANG_GUARD,
         run(backend, config, &output, prometheus::Registry::new()),
     )
     .await;
@@ -3557,7 +3559,7 @@ async fn failed_drain_and_stalled_finalizer_still_publish_terminal_artifacts() {
             .unwrap()
             .contains("shutdown grace")
     );
-    started.recv_timeout(Duration::from_secs(1)).unwrap();
+    started.recv_timeout(HANG_GUARD).unwrap();
     let _ = mutation_release.send(());
     let _ = finish_release.send(());
 }
@@ -3684,13 +3686,13 @@ async fn measurement_completion_gate_waits_for_release_with_process_live() {
     let gate = crate::config::MeasurementGateConfig {
         ready_file: ready_file.clone(),
         release_file: release_file.clone(),
-        timeout_seconds: 2,
+        timeout_seconds: GATE_HANG_GUARD_SECS,
     };
     let controller = tokio::spawn(async move {
         wait_for_marker(&ready_file).await;
         std::fs::write(release_file, b"observed\n").unwrap();
     });
-    wait_for_measurement_gate(&gate, Instant::now() + Duration::from_secs(3))
+    wait_for_measurement_gate(&gate, Instant::now() + HANG_GUARD)
         .await
         .unwrap();
     controller.await.unwrap();
@@ -3833,16 +3835,12 @@ fn live_interval_requires_complete_monotone_route_counters() {
     });
     // Counters added with the multi-flight lanes; every one must be present to difference.
     for name in [
-        "lane_inflight_samples",
-        "lane_inflight_request_sum",
-        "lane_inflight_op_sum",
         "delivery_ns",
         "delivery_samples",
         "controller_connect_ns",
         "controller_connect_samples",
         "controller_disconnect_ns",
         "controller_disconnect_samples",
-        "grant_hits",
         "grant_misses",
         "grant_evictions",
         "copy_bytes_avoided",
@@ -3917,7 +3915,6 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "actor_busy_ns",
         "actor_busy_samples",
         "actor_passes",
-        "actor_spin_hits",
         "actor_parks",
         "inline_installs",
         "leased_seal_members",
@@ -3931,53 +3928,8 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "adoption_frontier_samples",
         "control_adoption_waits",
         "control_adoption_wait_ns",
-        // Always-on lock evidence: every class is a required delta field.
+        // Lock evidence: every class is a required delta field.
         // It is present in a boundary snapshot of this binary in every run.
-        "lock_lane_driver_acquisitions",
-        "lock_lane_driver_contended",
-        "lock_lane_driver_wait_ns",
-        "lock_lane_driver_hold_ns",
-        "lock_lane_driver_hold_samples",
-        "lock_lane_ring_acquisitions",
-        "lock_lane_ring_contended",
-        "lock_lane_ring_wait_ns",
-        "lock_lane_ring_hold_ns",
-        "lock_lane_ring_hold_samples",
-        "lock_flight_registry_acquisitions",
-        "lock_flight_registry_contended",
-        "lock_flight_registry_wait_ns",
-        "lock_flight_registry_hold_ns",
-        "lock_flight_registry_hold_samples",
-        "lock_lane_client_acquisitions",
-        "lock_lane_client_contended",
-        "lock_lane_client_wait_ns",
-        "lock_lane_client_hold_ns",
-        "lock_lane_client_hold_samples",
-        "lock_lanes_acquisitions",
-        "lock_lanes_contended",
-        "lock_lanes_wait_ns",
-        "lock_lanes_hold_ns",
-        "lock_lanes_hold_samples",
-        "lock_inline_waker_acquisitions",
-        "lock_inline_waker_contended",
-        "lock_inline_waker_wait_ns",
-        "lock_inline_waker_hold_ns",
-        "lock_inline_waker_hold_samples",
-        "lock_batch_signal_acquisitions",
-        "lock_batch_signal_contended",
-        "lock_batch_signal_wait_ns",
-        "lock_batch_signal_hold_ns",
-        "lock_batch_signal_hold_samples",
-        "lock_flight_signal_acquisitions",
-        "lock_flight_signal_contended",
-        "lock_flight_signal_wait_ns",
-        "lock_flight_signal_hold_ns",
-        "lock_flight_signal_hold_samples",
-        "lock_inline_signal_acquisitions",
-        "lock_inline_signal_contended",
-        "lock_inline_signal_wait_ns",
-        "lock_inline_signal_hold_ns",
-        "lock_inline_signal_hold_samples",
         "lock_index_row_acquisitions",
         "lock_index_row_contended",
         "lock_index_row_wait_ns",
@@ -4064,7 +4016,6 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "actor_busy_ns",
         "actor_busy_samples",
         "actor_passes",
-        "actor_spin_hits",
         "actor_parks",
         "inline_installs",
         "leased_seal_members",
@@ -4078,53 +4029,8 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "adoption_frontier_samples",
         "control_adoption_waits",
         "control_adoption_wait_ns",
-        // Always-on lock evidence: every class is a required delta field.
+        // Lock evidence: every class is a required delta field.
         // It is present in a boundary snapshot of this binary in every run.
-        "lock_lane_driver_acquisitions",
-        "lock_lane_driver_contended",
-        "lock_lane_driver_wait_ns",
-        "lock_lane_driver_hold_ns",
-        "lock_lane_driver_hold_samples",
-        "lock_lane_ring_acquisitions",
-        "lock_lane_ring_contended",
-        "lock_lane_ring_wait_ns",
-        "lock_lane_ring_hold_ns",
-        "lock_lane_ring_hold_samples",
-        "lock_flight_registry_acquisitions",
-        "lock_flight_registry_contended",
-        "lock_flight_registry_wait_ns",
-        "lock_flight_registry_hold_ns",
-        "lock_flight_registry_hold_samples",
-        "lock_lane_client_acquisitions",
-        "lock_lane_client_contended",
-        "lock_lane_client_wait_ns",
-        "lock_lane_client_hold_ns",
-        "lock_lane_client_hold_samples",
-        "lock_lanes_acquisitions",
-        "lock_lanes_contended",
-        "lock_lanes_wait_ns",
-        "lock_lanes_hold_ns",
-        "lock_lanes_hold_samples",
-        "lock_inline_waker_acquisitions",
-        "lock_inline_waker_contended",
-        "lock_inline_waker_wait_ns",
-        "lock_inline_waker_hold_ns",
-        "lock_inline_waker_hold_samples",
-        "lock_batch_signal_acquisitions",
-        "lock_batch_signal_contended",
-        "lock_batch_signal_wait_ns",
-        "lock_batch_signal_hold_ns",
-        "lock_batch_signal_hold_samples",
-        "lock_flight_signal_acquisitions",
-        "lock_flight_signal_contended",
-        "lock_flight_signal_wait_ns",
-        "lock_flight_signal_hold_ns",
-        "lock_flight_signal_hold_samples",
-        "lock_inline_signal_acquisitions",
-        "lock_inline_signal_contended",
-        "lock_inline_signal_wait_ns",
-        "lock_inline_signal_hold_ns",
-        "lock_inline_signal_hold_samples",
         "lock_index_row_acquisitions",
         "lock_index_row_contended",
         "lock_index_row_wait_ns",
@@ -4367,7 +4273,7 @@ async fn the_relocation_marker_is_written_before_the_request() {
     config.measurement_completion_gate = Some(crate::config::MeasurementGateConfig {
         ready_file: ready.clone(),
         release_file: release.clone(),
-        timeout_seconds: 2,
+        timeout_seconds: GATE_HANG_GUARD_SECS,
     });
     let controller = tokio::spawn(async move {
         wait_for_marker(&ready).await;

@@ -5,7 +5,7 @@
 //! not weakened load/store pairs. The injected bug model omits the retirement
 //! check on release and must fail under `check_dfs`.
 
-use super::{Acquire, Checkout, Release, Retire, RetireGate, RingPool};
+use super::{Acquire, ActiveCalls, Checkout, Release, Retire, RetireGate, RingPool};
 use crate::sync::{AtomicBool, AtomicUsize, Ordering};
 use shuttle::sync::Arc;
 use shuttle::thread;
@@ -16,6 +16,7 @@ const CI_ITERATIONS: usize = 100;
 const SEED_RETIRE: u64 = 0x5eed_1011;
 const SEED_POOL: u64 = 0x5eed_1012;
 const SEED_STORM: u64 = 0x5eed_1013;
+const SEED_STOP: u64 = 0x5eed_1014;
 
 fn join<T>(handle: shuttle::thread::JoinHandle<T>) -> T {
     match handle.join() {
@@ -190,6 +191,97 @@ fn slot_storm_keeps_the_bound() {
     }
     let (a, b) = (pool.try_checkout(0), pool.try_checkout(1));
     assert!(a.is_some() && b.is_some(), "all slots returned");
+}
+
+/// Two calls race a stop. A call that did not see the stop flag must finish
+/// before the stopper tears down.
+fn a_stop_waits_for_every_call_that_missed_the_flag() {
+    let calls = Arc::new(ActiveCalls::new(2));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let torn_down = Arc::new(AtomicBool::new(false));
+    let callers: Vec<_> = (0..2)
+        .map(|shard| {
+            let calls = Arc::clone(&calls);
+            let stopped = Arc::clone(&stopped);
+            let torn_down = Arc::clone(&torn_down);
+            thread::spawn(move || {
+                let _call = calls.enter(shard);
+                if !stopped.load(Ordering::SeqCst) {
+                    thread::yield_now();
+                    assert!(
+                        !torn_down.load(Ordering::SeqCst),
+                        "the stop did not wait for shard {shard}"
+                    );
+                }
+            })
+        })
+        .collect();
+    let stop = thread::spawn(move || {
+        stopped.store(true, Ordering::SeqCst);
+        while !calls.idle() {
+            thread::yield_now();
+        }
+        torn_down.store(true, Ordering::SeqCst);
+    });
+    for caller in callers {
+        join(caller);
+    }
+    join(stop);
+}
+
+/// Injected bug: the call reads the flag before it is counted.
+fn a_call_counted_after_the_flag_check_is_detected() {
+    let calls = Arc::new(ActiveCalls::new(1));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let torn_down = Arc::new(AtomicBool::new(false));
+    let caller = {
+        let calls = Arc::clone(&calls);
+        let stopped = Arc::clone(&stopped);
+        let torn_down = Arc::clone(&torn_down);
+        thread::spawn(move || {
+            let missed = !stopped.load(Ordering::SeqCst);
+            let _call = calls.enter(0);
+            if missed {
+                assert!(
+                    !torn_down.load(Ordering::SeqCst),
+                    "the stop did not wait for the call"
+                );
+            }
+        })
+    };
+    let stop = thread::spawn(move || {
+        stopped.store(true, Ordering::SeqCst);
+        while !calls.idle() {
+            thread::yield_now();
+        }
+        torn_down.store(true, Ordering::SeqCst);
+    });
+    join(caller);
+    join(stop);
+}
+
+#[test]
+fn a_stop_waits_for_every_call_that_missed_the_flag_under_shuttle() {
+    shuttle::check_random_with_seed(
+        a_stop_waits_for_every_call_that_missed_the_flag,
+        SEED_STOP,
+        CI_ITERATIONS,
+    );
+}
+
+#[test]
+fn a_call_counted_after_the_flag_check_is_detected_under_shuttle() {
+    let result = std::panic::catch_unwind(|| {
+        shuttle::check_random_with_seed(
+            a_call_counted_after_the_flag_check_is_detected,
+            SEED_STOP,
+            DFS_ITERATIONS,
+        );
+    });
+    assert!(
+        result.is_err(),
+        "the injected late count must fail the model"
+    );
 }
 
 #[test]

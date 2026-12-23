@@ -163,7 +163,6 @@ impl Differential {
                 .expect("publish");
         }
         self.table.advance_applied(version(sequence + 1));
-        self.cuts.set_durable(version(sequence + 1));
     }
 
     /// One forced pass: flushes every dirty cell, waits for the flushers, and
@@ -291,7 +290,7 @@ fn cached_and_uncached_hybrids_read_the_same_across_flush_promotion_relocation_a
     for table in [&cached, &uncached] {
         let ks = table.ks();
         let cell = table.cell();
-        let (view, latch) = table
+        let view = table
             .table
             .relocation_view(ks, &cell, cut)
             .expect("relocation view");
@@ -318,7 +317,6 @@ fn cached_and_uncached_hybrids_read_the_same_across_flush_promotion_relocation_a
                 &[(0u32, 1u64, 2_000_000u64)],
             )
             .expect("relocation apply");
-        drop(latch);
     }
     assert_identical(&cached, &uncached, cut, "after the relocation");
     for table in [&cached, &uncached] {

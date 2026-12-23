@@ -49,6 +49,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import analyze
 import campaign
 import cloud_campaign
+import fabric_counters
 import floors
 import cloud_layout
 import ack_contract as contracts
@@ -1370,6 +1371,21 @@ def require_supported_nvme_route(job):
 
 class SnapshotTimeout(InfrastructureError):
     """A read-only snapshot did not produce an admitted receipt in time."""
+
+
+def call_every(function, items, *, workers=5):
+    """`function` of every item, in parallel. `Executor.map` cancels the calls not
+    yet started when an earlier one raises, so a stop would miss hosts. This waits
+    for all of them, then raises the first error in item order with the others
+    as its notes."""
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(function, item) for item in items]
+    errors = [error for future in futures if (error := future.exception()) is not None]
+    if errors:
+        for other in errors[1:]:
+            errors[0].add_note("also failed: " + repr(other))
+        raise errors[0]
+    return [future.result() for future in futures]
 
 
 def read_only_snapshot(request):
@@ -2761,7 +2777,7 @@ def admit_prepared_live_client(live_client, prep):
                     queue_geometry=prep["queue_geometry"])
     if "export_mode" in prep:
         expected["export_mode"] = "per_owner"
-    for key, default in (("lease_ahead", True), ("polled_writes", False), ("leased_write_window", None)):
+    for key, default in (("polled_writes", False), ("leased_write_window", None)):
         if key in live_client or key in prep:
             expected[key] = prep.get(key, default)
     if "write_mode" in prep:  # Only an admitted archive binary requests this key.
@@ -2830,8 +2846,7 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
     if job.get("nvmeof_route") == "live":
         live_transport = {"tidehunter_nvme_tcp": "tcp", "tidehunter_nvme_rdma": "rdma"}.get(job["backend"])
         prep["live_nvmeof"] = live_nvme_preparation(config, case, live_transport)
-        prep["live_nvmeof"].update(lease_ahead=job.get("live_lease_ahead", True),
-                                   polled_writes=job.get("live_polled_writes", False),
+        prep["live_nvmeof"].update(polled_writes=job.get("live_polled_writes", False),
                                    leased_write_window=job.get("live_leased_write_window"),
                                    queue_geometry={"io_queues": job.get("live_io_queues", 4),
                                                    "queue_size": job.get("live_io_queue_size", 128),
@@ -4369,6 +4384,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
                        for path in sorted(Path("/sys/block").glob("nvme*/device/model"))}
         infiniband = Path("/sys/class/infiniband")
         irdma_version = Path("/sys/module/irdma/version")
+        multipath = Path("/sys/module/nvme_core/parameters/multipath")
         record = {"kernel": command(["uname", "-r"], timeout=10).strip(),
                   "cmdline": Path("/proc/cmdline").read_text().strip(),
                   "os_pretty_name": pretty_name,
@@ -4377,6 +4393,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
                   "cpus": int(command(["nproc"], timeout=10).strip()),
                   "cpu_model": cpu_model,
                   "nvme_models": nvme_models,
+                  "nvme_core_multipath": multipath.read_text().strip() if multipath.is_file() else None,
                   "infiniband": sorted(path.name for path in infiniband.iterdir())
                                  if infiniband.is_dir() else [],
                   "irdma_version": irdma_version.read_text().strip() if irdma_version.is_file() else None,
@@ -4463,6 +4480,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 break
         if rss_anon is None:
             raise SafetyError("owner process status has no RssAnon: " + str(pid))
+        cpu_usage = str(status.get("CPUUsageNSec"))
         meminfo = {}
         for line in Path("/proc/meminfo").read_text().splitlines():
             name, _, rest = line.partition(":")
@@ -4500,7 +4518,9 @@ def guest_operation(config, request, clients, *, local_mode=None):
             dmesg_text = command(["dmesg"], timeout=10)
         except Exception:
             dmesg_text = ""
-        return {"case_id": case_id, "host_index": index, "unit": unit, "pid": pid,
+        return {"cpu_usage_nsec": int(cpu_usage) if cpu_usage.isdigit() else None,
+                "fabric": fabric_counters.sample(),
+                "case_id": case_id, "host_index": index, "unit": unit, "pid": pid,
                 "rss_anon_bytes": rss_anon,
                 "memory_peak_bytes": int(status.get("MemoryPeak") or 0),
                 "meminfo": meminfo,
@@ -5241,8 +5261,9 @@ class Controller:
         # A retry gets a fresh operation key only for a genuinely read-only
         # snapshot. The measurement gate remains closed until all hosts return.
         cancelled = threading.Event()
+        read_only = read_only_snapshot(request)
         def capture(index):
-            if index == -1 or not read_only_snapshot(request) or timeout < 4:
+            if index == -1 or not read_only or timeout < 4:
                 return self.request(index, request, case=case, timeout=timeout, export=export)
             end = min(self.end if export else self.work_end, self.clock() + timeout)
             first = min(60, max(1, timeout - 10))
@@ -5270,8 +5291,10 @@ class Controller:
             for future in futures:
                 if future in done and future.exception() is not None:
                     cancelled.set()
-                    for pending in futures:
-                        pending.cancel()
+                    # A mutation, above all a stop, must reach every host.
+                    if read_only:
+                        for pending in futures:
+                            pending.cancel()
                     raise future.exception()
             return [future.result() for future in futures] + [
                 {"inactive": True} for _ in range(active_count, host_count)]
@@ -5279,8 +5302,8 @@ class Controller:
             # A read-only snapshot may still be finishing on another host, but
             # it cannot release the case gate or mutate the measured state.
             # Mutations must settle before cleanup can safely begin.
-            pool.shutdown(wait=not (cancelled.is_set() and read_only_snapshot(request)),
-                          cancel_futures=cancelled.is_set())
+            pool.shutdown(wait=not (cancelled.is_set() and read_only),
+                          cancel_futures=cancelled.is_set() and read_only)
 
     def bootstrap(self):
         self.root.mkdir(parents=True, exist_ok=False)
@@ -5932,8 +5955,8 @@ class Controller:
             if result.get("complete") is not True:
                 raise InfrastructureError("owner lifecycle failed: " + json.dumps(result))
             return result
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            return list(pool.map(execute, sorted(self.active_tide[2]) if self.active_tide else range(len(self.config["fleet"]["nodes"]))))
+        return call_every(execute, sorted(self.active_tide[2]) if self.active_tide
+                          else range(len(self.config["fleet"]["nodes"])))
 
     def refresh_owner_receipts(self, options, rows):
         """After an owner restart, replace each receipt copy with the new process's own receipt.
@@ -6251,8 +6274,7 @@ class Controller:
             if action == "start" and result.get("complete") is not True and result.get("cleanup_complete") is True:
                 host["trace_already_stopped"] = result
             return result
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            return list(pool.map(capture, active["hosts"]))
+        return call_every(capture, active["hosts"])
 
     def disconnect_nvme(self, *, drained):
         active = self.active_nvme

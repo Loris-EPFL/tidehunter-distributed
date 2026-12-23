@@ -47,8 +47,8 @@ pub(crate) use host_session::HostClient;
 pub(super) use host_session::serve_host_session;
 pub(super) use reply::Envelope;
 use reply::{
-    flush_responses, pop_retired, queue_response, request_kind_code, request_kind_name,
-    retire_responses,
+    flush_responses, pop_retired, queue_response, request_charge, request_kind_code,
+    request_kind_name, retire_responses,
 };
 use wait::IdleWait;
 
@@ -56,6 +56,8 @@ pub(super) const TLS_BUFFER_BYTES: usize = 256 * 1024;
 pub(super) const SESSION_REQUESTS: usize = 32;
 pub(super) const SESSION_BYTES: usize = 256 * 1024 * 1024;
 const PROGRESS_BYTES: usize = 64 * 1024;
+/// Largest output buffer a session keeps for its next reply.
+const SPARE_OUTPUT_BYTES: usize = 1024 * 1024;
 /// Adoptions this owner session holds in its own lane, waiting behind a control
 /// request. One writer session issues one adoption at a time (its reply owns
 /// the control slot) and can retry one refused round, so four is a bound, not a
@@ -274,8 +276,26 @@ impl Session {
         Ok(Self::from_parts(None, sock, 0, false))
     }
     fn queue<T: Serialize>(&mut self, id: u64, body: &T, limit: usize) -> Result<(), TcpError> {
+        // A frame refused by its size counts as a failed encode too.
         let began = self.time_work.then(Instant::now);
-        let queued = self.queue_inner(id, body, limit);
+        let queued = self
+            .queue_size(id, body, limit)
+            .and_then(|size| self.queue_inner(id, body, limit, size));
+        self.stats.frame_encode.record(began, &queued);
+        queued.map(|_| ())
+    }
+
+    /// Queues one frame of `size` bytes, which [`Self::queue_size`] returned
+    /// for the same `id`, `body` and `limit`.
+    fn queue_sized<T: Serialize>(
+        &mut self,
+        id: u64,
+        body: &T,
+        limit: usize,
+        size: usize,
+    ) -> Result<(), TcpError> {
+        let began = self.time_work.then(Instant::now);
+        let queued = self.queue_inner(id, body, limit, size);
         self.stats.frame_encode.record(began, &queued);
         queued.map(|_| ())
     }
@@ -321,6 +341,7 @@ impl Session {
         id: u64,
         body: &T,
         limit: usize,
+        size: usize,
     ) -> Result<usize, TcpError> {
         if self.closed {
             return Err(TcpError::new("session is closed"));
@@ -330,12 +351,6 @@ impl Session {
             id,
             body,
         };
-        let size = wire_codec(limit)
-            .serialized_size(&message)
-            .map_err(TcpError::component)? as usize;
-        if size == 0 || size > limit {
-            return Err(TcpError::new("frame length exceeds limit"));
-        }
         let retained = self.spare_output.capacity().max(size + 4);
         if self.output.len() == SESSION_REQUESTS || !self.output_fits(retained) {
             return Err(TcpError::new("session output credit exceeded"));
@@ -374,11 +389,10 @@ impl Session {
             return;
         }
         let notice = Response::Error(message.into());
-        if !self
-            .queue_size(0, &notice, limit)
-            .is_ok_and(|size| self.can_queue(size))
-            || self.queue(0, &notice, limit).is_err()
-        {
+        let Ok(size) = self.queue_size(0, &notice, limit) else {
+            return;
+        };
+        if !self.can_queue(size) || self.queue_sized(0, &notice, limit, size).is_err() {
             return;
         }
         // Every turn that reports progress wrote or retired bytes of a finite
@@ -746,7 +760,7 @@ impl Session {
             }
             self.submitted -= 1;
             self.output_bytes -= output.retained_bytes;
-            if output.bytes.capacity() <= 1024 * 1024
+            if output.bytes.capacity() <= SPARE_OUTPUT_BYTES
                 && output.bytes.capacity() > self.spare_output.capacity()
             {
                 self.spare_output = output.bytes;
@@ -1167,32 +1181,40 @@ impl Client {
     /// Progress the session's control exchanges (the leased writer's adoption
     /// and lease replies). A failure fails the connection.
     pub(crate) fn progress_session(&mut self) -> Result<(), TcpError> {
-        if let Err(error) = self.progress_correlated() {
-            self.fail_connection();
-            // A write worker's client resumes the leased write path instead of
-            // failing the database for a transport break (W1). Every other
-            // client keeps the fail-stop contract.
-            if self.break_kind(&error).is_some() {
-                // The control session is what failed, so the queue is kept and
-                // its outstanding CQEs are harvested as usual.
-                self.record_original_break(
-                    super::live_client::BreakKind::Session,
-                    "progress_session",
-                    &error,
-                );
-                self.resume_after_break(super::live_client::BreakKind::Session)?;
-                return Ok(());
-            }
-            return Err(error);
+        match self.progress_correlated() {
+            Ok(()) => Ok(()),
+            Err(error) => self.session_failed("progress_session", error),
         }
-        Ok(())
     }
-    pub(super) fn pause_session_poll(&mut self, polling: &mut ActivePoll) {
+
+    /// Fails the connection after `error` on the control session. `Ok` when a
+    /// write worker's client resumed a transport break.
+    fn session_failed(&mut self, stage: &'static str, error: TcpError) -> Result<(), TcpError> {
+        self.fail_connection();
+        // A write worker's client resumes the leased write path instead of
+        // failing the database for a transport break (W1). Every other client
+        // keeps the fail-stop contract.
+        if self.break_kind(&error).is_some() {
+            // The control session is what failed, so the queue is kept and its
+            // outstanding CQEs are harvested as usual.
+            self.record_original_break(super::live_client::BreakKind::Session, stage, &error);
+            self.resume_after_break(super::live_client::BreakKind::Session)?;
+            return Ok(());
+        }
+        Err(error)
+    }
+    pub(super) fn pause_session_poll(&mut self, polling: &mut ActivePoll) -> Result<(), TcpError> {
+        if let Some((id, _)) = self.reactor.control
+            && self.park_reply(id)?
+        {
+            return Ok(());
+        }
         polling.pause(
             self.polling,
             self.stream.is_fabric(),
             self.reactor.progressed,
         );
+        Ok(())
     }
     fn progress_correlated(&mut self) -> Result<(), TcpError> {
         self.progress_correlated_at(Instant::now())
@@ -1244,6 +1266,14 @@ impl Client {
         Ok(())
     }
 
+    /// Ends the wait for the submitted control reply at `bound` at the latest.
+    /// A lifecycle request's own budget is longer than the data timeout; a
+    /// caller with a deadline of its own hands it down here.
+    pub(super) fn bound_control_reply(&mut self, bound: Instant) {
+        if let Some((_, deadline)) = &mut self.reactor.control {
+            *deadline = (*deadline).min(bound);
+        }
+    }
     /// Nonblocking control slot of the live route (and of reactor tests).
     pub(super) fn submit_control(
         &mut self,
@@ -1267,7 +1297,8 @@ impl Client {
             return Ok(false);
         }
         let id = self.reactor.allocate_id()?;
-        self.stream.queue(id, request, self.frame_limit)?;
+        self.stream
+            .queue_sized(id, request, self.frame_limit, size)?;
         self.reactor.control = Some((id, deadline));
         self.reactor.control_request = Some(request_kind_name(request));
         self.reactor.control_decode_ns = 0;
@@ -1316,7 +1347,7 @@ impl Client {
             if self.take_control().is_some() {
                 return Ok(());
             }
-            if !self.park_progress(id)? {
+            if !self.park_reply(id)? {
                 polling.pause(
                     self.polling,
                     self.stream.is_fabric(),
@@ -1362,7 +1393,8 @@ impl Client {
             );
         }
         let queue_began = profile.as_ref().map(|_| Instant::now());
-        self.stream.queue(id, request, self.frame_limit)?;
+        self.stream
+            .queue_sized(id, request, self.frame_limit, queue_size)?;
         if let Some(profile) = profile.as_deref_mut() {
             profile.request_encode_ns += size_ns + queue_began.map_or(0, elapsed_ns);
             profile.request_encode_count += 1;
@@ -1398,7 +1430,7 @@ impl Client {
                     response => Ok(response),
                 };
             }
-            if !self.park_progress(id)? {
+            if !self.park_reply(id)? {
                 polling.pause(
                     self.polling,
                     self.stream.is_fabric(),
@@ -1603,7 +1635,7 @@ pub(super) fn serve_session(
     stream.attach_owner_transport(&node.control_context.transport);
     let result = (|| {
         while !shutdown.is_stopped() && !node.is_closed() {
-            progress.begin_sweep()?;
+            progress.begin_sweep(limits.polling)?;
             let now = Instant::now();
             let sweep_gap = if let Some(profile) = diagnostics.as_mut() {
                 profile.polling.progress_sweeps += 1;
@@ -1870,7 +1902,7 @@ pub(super) fn serve_session(
                         rustls::pki_types::UnixTime::now(),
                     )?;
                 }
-                let charge = frame_bytes.max(limits.max_frame_bytes).saturating_add(512);
+                let charge = request_charge(&envelope.body, frame_bytes, limits.max_frame_bytes);
                 if charge > SESSION_BYTES {
                     return Err(TcpError::new("request exceeds session byte credits"));
                 }
@@ -2033,8 +2065,8 @@ pub(super) fn serve_session(
                     // Correlated refusal before admission; the session stays open.
                     queue_response(&mut pending, id, Response::Error(reason.into()))?;
                 } else {
-                    let notify = progress.notify(&request)?;
-                    let is_progress = notify.is_some();
+                    let is_progress = matches!(request, Request::DurableProgress { .. });
+                    let notify = progress.notify(limits.polling, &request)?;
                     let work = control::ControlWork {
                         id,
                         session: session_id,
@@ -2106,18 +2138,17 @@ pub(super) fn serve_session(
             if progressed {
                 idle_since = Instant::now();
             }
-            let quiet = held_request.is_none()
-                && controls.is_empty()
-                && adoptions.is_empty()
-                && workers == 1;
+            let quiet = held_request.is_none() && controls.is_empty() && adoptions.is_empty();
             if progress.park(
                 &mut stream,
                 progressed,
                 quiet,
+                workers,
+                limits.polling,
                 &pending,
                 diagnostics.as_mut(),
             )? {
-                // The durable-progress lane waited on readiness.
+                // Waited for a worker's reply or the peer.
             } else {
                 match stream.idle_wait(
                     limits,

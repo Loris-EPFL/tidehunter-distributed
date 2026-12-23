@@ -1012,12 +1012,19 @@ exported before the exact-owned fleet termination attempt.
   Response recheck wait/work/deferrals and output queue/submit/retire spans are monotonic
   local residence, may overlap existing timing and are not one-way network,
   hardware RTT or pure NVMe latency.
-* Always-on adapter stages expose cumulative `<stage>_ns`, `_calls` and
-  `_errors`: `write_gate_wait`, `scalar_read`, `bulk_read`, `write_commit`,
+* Adapter stages expose cumulative `<stage>_ns`, `_calls` and
+  `_errors`. `write_gate_wait` and the `write_commit` time record only while a
+  write profile or write timeline is armed; `write_commit_calls` counts every
+  remote commit and `write_commit_timed_calls` the commits whose time is in
+  `write_commit_ns`. The stages: `write_gate_wait`, `scalar_read`, `bulk_read`, `write_commit`,
   `read_submit`, `read_admission_wait`, `read_detached_wait` and `read_finish`.
+  `scalar_read` and `bulk_read` record only while the read profile selects
+  reads; `scalar_read_ns_available` and `bulk_read_ns_available` show that one
+  was requested.
   The old owner-wait fields were removed with the adapter owner mutex.
-  Ordinary remote writers hold a shared maintenance gate; maintenance takes it
-  exclusively. Native retains the exclusive durability gate.
+  Ordinary remote writers hold their thread's shard of a gate that only a
+  diagnostic arm or disarm takes whole; a flush stops no writer. Native retains
+  the exclusive durability gate.
   `remote_timing_available` distinguishes unsupported remote stages.
   Scalar/bulk/commit totals overlap nested work, not extra elapsed intervals.
   Bulk totals count bounded windows; API counts remain `read_calls/read_keys`.

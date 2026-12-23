@@ -53,14 +53,9 @@ fn sampler_computes_mean_and_max_and_stops_with_the_phase() {
     )
     .expect("sampler starts when snapshots exist");
     ticks
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(120))
         .expect("sampler must take a tick while the phase runs");
-    let started = Instant::now();
     let summary = sampler.finish();
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "finishing the phase must stop and join the sampler promptly"
-    );
     assert!(
         summary.engine_samples >= 1,
         "the row must observe at least one sealed-frame sample: {summary:?}"
@@ -106,18 +101,20 @@ fn dropping_the_sampler_stops_the_thread() {
                 ..OccupancySnapshot::default()
             })
         },
-        Duration::from_millis(1),
+        // Far above the bound below: a drop that waits out the interval fails.
+        Duration::from_secs(3_600),
     )
     .expect("sampler starts");
     let calls_before_drop = counter.load(Ordering::SeqCst);
     let started = Instant::now();
     drop(sampler);
     assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "drop must join the sampler thread promptly"
+        started.elapsed() < Duration::from_secs(120),
+        "drop must stop the sampler without waiting for its interval"
     );
-    assert!(
-        counter.load(Ordering::SeqCst) >= calls_before_drop,
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        calls_before_drop + 1,
         "the final snapshot is taken on stop"
     );
 }

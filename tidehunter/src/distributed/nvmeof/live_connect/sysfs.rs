@@ -376,19 +376,21 @@ pub(super) struct OwnedDisk {
 }
 
 /// Visible namespace disks of the controller at `ctrl` (canonical sysfs path):
-/// its own disks and the native multipath heads that link to it. Entries that
-/// disappear during the scan are skipped.
+/// its own disks and the native multipath heads that link to it. Only names
+/// that `wanted` accepts are inspected. Entries that disappear during the scan
+/// are skipped.
 pub(super) fn owned_visible_disks(
     block_root: &Path,
     ctrl: &Path,
     controller: &str,
+    wanted: impl Fn(&str) -> bool,
 ) -> io::Result<Vec<OwnedDisk>> {
     let mut disks = Vec::new();
     for entry in std::fs::read_dir(block_root)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !namespace_name(name) {
+        if !namespace_name(name) || !wanted(name) {
             continue;
         }
         let p = entry.path();
@@ -686,7 +688,7 @@ pub(super) fn lock_controller_disks(
     deadline: Instant,
 ) -> io::Result<Vec<File>> {
     let mut opened = Vec::new();
-    for disk in owned_visible_disks(block_root, ctrl, controller)? {
+    for disk in owned_visible_disks(block_root, ctrl, controller, |_| true)? {
         let Some(dev) = scan_attribute(&disk.sysfs.join("dev"))? else {
             continue;
         };

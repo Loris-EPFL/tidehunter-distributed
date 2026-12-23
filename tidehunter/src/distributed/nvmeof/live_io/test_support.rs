@@ -19,6 +19,18 @@ impl LiveIo {
         self.held_ids.clear();
     }
 
+    /// Holds request `id` in addition to the held ones.
+    pub(crate) fn hold_also(&mut self, id: u64) {
+        self.held_ids.push(id);
+    }
+
+    /// Takes back one [`Self::hold_also`] of `id`.
+    pub(crate) fn unhold(&mut self, id: u64) {
+        if let Some(index) = self.held_ids.iter().position(|&held| held == id) {
+            self.held_ids.remove(index);
+        }
+    }
+
     pub(crate) fn held_completion_count(&self) -> usize {
         self.held_completions.len()
     }
@@ -74,6 +86,32 @@ impl LiveIo {
         self.next_enter_result = Some(errno);
     }
 
+    /// Fail every later enter of this queue with `errno`; no entry is taken.
+    pub(crate) fn refuse_enters(&mut self, errno: i32) {
+        self.refused_enters = Some(errno);
+    }
+
+    /// Let the next waiting enter take the first `count` entries, then fail it
+    /// with `errno`.
+    pub(crate) fn take_then_fail_enter(&mut self, count: u32, errno: i32) {
+        self.partial_enter = Some((count, errno));
+    }
+
+    /// The result the armed hooks give the next waiting enter, if any.
+    pub(super) fn injected_enter(&mut self) -> Option<io::Result<usize>> {
+        let errno = match (self.partial_enter.take(), self.refused_enters) {
+            (Some((count, errno)), _) => {
+                if let Err(error) = self.ring.submit_first(count) {
+                    return Some(Err(error));
+                }
+                errno
+            }
+            (None, Some(errno)) => errno,
+            (None, None) => self.next_enter_result.take()?,
+        };
+        Some(Err(io::Error::from_raw_os_error(errno)))
+    }
+
     /// `(offset, len)` of every accepted write, in order.
     pub(crate) fn submitted_writes(&self) -> &[(u64, usize)] {
         &self.submitted_writes
@@ -115,6 +153,6 @@ impl LiveIo {
         deadline: Instant,
         trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(id, plan, deadline, trace, false)
+        self.submit_planned(id, plan, deadline, Instant::now(), trace, false)
     }
 }

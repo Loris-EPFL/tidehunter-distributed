@@ -20,9 +20,11 @@ import io
 import json
 import math
 import os
+import fabric_counters
 import matched_settings
 from pathlib import Path
 import re
+import resource
 import selectors
 import shutil
 import signal
@@ -928,7 +930,8 @@ def _sample_owners(config, request, workspace):
     host_index = int(request["host_index"])
     state_path = _owner_state_file(workspace, host_index)
     result = {"host_index": host_index, "meminfo": _meminfo(), "owners": [],
-              "filesystem": {}, "net_bytes": _net_bytes()}
+              "filesystem": {}, "net_bytes": _net_bytes(),
+              "fabric": fabric_counters.sample()}
     try:
         usage = shutil.disk_usage(config["fleet"]["data_root"])
         result["filesystem"] = {"total_bytes": usage.total, "used_bytes": usage.used,
@@ -950,8 +953,15 @@ def _sample_owners(config, request, workspace):
             if proc is not None:
                 proc["unit"] = entry["unit"]
         roots.append(entry["root"])
+        if entry.get("local"):
+            ticks = (proc or {}).get("cpu_ticks")
+            usage = None if ticks is None else ticks * (10**9 // os.sysconf("SC_CLK_TCK"))
+        else:
+            text = str(status.get("CPUUsageNSec"))
+            usage = int(text) if text.isdigit() else None
         result["owners"].append({"namespace": entry["namespace"], "role": entry["role"],
-                                "pid": (proc or {}).get("pid"), "process": proc})
+                                "pid": (proc or {}).get("pid"), "process": proc,
+                                "cpu_usage_nsec": usage})
     disk = _du_bytes(roots)
     for owner, root in zip(result["owners"], roots):
         owner["disk_bytes"] = disk.get(str(root), 0)
@@ -1186,6 +1196,54 @@ def _kernel_has_new_bad(before, after):
 def _campaign_stop_requested(controller):
     root = getattr(controller, "root", None)
     return root is not None and (Path(root) / "campaign-stop").is_file()
+
+
+def _between_phase_sample(controller, case_id, owner_hosts):
+    """Network counters of every host, owner CPU, and this host's child CPU.
+
+    Read before the restore starts and after it ends. The restore tool is this
+    process's child, so its CPU time is in the children's usage once it is
+    reaped (the sampler's short `du` runs are in it too).
+    """
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    owners = []
+    for host_index in range(owner_hosts):
+        try:
+            sample = controller.request(
+                host_index, {"action": "sui_restore_sample", "case_id": case_id,
+                             "host_index": host_index}, case=case_id, timeout=90)
+            owners.append({"host_index": host_index, "fabric": sample.get("fabric"),
+                           "owners": [{key: row.get(key) for key in
+                                       ("namespace", "role", "cpu_usage_nsec")}
+                                      for row in sample.get("owners", [])]})
+        except Exception as exc:
+            owners.append({"host_index": host_index, "error": repr(exc)[:256]})
+    return {"children_cpu_seconds": usage.ru_utime + usage.ru_stime,
+            "coordinator_fabric": fabric_counters.sample(), "owners": owners}
+
+
+def _between_phase_sample(controller, case_id, owner_hosts):
+    """Network counters of every host, owner CPU, and this host's child CPU.
+
+    Read before the restore starts and after it ends. The restore tool is this
+    process's child, so its CPU time is in the children's usage once it is
+    reaped (the sampler's short `du` runs are in it too).
+    """
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    owners = []
+    for host_index in range(owner_hosts):
+        try:
+            sample = controller.request(
+                host_index, {"action": "sui_restore_sample", "case_id": case_id,
+                             "host_index": host_index}, case=case_id, timeout=90)
+            owners.append({"host_index": host_index, "fabric": sample.get("fabric"),
+                           "owners": [{key: row.get(key) for key in
+                                       ("namespace", "role", "cpu_usage_nsec")}
+                                      for row in sample.get("owners", [])]})
+        except Exception as exc:
+            owners.append({"host_index": host_index, "error": repr(exc)[:256]})
+    return {"children_cpu_seconds": usage.ru_utime + usage.ru_stime,
+            "coordinator_fabric": fabric_counters.sample(), "owners": owners}
 
 
 def _start_stop_watcher(controller, stop_event):
@@ -1986,6 +2044,9 @@ def run_case(controller, job, api_module):
                     "action": "sui_restore_prepare_host", "case_id": case_id,
                     "host_index": host_index, "archive_b64": archive_b64,
                     "file_count": len(host_nodes)}, case=case_id, timeout=90)
+            # Before the first start: a start that fails or loses its reply may
+            # have left owners running, and every host is asked to stop them.
+            owners_started = True
             for host_index in range(len(config["fleet"]["nodes"])):
                 host_nodes = _owner_host_nodes(nodes, host_index)
                 service_seconds = max(60, int(restore_deadline - time.monotonic()) + 60)
@@ -1994,7 +2055,6 @@ def run_case(controller, job, api_module):
                     "host_index": host_index, "nodes": host_nodes,
                     "timeout_seconds": service_seconds}, case=case_id, timeout=120)
                 receipt.setdefault("owners", []).extend(result["owners"])
-            owners_started = True
         restore_monitor = _RestoreMonitor(
             controller, job, workspace, restore_root, workspace / "input",
             phase_state, stop_event, watchdog_event, watchdog_reason,
@@ -2013,10 +2073,15 @@ def run_case(controller, job, api_module):
         mirror_state = input_root / "mirror-state.json"
         if mirror_state.is_file():
             receipt["input"]["mirror_state_sha256"] = _digest(mirror_state)
+        owner_hosts = 0 if native_restore else len(config["fleet"]["nodes"])
+        receipt["between_phase"] = {
+            "before": _between_phase_sample(controller, case_id, owner_hosts)}
         rc, restore_monitor, events, counters = _run_restore_process(
             controller, job, workspace, deploy_root, input_root, restore_root,
             phase_state, stop_event, watchdog_event, watchdog_reason,
             receipt, restore_deadline, restore_monitor, events=events)
+        receipt["between_phase"]["after"] = _between_phase_sample(
+            controller, case_id, owner_hosts)
         restore_info = receipt.get("restore") or {}
         restore_ok = (rc == 0 and counters.get("strict_verify_banner")
                       and counters.get("restore_banner")
