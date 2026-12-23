@@ -50,10 +50,11 @@ impl ConcurrentRemoteDatabase {
     /// watermark.
     ///
     /// The owner may retire the file between the lookup and the fetch (release
-    /// is an unlink and a directory sync, with no reader pin), so the fetch gets
-    /// exactly one re-resolve: the lookup at the same cut then names the
-    /// relocated copy, or nothing. A second failure is the typed
-    /// `value evicted during read` error.
+    /// is an unlink and a directory sync, with no reader pin), so a missing
+    /// record is looked up again: the lookup at the same cut then names the
+    /// relocated copy, or nothing. A record that stays missing is absent below
+    /// the retired start of its stream and the typed `value evicted during
+    /// read` error otherwise (see `ValueReader::read_with_resolve`).
     ///
     /// # Errors
     /// Returns key, admission, authority, transport, or value-integrity errors.

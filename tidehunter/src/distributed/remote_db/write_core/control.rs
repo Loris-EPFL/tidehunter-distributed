@@ -265,6 +265,13 @@ impl WriteCore {
     }
 
     #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn lose_next_durable_poll_wait(&self, owner: usize) {
+        if let Some(cut) = self.durable_cut.get() {
+            cut.lose_next_wait(owner);
+        }
+    }
+
+    #[cfg(test)]
     pub(in crate::distributed::remote_db) fn durable_cut_park_entries(&self, owner: usize) -> u64 {
         self.durable_cut
             .get()
