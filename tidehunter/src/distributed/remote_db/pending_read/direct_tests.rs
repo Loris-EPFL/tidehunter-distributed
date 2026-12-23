@@ -1281,36 +1281,28 @@ fn concurrent_reads_hold_at_most_the_budget_or_one_oversized_read() {
 }
 
 /// Reads that do not end hold every ring they may claim: all the shared
-/// rings, and owner 0's reserve. Owner 1 still reads, and so does a page of
-/// both owners that does not need owner 0's reserve.
+/// rings, and owner 0's reserve. A page of the other owners still ends, split
+/// over their reserves; a page with owner 0 ends at its deadline.
 #[test]
 fn reads_of_one_owner_leave_the_reserves_of_the_others() {
-    let case = MultiOwnerCase::new(2, 1);
-    // Warm both grants.
-    case.reads
-        .read_members_before(&case.positions, Instant::now() + WAIT, None)
-        .expect("both owners read");
-    let members = [case.positions[1], case.positions[1]];
+    let case = MultiOwnerCase::new(3, 1);
+    let read = |members: &[(usize, PhysicalValueAddress)], deadline: Duration| {
+        case.reads
+            .read_members_before(members, Instant::now() + deadline, None)
+    };
+    read(&case.positions, WAIT).expect("warm the grants");
     let _owner0 = case.reads.direct.hold_rings_for_test(Some(0));
-    let frames = case
-        .reads
-        .read_members_before(&members[..1], Instant::now() + WAIT, None)
-        .expect("owner 1 reads on its reserve");
-    assert_eq!(frames[0], case.frames[1], "its member");
-    let mut values = vec![None; 2];
-    super::read_direct_wave(
-        &case.reads,
+    assert_eq!(
+        read(&case.positions[1..], WAIT).expect("the other owners read"),
+        case.frames[1..],
+        "their page splits over their reserves"
+    );
+    let error = read(
         &[case.positions[1], case.positions[0]],
-        &[0, 1],
-        Instant::now() + Duration::from_millis(200),
-        &mut values,
+        Duration::from_millis(200),
     )
     .expect_err("owner 0's part waits for its reserve to its deadline");
-    assert_eq!(
-        values[0].as_ref(),
-        Some(&case.frames[1]),
-        "owner 1's part of the split page was read"
-    );
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
 }
 
 #[test]

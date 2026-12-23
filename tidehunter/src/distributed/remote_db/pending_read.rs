@@ -177,66 +177,23 @@ impl ReadBatch {
                 slots.push(member.slot);
             }
         }
-        let mut index = 0;
-        while index < members.len() {
-            let end = (index + MAX_REQUEST_MEMBERS).min(members.len());
-            read_direct_wave(
-                service,
-                &members[index..end],
-                &slots[index..end],
-                self.deadline,
-                &mut self.values,
-            )?;
-            index = end;
-        }
-        Ok(())
-    }
-}
-
-fn read_direct_wave(
-    service: &ReadService,
-    members: &[(usize, PhysicalValueAddress)],
-    slots: &[usize],
-    deadline: Instant,
-    values: &mut [Option<Bytes>],
-) -> Result<(), LocalDbError> {
-    match service.read_members_before(members, deadline, None) {
-        Ok(frames) => {
+        for (members, slots) in members
+            .chunks(MAX_REQUEST_MEMBERS)
+            .zip(slots.chunks(MAX_REQUEST_MEMBERS))
+        {
+            let frames = service.read_members_before(members, self.deadline, None)?;
             if frames.len() != slots.len() {
                 return Err(LocalDbError::new("remote read count mismatch"));
             }
             for (slot, frame) in slots.iter().zip(frames) {
-                let cell = values
+                let cell = self
+                    .values
                     .get_mut(*slot)
                     .ok_or_else(|| LocalDbError::new("remote read result slot out of range"))?;
                 *cell = Some(frame);
             }
-            Ok(())
         }
-        Err(error) if error.message() == SPLIT && members.len() > 1 => {
-            // Split at the first owner boundary so one owner's batch stays one
-            // submission; only a single-owner wave splits by position.
-            let split = members
-                .iter()
-                .position(|(node, _)| *node != members[0].0)
-                .filter(|split| *split > 0 && *split < members.len())
-                .unwrap_or(members.len() / 2);
-            read_direct_wave(
-                service,
-                &members[..split],
-                &slots[..split],
-                deadline,
-                values,
-            )?;
-            read_direct_wave(
-                service,
-                &members[split..],
-                &slots[split..],
-                deadline,
-                values,
-            )
-        }
-        Err(error) => Err(error),
+        Ok(())
     }
 }
 
@@ -438,16 +395,32 @@ impl ReadService {
             .read_members(&[(node, *position)], deadline, trace, self.max_bytes())
     }
 
-    /// Read several members of one page on a private ring owned by this
-    /// calling thread. Members are `(owner node, address)` in input order.
+    /// Read several members of one page on private rings owned by this calling
+    /// thread. Members are `(owner node, address)` in input order. A page that
+    /// the read path asks to split is read in parts under the same deadline.
     pub(crate) fn read_members_before(
         &self,
         members: &[(usize, PhysicalValueAddress)],
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
     ) -> Result<Vec<Bytes>, LocalDbError> {
-        self.direct
+        match self
+            .direct
             .read_members(members, deadline, trace, self.max_bytes())
+        {
+            Err(error) if error.message() == SPLIT && members.len() > 1 => {
+                // Split at the first owner boundary so one owner's batch stays
+                // one submission; only a single-owner page splits by position.
+                let split = members
+                    .iter()
+                    .position(|(node, _)| *node != members[0].0)
+                    .unwrap_or(members.len() / 2);
+                let mut frames = self.read_members_before(&members[..split], deadline, trace)?;
+                frames.extend(self.read_members_before(&members[split..], deadline, trace)?);
+                Ok(frames)
+            }
+            result => result,
+        }
     }
 
     pub(super) fn ensure_idle(&self) -> Result<(), LocalDbError> {
