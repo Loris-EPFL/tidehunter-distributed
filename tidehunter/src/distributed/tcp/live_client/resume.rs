@@ -1016,7 +1016,7 @@ impl Client {
                 .pending_close
                 .as_ref()
                 .is_some_and(|pending| {
-                    pending.target == target && pending.token == token && !pending.lease_next
+                    pending.target == target && pending.token == token
                 })
             {
                 self.await_owner_close(target, epoch, token, deadline)?;
@@ -1025,7 +1025,6 @@ impl Client {
             let pending = PendingAdoption {
                 through,
                 close: false,
-                lease_next: false,
                 target,
             };
             // The read-only probe is capped by the episode ceiling, not the
@@ -1754,7 +1753,6 @@ impl Client {
                 let pending = PendingAdoption {
                     through: declare,
                     close,
-                    lease_next: false,
                     target,
                 };
                 // A close owes an answer the resume may have to recover: the
@@ -1767,11 +1765,10 @@ impl Client {
                         epoch,
                         token,
                         through: declare,
-                        lease_next: false,
                     });
                 }
                 let exchange = self.within_resume_budget(deadline, |client| {
-                    client.adopt_live_extent(epoch, token, declare, close, false)
+                    client.adopt_live_extent(epoch, token, declare, close)
                 });
                 match exchange {
                     Ok(reply) => {
@@ -1856,7 +1853,7 @@ impl Client {
                 .pending_close
                 .as_ref()
                 .is_some_and(|pending| {
-                    pending.target == target && pending.token == token && !pending.lease_next
+                    pending.target == target && pending.token == token
                 });
             if recorded {
                 if self.reissue_pending_close_once(target, deadline)? {
@@ -1889,7 +1886,6 @@ impl Client {
                     PendingAdoption {
                         through,
                         close: false,
-                        lease_next: false,
                         target,
                     },
                     &reply,
@@ -1924,9 +1920,8 @@ impl Client {
     /// owner is still executing that close and answered the typed
     /// retry-later refusal.
     ///
-    /// The declaration is replayed exactly as sent: same frontier and no
-    /// successor lease. The owner deduplicates it against the close it already
-    /// applied and changes nothing on disk.
+    /// The declaration is replayed exactly as sent. The owner deduplicates it
+    /// against the close it already applied and changes nothing on disk.
     fn reissue_pending_close_once(
         &mut self,
         target: PendingTarget,
@@ -1936,19 +1931,11 @@ impl Client {
             .live_leased
             .pending_close
             .as_ref()
-            .filter(|pending| pending.target == target && !pending.lease_next)
+            .filter(|pending| pending.target == target)
             .cloned()
         else {
             return Err(TcpError::new("no close is pending for the extent"));
         };
-        // The server leases the successor after the adopt returns
-        // (`control.rs` `handle_live_extent`), so a replay of a close that
-        // granted one would allocate a second grant. Only a final close is
-        // replayed.
-        debug_assert!(
-            !close.lease_next,
-            "a close that granted a successor must not be replayed"
-        );
         let PendingClose {
             epoch,
             token,
@@ -1958,11 +1945,10 @@ impl Client {
         let pending = PendingAdoption {
             through,
             close: true,
-            lease_next: false,
             target,
         };
         let exchange = self.within_resume_budget(deadline, |client| {
-            client.adopt_live_extent(epoch, token, through, true, false)
+            client.adopt_live_extent(epoch, token, through, true)
         });
         match exchange {
             Ok(reply) => {

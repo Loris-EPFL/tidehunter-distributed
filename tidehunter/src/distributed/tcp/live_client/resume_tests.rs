@@ -457,7 +457,7 @@ fn data_break_settles_owner_adopted_flights_without_their_cqes() {
         .extent
         .token;
     let lost = client
-        .adopt_live_extent(1, token, cursor, false, false)
+        .adopt_live_extent(1, token, cursor, false)
         .expect("the owner adopts the written withheld window");
     assert_eq!(
         lost.adoption.adopted_end, cursor,
@@ -1440,7 +1440,7 @@ fn poisoned_owner_is_refused_without_retry() {
         .extent
         .token;
     let poisoned = client
-        .adopt_live_extent(1, token, cursor, false, false)
+        .adopt_live_extent(1, token, cursor, false)
         .expect_err("a torn frame in an explicit adoption poisons the owner");
     assert!(
         poisoned.to_string().contains("incomplete live frame"),
@@ -1643,7 +1643,7 @@ fn final_close_with_a_lost_reply_is_reconciled() {
     };
     client.write_leased_skip().expect("the close's tail marker");
     let closed = client
-        .adopt_live_extent(epoch, token, cursor, true, false)
+        .adopt_live_extent(epoch, token, cursor, true)
         .expect("the owner closes the whole written prefix");
     assert!(
         closed.adoption.closed,
@@ -1720,7 +1720,7 @@ fn closed_current_this_coordinator_did_not_close_stays_a_mismatch() {
     };
     client.write_leased_skip().expect("the close's tail marker");
     let closed = client
-        .adopt_live_extent(epoch, token, cursor, true, false)
+        .adopt_live_extent(epoch, token, cursor, true)
         .expect("a foreign session closes the extent");
     assert!(
         closed.adoption.closed,
@@ -1801,7 +1801,7 @@ fn current_close_in_progress_is_reissued_then_reconciled() {
                 .recv_timeout(PROGRESS_CAP)
                 .expect("the resume reached its probe");
             let owner_close =
-                scope.spawn(move || closer.adopt_live_extent(epoch, token, cursor, true, false));
+                scope.spawn(move || closer.adopt_live_extent(epoch, token, cursor, true));
             owner_entered
                 .recv_timeout(PROGRESS_CAP)
                 .expect("the owner is closing the extent");
@@ -2398,7 +2398,7 @@ fn closing_extent_with_a_lost_close_reply_is_resumed_then_current() {
     // The owner applies the close of the closing extent; the reply is received
     // here and dropped, as a session break drops the answer it produced.
     let lost = client
-        .adopt_live_extent(1, closing.token, closing.cursor, true, false)
+        .adopt_live_extent(1, closing.token, closing.cursor, true)
         .expect("the owner adopts and closes the closing extent");
     assert_eq!(
         lost.adoption.adopted_end, closing.cursor,
@@ -2512,7 +2512,7 @@ fn probe_of_a_preleased_extent_past_its_start_is_refused() {
     );
     // The preleased extent's real fresh state: nothing adopted, nothing closed.
     let fresh = client
-        .adopt_live_extent(1, current.token, current.start, false, false)
+        .adopt_live_extent(1, current.token, current.start, false)
         .expect("the preleased extent answers its own no-op probe");
     assert_eq!(
         fresh.adoption.adopted_end, current.start,
@@ -2522,7 +2522,7 @@ fn probe_of_a_preleased_extent_past_its_start_is_refused() {
     assert!(!fresh.adoption.closed, "the preleased extent is not closed");
     // One block past its start would claim adoption the owner never scanned.
     let refused = client
-        .adopt_live_extent(1, current.token, current.start + 4096, false, false)
+        .adopt_live_extent(1, current.token, current.start + 4096, false)
         .expect_err("only the open extent may adopt frames");
     assert!(
         refused.to_string().contains("foreign live extent"),
@@ -2544,7 +2544,7 @@ fn closed_reply_with_a_different_adopted_end_fail_stops() {
     let mut released = Vec::new();
     let (closing, _current) = rollover_with_current_frames(&fixture, &mut client, &mut released, 2);
     client
-        .adopt_live_extent(1, closing.token, closing.cursor, true, false)
+        .adopt_live_extent(1, closing.token, closing.cursor, true)
         .expect("the owner adopts and closes the closing extent");
     // The coordinator's recorded written end is now below the frontier the
     // owner closed, as a client that holds fewer frames than the owner adopted.
@@ -2732,7 +2732,7 @@ fn lost_adoption_reply_is_idempotent() {
         .extent
         .token;
     let lost = client
-        .adopt_live_extent(1, token, cursor, false, false)
+        .adopt_live_extent(1, token, cursor, false)
         .expect("the owner adopts the written window");
     assert_eq!(
         lost.adoption.adopted_end, cursor,
@@ -2846,7 +2846,7 @@ fn close_in_progress_at_the_owner_is_awaited_then_resumed() {
                 .recv_timeout(PROGRESS_CAP)
                 .expect("the resume reached its declaration");
             let close = scope.spawn(move || {
-                closer.adopt_live_extent(1, closing.token, closing.cursor, true, false)
+                closer.adopt_live_extent(1, closing.token, closing.cursor, true)
             });
             entered
                 .recv_timeout(PROGRESS_CAP)
@@ -2867,7 +2867,7 @@ fn close_in_progress_at_the_owner_is_awaited_then_resumed() {
         // The owner answers a second close with the typed retry-later refusal
         // while it executes the first one.
         let refused = probe
-            .adopt_live_extent(1, closing.token, closing.cursor, true, false)
+            .adopt_live_extent(1, closing.token, closing.cursor, true)
             .expect("the finished close answers the retry");
         assert!(
             refused.adoption.closed,

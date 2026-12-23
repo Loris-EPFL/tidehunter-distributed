@@ -1496,7 +1496,6 @@ fn run(shared: &Shared) {
                     {
                         let lease = match &reply {
                             Response::LiveLeased(leased) => Some(leased),
-                            Response::LiveAdopted(adopted) => adopted.next.as_ref(),
                             _ => None,
                         };
                         if let Some(leased) = lease {
@@ -1521,9 +1520,7 @@ fn run(shared: &Shared) {
                             }
                         }
                     }
-                    if matches!(&reply, Response::LiveLeased(_))
-                        || matches!(&reply, Response::LiveAdopted(adopted) if adopted.next.is_some())
-                    {
+                    if matches!(&reply, Response::LiveLeased(_)) {
                         shared.trigger_file_preparation(&log);
                     }
                     // Adoption itself requests no per-frame sync. Extent close
@@ -2547,30 +2544,8 @@ impl ControlContext {
                 token,
                 through,
                 close,
-                lease_next,
             } => {
-                if lease_next && !close {
-                    return Err(TcpError::new("next live extent requires close"));
-                }
                 let log = self.inventory.lock().active(epoch)?;
-                // A rollover that would start past the cap is refused before
-                // the adoption is applied, so the request is all or nothing.
-                if lease_next {
-                    let next_file = log
-                        .next_live_grant_file_index()
-                        .map_err(TcpError::component)?;
-                    if next_file >= super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
-                        let config = log.config();
-                        return Err(TcpError::current_file_cap(
-                            super::super::nvmeof::CurrentFileCapExhausted {
-                                database: config.inventory.database,
-                                partition: config.partition,
-                                current_files: next_file,
-                                cap: super::super::nvmeof::MAX_CURRENT_FILES_PER_OWNER,
-                            },
-                        ));
-                    }
-                }
                 let (adoption, profile) = log
                     .adopt_live_extent(RequestAuthority { epoch }, token, through, close)
                     .map_err(|error| {
@@ -2592,27 +2567,7 @@ impl ControlContext {
                         }
                         TcpError::component(error)
                     })?;
-                // A close-and-successor pair whose owner reply was lost is not
-                // replayed by resume; if the owner applied the close, probing
-                // Current as closed is refused as a mismatch before any second
-                // grant. If the owner had not applied it, the retried pair can
-                // overlap the old session and lose at live extent already open,
-                // which is a fail-stop, not a double grant. This pair is used
-                // only when lease_ahead is false; the campaign default is true.
-                let next = if lease_next {
-                    Some(self.lease_live_published(
-                        epoch,
-                        None,
-                        super::inventory::InlineExport::Rollover,
-                    )?)
-                } else {
-                    None
-                };
-                Ok(Response::LiveAdopted(LiveAdopted {
-                    adoption,
-                    next,
-                    profile,
-                }))
+                Ok(Response::LiveAdopted(LiveAdopted { adoption, profile }))
             }
             _ => Err(TcpError::new("not a live extent control request")),
         }

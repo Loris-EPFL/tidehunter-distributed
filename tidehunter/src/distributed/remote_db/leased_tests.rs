@@ -296,7 +296,7 @@ fn leased_submit_redrain_switch_selects_the_frame_of_a_late_ready_group() {
 #[test]
 fn full_local_controls_wake_on_ready_and_keep_each_owner_fence() {
     let fixture = Fixture::new(16384);
-    let (worker, failure) = worker_with_capacity(&fixture, fixture.writer_without_ahead(), 1);
+    let (worker, failure) = worker_with_capacity(&fixture, fixture.writer(), 1);
     let first = fixture.batch(0);
     let second = fixture.batch(1);
     let completion = worker.test_completion.as_ref().unwrap();
@@ -466,7 +466,7 @@ fn leased_worker_merges_ready_appends_and_splits_receipts_in_order() {
 #[test]
 fn leased_worker_clean_shutdown_closes_owner_allocation_guard() {
     let fixture = Fixture::new(16384);
-    let (worker, failure) = worker(&fixture, fixture.writer_without_ahead());
+    let (worker, failure) = worker(&fixture, fixture.writer());
     receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
     let client = worker.client.clone();
     drop(worker);
@@ -592,13 +592,9 @@ fn leased_worker_failed_adoption_and_digest_mismatch_poison_while_idle() {
 #[test]
 fn leased_measurement_gate_observations_keep_warm_extent() {
     let mut cold_restarts = Vec::new();
-    for (ahead, timeline) in [(false, false), (false, true), (true, false), (true, true)] {
+    for timeline in [false, true] {
         let fixture = Fixture::new(128 * 1024);
-        let mut client = if ahead {
-            fixture.writer()
-        } else {
-            fixture.writer_without_ahead()
-        };
+        let mut client = fixture.writer();
         let warmup = client
             .submit_and_drain_leased_group(1, vec![fixture.batch(0)], &WriteTimeline::default(), 2)
             .unwrap()[0];
@@ -624,7 +620,7 @@ fn leased_measurement_gate_observations_keep_warm_extent() {
         let measured = receive(worker.enqueue(1, vec![fixture.batch(1)]).unwrap()).unwrap()[0];
         let first = fixture.metrics.snapshot().counts;
         eprintln!(
-            "lease_ahead={ahead} timeline={timeline}: gate open={open}, skips={}, synchronous closes={}, first-put leases={}",
+            "timeline={timeline}: gate open={open}, skips={}, synchronous closes={}, first-put leases={}",
             gate.leased_skip_markers - before.leased_skip_markers,
             gate.adoption_sync_exchanges - before.adoption_sync_exchanges,
             first.lease_exchanges - gate.lease_exchanges,
@@ -634,7 +630,7 @@ fn leased_measurement_gate_observations_keep_warm_extent() {
             || gate.leased_skip_markers != before.leased_skip_markers
             || gate.adoption_sync_exchanges != before.adoption_sync_exchanges
         {
-            cold_restarts.push((ahead, timeline));
+            cold_restarts.push(timeline);
         }
         let log = fixture.node.log_for_test(1);
         for (sequence, receipt) in [(0, warmup), (1, measured)] {
@@ -689,7 +685,7 @@ fn leased_measurement_gate_observations_keep_warm_extent() {
 #[test]
 fn leased_worker_control_closes_extent_but_stats_does_not() {
     let fixture = Fixture::new(16384);
-    let (worker, failure) = worker(&fixture, fixture.writer_without_ahead());
+    let (worker, failure) = worker(&fixture, fixture.writer());
     receive(worker.enqueue(1, vec![fixture.batch(0)]).unwrap()).unwrap();
     receive(worker.stats().unwrap()).unwrap();
     assert!(worker.client.lock().leased_test_frontier().1);
@@ -707,7 +703,7 @@ fn leased_worker_control_closes_extent_but_stats_does_not() {
 #[test]
 fn leased_worker_queued_stats_then_control_closes_at_dispatch() {
     let fixture = Fixture::new(16384);
-    let (worker, failure) = worker(&fixture, fixture.writer_without_ahead());
+    let (worker, failure) = worker(&fixture, fixture.writer());
     let guard = worker.client.lock();
     let append = worker.enqueue(1, vec![fixture.batch(0)]).unwrap();
     let (reply, stats) = mpsc::sync_channel(1);
@@ -731,7 +727,7 @@ fn leased_worker_queued_stats_then_control_closes_at_dispatch() {
 #[test]
 fn leased_worker_queued_stats_then_seal_closes_at_dispatch() {
     let fixture = Fixture::new(16384);
-    let (worker, failure) = worker(&fixture, fixture.writer_without_ahead());
+    let (worker, failure) = worker(&fixture, fixture.writer());
     let guard = worker.client.lock();
     let append = worker.enqueue(1, vec![fixture.batch(0)]).unwrap();
     let (reply, stats) = mpsc::sync_channel(1);
@@ -1727,7 +1723,7 @@ fn leased_window_failed_middle_write_marks_every_flight_unknown() {
 #[test]
 fn leased_worker_flushes_a_retained_prefix_to_admit_a_legal_large_frame() {
     let fixture = Fixture::new(16384);
-    let mut client = fixture.writer_without_ahead();
+    let mut client = fixture.writer();
     // The production client resumes writes; shrink only the retained budget so
     // a 4 KiB prefix blocks the next legal 8 KiB frame.
     client.set_resume_writes(true, None);

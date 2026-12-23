@@ -538,16 +538,14 @@ impl Client {
         token: [u8; 16],
         through: u64,
         close: bool,
-        lease_next: bool,
     ) -> Result<LiveAdopted, TcpError> {
         let response = self.request(Request::AdoptLiveExtent {
             epoch,
             token,
             through,
             close,
-            lease_next,
         })?;
-        self.validate_live_adoption(response, epoch, token, through, close, lease_next, false)
+        self.validate_live_adoption(response, token, through, close, false)
     }
 
     /// The write-resume probe of one extent's frontier.
@@ -570,9 +568,8 @@ impl Client {
             token,
             through,
             close: false,
-            lease_next: false,
         })?;
-        self.validate_live_adoption(response, epoch, token, through, false, false, true)
+        self.validate_live_adoption(response, token, through, false, true)
     }
 
     pub(crate) fn submit_adopt_live_extent(
@@ -581,28 +578,24 @@ impl Client {
         token: [u8; 16],
         through: u64,
         close: bool,
-        lease_next: bool,
     ) -> Result<bool, TcpError> {
         let request = Request::AdoptLiveExtent {
             epoch,
             token,
             through,
             close,
-            lease_next,
         };
         self.submit_control(&request, Instant::now() + request.timeout(self.timeout))
     }
 
     pub(crate) fn take_adopt_live_extent(
         &mut self,
-        epoch: u64,
         token: [u8; 16],
         through: u64,
         close: bool,
-        lease_next: bool,
     ) -> Option<Result<LiveAdopted, TcpError>> {
         self.take_control().map(|response| {
-            self.validate_live_adoption(response?, epoch, token, through, close, lease_next, false)
+            self.validate_live_adoption(response?, token, through, close, false)
         })
     }
 
@@ -610,18 +603,12 @@ impl Client {
     /// close: only the write-resume probe of a closing extent passes it, and
     /// that caller then requires the closed frontier to equal its own written
     /// end before the extent is retired.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the check mirrors the five request fields plus the caller's policy, so a wrapper would copy them"
-    )]
     fn validate_live_adoption(
         &mut self,
         response: Response,
-        epoch: u64,
         token: [u8; 16],
         through: u64,
         close: bool,
-        lease_next: bool,
         allow_closed: bool,
     ) -> Result<LiveAdopted, TcpError> {
         match response {
@@ -630,17 +617,15 @@ impl Client {
                     && reply.adoption.adopted_end >= through
                     && reply.adoption.adopted_end.is_multiple_of(8)
                     && (!close || reply.adoption.adopted_end == through)
-                    && (reply.adoption.closed == close || (allow_closed && reply.adoption.closed))
-                    && reply.next.is_some() == lease_next
-                    && (!lease_next || close)
-                    && reply
-                        .next
-                        .as_ref()
-                        .is_none_or(|next| self.valid_live_extent(next, epoch)) =>
+                    && (reply.adoption.closed == close || (allow_closed && reply.adoption.closed)) =>
             {
                 Ok(reply)
             }
-            response => self.wrong_variant("AdoptLiveExtent", &response, "LiveAdopted with matching token, aligned adopted frontier, close state and next lease"),
+            response => self.wrong_variant(
+                "AdoptLiveExtent",
+                &response,
+                "LiveAdopted with matching token, aligned adopted frontier and close state",
+            ),
         }
     }
 

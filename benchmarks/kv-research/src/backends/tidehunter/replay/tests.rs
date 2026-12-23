@@ -58,7 +58,7 @@ fn remote_config(id: u16, address: &str) -> RemoteDatabaseConfig {
         "live_nvme":{
             "host_nqn":format!("nqn.2026-01.test:mainnet-replay-{id}"),"host_id":vec![id as u8+1;16],
             "max_inflight_requests":16,"max_inflight_bytes":4194304,"connect_timeout_ms":10000,"io_timeout_ms":30000,
-            "leased_write_window":1,"lease_ahead":true,"polled_writes":false
+            "leased_write_window":1,"polled_writes":false
         }
     }))
     .unwrap()

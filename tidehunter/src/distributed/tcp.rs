@@ -179,7 +179,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// 47 makes the live adoption proof a running CRC-32 (`u32`, was a 32 byte
 /// BLAKE2b digest) over each batch's version, address and member-frame CRC
 /// (payload change in place).
-const PROTOCOL: u32 = 47;
+/// 48 removes `lease_next` from AdoptLiveExtent and the successor lease from
+/// its reply (payloads change in place).
+const PROTOCOL: u32 = 48;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -942,7 +944,6 @@ enum Request {
         token: [u8; 16],
         through: u64,
         close: bool,
-        lease_next: bool,
     },
     /// Tag 19.
     OpenLiveExports { authority_epoch: u64 },
@@ -1131,8 +1132,8 @@ impl Request {
             // fence revokes every export). The grant itself is memory work and
             // stays short.
             | Self::LeaseLiveExtent { .. } => true,
-            Self::AdoptLiveExtent { lease_next, .. } => *lease_next,
-            Self::ReleaseLiveEpochPin { .. }
+            Self::AdoptLiveExtent { .. }
+            | Self::ReleaseLiveEpochPin { .. }
             | Self::LiveTargetStats
             | Self::ProcessResources { .. } => false,
             Self::ReadEvidence { evict, .. } => *evict,

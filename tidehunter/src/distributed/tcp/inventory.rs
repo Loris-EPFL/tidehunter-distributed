@@ -52,7 +52,6 @@ pub(super) enum OpenMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum InlineExport {
     Lease,
-    Rollover,
     Prelease,
     Resolve,
     Replay,
@@ -1318,7 +1317,6 @@ impl NodeInventory {
         let stats = &mut self.inline_exports;
         let count = match kind {
             InlineExport::Lease => &mut stats.lease,
-            InlineExport::Rollover => &mut stats.rollover,
             InlineExport::Prelease => &mut stats.prelease,
             InlineExport::Resolve => &mut stats.resolve,
             InlineExport::Replay => &mut stats.replay,

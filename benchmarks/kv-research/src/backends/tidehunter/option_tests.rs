@@ -114,7 +114,6 @@ fn external_document() -> serde_json::Value {
             "connect_timeout_ms": 10_000,
             "io_timeout_ms": 30_000,
             "leased_write_window": 1,
-            "lease_ahead": true,
             "polled_writes": false
         }
     })

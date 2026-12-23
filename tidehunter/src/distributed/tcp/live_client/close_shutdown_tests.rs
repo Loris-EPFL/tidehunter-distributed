@@ -33,7 +33,7 @@ fn write(client: &mut Client, fixture: &Fixture, sequence: u64) {
 #[test]
 fn never_bound_extent_closes_without_opening_a_queue() {
     let fixture = Fixture::new(64 * 1024);
-    let mut client = fixture.writer_without_ahead();
+    let mut client = fixture.writer();
     let leased = client.lease_live_extent(1).unwrap();
     let path = leased.extent.segment.path.clone();
     client.install_leased_extent(leased).unwrap();
@@ -94,7 +94,7 @@ fn reused_rollover_queue_marks_the_successor_bound_and_writes_its_marker() {
 #[test]
 fn close_rebind_retries_rejected_connect_and_waits_for_delayed_namespace() {
     let fixture = Fixture::new(64 * 1024);
-    let mut client = fixture.writer_without_ahead();
+    let mut client = fixture.writer();
     write(&mut client, &fixture, 0);
     let lease = client.live_leased.current.as_ref().unwrap().lease.clone();
     let binding = lease.binding.clone();
@@ -174,7 +174,7 @@ fn close_rebind_retries_rejected_connect_and_waits_for_delayed_namespace() {
 #[test]
 fn accepted_asynchronous_control_reply_is_drained_before_session_close() {
     let fixture = Fixture::new(64 * 1024);
-    let mut client = fixture.writer_without_ahead();
+    let mut client = fixture.writer();
     write(&mut client, &fixture, 0);
     client.submit_leased_adoption(true).unwrap();
     assert!(

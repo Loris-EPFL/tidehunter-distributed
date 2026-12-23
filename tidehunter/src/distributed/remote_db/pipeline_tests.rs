@@ -53,7 +53,6 @@ pub(super) fn live_config() -> LiveClientConfig {
         max_inflight_bytes: 4 * 1024 * 1024,
         connect_timeout_ms: PROGRESS_CAP.as_millis() as u64,
         io_timeout_ms: PROGRESS_CAP.as_millis() as u64,
-        lease_ahead: true,
         polled_writes: false,
         queue_geometry: Default::default(),
         archive_io_queues: None,
