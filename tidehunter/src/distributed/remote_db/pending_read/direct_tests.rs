@@ -772,7 +772,11 @@ fn a_failed_read_takes_a_sample_and_a_retired_member_none() {
     diagnostics.remaining.store(4, Ordering::Relaxed);
     case.reads.direct.arm_next_completion_result_for_test(512);
     read_first(&case).expect_err("the short read fails");
-    assert_eq!(sample(), (3, 0), "(samples left, completed) after a failure");
+    assert_eq!(
+        sample(),
+        (3, 0),
+        "(samples left, completed) after a failure"
+    );
     diagnostics.record_read::<()>(&Err(LocalDbError::with_kind(
         std::io::ErrorKind::NotFound,
         "retired member",
