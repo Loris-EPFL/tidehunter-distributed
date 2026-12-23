@@ -214,6 +214,7 @@ class ContinuedWindowTests(unittest.TestCase):
         runtime.terminate = Mock(return_value={})
         runtime.collect_kernel_logs = Mock()
         runtime.reset_case = Mock()
+        runtime.guard = Mock()
         runtime.root = Path(tmp)
         runtime.persist = lambda name, value: controller.dump(runtime.root / name, value)
         return runtime
@@ -245,6 +246,13 @@ class ContinuedWindowTests(unittest.TestCase):
     def test_failed_case_runs_again_on_the_same_fleet(self):
         config = self._continued_config()
         jobs = controller.controller_matrix(config["spec"])
+        for error in (TimeoutError("injected"),
+                      controller.DeadlineError("paper phase deadline reached"),
+                      controller.InfrastructureError("guest operation failed: injected")):
+            with self.subTest(error=error):
+                self._assert_retried(config, jobs, error)
+
+    def _assert_retried(self, config, jobs, error):
         ran = []
 
         def run_case(job):
@@ -253,7 +261,7 @@ class ContinuedWindowTests(unittest.TestCase):
             directory.mkdir(parents=True)
             if ran.count(job["case_id"]) == 1 and job is jobs[1]:
                 (directory / "client.log").write_text("injected timeout\n")
-                raise TimeoutError("injected")
+                raise error
             return {"status": "completed"}
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -269,6 +277,38 @@ class ContinuedWindowTests(unittest.TestCase):
             self.assertEqual([row["case_id"] for row in runtime.retried_cases], [case])
             self.assertTrue((Path(tmp) / "cases" / (case + ".attempt1") / "client.log").is_file())
             runtime.reset_case.assert_called_once_with(case)
+
+    def test_lost_host_and_owner_start_failure_stop_the_window(self):
+        for error, guard, runs in (
+                (controller.InfrastructureError("guest operation failed: x"),
+                 controller.InfrastructureError("host lost"), 1),
+                (controller.InfrastructureError("storage provider exited before readiness"), None, 2)):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as tmp:
+                config = self._continued_config()
+                runtime = self._runtime(config, tmp, [error] * 8)
+                runtime.guard.side_effect = guard
+                with patch.object(controller, "platform_module", return_value=None):
+                    with self.assertRaises(controller.InfrastructureError):
+                        runtime.run()
+                self.assertEqual(runtime.run_case.call_count, runs)
+
+    def test_case_reset_empties_only_the_case_root(self):
+        config = config_fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            config["fleet"]["data_root"] = tmp
+            case = Path(tmp) / "cells" / "CASE-1"
+            (case / "node-0").mkdir(parents=True)
+            (Path(tmp) / "cells" / "CASE-2").mkdir()
+            local_mode = Mock()
+            with patch.object(controller, "guarded", side_effect=lambda path, *_, **__: Path(path)), \
+                    patch.object(controller, "command") as command:
+                result = controller.guest_operation(
+                    config, {"action": "case_reset", "case_id": "CASE-1", "index": 0},
+                    {}, local_mode=local_mode)
+            self.assertEqual(result, {"removed": True})
+            self.assertFalse(case.exists())
+            self.assertTrue((Path(tmp) / "cells" / "CASE-2").is_dir())
+            command.assert_called_once_with(["systemctl", "reset-failed"], timeout=30)
 
     def test_check_case_and_wrong_data_stop_the_window_without_a_retry(self):
         for probe, line in ((True, "injected"), (False, "Found value does not match expected value")):
