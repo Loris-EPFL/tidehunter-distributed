@@ -2349,6 +2349,7 @@ impl RemoteDatabase {
                                 partition: *partition,
                                 generation,
                                 replay_from: 0,
+                                synced_end: 0,
                             }
                         }
                     };

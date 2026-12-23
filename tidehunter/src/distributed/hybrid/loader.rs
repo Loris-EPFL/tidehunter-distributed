@@ -1035,10 +1035,12 @@ impl AllocationView {
                 let dropped = stream.dropped_floor.load(Ordering::Acquire);
                 let generation = stream.generation.load(Ordering::Acquire);
                 let partition = stream.partition.load(Ordering::Acquire);
+                // `synced_end` is set by the store (`bounded_fronts`).
                 StreamFront {
                     partition,
                     generation,
                     replay_from: front.min(tail).min(dropped),
+                    synced_end: 0,
                 }
             })
             .collect()

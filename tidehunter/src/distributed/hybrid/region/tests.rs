@@ -32,11 +32,13 @@ fn streams() -> Vec<StreamFront> {
             partition: 0,
             generation: 4,
             replay_from: 1_024,
+            synced_end: 4_096,
         },
         StreamFront {
             partition: 1,
             generation: 9,
             replay_from: 2_048,
+            synced_end: 8_192,
         },
     ]
 }
@@ -145,7 +147,7 @@ fn native_v3_is_refused_with_a_named_error() {
     let error = HybridRegionStore::read(&path).expect_err("must refuse V3");
     let message = error.to_string();
     assert!(message.contains("version 3"), "{message}");
-    assert!(message.contains("requires version 7"), "{message}");
+    assert!(message.contains("requires version 8"), "{message}");
 }
 
 #[test]
@@ -159,7 +161,7 @@ fn newer_versions_are_refused() {
     fs::write(&path, bytes).expect("write");
 
     let error = HybridRegionStore::read(&path).expect_err("must refuse newer");
-    assert!(error.to_string().contains("version 7"), "{error}");
+    assert!(error.to_string().contains("version 8"), "{error}");
 }
 
 #[test]
@@ -352,6 +354,7 @@ fn region_with_streams(count: usize) -> HybridControlRegion {
             partition: 0,
             generation: 1 + index as u64,
             replay_from: 0,
+            synced_end: 0,
         })
         .collect();
     over
@@ -508,7 +511,7 @@ fn a_v4_region_is_refused_without_modifying_the_file() {
     let error = HybridRegionStore::read(&path).expect_err("V4 must be refused");
     let message = error.to_string();
     assert!(message.contains("version 4"), "{message}");
-    assert!(message.contains("requires version 7"), "{message}");
+    assert!(message.contains("requires version 8"), "{message}");
     assert_eq!(
         fs::read(&path).expect("the file is still there"),
         bytes,
@@ -529,7 +532,7 @@ fn a_v5_hybrid_region_is_refused_without_migration() {
     assert!(message.contains("version 5"), "{message}");
     assert!(message.contains("older hybrid format"), "{message}");
     assert!(message.contains("load the database again"), "{message}");
-    assert!(message.contains("requires version 7"), "{message}");
+    assert!(message.contains("requires version 8"), "{message}");
     assert_eq!(
         fs::read(&path).expect("the file is still there"),
         bytes,
@@ -622,6 +625,7 @@ fn trimming_a_generation_keeps_its_location_row() {
             partition: 1,
             generation: 9,
             replay_from: 2_048,
+            synced_end: 4_096,
         }],
         cell_bytes(),
         next_locations.clone(),

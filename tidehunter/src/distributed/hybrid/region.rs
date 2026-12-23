@@ -1,4 +1,4 @@
-//! Control-region V7 and the byte-cadence arithmetic of the hybrid index.
+//! Control-region V8 and the byte-cadence arithmetic of the hybrid index.
 //!
 //! Native Tidehunter stores a [`ControlRegion`] (sentinel, version, bincode)
 //! whose cut is a local WAL offset. The hybrid control region stores the same
@@ -7,9 +7,9 @@
 //! I2b):
 //!
 //! * `streams` — the per-owner replay table
-//!   `[(partition, generation, replay_from)]`. A single cut cannot address N
-//!   independent offset spaces, so recovery replays each stream from its own
-//!   offset and merges by version.
+//!   `[(partition, generation, replay_from, synced_end)]`. A single cut cannot
+//!   address N independent offset spaces, so recovery replays each stream from
+//!   its own offset and merges by version.
 //! * `cell_bytes` — each cell's `flushed_at`, a value-byte position. Native's
 //!   cadence thresholds are byte distances (`snapshot_written_bytes`,
 //!   `snapshot_unload_threshold`); a version cut cannot be compared to a byte
@@ -18,11 +18,11 @@
 //!   durable.
 //!
 //! The file uses the native layout — 8-byte sentinel `u64::MAX`, 4-byte
-//! little-endian version, then the bincode payload — with version 7 from
+//! little-endian version, then the bincode payload — with version 8 from
 //! [`IndexCut::CONTROL_REGION_VERSION`]. The native V3 reader refuses it and
 //! this reader refuses every other version (plan invariant I9): a hybrid
 //! directory is never silently reinterpreted as a native one, whose 12-byte
-//! positions would be read as 48-byte positions, and a V7 binary refuses older
+//! positions would be read as 48-byte positions, and a V8 binary refuses older
 //! regions instead of migrating their semantics.
 
 use super::location::{LocationTable, LocationTableBuilder, MAX_LOCATIONS, StreamLocation};
@@ -76,11 +76,16 @@ pub(crate) const PRODUCTION_REGION_STREAMS: usize = 65_536;
 /// `replay_from` is inclusive: replay batches with version `>= replay_from`'s
 /// owner offset. It is the lowest offset of a published batch above the flush
 /// target, or the stream tail when there is none (I4).
+///
+/// `synced_end` is the end of the last frame the owner had reported synced
+/// when the region was stored (0 when it reported none). A recovery scan that
+/// stops below it has lost synced data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StreamFront {
     pub(crate) partition: u32,
     pub(crate) generation: u64,
     pub(crate) replay_from: u64,
+    pub(crate) synced_end: u64,
 }
 
 /// A retained older fencing generation of one owner, as the coordinator knows
@@ -250,7 +255,7 @@ pub(crate) fn max_region_cells(shape: &KeyShape) -> usize {
         })
 }
 
-/// The V7 control-region file of one hybrid database.
+/// The V8 control-region file of one hybrid database.
 pub(crate) struct HybridRegionStore {
     path: PathBuf,
     last_position: BatchVersion,
@@ -349,7 +354,7 @@ impl HybridRegionStore {
         let found = read_u32(&bytes, 8);
         let expected = <BatchVersion as IndexCut>::CONTROL_REGION_VERSION;
         if found != expected {
-            let reason = if found == 5 || found == 6 {
+            let reason = if matches!(found, 5..=7) {
                 "an older hybrid format is refused without migration; load the database \
                  again into a new directory"
             } else {

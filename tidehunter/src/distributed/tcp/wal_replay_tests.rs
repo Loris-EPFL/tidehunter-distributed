@@ -982,6 +982,7 @@ fn replay_completes_when_a_producer_waits_on_a_slow_local_spill() {
         partition: PARTITION_SPILL,
         generation: 1,
         replay_from: 0,
+        synced_end: 0,
     }];
     let live_streams = [(PARTITION_SPILL, 1)];
     let spills = Rc::new(RefCell::new(0usize));

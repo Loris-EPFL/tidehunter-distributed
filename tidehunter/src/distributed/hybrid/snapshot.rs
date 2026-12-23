@@ -513,8 +513,8 @@ pub(crate) fn rebuild_control_region(
 /// The serving fronts a store may name. Native syncs the value WAL before it
 /// stores the region, so no stored position names a byte a power loss can
 /// take. A stream front can name an appended but unsynced batch, so replay
-/// starts no later than the owner's proven durable end. Replay then reads
-/// more, never less.
+/// starts no later than the owner's proven durable end, which the row records
+/// as `synced_end`. Replay then reads more, never less.
 fn bounded_fronts(
     mut fronts: Vec<StreamFront>,
     durable_ends: &[(u32, &AtomicU64)],
@@ -525,7 +525,8 @@ fn bounded_fronts(
             .find(|(partition, _)| *partition == front.partition)
         {
             // Acquire pairs with the poller's Release store.
-            front.replay_from = front.replay_from.min(end.load(Ordering::Acquire));
+            front.synced_end = end.load(Ordering::Acquire);
+            front.replay_from = front.replay_from.min(front.synced_end);
         }
     }
     fronts
@@ -561,7 +562,8 @@ pub(crate) fn stored_serving_replay_from(table: &HybridTable) -> u64 {
 
 /// The replay table a store at `cut` writes: the serving rows, then one row per
 /// older stream (`older_replay_from`). An older stream whose end the
-/// coordinator does not know is carried, counted, and never dropped.
+/// coordinator does not know is carried, counted, and never dropped. An older
+/// row's `synced_end` is the stream's durable end, never below the stored one.
 fn region_rows(
     table: &HybridTable,
     stored: &super::region::HybridRegionStore,
@@ -570,16 +572,15 @@ fn region_rows(
     older: &[OlderStream],
 ) -> Vec<StreamFront> {
     let mut rows = serving;
-    let previous: BTreeMap<(u32, u64), u64> = stored
+    let previous: BTreeMap<(u32, u64), StreamFront> = stored
         .stream_fronts()
         .iter()
-        .map(|front| ((front.partition, front.generation), front.replay_from))
+        .map(|front| ((front.partition, front.generation), *front))
         .collect();
     for stream in older {
-        let carried = previous
+        let (carried, synced) = previous
             .get(&(stream.partition, stream.generation))
-            .copied()
-            .unwrap_or(0);
+            .map_or((0, 0), |front| (front.replay_from, front.synced_end));
         let (replay_from, end_unknown) = older_replay_from(carried, cut, stream);
         if end_unknown {
             table.record_older_row_without_end();
@@ -588,6 +589,7 @@ fn region_rows(
             partition: stream.partition,
             generation: stream.generation,
             replay_from,
+            synced_end: stream.durable_end.map_or(synced, |end| end.max(synced)),
         });
     }
     rows
