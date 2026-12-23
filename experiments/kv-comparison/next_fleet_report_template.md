@@ -14,6 +14,7 @@
 - "clear": the arms differ by more than twice the noise and, with two runs, the ranges do not overlap. "close": not so. "suspicious": the engine counters or the same cell contradict the value, it is far from the 21 December value, or it points the other way than the rest of its kind. A clear row from one run is one observation on one set of machines.
 - Only close or suspicious rows that carry a claim are repeated (see Repeat list). A claim row names both arms' range. p99.9 is shown and carries no claim.
 - A workload that one arm did not run is not comparable (see Skipped workloads).
+- A cell whose distributed opens took NVMe queues below the configured ones, to fit the RDMA device's registrations, is not comparable.
 - Each paper workload is one client process: reopen, a 30 s gap, a measurement, close. Throughput and latency cover the measurement only.
 - Mixed workloads have one latency distribution; reads and writes are not split.
 

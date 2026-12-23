@@ -241,7 +241,8 @@ struct State {
 
 impl State {
     fn poison(&self) {
-        self.failed.store(true, Ordering::Release);
+        // SeqCst: see `WriteCore::ensure_healthy`.
+        self.failed.store(true, Ordering::SeqCst);
         self.gate.close();
         if let Some(pool) = self.direct_pool.lock().as_ref() {
             pool.close();
@@ -449,8 +450,9 @@ impl ReadService {
         Ok(())
     }
 
+    /// SeqCst: see `WriteCore::ensure_healthy`.
     pub(super) fn failed(&self) -> bool {
-        self.state.failed.load(Ordering::Acquire)
+        self.state.failed.load(Ordering::SeqCst)
     }
 
     /// Fail closed when the read authority is poisoned or closed.
@@ -520,7 +522,7 @@ impl ReadService {
     }
 
     pub(super) fn begin_poison(&self) {
-        self.state.failed.store(true, Ordering::Release);
+        self.state.failed.store(true, Ordering::SeqCst);
     }
 
     pub(super) fn poison(&self) {
