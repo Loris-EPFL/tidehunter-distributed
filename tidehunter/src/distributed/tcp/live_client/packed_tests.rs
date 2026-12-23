@@ -274,7 +274,6 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
 struct ScriptedPages {
     pages: PackedPages,
     lanes: LeasedLanes,
-    shape: crate::key_shape::KeyShape,
     stream: crate::distributed::frame::Stream,
     fixture: Fixture,
     appended: u64,
@@ -282,14 +281,11 @@ struct ScriptedPages {
 
 impl ScriptedPages {
     fn new(fixture: Fixture) -> Self {
-        let shape =
-            crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
         let mut pages = PackedPages::default();
         pages.reset([1; 16], 0);
         Self {
             pages,
             lanes: LeasedLanes::default(),
-            shape,
             stream: log_stream(&fixture.config.partition),
             fixture,
             appended: 0,
@@ -298,9 +294,7 @@ impl ScriptedPages {
 
     fn frame(&self, sequence: u64) -> crate::distributed::group::LiveFrame {
         crate::distributed::group::LiveFrame::new(
-            &self.shape,
             vec![self.fixture.batch(sequence)],
-            self.fixture.config.partition.batch_limits,
             self.fixture.config.partition.group_limits,
         )
         .expect("exact frame")
@@ -329,9 +323,7 @@ impl ScriptedPages {
     /// Append one already-built batch as a frame.
     fn push_batch(&mut self, batch: CompleteBatch) -> (u64, u64) {
         let frame = crate::distributed::group::LiveFrame::new(
-            &self.shape,
             vec![batch],
-            self.fixture.config.partition.batch_limits,
             self.fixture.config.partition.group_limits,
         )
         .expect("exact frame");
@@ -382,9 +374,7 @@ fn held_frames_reach_the_pages_as_appended() {
     for (sequence, &value) in values.iter().cycle().take(60).enumerate() {
         let batch = scripted.fixture.value_batch(sequence as u64 + 1, value);
         let frame = crate::distributed::group::LiveFrame::new(
-            &scripted.shape,
             vec![batch.clone()],
-            scripted.fixture.config.partition.batch_limits,
             scripted.fixture.config.partition.group_limits,
         )
         .expect("exact frame");

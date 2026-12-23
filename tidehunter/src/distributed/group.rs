@@ -138,14 +138,15 @@ pub(crate) struct LiveFrame {
 }
 
 impl LiveFrame {
+    /// The members are not validated again: every `CompleteBatch` constructor
+    /// checks its mutations against a schema and limits, and the batches of a
+    /// frame are built under its log's.
     pub(crate) fn new(
-        shape: &KeyShape,
         batches: impl IntoFrameBatches,
-        batch_limits: BatchLimits,
         limits: GroupLimits,
     ) -> Result<Self, GroupError> {
         let batches = batches.into_frame_batches();
-        let len = check_batches(shape, &batches, batch_limits, limits)?;
+        let len = frame_len_of(&batches, limits)?;
         Ok(Self { batches, len })
     }
 
@@ -250,8 +251,20 @@ fn check_batches<B: Borrow<CompleteBatch>>(
     batch_limits: BatchLimits,
     limits: GroupLimits,
 ) -> Result<usize, GroupError> {
-    limits.validate()?;
     batch_limits.validate()?;
+    let len = frame_len_of(batches, limits)?;
+    for batch in batches {
+        batch.borrow().validate_for(shape, batch_limits)?;
+    }
+    Ok(len)
+}
+
+/// The frame length of `batches`, if they fit `limits` and are in log order.
+fn frame_len_of<B: Borrow<CompleteBatch>>(
+    batches: &[B],
+    limits: GroupLimits,
+) -> Result<usize, GroupError> {
+    limits.validate()?;
     check_count(batches.len(), limits)?;
     let body = CompleteGroup::encoded_len_for_batches(batches)?;
     if body > limits.max_encoded_bytes {
@@ -260,7 +273,6 @@ fn check_batches<B: Borrow<CompleteBatch>>(
     let mut previous: Option<&CompleteBatch> = None;
     for batch in batches {
         let batch = batch.borrow();
-        batch.validate_for(shape, batch_limits)?;
         if previous.is_some_and(|previous| {
             previous.id().database != batch.id().database
                 || previous.version().epoch != batch.version().epoch

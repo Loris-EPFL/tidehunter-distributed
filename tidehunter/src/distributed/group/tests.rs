@@ -73,7 +73,7 @@ fn live_frame_encoder_matches_the_sealed_copy_for_group_shapes() {
                 .collect();
             let context = format!("count={count} variant={variant}");
             let group = CompleteGroup::new(&shape, batches.clone(), bl, gl).unwrap();
-            let frame = LiveFrame::new(&shape, batches, bl, gl).unwrap();
+            let frame = LiveFrame::new(batches, gl).unwrap();
             let mut encoded = vec![0xa5; frame.len()];
             frame.encode_into(&stream(), OFFSET, &mut encoded).unwrap();
             assert_eq!(encoded, frame_of(&group), "{context}");
@@ -101,26 +101,23 @@ fn live_frame_encoder_matches_the_sealed_copy_for_group_shapes() {
 
 #[test]
 fn live_frame_validates_without_taking_an_encoding_buffer() {
-    let (bl, gl) = limits();
-    let shape = shape();
+    let (_, gl) = limits();
     let a = batch(1, 1);
     assert!(matches!(
-        LiveFrame::new(&shape, vec![a.clone(), a.clone()], bl, gl),
+        LiveFrame::new(vec![a.clone(), a.clone()], gl),
         Err(GroupError::Order)
     ));
     assert!(matches!(
-        LiveFrame::new(&shape, vec![a.clone(), batch(2, 1)], bl, gl),
+        LiveFrame::new(vec![a.clone(), batch(2, 1)], gl),
         Err(GroupError::Order)
     ));
     assert!(matches!(
-        LiveFrame::new(&shape, vec![batch(1, 2), a.clone()], bl, gl),
+        LiveFrame::new(vec![batch(1, 2), a.clone()], gl),
         Err(GroupError::Order)
     ));
     assert!(matches!(
         LiveFrame::new(
-            &shape,
             vec![a.clone()],
-            bl,
             GroupLimits {
                 max_encoded_bytes: 16,
                 ..gl
@@ -128,7 +125,7 @@ fn live_frame_validates_without_taking_an_encoding_buffer() {
         ),
         Err(GroupError::TooLarge)
     ));
-    let frame = LiveFrame::new(&shape, vec![a], bl, gl).unwrap();
+    let frame = LiveFrame::new(vec![a], gl).unwrap();
     assert_eq!(
         frame.encode_into(&stream(), OFFSET, &mut []),
         Err(GroupError::InvalidFormat)
@@ -247,7 +244,7 @@ fn golden_batches_and_frames_keep_their_bytes() {
         .collect();
     for range in [0..1, 1..4, 4..7, 7..8, 8..11] {
         let group = batches[range].to_vec();
-        let frame = LiveFrame::new(&shape, group, batch_limits, group_limits).unwrap();
+        let frame = LiveFrame::new(group, group_limits).unwrap();
         let mut encoded = vec![0xa5; frame.len()];
         frame.encode_into(&stream(), OFFSET, &mut encoded).unwrap();
         got.push((encoded.len(), fingerprint(&encoded)));
