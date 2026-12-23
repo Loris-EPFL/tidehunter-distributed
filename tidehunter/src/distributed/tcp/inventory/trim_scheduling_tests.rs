@@ -44,6 +44,7 @@ fn online_trim_recovers_from_each_crash_point_and_repeats() {
                 Request::Fence {
                     epoch,
                     starts: Vec::new(),
+                    unsynced_bytes: 0,
                 },
                 TcpLimits::default(),
             )
@@ -87,6 +88,7 @@ fn online_trim_recovers_from_each_crash_point_and_repeats() {
             Request::Fence {
                 epoch: 4,
                 starts: Vec::new(),
+                unsynced_bytes: 0,
             },
             TcpLimits::default(),
         )

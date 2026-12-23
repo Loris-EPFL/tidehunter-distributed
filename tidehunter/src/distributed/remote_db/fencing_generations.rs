@@ -446,19 +446,28 @@ pub(super) fn generation_unused(
 /// generation for the next open.
 pub(super) fn trim_unused(core: &WriteCore, unused: &[Vec<u64>]) {
     let authority = core.epoch;
-    for (node, generations) in unused.iter().enumerate() {
-        for &generation in generations {
-            let trimmed = core
-                .start_owner_control(node, move |client| {
+    let mut stopped = vec![false; unused.len()];
+    // One generation per owner at a time, the owners side by side.
+    for round in 0..unused.iter().map(Vec::len).max().unwrap_or(0) {
+        let trims: Vec<_> = unused
+            .iter()
+            .enumerate()
+            .filter(|(node, _)| !stopped[*node])
+            .filter_map(|(node, generations)| {
+                let generation = *generations.get(round)?;
+                let trim = core.start_owner_control(node, move |client| {
                     client.trim_generation(authority, generation)
-                })
-                .and_then(super::receive);
-            if let Err(error) = trimmed {
+                });
+                Some((node, generation, trim))
+            })
+            .collect();
+        for (node, generation, trim) in trims {
+            if let Err(error) = trim.and_then(super::receive) {
                 eprintln!(
                     "owner {} keeps unused generation {generation}: {error}",
                     core.config.endpoints[node].partition
                 );
-                break;
+                stopped[node] = true;
             }
         }
     }

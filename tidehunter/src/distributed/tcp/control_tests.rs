@@ -63,6 +63,7 @@ fn reply_follows_admission_release_on_every_completion_path() {
                 Request::Fence {
                     epoch: 2,
                     starts: Vec::new(),
+                    unsynced_bytes: 0,
                 },
                 true,
             ),
@@ -71,6 +72,7 @@ fn reply_follows_admission_release_on_every_completion_path() {
                 Request::Fence {
                     epoch: 1,
                     starts: Vec::new(),
+                    unsynced_bytes: 0,
                 },
                 false,
             ),
@@ -234,7 +236,8 @@ fn active_commands_retain_both_queue_bounds() {
                 1,
                 Request::Fence {
                     epoch: 2,
-                    starts: Vec::new()
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
                 },
                 charge,
                 &completed
@@ -277,7 +280,8 @@ fn retirement_controls_require_current_authority_and_an_older_sealed_stream() {
             2,
             Request::Fence {
                 epoch: 2,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             },
             1,
             &completed
@@ -630,7 +634,8 @@ fn native_tier_controls_flush_the_appended_frontier_first() {
             2,
             Request::Fence {
                 epoch: 2,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             },
             1,
             &completed
@@ -1602,6 +1607,7 @@ pub(super) mod live_fencing {
                 Request::Fence {
                     epoch: 2,
                     starts: Vec::new(),
+                    unsynced_bytes: 0,
                 }
             };
             assert!(command(&node, 2, barrier, 1, &completed).is_ok());
@@ -1678,7 +1684,8 @@ pub(super) mod live_fencing {
                 1,
                 Request::Fence {
                     epoch: 2,
-                    starts: Vec::new()
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
                 },
                 1,
                 &completed
@@ -1910,7 +1917,8 @@ pub(super) mod live_fencing {
                 1,
                 Request::Fence {
                     epoch,
-                    starts: Vec::new()
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
                 },
                 1,
                 &completed
@@ -2507,7 +2515,8 @@ pub(super) mod live_fencing {
                 2,
                 Request::Fence {
                     epoch: 2,
-                    starts: Vec::new()
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
                 },
                 1,
                 &completed
@@ -2794,7 +2803,8 @@ pub(super) mod live_fencing {
                     2,
                     Request::Fence {
                         epoch: 2,
-                        starts: Vec::new()
+                        starts: Vec::new(),
+                        unsynced_bytes: 0,
                     },
                     1,
                     &completed
@@ -3307,7 +3317,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 53);
+    assert_eq!(PROTOCOL, 54);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
@@ -3436,7 +3446,8 @@ fn open_live_archive_is_single_barrier_and_disables_old_subsystems() {
             &node,
             Request::Fence {
                 epoch: 2,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -3536,7 +3547,8 @@ fn consecutive_archive_opens_replace_previous_archive() {
                 &node,
                 Request::Fence {
                     epoch,
-                    starts: Vec::new()
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
                 }
             ),
             Response::Status(_)
@@ -3687,7 +3699,8 @@ fn seal_stages_next_archive_shard_unpublished_and_open_reuses_it() {
             &node,
             Request::Fence {
                 epoch: 2,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -3742,7 +3755,8 @@ fn staged_archive_epoch_mismatch_falls_back_to_full_build() {
             &node,
             Request::Fence {
                 epoch: 3,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -3821,7 +3835,8 @@ fn staged_archive_set_mismatch_falls_back_to_full_build() {
             &node,
             Request::Fence {
                 epoch: 2,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -3881,7 +3896,8 @@ fn staging_failure_does_not_quarantine_the_owner() {
             &node,
             Request::Fence {
                 epoch: 2,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -4011,7 +4027,8 @@ fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
             &node,
             Request::Fence {
                 epoch: 2,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -4038,7 +4055,8 @@ fn back_to_back_archive_open_does_not_wait_for_earlier_teardown() {
             &node,
             Request::Fence {
                 epoch: 3,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -4108,7 +4126,8 @@ fn open_archive_waits_for_stager_and_keeps_current_shard_published() {
                 &open_node,
                 Request::Fence {
                     epoch: 2,
-                    starts: Vec::new()
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
                 }
             ),
             Response::Status(_)
@@ -4178,7 +4197,8 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
                 &node,
                 Request::Fence {
                     epoch: 2,
-                    starts: Vec::new()
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
                 }
             ),
             Response::Status(_)
@@ -4255,6 +4275,33 @@ fn same_epoch_archive_open_retries_after_partial_sweep_failure() {
     live_fencing::shutdown(&node, 2);
 }
 
+/// The status names the bytes the next fence may have to write back, which
+/// sizes its deadline: the granted extents of the active stream.
+#[test]
+fn status_reports_the_unsynced_bytes_of_the_active_stream() {
+    let temp = tempdir::TempDir::new("status-unsynced").unwrap();
+    let (_, node) = live_fencing::open_live(temp.path());
+    assert_eq!(node.status().unwrap().unsynced_wal_bytes, 0);
+    let Response::LiveLeased(leased) =
+        live_fencing::extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+    else {
+        panic!("expected live lease");
+    };
+    assert_eq!(node.status().unwrap().unsynced_wal_bytes, leased.extent.end);
+    assert!(matches!(
+        live_fencing::extent_exchange(
+            &node,
+            Request::Fence {
+                epoch: 2,
+                starts: Vec::new(),
+                unsynced_bytes: leased.extent.end,
+            }
+        ),
+        Response::Status(StatusReply::Database(status)) if status.unsynced_wal_bytes == 0
+    ));
+    live_fencing::shutdown(&node, 2);
+}
+
 fn archive_shard_linked(ports: &std::path::Path) -> bool {
     std::fs::read_dir(ports).unwrap().any(|port| {
         std::fs::read_dir(port.unwrap().path().join("subsystems"))
@@ -4282,7 +4329,8 @@ fn a_failed_deferred_teardown_is_retried_and_counted() {
             &node,
             Request::Fence {
                 epoch: 2,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             }
         ),
         Response::Status(_)
@@ -4350,6 +4398,7 @@ fn fence_on_a_non_live_owner_reports_zero_controllers() {
         Request::Fence {
             epoch: 1,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -4381,6 +4430,7 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -4427,6 +4477,7 @@ fn fence_prepare_report_carries_archive_and_budget_fields() {
         Request::Fence {
             epoch: 3,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -4510,6 +4561,7 @@ fn archive_open_refuses_budget_exhaustion_before_configfs() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -4574,6 +4626,7 @@ fn zombie_controller_cannot_write_after_fence_and_archive() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -4657,6 +4710,7 @@ fn archive_open_refuses_a_marked_truncated_sealed_file() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -4717,6 +4771,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             Request::Fence {
                 epoch: 2,
                 starts: Vec::new(),
+                unsynced_bytes: 0,
             },
         ) else {
             panic!("expected fence status");
@@ -4797,6 +4852,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             Request::Fence {
                 epoch: 2,
                 starts: Vec::new(),
+                unsynced_bytes: 0,
             },
         ) else {
             panic!("expected fence status");
@@ -4857,6 +4913,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             Request::Fence {
                 epoch: 3,
                 starts: Vec::new(),
+                unsynced_bytes: 0,
             },
         ) else {
             panic!("reopened owner must fence the next epoch after step {step}");
@@ -4919,6 +4976,7 @@ fn archive_open_builds_multiple_shards_for_more_than_1024_files() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -4981,6 +5039,7 @@ fn archive_retirement_installs_root_revokes_namespace_and_deletes_empty_shard() 
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5157,6 +5216,7 @@ fn archive_retirement_carryover_survives_coordinator_restart() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5218,6 +5278,7 @@ fn archive_retirement_carryover_survives_coordinator_restart() {
         Request::Fence {
             epoch: 3,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5310,6 +5371,7 @@ fn archive_retirement_owner_restart_completes_cleanup() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5381,6 +5443,7 @@ fn archive_retirement_owner_restart_completes_cleanup() {
         Request::Fence {
             epoch: 3,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5456,6 +5519,7 @@ fn archive_retirement_fixture(
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5574,6 +5638,7 @@ fn archive_retirement_crash_after_root_install_cleans_up_on_restart() {
         Request::Fence {
             epoch: 3,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5858,6 +5923,7 @@ fn archive_retirement_tears_down_multiple_shards() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -5999,6 +6065,7 @@ fn archive_retirement_ack_deduplicates_identities() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -6161,6 +6228,7 @@ fn archive_retirement_post_restart_stale_requests_return_not_found() {
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -6228,6 +6296,7 @@ fn archive_retirement_post_restart_stale_requests_return_not_found() {
         Request::Fence {
             epoch: 3,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
     ) else {
         panic!("expected fence status");
@@ -6458,7 +6527,8 @@ fn archive_retirement_status_wait_released_on_fence() {
             2,
             Request::Fence {
                 epoch: 3,
-                starts: Vec::new()
+                starts: Vec::new(),
+                unsynced_bytes: 0,
             },
             4096,
             &fence_completed,
