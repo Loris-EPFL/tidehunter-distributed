@@ -797,6 +797,10 @@ impl NodeInventory {
             file_maintenance: FileMaintenanceStats::default(),
             r1_events: None,
             live_target_configured: live_target.is_some(),
+            archive_budget:
+                crate::distributed::nvmeof::target_accounting::ArchiveBudget::for_transport(
+                    live_target.as_ref().map(|target| target.transport()),
+                ),
             lifecycle: Arc::new(Mutex::new(live_target)),
             live_shutdown: false,
             retired_prewrite_bytes: 0,
@@ -806,7 +810,6 @@ impl NodeInventory {
             live_bindings: BTreeMap::new(),
             live_archive: None,
             pending_archive_revoke: Vec::new(),
-            archive_budget: crate::distributed::nvmeof::target_accounting::ArchiveBudget::default(),
             write_geometry: None,
             #[cfg(test)]
             retirement_revoke_report_skips: Vec::new(),

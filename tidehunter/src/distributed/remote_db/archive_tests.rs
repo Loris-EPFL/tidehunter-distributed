@@ -520,8 +520,10 @@ fn archive_budget_exhaustion_refuses_before_any_connect() {
         2,
         |_| {},
         |_| {},
+        // Below the smallest geometry: one queue of 16, the reconnect reserve
+        // and a current controller and spare need 96 MRs.
         crate::distributed::nvmeof::live_pool::ControllerResourceBudget {
-            max_mr: 100,
+            max_mr: 90,
             max_qp: 10,
         },
     );

@@ -179,7 +179,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// (payload change in place).
 /// 48 removes `lease_next` from AdoptLiveExtent and the successor lease from
 /// its reply (payloads change in place).
-const PROTOCOL: u32 = 48;
+/// 49 removes the old attached controller count from the fence prepare report
+/// (payload change in place).
+const PROTOCOL: u32 = 49;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -1620,6 +1622,11 @@ impl StorageNode {
             return Err(TcpError::new("live target fixture already installed"));
         }
         inventory.live_target_configured = true;
+        inventory.set_archive_budget(
+            super::nvmeof::target_accounting::ArchiveBudget::for_transport(Some(
+                target.transport(),
+            )),
+        );
         *slot = Some(target);
         Ok(())
     }
