@@ -503,9 +503,9 @@ fn saturated_inbox_handles_every_report() {
 }
 
 /// A route whose progress lane cannot wait without spinning fails closed: the
-/// poller counts one failed poll and stops instead of reconnecting, and the cut
-/// keeps its last report. Here the first session ends with the owner shutdown
-/// (an ordinary failed poll) and the reconnect reports the route.
+/// poller counts one failed poll, stops instead of reconnecting and fails the
+/// cut. Here the first session ends with the owner shutdown (an ordinary failed
+/// poll) and the reconnect reports the route.
 #[test]
 fn poller_stops_instead_of_reconnecting_to_a_route_that_cannot_wait() {
     use super::super::pipeline_tests::Fixture;
@@ -572,5 +572,9 @@ fn poller_stops_instead_of_reconnecting_to_a_route_that_cannot_wait() {
     let stats = cut.stats();
     assert_eq!((stats.poll_failures, stats.reports), (2, 0));
     assert_eq!(stats.persisted_next, 0);
+    let error = cut
+        .wait_through(1, Duration::from_millis(50), || Ok(()))
+        .unwrap_err();
+    assert!(error.is_durable_cut_failed(), "{error}");
     cut.stop();
 }

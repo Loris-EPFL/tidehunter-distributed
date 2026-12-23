@@ -14,6 +14,7 @@ use crate::distributed::reference_directory::ReferenceDirectory;
 use crate::distributed::remote_db::concurrent::{OwnerCharge, WriteCredit, WriteGrant};
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use crate::distributed::write_timeline::WriteBlockStage;
+use crate::lock_metrics;
 use crate::wal::position::IndexCut;
 use smallvec::SmallVec;
 use std::cell::Cell;
@@ -65,7 +66,7 @@ impl Planned<'_> {
 
 /// Caller ownership, not a reply channel. Drop releases only generations this
 /// invocation allocated.
-struct QueuedWindow<'a> {
+pub(in crate::distributed::remote_db) struct QueuedWindow<'a> {
     core: &'a WriteCore,
     versions: SmallVec<[BatchVersion; 1]>,
     owned: SmallVec<[u64; 1]>,
@@ -146,7 +147,7 @@ impl WriteCore {
             return Ok(BatchVersion::NONE);
         }
         let inputs = [mutations];
-        let started = Instant::now();
+        let started = statistic_clock();
         // Sampled leased put stages: the caller's admission (entry to the
         // window READY) and its wait for the owner append and publication. The
         // token is taken here, once, so exactly `limit` puts are timed and each
@@ -178,7 +179,7 @@ impl WriteCore {
         // Tests use this to time a caller out without a delay.
         #[cfg(test)]
         let deadline = if std::mem::take(&mut self.test_hooks.lock().expire_next_write_deadline) {
-            started
+            queued.submitted
         } else {
             deadline
         };
@@ -229,9 +230,11 @@ impl WriteCore {
         // cache keep a key or value `Bytes` of the caller only when its buffer
         // is at most 128 bytes larger (`into_owned`). Release the inputs.
         drop(inputs);
-        self.stats
-            .storage_wait_ns
-            .fetch_add(elapsed(started), Ordering::Relaxed);
+        if let Some(started) = started {
+            self.stats
+                .storage_wait_ns
+                .fetch_add(elapsed(started), Ordering::Relaxed);
+        }
         // The installed slot outcome wins: a fail-stop after Published must
         // not turn this caller's own Ok version into a second error.
         result
@@ -258,7 +261,7 @@ impl WriteCore {
             None,
             WindowKind::DropCells,
             false,
-            Instant::now(),
+            statistic_clock(),
         )?;
         let version = *queued
             .versions
@@ -269,28 +272,43 @@ impl WriteCore {
         self.sequencer.wait(version, deadline)
     }
 
-    /// Submits one batch of relocated copies and waits for its publication,
-    /// returning its version, the owner address of its batch frame and the
-    /// batch as written.
+    /// Submits one batch of relocated copies; [`Self::finish_relocated`] waits
+    /// for it. The publisher applies it, so several can be in flight. Without
+    /// `block`, `None` when admission has no room now.
+    ///
+    /// The sequence and the ring slot of a submitted batch return only when its
+    /// caller finishes it, so a caller that holds one must not `block`.
     ///
     /// The batch takes an allocator version and publishes in order like any
     /// other, so the cut cells advance over it, but it inserts nothing into the
     /// index (`NativePublicationRouting::publish`) and replay skips it
     /// (`CompleteBatch::is_relocated`).
-    pub(in crate::distributed::remote_db) fn write_relocated(
+    pub(in crate::distributed::remote_db) fn submit_relocated(
         self: &Arc<Self>,
         mutations: Vec<Mutation>,
-    ) -> Result<(BatchVersion, PhysicalValueAddress, Arc<CompleteBatch>), LocalDbError> {
-        let inputs = [mutations];
-        let mut queued = self.enqueue_window(
-            &inputs,
-            true,
-            true,
+        block: bool,
+    ) -> Result<Option<QueuedWindow<'_>>, LocalDbError> {
+        match self.enqueue_window(
+            &[mutations],
+            block,
+            false,
             None,
             WindowKind::Relocated,
             false,
-            Instant::now(),
-        )?;
+            statistic_clock(),
+        ) {
+            Ok(queued) => Ok(Some(queued)),
+            Err(error) if !block && error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Waits for the publication of a submitted relocation copy, returning its
+    /// version, the owner address of its batch frame and the batch as written.
+    pub(in crate::distributed::remote_db) fn finish_relocated(
+        &self,
+        mut queued: QueuedWindow<'_>,
+    ) -> Result<(BatchVersion, PhysicalValueAddress, Arc<CompleteBatch>), LocalDbError> {
         let version = *queued
             .versions
             .first()
@@ -338,7 +356,7 @@ impl WriteCore {
             None,
             WindowKind::Point,
             false,
-            Instant::now(),
+            statistic_clock(),
         )?;
         queued
             .versions
@@ -370,7 +388,7 @@ impl WriteCore {
             None,
             WindowKind::Point,
             false,
-            Instant::now(),
+            statistic_clock(),
         )?;
         Ok(std::mem::take(&mut queued.versions).into_vec())
     }
@@ -384,7 +402,7 @@ impl WriteCore {
         sample: Option<WriteTimelineSample>,
         kind: WindowKind,
         sampled: bool,
-        entered: Instant,
+        entered: Option<Instant>,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let first_allocated = Cell::new(None);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -423,7 +441,7 @@ impl WriteCore {
         kind: WindowKind,
         first_allocated: &Cell<Option<BatchVersion>>,
         sampled: bool,
-        entered: Instant,
+        entered: Option<Instant>,
     ) -> Result<QueuedWindow<'a>, LocalDbError> {
         let drop_cells = kind == WindowKind::DropCells;
         self.ensure_writable()?;
@@ -498,7 +516,7 @@ impl WriteCore {
         }
         // One read ends the preparation and starts the admission budget.
         let prepared_at = Instant::now();
-        let preparation_ns = nanos_between(entered, prepared_at);
+        let preparation_ns = entered.map_or(0, |entered| nanos_between(entered, prepared_at));
         {
             // Relaxed: diagnostic counters, no decision reads them.
             self.stats.authority_windows.fetch_add(1, Ordering::Relaxed);
@@ -780,7 +798,7 @@ impl WriteCore {
                 self.write_timeline
                     .event(sample, WriteTimelineStage::OwnerEnqueueStarted);
             }
-            let allocate_started = Instant::now();
+            let allocate_started = statistic_clock();
             let block_started = self.write_timeline.block_started();
             // A fresh DropCells allocation holds the range gate outside its
             // short allocate transaction and installs the barrier before it
@@ -886,11 +904,13 @@ impl WriteCore {
                 plans.len(),
             );
             // One read ends the allocation and starts the encoding.
-            let allocated_at = Instant::now();
-            self.stats.authority_admit_ns.fetch_add(
-                nanos_between(allocate_started, allocated_at),
-                Ordering::Relaxed,
-            );
+            let allocated_at = allocate_started.map(|started| {
+                let now = Instant::now();
+                self.stats
+                    .authority_admit_ns
+                    .fetch_add(nanos_between(started, now), Ordering::Relaxed);
+                now
+            });
             match allocated {
                 Ok(AllocationResult::RangeBusy) => {
                     drop(queued);
@@ -1011,7 +1031,7 @@ impl WriteCore {
             {
                 // The encoded batches are queued for their owner from here.
                 queued.submitted = Instant::now();
-                let encoded_ns = nanos_between(allocated_at, queued.submitted);
+                let encoded_ns = allocated_at.map_or(0, |at| nanos_between(at, queued.submitted));
                 // Relaxed: diagnostic counters, no decision reads them.
                 self.stats
                     .validation_ns
@@ -1109,6 +1129,11 @@ impl WriteCore {
             return Ok(queued);
         }
     }
+}
+
+/// A clock read that only feeds statistics, taken while a profile is armed.
+fn statistic_clock() -> Option<Instant> {
+    lock_metrics::armed().then(Instant::now)
 }
 
 fn nanos_between(from: Instant, to: Instant) -> u64 {

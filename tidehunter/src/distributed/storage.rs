@@ -8,7 +8,7 @@
 use super::MAX_FRAME_BYTES;
 use super::codec::{BatchLimits, CodecError, CompleteBatch, Mutation};
 use super::durability::frontier::FrontierError;
-use super::frame::Stream;
+use super::frame::{self, Kind, Stream};
 use super::group::{CompleteGroup, FRAME_HEADER_LEN, GroupError, GroupLimits};
 use super::reference_directory::{DirectoryError, ReferenceDirectory, ReferenceDirectoryWriter};
 use super::types::{
@@ -24,6 +24,7 @@ use arc_swap::ArcSwap;
 use minibytes::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::FileExt;
@@ -388,10 +389,21 @@ const ADOPTION_ROUND_BYTES: u64 = 8 * 1024 * 1024;
 /// First fill of a round's read; it doubles while the round wants more frames.
 const ADOPTION_READ_STEP: usize = 256 * 1024;
 
-/// An accepted and decoded live frame and the CRC its header carries.
+/// The batches of an accepted live frame and the CRC its header carries.
 struct ValidatedLiveFrame {
-    group: CompleteGroup,
+    batches: SmallVec<[AdoptedBatch; 1]>,
     crc: u32,
+}
+
+/// What adoption publishes of one batch of an accepted frame.
+struct AdoptedBatch {
+    sequence: u64,
+    /// Offset of the batch header from the start of the frame.
+    offset: u32,
+    /// The batch header and its records, without padding.
+    len: u32,
+    /// Records with a value reference: none for a `DropCells` batch.
+    records: u32,
 }
 
 struct PreparedLiveFrame {
@@ -2193,30 +2205,44 @@ impl PartitionLog {
         Ok(Bytes::from(std::mem::take(buffer)))
     }
 
-    /// Accept and decode the live frame at `offset` this call owns. Each batch
-    /// is a zero-copy slice of `frame`, so the caller must keep that owner
-    /// alive while the group is used.
+    /// Accept the live frame at `offset` this call owns, within the configured
+    /// limits. Acceptance checks every CRC and the frame's shape; publication
+    /// needs no key, so none is decoded and no schema applies.
     fn decode_live_frame(
         &self,
         offset: u64,
         frame: &Bytes,
     ) -> Result<ValidatedLiveFrame, StorageError> {
-        let shape = self.shape.load();
-        let group = CompleteGroup::decode(
-            shape.as_ref(),
-            &log_stream(self.config()),
-            offset,
-            frame.clone(),
-            self.config().batch_limits,
-            self.config().group_limits,
-        )
-        .map_err(|_| StorageError::IncompleteLiveFrame)?;
-        for batch in group.batches() {
-            validate_batch(self.config(), batch).map_err(|_| StorageError::IncompleteLiveFrame)?;
+        let config = self.config();
+        let accepted = frame::accept(frame, &log_stream(config), offset)
+            .map_err(|_| StorageError::IncompleteLiveFrame)?;
+        if accepted.encoded_len() != frame.len()
+            || frame.len() - FRAME_HEADER_LEN > config.group_limits.max_encoded_bytes
+        {
+            return Err(StorageError::IncompleteLiveFrame);
+        }
+        let mut batches = SmallVec::new();
+        for batch in accepted.batches() {
+            if batches.len() == config.group_limits.max_batches as usize
+                || batch.count > config.batch_limits.max_operations
+                || batch.encoded_len() > config.batch_limits.max_encoded_bytes
+            {
+                return Err(StorageError::IncompleteLiveFrame);
+            }
+            batches.push(AdoptedBatch {
+                sequence: batch.sequence,
+                // Both are below `MAX_FRAME_BYTES`, so they fit.
+                offset: batch.offset as u32,
+                len: batch.encoded_len() as u32,
+                records: match batch.kind {
+                    Kind::DropCells => 0,
+                    Kind::Point | Kind::Relocated => batch.count,
+                },
+            });
         }
         // Acceptance checked this header word, so it is the frame CRC.
         let crc = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
-        Ok(ValidatedLiveFrame { group, crc })
+        Ok(ValidatedLiveFrame { batches, crc })
     }
 
     fn adoption_read_error(error: io::Error) -> StorageError {
@@ -2272,40 +2298,41 @@ impl PartitionLog {
         len: u64,
         validated: ValidatedLiveFrame,
     ) -> Result<LiveFrameStep, StorageError> {
-        let ValidatedLiveFrame { group, crc } = validated;
         // The order rule of a log, which recovery applies the same way.
-        if let (Some(last), Some(first)) = (state.last_sequence, group.batches().first())
-            && first.version().sequence <= last
+        if let (Some(last), Some(first)) = (state.last_sequence, validated.batches.first())
+            && first.sequence <= last
         {
             return Err(StorageError::IncompleteLiveFrame);
         }
-        for batch in group.batches() {
+        let epoch = self.config().inventory.epoch;
+        for batch in &validated.batches {
             // A version names one batch. An operation id can return with a new
             // version: a retry after the coordinator forgot the first one.
-            if self.references.lookup_version(batch.version()).is_some() {
+            let version = BatchVersion {
+                epoch,
+                sequence: batch.sequence,
+            };
+            if self.references.lookup_version(version).is_some() {
                 return Err(StorageError::IncompleteLiveFrame);
             }
         }
-        let count = group.batches().len();
-        let descriptors = group
-            .batches()
-            .iter()
-            .map(|batch| batch.record_descriptors().len())
-            .sum();
         ReferenceDirectory::check_fresh_total_capacity(
             self.config().max_batches.min(1024),
             self.config().max_reference_metadata_bytes,
-            count,
-            descriptors,
+            validated.batches.len(),
+            validated
+                .batches
+                .iter()
+                .map(|batch| batch.records as usize)
+                .sum(),
         )?;
         check_stream_end(start, len)?;
         state.poison = Some(WriterPoison::Fatal);
         self.publish_live_group(
             state,
             &mut open.adoption,
-            &group,
+            &validated,
             WalPosition::new(start, len as u32),
-            crc,
         )?;
         open.adoption.adopted_end = start + len;
         state.poison = None;
@@ -2599,24 +2626,29 @@ impl PartitionLog {
         &self,
         state: &mut State,
         adoption: &mut super::nvmeof::live_storage::LiveAdoption,
-        group: &CompleteGroup,
+        frame: &ValidatedLiveFrame,
         position: WalPosition,
-        crc: u32,
     ) -> Result<(), StorageError> {
         use super::nvmeof::live_storage::extend_live_receipt_digest;
+        let config = self.config();
         let group_end = position.offset() + position.frame_len() as u64;
         let mut receipt_digest = adoption.receipt_digest;
         let mut receipt_count = adoption.receipt_count;
-        let mut receipts = Vec::with_capacity(group.batches().len());
-        for (batch, offset) in group.batches().iter().zip(group.batch_offsets()) {
-            receipts.push(receipt_for(
-                self.config(),
-                batch,
-                member_position(position, *offset, batch),
+        let mut receipts = Vec::with_capacity(frame.batches.len());
+        for batch in &frame.batches {
+            let version = BatchVersion {
+                epoch: config.inventory.epoch,
+                sequence: batch.sequence,
+            };
+            receipts.push(receipt_of(
+                config,
+                BatchId::of_version(config.inventory.database, version),
+                version,
+                WalPosition::new(position.offset() + u64::from(batch.offset), batch.len),
             ));
             receipt_count += 1;
         }
-        receipt_digest = extend_live_receipt_digest(receipt_digest, crc);
+        receipt_digest = extend_live_receipt_digest(receipt_digest, frame.crc);
         state.references.publish_group(&receipts, group_end)?;
         #[cfg(test)]
         // AcqRel consumes the one-shot test fault published by its Release store.
@@ -2626,13 +2658,13 @@ impl PartitionLog {
             ))));
         }
         state.appended_end = group_end;
-        if let Some(last) = group.batches().last() {
+        if let Some(last) = receipts.last() {
             state.progress.appended(last.version());
         }
         // Adoption proves APPENDED bytes only. Checkpoint proofs still require
         // the owner's separate covering persistence barrier.
         if let Some(frontier) = self.frontier.get() {
-            match frontier.publish_appended(group_end, group.batches().len() as u64) {
+            match frontier.publish_appended(group_end, receipts.len() as u64) {
                 Ok(()) => {}
                 // A lifecycle transition owns adoption while its frontier is
                 // stopped. The syncer drain at retirement adopts frames that
@@ -2650,7 +2682,7 @@ impl PartitionLog {
                 }
             }
         }
-        state.last_sequence = group.batches().last().map(|batch| batch.version().sequence);
+        state.last_sequence = frame.batches.last().map(|batch| batch.sequence);
         if let Some(last) = state.last_sequence {
             let size = self.config().wal_file_bytes;
             let start = position.offset() - position.offset() % size;
@@ -4464,9 +4496,18 @@ pub(crate) fn receipt_for(
     batch: &CompleteBatch,
     pos: WalPosition,
 ) -> AppendedBatch {
+    receipt_of(config, batch.id(), batch.version(), pos)
+}
+
+fn receipt_of(
+    config: &PartitionConfig,
+    id: BatchId,
+    version: BatchVersion,
+    pos: WalPosition,
+) -> AppendedBatch {
     AppendedBatch {
-        id: batch.id(),
-        version: batch.version(),
+        id,
+        version,
         address: PhysicalValueAddress {
             partition: config.partition,
             segment_generation: config.inventory.segment_generation,
