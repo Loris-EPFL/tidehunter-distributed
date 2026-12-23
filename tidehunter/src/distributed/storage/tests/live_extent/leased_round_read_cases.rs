@@ -104,13 +104,7 @@ fn a_declared_end_inside_a_page_bounds_the_round_read() {
     let mut ends = Vec::new();
     let mut fill = 0;
     for sequence in 0..3 {
-        let frame = LiveFrame::new(
-            &shape(),
-            vec![batch(&config, sequence)],
-            config.batch_limits,
-            config.group_limits,
-        )
-        .unwrap();
+        let frame = LiveFrame::new(vec![batch(&config, sequence)], config.group_limits).unwrap();
         frame
             .encode_into_at(&log_stream(&config), 0, &mut page, fill)
             .unwrap();

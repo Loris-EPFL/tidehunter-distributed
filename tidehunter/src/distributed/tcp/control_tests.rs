@@ -2147,7 +2147,6 @@ pub(super) mod live_fencing {
         use crate::distributed::group::LiveFrame;
         let temp = tempdir::TempDir::new("packed-history-page").unwrap();
         let (config, node) = open_live(temp.path());
-        let shape = append_shape(&node);
         let mut stream = crate::distributed::storage::log_stream(&config.partition);
         stream.epoch = 1;
         let mut sequence = 0u64;
@@ -2158,9 +2157,7 @@ pub(super) mod live_fencing {
             let mut fill = 0usize;
             for _ in 0..2 {
                 let frame = LiveFrame::new(
-                    &shape,
                     vec![batch(&config, 1, sequence)],
-                    config.partition.batch_limits,
                     config.partition.group_limits,
                 )
                 .unwrap();
