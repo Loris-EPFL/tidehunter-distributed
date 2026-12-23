@@ -506,7 +506,11 @@ def _compare_all_settings(records):
                 f"rehearsal pair {kind} {size} has only {sorted(pair)}")
         native, distributed = pair["native"], pair["distributed"]
         n_paths = [item["path"] for item in native["effective_settings"]]
-        d_paths = [item["path"] for item in distributed["effective_settings"]]
+        # A row that tests a distributed transport option has no native twin.
+        transport = {f"workloads/{name}/effective-settings.json"
+                     for name in distributed.get("transport_rows", ())}
+        d_paths = [item["path"] for item in distributed["effective_settings"]
+                   if item["path"] not in transport]
         if n_paths != d_paths:
             raise matched_settings.MatchedSettingsError(
                 f"rehearsal evidence paths differ for {kind} {size}: "
@@ -539,6 +543,9 @@ def _rehearse(controller, job, inputs, work, evidence, parameters, errors):
         "backend": job["backend"], "value_size": job.get("value_size"),
         "archive": str(archive), "status": "failed",
     }
+    if not restore:
+        record["transport_rows"] = [row["name"] for row in job["paper"]["workloads"]
+                                    if row.get("live_poll_queues") is not None]
     try:
         if restore:
             record.update(_run_restore_case(job, inputs, scratch))
