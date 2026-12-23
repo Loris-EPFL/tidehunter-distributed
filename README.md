@@ -60,9 +60,9 @@ coordinator. The goal is the single-node contract.
 | The newest write of a key wins | Same | Order is the coordinator's version |
 | State after a crash is a prefix of the write order | Same | Recovery stops at the first missing batch on any owner |
 | Flush makes every earlier write durable | Same | |
-| What a crash can lose | **Weaker**: a returned write can be lost when an earlier one, on another owner or not yet written, is lost. A crash of the coordinator alone can lose it | Each owner has its own WAL, so a hole can appear above written data |
+| What a crash can lose | **Weaker**: as single-node, recovery stops at the first missing write and drops returned writes after it; but the gap is wider: an earlier write can still be in flight to another owner, so even a coordinator crash alone can lose a returned write. A returned flush protects everything before it | Writes reach several owners over the network |
 | An error from a write | **Weaker**: a timed-out write can still be applied | The write runs on other machines |
-| Largest batch | **Weaker**: one frame, at most 64 MiB and the configured group limit | Single-node writes a batch as separate WAL entries |
+| Largest batch | **Weaker**: one frame, within the configured batch and group limits (at most 64 MiB) | Single-node bounds a batch by one WAL fragment (`frag_size`) |
 | Availability | **Weaker**: a failed owner stops the database until reopen; owners hold no copies | More machines, no replication |
 | One writer at a time | Same, by a lease instead of a file lock | |
 | Loss of power on the coordinator host | **Stronger**: returned writes stay in the owners' page caches, subject to the crash row above | The data is on other machines |

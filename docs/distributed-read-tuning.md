@@ -34,7 +34,8 @@ open above the allowance fails.
   ring. The gate holds what the rings do not.
 - The gate grants in arrival order. A read larger than the gate runs alone.
   With two or more owners, an owner that already holds bytes takes more only up
-  to half the gate.
+  to half the gate; a waiter held back by this rule can be passed by waiters of
+  other owners.
 - With two or more owners, each owner keeps `max_pending_reads / (4 x owners)`
   rings of its own (at least one when there are two rings per owner); the rest
   are shared. A page of several owners that finds no shared ring is split.
@@ -68,5 +69,8 @@ limit used is 16,383 MRs and 2,044 QPs. When the plan does not fit, the open
 lowers the archive I/O queues and logs `live archive budget gate reduced
 io_queues from <a> to <b>`; if one queue does not fit, the open fails.
 
-> Open: per-owner limit on writer controllers, `StorageFull` before a batch
-> gets a version (PR #623, pending).
+Today, over RDMA a writer keeps one controller per 1,024 WAL files it writes
+until the next open. Past the MR/QP budget the connect at a file switch fails,
+and the database fails. TCP has no such budget.
+
+> Open: PR #623 (pending) refuses such a write with `StorageFull` instead.

@@ -43,8 +43,10 @@ index and writes the owner WAL files directly over NVMe-oF. Paths are under
    (`remote_db/write_core/worker.rs`, `worker_group.rs`). The next extent is
    leased before the current one is full (`PreleaseLiveExtent`,
    `tcp/live_client.rs`).
-5. **Confirm.** A batch is confirmed when its write to the owner completed. Its
-   bytes are then in the owner host's page cache. No fsync is part of it.
+5. **Confirm.** A batch is confirmed when its own write to the owner completed.
+   Its bytes are then in the owner host's page cache; earlier writes may still
+   be in flight. Only an unfinished extent tail marker holds back the writes
+   behind it (`tcp/live_client.rs`). No fsync is part of it.
 6. **Apply.** The calling thread inserts its batch into the index; the put
    returns after that. Batches without a waiting caller are applied by the
    worker or the tracker (`remote_db/write_core/publisher_actor.rs`).
@@ -83,7 +85,11 @@ at 80 % (`remote_db/write_core/stream_room.rs`). When no owner has room, the
 write is refused with `StorageFull` before it gets a version. Relocation
 frees files; a reopen starts new streams.
 
-> Open: RDMA controller budget as a second stream limit (PR #623, pending).
+Today, over RDMA the writer also keeps one controller per 1,024 files until the
+next open; past the MR/QP budget the connect at a file switch fails the
+database ([read tuning](../distributed-read-tuning.md), section 5).
+
+> Open: PR #623 (pending) refuses such a write with `StorageFull` instead.
 
 ### 2.3 Frame layout
 

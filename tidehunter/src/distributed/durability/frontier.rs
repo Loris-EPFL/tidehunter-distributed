@@ -4,8 +4,8 @@
 //! (paper §3.1/§5): writers finish in any order, and the *appended frontier* is the
 //! highest WAL offset below which every position is complete. One [`Syncer`] thread
 //! per owner WAL fsyncs up to the current appended frontier in a single call and then
-//! publishes the *synced frontier*. An acknowledgement needs only the appended
-//! frontier, as in native Tidehunter; it never waits for an fsync.
+//! publishes the *synced frontier*. A write confirmation does not wait here: it
+//! is the completion of the write itself, without fsync.
 //!
 //! Positions are WAL byte offsets. A range is `[start, end)`; frontiers are exclusive ends.
 //!
