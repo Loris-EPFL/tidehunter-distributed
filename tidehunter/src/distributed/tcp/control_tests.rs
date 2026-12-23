@@ -4466,7 +4466,9 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             panic!("expected live lease");
         };
         // The test rewrites WAL files: the preparer of the lease must not
-        // export one of them meanwhile.
+        // export one of them meanwhile. Waiting first makes its publication
+        // part of every run, so all runs take the same configfs steps.
+        live_fencing::wait_prepared(&node.log_for_test(1), 1);
         node.stop_file_preparers_for_test();
         let epoch_dir = config.root.join("epoch_0000000000000001");
         let file_bytes = config.partition.wal_file_bytes as usize;
@@ -4483,6 +4485,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         else {
             panic!("expected fence status");
         };
+        live_fencing::wait_prepared(&node.log_for_test(2), 1);
         node.stop_file_preparers_for_test();
         let count = Arc::new(AtomicUsize::new(0));
         let counter = count.clone();
@@ -4535,7 +4538,9 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             panic!("expected live lease");
         };
         // The test rewrites WAL files: the preparer of the lease must not
-        // export one of them meanwhile.
+        // export one of them meanwhile. Waiting first makes its publication
+        // part of every run, so all runs take the same configfs steps.
+        live_fencing::wait_prepared(&node.log_for_test(1), 1);
         node.stop_file_preparers_for_test();
         let epoch_dir = config.root.join("epoch_0000000000000001");
         let file_bytes = config.partition.wal_file_bytes as usize;
@@ -4552,6 +4557,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
         else {
             panic!("expected fence status");
         };
+        live_fencing::wait_prepared(&node.log_for_test(2), 1);
         node.stop_file_preparers_for_test();
         let mut seen = 0usize;
         let mut crashed = false;
