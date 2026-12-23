@@ -1605,6 +1605,14 @@ impl PartitionLog {
                  stored index position at offset {offset}, recovered up to {physical_end}",
                 expected.partition, expected.inventory.epoch,
             );
+        } else if recovery_hole {
+            // Nothing was written where the scan stopped, yet a valid record
+            // follows: not a clean tail.
+            eprintln!(
+                "warning: owner partition {} generation {}: record missing below a later valid \
+                 record, recovered up to {physical_end}",
+                expected.partition, expected.inventory.epoch,
+            );
         }
         // The frames recovered here are older than every later sync, and the
         // index will name them: sync every file and the directory now.

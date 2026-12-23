@@ -520,6 +520,21 @@ fn trim_live_gap(next_fragment: bool) {
         );
         assert_eq!(node.inventory.lock().manifest.trim_pending, None);
         assert!(extent.segment.path.exists());
+        // The SEAL keeps the hole: a restart reads no frame and still blocks.
+        drop(node);
+        let reopened = open();
+        reopened
+            .with_lifecycle(|inventory, slot| {
+                NodeInventory::fence(inventory, slot, 3, &[], false, |_| Ok(()))
+            })
+            .unwrap();
+        assert!(reopened.inventory.lock().logs[&1].recovery_found_hole());
+        assert_eq!(
+            NodeInventory::trim_readiness(&mut reopened.inventory.lock(), 3, 1)
+                .unwrap()
+                .0,
+            TrimReadiness::Blocked
+        );
     } else {
         // Native replay stops at the first bad CRC; later bytes are torn tail.
         // A direct owner read can still reach them before the file is trimmed.
