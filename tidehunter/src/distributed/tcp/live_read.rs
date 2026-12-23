@@ -591,17 +591,18 @@ impl LiveReadCache {
     /// capacity, because a read must not fail for want of a grant; the busy
     /// ones are bounded by the reads in flight.
     fn make_grant_room(&mut self, client: &mut Client) -> Result<(), TcpError> {
-        if self.grants.len() < self.grant_capacity {
-            return Ok(());
-        }
-        let victim = lru_victim((0..self.grants.len()).map(|index| {
-            (
-                index,
-                self.grant_evictable(index),
-                self.grants[index].last_used,
-            )
-        }));
-        if let Some(victim) = victim {
+        // Also retires the grants an earlier overshoot left, once they are idle.
+        while self.grants.len() >= self.grant_capacity {
+            let victim = lru_victim((0..self.grants.len()).map(|index| {
+                (
+                    index,
+                    self.grant_evictable(index),
+                    self.grants[index].last_used,
+                )
+            }));
+            let Some(victim) = victim else {
+                break;
+            };
             self.retire(client, victim)?;
             if let Some(counters) = &client.live_counters {
                 counters.record_grant_eviction();
@@ -2006,12 +2007,17 @@ impl LiveReadCache {
                     continue;
                 };
                 let name = wal_export_name(files, database, partition, authority, file);
-                let _ = lease.namespace(
+                let opened = lease.namespace(
                     name.nsid,
                     name.uuid,
                     LiveNamespaceAccess::ReadShared,
                     Instant::now() + timeout,
                 );
+                // A target that stops showing namespaces would cost a timeout
+                // for every remaining file.
+                if opened.is_err_and(|error| error.kind() == std::io::ErrorKind::TimedOut) {
+                    break;
+                }
                 continue;
             }
             if self.grants.len() >= self.grant_capacity {
