@@ -15,6 +15,7 @@ use super::codec::{CompleteBatch, Mutation};
 use super::group::FrameBatches;
 pub use super::hybrid::HybridIndexConfig;
 use super::hybrid::StoredSnapshot;
+#[cfg(test)]
 use super::hybrid::loader::CutLatch;
 use super::hybrid::loader::{CutSources, allocation_capacity};
 use super::hybrid::position::VersionPosition;
@@ -83,7 +84,6 @@ pub(crate) use relocation::{CallbackDecision, RelocationGate};
 mod durable_cut;
 pub use coordinator_io::{
     CoordinatorIoSnapshot, FileIo, coordinator_io_snapshot, diagnostics_clock_ns,
-    set_coordinator_allocation_accounting,
 };
 pub use durable_cut::{DurableCutStats, RecoveredCut, RecoveryReason};
 mod archive_retirement;
@@ -92,9 +92,9 @@ pub(crate) mod file_inventory;
 use fencing_generations::AuthorityGeneration;
 #[cfg(test)]
 use fencing_generations::GenerationState;
-pub(crate) mod checkpoint_read;
+#[cfg(test)]
+mod checkpoint_read;
 pub(crate) mod pending_read;
-pub use checkpoint_read::ReadCheckpoint;
 pub(crate) use pending_read::ReadTraceChild;
 pub use pending_read::ReadTraceSnapshot;
 pub(crate) mod write_core;
@@ -1302,12 +1302,6 @@ pub struct AuthorityWriteStats {
     pub durable_receipt_publication_waiting_peak: u64,
     /// Batches published while an earlier admission remained unresolved.
     pub out_of_prefix_published_batches: u64,
-    /// Publication-view admission: live reservations examined and grown, and the
-    /// time the exclusive index guard was held (sum and maximum per admission).
-    pub admission_view_scanned: u64,
-    pub admission_view_grown: u64,
-    pub admission_exclusive_lock_ns: u64,
-    pub admission_exclusive_lock_max_ns: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
