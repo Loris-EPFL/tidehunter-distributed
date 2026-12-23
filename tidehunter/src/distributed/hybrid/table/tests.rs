@@ -10,9 +10,7 @@ use crate::distributed::codec::RecordKind;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
-use crate::distributed::types::{
-    BatchVersion, MemberChecksum, PhysicalValueAddress, RecordDescriptor,
-};
+use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordDescriptor};
 use crate::index::index_format::{HEADER_SIZE, IndexFormat};
 use crate::index::index_table::IndexTable;
 use crate::key_shape::{KeyShape, KeyShapeBuilder, KeySpace, KeyType};
@@ -47,18 +45,15 @@ fn version(sequence: u64) -> BatchVersion {
     BatchVersion { epoch: 1, sequence }
 }
 
-/// Offset of the fixture member inside its batch payload (the descriptor's
-/// `offset`, which excludes the outer native CRC header).
+/// Offset of the fixture member inside its batch (the descriptor's `offset`).
 const DESCRIPTOR_OFFSET: u32 = 8;
-/// Native CRC frame header in front of every batch payload.
-const CRC_HEADER: u64 = 8;
 
 /// Where `VersionPosition::member` puts the member frame of a batch at
 /// `batch_offset`: the address a read fetches, not the batch address. The
 /// literal layout is pinned by `the_fixture_member_address_is_the_member_frame`
 /// and `position/tests.rs`.
 fn member_offset(batch_offset: u64) -> u64 {
-    batch_offset + CRC_HEADER + u64::from(DESCRIPTOR_OFFSET)
+    batch_offset + u64::from(DESCRIPTOR_OFFSET)
 }
 
 fn position(sequence: u64, offset: u64) -> VersionPosition {
@@ -81,7 +76,6 @@ fn position(sequence: u64, offset: u64) -> VersionPosition {
             key_len: 4,
             value_offset: 14,
             value_len: 2,
-            checksum: MemberChecksum(0),
         },
         crc32fast::hash(b"value"),
     )
@@ -610,16 +604,12 @@ fn a_forced_pass_whose_cut_moved_is_an_ordinary_store() {
 }
 
 /// Layout pin for the fixture: the stored address is the member frame, i.e. the
-/// batch offset plus the native CRC header plus the descriptor offset, never the
-/// batch address (EFFECTIVE §1).
+/// batch offset plus the descriptor offset, never the batch address (EFFECTIVE
+/// §1).
 #[test]
 fn the_fixture_member_address_is_the_member_frame() {
     let member = position(3, 128);
-    assert_eq!(
-        member.offset(),
-        144,
-        "128 + 8 (CRC header) + 8 (descriptor)"
-    );
+    assert_eq!(member.offset(), 136, "128 + 8 (descriptor)");
     assert_eq!(
         member.len(),
         24,
@@ -1016,7 +1006,6 @@ fn varied(sequence: u64, offset: u64, operation_index: u32, payload_crc: u32) ->
             key_len: 4,
             value_offset: 14,
             value_len: 2,
-            checksum: MemberChecksum(0),
         },
         payload_crc,
     )

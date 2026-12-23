@@ -4,7 +4,6 @@
 //! decision through its counters and queues, never through elapsed time.
 
 use super::*;
-use crate::distributed::remote_db::FramePacking;
 use crate::distributed::tcp::HeldWrite;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -33,12 +32,6 @@ fn start_worker(fixture: &Fixture, client: Client) -> (ClientWorker, Arc<AtomicB
     )
 }
 
-fn packed_client(fixture: &Fixture) -> Client {
-    let mut client = fixture.writer();
-    client.set_frame_packing(FramePacking::Pack);
-    client
-}
-
 fn receive(reply: mpsc::Receiver<Result<Vec<DurableBatch>, LocalDbError>>) -> Vec<DurableBatch> {
     reply
         .recv_timeout(PROGRESS_CAP)
@@ -53,7 +46,7 @@ fn receive(reply: mpsc::Receiver<Result<Vec<DurableBatch>, LocalDbError>>) -> Ve
 #[test]
 fn packed_worker_withholds_and_coalesces_overlapping_small_frames() {
     let fixture = Fixture::new(64 * 1024);
-    let mut client = packed_client(&fixture);
+    let mut client = fixture.writer();
     let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     let (worker, failure) = start_worker(&fixture, client);
 
@@ -107,7 +100,7 @@ fn packed_worker_withholds_and_coalesces_overlapping_small_frames() {
 #[test]
 fn packed_worker_keeps_large_frames_pipelined_and_rewrites_only_the_hole() {
     let fixture = Fixture::new(64 * 1024);
-    let mut client = packed_client(&fixture);
+    let mut client = fixture.writer();
     let _holds = [0, 1].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
     let (worker, failure) = start_worker(&fixture, client);
 
@@ -154,7 +147,7 @@ fn packed_worker_keeps_large_frames_pipelined_and_rewrites_only_the_hole() {
 #[test]
 fn packed_worker_reports_withheld_groups_unknown_on_error() {
     let fixture = Fixture::new(64 * 1024);
-    let mut client = packed_client(&fixture);
+    let mut client = fixture.writer();
     let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     client.leased_test_fail_write(-libc::EIO);
     let (worker, failure) = start_worker(&fixture, client);
@@ -189,7 +182,7 @@ fn packed_worker_reports_withheld_groups_unknown_on_error() {
 #[test]
 fn packed_worker_seals_withheld_groups_across_a_rollover() {
     let fixture = Fixture::new(20 * 1024);
-    let mut client = packed_client(&fixture);
+    let mut client = fixture.writer();
     client.leased_test_no_window(8);
     let _holds = [0, 1].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
     let (worker, failure) = start_worker(&fixture, client);
@@ -259,7 +252,7 @@ fn packed_worker_seals_withheld_groups_across_a_rollover() {
 fn packed_worker_seals_withheld_groups_on_drain_and_close() {
     for close in [false, true] {
         let fixture = Fixture::new(64 * 1024);
-        let mut client = packed_client(&fixture);
+        let mut client = fixture.writer();
         let _hold = client.leased_test_hold(HeldWrite::Frame(0));
         let (worker, failure) = start_worker(&fixture, client);
 
@@ -300,58 +293,12 @@ fn packed_worker_seals_withheld_groups_on_drain_and_close() {
     }
 }
 
-/// Explicit block layout stays page-aligned and never withholds; two frames
-/// may be in flight together with the default window unchanged.
-#[test]
-fn block_layout_keeps_pipelining_without_withholding() {
-    let fixture = Fixture::new(64 * 1024);
-    let mut client = fixture.writer();
-    client.set_frame_packing(FramePacking::Off);
-    client.leased_test_set_window(4);
-    let _holds = [0, 1].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
-    let completion = write_core::test_completion::TestCompletion::new(
-        16.max(crate::distributed::tcp::APPEND_COMMAND_WINDOW),
-    );
-    let (worker, failure) = worker_with_completion(
-        &fixture,
-        client,
-        16,
-        Arc::new(std::sync::OnceLock::new()),
-        (completion.clone(), completion),
-        true,
-        None,
-        LeasedSealPolicy::default(),
-    );
-    let first = worker.enqueue(1, vec![fixture.batch(0)]).expect("queued");
-    wait_until("the first block frame is in flight", || {
-        worker.client.lock().leased_test_slots_len() == 1
-    });
-    let second = worker.enqueue(1, vec![fixture.batch(1)]).expect("queued");
-    wait_until("the second block frame pipelines", || {
-        worker.client.lock().leased_test_slots_len() == 2
-    });
-    {
-        let client = worker.client.lock();
-        assert_eq!(
-            client.leased_test_packed_seal_withhelds(),
-            0,
-            "block frames are never withheld"
-        );
-        assert_eq!(client.leased_write_window(), 4, "explicit window unchanged");
-    }
-    worker.client.lock().leased_test_release_held();
-    assert_eq!(receive(first).len(), 1);
-    assert_eq!(receive(second).len(), 1);
-    drop(worker);
-    assert!(!failure.load(Ordering::Acquire));
-}
-
 /// Explicit window values still bound flights exactly: window 1 keeps one
 /// frame in flight even with the packed gate active.
 #[test]
 fn explicit_window_one_still_serializes_packed_frames() {
     let fixture = Fixture::new(64 * 1024);
-    let mut client = packed_client(&fixture);
+    let mut client = fixture.writer();
     client.leased_test_set_window(1);
     let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     let (worker, failure) = start_worker(&fixture, client);

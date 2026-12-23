@@ -18,8 +18,8 @@ pub(crate) struct LiveGroupBudget {
 }
 
 impl LiveGroupBudget {
-    /// Size of an empty group: header only.
-    pub(crate) const EMPTY_PAYLOAD: usize = crate::distributed::group::GROUP_HEADER_LEN;
+    /// Frame body bytes of an empty group.
+    pub(crate) const EMPTY_PAYLOAD: usize = 0;
 
     /// Batches one frame admits. A frame that already carries this many
     /// cannot grow, so the next member would not fit.

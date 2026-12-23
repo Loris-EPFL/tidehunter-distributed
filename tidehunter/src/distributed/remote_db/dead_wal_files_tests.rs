@@ -276,7 +276,6 @@ impl Fixture {
                 archive_queue_size: None,
                 archive_read_io_cap: None,
             },
-            frame_packing: Default::default(),
             index: HybridIndexConfig {
                 relocation_max_reclaim_pct: 100,
                 ..HybridIndexConfig::default()

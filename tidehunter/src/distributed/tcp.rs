@@ -96,7 +96,7 @@ use super::codec::CompleteBatch;
 use super::codec::Mutation;
 use super::storage::StorageError;
 use super::storage::{DurableBatch, PartitionConfig, PartitionStats, ScanStart};
-use super::types::{BatchId, BatchVersion, PayloadDigest, PhysicalValueAddress, RequestAuthority};
+use super::types::{BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority};
 use crate::key_shape::KeyShape;
 use crate::metrics::Metrics;
 use bincode::Options;
@@ -185,7 +185,10 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// which an older coordinator refuses.
 /// 50 adds to Fence the scan start of each retained generation and removes the
 /// live-frontier counters of the statistics replies (payloads change in place).
-const PROTOCOL: u32 = 50;
+/// 51 replaces persistence groups with log frames: batch bytes, receipts and
+/// the adoption proof, a running CRC-32 over frame CRCs (payloads change in
+/// place).
+const PROTOCOL: u32 = 51;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -1196,7 +1199,6 @@ impl Request {
 struct Receipt {
     id: BatchId,
     version: BatchVersion,
-    digest: PayloadDigest,
     address: PhysicalValueAddress,
 }
 impl Receipt {
@@ -1205,12 +1207,11 @@ impl Receipt {
         Self {
             id: batch.id(),
             version: batch.version(),
-            digest: batch.digest(),
             address: batch.address(),
         }
     }
     fn durable(self) -> DurableBatch {
-        DurableBatch::from_validated_parts(self.id, self.version, self.digest, self.address)
+        DurableBatch::from_validated_parts(self.id, self.version, self.address)
     }
 }
 /// Owner persistence counters plus owner transport counters (`PartitionStats`).
@@ -2028,6 +2029,10 @@ pub struct Client {
     /// synthetic token. Never set in production.
     #[cfg(test)]
     synthetic_permanent_pin: bool,
+    /// Test-only: what a live recovery read returns as the kind and record
+    /// count word of each batch header, as a damaged read would.
+    #[cfg(test)]
+    recovery_read_kind_count: Option<[u8; 4]>,
     /// Test-only injected control replies, consumed in order before the real
     /// exchange. Used to exercise coordinator protocol fallbacks without an
     /// owner.
@@ -2045,9 +2050,6 @@ pub struct Client {
     live_writer_closing: bool,
     live_leased: live_client::LeasedWriter,
     live_write_failed: bool,
-    /// Physical frame layout the database configured. `Off` leaves the block
-    /// writer byte-identical; `Pack` selects exact frames and page rewrites.
-    frame_packing: crate::distributed::remote_db::FramePacking,
     /// Distinct packed page writes the pack layout may keep in flight per
     /// extent (design §17.2, §19.2). The default admits two, so a rewrite of an
     /// open page overlaps a write of a fresh page above it; one reproduces the
@@ -2115,13 +2117,6 @@ impl Client {
                 .map_or(0, |config| config.connect_timeout_ms),
             self.live_metrics.clone(),
         )
-    }
-
-    /// Outstanding leased transport groups, distinct from worker-local queued
-    /// groups.
-    #[cfg(test)]
-    pub(crate) fn append_flights_in_flight(&self) -> usize {
-        self.leased_flights_in_flight()
     }
 
     pub fn connect(
@@ -2689,11 +2684,10 @@ impl Client {
         let address = receipt.address;
         if receipt.id != batch.id()
             || receipt.version != batch.version()
-            || receipt.digest != batch.digest()
             || receipt.id.database != self.expected.inventory.database
             || address.partition != self.expected.partition
             || address.segment_generation != receipt.version.epoch
-            || usize::try_from(address.len).ok() != batch.encoded().len().checked_add(8)
+            || usize::try_from(address.len).ok() != Some(batch.encoded().len())
             || address.offset.checked_add(u64::from(address.len)).is_none()
             || address.offset % self.expected.fragment_bytes + u64::from(address.len)
                 > self.expected.fragment_bytes

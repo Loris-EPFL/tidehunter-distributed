@@ -166,6 +166,8 @@ fn connect_session(
         #[cfg(test)]
         synthetic_permanent_pin: false,
         #[cfg(test)]
+        recovery_read_kind_count: None,
+        #[cfg(test)]
         test_replies: std::collections::VecDeque::new(),
         #[cfg(test)]
         test_requests: Vec::new(),
@@ -174,7 +176,6 @@ fn connect_session(
         live_writer_closing: false,
         live_leased: live_client::LeasedWriter::default(),
         live_write_failed: false,
-        frame_packing: crate::distributed::remote_db::FramePacking::Off,
         packed_page_inflight: crate::distributed::remote_db::PACKED_PAGE_INFLIGHT_DEFAULT,
         #[cfg(any(test, feature = "test-utils"))]
         live_write_local_fixture: false,

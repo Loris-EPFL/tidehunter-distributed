@@ -1,6 +1,6 @@
 use super::super::Client;
 use super::HeldWrite;
-use super::leased_tests::Fixture;
+use super::leased_tests::{Fixture, submitted_id};
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::write_timeline::WriteTimeline;
 use std::thread;
@@ -25,10 +25,26 @@ fn progress_until(
     }
 }
 
-fn submit_one(client: &mut Client, fixture: &Fixture, timeline: &WriteTimeline, sequence: u64) {
-    let _ = client
-        .submit_leased_group(1, vec![fixture.batch(sequence)], timeline, 2, true, false)
-        .unwrap();
+/// Seals one page-sized frame, which its own page write completes, and returns
+/// the flight id.
+fn submit_one(
+    client: &mut Client,
+    fixture: &Fixture,
+    timeline: &WriteTimeline,
+    sequence: u64,
+) -> u64 {
+    submitted_id(
+        client
+            .submit_leased_group(
+                1,
+                vec![fixture.page_batch(sequence, 1)],
+                timeline,
+                2,
+                true,
+                false,
+            )
+            .unwrap(),
+    )
 }
 
 #[test]
@@ -54,13 +70,13 @@ fn leased_tail_skips_pre_arm_frames_and_collects_completed_ring_slots() {
     client.leased_tail_arm(1);
     let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     submit_one(&mut client, &fixture, &timeline, 1);
-    submit_one(&mut client, &fixture, &timeline, 2);
+    let overtaking = submit_one(&mut client, &fixture, &timeline, 2);
     progress_until(&mut client, &mut released, &timeline, |client| {
         client
             .live_leased
             .slots
             .iter()
-            .any(|slot| slot.id == 3 && slot.released)
+            .any(|slot| slot.id == overtaking && slot.released)
     });
     let observed = Instant::now();
     while Instant::now() == observed {
@@ -87,14 +103,14 @@ fn leased_tail_records_each_popped_frame_and_skips_a_tail_marker() {
     client.leased_tail_arm(1);
     let _hold = client.leased_test_hold(HeldWrite::Frame(0));
     submit_one(&mut client, &fixture, &timeline, 0);
-    submit_one(&mut client, &fixture, &timeline, 1);
+    let overtaking = submit_one(&mut client, &fixture, &timeline, 1);
     let mut released = Vec::new();
     progress_until(&mut client, &mut released, &timeline, |client| {
         client
             .live_leased
             .slots
             .iter()
-            .any(|slot| slot.id == 2 && slot.released)
+            .any(|slot| slot.id == overtaking && slot.released)
     });
     client.leased_test_release_held();
     client
@@ -129,14 +145,14 @@ fn leased_tail_side_tables_are_per_client_for_colliding_frame_ids() {
     first.leased_tail_arm(1);
     let _hold = first.leased_test_hold(HeldWrite::Frame(0));
     submit_one(&mut first, &first_fixture, &timeline, 0);
-    submit_one(&mut first, &first_fixture, &timeline, 1);
+    let overtaking = submit_one(&mut first, &first_fixture, &timeline, 1);
     let mut first_released = Vec::new();
     progress_until(&mut first, &mut first_released, &timeline, |client| {
         client
             .live_leased
             .slots
             .iter()
-            .any(|slot| slot.id == 2 && slot.released)
+            .any(|slot| slot.id == overtaking && slot.released)
     });
     second.leased_tail_arm(1);
     submit_one(&mut second, &second_fixture, &timeline, 0);

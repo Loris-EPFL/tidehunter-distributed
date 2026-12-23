@@ -173,43 +173,6 @@ pub(crate) fn expected_controller_nqns(
 /// single-page-write sequence exactly.
 pub(crate) const PACKED_PAGE_INFLIGHT_DEFAULT: usize = 2;
 
-/// Physical frame layout of a leased owner stream.
-///
-/// `off` is the block layout: every frame is rounded up to `LIVE_BLOCK_SIZE`
-/// and written at its own block-aligned offset, byte-identical to the layout
-/// before packed writes existed. `pack` lays frames out back to back with their
-/// exact 8-byte-aligned length and rewrites the open block page as frames
-/// arrive (design `local://ParLeased.md` §15-§17). Packing removes the 4 KiB
-/// per-frame padding at small values and matches single-host exact-length WAL
-/// appends.
-///
-/// The config field is optional; an absent key resolves to `pack`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FramePacking {
-    /// Block-rounded frames at block-aligned offsets.
-    Off,
-    /// Exact-length frames packed back to back; whole pages are the write unit.
-    Pack,
-}
-
-impl FramePacking {
-    /// The config label, also used by documentation and reports.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Pack => "pack",
-        }
-    }
-
-    /// Whether exact-length packed frames are selected.
-    #[must_use]
-    pub const fn is_pack(self) -> bool {
-        matches!(self, Self::Pack)
-    }
-}
-
 /// The seal rule an owner worker applies to leased frames.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -361,10 +324,9 @@ pub struct RemoteDatabaseConfig {
     /// in flight, whatever `ceil(unresolved / leased_min_batches_per_frame)`
     /// would allow. Absent means the transport flight window, the §5.5 clamp;
     /// packed pages set 2. A configured value must satisfy
-    /// `page_writes * max_write_bytes <= resume_retain_bytes` (two write
-    /// windows, 64 MiB cap), where `max_write_bytes` is the largest frame or,
-    /// for packed pages, the largest page write; else open fails: a resume
-    /// window could not retain the writes this cap admits.
+    /// `page_writes * max_write_bytes <= page write budget` (two write
+    /// windows, 64 MiB cap), where `max_write_bytes` is the largest page
+    /// write; else open fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_inflight: Option<usize>,
     /// Experiment knob: microseconds a ready group may wait at the in-flight
@@ -483,11 +445,6 @@ pub struct RemoteDatabaseConfig {
     /// The leased live owner-WAL NVMe-oF route; required. Remote databases have
     /// no other data path.
     pub live_nvme: super::tcp::LiveClientConfig,
-    /// Physical frame layout of the leased owner-WAL stream. An explicit value
-    /// wins. An absent key resolves to `pack`, whose exact-length frames match
-    /// the single-host WAL append.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frame_packing: Option<FramePacking>,
     /// The native index configuration of the coordinator's `LargeTable`,
     /// `IndexFlusher`, control region and relocation policy (including native
     /// `relocation_max_reclaim_pct`, the one source of that value): Sui's
@@ -593,13 +550,6 @@ impl RemoteDatabaseConfig {
             )));
         }
         Ok(required)
-    }
-
-    /// The leased owner-WAL frame layout this configuration opens with. An
-    /// explicit value wins; an absent key resolves to `pack`.
-    #[must_use]
-    pub fn effective_frame_packing(&self) -> FramePacking {
-        self.frame_packing.unwrap_or(FramePacking::Pack)
     }
 
     /// The one owner-wide live-pin set capacity. It counts distinct WAL files,
@@ -901,11 +851,7 @@ impl RemoteDatabaseConfig {
                 // A packed page write reproduces its first page's prefix and
                 // pads its last page, so its buffer can exceed the largest
                 // frame by two pages.
-                let packed_bytes = if self.effective_frame_packing().is_pack() {
-                    write_bytes.saturating_add(2 * 4096)
-                } else {
-                    write_bytes
-                };
+                let packed_bytes = write_bytes.saturating_add(2 * 4096);
                 let refuse = |reason: String| {
                     Err(LocalDbError::new(format!(
                         "live queue or fragment cannot admit the configured write and recovery limits: {reason}"
@@ -934,32 +880,20 @@ impl RemoteDatabaseConfig {
                         self.storage.fragment_bytes
                     ));
                 }
-                // Retention inequality: a resume window must retain every
-                // write the cap admits at its largest size. Packed pages admit
-                // page writes, not just frames, and their default cap is two.
-                // The packed layout retains no write; the check stays for it
-                // so that the accepted configurations do not change. Its page
-                // flush waits for queue credit under `max_inflight_bytes`.
-                let packed = self.effective_frame_packing().is_pack();
-                let page_writes = self.target_inflight.unwrap_or(if packed {
-                    PACKED_PAGE_INFLIGHT_DEFAULT
-                } else {
-                    1
-                });
-                let max_write = if packed {
-                    write_frame
-                        .checked_add(2 * 4096)
-                        .ok_or_else(|| LocalDbError::new("live packed write size overflow"))?
-                } else {
-                    write_frame
-                };
-                let retained = crate::distributed::tcp::LiveClientConfig::resume_retain_bytes_for(
+                // The page writes in flight at their largest size fit the
+                // writer's page write budget. Its page flush waits for queue
+                // credit under `max_inflight_bytes`.
+                let page_writes = self.target_inflight.unwrap_or(PACKED_PAGE_INFLIGHT_DEFAULT);
+                let max_write = write_frame
+                    .checked_add(2 * 4096)
+                    .ok_or_else(|| LocalDbError::new("live packed write size overflow"))?;
+                let budget = crate::distributed::tcp::LiveClientConfig::page_write_budget_for(
                     live.max_inflight_bytes,
                 );
                 let admitted = max_write.checked_mul(page_writes);
-                if admitted.is_none_or(|bytes| bytes > retained) {
+                if admitted.is_none_or(|bytes| bytes > budget) {
                     return Err(LocalDbError::new(format!(
-                        "{page_writes} x {max_write} packed write bytes exceed the {retained}-byte resume retention budget"
+                        "{page_writes} x {max_write} page write bytes exceed the {budget}-byte page write budget"
                     )));
                 }
             }
@@ -4104,11 +4038,11 @@ mod drop_cells_tests;
 mod durable_cut_tests;
 #[cfg(test)]
 mod format_gate_tests;
+#[cfg(test)]
+mod packing_bytes_tests;
 
 #[cfg(test)]
 mod admission_timeout_tests;
-#[cfg(test)]
-mod frame_packing_tests;
 #[cfg(test)]
 mod seal_mode_config_tests;
 

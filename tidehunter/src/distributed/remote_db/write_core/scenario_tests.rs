@@ -115,7 +115,6 @@ fn returned(core: &WriteCore) -> usize {
 fn hold_owner_fixture() -> Fixture {
     Fixture::new_with_config(128, shape(), 2, |config| {
         config.live_nvme.leased_write_window = Some(1);
-        config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
     })
 }
 
@@ -665,8 +664,6 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
         let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 128 * 1024;
-            // This counts reaped frame writes; packed frames share page writes.
-            config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
         });
         let db = fixture.open();
         let core = Arc::clone(&db.core);
@@ -685,7 +682,20 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
         let reaped = held.leased_test_reaped_writes();
         let mut callers = Vec::new();
         for value in 1..=4u8 {
-            let caller = spawn_write(&core, 0, vec![put(1, value)]);
+            // Group A's two batches fill one page exactly (8 frame bytes, then
+            // 2048 and 2040 batch bytes), so B starts in a page of its own and
+            // its write does not wait for A's.
+            let len = match value {
+                1 => 2048 - 12 - 8 - 8,
+                2 => 2040 - 12 - 8 - 8,
+                _ => 32,
+            };
+            let sized = Mutation::Put {
+                keyspace: KeySpace(0),
+                key: 1u32.to_be_bytes().to_vec().into(),
+                value: vec![value; len].into(),
+            };
+            let caller = spawn_write(&core, 0, vec![sized]);
             // The owner entry turns READY after the slot does; the worker
             // forms groups from owner entries.
             wait_for("caller batch READY in the owner queue", || {
@@ -1233,7 +1243,7 @@ fn caller_wait_panic_after_handoff_applies_on_drop() {
         }))
     });
     wait_for("the first frame is in flight", || {
-        core.clients[0].client.lock().leased_flights_in_flight() == 1
+        core.clients[0].client.lock().leased_test_slots_len() == 1
     });
     // A newer write of the same key returns while the older is held.
     let second = spawn_write(&core, 1, vec![put(1, 2)]);
@@ -1603,7 +1613,6 @@ fn sixty_four_callers_with_one_slow_owner() {
     let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
         config.max_pending_batches = 128;
         config.live_nvme.leased_write_window = Some(1);
-        config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
     });
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -1613,7 +1622,7 @@ fn sixty_four_callers_with_one_slow_owner() {
         .leased_test_hold(HeldWrite::Frame(0));
     let slow = spawn_write(&core, 0, vec![put(1000, 1)]);
     wait_for("the slow owner frame is in flight", || {
-        core.clients[0].client.lock().leased_flights_in_flight() == 1
+        core.clients[0].client.lock().leased_test_slots_len() == 1
     });
     let mut callers = Vec::new();
     for index in 0..63u32 {
@@ -1655,7 +1664,7 @@ fn a_held_owner_does_not_stop_writes_to_other_owners() {
         .leased_test_hold(HeldWrite::Frame(0));
     let slow = spawn_write(&core, 0, vec![put(1000, 1)]);
     wait_for("the slow owner frame is in flight", || {
-        core.clients[0].client.lock().leased_flights_in_flight() == 1
+        core.clients[0].client.lock().leased_test_slots_len() == 1
     });
     for index in 0..100u32 {
         let owner = 1 + index % 4;
@@ -1727,7 +1736,7 @@ fn hold_a_write(core: &Arc<WriteCore>) -> mpsc::Receiver<Result<BatchVersion, Lo
         .leased_test_hold(HeldWrite::Frame(0));
     let held = spawn_write(core, 0, vec![put(1000, 1)]);
     wait_for("the held owner frame is in flight", || {
-        core.clients[0].client.lock().leased_flights_in_flight() == 1
+        core.clients[0].client.lock().leased_test_slots_len() == 1
     });
     held
 }
@@ -1804,7 +1813,6 @@ fn one_owner_admits_every_pending_batch() {
         |config| {
             config.max_pending_batches = 128;
             config.live_nvme.leased_write_window = Some(1);
-            config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
         },
         |_| {},
     );
@@ -2274,7 +2282,7 @@ fn the_owning_caller_wakes_once() {
     drop(core.sequencer.slot(0).data.lock());
     // The caller can park before the worker submits its frame.
     wait_for("the held owner frame is in flight", || {
-        core.clients[0].client.lock().leased_flights_in_flight() == 1
+        core.clients[0].client.lock().leased_test_slots_len() == 1
     });
     core.clients[0].client.lock().leased_test_release_held();
     claimed.recv_timeout(WAIT).unwrap();

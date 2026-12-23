@@ -17,13 +17,12 @@ use super::replay::{
 };
 use super::table::HybridTable;
 use crate::cell::CellId;
-use crate::crc::CrcFrame;
 use crate::db::WalEntry;
 use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
 use crate::distributed::storage::{DurableBatch, aligned_replay_start};
 use crate::distributed::tcp::{RecoveryControl, RecoveryPage, TcpError};
 use crate::distributed::types::{
-    BatchId, BatchVersion, MemberChecksum, PhysicalValueAddress, RecordDescriptor, RecordKind,
+    BatchId, BatchVersion, PhysicalValueAddress, RecordDescriptor, RecordKind,
 };
 use crate::key_shape::{KeyShape, KeyType};
 use crate::wal_replay::{ReplayFrame, ReplaySource};
@@ -75,10 +74,7 @@ fn batch_of(epoch: u64, sequence: u64, keys: &[([u8; 4], &[u8])]) -> CompleteBat
         .collect();
     CompleteBatch::new(
         &shape,
-        BatchId {
-            database: [7; 16],
-            operation: [sequence as u8; 16],
-        },
+        BatchId::of_version([7; 16], version_of(epoch, sequence)),
         version_of(epoch, sequence),
         mutations,
         limits(),
@@ -91,7 +87,7 @@ fn address(partition: u32, offset: u64, batch: &CompleteBatch) -> PhysicalValueA
         partition,
         segment_generation: batch.version().epoch,
         offset,
-        len: batch.encoded().len() as u32 + CrcFrame::CRC_HEADER_LENGTH as u32,
+        len: batch.encoded().len() as u32,
     }
 }
 
@@ -124,7 +120,6 @@ impl ScriptedPages {
                 let receipt = DurableBatch::from_validated_parts(
                     batch.id(),
                     batch.version(),
-                    batch.digest(),
                     address(partition, offset, &batch),
                 );
                 (batch, receipt)
@@ -742,7 +737,6 @@ fn batch_anchor_drops_the_whole_batch_at_the_cutoff() {
         key_len: 4,
         value_offset: 14,
         value_len: 2,
-        checksum: MemberChecksum(0),
     };
     let earlier = VersionPosition::member(version(1), 0, address, 0, descriptor, 7)
         .expect("valid earlier position");
@@ -794,10 +788,7 @@ fn a_range_clear_is_one_lone_entry_and_never_a_buffered_position() {
     let keyspace = shape.iter_ks().next().expect("one keyspace").id();
     let clear = CompleteBatch::new(
         &shape,
-        BatchId {
-            database: [7; 16],
-            operation: [9; 16],
-        },
+        BatchId::of_version([7; 16], version(2)),
         version(2),
         vec![Mutation::DropCells {
             keyspace,
@@ -883,10 +874,7 @@ fn relocated_batch(sequence: u64, keys: &[([u8; 4], &[u8])]) -> CompleteBatch {
         .collect();
     CompleteBatch::new_relocated(
         &shape,
-        BatchId {
-            database: [7; 16],
-            operation: [sequence as u8; 16],
-        },
+        BatchId::of_version([7; 16], version(sequence)),
         version(sequence),
         mutations,
         limits(),
@@ -950,10 +938,7 @@ fn replay_counts_relocated_copies_and_excludes_range_clears() {
     let keyspace = shape.iter_ks().next().expect("one keyspace").id();
     let clear = CompleteBatch::new(
         &shape,
-        BatchId {
-            database: [7; 16],
-            operation: [3; 16],
-        },
+        BatchId::of_version([7; 16], version(3)),
         version(3),
         vec![Mutation::DropCells {
             keyspace,
@@ -1102,10 +1087,7 @@ fn delete_batch(sequence: u64, key: [u8; 4]) -> CompleteBatch {
     let keyspace = shape.iter_ks().next().expect("one keyspace").id();
     CompleteBatch::new(
         &shape,
-        BatchId {
-            database: [7; 16],
-            operation: [sequence as u8; 16],
-        },
+        BatchId::of_version([7; 16], version(sequence)),
         version(sequence),
         vec![Mutation::Delete {
             keyspace,
@@ -1145,7 +1127,6 @@ fn published_delete(
             key_len: 4,
             value_offset: 14,
             value_len: 0,
-            checksum: MemberChecksum(0),
         },
         crc32fast::hash(b"value"),
     )
@@ -1194,7 +1175,6 @@ fn published_put(
             key_len: 4,
             value_offset: 14,
             value_len: 2,
-            checksum: MemberChecksum(0),
         },
         crc32fast::hash(b"value"),
     )

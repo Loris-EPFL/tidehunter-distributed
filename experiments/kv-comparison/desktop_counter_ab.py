@@ -238,7 +238,6 @@ def local_prepare_input(job, *, guest_root, address, service):
         "coordinator_cache_bytes": job.get("coordinator_cache_bytes", 0),
         "owner_wal_member_read": "async",
         "polling": "adaptive",
-        "frame_packing": job.get("frame_packing", "off"),
         "batch_limits": job.get(
             "batch_limits", {"max_operations": 256,
                              "max_encoded_bytes": 3 * 1024 ** 2}),

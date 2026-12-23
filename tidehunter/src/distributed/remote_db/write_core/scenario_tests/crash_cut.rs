@@ -185,7 +185,7 @@ fn a_crash_above_a_held_owner_recovers_the_long_confirmed_suffix() {
         .leased_test_hold(HeldWrite::Frame(0));
     let held = spawn_write(&core, 0, vec![put(1000, 1)]);
     wait_for("the held owner frame is in flight", || {
-        core.clients[0].client.lock().leased_flights_in_flight() == 1
+        core.clients[0].client.lock().leased_test_slots_len() == 1
     });
     for index in 0..100u32 {
         on_owner(1 + index % 4, || {

@@ -82,8 +82,10 @@ REMOTE_CONFIG_FIELDS = (
     "read_grants_per_owner", "cpu_dma_latency",
     "max_pending_reads", "max_pending_read_bytes", "write_profile_limit",
     "coordinator_lease_ms", "resume_transient_writes", "live_nvme",
-    "frame_packing", "index",
+    "index",
 )
+# Keys the engine no longer has. Older evidence still carries them.
+REMOVED_REMOTE_FIELDS = ("pipelined_writes", "durable_cut", "frame_packing")
 
 SHARED_INDEX_DESCRIPTIONS = {
     "frag_size": "WAL fragment size",
@@ -1008,7 +1010,8 @@ def _validate_fields(native_config, distributed_index, remote_config):
     if unknown_index:
         errors.append("HybridIndexConfig fields missing from the settings table: "
                       + ", ".join(unknown_index))
-    unknown_remote = sorted(set(remote_config) - set(REMOTE_CONFIG_FIELDS))
+    unknown_remote = sorted(set(remote_config) - set(REMOTE_CONFIG_FIELDS)
+                            - set(REMOVED_REMOTE_FIELDS))
     if unknown_remote:
         errors.append("RemoteDatabaseConfig fields missing from the settings table: "
                       + ", ".join(unknown_remote))

@@ -2829,14 +2829,6 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
                   "max_encoded_bytes": max(3 * 1024**2, encoded + 4096)}
     if limits is not None:
         prep["batch_limits"] = copy.deepcopy(limits)
-    # The frame layout travels in the prepared document too. Only the pack arm
-    # writes a key: absent is the block layout, and a prepare binary predating
-    # the key still parses a default input.
-    packing = job.get("frame_packing", "off")
-    if packing not in ("off", "pack"):
-        raise ValueError("frame_packing must be off or pack")
-    if packing != "off":
-        prep["frame_packing"] = packing
     if job.get("case_kind") == "mainnet_replay":
         prep.update(replay_node_db_id=0,
                     batch_limits={"max_operations": 519, "max_encoded_bytes": 500000})
@@ -5691,8 +5683,6 @@ class Controller:
         remote = json.loads((prepared / "remote.json").read_text())
         if (remote.get("storage", {}).get("fragment_bytes"), remote.get("storage", {}).get("wal_file_bytes")) != geometry:
             raise SafetyError("prepared coordinator WAL geometry differs from the planned case")
-        if remote.get("frame_packing", "off") != job.get("frame_packing", "off"):
-            raise SafetyError("prepared coordinator frame packing differs from the planned case")
         if job.get("nvmeof_route") == "live":
             host_nqn = admit_prepared_live_client(remote.get("live_nvme"), prep["live_nvmeof"])
             owner_identities = remote["live_nvme"].get("owner_identities", {})

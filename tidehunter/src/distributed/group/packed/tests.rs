@@ -1,6 +1,7 @@
 use super::*;
 use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
-use crate::distributed::group::{GroupLimits, LiveFrame};
+use crate::distributed::frame::Stream;
+use crate::distributed::group::{FRAME_HEADER_LEN, GroupLimits, LiveFrame};
 use crate::distributed::types::{BatchId, BatchVersion};
 use crate::key_shape::{KeyShape, KeyType};
 use minibytes::Bytes;
@@ -22,18 +23,23 @@ fn limits() -> (BatchLimits, GroupLimits) {
     )
 }
 
+fn stream() -> Stream {
+    Stream {
+        database: [1; 16],
+        partition: 0,
+        epoch: 2,
+    }
+}
+
 /// One put of `value_len` bytes as a complete batch.
 fn batch(value_len: usize, sequence: u64) -> CompleteBatch {
     let shape = shape();
     let keyspace = shape.iter_ks().next().expect("keyspace").id();
-    let _ = value_len;
+    let version = BatchVersion { epoch: 2, sequence };
     CompleteBatch::new(
         &shape,
-        BatchId {
-            database: [1; 16],
-            operation: [sequence as u8; 16],
-        },
-        BatchVersion { epoch: 2, sequence },
+        BatchId::of_version([1; 16], version),
+        version,
         vec![Mutation::Put {
             keyspace,
             key: Bytes::from(vec![sequence as u8; 32]),
@@ -46,19 +52,28 @@ fn batch(value_len: usize, sequence: u64) -> CompleteBatch {
 
 fn frame(value_len: usize, sequence: u64) -> LiveFrame {
     let (batch_limits, group_limits) = limits();
-    LiveFrame::new_exact(
+    LiveFrame::new(
         &shape(),
         vec![batch(value_len, sequence)],
         batch_limits,
         group_limits,
     )
-    .expect("exact frame")
+    .expect("frame")
 }
 
-fn encoded(frame: &LiveFrame) -> Vec<u8> {
+/// The bytes of `frame` at log offset `offset`.
+fn encoded(frame: &LiveFrame, offset: u64) -> Vec<u8> {
     let mut bytes = vec![0xa5; frame.len()];
-    frame.encode_into(&mut bytes).expect("encode");
+    frame
+        .encode_into(&stream(), offset, &mut bytes)
+        .expect("encode");
     bytes
+}
+
+/// Append `frame` to the log in `bytes`, which starts at offset 0.
+fn append(bytes: &mut Vec<u8>, frame: &LiveFrame) {
+    let next = encoded(frame, bytes.len() as u64);
+    bytes.extend_from_slice(&next);
 }
 
 fn byte_reader(bytes: &[u8]) -> impl FnMut(u64, &mut [u8]) -> std::io::Result<()> + '_ {
@@ -73,19 +88,25 @@ fn byte_reader(bytes: &[u8]) -> impl FnMut(u64, &mut [u8]) -> std::io::Result<()
 }
 
 #[test]
-fn exact_frames_drop_the_block_rounding() {
+fn frames_take_their_exact_8_aligned_length() {
     for value in [64usize, 256, 1024, 8 * 1024] {
         let frame = frame(value, u64::from(value as u32));
-        let rounded = LiveFrame::frame_len_for_batches(frame.batches()).expect("rounded len");
-        let exact = LiveFrame::exact_frame_len_for_batches(frame.batches()).expect("exact len");
-        assert_eq!(frame.len(), exact, "value={value}");
-        assert!(
-            exact <= rounded,
-            "value={value}: exact={exact} rounded={rounded}"
+        let batch_len = frame.batches()[0].encoded().len();
+        assert_eq!(
+            frame.len(),
+            FRAME_HEADER_LEN + batch_len.next_multiple_of(8),
+            "value={value}"
+        );
+        assert_eq!(
+            LiveFrame::frame_len_for_batches(frame.batches()).expect("frame len"),
+            frame.len(),
+            "value={value}"
         );
         if value == 64 {
-            assert_eq!(exact % 8, 0, "exact frame is 8-aligned");
-            assert!(exact < rounded, "a 64-byte value packs below one block");
+            assert!(
+                (frame.len() as u64) < PACKED_PAGE_BYTES,
+                "a 64-byte value takes less than one page"
+            );
         }
     }
 }
@@ -95,12 +116,15 @@ fn in_page_encoder_preserves_neighbours_and_is_byte_identical() {
     let first = frame(64, 1);
     let second = frame(256, 2);
     let mut page = vec![0u8; PACKED_PAGE_BYTES as usize];
-    first.encode_into_at(&mut page, 0).expect("first");
+    first
+        .encode_into_at(&stream(), 0, &mut page, 0)
+        .expect("first");
     second
-        .encode_into_at(&mut page, first.len())
+        .encode_into_at(&stream(), 0, &mut page, first.len())
         .expect("second");
-    let mut expected = encoded(&first);
-    expected.extend_from_slice(&encoded(&second));
+    let mut expected = Vec::new();
+    append(&mut expected, &first);
+    append(&mut expected, &second);
     assert_eq!(
         page[..expected.len()],
         expected[..],
@@ -119,7 +143,7 @@ fn scan_reads_a_contiguous_packed_stream_and_stops_at_zero() {
     let mut expected = Vec::new();
     for frame in &frames {
         expected.push(bytes.len() as u64);
-        bytes.extend_from_slice(&encoded(frame));
+        append(&mut bytes, frame);
     }
     let page_padded = page_ceil(bytes.len() as u64);
     bytes.resize(page_padded as usize, 0);
@@ -151,7 +175,7 @@ fn scan_reads_a_contiguous_packed_stream_and_stops_at_zero() {
 #[test]
 fn scan_stops_at_the_first_shape_invalid_frame_and_at_the_frontier() {
     let first = frame(64, 1);
-    let mut bytes = encoded(&first);
+    let mut bytes = encoded(&first, 0);
     // A zero length is not a frame: the unwritten tail terminates the scan.
     let frame_len = bytes.len();
     bytes.resize(frame_len + 64, 0);
@@ -175,9 +199,9 @@ fn scan_stops_at_the_first_shape_invalid_frame_and_at_the_frontier() {
     assert_eq!(parsed.stop, ScanStop::Invalid);
 
     // The declared frontier is a hard stop even inside a valid frame.
-    let mut two = encoded(&frame(64, 2));
+    let mut two = encoded(&frame(64, 2), 0);
     let start = two.len() as u64;
-    two.extend_from_slice(&encoded(&frame(64, 3)));
+    append(&mut two, &frame(64, 3));
     let parsed = scan(byte_reader(&two), 0, start, 4096, 1024 * 1024, usize::MAX).expect("scan");
     assert_eq!(parsed.frames.len(), 1);
     assert_eq!(parsed.accepted_end, start);
@@ -203,7 +227,7 @@ fn torn_rewrite_at_every_logical_block_preserves_acknowledged_frames() {
     let frames: Vec<LiveFrame> = (0..3).map(|index| frame(64, index)).collect();
     let mut new = Vec::new();
     for frame in &frames {
-        new.extend_from_slice(&encoded(frame));
+        append(&mut new, frame);
     }
     new.resize(PACKED_PAGE_BYTES as usize, 0);
     let old_fill = frames[0].len() + frames[1].len();
@@ -244,7 +268,7 @@ fn torn_rewrite_at_every_logical_block_preserves_acknowledged_frames() {
             );
             assert_eq!(
                 &page[offset as usize..offset as usize + frame.len()],
-                encoded(frame).as_slice(),
+                encoded(frame, offset).as_slice(),
                 "boundary={boundary_sector}: acknowledged bytes below the divergence changed"
             );
             offset += frame.len() as u64;
@@ -297,7 +321,7 @@ fn packed_write_amplification_at_64_bytes_to_8_kib() {
         let (batch_limits, group_limits) = limits();
         let frames: Vec<LiveFrame> = (0..32u64)
             .map(|sequence| {
-                LiveFrame::new_exact(
+                LiveFrame::new(
                     &shape(),
                     vec![batch(value, sequence)],
                     batch_limits,
@@ -326,14 +350,13 @@ fn packed_write_amplification_at_64_bytes_to_8_kib() {
             submitted_wa <= submitted_limit,
             "value={value}: packed submitted WA {submitted_wa:.3} exceeds {submitted_limit}"
         );
-        // Below one page the block layout charges one 4 KiB frame per value;
-        // packing must beat it. At 8 KiB the frame already spans pages, so the
-        // block layout was never the padding case.
+        // Below one page, a whole page per value would cost more; frames must
+        // share pages. At 8 KiB a frame already spans pages.
         if value < PACKED_PAGE_BYTES as usize {
-            let block_wa = PACKED_PAGE_BYTES as f64 / value as f64;
+            let page_wa = PACKED_PAGE_BYTES as f64 / value as f64;
             assert!(
-                file_wa < block_wa,
-                "value={value}: packing must beat the block layout's {block_wa:.2}x, got {file_wa:.3}x"
+                file_wa < page_wa,
+                "value={value}: packing must beat one page per value ({page_wa:.2}x), got {file_wa:.3}x"
             );
         }
     }
@@ -371,11 +394,11 @@ fn a_landed_page_above_an_unwritten_page_is_not_the_recovery_prefix() {
     let first = frame(64, 1);
     let second = frame(64, 2);
     let later = frame(64, 3);
-    let mut bytes = encoded(&first);
-    bytes.extend_from_slice(&encoded(&second));
+    let mut bytes = encoded(&first, 0);
+    append(&mut bytes, &second);
     let gap = bytes.len() as u64;
     bytes.resize(PACKED_PAGE_BYTES as usize, 0);
-    bytes.extend_from_slice(&encoded(&later));
+    append(&mut bytes, &later);
     bytes.resize(PACKED_PAGE_BYTES as usize * 2, 0);
     let scan = scan(
         byte_reader(&bytes),
@@ -401,7 +424,7 @@ fn a_landed_page_above_an_unwritten_page_is_not_the_recovery_prefix() {
     let later_start = PACKED_PAGE_BYTES as usize;
     assert_eq!(
         &bytes[later_start..later_start + later.len()],
-        encoded(&later).as_slice(),
+        encoded(&later, later_start as u64).as_slice(),
         "a complete valid frame sits above the hole"
     );
 }

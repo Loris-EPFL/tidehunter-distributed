@@ -2,7 +2,6 @@
 //! timed only while a write sample is armed, and a disarm never overlaps a
 //! commit in flight.
 
-use super::FramePacking;
 use super::pipeline_tests::Fixture;
 use crate::distributed::sui::Db;
 use crate::distributed::tcp::HeldWrite;
@@ -21,11 +20,7 @@ fn one_owner(name: &str) -> Fixture {
         128,
         KeyShape::new_single(4, 1, KeyType::uniform(1)),
         2,
-        |config| {
-            // One write command per frame, so a test can withhold one frame's
-            // completion.
-            config.frame_packing = Some(FramePacking::Off);
-        },
+        |_| {},
         |_| {},
     )
 }

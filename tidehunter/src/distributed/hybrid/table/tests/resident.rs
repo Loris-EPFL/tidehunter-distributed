@@ -6,7 +6,7 @@ use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::table::{HybridTable, PublishedMutation};
-use crate::distributed::types::{MemberChecksum, PhysicalValueAddress, RecordDescriptor};
+use crate::distributed::types::{PhysicalValueAddress, RecordDescriptor};
 use crate::key_shape::{KeyShape, KeySpaceConfig, KeyType};
 use crate::large_table::Loader;
 use crate::metrics::Metrics;
@@ -81,7 +81,6 @@ fn position_for(sequence: u64, slot: u32) -> VersionPosition {
             key_len: 32,
             value_offset: 12,
             value_len: 2,
-            checksum: MemberChecksum(0),
         },
         crc32fast::hash(b"value"),
     )

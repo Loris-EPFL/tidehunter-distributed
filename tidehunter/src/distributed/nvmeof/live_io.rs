@@ -511,9 +511,6 @@ pub struct LiveIo {
     next_completion_result: Option<i32>,
     #[cfg(test)]
     next_submit_result: Option<i32>,
-    /// Fails the next `submit_pending_write` like the kernel submit syscall.
-    #[cfg(test)]
-    next_pending_submit_result: Option<i32>,
     /// Fails the next waiting enter like a submit the kernel refuses; the
     /// queued SQEs stay queued so a later progress call can submit them.
     #[cfg(test)]
@@ -698,8 +695,6 @@ impl LiveIo {
             next_completion_result: None,
             #[cfg(test)]
             next_submit_result: None,
-            #[cfg(test)]
-            next_pending_submit_result: None,
             #[cfg(test)]
             next_enter_result: None,
             #[cfg(test)]
@@ -2028,11 +2023,6 @@ impl LiveIo {
     /// Flush a leased writer's SQE without waiting for its CQE. False means a
     /// transient submit left work queued; the caller retains ownership and retries.
     pub(crate) fn submit_pending_write(&mut self) -> Result<bool, LiveIoError> {
-        #[cfg(test)]
-        if let Some(errno) = self.next_pending_submit_result.take() {
-            self.stats.errors += 1;
-            return Err(LiveIoError::Io(io::Error::from_raw_os_error(errno)));
-        }
         self.flush_submissions()?;
         Ok(self.ring.queued() == 0)
     }

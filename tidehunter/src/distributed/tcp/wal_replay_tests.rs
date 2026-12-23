@@ -87,6 +87,75 @@ fn replay_live_wal_page_reads_frames_through_namespace_fixture() {
     }
 }
 
+/// Replays a log of one point batch and one relocated batch while the read
+/// returns `read_as` as the kind and count of every batch header. `Ok` holds
+/// whether each batch is a relocation copy.
+fn replay_reading_kind(
+    read_as: impl FnOnce(&CompleteBatch, &CompleteBatch) -> Option<[u8; 4]>,
+) -> Result<Vec<bool>, TcpError> {
+    let fixture = Fixture::new(16384);
+    let mut client = fixture.writer();
+    let point = fixture.batch(1);
+    let original = fixture.batch(2);
+    let relocated = CompleteBatch::new_relocated(
+        &KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap(),
+        original.id(),
+        original.version(),
+        original.mutations().to_vec(),
+        fixture.config.partition.batch_limits,
+    )
+    .unwrap();
+    let receipts = client
+        .submit_and_drain_leased_group(
+            1,
+            vec![point.clone(), relocated.clone()],
+            &WriteTimeline::default(),
+            1,
+        )
+        .unwrap();
+    let last = receipts.last().unwrap().appended().address();
+    let through = last.offset + u64::from(last.len);
+    client.close_leased_extent(&mut Vec::new(), None).unwrap();
+    client.fence_to(2, Vec::new()).unwrap();
+    let pool_dir = tempdir::TempDir::new("replay-kind-pool").unwrap();
+    let registry = crate::distributed::nvmeof::live_connect::LiveConnectionRegistry::open(
+        &pool_dir.path().join("registry"),
+        crate::distributed::nvmeof::live_connect::RegistryMode::Retire,
+    )
+    .unwrap();
+    client.set_live_pool(Arc::new(
+        crate::distributed::nvmeof::live_pool::LiveControllerPool::new(registry, 8, 4).unwrap(),
+    ));
+    open_archive(&mut client, 2);
+    client.recovery_read_kind_count = read_as(&point, &relocated);
+    let page = client.replay_live_wal_page(2, 1, 0, 1, through)?;
+    Ok(page
+        .batches
+        .iter()
+        .map(|(batch, _)| batch.is_relocated())
+        .collect())
+}
+
+/// No record CRC covers the kind of a batch header: a read that returns
+/// another one would skip a confirmed write as a relocation copy, or apply a
+/// copy over a newer write. The owner sends the kind it accepted.
+#[test]
+fn replay_refuses_a_batch_read_with_another_kind() {
+    assert_eq!(replay_reading_kind(|_, _| None).unwrap(), [false, true]);
+    let refused = [
+        // The point batch read as relocated, then the relocated one as point.
+        replay_reading_kind(|_, relocated| Some(relocated.kind_count())),
+        replay_reading_kind(|point, _| Some(point.kind_count())),
+    ];
+    for result in refused {
+        let error = result.expect_err("another kind must not replay");
+        assert!(
+            error.to_string().contains("kind or record count differs"),
+            "the refusal names the header: {error}"
+        );
+    }
+}
+
 /// One sealed recovery source on a real owner, plus what a page reader needs.
 /// Epoch 1 holds three leased batches and is sealed by fencing to epoch 2.
 /// Epoch 2 holds one live batch, so the active log has an append beyond its

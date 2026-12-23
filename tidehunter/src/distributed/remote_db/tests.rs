@@ -237,8 +237,8 @@ fn leased_seal_policy_defaults_parse_and_validate() {
         assert!(error.contains("leased_min_batches_per_frame"), "{error}");
     }
 
-    // Two largest packed page writes fit the two-window resume budget; three
-    // do not, even though three largest frames alone would fit.
+    // Two largest page writes fit the two-window page write budget; three do
+    // not, even though three largest frames alone would fit.
     config.leased_min_batches_per_frame = 2.0;
     config.storage.batch_limits.max_encoded_bytes = 8 * 1024;
     config.storage.group_limits.max_encoded_bytes = 64 * 1024;
@@ -252,7 +252,7 @@ fn leased_seal_policy_defaults_parse_and_validate() {
         .validate()
         .expect_err("three largest packed writes must not fit the retention budget")
         .to_string();
-    assert!(error.contains("resume retention budget"), "{error}");
+    assert!(error.contains("page write budget"), "{error}");
 }
 
 #[test]

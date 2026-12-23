@@ -18,7 +18,6 @@ use super::snapshot::{
     stored_serving_replay_from,
 };
 use super::table::HybridTable;
-use crate::crc::CrcFrame;
 use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordKind};
 use crate::key_shape::{KeyShape, KeyType};
 use crate::metrics::Metrics;
@@ -47,12 +46,12 @@ fn two_cell_shape() -> Arc<KeyShape> {
 /// The member descriptor offset `put_key` gives every put.
 const DESCRIPTOR_OFFSET: u32 = 8;
 
-/// `VersionPosition::member` names the member frame, not the batch frame: the
-/// batch offset plus the CRC frame header plus the member descriptor offset.
+/// `VersionPosition::member` names the member, not the batch: the batch offset
+/// plus the member descriptor offset.
 /// Derived from the same constants the production constructor uses, so the
 /// test follows a header change instead of pinning a literal. The tests below
 /// pass batch offsets and compare member offsets.
-const MEMBER_FRAME_SHIFT: u64 = CrcFrame::CRC_HEADER_LENGTH as u64 + DESCRIPTOR_OFFSET as u64;
+const MEMBER_FRAME_SHIFT: u64 = DESCRIPTOR_OFFSET as u64;
 
 fn version(sequence: u64) -> BatchVersion {
     BatchVersion { epoch: 1, sequence }
@@ -169,7 +168,6 @@ impl Fixture {
                 key_len: 4,
                 value_offset: 14,
                 value_len: 2,
-                checksum: crate::distributed::types::MemberChecksum(0),
             },
             crc32fast::hash(b"value"),
         )

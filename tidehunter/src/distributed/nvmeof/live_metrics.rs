@@ -777,7 +777,9 @@ impl LiveNvmeCounters {
         // Relaxed: evidence only, not a stream ordering barrier.
         self.resume_attempts.fetch_add(1, Ordering::Relaxed);
     }
-    /// One resume that rewrote `frames` retained frames.
+    /// One resume that rewrote `frames` retained frames. Exported for the
+    /// harnesses that read the counters; no writer rewrites a frame now.
+    #[cfg(test)]
     pub(crate) fn record_resume_rewrite(&self, frames: u64) {
         // Relaxed: evidence only; the CQEs establish completion.
         self.resume_rewrites.fetch_add(1, Ordering::Relaxed);

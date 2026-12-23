@@ -1,6 +1,5 @@
 //! Unit tests of the complete-batch codec.
 use super::*;
-use crate::crc::CrcFrame;
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 
 fn shape() -> KeyShape {
@@ -15,16 +14,22 @@ fn limits() -> BatchLimits {
 }
 
 fn identity() -> BatchId {
-    BatchId {
-        database: [1; 16],
-        operation: [2; 16],
-    }
+    BatchId::of_version([1; 16], version())
 }
 
 fn version() -> BatchVersion {
     BatchVersion {
         epoch: 7,
         sequence: 11,
+    }
+}
+
+/// The log the batches of `version()` are decoded from.
+fn stream() -> Stream {
+    Stream {
+        database: [1; 16],
+        partition: 3,
+        epoch: 7,
     }
 }
 
@@ -40,10 +45,10 @@ fn batch(mutations: Vec<Mutation>) -> CompleteBatch {
     CompleteBatch::new(&shape(), identity(), version(), mutations, limits()).unwrap()
 }
 
-/// Construction combines each entry's CRC instead of hashing it again; a
-/// decode hashes every byte, so it rejects a wrong combination.
+/// Construction carries each entry's CRC in its record header; a decode checks
+/// those against the entry bytes.
 #[test]
-fn combined_checksums_pass_a_full_rehash_at_every_length() {
+fn carried_checksums_pass_a_full_rehash_at_every_length() {
     let limits = BatchLimits {
         max_operations: 16,
         max_encoded_bytes: 1 << 20,
@@ -57,12 +62,11 @@ fn combined_checksums_pass_a_full_rehash_at_every_length() {
             })
             .collect();
         let built = CompleteBatch::new(&shape(), identity(), version(), mutations, limits).unwrap();
-        let decoded =
-            CompleteBatch::decode(&shape(), built.encoded().clone(), limits).expect("verifies");
-        assert_eq!(decoded.digest(), built.digest(), "len {len}");
+        let decoded = CompleteBatch::decode(&shape(), &stream(), built.encoded().clone(), limits)
+            .expect("verifies");
         // Publication reads these and hashes nothing for a built batch.
         assert_eq!(
-            built.member_crcs.len(),
+            built.headers().len(),
             built.record_descriptors().len(),
             "len {len}"
         );
@@ -70,7 +74,7 @@ fn combined_checksums_pass_a_full_rehash_at_every_length() {
             let entry = descriptor.offset as usize + 8
                 ..descriptor.offset as usize + descriptor.len as usize;
             let crc = Some(crc32fast::hash(&built.encoded()[entry]));
-            // Carried by construction, hashed for a decoded batch.
+            // Carried by construction and read back from the record by a decode.
             assert_eq!(
                 built.member_payload_crc(descriptor),
                 crc,
@@ -97,18 +101,11 @@ fn validated_borrowed_layout_preserves_canonical_identity_and_untrusted_checks()
     let validated = CompleteBatch::validated_mutations(&shape(), &mutations, limits()).unwrap();
     let prepared = validated.encode(identity(), version()).unwrap();
     let ordinary = batch(mutations.clone());
-    let mut legacy = prepared.encoded().to_vec();
-    legacy[..8].copy_from_slice(b"THBATCH2");
-    legacy[8..10].copy_from_slice(&2u16.to_be_bytes());
-    assert_eq!(
-        CompleteBatch::decode(&shape(), with_valid_digest(legacy), limits()).unwrap_err(),
-        CodecError::InvalidFormat
-    );
-    assert_eq!(prepared.digest(), ordinary.digest());
+    assert_eq!(prepared.encoded(), ordinary.encoded());
     assert_eq!(validated.encoded_len(), prepared.encoded().len());
     let mut corrupt = prepared.encoded().to_vec();
     *corrupt.last_mut().unwrap() ^= 1;
-    assert!(CompleteBatch::decode(&shape(), corrupt.into(), limits()).is_err());
+    assert!(CompleteBatch::decode(&shape(), &stream(), corrupt.into(), limits()).is_err());
     let invalid = [Mutation::Put {
         keyspace: KeySpace(0),
         key: b"short"[..].into(),
@@ -117,9 +114,22 @@ fn validated_borrowed_layout_preserves_canonical_identity_and_untrusted_checks()
     assert!(CompleteBatch::validated_mutations(&shape(), &invalid, limits()).is_err());
 }
 
-fn with_valid_digest(mut bytes: Vec<u8>) -> Bytes {
-    let digest = record_digest(&bytes);
-    bytes[DIGEST_OFFSET..HEADER_LEN].copy_from_slice(&digest.0);
+/// Reseal the record CRCs that still fit, so that only the changed structure
+/// is left to reject.
+fn resealed(mut bytes: Vec<u8>) -> Bytes {
+    let mut at = HEADER_LEN;
+    while let Some(len) = bytes
+        .get(at..at + 4)
+        .map(|len| u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize)
+    {
+        let entry =
+            at + MEMBER_HEADER_LEN..at.saturating_add(MEMBER_HEADER_LEN).saturating_add(len);
+        let Some(crc) = bytes.get(entry.clone()).map(crc32fast::hash) else {
+            break;
+        };
+        bytes[at + 4..entry.start].copy_from_slice(&crc.to_be_bytes());
+        at = entry.end;
+    }
     bytes.into()
 }
 
@@ -171,7 +181,7 @@ fn construction_and_decode_drop_oversized_input_owners_without_changing_records(
         panic!("point batch has point descriptors");
     };
     assert_eq!(descriptors.capacity(), descriptors.len());
-    let decoded = CompleteBatch::decode(&shape(), encoded.clone(), limits()).unwrap();
+    let decoded = CompleteBatch::decode(&shape(), &stream(), encoded.clone(), limits()).unwrap();
     assert_eq!(canonical.mutations(), decoded.mutations());
     assert_eq!(canonical.record_descriptors(), decoded.record_descriptors());
 
@@ -184,7 +194,7 @@ fn construction_and_decode_drop_oversized_input_owners_without_changing_records(
         bytes: backing,
         dropped: dropped.clone(),
     });
-    let decoded = CompleteBatch::decode(&shape(), input, limits()).unwrap();
+    let decoded = CompleteBatch::decode(&shape(), &stream(), input, limits()).unwrap();
     assert!(
         dropped.load(Ordering::SeqCst),
         "decode keeps no input buffer"
@@ -200,12 +210,12 @@ fn owned_decode_reuses_exact_buffer_and_arbitrary_decode_detaches_mmap() {
     let encoded = original.encoded().as_ref().to_vec();
     assert_eq!(encoded.len(), encoded.capacity());
     let pointer = encoded.as_ptr();
-    let decoded = CompleteBatch::decode_owned(&shape(), encoded, limits()).unwrap();
+    let decoded = CompleteBatch::decode_owned(&shape(), &stream(), encoded, limits()).unwrap();
     assert_eq!(decoded.encoded().as_ptr(), pointer);
     assert_eq!(decoded.mutations(), original.mutations());
     let invalid = vec![0; limits().max_encoded_bytes + 1];
     assert!(matches!(
-        CompleteBatch::decode_owned(&shape(), invalid, limits()),
+        CompleteBatch::decode_owned(&shape(), &stream(), invalid, limits()),
         Err(CodecError::TooLarge)
     ));
 
@@ -222,18 +232,23 @@ fn owned_decode_reuses_exact_buffer_and_arbitrary_decode_detaches_mmap() {
     // uses only a same-length write after decode; no mapping is truncated.
     let map = unsafe { memmap2::MmapOptions::new().map(&file).unwrap() };
     let mapped = Bytes::from_owner(map);
-    let decoded = CompleteBatch::decode(&shape(), mapped.clone(), limits()).unwrap();
-    file.seek(SeekFrom::Start(0)).unwrap();
+    let decoded = CompleteBatch::decode(&shape(), &stream(), mapped.clone(), limits()).unwrap();
+    // The tag of the entry: a byte that the record CRC covers.
+    let entry = HEADER_LEN + MEMBER_HEADER_LEN;
+    file.seek(SeekFrom::Start(entry as u64)).unwrap();
     file.write_all(b"X").unwrap();
     file.sync_all().unwrap();
-    assert_eq!(mapped[0], b'X');
+    assert_eq!(mapped[entry], b'X');
     assert_eq!(decoded.encoded(), original.encoded());
     assert_eq!(decoded.mutations(), original.mutations());
-    assert!(CompleteBatch::decode(&shape(), mapped, limits()).is_err());
+    assert!(CompleteBatch::decode(&shape(), &stream(), mapped, limits()).is_err());
 }
 
+/// The window of an accepted frame is decoded in place. Frame acceptance has
+/// checked its record CRCs, so only the structure and the schema are checked
+/// here; a copying decode checks the CRCs too.
 #[test]
-fn shared_decode_slices_an_owned_window_without_copying_or_weakening_checks() {
+fn accepted_window_decode_slices_it_without_copying_and_keeps_the_shape_checks() {
     let original = batch(vec![
         put(b"shared value"),
         Mutation::Delete {
@@ -244,82 +259,50 @@ fn shared_decode_slices_an_owned_window_without_copying_or_weakening_checks() {
     let owner = Bytes::from(original.encoded().as_ref().to_vec());
     let window = owner.slice(..);
     let pointer = window.as_ptr();
-    let decoded = CompleteBatch::decode_shared(&shape(), window, limits()).unwrap();
+    let decoded =
+        CompleteBatch::from_accepted(&shape(), &stream(), window.clone(), limits()).unwrap();
     assert_eq!(
         decoded.encoded().as_ptr(),
         pointer,
-        "the shared decoder must keep the caller's window instead of copying it"
+        "the in-place decoder must keep the caller's window instead of copying it"
     );
     assert_eq!(decoded.mutations(), original.mutations());
-    assert_eq!(decoded.digest(), original.digest());
+    assert_eq!(decoded.headers(), original.headers());
     assert_ne!(
-        CompleteBatch::decode(
-            &shape(),
-            Bytes::from(original.encoded().as_ref().to_vec()),
-            limits(),
-        )
-        .unwrap()
-        .encoded()
-        .as_ptr(),
+        CompleteBatch::decode(&shape(), &stream(), window.clone(), limits())
+            .unwrap()
+            .encoded()
+            .as_ptr(),
         pointer,
         "the copying decoder must not share the caller's window"
     );
-    // Every check the copying decoder runs still runs on a shared window.
-    for index in 0..original.encoded().len() {
+    for cut in 0..window.len() {
+        assert!(
+            CompleteBatch::from_accepted(&shape(), &stream(), window.slice(..cut), limits())
+                .is_err(),
+            "cut {cut}"
+        );
+    }
+    let mut trailing = original.encoded().to_vec();
+    trailing.push(0);
+    assert_eq!(
+        CompleteBatch::from_accepted(&shape(), &stream(), trailing.into(), limits()).unwrap_err(),
+        CodecError::TrailingBytes
+    );
+    let wrong_shape = KeyShape::new_single(8, 1, KeyType::uniform(1));
+    assert!(matches!(
+        CompleteBatch::from_accepted(&wrong_shape, &stream(), window, limits()),
+        Err(CodecError::InvalidKeyLength { .. })
+    ));
+    // Every byte of a record is checked by the copying decoder. The batch
+    // header is covered by the frame around the batch.
+    for index in HEADER_LEN..original.encoded().len() {
         let mut bytes = original.encoded().as_ref().to_vec();
         bytes[index] ^= 1;
         assert!(
-            CompleteBatch::decode_shared(&shape(), Bytes::from(bytes), limits()).is_err(),
-            "byte {index} of a shared window must be rejected"
+            CompleteBatch::decode(&shape(), &stream(), Bytes::from(bytes), limits()).is_err(),
+            "byte {index} must be rejected"
         );
-    }
-}
-
-#[test]
-fn complete_batch_digest_is_the_crc32_of_the_canonical_bytes() {
-    for len in [0, 1, 127, 128, 129, 1024, 8192] {
-        for count in [1, 2, 3, 4, 5, 32] {
-            let mutations: Vec<_> = (0..count)
-                .map(|operation| {
-                    if operation % 5 == 3 {
-                        Mutation::Delete {
-                            keyspace: KeySpace(0),
-                            key: (operation as u32).to_be_bytes().to_vec().into(),
-                        }
-                    } else {
-                        Mutation::Put {
-                            keyspace: KeySpace(0),
-                            key: (operation as u32).to_be_bytes().to_vec().into(),
-                            value: (0..len)
-                                .map(|i| (i * 73 + 19 + operation) as u8)
-                                .collect::<Vec<_>>()
-                                .into(),
-                        }
-                    }
-                })
-                .collect();
-            let bounds = BatchLimits {
-                max_operations: 32,
-                max_encoded_bytes: 512 * 1024,
-            };
-            let batch =
-                CompleteBatch::new(&shape(), identity(), version(), mutations, bounds).unwrap();
-
-            let mut crc = crc32fast::Hasher::new();
-            crc.update(b"tidehunter-complete-batch-v3\0");
-            crc.update(&batch.encoded()[..DIGEST_OFFSET]);
-            crc.update(&batch.encoded()[HEADER_LEN..]);
-            let mut expected = [0; 32];
-            expected[..4].copy_from_slice(&crc.finalize().to_be_bytes());
-            assert_eq!(batch.digest().0, expected);
-            assert_eq!(&batch.encoded()[DIGEST_OFFSET..HEADER_LEN], &expected);
-            assert_eq!(
-                CompleteBatch::decode(&shape(), batch.encoded().clone(), bounds)
-                    .unwrap()
-                    .digest(),
-                batch.digest()
-            );
-        }
     }
 }
 
@@ -360,7 +343,8 @@ fn invalid_native_routing_is_rejected_before_complete_authority_exists() {
             expected
         );
         assert_eq!(
-            CompleteBatch::decode(&target, original.encoded().clone(), limits()).unwrap_err(),
+            CompleteBatch::decode(&target, &stream(), original.encoded().clone(), limits())
+                .unwrap_err(),
             expected
         );
         assert_eq!(
@@ -428,7 +412,8 @@ fn uniform_cell_arithmetic_is_checked_before_authority() {
             expected
         );
         assert_eq!(
-            CompleteBatch::decode(&target, original.encoded().clone(), limits()).unwrap_err(),
+            CompleteBatch::decode(&target, &stream(), original.encoded().clone(), limits())
+                .unwrap_err(),
             expected
         );
         assert_eq!(
@@ -439,7 +424,7 @@ fn uniform_cell_arithmetic_is_checked_before_authority() {
 }
 
 #[test]
-fn native_frame_roundtrip_preserves_complete_batch_and_duplicate_key_order() {
+fn encoded_batch_roundtrip_preserves_native_records_and_duplicate_key_order() {
     let original = batch(vec![
         put(b"first"),
         Mutation::Delete {
@@ -448,17 +433,17 @@ fn native_frame_roundtrip_preserves_complete_batch_and_duplicate_key_order() {
         },
         put(b"last"),
     ]);
-    let framed = CrcFrame::new(&original);
-    let payload = CrcFrame::read_from_slice(framed.as_ref(), 0).unwrap();
-    let decoded = CompleteBatch::decode(&shape(), payload.to_vec().into(), limits()).unwrap();
+    let decoded =
+        CompleteBatch::decode(&shape(), &stream(), original.encoded().clone(), limits()).unwrap();
     assert_eq!(original.mutations(), decoded.mutations());
     assert_eq!(original.encoded(), decoded.encoded());
-    assert_eq!(original.digest(), decoded.digest());
+    assert_eq!(decoded.id(), original.id());
+    assert_eq!(decoded.version(), original.version());
     assert!(decoded.mutation_version(0) < decoded.mutation_version(2));
     assert_eq!(decoded.mutation_version(3), None);
     // The envelope retains native record/tombstone bytes, rather than a
     // second serialization with subtly different key/value behavior.
-    let mut cursor = Cursor::new(&payload[HEADER_LEN..]);
+    let mut cursor = Cursor::new(&original.encoded()[HEADER_LEN..]);
     for mutation in original.mutations() {
         let len = cursor.u32().unwrap() as usize;
         cursor.take(4).unwrap();
@@ -483,95 +468,80 @@ fn native_frame_roundtrip_preserves_complete_batch_and_duplicate_key_order() {
 }
 
 #[test]
-fn retry_digest_binds_identity_original_version_and_order() {
-    let first = batch(vec![put(b"a"), put(b"b")]);
-    let retry = batch(vec![put(b"a"), put(b"b")]);
-    assert_eq!(first.digest(), retry.digest());
-    let mut id = identity();
-    id.operation[0] ^= 1;
-    let other_id = CompleteBatch::new(
-        &shape(),
-        id,
-        version(),
-        vec![put(b"a"), put(b"b")],
-        limits(),
-    )
-    .unwrap();
-    assert_ne!(first.digest(), other_id.digest());
-    let other_version = CompleteBatch::new(
-        &shape(),
-        identity(),
-        BatchVersion {
-            epoch: 8,
-            sequence: 11,
-        },
-        vec![put(b"a"), put(b"b")],
-        limits(),
-    )
-    .unwrap();
-    assert_ne!(first.digest(), other_version.digest());
-    assert_ne!(first.digest(), batch(vec![put(b"b"), put(b"a")]).digest());
-}
-
-#[test]
 fn malformed_or_oversized_input_never_reaches_native_trusted_parser() {
     let original = batch(vec![put(b"some value")]);
+    let decode = |bytes: Bytes| CompleteBatch::decode(&shape(), &stream(), bytes, limits());
     for len in 0..original.encoded().len() {
-        assert!(
-            CompleteBatch::decode(&shape(), original.encoded().slice(..len), limits()).is_err()
-        );
+        assert!(decode(original.encoded().slice(..len)).is_err());
     }
     let mut bytes = original.encoded().to_vec();
     bytes[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(&u32::MAX.to_be_bytes());
     assert!(matches!(
-        CompleteBatch::decode(&shape(), with_valid_digest(bytes), limits()),
+        decode(resealed(bytes)),
         Err(CodecError::Truncated)
     ));
+    // The last four header bytes hold the kind (2 bits) and the count.
     let mut bytes = original.encoded().to_vec();
-    bytes[DIGEST_OFFSET - 4..DIGEST_OFFSET].copy_from_slice(&u32::MAX.to_be_bytes());
+    bytes[HEADER_LEN - 4..HEADER_LEN].copy_from_slice(&((1u32 << 30) - 1).to_be_bytes());
     assert!(matches!(
-        CompleteBatch::decode(&shape(), bytes.into(), limits()),
+        decode(bytes.into()),
         Err(CodecError::InvalidOperationCount)
+    ));
+    let mut bytes = original.encoded().to_vec();
+    bytes[HEADER_LEN - 4..HEADER_LEN].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(matches!(
+        decode(bytes.into()),
+        Err(CodecError::InvalidFormat)
     ));
     let mut bytes = original.encoded().to_vec();
     bytes[HEADER_LEN + MEMBER_HEADER_LEN] = 5; // No user relocation entry.
     assert!(matches!(
-        CompleteBatch::decode(&shape(), with_valid_digest(bytes), limits()),
+        decode(resealed(bytes)),
         Err(CodecError::InvalidMutation)
     ));
     let mut bytes = original.encoded().to_vec();
     bytes[HEADER_LEN + MEMBER_HEADER_LEN + 2..HEADER_LEN + MEMBER_HEADER_LEN + 4]
         .copy_from_slice(&u16::MAX.to_be_bytes());
     assert!(matches!(
-        CompleteBatch::decode(&shape(), with_valid_digest(bytes), limits()),
+        decode(resealed(bytes)),
         Err(CodecError::Truncated)
     ));
     let mut bytes = original.encoded().to_vec();
     bytes.push(0);
     assert!(matches!(
-        CompleteBatch::decode(&shape(), with_valid_digest(bytes), limits()),
+        decode(resealed(bytes)),
         Err(CodecError::TrailingBytes)
     ));
 }
 
 #[test]
-fn semantics_are_validated_even_when_digest_and_native_crc_are_valid() {
+fn semantics_are_validated_even_when_every_crc_is_valid() {
     let original = batch(vec![put(b"value")]);
     let mut bytes = original.encoded().to_vec();
     bytes[HEADER_LEN + MEMBER_HEADER_LEN + 1] = 255;
     assert!(matches!(
-        CompleteBatch::decode(&shape(), with_valid_digest(bytes), limits()),
+        CompleteBatch::decode(&shape(), &stream(), resealed(bytes), limits()),
         Err(CodecError::UnknownKeySpace(255))
     ));
     let incompatible_shape = KeyShape::new_single(8, 1, KeyType::uniform(1));
     assert!(matches!(
-        CompleteBatch::decode(&incompatible_shape, original.encoded().clone(), limits()),
+        CompleteBatch::decode(
+            &incompatible_shape,
+            &stream(),
+            original.encoded().clone(),
+            limits()
+        ),
         Err(CodecError::InvalidKeyLength { .. })
     ));
     let destroyed_shape = shape();
     destroyed_shape.iter_ks().next().unwrap().mark_destroyed();
     assert!(matches!(
-        CompleteBatch::decode(&destroyed_shape, original.encoded().clone(), limits()),
+        CompleteBatch::decode(
+            &destroyed_shape,
+            &stream(),
+            original.encoded().clone(),
+            limits()
+        ),
         Err(CodecError::DestroyedKeySpace(0))
     ));
 }
@@ -598,9 +568,14 @@ fn variable_keys_and_empty_values_preserve_native_semantics() {
     )
     .unwrap();
     assert_eq!(
-        CompleteBatch::decode(&variable_shape, batch.encoded().clone(), limits())
-            .unwrap()
-            .mutations(),
+        CompleteBatch::decode(
+            &variable_shape,
+            &stream(),
+            batch.encoded().clone(),
+            limits()
+        )
+        .unwrap()
+        .mutations(),
         &mutations
     );
 }
@@ -645,7 +620,7 @@ fn address(batch: &CompleteBatch) -> PhysicalValueAddress {
         partition: 3,
         segment_generation: 5,
         offset: 1024,
-        len: (batch.encoded().len() + NATIVE_CRC_HEADER_LEN) as u32,
+        len: batch.encoded().len() as u32,
     }
 }
 
@@ -699,6 +674,7 @@ fn scalar_reads_verify_only_one_member_and_keep_zero_copy_values() {
     assert!(
         CompleteBatch::decode(
             &shape(),
+            &stream(),
             corrupt.clone(),
             BatchLimits {
                 max_operations: 32,
@@ -748,16 +724,14 @@ fn grouped_record_verification_preserves_order_ownership_and_every_member_check(
                 }
             })
             .collect();
+        let version = BatchVersion {
+            epoch: 3,
+            sequence: sequence as u64,
+        };
         let batch = CompleteBatch::new(
             &shape(),
-            BatchId {
-                database: [1; 16],
-                operation: [sequence as u8; 16],
-            },
-            BatchVersion {
-                epoch: 3,
-                sequence: sequence as u64,
-            },
+            BatchId::of_version([1; 16], version),
+            version,
             mutations,
             bounds,
         )
@@ -797,9 +771,6 @@ fn grouped_record_verification_preserves_order_ownership_and_every_member_check(
         input[bad].1 = bytes.into();
         assert!(CompleteBatch::decode_records(&shape(), &input).is_err());
         input[bad] = records[bad].clone();
-        input[bad].0.batch_version.sequence += 1;
-        assert!(CompleteBatch::decode_records(&shape(), &input).is_err());
-        input[bad] = records[bad].clone();
         input[bad].1 = input[bad].1.slice(..input[bad].1.len() - 1);
         assert!(CompleteBatch::decode_records(&shape(), &input).is_err());
     }
@@ -826,32 +797,7 @@ fn scalar_reference_rejects_corruption_truncation_wrong_member_and_forged_metada
         corrupt[byte] ^= 1;
         assert!(CompleteBatch::decode_record(&shape(), &reference, corrupt.into()).is_err());
     }
-    // Same-key, same-value records are still distinct logical operations.
-    assert_ne!(
-        original.record_descriptors()[0].checksum,
-        original.record_descriptors()[1].checksum
-    );
-    assert!(
-        CompleteBatch::decode_record(
-            &shape(),
-            &reference,
-            member_bytes(&original, original.record_descriptors()[1])
-        )
-        .is_err()
-    );
     let mut forgeries = Vec::new();
-    let mut forged = reference;
-    forged.batch_id.operation[0] ^= 1;
-    forgeries.push(forged);
-    let mut forged = reference;
-    forged.batch_version.sequence += 1;
-    forgeries.push(forged);
-    let mut forged = reference;
-    forged.descriptor.operation_index += 1;
-    forgeries.push(forged);
-    let mut forged = reference;
-    forged.descriptor.offset += 1;
-    forgeries.push(forged);
     let mut forged = reference;
     forged.descriptor.offset = u32::MAX;
     forgeries.push(forged);
@@ -885,12 +831,12 @@ fn scalar_reference_rejects_corruption_truncation_wrong_member_and_forged_metada
             "accepted {forged:?}"
         );
     }
-    // Physical partition/generation and complete-batch digest are checked by
-    // storage membership lookup, not this content-integrity-only parser.
+    // The batch identity and version, the member's place, partition and
+    // generation are checked by storage membership lookup, not by this content
+    // parser.
     let mut moved = reference;
     moved.batch_address.partition += 1;
     moved.batch_address.segment_generation += 1;
-    moved.batch_digest.0[0] ^= 1;
     assert!(CompleteBatch::decode_record(&shape(), &moved, member).is_ok());
 }
 
@@ -921,7 +867,8 @@ fn mixed_keyspaces_and_repeated_mutations_keep_canonical_membership() {
     ];
     let original =
         CompleteBatch::new(&shape, identity(), version(), mutations.clone(), limits()).unwrap();
-    let decoded = CompleteBatch::decode(&shape, original.encoded().clone(), limits()).unwrap();
+    let decoded =
+        CompleteBatch::decode(&shape, &stream(), original.encoded().clone(), limits()).unwrap();
     assert_eq!(original.record_descriptors(), decoded.record_descriptors());
     for (i, mutation) in mutations.into_iter().enumerate() {
         let reference = decoded.record_reference(address(&decoded), i).unwrap();
@@ -939,16 +886,4 @@ fn mixed_keyspaces_and_repeated_mutations_keep_canonical_membership() {
     let mut wrong_address = address(&original);
     wrong_address.len += 8;
     assert!(original.record_reference(wrong_address, 0).is_err());
-}
-
-#[test]
-fn old_format_is_refused_explicitly() {
-    let original = batch(vec![put(b"value")]);
-    let mut bytes = original.encoded().to_vec();
-    bytes[..8].copy_from_slice(b"THBATCH1");
-    bytes[8..10].copy_from_slice(&1u16.to_be_bytes());
-    assert!(matches!(
-        CompleteBatch::decode(&shape(), bytes.into(), limits()),
-        Err(CodecError::InvalidFormat)
-    ));
 }
