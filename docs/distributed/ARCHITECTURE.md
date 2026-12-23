@@ -85,11 +85,10 @@ at 80 % (`remote_db/write_core/stream_room.rs`). When no owner has room, the
 write is refused with `StorageFull` before it gets a version. Relocation
 frees files; a reopen starts new streams.
 
-Today, over RDMA the writer also keeps one controller per 1,024 files until the
-next open; past the MR/QP budget the connect at a file switch fails the
-database ([read tuning](../distributed-read-tuning.md), section 5).
-
-> Open: PR #623 (pending) refuses such a write with `StorageFull` instead.
+Over RDMA the writer also keeps one controller per 1,024 files until the next
+open. An owner's stream ends where its share of the controller budget does; a
+write that no owner has room for is refused with `StorageFull`
+([read tuning](../distributed-read-tuning.md), section 5).
 
 ### 2.3 Frame layout
 

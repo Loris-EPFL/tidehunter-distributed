@@ -57,8 +57,8 @@ pub struct LiveArchiveEntry {
 }
 
 /// Fence prepare report: the owner's retained archive files, current
-/// controller count and write geometry, NIC limits, and residual old attached
-/// controllers. Returned on a Fence reply before any archive decision.
+/// controller count and write geometry, and NIC limits. Returned on a Fence
+/// reply before any archive decision.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FencePrepareReport {
     pub archive_owner_files: u64,
@@ -66,7 +66,6 @@ pub struct FencePrepareReport {
     pub current_write_geometry: Option<crate::distributed::nvmeof::LiveQueueGeometry>,
     pub max_mr: u64,
     pub max_qp: u64,
-    pub old_attached_controllers: u32,
 }
 
 /// Single owner barrier: returned only after the archive is verified and all

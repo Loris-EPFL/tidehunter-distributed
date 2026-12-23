@@ -230,6 +230,7 @@ impl PageSource {
 fn open_archive(client: &mut Client, authority: u64) {
     let config = client.live_config.clone().expect("live config");
     let plan = crate::distributed::tcp::live_archive::ArchiveOpenPlan {
+        writer_subsystems: u64::MAX,
         geometry: crate::distributed::tcp::live_archive::archive_geometry(
             config.queue_geometry,
             config.archive_io_queues,
