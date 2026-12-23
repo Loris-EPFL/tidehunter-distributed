@@ -11,6 +11,7 @@
 //! is used only at the cold boundaries (publication, replay, relocation) that
 //! translate an owner `(partition, generation)` to a location ID.
 
+use crate::distributed::remote_db::pending_read::PositionHashBuilder;
 use crate::distributed::storage::LocalDbError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -50,7 +51,7 @@ pub struct LocationEntry {
 #[derive(Debug)]
 pub struct LocationTable {
     entries: Vec<LocationEntry>,
-    reverse: HashMap<(u32, u64), u32>,
+    reverse: HashMap<(u32, u64), u32, PositionHashBuilder>,
 }
 
 impl LocationTable {
@@ -104,7 +105,7 @@ impl LocationTable {
 #[derive(Debug)]
 pub(crate) struct LocationTableBuilder {
     stored: Vec<StreamLocation>,
-    reverse: HashMap<(u32, u64), u32>,
+    reverse: HashMap<(u32, u64), u32, PositionHashBuilder>,
 }
 
 impl LocationTableBuilder {
@@ -115,7 +116,7 @@ impl LocationTableBuilder {
                 stored.len()
             )));
         }
-        let mut reverse = HashMap::with_capacity(stored.len());
+        let mut reverse = HashMap::with_capacity_and_hasher(stored.len(), PositionHashBuilder);
         for (index, location) in stored.iter().enumerate() {
             let id =
                 u32::try_from(index).map_err(|_| LocalDbError::new("location id exceeds u32"))?;

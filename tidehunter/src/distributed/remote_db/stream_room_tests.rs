@@ -9,9 +9,12 @@ use crate::distributed::codec::Mutation;
 use crate::distributed::nvmeof::MAX_UNRETIRED_FILES_PER_OWNER;
 use crate::distributed::nvmeof::live_pool::ControllerResourceBudget;
 use crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::key_shape::{KeyShape, KeySpace, KeyType};
 use minibytes::Bytes;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
 
 const BYTE_LIMIT: u64 = 1 << 30;
 
@@ -54,6 +57,11 @@ fn a_refusal_names_the_limit_that_was_hit() {
         .full(0, 2 * subsystem + 1, false)
         .expect("past the controller limit");
     assert!(room.full_error(hit).contains("RDMA controller limit"));
+    // Under a small limit the reserve shrinks, but not below the 1 MiB that
+    // admitted writes may still add.
+    let room = StreamRoom::new(1, 4096, 4 << 20, 2 << 20);
+    assert_eq!(room.full(0, 0, false), None);
+    assert_eq!(room.full(0, (1 << 20) + 1, false), Some(Full::Bytes));
 }
 
 #[test]
@@ -101,6 +109,46 @@ fn a_full_owner_stream_gets_no_new_batch_and_a_full_database_refuses_without_sto
         .store(owner_1, Ordering::Relaxed);
     on_owner(1, || db.write_batch(vec![put(3)])).expect("write after room returns");
     assert!(present(&mut db, 3));
+}
+
+/// A writer chooses its owner before it waits for admission, and the owner can
+/// fill while it waits: it looks again after the grant.
+#[test]
+fn a_writer_leaves_an_owner_that_filled_while_it_waited_for_admission() {
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("stream-room-wait").expect("scratch directory"),
+        2,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |_| {},
+        |_| {},
+    );
+    let mut db = fixture.open();
+    on_owner(0, || db.write_batch(vec![put(1)])).expect("write to owner 0");
+    db.core
+        .room
+        .set_limits_for_test(BYTE_LIMIT, u64::MAX / 8, 0);
+    let (entered, waiting) = mpsc::sync_channel(1);
+    let (resume, resumed) = mpsc::sync_channel(1);
+    db.core.test_hooks.lock().after_grant = Some((entered, resumed));
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| on_owner(0, || db.write_batch(vec![put(2)])));
+        waiting.recv_timeout(PROGRESS_CAP).expect("granted");
+        db.core.clients[0]
+            .granted_end
+            .store(BYTE_LIMIT + 1, Ordering::Relaxed);
+        resume.send(()).expect("the writer waits");
+        writer
+            .join()
+            .expect("the writer finishes")
+            .expect("write beside the filled owner");
+    });
+    assert!(
+        db.core.clients[1].granted_end.load(Ordering::Relaxed) > 0,
+        "the batch went to owner 1"
+    );
+    assert!(present(&mut db, 2));
 }
 
 #[test]

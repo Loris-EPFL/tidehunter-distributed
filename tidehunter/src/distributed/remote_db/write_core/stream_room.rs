@@ -80,12 +80,15 @@ impl StreamRoom {
         cold: bool,
     ) -> Option<Full> {
         let stream = self.owners.get(owner)?;
-        let reserve = self.reserve.load(Relaxed) >> u32::from(cold);
+        let reserve = self.reserve.load(Relaxed);
+        // What admitted writes may still add past `granted_end`.
+        let in_flight = reserve / 4;
+        let reserve = reserve >> u32::from(cold);
         let byte_limit = self.byte_limit.load(Relaxed);
         let file_limit = self.file_limit.load(Relaxed);
         // As for files below: under a small limit the reserve alone would
-        // refuse every batch.
-        let end = granted_end.saturating_add(reserve.min(byte_limit / 4));
+        // refuse every batch. It never drops below what is in flight.
+        let end = granted_end.saturating_add(reserve.min(byte_limit / 4).max(in_flight));
         // With small files the reserve alone would fill the file limit, so it
         // counts for at most a quarter of it.
         let files = granted_end

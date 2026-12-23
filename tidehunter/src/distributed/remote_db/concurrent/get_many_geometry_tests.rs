@@ -115,3 +115,16 @@ fn the_derived_read_cell_batch_bound_is_refused_by_the_partition_layout() {
         "the derived bound must be refused as an invalid layout: {error}"
     );
 }
+
+/// A layout that cannot hold the largest frame is refused at open, naming the
+/// setting to change, not at the first large write.
+#[test]
+fn a_fragment_below_the_group_limit_is_refused_by_name() {
+    let stock = stock_limit_fixture();
+    let mut config = stock.config.clone();
+    config.storage.group_limits.max_encoded_bytes = 16 * 1024 * 1024;
+    config.storage.fragment_bytes = 8 * 1024 * 1024;
+    config.live_nvme.max_inflight_bytes = 64 * 1024 * 1024;
+    let error = config.validate().unwrap_err().to_string();
+    assert!(error.contains("fragment_bytes"), "{error}");
+}

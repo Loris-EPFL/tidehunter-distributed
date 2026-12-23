@@ -12,7 +12,11 @@ use super::super::native_publication::member_positions;
 // Private implementation shares its parent's internal types.
 use super::*;
 use crate::lock_metrics::ProbedMutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+pub(in crate::distributed::remote_db) use tidehunter_sync_core::ledger::{
+    Charge as WriteGrant, OwnerCharge,
+};
+use tidehunter_sync_core::ledger::{Ledger, Limits, MAX_PACKED_HIGH};
 
 mod reads;
 
@@ -67,39 +71,9 @@ impl WriteBounds {
     }
 }
 
+/// The queued writes. Its mutex is the only writer of the ledger's gate.
 #[derive(Default)]
-struct CheckpointBudget {
-    partition_batches: Vec<usize>,
-    partition_records: Vec<usize>,
-    partition_bytes: Vec<usize>,
-    /// `partition_batches` mirrored for routing, which reads it unlocked.
-    loads: Arc<[OwnerLoad]>,
-}
-
-/// One owner's unfinished batches, on its own cache line.
-#[derive(Default)]
-#[repr(align(64))]
-struct OwnerLoad(AtomicUsize);
-
-impl CheckpointBudget {
-    /// Mirrors one owner's batch count. Relaxed: a routing hint, and the grant
-    /// checks the share under the budget mutex.
-    fn publish_load(&self, owner: usize) {
-        if let Some(load) = self.loads.get(owner) {
-            load.0
-                .store(self.partition_batches[owner], Ordering::Relaxed);
-        }
-    }
-}
-
-#[derive(Default)]
-struct WriteBudget {
-    requests: usize,
-    bytes: usize,
-    slots: usize,
-    peak_requests: usize,
-    peak_bytes: usize,
-    closed: bool,
+struct WaitQueues {
     /// Waiters stopped by a limit of all owners, in arrival order.
     waiters: VecDeque<Arc<AdmissionWaiter>>,
     /// Waiters stopped by one owner's share, per endpoint in arrival order.
@@ -107,80 +81,6 @@ struct WriteBudget {
     /// Arrival number of the next waiter.
     next_ticket: u64,
     live_waiters: usize,
-    checkpoint: CheckpointBudget,
-}
-/// One FIFO grant covers one segment of a window, whose writes all go to one
-/// owner.
-#[derive(Clone, Copy, Debug, Default)]
-pub(in crate::distributed::remote_db) struct WriteGrant {
-    pub requests: usize,
-    pub bytes: usize,
-    /// Ring slots: one per new version.
-    pub slots: usize,
-    /// `None` before a version's charge is added and once every charge has moved
-    /// to its slot.
-    pub owner: Option<OwnerCharge>,
-}
-
-/// Unfinished work of one owner: a version until its terminal state.
-#[derive(Clone, Copy, Debug)]
-pub(in crate::distributed::remote_db) struct OwnerCharge {
-    pub owner: usize,
-    pub batches: usize,
-    pub records: usize,
-    pub bytes: usize,
-}
-
-impl WriteGrant {
-    #[cfg(test)]
-    fn request(bytes: usize) -> Self {
-        Self {
-            requests: 1,
-            bytes,
-            ..Self::default()
-        }
-    }
-
-    /// Adds one plan's owner work; a segment names one owner.
-    pub fn add_owner(&mut self, more: OwnerCharge) -> Result<(), LocalDbError> {
-        let Some(held) = &mut self.owner else {
-            self.owner = Some(more);
-            return Ok(());
-        };
-        if held.owner != more.owner {
-            return Err(LocalDbError::new("a write segment names two owners"));
-        }
-        let overflow = || LocalDbError::new("owner reservation overflow");
-        held.batches = held
-            .batches
-            .checked_add(more.batches)
-            .ok_or_else(overflow)?;
-        held.records = held
-            .records
-            .checked_add(more.records)
-            .ok_or_else(overflow)?;
-        held.bytes = held.bytes.checked_add(more.bytes).ok_or_else(overflow)?;
-        Ok(())
-    }
-
-    fn is_empty(&self) -> bool {
-        self.requests == 0 && self.bytes == 0 && self.slots == 0 && self.owner.is_none()
-    }
-
-    /// Takes `part`, which this grant holds, out of it.
-    fn subtract(&mut self, part: &Self) {
-        self.requests -= part.requests;
-        self.bytes -= part.bytes;
-        self.slots -= part.slots;
-        if let (Some(held), Some(part)) = (&mut self.owner, part.owner) {
-            held.batches -= part.batches;
-            held.records -= part.records;
-            held.bytes -= part.bytes;
-            if held.batches == 0 {
-                self.owner = None;
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -194,22 +94,19 @@ pub(in crate::distributed::remote_db) struct AdmissionCharges {
     pub partition_bytes: usize,
 }
 
+/// Admission of writes: the charges are atomics in the ledger, and a write that
+/// fits takes no lock. The queue mutex serves a write that does not fit and the
+/// releases made while one waits.
 pub(super) struct Admission {
-    /// The global request/byte/slot/partition ledger. Every write acquires it
-    /// at least twice, so it is charged to `LockClass::AdmissionBudget`: its
-    /// wait is the admission queue and its hold the ledger update.
-    budget: ProbedMutex<WriteBudget>,
-    // Cold shutdown/diagnostic wait paired with budget. Reuse completers notify
-    // under this existing mutex, so shutdown needs no new hot-path lock.
+    ledger: Ledger,
+    queue: ProbedMutex<WaitQueues>,
+    // Cold shutdown/diagnostic wait paired with queue. Its watchers raise the
+    // ledger's gate, so releases take the mutex and notify them.
     drained: parking_lot::Condvar,
+    limits: Limits,
     bounds: WriteBounds,
-    max_bytes: usize,
     partition_batches: usize,
     reference_bytes: usize,
-    /// Partition count of the ledger, fixed at open. Read once per reservation
-    /// so the fast path takes the budget mutex exactly once.
-    partitions: usize,
-    loads: Arc<[OwnerLoad]>,
     /// How long a write may park waiting for admission credit. The configured
     /// admission budget; absent config means the outcome timeout.
     timeout: Duration,
@@ -243,6 +140,15 @@ impl Drop for WriteCredit {
     }
 }
 
+#[cfg(test)]
+fn one_request(bytes: usize) -> WriteGrant {
+    WriteGrant {
+        requests: 1,
+        bytes,
+        ..WriteGrant::default()
+    }
+}
+
 const WAITER_QUEUED: u8 = 0;
 const WAITER_GRANTED: u8 = 1;
 const WAITER_CLOSED: u8 = 2;
@@ -264,24 +170,33 @@ struct WaitingReservation<'a> {
 }
 
 impl Drop for WaitingReservation<'_> {
+    #[expect(
+        clippy::expect_used,
+        reason = "a granted waiter that the ledger does not hold is a programmer error"
+    )]
     fn drop(&mut self) {
         if self.claimed {
             return;
         }
-        let mut budget = self.admission.budget.lock();
-        if budget.remove_waiter(&self.waiter) {
+        let mut queues = self.admission.queue.lock();
+        if queues.remove_waiter(&self.waiter) {
+            self.admission.ledger.lower(1);
         } else if self.waiter.state.load(Ordering::Relaxed) == WAITER_GRANTED {
             // The mutex transfers ownership of the whole grant exactly once.
-            Admission::uncharge(&mut budget, &self.waiter.grant);
+            // This thread serves the queues below.
+            self.admission
+                .ledger
+                .release(&self.waiter.grant)
+                .expect("a grant is returned once");
         }
-        budget.live_waiters -= 1;
-        let granted = self.admission.grant_waiters(&mut budget);
-        drop(budget);
+        queues.live_waiters -= 1;
+        let granted = self.admission.grant_waiters(&mut queues);
+        drop(queues);
         wake_granted(granted);
     }
 }
 
-impl WriteBudget {
+impl WaitQueues {
     /// Takes a queued waiter out of whichever queue holds it.
     fn remove_waiter(&mut self, waiter: &Arc<AdmissionWaiter>) -> bool {
         for queue in std::iter::once(&mut self.waiters).chain(&mut self.owner_waiters) {
@@ -306,32 +221,35 @@ fn wake_granted(granted: SmallVec<[Arc<AdmissionWaiter>; 4]>) {
 
 impl Admission {
     pub(super) fn for_open(database: &super::write_core::core::OpenState) -> Arc<Self> {
-        let loads: Arc<[OwnerLoad]> = database
-            .clients
-            .iter()
-            .map(|_| OwnerLoad::default())
-            .collect();
+        let owners = database.clients.len();
+        let bounds = WriteBounds::new(&database.config, owners);
+        let max_bytes = database.config.max_pending_bytes;
+        // Config validation keeps both far below the ledger's packed words.
+        assert!(
+            bounds.unfinished < MAX_PACKED_HIGH && max_bytes < u32::MAX as usize,
+            "admission bounds exceed the ledger: {} writes, {max_bytes} bytes",
+            bounds.unfinished
+        );
         Arc::new(Self {
-            budget: ProbedMutex::new(
-                WriteBudget {
-                    checkpoint: CheckpointBudget {
-                        partition_batches: vec![0; database.clients.len()],
-                        partition_records: vec![0; database.clients.len()],
-                        partition_bytes: vec![0; database.clients.len()],
-                        loads: Arc::clone(&loads),
-                    },
-                    owner_waiters: vec![VecDeque::new(); database.clients.len()],
-                    ..WriteBudget::default()
+            ledger: Ledger::new(owners),
+            queue: ProbedMutex::new(
+                WaitQueues {
+                    owner_waiters: vec![VecDeque::new(); owners],
+                    ..WaitQueues::default()
                 },
                 crate::lock_metrics::LockClass::AdmissionBudget,
             ),
             drained: parking_lot::Condvar::new(),
-            bounds: WriteBounds::new(&database.config, database.clients.len()),
-            max_bytes: database.config.max_pending_bytes,
+            limits: Limits {
+                requests: bounds.unfinished,
+                bytes: max_bytes,
+                slots: bounds.ring,
+                share: bounds.share,
+                owner_bytes: bounds.owner_bytes,
+            },
+            bounds,
             partition_batches: database.config.storage.max_batches_per_partition.min(1024),
             reference_bytes: database.config.storage.max_reference_metadata_bytes,
-            partitions: database.clients.len(),
-            loads,
             timeout: database.config.effective_admission_timeout(),
             first_failure: Arc::clone(&database.first_failure),
         })
@@ -340,51 +258,54 @@ impl Admission {
     /// Peak pending requests and bytes. A request is pending from its grant
     /// until its version's terminal state.
     pub(in crate::distributed::remote_db) fn pipeline_peaks(&self) -> (usize, usize) {
-        let budget = self.budget.lock();
-        (budget.peak_requests, budget.peak_bytes)
+        self.ledger.peaks()
     }
 
     #[cfg(test)]
     pub(in crate::distributed::remote_db) fn queued_waiters(&self) -> usize {
-        self.budget.lock().queued()
+        self.queue.lock().queued()
     }
 
-    /// Every charged dimension, copied under the budget mutex.
+    /// Every charged dimension.
     #[cfg(test)]
     pub(in crate::distributed::remote_db) fn charges(&self) -> AdmissionCharges {
-        Self::charges_of(&self.budget.lock())
-    }
-
-    #[cfg(test)]
-    fn charges_of(budget: &WriteBudget) -> AdmissionCharges {
-        AdmissionCharges {
-            requests: budget.requests,
-            bytes: budget.bytes,
-            slots: budget.slots,
-            partition_batches: budget.checkpoint.partition_batches.iter().sum(),
-            partition_records: budget.checkpoint.partition_records.iter().sum(),
-            partition_bytes: budget.checkpoint.partition_bytes.iter().sum(),
+        let (requests, bytes, slots) = self.ledger.held();
+        let mut charges = AdmissionCharges {
+            requests,
+            bytes,
+            slots,
+            ..AdmissionCharges::default()
+        };
+        for owner in 0..self.ledger.owners() {
+            let (batches, records, bytes) = self.ledger.held_by(owner);
+            charges.partition_batches += batches;
+            charges.partition_records += records;
+            charges.partition_bytes += bytes;
         }
+        charges
     }
 
-    /// Waits on the existing drained condvar until `done` holds. Every release
-    /// path notifies it through grant_waiters once no request credit remains,
-    /// so callers must not hold an unreleased request credit while waiting.
+    /// Waits on the drained condvar until `done` holds. Every release path
+    /// notifies it through grant_waiters once no request credit remains, so
+    /// callers must not hold an unreleased request credit while waiting.
     #[cfg(test)]
     pub(in crate::distributed::remote_db) fn wait_charges(
         &self,
         deadline: Instant,
         done: impl Fn(AdmissionCharges) -> bool,
     ) -> bool {
-        let mut budget = self.budget.lock_parking();
-        loop {
-            if done(Self::charges_of(&budget)) {
-                return true;
+        let mut queues = self.queue.lock_parking();
+        self.ledger.raise();
+        let done = loop {
+            if done(self.charges()) {
+                break true;
             }
-            if self.drained.wait_until(&mut budget, deadline).timed_out() {
-                return done(Self::charges_of(&budget));
+            if self.drained.wait_until(&mut queues, deadline).timed_out() {
+                break done(self.charges());
             }
-        }
+        };
+        self.ledger.lower(1);
+        done
     }
 
     /// Returns a charge: a caller's unused grant at its drop, or a version's
@@ -394,30 +315,29 @@ impl Admission {
         if part.is_empty() {
             return Ok(());
         }
-        let mut budget = self.budget.lock();
-        if !Self::holds(&budget, part) {
-            return Err(LocalDbError::new("release exceeds admission charge"));
+        let serve = self
+            .ledger
+            .release(part)
+            .map_err(|_| LocalDbError::new("release exceeds admission charge"))?;
+        if serve {
+            self.serve();
         }
-        Self::uncharge(&mut budget, part);
-        let granted = self.grant_waiters(&mut budget);
-        drop(budget);
-        wake_granted(granted);
         Ok(())
     }
 
     pub(super) fn return_slots(&self, count: usize) -> Result<(), LocalDbError> {
-        if count == 0 {
-            return Ok(());
-        }
-        let mut budget = self.budget.lock();
-        if count > budget.slots {
-            return Err(LocalDbError::new("slot release exceeds admission charge"));
-        }
-        budget.slots -= count;
-        let granted = self.grant_waiters(&mut budget);
-        drop(budget);
+        self.release(&WriteGrant {
+            slots: count,
+            ..WriteGrant::default()
+        })
+        .map_err(|_| LocalDbError::new("slot release exceeds admission charge"))
+    }
+
+    fn serve(&self) {
+        let mut queues = self.queue.lock();
+        let granted = self.grant_waiters(&mut queues);
+        drop(queues);
         wake_granted(granted);
-        Ok(())
     }
 
     pub(super) fn bounds(&self) -> WriteBounds {
@@ -426,139 +346,82 @@ impl Admission {
 
     /// One owner's unfinished batches, read without the lock to route a write.
     pub(super) fn unfinished_of(&self, owner: usize) -> usize {
-        self.loads[owner].0.load(Ordering::Relaxed)
+        self.ledger.batches_of(owner)
     }
 
-    fn fits(&self, budget: &WriteBudget, grant: &WriteGrant) -> bool {
-        self.blocking_owner(budget, grant).is_none() && self.fits_all_owners(budget, grant)
+    fn fits_reference(&self, batches: usize, records: usize) -> bool {
+        ReferenceDirectory::check_fresh_total_capacity(
+            self.partition_batches,
+            self.reference_bytes,
+            batches,
+            records,
+        )
+        .is_ok()
     }
 
-    /// The limits shared by all owners.
-    fn fits_all_owners(&self, budget: &WriteBudget, grant: &WriteGrant) -> bool {
-        let within = |held: usize, more: usize, limit: usize| {
-            held.checked_add(more).is_some_and(|total| total <= limit)
-        };
-        within(budget.requests, grant.requests, self.bounds.unfinished)
-            && within(budget.bytes, grant.bytes, self.max_bytes)
-            && within(budget.slots, grant.slots, self.bounds.ring)
+    /// Takes `grant` when it fits. A `false` obliges the caller to serve the
+    /// queues before it waits or returns.
+    fn take(&self, grant: &WriteGrant) -> bool {
+        self.ledger
+            .try_take(grant, &self.limits, |batches, records| {
+                self.fits_reference(batches, records)
+            })
     }
 
     /// The owner whose share, byte share or reference directory `grant`
     /// overflows. An owner holding no bytes takes one grant of any size.
-    fn blocking_owner(&self, budget: &WriteBudget, grant: &WriteGrant) -> Option<usize> {
-        let charge = grant.owner?;
-        let checkpoint = &budget.checkpoint;
-        let batches = checkpoint.partition_batches[charge.owner].saturating_add(charge.batches);
-        let records = checkpoint.partition_records[charge.owner].saturating_add(charge.records);
-        let held_bytes = checkpoint.partition_bytes[charge.owner];
-        let full = batches > self.bounds.share
-            || (held_bytes > 0
-                && held_bytes.saturating_add(charge.bytes) > self.bounds.owner_bytes)
-            || ReferenceDirectory::check_fresh_total_capacity(
-                self.partition_batches,
-                self.reference_bytes,
-                batches,
-                records,
-            )
-            .is_err();
-        full.then_some(charge.owner)
-    }
-
-    fn charge_grant(budget: &mut WriteBudget, grant: &WriteGrant) {
-        // The complete predicate was checked under this same budget mutex.
-        budget.requests += grant.requests;
-        budget.bytes += grant.bytes;
-        budget.slots += grant.slots;
-        if let Some(charge) = grant.owner {
-            budget.checkpoint.partition_batches[charge.owner] += charge.batches;
-            budget.checkpoint.publish_load(charge.owner);
-            budget.checkpoint.partition_records[charge.owner] += charge.records;
-            budget.checkpoint.partition_bytes[charge.owner] += charge.bytes;
-        }
-        budget.peak_requests = budget.peak_requests.max(budget.requests);
-        budget.peak_bytes = budget.peak_bytes.max(budget.bytes);
-    }
-
-    fn holds(budget: &WriteBudget, part: &WriteGrant) -> bool {
-        let checkpoint = &budget.checkpoint;
-        part.requests <= budget.requests
-            && part.bytes <= budget.bytes
-            && part.slots <= budget.slots
-            && part.owner.is_none_or(|charge| {
-                checkpoint
-                    .partition_batches
-                    .get(charge.owner)
-                    .is_some_and(|&held| charge.batches <= held)
-                    && charge.records <= checkpoint.partition_records[charge.owner]
-                    && charge.bytes <= checkpoint.partition_bytes[charge.owner]
+    fn blocking_owner(&self, grant: &WriteGrant) -> Option<usize> {
+        self.ledger
+            .blocking_owner(grant, &self.limits, |batches, records| {
+                self.fits_reference(batches, records)
             })
-    }
-
-    fn uncharge(budget: &mut WriteBudget, part: &WriteGrant) {
-        assert!(Self::holds(budget, part), "a grant is returned once");
-        budget.requests -= part.requests;
-        budget.bytes -= part.bytes;
-        budget.slots -= part.slots;
-        if let Some(charge) = part.owner {
-            budget.checkpoint.partition_batches[charge.owner] -= charge.batches;
-            budget.checkpoint.publish_load(charge.owner);
-            budget.checkpoint.partition_records[charge.owner] -= charge.records;
-            budget.checkpoint.partition_bytes[charge.owner] -= charge.bytes;
-        }
-    }
-
-    #[cfg(test)]
-    fn charge(budget: &mut WriteBudget, bytes: usize) {
-        Self::charge_grant(budget, &WriteGrant::request(bytes));
     }
 
     /// Grants waiters while the limits of all owners allow, the oldest first
     /// among those whose owner has room. A head of the queue of all owners
     /// that its owner stops moves to that owner's queue, in arrival order.
-    fn grant_waiters(&self, budget: &mut WriteBudget) -> SmallVec<[Arc<AdmissionWaiter>; 4]> {
+    fn grant_waiters(&self, queues: &mut WaitQueues) -> SmallVec<[Arc<AdmissionWaiter>; 4]> {
         let mut granted = SmallVec::new();
-        while !budget.closed {
-            while let Some(owner) = budget
+        while !self.ledger.closed() {
+            while let Some(owner) = queues
                 .waiters
                 .front()
-                .and_then(|head| self.blocking_owner(budget, &head.grant))
+                .and_then(|head| self.blocking_owner(&head.grant))
             {
-                let Some(waiter) = budget.waiters.pop_front() else {
+                let Some(waiter) = queues.waiters.pop_front() else {
                     break;
                 };
-                let queue = &mut budget.owner_waiters[owner];
+                let queue = &mut queues.owner_waiters[owner];
                 let at = queue.partition_point(|other| other.ticket < waiter.ticket);
                 queue.insert(at, waiter);
             }
-            let Some(queue) = self.next_queue(budget) else {
+            let Some(queue) = self.next_queue(queues) else {
                 break;
             };
             let waiters = match queue {
-                Some(owner) => &mut budget.owner_waiters[owner],
-                None => &mut budget.waiters,
+                Some(owner) => &mut queues.owner_waiters[owner],
+                None => &mut queues.waiters,
             };
             let Some(grant) = waiters.front().map(|head| head.grant) else {
                 break;
             };
-            if !self.fits_all_owners(budget, &grant) {
+            // A take that loses against a caller that passed the gate before
+            // this waiter raised it is served by that caller's release.
+            if !self.ledger.fits_total(&grant, &self.limits) || !self.take(&grant) {
                 break;
             }
-            let waiters = match queue {
-                Some(owner) => &mut budget.owner_waiters[owner],
-                None => &mut budget.waiters,
-            };
             let Some(waiter) = waiters.pop_front() else {
                 break;
             };
-            Self::charge_grant(budget, &grant);
+            self.ledger.lower(1);
             // Release publishes the exact reservation before unpark. The
             // caller checks with Acquire, including when unpark precedes its
             // first park.
             waiter.state.store(WAITER_GRANTED, Ordering::Release);
             granted.push(waiter);
         }
-        debug_assert!(budget.queued() <= budget.live_waiters);
-        if budget.closed || budget.requests == 0 {
+        debug_assert!(queues.queued() <= queues.live_waiters);
+        if self.ledger.closed() || self.ledger.held().0 == 0 {
             self.drained.notify_all();
         }
         granted
@@ -566,48 +429,49 @@ impl Admission {
 
     /// The queue with the oldest head that only the limits of all owners can
     /// stop: an owner's queue, else `Some(None)` for the queue of all owners.
-    fn next_queue(&self, budget: &WriteBudget) -> Option<Option<usize>> {
-        budget
+    fn next_queue(&self, queues: &WaitQueues) -> Option<Option<usize>> {
+        queues
             .owner_waiters
             .iter()
             .enumerate()
             .filter_map(|(owner, queue)| {
                 queue
                     .front()
-                    .filter(|head| self.blocking_owner(budget, &head.grant).is_none())
+                    .filter(|head| self.blocking_owner(&head.grant).is_none())
                     .map(|head| (head.ticket, Some(owner)))
             })
-            .chain(budget.waiters.front().map(|head| (head.ticket, None)))
+            .chain(queues.waiters.front().map(|head| (head.ticket, None)))
             .min_by_key(|&(ticket, _)| ticket)
             .map(|(_, queue)| queue)
     }
 
     /// Queues behind the limit that stops the grant: its owner's share or an
-    /// earlier waiter of that owner, else the limits of all owners.
+    /// earlier waiter of that owner, else the limits of all owners. The caller
+    /// raised the gate for it.
     fn enqueue_grant<'a>(
         &'a self,
-        budget: &mut WriteBudget,
+        queues: &mut WaitQueues,
         grant: WriteGrant,
     ) -> WaitingReservation<'a> {
         let waiter = Arc::new(AdmissionWaiter {
-            ticket: budget.next_ticket,
+            ticket: queues.next_ticket,
             grant,
             thread: thread::current(),
             state: AtomicU8::new(WAITER_QUEUED),
         });
-        budget.next_ticket += 1;
-        budget.live_waiters += 1;
-        let owner = self.blocking_owner(budget, &grant).or_else(|| {
+        queues.next_ticket += 1;
+        queues.live_waiters += 1;
+        let owner = self.blocking_owner(&grant).or_else(|| {
             grant
                 .owner
                 .map(|charge| charge.owner)
-                .filter(|&owner| !budget.owner_waiters[owner].is_empty())
+                .filter(|&owner| !queues.owner_waiters[owner].is_empty())
         });
         match owner {
-            Some(owner) => budget.owner_waiters[owner].push_back(waiter.clone()),
-            None => budget.waiters.push_back(waiter.clone()),
+            Some(owner) => queues.owner_waiters[owner].push_back(waiter.clone()),
+            None => queues.waiters.push_back(waiter.clone()),
         }
-        debug_assert!(budget.queued() <= budget.live_waiters);
+        debug_assert!(queues.queued() <= queues.live_waiters);
         WaitingReservation {
             admission: self,
             waiter,
@@ -616,17 +480,12 @@ impl Admission {
     }
 
     #[cfg(test)]
-    fn enqueue<'a>(&'a self, budget: &mut WriteBudget, bytes: usize) -> WaitingReservation<'a> {
-        self.enqueue_grant(budget, WriteGrant::request(bytes))
-    }
-
-    #[cfg(test)]
     pub(in crate::distributed::remote_db) fn reserve(
         self: &Arc<Self>,
         bytes: usize,
         healthy: impl Fn() -> Result<(), LocalDbError>,
     ) -> Result<WriteCredit, LocalDbError> {
-        self.reserve_grant(WriteGrant::request(bytes), true, healthy)
+        self.reserve_grant(one_request(bytes), true, healthy)
     }
 
     pub(in crate::distributed::remote_db) fn reserve_grant(
@@ -635,8 +494,12 @@ impl Admission {
         block: bool,
         healthy: impl Fn() -> Result<(), LocalDbError>,
     ) -> Result<WriteCredit, LocalDbError> {
-        if grant.bytes > self.max_bytes {
-            return Err(LocalDbError::new("write exceeds admission byte budget"));
+        // A grant above the byte budget runs alone; this bound only keeps the
+        // ledger's packed word far from overflow.
+        if grant.bytes >= u32::MAX as usize {
+            return Err(LocalDbError::new(
+                "write exceeds the largest admission charge",
+            ));
         }
         if grant.requests == 0
             || grant.requests > self.bounds.unfinished
@@ -645,7 +508,7 @@ impl Admission {
             return Err(LocalDbError::new("write exceeds admission window capacity"));
         }
         if let Some(charge) = grant.owner {
-            if charge.owner >= self.partitions {
+            if charge.owner >= self.ledger.owners() {
                 return Err(LocalDbError::new("invalid admission owner charge"));
             }
             if charge.batches > self.bounds.share {
@@ -661,52 +524,62 @@ impl Admission {
             )
             .map_err(LocalDbError::component)?;
         }
-        let deadline = Instant::now() + self.timeout;
-        let mut budget = self.budget.lock();
-        debug_assert_eq!(
-            self.partitions,
-            budget.checkpoint.partition_batches.len(),
-            "the partition count cached at open matches the admission ledger"
-        );
         healthy()?;
-        if budget.closed {
+        let credit = |admission: &Arc<Self>| WriteCredit {
+            admission: admission.clone(),
+            charge: grant,
+        };
+        // Nobody waits: take without the mutex.
+        if self.ledger.open() && self.take(&grant) {
+            return Ok(credit(self));
+        }
+        let deadline = Instant::now() + self.timeout;
+        let mut queues = self.queue.lock();
+        // A take that did not fit may have failed a waiter's retry or been
+        // seen by a drain watcher: serve them, closed or not.
+        let granted = self.grant_waiters(&mut queues);
+        // A failure since `healthy` closes admission under this mutex: before
+        // here this returns, after here `close` wakes the queued waiter.
+        // Closed, nothing was granted.
+        if self.ledger.closed() {
             return Err(self.closed_error());
         }
+        // Raised before the retry: a release after it takes the mutex.
+        self.ledger.raise();
         // No earlier waiter of this owner, and none waiting only for the
         // limits of all owners.
         let no_earlier_waiter = grant
             .owner
-            .is_none_or(|charge| budget.owner_waiters[charge.owner].is_empty())
-            && self.next_queue(&budget).is_none();
-        if no_earlier_waiter && self.fits(&budget, &grant) {
-            Self::charge_grant(&mut budget, &grant);
-            return Ok(WriteCredit {
-                admission: self.clone(),
-                charge: grant,
-            });
+            .is_none_or(|charge| queues.owner_waiters[charge.owner].is_empty())
+            && self.next_queue(&queues).is_none();
+        let taken = no_earlier_waiter && self.take(&grant);
+        if taken || !block {
+            self.ledger.lower(1);
+            drop(queues);
+            wake_granted(granted);
+            return if taken {
+                Ok(credit(self))
+            } else {
+                Err(LocalDbError::new(
+                    "TCP authority admission capacity reached",
+                ))
+            };
         }
-        if !block {
-            return Err(LocalDbError::new(
-                "TCP authority admission capacity reached",
-            ));
-        }
-        let mut waiting = self.enqueue_grant(&mut budget, grant);
-        drop(budget);
+        let mut waiting = self.enqueue_grant(&mut queues, grant);
+        drop(queues);
+        wake_granted(granted);
         // Deadline bounds this predicate loop, including spurious unparks.
         loop {
             match waiting.waiter.state.load(Ordering::Acquire) {
                 WAITER_GRANTED => {
                     healthy()?;
-                    let mut budget = self.budget.lock();
-                    if budget.closed {
+                    let mut queues = self.queue.lock();
+                    if self.ledger.closed() {
                         return Err(self.closed_error());
                     }
-                    budget.live_waiters -= 1;
+                    queues.live_waiters -= 1;
                     waiting.claimed = true;
-                    return Ok(WriteCredit {
-                        admission: self.clone(),
-                        charge: waiting.waiter.grant,
-                    });
+                    return Ok(credit(self));
                 }
                 WAITER_CLOSED => return Err(self.closed_error()),
                 _ => {
@@ -729,21 +602,32 @@ impl Admission {
         done: impl Fn() -> bool,
         healthy: impl Fn() -> Result<(), LocalDbError>,
     ) -> Result<(), LocalDbError> {
-        let mut budget = self.budget.lock_parking();
-        loop {
+        let mut queues = self.queue.lock_parking();
+        self.ledger.raise();
+        let result = loop {
             if done() {
-                return Ok(());
+                break Ok(());
             }
-            healthy()?;
+            if let Err(error) = healthy() {
+                break Err(error);
+            }
             if Instant::now() >= deadline {
-                return Err(LocalDbError::new("write shutdown deadline expired"));
+                break Err(LocalDbError::new("write shutdown deadline expired"));
             }
-            self.drained.wait_until(&mut budget, deadline);
-        }
+            self.drained.wait_until(&mut queues, deadline);
+        };
+        self.ledger.lower(1);
+        result
+    }
+
+    /// No request holds a charge.
+    #[cfg(all(target_os = "linux", feature = "test-utils"))]
+    pub(super) fn drained(&self) -> bool {
+        self.ledger.held().0 == 0
     }
 
     pub(in crate::distributed::remote_db) fn notify_lifecycle(&self) {
-        let _budget = self.budget.lock();
+        let _queues = self.queue.lock();
         self.drained.notify_all();
     }
 
@@ -755,14 +639,15 @@ impl Admission {
     }
 
     pub(super) fn close(&self) {
-        let mut budget = self.budget.lock();
-        budget.closed = true;
+        let mut queues = self.queue.lock();
+        self.ledger.close();
         self.drained.notify_all();
-        let mut waiters = std::mem::take(&mut budget.waiters);
-        for queue in &mut budget.owner_waiters {
+        let mut waiters = std::mem::take(&mut queues.waiters);
+        for queue in &mut queues.owner_waiters {
             waiters.append(queue);
         }
-        drop(budget);
+        self.ledger.lower(waiters.len());
+        drop(queues);
         for waiter in waiters {
             // Release/Acquire also covers shutdown before the caller parks.
             waiter.state.store(WAITER_CLOSED, Ordering::Release);
@@ -841,13 +726,6 @@ impl ConcurrentRemoteDatabase {
     /// The provisioned database identity of the wrapped authority.
     pub fn database_id(&self) -> [u8; 16] {
         self.database.database_id()
-    }
-
-    /// Owner persistence counters of each owner, in endpoint order.
-    pub fn storage_stats_by_partition(
-        &self,
-    ) -> Result<Vec<(u32, crate::distributed::storage::PartitionStats)>, LocalDbError> {
-        self.database.storage_stats_by_partition()
     }
 
     /// Upper mutation version of the published cut (the logical frontier);
@@ -1377,14 +1255,6 @@ impl ConcurrentRemoteDatabase {
     pub fn read_cache_stats(&self) -> ReadCacheStats {
         self.cache.stats()
     }
-    pub fn read_cache_shard_stats(&self) -> super::ReadCacheShardStats {
-        self.cache.shard_stats()
-    }
-    pub fn per_keyspace_read_cache_stats(
-        &self,
-    ) -> [PerKeyspaceReadCacheStats; KEYSPACE_COUNTER_COUNT] {
-        self.cache.per_keyspace_stats()
-    }
     pub fn stats(&self) -> LocalDbStats {
         let mut stats = self.database.core.database_stats();
         stats.read_resolve_ns += self.read_resolve_ns.load(Ordering::Relaxed);
@@ -1413,10 +1283,7 @@ impl ConcurrentRemoteDatabase {
         // stats/Admission→slot lock order.
         let stored = self.database.core.stats.write();
         let mut pipeline = self.database.core.stats.pipeline();
-        let (requests, bytes) = {
-            let budget = self.admission.budget.try_lock()?;
-            (budget.peak_requests, budget.peak_bytes)
-        };
+        let (requests, bytes) = self.admission.pipeline_peaks();
         let profile = *self.write_profile.try_lock()?;
         pipeline.concurrent_pending_peak = requests;
         pipeline.concurrent_queue_bytes_peak = bytes;
@@ -1487,17 +1354,9 @@ impl ConcurrentRemoteDatabase {
         // The reply can wake its caller just before the owner drops its credit.
         // Wait for that bounded retirement rather than spuriously failing.
         let deadline = Instant::now() + self.config.timeout;
-        let mut budget = self.admission.budget.lock_parking();
-        while budget.requests != 0 {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(LocalDbError::new(
-                    "writes did not drain before mapped-WAL eviction",
-                ));
-            }
-            self.admission.drained.wait_for(&mut budget, deadline - now);
-        }
-        drop(budget);
+        self.admission
+            .wait_until(deadline, || self.admission.drained(), || Ok(()))
+            .map_err(|_| LocalDbError::new("writes did not drain before mapped-WAL eviction"))?;
         if self.config.read_cache_bytes != 0 {
             return Err(LocalDbError::new(
                 "mapped-WAL eviction requires disabled coordinator read cache",

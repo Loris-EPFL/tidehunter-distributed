@@ -188,8 +188,6 @@ struct ExternalLiveNvmeof {
     archive_queue_size: Option<u32>,
     #[serde(default)]
     archive_read_io_cap: Option<u32>,
-    #[serde(default = "default_resident_first")]
-    lease_ahead: bool,
     #[serde(default)]
     polled_writes: bool,
     #[serde(
@@ -264,10 +262,6 @@ struct ExternalPreparationInput {
     /// Arm the PM QoS zero-latency request on the coordinator and every owner.
     #[serde(default)]
     cpu_dma_latency: bool,
-}
-
-fn default_resident_first() -> bool {
-    true
 }
 
 /// Engine direct-read constants: one private ring per pending read, one
@@ -544,7 +538,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     }).collect();
     let (host_id, host_nqn) = &live_identities[0];
     let live_client = tidehunter::distributed::tcp::LiveClientConfig {
-        lease_ahead: live.lease_ahead,
         polled_writes: live.polled_writes,
         host_nqn: host_nqn.clone(),
         host_id: *host_id,
@@ -1142,7 +1135,6 @@ async fn open_with_shape_and_index(
             "max_pending_batches": remote_config.max_pending_batches,
             "max_pending_bytes": remote_config.max_pending_bytes,
             "owner_append_occupancy": remote_config.owner_append_occupancy,
-            "pipelined_writes": remote_config.pipelined_writes,
             "leased_submit_redrain": remote_config.leased_submit_redrain,
             "target_inflight": remote_config.target_inflight,
             "max_wait_us": remote_config.max_wait_us,
@@ -1184,7 +1176,6 @@ async fn open_with_shape_and_index(
     };
     effective_configuration["live_leased_write_window_bound"] =
         serde_json::json!(live.max_inflight_requests.min(occupancy));
-    effective_configuration["live_lease_ahead"] = serde_json::json!(live.lease_ahead);
     effective_configuration["live_polled_writes"] = serde_json::json!(live.polled_writes);
     let live_write_evidence = serde_json::json!({
         "acknowledgement_contract": tidehunter::distributed::tcp::LiveClientConfig::acknowledgement(),

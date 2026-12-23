@@ -13,10 +13,12 @@ use super::*;
 use crate::Decision;
 use crate::distributed::codec::BatchLimits;
 use crate::distributed::group::GroupLimits;
+use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::hybrid::{SnapshotConfig, spawn_snapshot_thread};
 use crate::distributed::sui::Db;
 use crate::distributed::types::PhysicalValueAddress;
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
+use crate::wal::position::IndexCut;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // This module carries its own copy of the fixture surface `test_support`
@@ -2431,6 +2433,231 @@ fn fill_stripes(db: &Arc<Db>) -> KeySpace {
     ks
 }
 
+/// The pass holds no latch while it copies: a region store between its view and
+/// its re-point passes the scan cut and still names the old positions, so the
+/// old file stays until the pass's own store names the copies.
+#[test]
+fn a_region_store_between_the_view_and_the_re_point_keeps_the_old_file() {
+    const LATER_KEY: u64 = 900;
+    let mut fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
+    let db = open(&fixture);
+    fill(&db);
+    let epoch = serving_epoch(&db);
+    flush_durable(&db);
+    let (entered, paused) = std::sync::mpsc::sync_channel(1);
+    let (release, resume) = std::sync::mpsc::sync_channel(1);
+    db.remote_for_test()
+        .write_core()
+        .test_hooks
+        .lock()
+        .relocation_copy_pause = Some((entered, resume));
+    let (between, report) = std::thread::scope(|scope| {
+        let release = release;
+        let relocation = scope.spawn(|| pass(&db));
+        paused
+            .recv_timeout(WAIT)
+            .expect("the pass parked between its view and its re-point");
+        let second = db
+            .remote_for_test()
+            .relocation_pass(false, &AtomicBool::new(false))
+            .expect_err("a second pass while this one runs");
+        assert!(
+            second.message().contains("already running") && second.defers_relocation(),
+            "a refused pass defers, it does not fail the database: {second:?}"
+        );
+        // A write above the scan cut: a store covers it only past that cut.
+        put_on(&db, 0, LATER_KEY, 0x5a);
+        flush_durable(&db);
+        // It flushes the data cell too, which leaves it clean and recently
+        // flushed: only the pass's forced store writes its re-points.
+        let between = db
+            .remote_for_test()
+            .force_rebuild_index()
+            .expect("store a region while the pass is parked");
+        assert!(
+            owner_wal_exists(&fixture, 0, epoch, 0),
+            "the old file is gone before a store names the copies"
+        );
+        release.send(()).expect("resume the pass");
+        (between, relocation.join().expect("relocation thread"))
+    });
+    assert!(
+        between.cut > report.scan_cut,
+        "the store between stays at the scan cut: {between:?}, {report:?}"
+    );
+    assert!(
+        !owner_wal_exists(&fixture, 0, epoch, 0),
+        "premise: the pass retired the old file"
+    );
+    let (db, _lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 0, close(db));
+    for sequence in 0..SURVIVORS {
+        assert_eq!(
+            value_of(&db, sequence),
+            Some(fill_value(sequence)),
+            "key {sequence} after the pass and a power cut"
+        );
+    }
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// The indexed position of key `sequence` of keyspace "a".
+fn indexed_first_keyspace(db: &Db, sequence: u64) -> VersionPosition {
+    db.remote_for_test()
+        .hybrid_table()
+        .get(db.ks("a"), &key(sequence), newest_cut())
+        .expect("lookup")
+        .expect("indexed")
+}
+
+/// Re-points key 0 of "a" as a pass does with a durable copy; the address of
+/// key 1 stands in for the copy. Returns the new position.
+fn repoint_key_0(db: &Arc<Db>) -> VersionPosition {
+    let core = db.remote_for_test().write_core();
+    let (old, other) = (indexed_first_keyspace(db, 0), indexed_first_keyspace(db, 1));
+    let new = old
+        .repointed_to(other.location_id(), other.offset(), other.len())
+        .expect("a valid address");
+    let cell = core.table.shape().ks(db.ks("a")).cell_id(&key(0));
+    core.table
+        .relocation_apply(
+            db.ks("a"),
+            &cell,
+            crate::distributed::hybrid::RelocationApply::Repoint(&[(key(0).into(), old, new)]),
+            &[(0, serving_epoch(db), u64::MAX)],
+        )
+        .expect("re-point");
+    new
+}
+
+/// Writes 8 KiB values of `sequences` into keyspace `name` and certifies them.
+fn write_durable(db: &Arc<Db>, name: &str, sequences: std::ops::Range<u64>) {
+    for sequence in sequences {
+        let mut batch = db.write_batch();
+        batch.write(db.ks(name), key(sequence), fill_value(sequence));
+        batch.commit().expect("write");
+    }
+    flush_durable(db);
+}
+
+fn assert_re_point_survives_a_power_cut(mut fixture: Fixture, db: Arc<Db>, new: VersionPosition) {
+    let epoch = serving_epoch(&db);
+    let (db, _lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 0, close(db));
+    let reopened = indexed_first_keyspace(&db, 0);
+    assert!(
+        reopened.same_physical(&new),
+        "the stored index lost the re-point: {reopened:?}, new {new:?}"
+    );
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// Writes that reach a clean cell and a re-pointed one while the relocation
+/// store flushes do not defer it, and it still writes the re-point.
+#[test]
+fn writes_during_a_relocation_store_do_not_defer_it() {
+    let fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
+    let db = open(&fixture);
+    write_durable(&db, "a", 0..2);
+    write_durable(&db, "s", 0..1);
+    db.remote_for_test()
+        .force_rebuild_index()
+        .expect("flush every cell");
+    // Above the last store, so clean "s" is behind the scan cut.
+    write_durable(&db, "a", 2..3);
+    let core = db.remote_for_test().write_core();
+    let q = core.table.last_processed();
+    let new = repoint_key_0(&db);
+    let (entered, parked) = std::sync::mpsc::sync_channel(1);
+    let (release, resume) = std::sync::mpsc::sync_channel::<()>(1);
+    let resume = parking_lot::Mutex::new(Some(resume));
+    core.table
+        .large_table()
+        .fp
+        .0
+        .write()
+        .fp_flush_before_completion = crate::failpoints::FailPoint::from_fn(move || {
+        if let Some(resume) = resume.lock().take() {
+            entered.send(()).expect("the test waits for the flush");
+            let _ = resume.recv_timeout(WAIT);
+        }
+    });
+    let stored = std::thread::scope(|scope| {
+        let release = release;
+        let store = scope.spawn(|| {
+            core.snapshot_table_for_relocation(q, &AtomicBool::new(false))
+                .expect("relocation store")
+        });
+        parked.recv_timeout(WAIT).expect("the store flushes");
+        for (name, sequence) in [("s", 1), ("a", 3)] {
+            let mut batch = db.write_batch();
+            batch.write(db.ks(name), key(sequence), fill_value(sequence));
+            batch.commit().expect("write during the store");
+        }
+        release.send(()).expect("resume the flush");
+        store.join().expect("store thread")
+    });
+    assert!(
+        stored.stored && stored.cut >= q,
+        "a write during the store defers it: {stored:?}, q {q:?}"
+    );
+    assert_re_point_survives_a_power_cut(fixture, db, new);
+}
+
+/// A checkpoint pin during the store lowers the flush frontier, so the flush
+/// leaves the re-point out: the store defers, also when the re-pointed cell's
+/// frontier already passed the scan cut. The next store writes it.
+#[test]
+fn a_checkpoint_pin_during_a_relocation_store_defers_it() {
+    a_relocation_store_under_a_pin(false);
+}
+
+/// A flush writes flat entries whatever its cut, so the pinned flush of a
+/// promoted re-point leaves the cell clean; the next store is still usable,
+/// with no further write of that cell.
+#[test]
+fn a_pinned_flush_of_a_promoted_re_point_does_not_defer_later_stores() {
+    a_relocation_store_under_a_pin(true);
+}
+
+fn a_relocation_store_under_a_pin(promoted: bool) {
+    let fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
+    let db = open(&fixture);
+    write_durable(&db, "a", 0..2);
+    db.remote_for_test()
+        .force_rebuild_index()
+        .expect("flush every cell");
+    let core = db.remote_for_test().write_core();
+    let q = core.table.last_processed();
+    let new = repoint_key_0(&db);
+    if promoted {
+        core.table
+            .large_table()
+            .test_promote_flat_force(&**core.table);
+    }
+    let (parked, resume) = core.table.pause_next_pass();
+    let deferred = std::thread::scope(|scope| {
+        let resume = resume;
+        let store = scope.spawn(|| {
+            core.snapshot_table_for_relocation(q, &AtomicBool::new(false))
+                .expect("relocation store")
+        });
+        parked.recv_timeout(WAIT).expect("the store chose its head");
+        let pin = core.table.pin_cut(<BatchVersion as IndexCut>::NONE);
+        resume.send(()).expect("resume the store");
+        let deferred = store.join().expect("store thread");
+        drop(pin);
+        deferred
+    });
+    assert!(
+        promoted || !deferred.stored,
+        "a store that left the re-point out is usable: {deferred:?}"
+    );
+    let stored = core
+        .snapshot_table_for_relocation(q, &AtomicBool::new(false))
+        .expect("relocation store");
+    assert!(stored.stored && stored.cut >= q, "{stored:?}, q {q:?}");
+    assert_re_point_survives_a_power_cut(fixture, db, new);
+}
+
 /// A re-point is in no WAL, so the store that covers a relocation stripe must
 /// write every re-pointed cell, also one flushed too recently for a periodic
 /// store to unload it. Here `x` advanced past the scan cut while clean, and an
@@ -2443,7 +2670,6 @@ fn a_relocation_store_writes_a_recently_flushed_re_pointed_cell() {
     let mut fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
     fixture.config.index.snapshot_unload_threshold = 3 * 1024 * KIB;
     let db = open(&fixture);
-    let epoch = serving_epoch(&db);
     let (x, y) = (db.ks("a"), db.ks("s"));
     let write = |ks: KeySpace, sequence: u64| {
         let mut batch = db.write_batch();
@@ -2472,28 +2698,7 @@ fn a_relocation_store_writes_a_recently_flushed_re_pointed_cell() {
     let q = core.table.last_processed();
     // Now `y` is old enough to unload and `x`, advanced 2 MiB later, is not.
     write_y();
-    let indexed = |db: &Db, sequence| {
-        db.remote_for_test()
-            .hybrid_table()
-            .get(db.ks("a"), &key(sequence), newest_cut())
-            .expect("lookup")
-            .expect("indexed")
-    };
-    // Re-point key 0 of `x`, as a pass does with a durable copy. Another
-    // record's address stands in for the copy.
-    let (old, other) = (indexed(&db, 0), indexed(&db, 1));
-    let new = old
-        .repointed_to(other.location_id(), other.offset(), other.len())
-        .expect("a valid address");
-    let cell = core.table.shape().ks(x).cell_id(&key(0));
-    core.table
-        .relocation_apply(
-            x,
-            &cell,
-            crate::distributed::hybrid::RelocationApply::Repoint(&[(key(0).into(), old, new)]),
-            &[(0, epoch, u64::MAX)],
-        )
-        .expect("re-point");
+    let new = repoint_key_0(&db);
     let stored = core
         .snapshot_table_for_relocation(q, &AtomicBool::new(false))
         .expect("relocation store");
@@ -2501,14 +2706,7 @@ fn a_relocation_store_writes_a_recently_flushed_re_pointed_cell() {
         stored.stored && stored.cut >= q,
         "premise: a store a pass retires files on: {stored:?}, q {q:?}"
     );
-
-    let (db, _lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 0, close(db));
-    let reopened = indexed(&db, 0);
-    assert!(
-        reopened.same_physical(&new),
-        "the stored index lost the re-point: {reopened:?}, old {old:?}, new {new:?}"
-    );
-    db.wait_for_background_threads_to_finish().unwrap();
+    assert_re_point_survives_a_power_cut(fixture, db, new);
 }
 
 fn owner_wal_exists(fixture: &Fixture, owner: usize, generation: u64, index: u64) -> bool {

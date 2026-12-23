@@ -21,7 +21,7 @@ use super::live_target::{LiveFileIdentity, LiveTargetManager};
 use super::{LiveTargetConfig, NvmeofTransport};
 use crate::distributed::tcp::host_identity::{NQN_PREFIX, effective_host_nqn, subsystem_scope};
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
@@ -232,6 +232,9 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
 #[cfg(target_os = "linux")]
 struct KernelDeleteFixture {
     root: PathBuf,
+    /// The first exported namespace and the host NQN that connects to it.
+    target: LiveConnectTarget,
+    host_nqn: String,
     manager: Option<LiveTargetManager>,
     connections: Option<LiveConnectionRegistry>,
     controller: Option<LiveController>,
@@ -384,9 +387,144 @@ fn many_namespace_fixture(
     }
     KernelDeleteFixture {
         root,
+        target,
+        host_nqn: config.host_nqn.clone(),
         manager: Some(manager),
         connections: Some(connections),
         controller: Some(controller),
+    }
+}
+
+/// Prints what each per-namespace target operation costs on this kernel, for
+/// one subsystem of 1, 64 and 256 namespaces. It asserts no duration: the
+/// numbers size the work a fence and an archive open may do per WAL file.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "needs root and nvmet-tcp"]
+fn measure_per_namespace_operation_costs() {
+    for namespaces in [1u64, 64, 256] {
+        // Direct writes to the stream are not captured by the test harness.
+        let report = |operation: &str, started: Instant| {
+            let total = started.elapsed().as_secs_f64() * 1_000.0;
+            writeln!(
+                io::stderr(),
+                "COST namespaces={namespaces} operation={operation} total_ms={total:.1} \
+                 per_namespace_ms={:.2}",
+                total / namespaces as f64,
+            )
+            .expect("print a measurement");
+        };
+        let database = [14; 16];
+        let started = Instant::now();
+        let mut fixture = many_namespace_fixture("cost", database, namespaces, 42, 43);
+        report("export_and_connect", started);
+        let names: Vec<_> = (0..namespaces)
+            .map(|index| wal_export_name(FILES_PER_SUBSYSTEM, database, 0, 1, index))
+            .collect();
+        let enables: Vec<PathBuf> = names
+            .iter()
+            .map(|name| {
+                PathBuf::from(NVMET)
+                    .join("subsystems")
+                    .join(&name.nqn)
+                    .join(format!("namespaces/{}/enable", name.nsid))
+            })
+            .collect();
+        let toggle = |paths: &[PathBuf]| {
+            for enable in paths {
+                fs::write(enable, "0").expect("disable a namespace");
+                fs::write(enable, "1").expect("enable a namespace");
+            }
+        };
+        let toggle_in_parallel = || {
+            std::thread::scope(|scope| {
+                for chunk in enables.chunks(enables.len().div_ceil(8)) {
+                    scope.spawn(|| toggle(chunk));
+                }
+            });
+        };
+
+        let started = Instant::now();
+        for name in &names {
+            fixture
+                .controller()
+                .set_read_only_member(
+                    name.nsid,
+                    name.uuid,
+                    Instant::now() + Duration::from_secs(20),
+                )
+                .expect("write-protect a namespace");
+        }
+        report("set_features_protect", started);
+        let started = Instant::now();
+        toggle(&enables);
+        report("disable_enable_host_attached", started);
+        let started = Instant::now();
+        toggle_in_parallel();
+        report("disable_enable_host_attached_8_threads", started);
+
+        let started = Instant::now();
+        fixture
+            .controller()
+            .disconnect(Instant::now() + Duration::from_secs(120))
+            .expect("disconnect the controller");
+        report("disconnect", started);
+        fixture.controller = None;
+        let started = Instant::now();
+        toggle(&enables);
+        report("disable_enable_no_host", started);
+        let started = Instant::now();
+        toggle_in_parallel();
+        report("disable_enable_no_host_8_threads", started);
+
+        // What a commissioning connect costs: connect and wait for the scan.
+        let started = Instant::now();
+        let controller = fixture
+            .connections
+            .as_ref()
+            .expect("controller registry")
+            .connect_controller(
+                &fixture.target,
+                &fixture.host_nqn,
+                rand::random::<[u8; 16]>(),
+                None,
+                Instant::now() + Duration::from_secs(120),
+            )
+            .expect("connect again");
+        fixture.controller = Some(controller);
+        let expected = u32::try_from(namespaces).expect("namespace count fits in u32");
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while fixture
+            .controller()
+            .namespace_count_for_test()
+            .expect("count controller namespaces")
+            != expected
+        {
+            assert!(Instant::now() < deadline, "the scan did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        report("connect_and_scan", started);
+
+        // One sealed marker: a small file and its fsync, on the runner disk.
+        let markers = PathBuf::from(format!("/var/tmp/tidehunter-cost-{}", std::process::id()));
+        fs::create_dir_all(&markers).expect("create the marker directory");
+        let started = Instant::now();
+        for index in 0..namespaces {
+            let mut marker = File::create(markers.join(index.to_string())).expect("create marker");
+            marker.write_all(&[0x5a; 256]).expect("write marker");
+            marker.sync_all().expect("sync marker");
+        }
+        report("marker_write_and_fsync", started);
+        fs::remove_dir_all(&markers).expect("remove the marker directory");
+
+        fixture
+            .controller()
+            .disconnect(Instant::now() + Duration::from_secs(120))
+            .expect("disconnect the controller");
+        fixture.controller = None;
+        let started = Instant::now();
+        fixture.finish().expect("shut the target down");
+        report("revoke_all", started);
     }
 }
 

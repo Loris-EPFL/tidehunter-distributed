@@ -295,6 +295,12 @@ fn public_diagnostic_controls_wait_for_pending_control() {
     let cases = 1;
     for case in 0..cases {
         let fixture = Fixture::new();
+        // The benchmark controls take `&mut self` and exist in Linux
+        // `test-utils` builds only.
+        #[cfg_attr(
+            not(all(target_os = "linux", feature = "test-utils")),
+            allow(unused_mut)
+        )]
         let mut db = fixture.open();
         on_owner(0, || db.write_batch(vec![put(1)])).unwrap();
         // Park owner 0's worker: the control runs at dispatch, signals that it
@@ -313,7 +319,7 @@ fn public_diagnostic_controls_wait_for_pending_control() {
         let owner = thread::spawn(move || {
             let _ = started.send(());
             let outcome = match case {
-                0 => db.connection_profiles(true, true).map(|_| ()),
+                0 => db.storage_stats().map(|_| ()),
                 #[cfg(all(target_os = "linux", feature = "test-utils"))]
                 1 => db.read_evidence_for_benchmark(false).map(|_| ()),
                 #[cfg(all(target_os = "linux", feature = "test-utils"))]
@@ -330,14 +336,11 @@ fn public_diagnostic_controls_wait_for_pending_control() {
             "a later diagnostic control passed the parked control (case {case})"
         );
         gate.send(()).unwrap();
-        let (mut db, outcome) = result
+        let (db, outcome) = result
             .recv_timeout(PROGRESS_CAP)
             .expect("the diagnostic control completes once the parked control returns");
         owner.join().unwrap();
         outcome.unwrap();
-        if case == 0 {
-            db.connection_profiles(false, false).unwrap();
-        }
         db.shutdown().unwrap();
     }
 }

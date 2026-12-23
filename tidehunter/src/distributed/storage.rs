@@ -82,10 +82,12 @@ pub use relocation_scan::{RelocationBatch, RelocationPage, RelocationPut};
 mod file_seal;
 mod leased_member;
 mod lifecycle;
-pub(crate) use leased_member::{RecordReadPlan, member_address_of_reference};
+pub(crate) use leased_member::RecordReadPlan;
+#[cfg(test)]
+pub(crate) use leased_member::member_address_of_reference;
 use lifecycle::Lifecycle;
 mod write_profile;
-pub use write_profile::{PersistenceCapture, RecordReadProfile, StorageWriteProfile};
+pub use write_profile::{PersistenceCapture, StorageWriteProfile};
 use write_profile::{WriteStage, WriteTiming, duration_ns};
 
 /// Full static inventory for one database epoch, copied durably to every node.
@@ -143,21 +145,43 @@ impl PartitionConfig {
         self.inventory.validate()?;
         self.batch_limits.validate()?;
         self.group_limits.validate()?;
-        if !self.inventory.partitions.contains(&self.partition)
-            || self.group_limits.max_encoded_bytes
-                < GROUP_HEADER_LEN
-                    + CompleteGroup::encoded_member_len(self.batch_limits.max_encoded_bytes)?
-            || self.fragment_bytes < self.group_limits.max_encoded_bytes as u64 + 8
-            || self.fragment_bytes > u32::MAX as u64
-            || !self.fragment_bytes.is_multiple_of(8)
-            || self.wal_file_bytes == 0
-            || !self.wal_file_bytes.is_multiple_of(self.fragment_bytes)
-            || self.max_batches == 0
-            || self.max_batches > 1_000_000
+        // Each refusal names the setting to change: a too small fragment or
+        // group limit must not surface at the first large write.
+        let refuse = |reason| Err(StorageError::Invalid(reason));
+        if !self.inventory.partitions.contains(&self.partition) {
+            return refuse("invalid partition capacity or WAL layout: partition not in inventory");
+        }
+        if self.group_limits.max_encoded_bytes
+            < GROUP_HEADER_LEN
+                + CompleteGroup::encoded_member_len(self.batch_limits.max_encoded_bytes)?
         {
-            return Err(StorageError::Invalid(
-                "invalid partition capacity or WAL layout",
-            ));
+            return refuse(
+                "invalid partition capacity or WAL layout: group_limits.max_encoded_bytes cannot \
+                 hold one batch of batch_limits.max_encoded_bytes",
+            );
+        }
+        if self.fragment_bytes < self.group_limits.max_encoded_bytes as u64 + 8 {
+            return refuse(
+                "invalid partition capacity or WAL layout: fragment_bytes is below \
+                 group_limits.max_encoded_bytes plus the frame header",
+            );
+        }
+        if self.fragment_bytes > u32::MAX as u64 || !self.fragment_bytes.is_multiple_of(8) {
+            return refuse(
+                "invalid partition capacity or WAL layout: fragment_bytes must be a multiple of \
+                 8 below 4 GiB",
+            );
+        }
+        if self.wal_file_bytes == 0 || !self.wal_file_bytes.is_multiple_of(self.fragment_bytes) {
+            return refuse(
+                "invalid partition capacity or WAL layout: wal_file_bytes must be a non-zero \
+                 multiple of fragment_bytes",
+            );
+        }
+        if self.max_batches == 0 || self.max_batches > 1_000_000 {
+            return refuse(
+                "invalid partition capacity or WAL layout: max_batches outside 1..=1000000",
+            );
         }
         // Refuse a limit no frame can satisfy before filesystem effects.
         ReferenceDirectory::check_fresh_total_capacity(
@@ -1572,12 +1596,6 @@ impl PartitionLog {
                 cap,
             },
         ))
-    }
-
-    /// [`Self::check_file_cap`] of the file the next live grant would start in.
-    pub(crate) fn check_next_grant_file_cap(&self) -> Result<(), StorageError> {
-        let file = self.next_live_grant_file_index()?;
-        self.check_file_cap(&self.state.lock(), file)
     }
 
     /// Validate without changing the allocator; both grant paths use this check.
@@ -3761,6 +3779,7 @@ impl PartitionLog {
         self.plan_reference_read(reference, &member)
     }
 
+    #[cfg(test)]
     fn plan_reference_read(
         self: &Arc<Self>,
         reference: &ValueRecordReference,
@@ -3849,7 +3868,8 @@ impl PartitionLog {
     /// deletes them. The descriptor is validated before it is reduced to the
     /// member address [`Self::resolve_live_member`] serves, so a forged or
     /// foreign reference fails here exactly as before.
-    pub fn resolve_live_record(
+    #[cfg(test)]
+    pub(crate) fn resolve_live_record(
         self: &Arc<Self>,
         reference: &ValueRecordReference,
     ) -> Result<super::nvmeof::live_storage::LiveRecordLease, StorageError> {
@@ -3934,43 +3954,6 @@ impl PartitionLog {
             .ok_or(StorageError::Sealed)?
             .position()
             .div_ceil(self.config().wal_file_bytes))
-    }
-
-    /// File index the next live grant would start in: the open extent's end
-    /// when one is open, otherwise the writer position.
-    pub fn next_live_grant_file_index(&self) -> Result<u64, StorageError> {
-        let state = self.state.lock();
-        if !state.live {
-            return Err(StorageError::Invalid("not a live WAL stream"));
-        }
-        let start = if let Some(open) = state.open_live_extent.as_ref() {
-            open.extent.end
-        } else {
-            state
-                .writer
-                .as_ref()
-                .ok_or(StorageError::Sealed)?
-                .position()
-        };
-        Ok(start / self.config().wal_file_bytes)
-    }
-
-    /// Test hook: create files `1..=through` through the mapper.
-    #[cfg(test)]
-    pub(crate) fn prepare_files_for_test(&self, through: u64) {
-        let preparer = {
-            let state = self.state.lock();
-            state
-                .writer
-                .as_ref()
-                .expect("live writer")
-                .external_file_preparer()
-        };
-        for file in 1..=through {
-            preparer
-                .ensure(crate::wal::position::WalFileId::from_u64(file))
-                .unwrap_or_else(|error| panic!("prepare file {file}: {error}"));
-        }
     }
 
     /// Test hook: place the allocator at `position` and set the durable
@@ -4205,32 +4188,6 @@ impl PartitionLog {
             )
             .map_err(StorageError::Wal)?;
         bytes.ok_or(StorageError::Invalid("authoritative record disappeared"))
-    }
-
-    pub fn read_record_profiled(
-        &self,
-        reference: &ValueRecordReference,
-    ) -> Result<(Mutation, RecordReadProfile), StorageError> {
-        use std::time::Instant;
-        let started = Instant::now();
-        self.load_durable_record_authority(reference)?;
-        let _admission = self.read_admission()?;
-        let membership_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let started = Instant::now();
-        let bytes = self.read_member_range(reference, WalMemberReadPolicy::Mapped)?;
-        let wal_range_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let started = Instant::now();
-        let shape = self.shape.load();
-        let mutation = CompleteBatch::decode_record(shape.as_ref(), reference, bytes)?;
-        let verification_decode_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        Ok((
-            mutation,
-            RecordReadProfile {
-                membership_ns,
-                wal_range_ns,
-                verification_decode_ns,
-            },
-        ))
     }
 
     /// The newest batch of an operation id that is still in the window.

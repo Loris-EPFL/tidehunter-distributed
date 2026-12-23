@@ -715,6 +715,68 @@ class MailboxTests(unittest.TestCase):
             with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'active RDMA'):
                 runtime.admit_fabrics(config, 0, {}, '/tmp')
 
+    def test_the_coordinator_is_admitted_only_without_foreign_controllers(self):
+        config = {'spec': {'backends': ['tidehunter_nvme_rdma']},
+                  'platform': {'runtime': {'fleet': fleet()}}}
+        addresses = json.dumps([{'ifname': 'eth1', 'addr_info': [{'local': '10.1.0.1'}]}])
+        with tempfile.TemporaryDirectory() as temp:
+            controllers = Path(temp)
+            for name, nqn in (('nvme0', 'nqn.2019-10.com.google:local-ssd'),
+                              ('nvme1', 'nqn.2026-01.local.tidehunter:db-07-p00000000-e01')):
+                (controllers / name).mkdir()
+                (controllers / name / 'subsysnqn').write_text(nqn + '\n')
+
+            def admit():
+                with patch('shutil.which', return_value='/usr/bin/nvme'), \
+                     patch.object(Path, 'is_dir', return_value=True), \
+                     patch.object(Path, 'is_char_device', return_value=True), \
+                     patch('subprocess.run',
+                           return_value=SimpleNamespace(returncode=0, stdout='configfs')), \
+                     patch('subprocess.check_output',
+                           side_effect=['link rdma0/1 state ACTIVE netdev eth1', addresses]), \
+                     patch.object(runtime, 'NVME_CONTROLLERS', controllers), \
+                     patch.object(runtime, 'nvme_multipath', return_value='Y'), \
+                     patch.object(runtime, 'block_autoconnect', return_value={'stafd': 'absent'}):
+                    return runtime.admit_fabrics(config, -1, {}, '/tmp')
+
+            with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'nvme1 nqn.2026-01'):
+                admit()
+            (controllers / 'nvme1' / 'subsysnqn').unlink()
+            # Native multipath is recorded, never refused.
+            proof = admit()
+        self.assertEqual((proof['nvme_core_multipath'], proof['autoconnect']),
+                         ('Y', {'stafd': 'absent'}))
+
+    def test_automatic_connectors_are_masked_and_proved(self):
+        units = {'nvmf-autoconnect.service': ('loaded', 'inactive'),
+                 'stafd.service': ('loaded', 'active')}
+        stubborn = set()
+
+        def run(argv, **options):
+            unit = argv[2] if argv[1] == 'show' else argv[-1]
+            if argv[:2] == ['systemctl', 'mask'] and unit not in stubborn:
+                units[unit] = ('masked', 'inactive')
+            load, active = units.get(unit, ('not-found', 'inactive'))
+            return SimpleNamespace(returncode=0,
+                                   stdout=f'LoadState={load}\nActiveState={active}\n')
+
+        with tempfile.TemporaryDirectory() as temp:
+            etc, lib = Path(temp) / 'etc', Path(temp) / 'lib'
+            lib.mkdir()
+            (lib / '70-nvmf-autoconnect.rules').write_text('ACTION=="change"\n')
+            with patch.object(runtime, 'UDEV_RULE_DIRS', (etc, lib)), \
+                 patch('subprocess.run', run):
+                self.assertEqual(runtime.block_autoconnect(), {
+                    'nvmf-autoconnect.service': 'masked',
+                    'nvmefc-boot-connections.service': 'absent',
+                    'stafd.service': 'masked', 'stacd.service': 'absent',
+                    '70-nvmf-autoconnect.rules': 'masked'})
+                self.assertEqual(os.readlink(etc / '70-nvmf-autoconnect.rules'), os.devnull)
+                units['stafd.service'] = ('loaded', 'active')
+                stubborn.add('stafd.service')
+                with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'stafd.service still runs'):
+                    runtime.block_autoconnect()
+
     def test_live_rdma_also_loads_tcp_for_private_commissioning(self):
         config = {'spec': {'mode': 'standard-with-live-nvmeof',
                            'backends': ['tidehunter_nvme_rdma']},

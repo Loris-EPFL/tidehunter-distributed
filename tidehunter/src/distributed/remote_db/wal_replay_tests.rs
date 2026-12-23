@@ -317,34 +317,28 @@ fn wal_replay_reopen_fails_when_owner_wal_content_ends_below_checkpoint_position
 }
 
 #[test]
-fn wal_replay_pending_budget_requires_one_whole_group_per_owner() {
-    let fixture = Fixture::new();
-    let mut config = fixture.config.clone();
-    config.max_pending_bytes =
-        config.storage.group_limits.max_encoded_bytes * config.endpoints.len() - 1;
-    assert!(
-        config
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("pending byte budget is below one replay group per owner")
-    );
-    config.max_pending_bytes = 64 * 1024 * 1024;
-    config.storage.group_limits.max_encoded_bytes = 4 * 1024 * 1024;
-    // KV preparation: five groups of at most 4 MiB fit in 64 MiB.
-    assert_eq!(
-        config.endpoints.len() * config.storage.group_limits.max_encoded_bytes,
-        20 * 1024 * 1024
-    );
-    assert!(config.recovery_page_limit().is_ok());
-    // Sui deployment uses five 12 MiB groups and a 128 MiB pending budget.
-    config.max_pending_bytes = 128 * 1024 * 1024;
-    config.storage.group_limits.max_encoded_bytes = 12 * 1024 * 1024;
-    assert_eq!(
-        config.endpoints.len() * config.storage.group_limits.max_encoded_bytes,
-        60 * 1024 * 1024
-    );
-    assert!(config.recovery_page_limit().is_ok());
+fn wal_replay_reopens_with_a_pending_budget_below_one_group_per_owner() {
+    let mut fixture = Fixture::new();
+    let db = fixture.open();
+    for id in 0..16u32 {
+        db.write_batch(vec![checkpoint_put(id, id as u8)])
+            .expect("write");
+    }
+    db.shutdown().expect("shutdown");
+    drop(db);
+    fixture.config.max_pending_bytes =
+        fixture.config.storage.group_limits.max_encoded_bytes * fixture.config.endpoints.len() - 1;
+    let mut reopened = fixture.open();
+    for id in 0..16u32 {
+        assert_eq!(
+            reopened
+                .get(KeySpace(0), &id.to_be_bytes())
+                .expect("read")
+                .as_deref(),
+            Some([id as u8; 32].as_slice())
+        );
+    }
+    reopened.shutdown().expect("shutdown");
 }
 
 #[test]

@@ -310,11 +310,6 @@ counter_fields!(
     /// Inline read flight: submission to its terminal CQE harvest.
     read_io_inline_ns,
     read_io_inline_samples,
-    // Lane in-flight occupancy, sampled at every flight submission: requests
-    // and member operations in flight right after the submission.
-    lane_inflight_samples,
-    lane_inflight_request_sum,
-    lane_inflight_op_sum,
     // CQE observed to result delivered to the caller (validation included).
     delivery_ns,
     delivery_samples,
@@ -325,7 +320,6 @@ counter_fields!(
     controller_disconnect_ns,
     controller_disconnect_samples,
     // Lane file-grant cache.
-    grant_hits,
     grant_misses,
     grant_evictions,
     // Member bytes delivered as slices of the I/O block instead of a copy.
@@ -448,9 +442,7 @@ counter_fields!(
     parallel_tracker_lag_samples;
     max:
     // Peak over each producer's lifetime; aggregation keeps the largest peak.
-    max_leased_in_flight,
-    lane_inflight_request_max,
-    lane_inflight_op_max;
+    max_leased_in_flight;
     hist:
     // Shape of released leased frames, one increment per frame (no allocation,
     // fixed buckets). Bucket boundaries are documented on the mapping
@@ -471,7 +463,7 @@ counter_fields!(
 pub struct LiveNvmeStats {
     #[serde(flatten)]
     pub counts: LiveNvmeCounts,
-    /// Always-on lock evidence of the whole process (see `lock_metrics`): the
+    /// Lock evidence of the whole process (see `lock_metrics`): the
     /// same five numbers per lock class as the publisher split, flattened so a
     /// boundary snapshot, a measurement delta and a scrape read one shape.
     #[serde(flatten)]
@@ -723,15 +715,12 @@ impl LiveNvmeCounters {
             .fetch_add(1, Ordering::Relaxed);
     }
     /// The worker inbox spin found a READY owner-queue entry: it drained
-    /// without parking. The opt-in inbox spin path lands with the cell that
-    /// uses it; the exported counter stays zero otherwise.
-    #[allow(dead_code)] // The counter is exported now, the spin path lands next.
+    /// without parking.
     pub(crate) fn record_leased_inbox_spin_hit(&self) {
         // Relaxed: independent wait evidence, not inbox-state publication.
         self.leased_inbox_spin_hits.fetch_add(1, Ordering::Relaxed);
     }
     /// The worker inbox spin budget expired with nothing ready: it parked.
-    #[allow(dead_code)] // The counter is exported now, the spin path lands next.
     pub(crate) fn record_leased_inbox_spin_skip(&self) {
         // Relaxed: independent wait evidence, not inbox-state publication.
         self.leased_inbox_spin_skips.fetch_add(1, Ordering::Relaxed);
@@ -875,22 +864,6 @@ impl LiveNvmeCounters {
     pub fn record_error(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
-    /// One flight submission: requests and member operations in flight right
-    /// after it. Sum and sample count give the mean; the peaks are gauges.
-    pub fn record_lane_inflight(&self, requests: u64, operations: u64) {
-        self.lane_inflight_samples.fetch_add(1, Ordering::Relaxed);
-        self.lane_inflight_request_sum
-            .fetch_add(requests, Ordering::Relaxed);
-        self.lane_inflight_op_sum
-            .fetch_add(operations, Ordering::Relaxed);
-        self.lane_inflight_request_max
-            .fetch_max(requests, Ordering::Relaxed);
-        self.lane_inflight_op_max
-            .fetch_max(operations, Ordering::Relaxed);
-    }
-    pub fn record_grant_hit(&self) {
-        self.grant_hits.fetch_add(1, Ordering::Relaxed);
-    }
     pub fn record_grant_miss(&self) {
         self.grant_misses.fetch_add(1, Ordering::Relaxed);
     }
@@ -1007,16 +980,12 @@ impl LiveNvmeCounters {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The caller ack spin found the slot outcome installed: no park. The
-    /// opt-in ack spin path lands with the cell that uses it; the exported
-    /// counter stays zero otherwise.
-    #[allow(dead_code)] // The counter is exported now, the spin path lands next.
+    /// The caller ack spin found the slot outcome installed: no park.
     pub(crate) fn record_leased_ack_spin_hit(&self) {
         // Relaxed: independent wait evidence, not slot-state publication.
         self.leased_ack_spin_hits.fetch_add(1, Ordering::Relaxed);
     }
     /// The caller ack spin budget expired: it parked on the slot.
-    #[allow(dead_code)] // The counter is exported now, the spin path lands next.
     pub(crate) fn record_leased_ack_spin_skip(&self) {
         // Relaxed: independent wait evidence, not slot-state publication.
         self.leased_ack_spin_skips.fetch_add(1, Ordering::Relaxed);
