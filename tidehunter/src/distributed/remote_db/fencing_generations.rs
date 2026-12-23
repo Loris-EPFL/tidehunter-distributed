@@ -439,6 +439,30 @@ pub(super) fn generation_unused(
         })
 }
 
+/// Trims from each owner the generations [`owner_history`] found unused. Only
+/// after the whole open is validated: an open that fails must not change an
+/// owner, because another authority may name them. A failed trim leaves the
+/// generation for the next open.
+pub(super) fn trim_unused(core: &WriteCore, unused: &[Vec<u64>]) {
+    let authority = core.epoch;
+    for (node, generations) in unused.iter().enumerate() {
+        for &generation in generations {
+            let trimmed = core
+                .start_owner_control(node, move |client| {
+                    client.trim_generation(authority, generation)
+                })
+                .and_then(super::receive);
+            if let Err(error) = trimmed {
+                eprintln!(
+                    "owner {} keeps unused generation {generation}: {error}",
+                    core.config.endpoints[node].partition
+                );
+                break;
+            }
+        }
+    }
+}
+
 /// Every owner must accept the candidate; `Blocked` defers it. An unreachable
 /// RF1 owner is an error, never absence.
 fn owners_ready(core: &WriteCore, generation: u64) -> Result<bool, LocalDbError> {

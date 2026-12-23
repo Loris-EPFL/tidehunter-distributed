@@ -421,8 +421,7 @@ fn coordinator_crash_cuts_before_and_during_reservation_and_fencing() {
 
     // Two consecutive partial fences: the second drops the first reservation,
     // so no durable manifest holds two of them and no owner receives the same
-    // generation twice. It also trims the first from the owner it fenced, so
-    // failed opens do not pile up there.
+    // generation twice. A failed open trims nothing on an owner.
     let harness = Harness::seeded();
     harness.fail_after_one_fence();
     assert_eq!(harness.high_waters(), vec![3, 2]);
@@ -431,7 +430,10 @@ fn coordinator_crash_cuts_before_and_during_reservation_and_fencing() {
     assert_eq!(reserved(&manifest), vec![4]);
     assert_eq!(ids(&manifest), vec![1, 2, 4]);
     assert_eq!(harness.high_waters(), vec![4, 2]);
-    assert_eq!(harness.owner_generations(), vec![vec![1, 2, 4], vec![1, 2]]);
+    assert_eq!(
+        harness.owner_generations(),
+        vec![vec![1, 2, 3, 4], vec![1, 2]]
+    );
     assert_recovered(&harness);
 
     // After the open-time cut record, before Served(g).
@@ -601,6 +603,67 @@ fn aborted_generation_with_accepted_data_fails_closed() {
             .contains("unknown generation 1 holds accepted WAL data"),
         "{error}"
     );
+}
+
+/// Two authority directories of one database that both pass the status check.
+/// The one that lacks the other's served generation fails on the owner that
+/// holds its data and must leave the owner that holds none unchanged.
+#[test]
+fn a_failed_open_of_a_diverged_authority_trims_nothing() {
+    let harness = Harness::new();
+    // Data on both owners and no checkpoint keep generation 1 retained.
+    let db = harness.open().unwrap();
+    harness.put(&db, 0, 5);
+    harness.put(&db, 1, 5);
+    fail_stop_without_checkpoint(db);
+    let diverged = harness.fixture.temp.path().join("diverged");
+    copy_tree(&harness.root, &diverged);
+    let open_diverged = |interruption| {
+        RemoteDatabase::open_inner_local_fixture(
+            &diverged,
+            &harness.fixture.shape,
+            harness.fixture.config.clone(),
+            interruption,
+        )
+    };
+    // The copy's counter reaches generation 2, which the authority then
+    // serves with data on one owner only.
+    assert!(open_diverged(Some(OpenInterruption::AfterReservation)).is_err());
+    let db = harness.open().unwrap();
+    assert_eq!(db.epoch(), 2);
+    harness.put(&db, 1, 7);
+    fail_stop_without_checkpoint(db);
+    // One reservation no owner saw keeps the authority's counter ahead of the
+    // generation the copy fences next.
+    assert!(
+        harness
+            .open_with(OpenInterruption::AfterReservation)
+            .is_err()
+    );
+    let error = open_diverged(None).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("unknown generation 2 holds accepted WAL data"),
+        "{error}"
+    );
+    let mut db = harness.open().unwrap();
+    assert_eq!(value(&mut db, 1), Some(vec![7; 32]));
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir_all(to).unwrap();
+    // The connection registry must stay private.
+    fs::set_permissions(to, fs::metadata(from).unwrap().permissions()).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).unwrap();
+        }
+    }
 }
 
 #[test]

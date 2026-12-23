@@ -1884,7 +1884,8 @@ impl RemoteDatabase {
         )?;
         // One durable replacement drops a previous reservation, appends
         // Reserved(g) and advances the never-reused counter before ANY owner
-        // may activate g. The next open trims what a failed one left on owners.
+        // may activate g. The next successful open trims what a failed one
+        // left on owners.
         let epoch = fencing_generations::reserve(&mut manifest, config.storage.database)?;
         persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
         #[cfg(test)]
@@ -1943,16 +1944,6 @@ impl RemoteDatabase {
                 })?;
             let (history, unused) =
                 fencing_generations::owner_history(partition, &entries, &manifest, epoch)?;
-            // Trimmed on the owner just fenced, so failed opens do not pile up
-            // there: an open leaves at most its own generation behind.
-            for generation in unused {
-                client.trim_generation(epoch, generation).map_err(|error| {
-                    LocalDbError::with_kind(
-                        error.kind(),
-                        format!("trim unused generation {generation}: {error}"),
-                    )
-                })?;
-            }
             // The tail of each retained older stream is what its owner reports;
             // nothing is derived from replay (see `seed_positions`).
             let tails: Vec<OwnerTail> = entries
@@ -1980,14 +1971,16 @@ impl RemoteDatabase {
                 });
             }
             let report = status.fence_prepare.clone();
-            Ok((history, tails, (report, status)))
+            Ok((history, unused, tails, (report, status)))
         })?;
         let mut histories = Vec::with_capacity(fenced.len());
+        let mut unused_generations = Vec::with_capacity(fenced.len());
         let mut owner_tails = Vec::new();
         let mut fence_reports = Vec::with_capacity(fenced.len());
         let mut owner_statuses = Vec::with_capacity(fenced.len());
-        for (history, tails, (report, served_status)) in fenced {
+        for (history, unused, tails, (report, served_status)) in fenced {
             histories.push(history);
+            unused_generations.push(unused);
             owner_tails.extend(tails);
             fence_reports.push(report);
             owner_statuses.push(served_status);
@@ -2683,6 +2676,7 @@ impl RemoteDatabase {
             &owner_statuses,
         )?;
         database.core.table.start_flat_promotion()?;
+        fencing_generations::trim_unused(&database.core, &unused_generations);
         if let Some(guard) = &mut live_open_guard {
             guard.disarm();
         }

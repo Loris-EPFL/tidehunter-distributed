@@ -250,7 +250,10 @@ every enable and disable, so threads do not shorten those.
 ## 7. Lifecycle
 
 - A new fencing generation per open, never reused
-  (`remote_db/fencing_generations.rs`).
+  (`remote_db/fencing_generations.rs`). A successful open trims the generations
+  that never served and hold no data. It cannot tell them from a generation
+  that a diverged copy of the authority served with no data on any owner: that
+  copy then stops opening.
 - A file is retired only below both the relocation start and the stored replay
   start of its stream (`storage/file_retirement.rs`).
 - Provision and drop of a database run over authenticated control with a
