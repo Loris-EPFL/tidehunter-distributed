@@ -37,30 +37,6 @@ impl Source {
         }
     }
 
-    /// Records around entries the encoder would never build, with true CRCs.
-    fn raw(sequence: u64, kind: Kind, entries: &[&[u8]]) -> Self {
-        let mut records = BytesMut::new();
-        let headers = entries
-            .iter()
-            .map(|entry| {
-                let header = RecordHeader {
-                    len: entry.len() as u32,
-                    crc: crc32fast::hash(entry),
-                };
-                records.put_u32(header.len);
-                records.put_u32(header.crc);
-                records.put_slice(entry);
-                header
-            })
-            .collect();
-        Self {
-            sequence,
-            kind,
-            records,
-            headers,
-        }
-    }
-
     fn borrowed(&self) -> BatchSource<'_> {
         BatchSource {
             sequence: self.sequence,
@@ -114,6 +90,22 @@ fn encoded(sources: &[Source], stream: &Stream, offset: u64) -> Vec<u8> {
     let len = encode(stream, offset, &batches, &mut out).expect("encode");
     assert_eq!(len, out.len(), "encoded length differs from encoded_len");
     out
+}
+
+/// A frame around an entry the encoder refuses to build, with true CRCs.
+fn raw_frame(kind: Kind, entry: &[u8]) -> Vec<u8> {
+    let records = BATCH_HEADER_LEN + RECORD_HEADER_LEN + entry.len();
+    let body = records.next_multiple_of(ALIGN);
+    let mut frame = vec![0; FRAME_HEADER_LEN + body];
+    frame[..4].copy_from_slice(&(body as u32).to_be_bytes());
+    let batch = &mut frame[FRAME_HEADER_LEN..];
+    batch[..8].copy_from_slice(&1u64.to_be_bytes());
+    batch[8..12].copy_from_slice(&((kind as u32) << COUNT_BITS | 1).to_be_bytes());
+    batch[12..16].copy_from_slice(&(entry.len() as u32).to_be_bytes());
+    batch[16..20].copy_from_slice(&crc32fast::hash(entry).to_be_bytes());
+    batch[20..records].copy_from_slice(entry);
+    reforge(&mut frame, &stream(), OFFSET).expect("a frame that parses");
+    frame
 }
 
 /// The frame CRC that matches the headers of a changed frame, if it still
@@ -229,7 +221,10 @@ fn a_record_damaged_before_the_copy_rejects_the_frame() {
     for at in 0..records {
         let mut sources = sources();
         sources[0].records[at] ^= 0x01;
-        let bytes = encoded(&sources, &stream(), OFFSET);
+        let batches: Vec<_> = sources.iter().map(Source::borrowed).collect();
+        // `encode` asserts on such a frame in a debug build.
+        let mut bytes = vec![0; encoded_len(&batches)];
+        write_frame(&stream(), OFFSET, &batches, &mut bytes).expect("write");
         assert!(
             accept(&bytes, &stream(), OFFSET).is_err(),
             "accepted with record byte {at} damaged before encode"
@@ -283,7 +278,7 @@ fn entries_must_fit_their_batch_kind() {
         (Kind::DropCells, &[DROP_CELLS_TAG, 0, 1, 0, 0, 1, 0, 0, 9]),
     ];
     for (kind, entry) in cases {
-        let bytes = encoded(&[Source::raw(1, kind, &[entry])], &stream(), OFFSET);
+        let bytes = raw_frame(kind, entry);
         assert_eq!(
             accept(&bytes, &stream(), OFFSET).map(|_| ()),
             Err(FrameError::Malformed),
@@ -291,20 +286,43 @@ fn entries_must_fit_their_batch_kind() {
         );
     }
     // Byte cell ids parse without a schema.
-    let cells = [DROP_CELLS_TAG, 0, 1, 0, 1, 9, 1, 0, 0];
-    let bytes = encoded(
-        &[Source::raw(1, Kind::DropCells, &[&cells])],
-        &stream(),
-        OFFSET,
-    );
+    let bytes = raw_frame(Kind::DropCells, &[DROP_CELLS_TAG, 0, 1, 0, 1, 9, 1, 0, 0]);
     accept(&bytes, &stream(), OFFSET).expect("two byte cells");
+}
+
+#[test]
+fn push_record_refuses_what_accept_refuses() {
+    let relocated_tag = WalEntry::Record(KeySpace(1), Bytes::new(), Bytes::new(), true);
+    for entry in [relocated_tag, WalEntry::BatchStart(1)] {
+        let mut records = BytesMut::new();
+        assert_eq!(
+            push_record(&mut records, &entry),
+            Err(FrameError::Malformed),
+            "{entry:?}"
+        );
+        assert!(records.is_empty(), "{entry:?} left {} bytes", records.len());
+    }
 }
 
 #[test]
 fn sequences_must_increase_within_and_across_frames() {
     let batch = |sequence| Source::new(sequence, Kind::Point, &[put(b"k", b"v")]);
     for second in [4, 5] {
-        let bytes = encoded(&[batch(5), batch(second)], &stream(), OFFSET);
+        let sources = [batch(5), batch(second)];
+        let batches: Vec<_> = sources.iter().map(Source::borrowed).collect();
+        let mut out = vec![0xaa; encoded_len(&batches)];
+        assert_eq!(
+            encode(&stream(), OFFSET, &batches, &mut out),
+            Err(FrameError::Malformed),
+            "sequence {second} after 5"
+        );
+        assert!(out.iter().all(|&byte| byte == 0xaa), "bytes were written");
+        // A frame that another writer built in that order is refused too.
+        let mut bytes = encoded(&[batch(5), batch(6)], &stream(), OFFSET);
+        let at = FRAME_HEADER_LEN
+            + (BATCH_HEADER_LEN + sources[0].records.len()).next_multiple_of(ALIGN);
+        bytes[at..at + 8].copy_from_slice(&second.to_be_bytes());
+        reforge(&mut bytes, &stream(), OFFSET).expect("a frame that parses");
         assert_eq!(
             accept(&bytes, &stream(), OFFSET).map(|_| ()),
             Err(FrameError::Malformed),

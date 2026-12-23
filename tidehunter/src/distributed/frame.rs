@@ -24,7 +24,7 @@ use crc32fast::Hasher;
 use std::fmt;
 
 const ALIGN: usize = 8;
-const FRAME_HEADER_LEN: usize = 8;
+pub(crate) const FRAME_HEADER_LEN: usize = 8;
 const BATCH_HEADER_LEN: usize = 12;
 const RECORD_HEADER_LEN: usize = 8;
 /// Tag and keyspace.
@@ -79,10 +79,20 @@ pub(crate) struct RecordHeader {
 /// Append the record of `entry` to `records` and return its header. This is
 /// the one place that hashes an entry on the write path: the frame CRC and the
 /// index reuse the returned value.
+///
+/// A frame carries puts, deletes and range drops. A relocation copy is a put
+/// (tag 1) in a [`Kind::Relocated`] batch; [`accept`] refuses every other
+/// entry, so this refuses it too.
 pub(crate) fn push_record(
     records: &mut BytesMut,
     entry: &WalEntry,
 ) -> Result<RecordHeader, FrameError> {
+    if !matches!(
+        entry,
+        WalEntry::Record(_, _, _, false) | WalEntry::Remove(..) | WalEntry::DropCells(..)
+    ) {
+        return Err(FrameError::Malformed);
+    }
     let start = records.len();
     let len = u32::try_from(entry.len()).map_err(|_| FrameError::TooLarge)?;
     records.put_u32(len);
@@ -115,11 +125,26 @@ pub(crate) fn encoded_len(batches: &[BatchSource<'_>]) -> usize {
 
 /// Write the frame of `batches` for `offset` of `stream` to the front of `out`
 /// and return its length. Every byte of that length is written, padding
-/// included: `out` may hold an older frame.
+/// included: `out` may hold an older frame. Nothing is written on an error.
 ///
-/// The caller keeps sequences strictly increasing in log order; [`accept`]
-/// rejects a frame that breaks the order.
+/// The caller keeps sequences strictly increasing across the frames of a log;
+/// [`accept`] with [`Frame::follows`] rejects a frame that breaks the order.
 pub(crate) fn encode(
+    stream: &Stream,
+    offset: u64,
+    batches: &[BatchSource<'_>],
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
+    let len = write_frame(stream, offset, batches, out)?;
+    debug_assert!(
+        accept(&out[..len], stream, offset).is_ok(),
+        "encode built a frame at {offset} that accept refuses"
+    );
+    Ok(len)
+}
+
+/// [`encode`] without the check of its own result.
+fn write_frame(
     stream: &Stream,
     offset: u64,
     batches: &[BatchSource<'_>],
@@ -127,6 +152,18 @@ pub(crate) fn encode(
 ) -> Result<usize, FrameError> {
     if batches.is_empty() || !offset.is_multiple_of(ALIGN as u64) {
         return Err(FrameError::Malformed);
+    }
+    let mut previous = None;
+    for batch in batches {
+        let count = batch.headers.len();
+        if count == 0
+            || count > COUNT_MASK as usize
+            || (batch.kind == Kind::DropCells && count != 1)
+            || previous.is_some_and(|previous| batch.sequence <= previous)
+        {
+            return Err(FrameError::Malformed);
+        }
+        previous = Some(batch.sequence);
     }
     let len = encoded_len(batches);
     let body = len - FRAME_HEADER_LEN;
@@ -138,10 +175,6 @@ pub(crate) fn encode(
     let mut crc = FrameCrc::new(stream, offset, body);
     let mut at = FRAME_HEADER_LEN;
     for batch in batches {
-        let count = u32::try_from(batch.headers.len()).map_err(|_| FrameError::TooLarge)?;
-        if count == 0 || count > COUNT_MASK || (batch.kind == Kind::DropCells && count != 1) {
-            return Err(FrameError::Malformed);
-        }
         debug_assert_eq!(
             batch.records.len(),
             batch
@@ -154,7 +187,9 @@ pub(crate) fn encode(
         );
         let mut header = [0; BATCH_HEADER_LEN];
         header[..8].copy_from_slice(&batch.sequence.to_be_bytes());
-        header[8..].copy_from_slice(&((batch.kind as u32) << COUNT_BITS | count).to_be_bytes());
+        // At most `COUNT_MASK`, checked above.
+        let word = (batch.kind as u32) << COUNT_BITS | batch.headers.len() as u32;
+        header[8..].copy_from_slice(&word.to_be_bytes());
         crc.update(&header);
         for record in batch.headers {
             crc.update(&record.len.to_be_bytes());
@@ -166,7 +201,7 @@ pub(crate) fn encode(
         at += batch.records.len();
         let end = at.next_multiple_of(ALIGN);
         out[at..end].fill(0);
-        crc.update(&out[at..end]);
+        crc.update(&[0; ALIGN][..end - at]);
         at = end;
     }
     out[..4].copy_from_slice(&body.to_be_bytes());
@@ -248,6 +283,23 @@ pub(crate) struct Record<'a> {
     pub entry: &'a [u8],
 }
 
+/// Bytes of the frame that starts with `header`, header included, if a frame
+/// can have that length. A reader asks this before it has the frame, bounds
+/// the answer by the end of its extent, and only then allocates: a torn header
+/// can claim up to [`MAX_FRAME_BYTES`].
+pub(crate) fn declared_len(header: &[u8; FRAME_HEADER_LEN]) -> Result<usize, FrameError> {
+    let [l0, l1, l2, l3, ..] = *header;
+    let body = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
+    // A zero page declares length 0.
+    if body == 0 || !body.is_multiple_of(ALIGN) {
+        return Err(FrameError::Malformed);
+    }
+    if body > MAX_BODY_BYTES {
+        return Err(FrameError::TooLarge);
+    }
+    Ok(FRAME_HEADER_LEN + body)
+}
+
 /// Accept the frame that starts at `bytes[0]`, offset `offset` of `stream`.
 /// `bytes` may continue past the frame, up to the end of its extent.
 ///
@@ -267,18 +319,12 @@ pub(crate) fn accept<'a>(
     let (header, rest) = bytes
         .split_first_chunk::<FRAME_HEADER_LEN>()
         .ok_or(FrameError::Truncated)?;
-    let [l0, l1, l2, l3, c0, c1, c2, c3] = *header;
-    let len = u32::from_be_bytes([l0, l1, l2, l3]);
+    let [.., c0, c1, c2, c3] = *header;
     let stored = u32::from_be_bytes([c0, c1, c2, c3]);
-    // A zero page declares length 0.
-    if len == 0 || !len.is_multiple_of(ALIGN as u32) {
-        return Err(FrameError::Malformed);
-    }
-    if len as usize > MAX_BODY_BYTES {
-        return Err(FrameError::TooLarge);
-    }
-    let body = rest.get(..len as usize).ok_or(FrameError::Truncated)?;
-    let mut crc = FrameCrc::new(stream, offset, len);
+    let body_len = declared_len(header)? - FRAME_HEADER_LEN;
+    let body = rest.get(..body_len).ok_or(FrameError::Truncated)?;
+    // At most `MAX_BODY_BYTES`, so it fits.
+    let mut crc = FrameCrc::new(stream, offset, body_len as u32);
     let mut at = 0;
     let mut first_sequence = None;
     let mut last_sequence = None;
