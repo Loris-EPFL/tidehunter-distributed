@@ -18,10 +18,7 @@ pub(in crate::distributed::remote_db) fn on_candidates<T>(
 }
 
 /// Runs `write` with every batch it plans on this thread on `owner`.
-pub(in crate::distributed::remote_db) fn on_owner<T>(
-    owner: u32,
-    write: impl FnOnce() -> T,
-) -> T {
+pub(in crate::distributed::remote_db) fn on_owner<T>(owner: u32, write: impl FnOnce() -> T) -> T {
     on_owners(&[owner], write)
 }
 
