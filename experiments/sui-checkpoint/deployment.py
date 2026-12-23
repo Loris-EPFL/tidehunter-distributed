@@ -332,7 +332,7 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
             owners=owners, cache_bytes=coordinator_cache,
             max_pending_reads=256, pending_read_bytes=64*MIB)
         database = dict(storage=storage, endpoints=endpoints, tls=client_tls,
-            timeout=dict(secs=30, nanos=0), max_admitted_batches=storage['max_batches_per_partition'],
+            timeout=dict(secs=30, nanos=0),
             max_pending_batches=128, max_pending_bytes=256*MIB,
             write_profile_limit=write_profile_limit,
             read_cache_bytes=coordinator_cache,

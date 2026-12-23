@@ -90,7 +90,6 @@ pub(super) fn coordinator_config(
         tls,
         timeout: PROGRESS_CAP,
         admission_timeout: None,
-        max_admitted_batches: max_batches,
         max_pending_batches: 64,
         fixed_window: false,
         max_pending_bytes: 1024 * 1024,

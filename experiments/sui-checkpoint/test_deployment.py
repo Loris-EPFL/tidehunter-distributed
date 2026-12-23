@@ -19,7 +19,7 @@ import yaml
 import deployment
 
 CONFIG_FIELDS = {'root', 'databases'}
-DATABASE_FIELDS = {'storage', 'endpoints', 'tls', 'timeout', 'max_admitted_batches',
+DATABASE_FIELDS = {'storage', 'endpoints', 'tls', 'timeout',
                    'max_pending_batches', 'max_pending_bytes',
                    'write_profile_limit', 'read_cache_bytes', 'read_memory_allowance_bytes',
                    'max_pending_reads', 'max_pending_read_bytes', 'live_nvme'}
