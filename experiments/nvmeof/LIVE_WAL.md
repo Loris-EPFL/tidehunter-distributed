@@ -6,47 +6,44 @@ nvmet target. It is distinct from the sealed-image experiment in
 test proves a kernel or RDMA path.
 
 The [distributed architecture](../../docs/distributed/ARCHITECTURE.md)
-describes the write path (section 2), durability (section 3), reads (section 4)
-and recovery (section 5). This page holds the target rules, the source map and
-the reading of the timing counters. Paths below are under
-`tidehunter/src/distributed/` unless they start with another directory.
+describes writes (section 2), durability (3), reads (4), recovery (5) and fence
+(6). This page holds the target rules, the source map and the timing counters.
+Paths below are under `tidehunter/src/distributed/` unless they start with
+another directory.
 
 ## Leased writes
 
 The coordinator leases an extent of an owner WAL file, writes complete frames
-into it, and confirms each frame when its write completes. It reports the
-contiguous written prefix to the owner (`AdoptLiveExtent`); the owner records
-those frames and its syncer makes them durable. With `lease_ahead` (default
-on) the coordinator leases the next extent before the current one is full
-(`PreleaseLiveExtent`).
+into it and confirms each frame when its write completes. It reports the
+written prefix to the owner (`AdoptLiveExtent`); the owner checks the frames,
+publishes them to its frontier and syncs them. The reply carries a running
+CRC-32 over the batches, which the coordinator compares with its own. The next
+extent is leased before the current one is full (`PreleaseLiveExtent`).
 
-`polled_writes` (default off) makes the writer ring use IOPOLL. It needs
-`queue_geometry.poll_queues >= 1` (`tcp/live_client.rs:350`).
+`polled_writes` (default off) uses IOPOLL for the writes. It needs
+`queue_geometry.poll_queues >= 1` (`tcp/live_client.rs`).
 
 ## Target rules
 
 - A namespace is a WAL file exported with `buffered_io=1`
-  (`nvmeof/live_target.rs:877`). A completed write is in the owner host's page
+  (`nvmeof/live_target.rs`). A completed write is in the owner host's page
   cache. The initiator opens the block device with `O_DIRECT`
-  (`nvmeof/live_namespace.rs:287-291`), which does not bypass the page cache of
-  the target.
-- One subsystem holds up to 1024 files (`nvmeof/live_storage.rs:27`).
-- There is no target journal. Recovery scans the configfs objects of the
-  owner's NQN scope, seals every enabled namespace, disables it and removes
-  every owned object before the target is commissioned again. An `flock` on the
-  scope stops two processes from scanning the same objects
-  (`nvmeof/live_target.rs:1-16`).
-- The data path assumes trusted, non-Byzantine initiators: an authorized
-  controller can change namespace write protection
-  (`nvmeof/live_target.rs:13-16`). NQN lists are not cryptographic
-  authentication.
+  (`nvmeof/live_namespace.rs`), which does not bypass the target's page cache.
+- One subsystem holds up to 1,024 files (`nvmeof/live_storage.rs`
+  `FILES_PER_SUBSYSTEM`).
+- There is no target journal. A restarted owner scans the configfs objects of
+  its NQN scope, seals and disables every enabled namespace and removes what it
+  owns. An `flock` stops two processes from scanning the same objects
+  (`nvmeof/live_target.rs`).
+- The data path trusts its initiators: an authorized controller can change
+  namespace write protection. NQN lists are not authentication.
 
 ## Source map
 
 | Source | Responsibility |
 |---|---|
 | `group.rs`, `group/packed.rs` | Complete-group encoding, decode and packed page writes. |
-| `storage.rs`, `storage/leased_member.rs` | Extent adoption, durable frontier, recovery, member resolution and retirement. |
+| `storage.rs`, `storage/` | Extent adoption, durable frontier, recovery, seals and retirement. |
 | `nvmeof/live_storage.rs` | Extent and pinned-location data types. |
 | `nvmeof/live_target.rs` | Owned configfs lifecycle, fencing and restart reconciliation. |
 | `nvmeof/live_namespace.rs`, `live_connect.rs`, `live_pool.rs`, `live_io.rs` | Verified block devices, controller ownership and bounded `io_uring` I/O. |
@@ -61,8 +58,8 @@ on) the coordinator leases the next extent before the current one is full
 
 The Prometheus names start with `tidehunter_nvmeof_live_`. Timing sums are in
 seconds and have explicit sample counters. A timing with zero samples is
-unavailable, not zero latency (`nvmeof/live_prometheus.rs:548`).
+unavailable, not zero latency (`nvmeof/live_prometheus.rs`).
 
 Submission-to-completion spans include initiator scheduling, kernel work,
 fabric, target execution and storage. They are not pure transport time. A
-`delivery` or in-flight mean needs both the sum and its sample count.
+`delivery` mean needs both the sum and its sample count.

@@ -493,7 +493,7 @@ same `durability` object.
 **Visibility and recovery.** There is one contract. A write is readable once its own batch is
 inserted. Recovery keeps the prefix of the version order up to the first missing batch, so it can
 drop a confirmed write above that batch. `backend.options.visibility` and
-`backend.options.recovery` are refused at config validation (`src/config.rs:553-562`).
+`backend.options.recovery` are refused at config validation (`src/config.rs`).
 
 Native `value_wal_group_barrier` removes the unshared per-put barrier from the concurrent
 durable comparison. A shared run must start after the caller enters the post-mutation

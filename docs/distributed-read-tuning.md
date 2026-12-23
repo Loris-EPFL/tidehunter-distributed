@@ -1,76 +1,72 @@
 # Distributed read tuning
 
-Every calling thread reads directly on a private `io_uring` ring. A read
-service keeps a bounded pool of rings. A call checks out one ring for one
-scalar read or one page of a multi-key read, and a thread gets the same ring
-again when it is free. There are no read lanes and no read worker threads.
-Paths below are under `tidehunter/src/distributed/`.
+Every calling thread reads on a private `io_uring` ring from a bounded pool.
+A call takes one ring for one read or one page of a multi-key read. There are
+no read threads. Paths are under `tidehunter/src/distributed/`.
 
-## 1. Knobs
+## 1. Settings
 
-| Knob | Default | Controls |
+| Setting | Default | Controls |
 | --- | --- | --- |
-| `max_pending_reads` | 256 | Number of private read rings in the pool, and the parked admission bound. |
-| `max_pending_read_bytes` | 64 MiB | Global byte credit for admitted member reads. |
-| `read_memory_allowance_bytes` | 512 MiB | Upper bound checked at open for rings, grant and pin metadata, value cache and pending read bytes. |
-| `read_grants_per_owner` | 32 | Cached subsystem grants per owner, shared by every reader. |
-| `read_cache_bytes` | 8 MiB | Coordinator cache of verified values. |
-| `live_nvme.queue_geometry.io_queues` | 4 | Current-generation controller I/O queues per owner. |
-| `live_nvme.queue_geometry.queue_size` | 128 | Current-generation controller queue size. |
-| `live_nvme.queue_geometry.poll_queues` | 0 | Current-generation IOPOLL queues. |
-| `live_nvme.archive_io_queues` | `io_queues` (base geometry) | Archive controller I/O queues. |
-| `live_nvme.archive_queue_size` | 128 | Archive controller queue size. |
-| `live_nvme.archive_read_io_cap` | none | Upper cap on the archive I/O queue count. |
+| `max_pending_reads` | 256 | Number of read rings |
+| `max_pending_read_bytes` | 64 MiB | Bytes of read blocks in flight |
+| `read_memory_allowance_bytes` | 512 MiB | Limit checked at open for rings, grants, pins, value cache and read bytes |
+| `read_grants_per_owner` | 32 | Cached file grants per owner; raised at open when the database needs more, taken from the value cache if the allowance is full |
+| `read_cache_bytes` | 8 MiB | Coordinator value cache |
+| `live_nvme.queue_geometry.io_queues` | 4 | I/O queues of the current controller, 1 to 16 |
+| `live_nvme.queue_geometry.queue_size` | 128 | Queue size, 2 to 128 |
+| `live_nvme.queue_geometry.poll_queues` | 0 | IOPOLL queues, up to 4 |
+| `live_nvme.archive_io_queues` | `io_queues` | I/O queues of the archive controller |
+| `live_nvme.archive_queue_size` | 128 | Archive queue size |
+| `live_nvme.archive_read_io_cap` | none | Cap on the archive I/O queues |
 
-Defaults: `remote_db.rs:674-724`, `nvmeof/mod.rs:67-75`,
-`tcp/live_client.rs:57,90-105`.
+Sources: `remote_db.rs`, `nvmeof/mod.rs`, `tcp/live_client.rs`.
 
-The open charges each ring of the pool as 32 KiB of kernel state plus 64 KiB
-for its block cache and 64 KiB for its return channel
-(`remote_db.rs:855-895`, `nvmeof/live_io.rs:31`). The 256 default rings are
-charged as 40 MiB. Active read bytes are charged against
-`max_pending_read_bytes`. An open whose total exceeds
-`read_memory_allowance_bytes` fails.
+The open charges each ring 32 KiB plus 2 x 64 KiB, 40 MiB for 256 rings. An
+open above the allowance fails.
 
-A queue is one NVMe-oF I/O queue pair. The open validates the values: I/O
-queues 1 to 16, queue size 2 to 128, poll queues 0 to 4
-(`nvmeof/mod.rs:77-85`). An explicit `archive_io_queues` overrides the base
-geometry. An unset `archive_queue_size` uses 128, not the base queue size.
+## 2. Admission
 
-## 2. Rules
+`remote_db/pending_read/admission.rs`, `tidehunter-sync-core/src/admission.rs`:
 
-- Size the ring pool from caller concurrency: `max_pending_reads` should cover
-  the threads that read at the same time. More rings than active callers only
-  add retained memory. Fewer rings make excess callers wait for one until
-  their deadline (`remote_db/pending_read/direct.rs:1151-1162`).
-- Leave the queue geometry at its default unless a measurement on your
-  hardware shows that queue slots are the limit.
+- Each ring holds up to 64 KiB of blocks without asking (less when the budget
+  is small). A call with more takes the rest from a byte gate before it takes a
+  ring. The gate holds what the rings do not.
+- The gate grants in arrival order. A read larger than the gate runs alone.
+  With two or more owners, an owner that already holds bytes takes more only up
+  to half the gate.
+- With two or more owners, each owner keeps `max_pending_reads / (4 x owners)`
+  rings of its own (at least one when there are two rings per owner); the rest
+  are shared. A page of several owners that finds no shared ring is split.
+- A call that reaches its deadline leaves its ring with a reaper until the
+  device completes, at most 30 s; then the process aborts.
 
-## 3. Find the limiting resource
+So one slow or dead owner can hold the shared rings, its own rings and large
+reads for that long, but not the other owners' own rings.
 
-- Network: compare `keys/s x value size` with the NIC line rate.
-- Client CPU: if utilisation is near 100 %, more rings do not help. Use fewer
-  callers or more vCPU.
-- Device: check owner NVMe IOPS and latency.
-- RDMA budget: see section 4. When the planned controllers do not fit, the
-  open reduces the archive I/O queue count and logs
-  `live archive budget gate reduced io_queues from <a> to <b> ...`
-  (`tcp/live_archive.rs:98-118`). If one queue still does not fit, the open
-  fails.
+## 3. Rules
 
-## 4. RDMA budget
+- `max_pending_reads` should cover the threads that read at once. More rings
+  only hold memory; fewer make callers wait until their deadline.
+- Keep the queue geometry unless a measurement shows queue slots are the limit.
 
-One controller with `q` I/O queues, `p` poll queues and queue size `s` costs
-`q + p + 1` QPs and `(q + p + 1) x s` MRs (`nvmeof/target_accounting.rs:81-95`).
-The open charges (`tcp/live_archive.rs:129-176`):
+## 4. Find the limit
 
-- for each owner: its current controllers plus one extra current controller,
-  its archive controllers (one per 1024 archived files), and its old attached
-  controllers;
-- once: one reconnect controller.
+- Network: keys/s x value size against the NIC rate.
+- Coordinator CPU near 100 %: use fewer callers or more CPUs.
+- Owner device: NVMe IOPS and latency.
+- RDMA budget, below.
 
-The recorded irdma limit is 16383 MRs and 2044 QPs, with one QP held back
-(`nvmeof/target_accounting.rs:30-35`).
+## 5. RDMA budget
 
-Example: one current and one archive controller, both 4 I/O queues x 128, no
-poll queues. Each controller costs 5 QPs and 640 MRs.
+A controller with `q` I/O queues, `p` poll queues and queue size `s` costs
+`q + p + 1` QPs and `(q + p + 1) x s` MRs. The open charges, for each owner,
+its current controllers plus one spare, one archive controller per 1,024
+archived files and the old controllers still attached; and one reconnect
+controller (`tcp/live_archive.rs`, `nvmeof/target_accounting.rs`). The irdma
+limit used is 16,383 MRs and 2,044 QPs. When the plan does not fit, the open
+lowers the archive I/O queues and logs `live archive budget gate reduced
+io_queues from <a> to <b>`; if one queue does not fit, the open fails.
+
+> Open: per-owner limit on writer controllers, `StorageFull` before a batch
+> gets a version (PR #623, pending).
