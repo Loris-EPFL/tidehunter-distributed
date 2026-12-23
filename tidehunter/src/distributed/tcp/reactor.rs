@@ -1615,8 +1615,8 @@ pub(super) fn serve_session(
                     replay_stages.accept(envelope.id);
                 }
                 // A lease renewal must not wait behind an exclusive control,
-                // and the resume's session probe must not wait for the control
-                // queue or its owner-wide flush barrier.
+                // and a session probe must not wait for the control queue or
+                // its owner-wide flush barrier.
                 if reply::answer_renewal(&mut pending, &envelope, &node.control_context)? {
                     continue;
                 }

@@ -313,6 +313,42 @@ fn spent_budget_skips_the_retry_and_keeps_the_first_cause() {
     );
 }
 
+/// A reconnect that gets no answer uses its share of the budget, not all of it:
+/// the retry reaches the owner on a new connection and heals the episode.
+#[test]
+fn an_unanswered_reconnect_leaves_the_retry_its_share_of_the_budget() {
+    let fixture = Fixture::new(64 * 1024);
+    let mut client = resumed_writer(&fixture);
+    // A budget of four seconds: the unanswered connect may take two.
+    client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .io_timeout_ms = 2_000;
+    let mut released = Vec::new();
+    submit(&mut client, &fixture, 0);
+    client
+        .drain_leased_flights(&mut released, None)
+        .expect("the frame completes");
+    let owner: std::net::SocketAddr = fixture.endpoint.parse().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    client.route.endpoint = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let (_unanswered, _) = listener.accept().unwrap();
+        let (client, _) = listener.accept().unwrap();
+        let server = std::net::TcpStream::connect(owner).unwrap();
+        let (mut from, mut to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+        std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+        let (mut from, mut to) = (server, client);
+        let _ = std::io::copy(&mut from, &mut to);
+    });
+    client.fail_connection_for_test();
+    client
+        .progress_session()
+        .expect("the retry heals the resume");
+    assert_eq!(counters(&fixture).resume_attempts, 2);
+}
+
 /// A first attempt that fails fast leaves the budget intact, so the episode
 /// retries once and heals. The first attempt loses its session at the
 /// declaration.

@@ -517,6 +517,7 @@ fn poller_stops_instead_of_reconnecting_to_a_route_that_cannot_wait() {
                     &tls,
                     client_config.clone(),
                     timeout,
+                    timeout,
                     expected.clone(),
                     &shape,
                     stop,

@@ -240,6 +240,7 @@ impl Lane {
             &self.tls,
             self.tls.client_config_with_identity().unwrap(),
             IO_TIMEOUT,
+            IO_TIMEOUT,
             self.config.partition.clone(),
             &shape,
             stop.clone(),

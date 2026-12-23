@@ -1055,7 +1055,8 @@ enum Request {
         holder: [u8; 16],
         duration_ms: u32,
     },
-    /// Tag 32. A storage-free session probe for a write resume. The reactor
+    /// Tag 32. A storage-free session probe, the handshake of the sessions a
+    /// write depends on. The reactor
     /// answers it inline from the latched inventory snapshot and the session
     /// limits, so the handshake reads no log, grants nothing and never waits
     /// for the control queue or the owner-wide flush barrier. It is accepted as
@@ -2193,7 +2194,7 @@ impl Client {
     }
     /// Connect with a `SessionProbe` as the session's first request.
     ///
-    /// Test handle on the resume's handshake: the probe is answered inline, so
+    /// Test handle on the probe handshake: the probe is answered inline, so
     /// this constructor succeeds while the owner's control queue or flusher is
     /// parked. Production code reaches the same path through
     /// `connect_shared::connect_probe`.
@@ -2220,23 +2221,30 @@ impl Client {
         )
     }
 
+    /// The session of a lease renewer or a durable-cut poller. `setup_within`
+    /// bounds the connect and the handshake apart from the session's request
+    /// policy `timeout`, so that one unanswered connect cannot use up the
+    /// caller's whole budget. The handshake is a `SessionProbe`: it never waits
+    /// for the owner's control queue.
+    #[allow(clippy::too_many_arguments, reason = "one session's route and bounds")]
     pub(crate) fn connect_progress_shared(
         endpoint: &str,
         tls: &TlsFiles,
         client_config: ClientTlsConfig,
         timeout: Duration,
+        setup_within: Duration,
         expected: PartitionConfig,
         shape: &KeyShape,
         stop: Arc<WakeFd>,
     ) -> Result<Self, TcpError> {
-        connect_shared::connect(
+        connect_shared::connect_probe(
             endpoint,
             tls,
             client_config,
             expected,
             shape,
             connect_shared::SessionSetup {
-                deadline: Instant::now() + timeout,
+                deadline: Instant::now() + setup_within.min(timeout),
                 timeout,
                 progress: Some(stop),
             },
@@ -2674,10 +2682,10 @@ impl Client {
             response => self.wrong_variant("Status", &response, "Status(Database)"),
         }
     }
-    /// The write resume's storage-free handshake: the same authenticated
-    /// decision state as `status`, answered inline by the reactor. Only a
-    /// resume's session rebuild uses it; every open path, read lane and
-    /// durable-cut poller keeps `status`.
+    /// The storage-free handshake: the same authenticated decision state as
+    /// `status`, answered inline by the reactor. A write resume, the lease
+    /// renewers and the durable-cut pollers use it; other sessions keep
+    /// `status`.
     pub(crate) fn session_probe(&mut self) -> Result<NodeStatus, TcpError> {
         match self.request(Request::SessionProbe {
             protocol: PROTOCOL,

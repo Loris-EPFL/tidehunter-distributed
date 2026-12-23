@@ -5,8 +5,8 @@
 //! Some(id) }` hands the session, with that first request, to the database's
 //! ordinary loop; `Status { database: None }` keeps it at host scope, where
 //! only Status, ProvisionDatabase and DropDatabase are served, one at a time.
-//! A `SessionProbe` is never host-scoped: the write resume always binds one
-//! database. The binding never changes afterwards.
+//! A `SessionProbe` is never host-scoped: every caller binds one database. The
+//! binding never changes afterwards.
 
 use super::super::host::actor::{ActorHandle, DropRequest, ProvisionRequest, Reply};
 use super::super::host::{DatabaseProvisionSpec, HostCore, HostStatus};

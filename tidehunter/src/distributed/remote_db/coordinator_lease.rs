@@ -33,6 +33,10 @@ const FAILED: u8 = 2;
 /// The holder's deadline ends this much before the grant it measured, so the
 /// owner's grant always expires later than the holder's right.
 const DEADLINE_MARGIN: Duration = Duration::from_millis(500);
+/// The shortest bound of one renewal exchange, so that a renewer that wakes at
+/// the end of the lease can still renew: the owner's grant outlasts the
+/// holder's right by [`DEADLINE_MARGIN`].
+const MIN_RENEW_EXCHANGE: Duration = Duration::from_millis(50);
 /// One test-only decision per renewal attempt: `true` sends the request,
 /// `false` drops it, so a test can stop one owner's renewals without a clock
 /// or a stopped owner.
@@ -156,6 +160,27 @@ impl LeaseValidity {
             .unwrap_or(self.base)
     }
 
+    /// What is left of the holder's right.
+    fn left(&self) -> Duration {
+        self.admitted_until()
+            .saturating_duration_since(Instant::now())
+    }
+
+    /// The bound of one renewal exchange: the cadence, cut to what is left of
+    /// the right.
+    fn exchange_budget(&self, cadence: Duration) -> Duration {
+        cadence.min(self.left()).max(MIN_RENEW_EXCHANGE)
+    }
+
+    /// The bound of one reconnect: half of what is left of the right, so that
+    /// another attempt still fits when this one gets no answer, and never past
+    /// its end. The cadence does not cap it: an owner that needs longer than
+    /// that to connect must still be reached.
+    fn connect_budget(&self) -> Duration {
+        let left = self.left();
+        (left / 2).max(MIN_RENEW_EXCHANGE).min(left)
+    }
+
     /// Install a grant measured from `sent`. The deadline ends
     /// [`DEADLINE_MARGIN`] before the owner's grant does.
     fn store_grant(&self, sent: Duration, granted_ms: u32) {
@@ -176,10 +201,10 @@ fn nanos(duration: Duration) -> u64 {
 }
 
 /// One owner's renewal session factory. The closure opens a dedicated plain
-/// session, interrupted by `stop` during its handshake.
+/// session within the given time, interrupted by `stop` during its handshake.
 pub(super) struct RenewTarget {
     pub partition: u32,
-    pub connect: Box<dyn Fn(Arc<WakeFd>) -> Result<Client, TcpError> + Send>,
+    pub connect: Box<dyn Fn(Arc<WakeFd>, Duration) -> Result<Client, TcpError> + Send>,
 }
 
 /// The renewal session targets of one database: one dedicated plain session
@@ -204,12 +229,13 @@ pub(super) fn targets(
             let shape = shape.clone();
             RenewTarget {
                 partition: endpoint.partition,
-                connect: Box::new(move |stop| {
+                connect: Box::new(move |stop, within| {
                     Client::connect_progress_shared(
                         &address,
                         &tls,
                         client_config.clone(),
                         timeout,
+                        within,
                         expected.clone(),
                         &shape,
                         stop,
@@ -275,6 +301,7 @@ impl CoordinatorLease {
     ) -> Result<Self, LocalDbError> {
         let base = Instant::now();
         let mut targets = targets;
+        let open_within = core.config.timeout;
         // Ask every owner at once. A failure returns the error of the first
         // failed owner in endpoint order, as a serial sweep would.
         let grants = super::endpoint_map(&mut targets, |_, target| {
@@ -286,7 +313,7 @@ impl CoordinatorLease {
                     ))
                 },
             )?);
-            let mut client = (target.connect)(wake.clone()).map_err(|error| {
+            let mut client = (target.connect)(wake.clone(), open_within).map_err(|error| {
                 LocalDbError::new(format!(
                     "coordinator lease session to partition {}: {error}",
                     target.partition
@@ -426,10 +453,12 @@ fn renew_loop(
     #[cfg(test)] send_hook: Option<SendHook>,
 ) {
     let RenewTarget { partition, connect } = target;
+    let mut pause = cadence;
     loop {
-        if stop.wait(cadence) {
+        if stop.wait(pause) {
             return;
         }
+        let mut renewed = false;
         // A renewal attempt whose request never reaches the owner. The test
         // hook uses it to stop one owner's renewals; production never does.
         #[cfg(test)]
@@ -438,11 +467,13 @@ fn renew_loop(
         let dropped = false;
         if !dropped {
             let sent = base.elapsed();
-            match client.renew_coordinator_lease_within(epoch, holder, duration_ms, cadence) {
+            let within = validity.exchange_budget(cadence);
+            match client.renew_coordinator_lease_within(epoch, holder, duration_ms, within) {
                 Ok(granted) => {
                     validity.store_grant(sent, granted);
                     cadence =
                         Duration::from_millis(u64::from(granted) / 5).max(Duration::from_millis(1));
+                    renewed = true;
                 }
                 Err(_) => {
                     validity.store_state(SUSPECT);
@@ -451,18 +482,19 @@ fn renew_loop(
                     // the database closes the owner may have sealed already, so
                     // its refusal is expected and a new session buys nothing.
                     if !closing.load(Ordering::Acquire)
-                        && let Ok(mut fresh) = connect(wake.clone())
+                        && let Ok(mut fresh) = connect(wake.clone(), validity.connect_budget())
                     {
                         let sent = base.elapsed();
                         if let Ok(granted) = fresh.renew_coordinator_lease_within(
                             epoch,
                             holder,
                             duration_ms,
-                            cadence,
+                            validity.exchange_budget(cadence),
                         ) {
                             validity.store_grant(sent, granted);
                             cadence = Duration::from_millis(u64::from(granted) / 5)
                                 .max(Duration::from_millis(1));
+                            renewed = true;
                         }
                         client = fresh;
                     }
@@ -471,6 +503,8 @@ fn renew_loop(
         } else {
             validity.store_state(SUSPECT);
         }
+        // A failed cycle retries sooner: the lease has less time left.
+        pause = if renewed { cadence } else { cadence / 4 };
         if nanos(base.elapsed()) >= validity.valid_until_ns.load(Ordering::Acquire) {
             if closing.load(Ordering::Acquire) {
                 // The database is closing: its owners seal under a live lease,
