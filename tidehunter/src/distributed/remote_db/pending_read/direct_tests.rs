@@ -641,6 +641,22 @@ fn a_full_mailbox_is_blamed_and_holds_no_other_owner_back() {
 }
 
 #[test]
+fn a_full_mailbox_behind_a_silent_owner_is_blamed_too() {
+    let case = MultiOwnerCase::with_timeout(2, 1, BLAME_TIMEOUT);
+    let stalled = [
+        case.reads.direct.stall_control_for_test(0),
+        case.reads.direct.stall_control_for_test(1),
+    ];
+    case.reads.direct.fill_mailbox_for_test(1);
+    let error = case
+        .reads
+        .read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT, None)
+        .expect_err("no owner answers");
+    assert_eq!(error.late_owners(), [0, 1], "both owners are silent");
+    drop(stalled);
+}
+
+#[test]
 fn an_owner_asked_with_little_time_left_is_not_blamed() {
     let case = MultiOwnerCase::with_timeout(2, 1, BLAME_TIMEOUT);
     let stalled = case.reads.direct.stall_control_for_test(0);

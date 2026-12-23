@@ -285,6 +285,10 @@ impl Mailbox {
         )
     }
 
+    fn is_full(&self) -> bool {
+        self.state.lock().queue.len() >= self.capacity
+    }
+
     fn send(&self, command: ControlCommand, deadline: Instant) -> Result<(), ControlSendError> {
         loop {
             let mut state = self.state.lock();
@@ -1245,10 +1249,15 @@ impl DirectReads {
                     let mut late = SmallVec::<[usize; 4]>::new();
                     late.push(*node);
                     for ((other, _), question) in files[slots.len() + 1..].iter().zip(asked) {
-                        if let Asked::Reply(responses) = question
-                            && matches!(responses.try_recv(), Err(mpsc::TryRecvError::Empty))
-                            && !late.contains(other)
-                        {
+                        let silent = match question {
+                            Asked::Reply(responses) => {
+                                matches!(responses.try_recv(), Err(mpsc::TryRecvError::Empty))
+                            }
+                            // Never asked: late if it still takes no question.
+                            Asked::Full => self.owners[*other].mailbox.is_full(),
+                            Asked::Attached(_) => false,
+                        };
+                        if silent && !late.contains(other) {
                             late.push(*other);
                         }
                     }
