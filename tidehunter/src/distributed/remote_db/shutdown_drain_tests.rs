@@ -4,7 +4,8 @@
 //! session closes; without the drain the seal exchange fails behind the
 //! outstanding request and the owner sees a peer close with accepted work.
 //!
-//! A close that returns `Ok` has sealed its owners.
+//! A close that returns `Ok` has sealed its owners, and a write worker that
+//! panics fail-stops the database.
 
 use super::RemoteDatabase;
 use super::pipeline_tests::Fixture;
@@ -12,6 +13,7 @@ use super::write_core::write::owner_pin::on_owner;
 use crate::distributed::codec::{CompleteBatch, Mutation};
 use crate::distributed::hybrid::{SnapshotConfig, spawn_snapshot_thread};
 use crate::distributed::storage::LocalDbError;
+use crate::distributed::tcp::TcpError;
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use crate::distributed::types::{BatchId, BatchVersion};
 use crate::distributed::write_timeline::WriteTimeline;
@@ -102,6 +104,42 @@ fn a_close_that_skips_the_seals_returns_the_failure() {
         fixture.nodes[0].status().unwrap().active_epoch.is_some(),
         "a failed database does not seal"
     );
+}
+
+/// A panic of a write worker answers the waiting writer with its cause and
+/// fail-stops the database, well before the outcome deadline.
+#[test]
+fn a_write_worker_panic_answers_the_waiting_write_and_stops_the_database() {
+    let fixture = shutdown_fixture();
+    let database = fixture.open();
+    put(&database, 0).unwrap();
+    let worker = &database.core.clients[0];
+    let (entered, in_worker) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let (control, write) = std::thread::scope(|scope| {
+        let control = scope.spawn(|| {
+            worker.control(move |_| -> Result<(), TcpError> {
+                let _ = entered.send(());
+                let _ = released.recv();
+                panic!("injected write worker panic")
+            })
+        });
+        in_worker.recv_timeout(PROGRESS_CAP).unwrap();
+        let write = scope.spawn(|| put(&database, 1));
+        wait_for("the write is admitted", || {
+            database.core.admission.unfinished_of(0) != 0
+        });
+        release.send(()).unwrap();
+        (control.join().unwrap(), write.join().unwrap())
+    });
+    control.expect_err("the control lost its worker");
+    let error = write.expect_err("no worker sends this write");
+    assert!(
+        error.message().contains("owner worker thread panicked"),
+        "{error}"
+    );
+    database.core.ensure_healthy().expect_err("fail-stopped");
+    database.shutdown().expect_err("the close reports it");
 }
 
 fn partition_batch(fixture: &Fixture, sequence: u64) -> CompleteBatch {

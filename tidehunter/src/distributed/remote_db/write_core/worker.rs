@@ -5,6 +5,24 @@ use super::allocation::ExtentQueue;
 use crate::distributed::hybrid::loader::AllocationView;
 use tidehunter_sync_core::wake::WaitAt;
 
+/// Fail-stops the database when a write worker unwinds from a panic. The
+/// unwind skips the report at the end of its loop: without this one no waiting
+/// caller is answered before its deadline and the database stays writable. Only
+/// an unwinding build gets here; the release profile aborts.
+struct FailOnUnwind<'a> {
+    completion: &'a dyn AppendCompletion,
+    partition: u32,
+}
+
+impl Drop for FailOnUnwind<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let error = LocalDbError::new("owner worker thread panicked");
+            self.completion.failed(self.partition, &[], error);
+        }
+    }
+}
+
 /// Move every per-batch extent the leased writer allocated since the last call
 /// into this stream's allocation queue, in WAL offset order.
 ///
@@ -124,6 +142,12 @@ impl ClientWorker {
         let thread = thread::Builder::new()
             .name("value-wal-tcp".into())
             .spawn(move || {
+                // Declared first, so it drops after every guard of the loop:
+                // the fail-stop takes their locks.
+                let _fail_on_unwind = FailOnUnwind {
+                    completion: &*completion,
+                    partition,
+                };
                 let worker_wake_fd = std::os::fd::AsRawFd::as_raw_fd(&*thread_wake);
                 // The per-stream extent queue belongs to this thread alone (plan
                 // Amendment 14): it reserves on submission and drops extents only
