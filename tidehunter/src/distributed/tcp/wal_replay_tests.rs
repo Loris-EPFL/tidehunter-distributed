@@ -61,20 +61,6 @@ fn replay_live_wal_page_carries_every_batch_without_values() {
         .unwrap();
     let last = receipts.last().unwrap().appended().address();
     let through = last.offset + u64::from(last.len);
-    // The position sync must not settle or close the unadopted extent.
-    let before = fixture.metrics.snapshot().counts.adoption_sync_exchanges;
-    assert!(
-        fixture
-            .node
-            .log_for_test(1)
-            .persist_wal_through(through)
-            .unwrap()
-            >= through
-    );
-    assert_eq!(
-        fixture.metrics.snapshot().counts.adoption_sync_exchanges,
-        before
-    );
     client.close_leased_extent(&mut Vec::new(), None).unwrap();
     client.fence_to(2, Vec::new()).unwrap();
     let page = client.replay_live_wal_page(2, 1, 0, 1, through).unwrap();
@@ -214,13 +200,6 @@ impl PageSource {
                 let last = receipts.last().unwrap().appended().address();
                 last.offset + u64::from(last.len)
             };
-            // The position barrier must not settle or close the unadopted
-            // extent.
-            fixture
-                .node
-                .log_for_test(1)
-                .persist_wal_through(through)
-                .unwrap();
             writer.close_leased_extent(&mut Vec::new(), None).unwrap();
             writer.fence_to(2, Vec::new()).unwrap();
             let live_config = writer
@@ -453,7 +432,7 @@ fn replay_page_completes_while_a_stream_request_is_active() {
     });
     assert!(
         stream_entered.recv_timeout(PROGRESS_CAP).is_ok(),
-        "the position proof never took its append ticket"
+        "the progress poll never took its append ticket"
     );
     let (before, dropped) = owner_events::snapshot();
     assert_eq!(
@@ -465,7 +444,7 @@ fn replay_page_completes_while_a_stream_request_is_active() {
     let through = source.through;
     let page = std::thread::spawn(move || page_reader.replay_live_wal_page(2, 1, 0, 1, through));
     // Follow observed progress: the owner starts the page control and replies
-    // to it while the position proof still holds its append ticket.
+    // to it while the progress poll still holds its append ticket.
     let replied_by = Instant::now() + PROGRESS_CAP;
     let page_id = loop {
         let (events, dropped) = owner_events::snapshot();
@@ -503,7 +482,7 @@ fn replay_page_completes_while_a_stream_request_is_active() {
     // behind it and the call now returns the page it read.
     stream_resume
         .send(())
-        .expect("the paused position proof is live");
+        .expect("the paused progress poll is live");
     let page = page
         .join()
         .expect("the page thread panicked")
@@ -776,13 +755,7 @@ fn replay_of_the_next_generation_is_not_charged_the_apply_of_the_one_before() {
 
     let mut source = PageSource::new_with_separate_groups(PARTITION_SPILL, 2);
     // Seal generation 2 as well, with its two batches.
-    let through = source.append_serving_batch(4);
-    source
-        .fixture
-        .node
-        .log_for_test(2)
-        .persist_wal_through(through)
-        .unwrap();
+    source.append_serving_batch(4);
     source
         .writer
         .close_leased_extent(&mut Vec::new(), None)

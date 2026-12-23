@@ -276,22 +276,18 @@ fn cold_frontiers(log: &PartitionLog) -> (u64, u64, u64, u64, usize) {
 }
 
 #[test]
-fn owner_events_trace_preparation_and_position_proof_in_order() {
+fn owner_events_trace_preparation_in_order() {
     use crate::distributed::owner_events::{self, OwnerEventKind::*};
     let _capture = owner_events::OWNER_EVENTS_TEST_LOCK.lock();
     owner_events::enable(65_536);
     let (temp, config, log) = fixture_in_partition(u32::MAX - 1);
     owner_events::drain_json(&temp.path().join("prior-owner-events.json")).unwrap();
     log.attach_frontier(&DurabilityConfig::default()).unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    log.lease_live_extent(authority(&config)).unwrap();
     let (before, dropped) = owner_events::snapshot();
     assert_eq!(dropped, 0);
     let before = before.len();
     assert_eq!(log.prepare_next_live_file().unwrap(), Some(1));
-    let (_, frame) = encoded(&config, vec![batch(&config, 0)], extent.start);
-    write(&extent, extent.start, &frame);
-    let through = extent.start + frame.len() as u64;
-    assert!(log.persist_wal_through(through).unwrap() >= through);
     let (events, dropped) = owner_events::snapshot();
     assert_eq!(dropped, 0);
     let actual: Vec<_> = events[before..]
@@ -303,38 +299,9 @@ fn owner_events_trace_preparation_and_position_proof_in_order() {
         (PrepareEnsureStart, 1),
         (PrepareEnsureEnd, 1),
         (PreparePublished, 1),
-        (ProofStart, through),
-        (ProofFileSyncStart, 0),
-        (ProofFileSyncEnd, 0),
-        (ProofNamespaceSyncStart, 0),
-        (ProofNamespaceSyncEnd, 0),
-        (ProofEnd, through),
     ]
     .map(|(kind, a)| (kind, a, 0));
     assert_eq!(actual, expected);
-}
-
-#[test]
-fn owner_events_close_proof_spans_on_failure() {
-    use crate::distributed::owner_events::{self, OwnerEventKind::*};
-    let _capture = owner_events::OWNER_EVENTS_TEST_LOCK.lock();
-    owner_events::enable(65_536);
-    let (temp, config, log) = fixture_in_partition(u32::MAX - 2);
-    owner_events::drain_json(&temp.path().join("prior-owner-events.json")).unwrap();
-    log.attach_frontier(&DurabilityConfig::default()).unwrap();
-
-    let (before, dropped) = owner_events::snapshot();
-    assert_eq!(dropped, 0);
-    let before = before.len();
-    assert!(log.persist_wal_through(u64::MAX).is_err());
-    let (events, dropped) = owner_events::snapshot();
-    assert_eq!(dropped, 0);
-    let proof: Vec<_> = events[before..]
-        .iter()
-        .filter(|event| event.partition == config.partition && event.a == u64::MAX)
-        .map(|event| event.kind)
-        .collect();
-    assert_eq!(proof, [ProofStart, ProofEnd]);
 }
 
 #[test]
@@ -387,40 +354,6 @@ fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
     assert_eq!(capture.captured_appended_end, end);
     assert_eq!(result.unwrap(), end);
     assert_eq!(log.synced_frontier(), end);
-}
-
-#[test]
-fn prepared_prelease_bypasses_position_root_install_without_changing_cut() {
-    let (_temp, config, log, current) = prepared_boundary();
-    let through = log.appended_frontier();
-    let old_root = fs::read(log.path.join(super::super::wal_replay::ROOT)).unwrap();
-    let old_frontier = log.synced_frontier();
-    let (entered, resume) = log.pause_live(LivePausePoint::PositionRootLocked);
-    let owner = log.clone();
-    let proof = std::thread::spawn(move || owner.persist_wal_through(through));
-    entered.recv_timeout(PROGRESS_CAP).unwrap();
-    assert!(log.persistence.is_locked());
-    let owner = log.clone();
-    let auth = authority(&config);
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let grant = std::thread::spawn(move || {
-        tx.send(owner.prelease_live_extent(auth, current.token))
-            .unwrap();
-    });
-    let granted = rx.recv_timeout(PROGRESS_CAP);
-    let root_before_resume = fs::read(log.path.join(super::super::wal_replay::ROOT)).unwrap();
-    let cut_before_resume = log.position_frontier_for_test();
-    let receipt_before_resume = log.synced_frontier();
-    resume.send(()).unwrap();
-    grant.join().unwrap();
-    granted.unwrap().unwrap();
-    assert_eq!(root_before_resume, old_root);
-    assert_eq!(cut_before_resume, 0);
-    assert_eq!(receipt_before_resume, old_frontier);
-    assert_eq!(proof.join().unwrap().unwrap(), through);
-    assert_eq!(log.position_frontier_for_test(), through);
-    assert_eq!(log.synced_frontier(), old_frontier);
-    assert!(log.state.lock().writer.as_ref().unwrap().position() > through);
 }
 
 /// A grant into a new file syncs nothing; the first barrier that covers bytes

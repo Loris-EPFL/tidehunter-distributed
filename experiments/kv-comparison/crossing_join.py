@@ -239,7 +239,7 @@ def analyze(timeline, owner_events=(), ftrace=''):
                 if overlap(interval, possible):
                     pauses.append(interval)
         row['dirty_pauses'] = pauses
-        starts = [e for e in owner_events if stamp(e) is not None and stage(e).startswith(('prepare_', 'proof_')) and stage(e).endswith(('start', 'started'))]
+        starts = [e for e in owner_events if stamp(e) is not None and stage(e).startswith('prepare_') and stage(e).endswith(('start', 'started'))]
         row['control_starts'] = [e for e in starts if any(i['kind'] == 'jbd2' and 0 <= i['start_ns']-stamp(e) <= 5*MS for i in fs)]
         nvmet_workers = {p['worker'] for p in points if p['event'].startswith('nvmet_req_')}
         if any(('nvmet' in p['worker'] or p['worker'] in nvmet_workers) and overlap(p, possible) for p in pauses):

@@ -558,7 +558,7 @@ fn an_ambiguous_sealed_root_failure_poison_closes_until_recovery() {
             .reserve_sealed_retirement(&victims)
             .unwrap()
             .expect("premise: the unpinned victims are reserved");
-        log.fail_next_position_persist(phase);
+        log.fail_wal_root.store(phase, Ordering::Release);
         let error = log.finish_sealed_retirement(reservation).unwrap_err();
         let message = error.to_string();
         let pending = path.join(".partition-wal-root-v1.pending");
@@ -892,14 +892,14 @@ fn prepared_grant_completes_while_maintenance_holds_persistence() {
 }
 
 /// The root names a seal only together with `synced_end >= end`, and only after
-/// the file was synced. Sealing with no earlier position proof (the Native
-/// tier, where nothing else advances `synced_end`) used to install a seal over
-/// `synced_end == 0`, which `validate_root_sets` refuses at the next open.
+/// the file was synced. Only a seal advances `synced_end`, so the first seal
+/// installs it; a seal over `synced_end == 0` is refused at the next open by
+/// `validate_root_sets`.
 #[test]
-fn a_seal_installed_without_a_prior_position_proof_reopens() {
+fn a_seal_installed_over_an_empty_synced_end_reopens() {
     let (temp, config, log) = fixture();
     fill(&log, &config, 0, 6);
-    assert_eq!(synced_end(&log), 0, "no position proof was taken");
+    assert_eq!(synced_end(&log), 0, "no seal was installed yet");
     assert_eq!(log.seal_ready_files().unwrap(), 3);
     assert!(synced_end(&log) >= 3 * FILE);
     drop(log);

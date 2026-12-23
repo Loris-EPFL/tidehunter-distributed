@@ -96,7 +96,7 @@ fn witness() -> RetirementWitness {
 
 /// Proofs for every durably sealed file. Eligibility is the coordinator's
 /// watermark (the `witness()` below covers everything), never an owner scan
-/// origin: the owner keeps no position root and no reference information.
+/// origin: the owner keeps no reference information.
 fn proofs(log: &PartitionLog) -> Vec<RetireProof> {
     log.file_retirement_state()
         .0
@@ -134,7 +134,7 @@ fn synced_end(log: &PartitionLog) -> u64 {
 
 /// Six fragments (three files), all past the allocator: every whole file seals.
 /// The seal proves completeness from the allocator position and the extents,
-/// never from an owner position root (native has none); durability is the
+/// never from the WAL root; durability is the
 /// Version B term of the retirement witness.
 fn sealed_stream() -> (tempdir::TempDir, PartitionConfig, PartitionLog) {
     let (temp, config, log) = fixture();
@@ -719,7 +719,7 @@ fn graceful_control_end() -> u64 {
 /// three files are unlinked and named by the WAL root, the log ends in file 2
 /// (`appended_end` is the end of the last frame, inside file 2), and `state.durable_end`
 /// still lags. `durable_end` moves only in `persist_scope_inner`, the graceful
-/// seal and recovery; a file seal or a position proof moves `synced_end` of
+/// seal and recovery; a file seal moves `synced_end` of
 /// the root and not `durable_end` (the premise is asserted before and after).
 fn live_retired_stream() -> (tempdir::TempDir, PartitionConfig, PartitionLog) {
     let (temp, config, log) = sealed_stream_then_the_next_extent_is_leased();

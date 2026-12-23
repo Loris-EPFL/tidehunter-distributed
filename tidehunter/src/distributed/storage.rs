@@ -352,8 +352,8 @@ struct OpenLiveExtent {
 
 // Lock order: round gate -> state. Clone the gate under state, then release
 // state BEFORE taking it. Each hold spans one bounded background round, never
-// persistence. Grants, close and position proofs do not take
-// it; read/maintenance/seal scans enter without state or persistence held.
+// persistence. Grants and close do not take it;
+// read/maintenance/seal scans enter without state or persistence held.
 // Lifecycle FIFO ordering stays unchanged: a queued fence can wait for the
 // active request, bounded by the extent's frames and retry count.
 #[derive(Default)]
@@ -422,10 +422,6 @@ pub(crate) enum LivePausePoint {
     ValidatedBeforePublish,
     CloseSuffix,
     AfterFrame,
-    PositionBeforeData,
-    PositionBeforeRoot,
-    PositionRootLocked,
-    PositionAfterRoot,
     LeaseWaitingForPersistence,
     LeasePreparingFile,
     PrepareBeforePublish,
@@ -933,8 +929,7 @@ impl PartitionLog {
     }
 
     /// Durable end the WAL root records for this live stream, the witness a
-    /// restart checks before any frame scan. Only a position proof or a file
-    /// seal advances it.
+    /// restart checks before any frame scan. Only a file seal advances it.
     pub(crate) fn live_synced_end(
         path: &Path,
         config: &PartitionConfig,
@@ -2768,7 +2763,7 @@ impl PartitionLog {
     }
 
     /// End of the adopted-receipt prefix published by its covering barrier.
-    /// A position-root proof can be ahead without publishing receipt bookkeeping.
+    /// The WAL root's synced end, raised by file seals, can be ahead.
     pub fn synced_frontier(&self) -> u64 {
         self.durable_frontier.load(Ordering::Acquire)
     }
@@ -2799,26 +2794,6 @@ impl PartitionLog {
         let state = self.state.lock();
         let root = state.wal_root.as_ref().unwrap();
         (root.generation, root.scan_from, root.synced_end)
-    }
-
-    /// Live-progress barrier: make everything appended durable, so the next
-    /// report covers it (see [`Self::durable_progress`]). A no-op when the report
-    /// already covers the appended end, as on a recovered handle. Returns false
-    /// when the stream is not live: the syncer serves the nudge.
-    /// The durable-progress nudge does not run this on its worker: it raises the
-    /// barrier demand through [`Self::request_live_barrier`] and parks.
-    pub fn persist_live_progress(&self) -> Result<bool, StorageError> {
-        {
-            let state = self.state.lock();
-            if !state.live {
-                return Ok(false);
-            }
-            if state.progress.snapshot(state.appended_end).idle() {
-                return Ok(true);
-            }
-        }
-        self.persist_scope(PersistScope::Appended, None)?;
-        Ok(true)
     }
 
     /// The test hooks of a durable-progress nudge: the progress-persist pause
@@ -3964,16 +3939,6 @@ impl PartitionLog {
         self.failed_appended_persist.load(Ordering::Acquire)
     }
 
-    /// Fail the next `persist_wal_through` at `phase`: 4 before the data sync,
-    /// 5 after the data and namespace syncs before the root install, 6 after
-    /// the root install (`wal_replay.rs` `fail_position_at`). Unlike
-    /// `fail_next_persist`, a phase names where in the persist it fails, so a
-    /// persist that runs earlier does not consume it by accident (arm it
-    /// right before the persist under test).
-    #[cfg(test)]
-    pub(crate) fn fail_next_position_persist(&self, phase: u8) {
-        self.fail_wal_root.store(phase, Ordering::Release);
-    }
     #[cfg(test)]
     pub(crate) fn set_unready_grants(&self) {
         // Relaxed: a test calls this before it sends the lease commands.

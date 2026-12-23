@@ -149,42 +149,6 @@ fn leased_adoption_during_an_unlocked_close_is_refused_and_publishes_nothing() {
     assert_eq!(log.receipt_count(), 1);
 }
 
-#[test]
-fn leased_position_proof_completes_while_an_adoption_round_validates() {
-    use crate::distributed::storage::LivePausePoint;
-    let (_temp, config, log) = fixture();
-    let log = Arc::new(log);
-    log.attach_frontier(&DurabilityConfig::default()).unwrap();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (_, frame) = encoded(&config, vec![batch(&config, 0)], 0);
-    let through = frame.len() as u64;
-    write(&extent, 0, &frame);
-    let (entered, resume) = log.pause_live(LivePausePoint::ValidatedBeforePublish);
-    let adopter = log.clone();
-    let token = extent.token;
-    let auth = authority(&config);
-    let adopt = std::thread::spawn(move || adopter.adopt_live_extent(auth, token, through, false));
-    entered.recv_timeout(PROGRESS_CAP).unwrap();
-    // The adoption holds its round gate but no state lock while it validates.
-    // A checkpoint position proof therefore completes without waiting for it.
-    assert_eq!(log.persist_wal_through(0).unwrap(), 0);
-    assert_eq!(
-        log.receipt_count(),
-        0,
-        "the concurrent proof adopts nothing by itself"
-    );
-    resume.send(()).unwrap();
-    assert_eq!(adopt.join().unwrap().unwrap().0.receipt_count, 1);
-    assert_durable_position_covers(&log, through);
-}
-
-fn assert_durable_position_covers(log: &PartitionLog, through: u64) {
-    assert!(
-        log.persist_wal_through(through).unwrap() >= through,
-        "the position proof covers the adopted frame"
-    );
-}
-
 /// A probe of the adopted prefix is answered from memory while a background
 /// round holds the extent gate across a stalled read. Before the memory answer
 /// moved above that gate, the probe waited for the whole round.

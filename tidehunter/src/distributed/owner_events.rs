@@ -54,9 +54,6 @@ macro_rules! event_kinds {
 event_kinds! {
     PrepareEnsureStart => "prepare_ensure_start", PrepareEnsureEnd => "prepare_ensure_end",
     PreparePublished => "prepare_published",
-    ProofStart => "proof_start", ProofEnd => "proof_end",
-    ProofFileSyncStart => "proof_file_sync_start", ProofFileSyncEnd => "proof_file_sync_end",
-    ProofNamespaceSyncStart => "proof_namespace_sync_start", ProofNamespaceSyncEnd => "proof_namespace_sync_end",
     LeaseGrantStart => "lease_grant_start", LeaseGrantEnd => "lease_grant_end",
     ExportStart => "export_start", ExportEnd => "export_end",
     RevokeStart => "revoke_start", RevokeEnd => "revoke_end",
