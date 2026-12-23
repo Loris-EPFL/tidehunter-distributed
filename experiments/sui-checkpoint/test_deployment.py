@@ -268,6 +268,31 @@ class GeneratedDocumentsAreCurrent(unittest.TestCase):
 
 
 
+class PendingBytesAreASetting(unittest.TestCase):
+    def prepare(self, root, **kwargs):
+        config, _ = deployment.prepare(
+            root / 'deployment', {'db': {}, 'db2': {}}, root / 'remote',
+            shape_yamls={name: 'key_spaces: []\n' for name in ('db', 'db2')},
+            hosts=['127.0.0.1'], owners=1, port=24000,
+            transport='tcp-trusted', coordinator_cache=0, **kwargs)
+        return {name: database['max_pending_bytes']
+                for name, database in config['databases'].items()}
+
+    def test_default_and_setting_reach_every_database(self):
+        for kwargs, expected in (({}, 256 * deployment.MIB),
+                                 ({'max_pending_bytes': 4000 * deployment.MIB},
+                                  4000 * deployment.MIB)):
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(self.prepare(Path(tmp), **kwargs),
+                                 {'db': expected, 'db2': expected})
+
+    def test_value_above_the_engine_bound_is_refused(self):
+        for value in (0, deployment.MAX_PENDING_BYTES_LIMIT + 1, True):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp, \
+                    self.assertRaises(ValueError):
+                self.prepare(Path(tmp), max_pending_bytes=value)
+
+
 class MemoryGaugeIntervalIsExplicit(unittest.TestCase):
     """W2 sets the memory-gauge walk off in every prepared database."""
 

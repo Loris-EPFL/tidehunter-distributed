@@ -154,6 +154,8 @@ def _collect_effective_settings(job, restore_root, directory, receipt,
                     binary_sha256=binary_sha256, database=namespace,
                     instance_type=instance_type, memory_limit_mib=memory_limit_mib,
                     binary=binary)
+                document["requested_max_pending_bytes"] = job.get(
+                    "max_pending_bytes", _deployment_module().DEFAULT_MAX_PENDING_BYTES)
             else:
                 document = matched_settings.native_phase_document(
                     database_dir, environment=environment, workload=workload,
@@ -568,7 +570,8 @@ def _prepare_deploy(config, job, workspace, restore_root, schema, shape_yamls):
         guest_root=deploy_root, owners=len(hosts),
         owner_wal="paper", live_transport=live_transport,
         live_addresses=live_hosts,
-        memory_gauge_interval_secs=job.get("memory_gauge_interval_secs"))
+        memory_gauge_interval_secs=job.get("memory_gauge_interval_secs"),
+        max_pending_bytes=job.get("max_pending_bytes"))
     return deploy_root, config_doc, nodes
 
 
@@ -1935,6 +1938,13 @@ def _job_validate(job):
         value = job["memory_gauge_interval_secs"]
         if type(value) is not int or value < 0:
             raise ValueError("Sui restore memory_gauge_interval_secs must be a nonnegative integer")
+    if "max_pending_bytes" in job:
+        value = job["max_pending_bytes"]
+        limit = _deployment_module().MAX_PENDING_BYTES_LIMIT
+        if type(value) is not int or not 1 <= value <= limit:
+            raise ValueError(f"Sui restore max_pending_bytes must be an integer 1..{limit}")
+        if _native_restore(job):
+            raise ValueError("native Sui restore has no max_pending_bytes")
     if _native_restore(job) and job.get("backend") not in (None, "native"):
         raise ValueError("native Sui restore requires the native backend")
     for field in ("num_verify_threads", "num_parallel_ingest"):
