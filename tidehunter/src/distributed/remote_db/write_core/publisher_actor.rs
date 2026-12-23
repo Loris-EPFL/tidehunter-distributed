@@ -2061,6 +2061,7 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
         if let Some((keyspace, _, _)) = batch.drop_cells() {
             core.read_cache.evict_dropped(keyspace, batch.version());
         } else if !batch.is_relocated() {
+            let mut fills = SmallVec::<[_; 1]>::with_capacity(batch.mutations().len());
             for (operation, mutation) in batch.mutations().iter().enumerate() {
                 let Mutation::Put {
                     keyspace, value, ..
@@ -2076,11 +2077,12 @@ fn warm_published(core: &WriteCore, entry: Published) -> Result<(), LocalDbError
                     batch: batch.version(),
                     operation_index: descriptor.operation_index,
                 };
-                let prepared = core
-                    .read_cache
-                    .prepare_post_publish(identity, keyspace.0, value);
-                core.read_cache.insert_prepared(prepared);
+                fills.push(
+                    core.read_cache
+                        .prepare_post_publish(identity, keyspace.0, value),
+                );
             }
+            core.read_cache.insert_batch(fills);
         }
     }
     #[cfg(test)]
