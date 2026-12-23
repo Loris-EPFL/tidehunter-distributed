@@ -1,6 +1,4 @@
 use super::*;
-use crate::distributed::reference_directory::RegisteredBatch;
-use crate::distributed::storage::history::History;
 
 fn append(log: &PartitionLog, config: &PartitionConfig, n: u64) -> AppendedBatch {
     log.append_complete_batch(authority(config), &batch(config, n))
@@ -29,27 +27,17 @@ fn wal_replay_window_evicts_oldest_and_keeps_recent_retries() {
     for n in 0..=4096 {
         append(&log, &config, n);
     }
-    assert!(matches!(
-        log.references
-            .lookup_conflict(
-                id_for(&config, 0),
-                batch(&config, 0).version(),
-                &mut LookupWork::default()
-            )
-            .unwrap(),
-        ConflictLookup::Free
-    ));
+    assert_eq!(
+        log.lookup_version(batch(&config, 0).version()).unwrap(),
+        None
+    );
     for n in 1..=4096 {
-        assert!(matches!(
-            log.references
-                .lookup_conflict(
-                    id_for(&config, n),
-                    batch(&config, n).version(),
-                    &mut LookupWork::default()
-                )
-                .unwrap(),
-            ConflictLookup::Existing(_)
-        ));
+        let found = log.lookup_version(batch(&config, n).version()).unwrap();
+        assert_eq!(
+            found.map(|receipt| receipt.id()),
+            Some(id_for(&config, n)),
+            "batch {n} is inside the window"
+        );
     }
     assert_eq!(log.receipt_count(), 4097);
     assert!(matches!(
@@ -60,47 +48,6 @@ fn wal_replay_window_evicts_oldest_and_keeps_recent_retries() {
     ));
     assert_eq!(log.receipt_page(1, 1).unwrap()[0].id(), id_for(&config, 1));
     no_history(&path);
-}
-
-/// A late retry leaves two batches under one id: evicting the older one keeps
-/// the newer findable.
-#[test]
-fn wal_replay_window_eviction_keeps_the_newer_batch_of_a_repeated_id() {
-    let config = window_config();
-    let version = |sequence| BatchVersion {
-        epoch: config.inventory.epoch,
-        sequence,
-    };
-    let entry = |id: u64, sequence: u64| {
-        let address = PhysicalValueAddress {
-            partition: config.partition,
-            segment_generation: 1,
-            offset: sequence,
-            len: 1,
-        };
-        [RegisteredBatch::new(
-            id_for(&config, id),
-            version(sequence),
-            PayloadDigest([0; 32]),
-            address,
-            Box::default(),
-            sequence + 1,
-        )]
-    };
-    let mut history = History::new();
-    // Id 0 at versions 0 and 1, then enough others to evict version 0 only.
-    history.append(&entry(0, 0)).unwrap();
-    history.append(&entry(0, 1)).unwrap();
-    for n in 2..=WAL_REPLAY_WINDOW_BATCHES as u64 {
-        history.append(&entry(n, n)).unwrap();
-    }
-    let reader = history.reader();
-    assert!(reader.lookup_version(version(0)).unwrap().is_none());
-    let found = reader.lookup(id_for(&config, 0)).unwrap();
-    assert_eq!(
-        found.map(|record| record.receipt().version()),
-        Some(version(1))
-    );
 }
 
 #[test]
@@ -195,7 +142,7 @@ fn wal_replay_missing_nonretired_file_below_scan_position_fails() {
 }
 
 #[test]
-fn wal_replay_read_authority_decodes_member_from_wal_after_eviction() {
+fn wal_replay_read_decodes_the_member_of_a_batch_outside_the_window() {
     let temp = tempdir::TempDir::new("wal-member-authority").unwrap();
     let config = window_config();
     let path = temp.path().join("stream");
@@ -206,7 +153,6 @@ fn wal_replay_read_authority_decodes_member_from_wal_after_eviction() {
         append(&log, &config, n);
     }
     log.persist_appended().unwrap();
-    log.evict_authority_cache();
     assert_eq!(log.lookup(first.id()).unwrap(), None);
     assert_eq!(
         log.read_record(&reference).unwrap(),

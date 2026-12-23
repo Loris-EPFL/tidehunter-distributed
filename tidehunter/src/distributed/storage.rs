@@ -8,10 +8,7 @@
 use super::codec::{BatchLimits, CodecError, CompleteBatch, Mutation};
 use super::durability::frontier::FrontierError;
 use super::group::{CompleteGroup, GROUP_HEADER_LEN, GroupError, GroupLimits};
-use super::reference_directory::{
-    ConflictLookup, DirectoryError, LookupWork, ReferenceDirectory, ReferenceDirectoryWriter,
-    RegisteredBatch,
-};
+use super::reference_directory::{DirectoryError, ReferenceDirectory, ReferenceDirectoryWriter};
 use super::types::{
     BatchId, BatchVersion, PayloadDigest, PhysicalValueAddress, RequestAuthority,
     ValueRecordReference,
@@ -59,9 +56,9 @@ pub(crate) mod file_inventory;
 pub(crate) mod history;
 pub use history::WAL_REPLAY_WINDOW_BATCHES;
 mod wal_replay;
-use wal_replay::WalRoot;
 pub(crate) use wal_replay::aligned_replay_start;
 pub use wal_replay::{DecodedGroup, ReplayPage};
+use wal_replay::{MemberBatch, WalRoot};
 mod durable_progress;
 pub use durable_progress::LogDurableProgress;
 use durable_progress::ProgressTail;
@@ -152,11 +149,11 @@ pub struct PartitionConfig {
     pub group_limits: GroupLimits,
     pub fragment_bytes: u64,
     pub wal_file_bytes: u64,
-    /// Bounds the current receipt/descriptor window (also capped at 1024), not
-    /// lifetime durable history. A complete pending group still gates append.
+    /// Batches of one WAL frame (also capped at 1024).
     pub max_batches: usize,
-    /// Resident completed/pending descriptors, cold-authority cache and immutable
-    /// read/CQ pins share this budget. Cold disk history is not lifetime-resident.
+    /// Limit of one frame's batches and record descriptors, by the fixed charges
+    /// of [`ReferenceDirectory::check_fresh_total_capacity`]. Nothing of this
+    /// size is allocated: the owner retains no descriptors.
     pub max_reference_metadata_bytes: usize,
 }
 
@@ -181,7 +178,7 @@ impl PartitionConfig {
                 "invalid partition capacity or WAL layout",
             ));
         }
-        // Establish a feasible immutable-directory budget before filesystem effects.
+        // Refuse a limit no frame can satisfy before filesystem effects.
         ReferenceDirectory::check_fresh_total_capacity(
             self.max_batches,
             self.max_reference_metadata_bytes,
@@ -305,6 +302,7 @@ pub struct AppendedBatch {
 }
 
 impl AppendedBatch {
+    #[cfg(test)]
     pub(crate) fn from_parts(
         id: BatchId,
         version: BatchVersion,
@@ -533,7 +531,8 @@ pub struct PartitionStats {
     /// Retirement finish passes deferred because the allocator had not passed
     /// a victim. Exported from the owner's file maintenance counters.
     pub deferred_retirements: u64,
-    /// Currently charged resident/cache/read-CQ descriptor records, not disk total.
+    /// Both stay 0: the owner retains no record descriptors. They leave the
+    /// wire with the next format change.
     pub registered_records: usize,
     pub reference_metadata_bytes: usize,
 }
@@ -2515,7 +2514,7 @@ impl PartitionLog {
         for batch in group.batches() {
             // A version names one batch. An operation id can return with a new
             // version: a retry after the coordinator forgot the first one.
-            if self.references.lookup_version(batch.version())?.is_some() {
+            if self.references.lookup_version(batch.version()).is_some() {
                 return Err(StorageError::IncompleteLiveFrame);
             }
         }
@@ -2532,7 +2531,6 @@ impl PartitionLog {
             descriptors,
         )?;
         check_stream_end(start, len)?;
-        let mut credit = state.references.reserve_group(count, descriptors)?;
         state.poison = Some(WriterPoison::Fatal);
         self.publish_live_group(
             state,
@@ -2540,7 +2538,6 @@ impl PartitionLog {
             &group,
             WalPosition::new(start, len as u32),
             crc,
-            &mut credit,
         )?;
         open.adoption.adopted_end = start + len;
         state.poison = None;
@@ -2811,13 +2808,12 @@ impl PartitionLog {
         group: &CompleteGroup,
         position: WalPosition,
         crc: u32,
-        credit: &mut super::reference_directory::MetadataCredit,
     ) -> Result<(), StorageError> {
         use super::nvmeof::live_storage::extend_live_receipt_digest;
         let group_end = position.offset() + position.frame_len() as u64;
         let mut receipt_digest = adoption.receipt_digest;
         let mut receipt_count = adoption.receipt_count;
-        let mut metadata = Vec::with_capacity(group.batches().len());
+        let mut receipts = Vec::with_capacity(group.batches().len());
         for (batch, offset) in group.batches().iter().zip(group.batch_offsets()) {
             let receipt = receipt_for(
                 self.config(),
@@ -2827,21 +2823,9 @@ impl PartitionLog {
             receipt_digest =
                 extend_live_receipt_digest(receipt_digest, receipt, group.batch_crc(*offset));
             receipt_count += 1;
-            let descriptors: Box<[_]> = batch.record_descriptors().into();
-            let batch_credit = credit.take_batch(descriptors.len())?;
-            metadata.push(
-                RegisteredBatch::new(
-                    batch.id(),
-                    batch.version(),
-                    batch.digest(),
-                    receipt.address,
-                    descriptors,
-                    group_end,
-                )
-                .with_credit(batch_credit),
-            );
+            receipts.push(receipt);
         }
-        state.references.publish_group(metadata)?;
+        state.references.publish_group(&receipts, group_end)?;
         #[cfg(test)]
         // AcqRel consumes the one-shot test fault published by its Release store.
         if self.fail_after_live_publish.swap(false, Ordering::AcqRel) {
@@ -2932,16 +2916,6 @@ impl PartitionLog {
         self.append_group_impl(authority, group, Some(profile))
     }
 
-    #[cfg(test)]
-    pub(crate) fn try_append_group(
-        &self,
-        authority: RequestAuthority,
-        group: &CompleteGroup,
-        profile: Option<&mut StorageWriteProfile>,
-    ) -> Result<Vec<AppendedBatch>, StorageError> {
-        self.append_group_impl(authority, group, profile)
-    }
-
     fn append_group_impl(
         &self,
         authority: RequestAuthority,
@@ -2979,20 +2953,18 @@ impl PartitionLog {
             timing.stage(Some(WriteStage::AppendBasicValidation));
             validate_batch(config, batch)?;
             timing.stage(Some(WriteStage::AppendConflictLookup));
-            let mut work = LookupWork::default();
-            let found = self
-                .references
-                .lookup_conflict(batch.id(), batch.version(), &mut work);
-            timing.record(|profile| profile.add_lookup(work));
-            match found? {
-                ConflictLookup::Existing(receipt) => {
-                    if receipt.version != batch.version() || receipt.digest != batch.digest() {
-                        return Err(StorageError::IdentityConflict);
-                    }
-                    previous.push(receipt);
+            let found = self.references.lookup_version(batch.version());
+            timing.record(|profile| profile.count_lookup());
+            // The same rule as adoption: a version names one batch.
+            match found {
+                Some(receipt) if receipt.id != batch.id() => {
+                    return Err(StorageError::VersionConflict);
                 }
-                ConflictLookup::VersionTaken => return Err(StorageError::VersionConflict),
-                ConflictLookup::Free => {}
+                Some(receipt) if receipt.digest != batch.digest() => {
+                    return Err(StorageError::IdentityConflict);
+                }
+                Some(receipt) => previous.push(receipt),
+                None => {}
             }
         }
         if previous.len() == group.batches().len() {
@@ -3020,42 +2992,10 @@ impl PartitionLog {
             group.batches().len(),
             descriptor_count,
         )?;
-        // Every published group advances both the window and this end.
-        let rooted_end = state.appended_end;
-        let frame_bytes = group.encoded().len() as u64 + 8;
-        if frame_bytes > 64 * 1024 * 1024 {
+        if group.encoded().len() as u64 + 8 > 64 * 1024 * 1024 {
             return Err(StorageError::Capacity);
         }
-        let next = state
-            .appended_end
-            .checked_add(7)
-            .map(|end| end & !7)
-            .ok_or(StorageError::Capacity)?;
-        let remaining = config.fragment_bytes - next % config.fragment_bytes;
-        let predicted_end = next
-            .saturating_add(if frame_bytes > remaining {
-                remaining
-            } else {
-                0
-            })
-            .saturating_add(frame_bytes);
-        timing.stage(Some(WriteStage::AppendMetadataReservation));
-        state
-            .references
-            .check_capacity(group.batches().len(), descriptor_count)?;
-        if predicted_end.saturating_sub(rooted_end) > 64 * 1024 * 1024 {
-            return Err(StorageError::Capacity);
-        }
-        let mut authority_credit = state
-            .references
-            .reserve_group(group.batches().len(), descriptor_count)?;
         timing.stage(Some(WriteStage::AppendDescriptorPreparation));
-        // Allocate descriptors before emitting authority bytes.
-        let descriptors: Vec<Box<[_]>> = group
-            .batches()
-            .iter()
-            .map(|batch| batch.record_descriptors().into())
-            .collect();
         let prepared = PreparedWalWrite::new(group);
         // Refuse a frame that would reach the 45-bit stream offset bound before
         // any state change or provisional poison.
@@ -3093,34 +3033,17 @@ impl PartitionLog {
         #[cfg(test)]
         crate::failpoints::write_model::boundary("append_after");
         timing.stage(Some(WriteStage::AppendPublication));
-        let mut receipts = Vec::with_capacity(group.batches().len());
-        let mut group_metadata = Vec::with_capacity(group.batches().len());
-        for ((batch, offset), descriptors) in group
+        let receipts: Vec<_> = group
             .batches()
             .iter()
             .zip(group.batch_offsets())
-            .zip(descriptors)
-        {
-            let receipt = receipt_for(config, batch, member_position(position, *offset, batch));
-            let credit = authority_credit
-                .take_batch(descriptors.len())
-                .map_err(|error| StorageError::Unknown(WalError::Io(io::Error::other(error))))?;
-            group_metadata.push(
-                RegisteredBatch::new(
-                    batch.id(),
-                    batch.version(),
-                    batch.digest(),
-                    receipt.address,
-                    descriptors,
-                    group_end,
-                )
-                .with_credit(credit),
-            );
-            receipts.push(receipt);
-        }
+            .map(|(batch, offset)| {
+                receipt_for(config, batch, member_position(position, *offset, batch))
+            })
+            .collect();
         // The directory validates all members before publishing one group prefix.
         // Any unexpected post-append error is UNKNOWN and forces sealed recovery.
-        if let Err(error) = state.references.publish_group(group_metadata) {
+        if let Err(error) = state.references.publish_group(&receipts, group_end) {
             state.poison = Some(WriterPoison::Fatal);
             return Err(StorageError::Unknown(WalError::Io(io::Error::other(error))));
         }
@@ -3767,67 +3690,22 @@ impl PartitionLog {
     }
 
     pub fn read_batch(&self, appended: AppendedBatch) -> Result<CompleteBatch, StorageError> {
-        let _authority = self
-            .load_authority(appended.address)?
-            .filter(|record| {
-                record.matches(
-                    appended.id,
-                    appended.version,
-                    appended.digest,
-                    appended.address,
-                )
-            })
-            .ok_or(StorageError::Invalid("unknown or foreign address"))?;
-        if self.live_stream && _authority.group_end() > self.readable_frontier() {
+        let member = self.load_member(appended.address)?;
+        if member.receipt != appended {
+            return Err(StorageError::Invalid("unknown or foreign address"));
+        }
+        if self.live_stream && member.group_end > self.readable_frontier() {
             // A position proof need not publish the adopted receipt frontier.
             // Serving a batch obtains its own covering receipt barrier.
             if !self.position_covers_batch(appended.address) {
                 return Err(StorageError::NeedsPersistence);
             }
             self.persist_for_read()?;
-            if _authority.group_end() > self.readable_frontier() {
+            if member.group_end > self.readable_frontier() {
                 return Err(StorageError::NeedsPersistence);
             }
         }
-        let _admission = self.read_admission()?;
-        let position = WalPosition::new(appended.address.offset, appended.address.len);
-        let bytes = if self.live_stream {
-            let payload_len = position
-                .frame_len()
-                .checked_sub(8)
-                .ok_or(StorageError::Invalid("invalid batch frame"))?;
-            let plan = self
-                .wal
-                .plan_record_payload_range(position, 0..payload_len)
-                .map_err(StorageError::Wal)?
-                .ok_or(StorageError::Invalid("authoritative value disappeared"))?;
-            let offset = plan
-                .offset
-                .checked_sub(8)
-                .ok_or(StorageError::Invalid("invalid frame offset"))?;
-            let mut frame = vec![0; position.frame_len()];
-            plan.file.read_exact_at(&mut frame, offset)?;
-            let bytes: minibytes::Bytes = frame.into();
-            Some(
-                CrcFrame::read_from_bytes(&bytes, 0)
-                    .map_err(|_| StorageError::Invalid("invalid batch frame CRC"))?,
-            )
-        } else {
-            self.wal.read(position).map_err(StorageError::Wal)?.1
-        };
-        let shape = self.shape.load();
-        let batch = CompleteBatch::decode(
-            shape.as_ref(),
-            bytes.ok_or(StorageError::Invalid("authoritative value disappeared"))?,
-            self.config().batch_limits,
-        )?;
-        if batch.id() != appended.id
-            || batch.version() != appended.version
-            || batch.digest() != appended.digest
-        {
-            return Err(StorageError::IdentityConflict);
-        }
-        Ok(batch)
+        Ok(member.batch)
     }
 
     /// Produce a scalar reference only from already-validated batch membership.
@@ -3836,10 +3714,9 @@ impl PartitionLog {
         appended: AppendedBatch,
         operation_index: u32,
     ) -> Result<ValueRecordReference, StorageError> {
-        let registered = self
-            .load_authority(appended.address)?
-            .ok_or(StorageError::Invalid("unknown record reference"))?;
-        let reference = registered.reference(operation_index)?;
+        let reference = self
+            .load_member(appended.address)?
+            .reference(operation_index)?;
         if reference.batch_id != appended.id
             || reference.batch_version != appended.version
             || reference.batch_digest != appended.digest
@@ -3849,74 +3726,48 @@ impl PartitionLog {
         Ok(reference)
     }
 
-    fn load_authority(
-        &self,
-        address: PhysicalValueAddress,
-    ) -> Result<Option<Arc<RegisteredBatch>>, StorageError> {
-        match self.references.lookup(address) {
-            Ok(None) => {
-                if self.live_stream {
-                    let adopt_current =
-                        self.state
-                            .lock()
-                            .open_live_extent
-                            .as_ref()
-                            .is_some_and(|open| {
-                                !open.closing
-                                    && address.offset >= open.extent.start
-                                    && address
-                                        .offset
-                                        .checked_add(u64::from(address.len))
-                                        .is_some_and(|end| end <= open.extent.end)
-                            });
-                    if adopt_current {
-                        self.self_adopt_live_extent()?;
-                        if let Some(registered) = self.references.lookup(address)? {
-                            return Ok(Some(registered));
-                        }
-                    }
-                }
-                let fallback = {
-                    let state = self.state.lock();
-                    let replay = state.wal_root.is_some();
-                    let leased = Self::leased_address(&state, address);
-                    if replay || leased {
-                        let allocated = state
-                            .writer
-                            .as_ref()
-                            .map_or(state.appended_end, WalWriter::position);
-                        if address
-                            .offset
-                            .checked_add(u64::from(address.len))
-                            .is_none_or(|end| end > allocated)
-                            || state.wal_root.as_ref().is_some_and(|root| {
-                                root.retired.contains(
-                                    address.offset / self.config().wal_file_bytes
-                                        * self.config().wal_file_bytes,
-                                )
-                            })
-                        {
-                            return Err(StorageError::Invalid(
-                                "WAL member differs from the reference",
-                            ));
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if fallback {
-                    let _admission = self.read_admission()?;
-                    return self.member_authority(address).map(Some);
-                }
-                if self.live_stream {
-                    self.self_adopt_live_extent()?;
-                    return self.references.lookup(address);
-                }
-                Ok(None)
+    /// The batch of the member frame at `address`, decoded from the WAL.
+    fn load_member(&self, address: PhysicalValueAddress) -> Result<MemberBatch, StorageError> {
+        let mismatch = || StorageError::Invalid("WAL member differs from the reference");
+        let end = address
+            .offset
+            .checked_add(u64::from(address.len))
+            .ok_or_else(mismatch)?;
+        if self.live_stream {
+            // Publish the member's group first when the frame is not adopted yet:
+            // its group end bounds what a reader may use.
+            let adopt = {
+                let state = self.state.lock();
+                end > state.appended_end
+                    && state.open_live_extent.as_ref().is_some_and(|open| {
+                        !open.closing
+                            && address.offset >= open.extent.start
+                            && end <= open.extent.end
+                    })
+            };
+            if adopt {
+                self.self_adopt_live_extent()?;
             }
-            result => result,
         }
+        {
+            let state = self.state.lock();
+            let allocated = state
+                .writer
+                .as_ref()
+                .map_or(state.appended_end, WalWriter::position);
+            if end > allocated
+                || state.wal_root.as_ref().is_some_and(|root| {
+                    root.retired.contains(
+                        address.offset / self.config().wal_file_bytes
+                            * self.config().wal_file_bytes,
+                    )
+                })
+            {
+                return Err(mismatch());
+            }
+        }
+        let _admission = self.read_admission()?;
+        self.member_batch(address)
     }
 
     fn position_covers_batch(&self, address: PhysicalValueAddress) -> bool {
@@ -3945,10 +3796,10 @@ impl PartitionLog {
     fn validate_record_authority(
         &self,
         reference: &ValueRecordReference,
-        registered: &RegisteredBatch,
+        member: &MemberBatch,
     ) -> Result<(), StorageError> {
-        registered.validate_reference(reference)?;
-        if registered.group_end() > self.readable_frontier() {
+        member.validate_reference(reference)?;
+        if member.group_end > self.readable_frontier() {
             // A caller may already have written a pre-leased frame while close
             // of the old extent is pending. Its checked WAL member is readable
             // without adoption, but never without a durable frontier.
@@ -3962,22 +3813,20 @@ impl PartitionLog {
     fn load_durable_record_authority(
         &self,
         reference: &ValueRecordReference,
-    ) -> Result<Arc<RegisteredBatch>, StorageError> {
-        let registered = self
-            .load_authority(reference.batch_address)?
-            .ok_or(StorageError::Invalid("unknown record reference"))?;
-        match self.validate_record_authority(reference, &registered) {
+    ) -> Result<MemberBatch, StorageError> {
+        let member = self.load_member(reference.batch_address)?;
+        match self.validate_record_authority(reference, &member) {
             Err(StorageError::NeedsPersistence)
                 if self.position_covers_batch(reference.batch_address) =>
             {
                 // A completed position proof is not a receipt publication.
                 // Consume it through this read's own covering receipt barrier.
                 self.persist_for_read()?;
-                self.validate_record_authority(reference, &registered)?;
+                self.validate_record_authority(reference, &member)?;
             }
             result => result?,
         }
-        Ok(registered)
+        Ok(member)
     }
 
     /// Blocking owner-serving boundary. A position proof can cover bytes without
@@ -3986,7 +3835,7 @@ impl PartitionLog {
     fn load_serving_record_authority(
         &self,
         reference: &ValueRecordReference,
-    ) -> Result<Arc<RegisteredBatch>, StorageError> {
+    ) -> Result<MemberBatch, StorageError> {
         match self.load_durable_record_authority(reference) {
             Err(StorageError::NeedsPersistence) if self.live_stream => {
                 self.persist_for_read()?;
@@ -4045,17 +3894,17 @@ impl PartitionLog {
         self: &Arc<Self>,
         reference: &ValueRecordReference,
     ) -> Result<RecordReadPlan, StorageError> {
-        let registered = self.load_serving_record_authority(reference)?;
+        let member = self.load_serving_record_authority(reference)?;
         let _admission = self.read_admission()?;
-        self.plan_registered_record_read(reference, registered)
+        self.plan_reference_read(reference, &member)
     }
 
-    fn plan_registered_record_read(
+    fn plan_reference_read(
         self: &Arc<Self>,
         reference: &ValueRecordReference,
-        registered: Arc<RegisteredBatch>,
+        authority: &MemberBatch,
     ) -> Result<RecordReadPlan, StorageError> {
-        self.validate_record_authority(reference, &registered)?;
+        self.validate_record_authority(reference, authority)?;
         let address = reference.batch_address;
         let start = reference.descriptor.offset as usize;
         let end = start
@@ -4068,13 +3917,12 @@ impl PartitionLog {
             .ok_or(StorageError::Invalid("authoritative record disappeared"))?;
         Ok(RecordReadPlan {
             member,
-            _authority: Some(registered),
             _log: self.clone(),
         })
     }
     /// Cold leased authority is scoped to this exact member. The captured inode
-    /// and charged descriptors outlive unlocked I/O; neither adoption's round
-    /// gate nor the durable-metadata gate participates in this read barrier.
+    /// outlives unlocked I/O; neither adoption's round gate nor the
+    /// durable-metadata gate participates in this read barrier.
     ///
     /// `address` names the member frame itself (offset including its native
     /// 8-byte header, length the header plus entry), so no descriptor is needed:
@@ -4114,7 +3962,6 @@ impl PartitionLog {
                     .offset_in_file(WalPosition::new(address.offset, address.len)),
                 len: address.len as usize,
             },
-            _authority: None,
             _log: self.clone(),
         };
         #[cfg(test)]
@@ -4152,41 +3999,48 @@ impl PartitionLog {
                     .map(|open| Arc::clone(&open.allocation.file))
             };
             if let Some(file) = captured {
-                let registered = match self.references.lookup(reference.batch_address)? {
-                    Some(registered) => registered,
-                    None => self.member_authority_from_file(reference.batch_address, &file)?,
-                };
-                registered.validate_reference(reference)?;
+                self.member_batch_from_file(reference.batch_address, &file)?
+                    .validate_reference(reference)?;
                 let address = member_address_of_reference(reference)?;
                 if let Some(lease) = self.resolve_leased_member(address)? {
                     return Ok(lease);
                 }
             }
         }
-        let registered = self.load_serving_record_authority(reference)?;
+        let member = self.load_serving_record_authority(reference)?;
         let _admission = self.read_admission()?;
-        let plan = self.plan_registered_record_read(reference, registered)?;
+        let plan = self.plan_reference_read(reference, &member)?;
         self.live_lease(plan, reference.batch_address.offset)
     }
 
-    /// Resolve a durable receipt to its complete inner native CRC frame for
-    /// recovery. Metadata only; the caller reads and validates the frame.
-    pub fn resolve_live_batch(
+    /// [`Self::lease_replayed_batch`] for a batch decoded on its own.
+    #[cfg(test)]
+    pub(crate) fn resolve_live_batch(
         self: &Arc<Self>,
         receipt: AppendedBatch,
     ) -> Result<super::nvmeof::live_storage::LiveRecordLease, StorageError> {
-        let registered = self
-            .load_authority(receipt.address)?
-            .ok_or(StorageError::Invalid("unknown batch receipt"))?;
-        if registered.receipt() != receipt {
+        let member = self.load_member(receipt.address)?;
+        if member.receipt != receipt {
             return Err(StorageError::Invalid("foreign batch receipt"));
         }
-        if registered.group_end() > self.readable_frontier() {
+        self.lease_replayed_batch(receipt, member.group_end)
+    }
+
+    /// Lease the complete inner native CRC frame of a batch for recovery. The
+    /// caller decoded it from the WAL, so `receipt` names that frame and
+    /// `group_end` is the end of its group. Metadata only; the reader of the
+    /// lease reads and validates the frame.
+    pub(crate) fn lease_replayed_batch(
+        self: &Arc<Self>,
+        receipt: AppendedBatch,
+        group_end: u64,
+    ) -> Result<super::nvmeof::live_storage::LiveRecordLease, StorageError> {
+        if group_end > self.readable_frontier() {
             if !self.position_covers_batch(receipt.address) {
                 return Err(StorageError::NeedsPersistence);
             }
             self.persist_for_read()?;
-            if registered.group_end() > self.readable_frontier() {
+            if group_end > self.readable_frontier() {
                 return Err(StorageError::NeedsPersistence);
             }
         }
@@ -4208,7 +4062,6 @@ impl PartitionLog {
         member.len = member.len.checked_add(8).ok_or(StorageError::Capacity)?;
         let plan = RecordReadPlan {
             member,
-            _authority: Some(registered),
             _log: self.clone(),
         };
         self.live_lease(plan, receipt.address.offset)
@@ -4456,17 +4309,12 @@ impl PartitionLog {
         Ok(admission)
     }
 
-    #[cfg(test)]
-    pub(crate) fn evict_authority_cache(&self) {
-        self.references.evict_cache();
-    }
-
     pub(crate) fn read_record_encoded_with_policy(
         &self,
         reference: &ValueRecordReference,
         policy: WalMemberReadPolicy,
     ) -> Result<minibytes::Bytes, StorageError> {
-        let _authority = self.load_durable_record_authority(reference)?;
+        self.load_durable_record_authority(reference)?;
         let _admission = self.read_admission()?;
         self.read_member_range(reference, policy)
     }
@@ -4503,7 +4351,7 @@ impl PartitionLog {
     ) -> Result<(Mutation, RecordReadProfile), StorageError> {
         use std::time::Instant;
         let started = Instant::now();
-        let _authority = self.load_durable_record_authority(reference)?;
+        self.load_durable_record_authority(reference)?;
         let _admission = self.read_admission()?;
         let membership_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let started = Instant::now();
@@ -4523,24 +4371,21 @@ impl PartitionLog {
         ))
     }
 
-    pub fn lookup(&self, id: BatchId) -> Result<Option<AppendedBatch>, StorageError> {
-        self.references.lookup_id(id)
+    /// The newest batch of an operation id that is still in the window.
+    #[cfg(test)]
+    pub(crate) fn lookup(&self, id: BatchId) -> Result<Option<AppendedBatch>, StorageError> {
+        Ok(self.references.lookup_id(id))
     }
 
     pub fn lookup_version(
         &self,
         version: BatchVersion,
     ) -> Result<Option<AppendedBatch>, StorageError> {
-        self.references.lookup_version(version)
+        Ok(self.references.lookup_version(version))
     }
 
     pub fn stats(&self) -> PartitionStats {
-        let state = self.state.lock();
-        let mut stats = state.stats;
-        let references = state.references.stats();
-        stats.registered_records = references.retained_descriptors;
-        stats.reference_metadata_bytes = references.charged_metadata_bytes;
-        stats
+        self.state.lock().stats
     }
 
     pub fn live_file_preparation_stats(&self) -> LiveFilePreparationStats {

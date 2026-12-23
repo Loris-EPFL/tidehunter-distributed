@@ -2987,7 +2987,7 @@ impl ControlContext {
                     for decoded in page.groups {
                         for receipt in decoded.receipts {
                             plans.push(
-                                log.resolve_live_batch(receipt)
+                                log.lease_replayed_batch(receipt, decoded.frame_end)
                                     .map_err(TcpError::component)?,
                             );
                             receipts.push(Receipt {

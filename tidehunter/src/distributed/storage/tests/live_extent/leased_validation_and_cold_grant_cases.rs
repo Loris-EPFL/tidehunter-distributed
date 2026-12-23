@@ -272,13 +272,9 @@ fn cold_grant_bypasses_close_and_metadata_gate_without_promoting_a_prefix() {
         let persistence = log.persistence.lock();
         let lease = log.resolve_live_record(&reference).unwrap();
         assert_eq!(cold_frontiers(&log), before);
-        // A hybrid member address names the frame itself, so this plan
-        // carries no batch descriptor authority (storage/leased_member.rs
-        // documents `authority_bytes() == 0` for that path). The positive
-        // premise is the pinned member range; the payload CRC check runs on
-        // the read below.
+        // A hybrid member address names the frame itself: the premise is the
+        // pinned member range; the payload CRC check runs on the read below.
         let member_address = member_address_of_reference(&reference).unwrap();
-        assert_eq!(lease._plan.authority_bytes(), 0);
         assert_eq!(
             (lease.offset, lease.len),
             (
@@ -287,7 +283,6 @@ fn cold_grant_bypasses_close_and_metadata_gate_without_promoting_a_prefix() {
             ),
             "the cold grant pins exactly the member frame range"
         );
-        log.evict_authority_cache();
         let mut member = vec![0; lease.len as usize];
         lease
             ._plan
@@ -385,7 +380,6 @@ fn cold_grant_rejects_foreign_exact_membership_and_torn_native_frames() {
     let scalar_start = reference.batch_address.offset + 8 + u64::from(reference.descriptor.offset);
     assert!(scalar_start > reference.batch_address.offset + 8);
     write(&extent, reference.batch_address.offset + 8, &[0xff]);
-    log.evict_authority_cache();
     assert!(log.resolve_live_record(&reference).is_err());
     write(&extent, extent.start, &frame);
     // Tear the inner native frame, not the outer live group's zero padding.
@@ -483,7 +477,6 @@ fn cold_grant_rechecks_promotion_and_retains_pin_through_retirement() {
         .unwrap();
     resume.send(()).unwrap();
     let lease = read.join().unwrap().unwrap();
-    log.evict_authority_cache();
     log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
     assert!(log.retire_wal_files(&[0]).is_err());
     let mut bytes = vec![0; lease.len as usize];
