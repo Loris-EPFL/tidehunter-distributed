@@ -3995,6 +3995,8 @@ fn signal_worker_wake(fd: &std::os::fd::OwnedFd) -> Result<(), LocalDbError> {
 
 struct ClientWorker {
     client: Arc<Mutex<Client>>,
+    /// End of the highest extent granted to this owner's writer.
+    granted_end: Arc<std::sync::atomic::AtomicU64>,
     sender: Option<Arc<OwnerSender>>,
     /// The worker owns this fd. Command senders and CQEs add to its counter.
     /// The worker reads it after poll; drop closes it after the queue stops.
@@ -4269,6 +4271,9 @@ mod empty_value_tests;
 
 #[cfg(test)]
 mod save_drain_tests;
+
+#[cfg(test)]
+mod stream_room_tests;
 
 #[cfg(test)]
 mod reduced_key_batch_tests;

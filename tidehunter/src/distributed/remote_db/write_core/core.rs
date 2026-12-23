@@ -382,6 +382,8 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// untrimmed. Diagnostic only: relaxed, nothing is ordered against it.
     pub(crate) retirement_busy_replies: AtomicU64,
     pub value_read_ns: AtomicU64,
+    /// Stops new batches before an owner stream reaches its limits.
+    pub room: super::stream_room::StreamRoom,
     pub admission: Arc<concurrent::Admission>,
     pub concurrent_failure: Arc<AtomicBool>,
     pub first_failure: Arc<OnceLock<super::super::FirstFailure>>,
@@ -410,6 +412,16 @@ impl WriteCore {
         open: OpenState,
     ) -> Result<Arc<Self>, LocalDbError> {
         let admission = concurrent::Admission::for_open(&open);
+        // Admitted batches and the granted extents, with their padding. The
+        // owner is chosen before the admission wait, so writers blocked there
+        // add to it too: the reserve of four budgets covers about three
+        // budgets of such writers on one owner.
+        let room = super::stream_room::StreamRoom::new(
+            open.clients.len(),
+            open.config.storage.wal_file_bytes,
+            (open.config.max_pending_bytes as u64 + open.config.storage.fragment_bytes)
+                .saturating_mul(4),
+        );
         // The actor re-stores this on every advance; a reopen starts from the
         // recovered frontier (an empty epoch 0 before any publication).
         let published_next = open.publisher.published_next;
@@ -467,6 +479,7 @@ impl WriteCore {
             retirement_missing_rows: AtomicU64::new(0),
             retirement_busy_replies: AtomicU64::new(0),
             value_read_ns: AtomicU64::new(0),
+            room,
             concurrent_failure: open.concurrent_failure,
             first_failure: open.first_failure,
             stopped: AtomicBool::new(false),
