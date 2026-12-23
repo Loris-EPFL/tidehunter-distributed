@@ -715,6 +715,48 @@ class MailboxTests(unittest.TestCase):
             with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'active RDMA'):
                 runtime.admit_fabrics(config, 0, {}, '/tmp')
 
+    def test_a_distributed_coordinator_with_native_multipath_is_refused(self):
+        config = {'spec': {'backends': ['tidehunter_nvme_rdma']},
+                  'platform': {'runtime': {'fleet': fleet()}}}
+        addresses = json.dumps([{'ifname': 'eth1', 'addr_info': [{'local': '10.1.0.1'}]}])
+        with patch('shutil.which', return_value='/usr/bin/nvme'), \
+             patch.object(runtime, 'nvme_multipath', return_value='Y'), \
+             self.assertRaisesRegex(runtime.RuntimeSafetyError, 'nvme_core.multipath=N'):
+            runtime.admit_fabrics(config, -1, {}, '/tmp')
+        with patch('shutil.which', return_value='/usr/bin/nvme'), \
+             patch.object(runtime, 'nvme_multipath', return_value='N'), \
+             patch.object(Path, 'is_dir', return_value=True), \
+             patch.object(Path, 'is_char_device', return_value=True), \
+             patch('subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='configfs')), \
+             patch('subprocess.check_output',
+                   side_effect=['link rdma0/1 state ACTIVE netdev eth1', addresses]):
+            proof = runtime.admit_fabrics(config, -1, {}, '/tmp')
+        self.assertEqual(proof['nvme_core_multipath'], 'N')
+
+    def test_native_multipath_takes_one_boot_argument_and_a_reboot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parameter, cmdline = Path(temp) / 'multipath', Path(temp) / 'cmdline'
+            cmdline.write_text('ro root=/dev/nvme0n1p2\n')
+            real = Path.read_text
+            read = lambda path, *a, **kw: real(cmdline if str(path) == '/proc/cmdline' else path,
+                                               *a, **kw)
+            with patch.object(runtime, 'NVME_MULTIPATH', parameter), \
+                 patch.object(Path, 'read_text', read), patch('subprocess.run') as run:
+                parameter.write_text('N\n')
+                self.assertFalse(runtime.boot_single_path_nvme())
+                run.assert_not_called()
+                parameter.write_text('Y\n')
+                self.assertTrue(runtime.boot_single_path_nvme())
+                self.assertEqual([call.args[0] for call in run.call_args_list], [
+                    ['grubby', '--update-kernel=ALL', '--args=nvme_core.multipath=N'],
+                    ['systemctl', 'reboot']])
+                # A second boot that still runs multipath must not reboot again.
+                cmdline.write_text('ro nvme_core.multipath=N\n')
+                run.reset_mock()
+                with self.assertRaises(runtime.RuntimeSafetyError):
+                    runtime.boot_single_path_nvme()
+                run.assert_not_called()
+
     def test_live_rdma_also_loads_tcp_for_private_commissioning(self):
         config = {'spec': {'mode': 'standard-with-live-nvmeof',
                            'backends': ['tidehunter_nvme_rdma']},

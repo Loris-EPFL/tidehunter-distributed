@@ -880,6 +880,42 @@ def pin_irdma_irqs(device, cpus, *, sysfs=Path('/sys'), proc=Path('/proc')):
     return mapping
 
 
+NVME_MULTIPATH = Path('/sys/module/nvme_core/parameters/multipath')
+SINGLE_PATH_BOOT_ARG = 'nvme_core.multipath=N'
+
+
+def nvme_multipath():
+    """'Y' or 'N', or None on a kernel without native NVMe multipath."""
+    try:
+        return NVME_MULTIPATH.read_text().strip()
+    except FileNotFoundError:
+        return None
+
+
+def boot_single_path_nvme():
+    """Reboot this host with native NVMe multipath off; True while rebooting.
+
+    The parameter is read-only, so it takes a boot argument. With multipath on, a
+    second controller of one WAL subsystem could replay writes without an error.
+    """
+    import subprocess
+    if nvme_multipath() != 'Y':
+        return False
+    if SINGLE_PATH_BOOT_ARG in Path('/proc/cmdline').read_text().split():
+        raise RuntimeSafetyError('native NVMe multipath is on despite ' + SINGLE_PATH_BOOT_ARG)
+    subprocess.run(['grubby', '--update-kernel=ALL', '--args=' + SINGLE_PATH_BOOT_ARG],
+                   check=True, timeout=60)
+    subprocess.run(['systemctl', 'reboot'], check=True, timeout=30)
+    return True
+
+
+def require_single_path(multipath):
+    """Refuse a distributed NVMe coordinator that runs native multipath."""
+    if multipath == 'Y':
+        raise RuntimeSafetyError('the coordinator runs native NVMe multipath; boot it with '
+                                 + SINGLE_PATH_BOOT_ARG)
+
+
 def pin_admitted_irqs(links, interface):
     """Pin the admitted RDMA device of `interface`; return the evidence record."""
     pattern = re.compile(r'\blink\s+([^/\s]+)/\d+\s+state\s+ACTIVE\b[^\n]*\bnetdev\s+'
@@ -908,7 +944,10 @@ def admit_fabrics(config, index, clients, root):
         raise RuntimeSafetyError('irq_affinity must be a boolean')
     evidence = {'provider': 'gcp', 'nvme_rdma_requested': nvme_requested,
                 'nvme_tcp_requested': nvme_tcp_requested,
+                'nvme_core_multipath': nvme_multipath(),
                 'valkey_rdma_requested': valkey_requested, 'rdma_requested': requested}
+    if index == -1 and (nvme_requested or nvme_tcp_requested):
+        require_single_path(evidence['nvme_core_multipath'])
     if nvme_requested or nvme_tcp_requested:
         if not shutil.which('nvme'):
             raise RuntimeSafetyError('NVMe-oF requires nvme-cli')

@@ -4370,6 +4370,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
                        for path in sorted(Path("/sys/block").glob("nvme*/device/model"))}
         infiniband = Path("/sys/class/infiniband")
         irdma_version = Path("/sys/module/irdma/version")
+        multipath = Path("/sys/module/nvme_core/parameters/multipath")
         record = {"kernel": command(["uname", "-r"], timeout=10).strip(),
                   "cmdline": Path("/proc/cmdline").read_text().strip(),
                   "os_pretty_name": pretty_name,
@@ -4378,6 +4379,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
                   "cpus": int(command(["nproc"], timeout=10).strip()),
                   "cpu_model": cpu_model,
                   "nvme_models": nvme_models,
+                  "nvme_core_multipath": multipath.read_text().strip() if multipath.is_file() else None,
                   "infiniband": sorted(path.name for path in infiniband.iterdir())
                                  if infiniband.is_dir() else [],
                   "irdma_version": irdma_version.read_text().strip() if irdma_version.is_file() else None,

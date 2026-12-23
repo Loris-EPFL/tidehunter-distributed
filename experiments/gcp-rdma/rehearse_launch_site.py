@@ -196,6 +196,16 @@ def install():
 
     gcp_runtime.qualify_physical_trace = qualify_physical_trace
 
+    def boot_single_path_nvme():
+        _record('nvme_multipath', 'the rehearsal cannot reboot; no boot argument is set')
+        return False
+
+    def require_single_path(multipath):
+        _record('nvme_multipath', 'host multipath ' + str(multipath) + ' accepted')
+
+    gcp_runtime.boot_single_path_nvme = boot_single_path_nvme
+    gcp_runtime.require_single_path = require_single_path
+
     import cloud_controller
     import datetime
 

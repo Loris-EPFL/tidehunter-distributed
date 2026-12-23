@@ -183,6 +183,71 @@ class QualificationBootstrapTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 bootstrap.startup_bound_seconds('fleet', bad)
 
+    def test_only_the_coordinator_reboots_before_the_guest_is_prepared(self):
+        import datetime
+        import signal
+        import urllib.parse
+        import urllib.request
+        deadline = '2030-01-01T00:00:00Z'
+        now = datetime.datetime.fromisoformat(deadline.replace('Z', '+00:00')).timestamp() - 3600
+        members = [{'name': f'run-1-{i}', 'id': str(i + 1), 'rdma_ip': f'10.0.0.{i + 1}'}
+                   for i in range(2)]
+        # A package the host already installed, as after the coordinator's reboot.
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        target = Path(temporary.name) / 'run-1' / 'package'
+        (target / 'source').mkdir(parents=True)
+        with zipfile.ZipFile(target / 'source.zip', 'w'):
+            pass
+        source = hashlib.sha256((target / 'source.zip').read_bytes()).hexdigest()
+        script = bootstrap.fleet_startup_script(
+            'test-bucket', 'run-1', source, deadline, 'b' * 64, 'c' * 64,
+            members=members, rdma_device='irdma0', machine_type='z4m-highmem-16',
+            lifetime_seconds=3600)
+        program = script.split("<<'TIDEHUNTER_BOOTSTRAP'\n", 1)[1].rsplit(
+            '\nTIDEHUNTER_BOOTSTRAP', 1)[0].replace("'/mnt/tidehunter'", repr(temporary.name))
+        package = {'source_sha256': source, 'object_key': 'runs/run-1/package.tar'}
+        for name, reboots in (('run-1-0', True), ('run-1-1', False)):
+            attributes = {'instance/name': name, 'instance/attributes/tidehunter-run-id': 'run-1',
+                          'instance/attributes/tidehunter-source-sha256': source,
+                          'instance/attributes/tidehunter-deadline-utc': deadline,
+                          'instance/service-accounts/default/token': '{"access_token": "t"}'}
+
+            def answer(request, timeout):
+                url = urllib.parse.unquote(request.full_url)
+                if '/computeMetadata/v1/' in url:
+                    body = attributes[url.split('/computeMetadata/v1/')[1]]
+                else:
+                    body = json.dumps(package)  # runtime.json and package.json
+                response = mock.MagicMock()
+                response.__enter__.return_value = response
+                response.headers = {'Metadata-Flavor': 'Google'}
+                response.read.return_value = body.encode()
+                return response
+
+            commands = []
+
+            def run(argv, **options):
+                commands.append(argv)
+                if '--single-path-boot' in argv:
+                    return subprocess.CompletedProcess(argv, bootstrap.REBOOTING_EXIT)
+                raise KeyboardInterrupt('preparation started')
+
+            class Rebooting(BaseException):
+                pass
+
+            with self.subTest(host=name), mock.patch.object(time, 'time', return_value=now), \
+                 mock.patch.object(signal, 'signal'), mock.patch.object(signal, 'setitimer'), \
+                 mock.patch.object(urllib.request, 'build_opener',
+                                   return_value=mock.Mock(open=answer)), \
+                 mock.patch.object(subprocess, 'run', run), \
+                 mock.patch.object(os, '_exit', side_effect=Rebooting), \
+                 mock.patch.object(sys, 'stderr', new_callable=io.StringIO):
+                with self.assertRaises(Rebooting if reboots else KeyboardInterrupt):
+                    exec(compile(program, '<fleet-startup>', 'exec'), {})
+                self.assertEqual(['--single-path-boot' in argv for argv in commands],
+                                 [True] if reboots else [False])
+
     def test_bake_and_pair_startup_bounds_are_enforced(self):
         import datetime
         import signal
