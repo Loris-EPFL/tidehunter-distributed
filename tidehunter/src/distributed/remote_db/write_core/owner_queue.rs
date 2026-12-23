@@ -36,6 +36,9 @@ pub(crate) struct OwnerQueue {
     /// The increasing version of this owner's stream, one acquisition per
     /// owner per allocation window; charged to `LockClass::OwnerOrder`.
     order: ProbedMutex<u64>,
+    /// `order`'s next sequence, stored (Release) under its lock, for the
+    /// worker's poll without it.
+    allocated_below: AtomicU64,
     entries: Box<[OwnerEntry]>,
     head: AtomicU64,
     parked: ParkedAt,
@@ -66,6 +69,7 @@ impl OwnerQueue {
         assert!(capacity != 0, "validated nonzero pending capacity");
         Self {
             order: ProbedMutex::new(1, LockClass::OwnerOrder),
+            allocated_below: AtomicU64::new(1),
             entries: (0..capacity)
                 .map(|_| OwnerEntry {
                     state: AtomicU64::new(0),
@@ -107,6 +111,7 @@ impl OwnerQueue {
         // stream's versions rise even when independent callers encode.
         let sequence = draw();
         *order += 1;
+        self.allocated_below.store(*order, Ordering::Release);
         (owner_sequence, sequence)
     }
 
@@ -121,6 +126,11 @@ impl OwnerQueue {
         entry
             .state
             .store((owner_sequence << 2) | ALLOCATED, Ordering::Release);
+    }
+
+    /// Every reserved owner sequence is below this.
+    pub(crate) fn allocated_below(&self) -> u64 {
+        self.allocated_below.load(Ordering::Acquire)
     }
 
     /// Control enqueue and worker snapshots share the allocation order lock.
