@@ -300,7 +300,7 @@ class CampaignDocumentsTest(unittest.TestCase):
                 "phase_end_index_save": "clean_close",
                 "effective_settings": "effective-settings.json",
                 "read_counters": {},
-                "grant_hits": 0, "submit_samples": 0,
+                "grant_misses": 0, "submit_samples": 0,
             })
         # Row order failure is a postcheck failure and is caught first.
         result["phases"][0], result["phases"][1] = (
