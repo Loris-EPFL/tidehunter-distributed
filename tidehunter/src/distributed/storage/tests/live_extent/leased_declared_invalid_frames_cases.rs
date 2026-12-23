@@ -167,6 +167,29 @@ fn leased_recovered_replay_page_leases_the_stored_frames() {
     }
 }
 
+/// A write admitted before the fence can reach the file after the SEAL: every
+/// reopen reads up to the sealed end only.
+#[test]
+fn leased_frame_behind_the_seal_is_not_recovered() {
+    let (temp, config, log) = fixture();
+    let path = temp.path().join("stream");
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let (_, first) = encoded(&config, vec![batch(&config, 0)]);
+    write(&extent, 0, &first);
+    log.adopt_live_extent(authority(&config), extent.token, first.len() as u64, false)
+        .unwrap();
+    log.persist_appended().unwrap();
+    log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
+    drop(log);
+    let (_, late) = encoded(&config, vec![batch(&config, 1)]);
+    write(&extent, first.len() as u64, &late);
+    for open in 0..2 {
+        let recovered =
+            PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
+        assert_eq!(recovered.receipt_count(), 1, "open {open}");
+    }
+}
+
 #[test]
 fn leased_close_validates_skip_and_suffix_and_releases_tracker() {
     for full in [false, true] {
