@@ -1251,8 +1251,10 @@ fn a_held_latch_below_a_flush_stores_only_synced_blobs(older: bool) {
     put_on(&db, 1, CUT_KEY, 0xa1);
     flush_durable(&db);
     flush_index(&db);
-    // Above the stored head, so a store at this cut moves the region.
+    // Above the stored head, so a store at this cut moves the region. It is
+    // synced, so only the writes above the held cut ask owner 1 to sync.
     put_on(&db, 0, KEPT_KEY, 0x01);
+    flush_durable(&db);
     let core = db.remote_for_test().write_core();
     let held = BatchVersion {
         epoch: core.epoch,
