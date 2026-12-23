@@ -1796,7 +1796,7 @@ impl<P: IndexPosition> LargeTable<P> {
             context,
             cell_id,
             marker_taken: false,
-            _in_flight: in_flight,
+            _in_flight: Some(in_flight),
         };
         let flushed = handle_command(
             loader,
@@ -1828,8 +1828,9 @@ impl<P: IndexPosition> LargeTable<P> {
     /// (a relocation or compaction pass of a versioned engine); not for new
     /// writes, which must go through [`Self::insert`] / [`Self::remove`] so the
     /// cell's frontier is anchored. The cell is locked waiting out any async
-    /// flush, its pending table is promoted, and an unloaded L0 is loaded and
-    /// merged first, so `f` sees the full current index of the cell.
+    /// flush, its pending table is promoted, and the L0 blob of an unloaded
+    /// cell is merged first, so `f` sees the full current index of the cell. An
+    /// unchanged unloaded cell stays unloaded.
     ///
     /// The wait for an in-flight flush is load-bearing, not a convenience:
     /// [`IndexTable::unmerge_flushed`] matches flushed entries to live ones by
@@ -1846,20 +1847,10 @@ impl<P: IndexPosition> LargeTable<P> {
     /// an entry (an empty cell). The cell is never created.
     ///
     /// `f` also receives the entry's current [`IndexLevels`], read under the
-    /// same cell lock, so an update that must reach entries the in-memory table
-    /// does not hold can load the L1 blob or the shard blobs first. The
-    /// distributed hybrid uses this for relocation: a post-promote
-    /// `[INVALID, L1]` cell, or a sharded cell, holds no entry for such a key in
-    /// the in-memory table, so a compare-and-set over `f`'s table alone would
-    /// silently skip it. Native `flusher.rs` `handle_command` pre-loads those
-    /// rows for the same reason before `RelocationUpdates::apply`.
-    ///
-    /// `f` may load index blobs under the cell lock. That matches the native
-    /// relocation path, which loads them under the same row lock
-    /// (`sync_flush_for_relocation` -> `sync_flush` -> `handle_command`), and
-    /// [`Self::maybe_load`] already loads the L0 blob there. Loading before the
-    /// lock is not equivalent: a concurrent promote can replace the levels
-    /// between the load and the update.
+    /// same cell lock. Index blobs are read without the row lock, as a native
+    /// relocation flush reads them (see [`Self::sync_flush_for_relocation`]):
+    /// the cell is marked with a pending flush meanwhile, so its levels do not
+    /// change, a drop of the cell waits, and writes stay in the overlay.
     #[cfg(feature = "experimental-distributed")]
     #[cfg_attr(
         not(test),
@@ -1875,38 +1866,86 @@ impl<P: IndexPosition> LargeTable<P> {
         loader: &L,
         f: impl FnOnce(&mut IndexTable<P>, &IndexLevels) -> Result<(R, bool), L::Error>,
     ) -> Result<Option<R>, CellUpdateError<L::Error>> {
-        self.update_cell_index_with_cleanup(context, cell, loader, f, |_, _| {})
+        type NoRead<P, E> = fn(Option<&IndexTable<P>>, &IndexLevels) -> Result<(), E>;
+        self.update_cell_index_with_cleanup(
+            context,
+            cell,
+            loader,
+            |_, _| None::<NoRead<P, L::Error>>,
+            |index, levels, _| f(index, levels),
+            |_, _| {},
+        )
     }
 
-    /// [`Self::update_cell_index`] with a cleanup step that still runs under
-    /// the same row lock after the update, so a derived cache (the value LRU)
-    /// is invalidated without releasing and reacquiring the row.
+    /// [`Self::update_cell_index`] with reads of the levels below L0 and a
+    /// cleanup step.
+    ///
+    /// `below` sees the in-memory table under the row lock and returns the read
+    /// that `f` needs, if any. That read runs without the row lock and gets the
+    /// L0 blob of an unloaded cell; `f` gets its result. `cleanup` runs under
+    /// the same row lock as `f`, so a derived cache (the value LRU) is
+    /// invalidated without releasing and reacquiring the row.
     #[cfg(feature = "experimental-distributed")]
-    pub(crate) fn update_cell_index_with_cleanup<L: Loader<Position = P>, R>(
+    pub(crate) fn update_cell_index_with_cleanup<L, B, D, R>(
         &self,
         context: &KsContext,
         cell: &CellId,
         loader: &L,
-        f: impl FnOnce(&mut IndexTable<P>, &IndexLevels) -> Result<(R, bool), L::Error>,
+        below: impl FnOnce(&IndexTable<P>, &IndexLevels) -> Option<B>,
+        f: impl FnOnce(&mut IndexTable<P>, &IndexLevels, Option<D>) -> Result<(R, bool), L::Error>,
         cleanup: impl FnOnce(&mut LargeTableEntry<P>, &R),
-    ) -> Result<Option<R>, CellUpdateError<L::Error>> {
+    ) -> Result<Option<R>, CellUpdateError<L::Error>>
+    where
+        L: Loader<Position = P>,
+        B: FnOnce(Option<&IndexTable<P>>, &IndexLevels) -> Result<D, L::Error>,
+    {
         let mut row = self
             .lock_cell_waiting_for_flush_checked(context, cell)
             .map_err(CellUpdateError::Background)?;
         let Some(entry) = row.try_entry_mut(cell) else {
             return Ok(None);
         };
+        // Read before `promote_pending`, as a flush does (see
+        // `unload_if_ks_enabled`).
+        let last_processed = loader.last_processed();
         entry.promote_pending(loader);
         if entry.state.is_empty() {
             return Ok(None);
         }
+        let below = below(&entry.data, &entry.levels);
+        let l0 = entry.as_unloaded_state().and_then(|_| entry.levels.l0());
+        let (mut row, l0, read) = if below.is_none() && l0.is_none() {
+            (row, None, None)
+        } else {
+            entry.pending_last_processed = Some(last_processed);
+            let levels = entry.levels.clone();
+            drop(row);
+            let mark = PendingRelocationFlush {
+                table: self,
+                context,
+                cell_id: cell,
+                marker_taken: false,
+                _in_flight: None,
+            };
+            let l0 = l0
+                .map(|position| loader.load(&context.ks_config, position))
+                .transpose()
+                .map_err(CellUpdateError::Loader)?;
+            let read = below
+                .map(|read| read(l0.as_ref(), &levels))
+                .transpose()
+                .map_err(CellUpdateError::Loader)?;
+            (mark.unmark(), l0, read)
+        };
+        let Some(entry) = row.try_entry_mut(cell) else {
+            return Ok(None);
+        };
+        entry.promote_pending(loader);
         let result = entry
-            .update_index(loader, f)
+            .update_index(l0, |index, levels| f(index, levels, read))
             .map_err(CellUpdateError::Loader)?;
-        if let Some(result) = &result {
-            cleanup(entry, result);
-        }
-        Ok(result)
+        cleanup(entry, &result);
+        Ok(Some(result))
     }
 
     fn ks_rows(&self, ks: &KeySpaceDesc) -> &<P as IndexPosition>::Rows<Row<P>> {
@@ -3055,13 +3094,34 @@ pub(crate) type LevelPositions = SmallVec<[WalPosition; INLINE_LEVELS]>;
 /// flush) clears the cell's pending-flush marker and leaves the cell as it
 /// was, so later flushes and waits on the cell do not wedge. Holds
 /// `LargeTable::relocation_flushes` shared until then.
+///
+/// `update_cell_index_with_cleanup` uses it too, to mark a cell while it reads
+/// index blobs without the row lock. It writes none, so it takes no
+/// `relocation_flushes`.
 struct PendingRelocationFlush<'a, P: IndexPosition> {
     table: &'a LargeTable<P>,
     context: &'a KsContext,
     cell_id: &'a CellId,
     /// Set by the completion once it has taken the cell's pending marker.
     marker_taken: bool,
-    _in_flight: RwLockReadGuard<'a, ()>,
+    _in_flight: Option<RwLockReadGuard<'a, ()>>,
+}
+
+#[cfg(feature = "experimental-distributed")]
+impl<'a, P: IndexPosition> PendingRelocationFlush<'a, P> {
+    /// Locks the cell's row and clears the marker: the blob reads are done.
+    fn unmark(mut self) -> RowGuard<'a, P> {
+        let (table, context, cell_id) = (self.table, self.context, self.cell_id);
+        let mutex = context.ks_config.mutex_for_cell(cell_id);
+        let mut row = table
+            .ks_rows(&context.ks_config)
+            .lock(mutex, &context.large_table_contention);
+        if let Some(entry) = row.try_entry_mut(cell_id) {
+            entry.abort_relocation_flush();
+        }
+        self.marker_taken = true;
+        row
+    }
 }
 
 impl<P: IndexPosition> PendingRelocationFlush<'_, P> {
@@ -4110,16 +4170,18 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         Ok(())
     }
 
-    /// The locked half of [`LargeTable::update_cell_index`]: loads the cell if
-    /// needed, runs `f` on the merged table and marks the entry dirty when `f`
-    /// changed it. The entry is not `Empty` (the caller treats that as absent),
-    /// so the `Loaded -> DirtyLoaded` edge here never needs a frontier anchor.
+    /// The locked half of [`LargeTable::update_cell_index`]: runs `f` on the
+    /// merged table of the cell and marks the entry dirty when `f` changed it.
+    /// An unloaded cell merges `l0`, its L0 blob, with the overlay, and keeps
+    /// the result only if it changed or its key space never unloads. The entry
+    /// is not `Empty` (the caller treats that as absent), so the edge to
+    /// `DirtyLoaded` here never needs a frontier anchor.
     #[cfg(feature = "experimental-distributed")]
-    fn update_index<L: Loader<Position = P>, R>(
+    fn update_index<R, E>(
         &mut self,
-        loader: &L,
-        f: impl FnOnce(&mut IndexTable<P>, &IndexLevels) -> Result<(R, bool), L::Error>,
-    ) -> Result<Option<R>, L::Error> {
+        l0: Option<IndexTable<P>>,
+        f: impl FnOnce(&mut IndexTable<P>, &IndexLevels) -> Result<(R, bool), E>,
+    ) -> Result<R, E> {
         debug_assert!(!self.state.is_empty(), "update_index on an empty entry");
         // `unmerge_flushed` identifies flushed entries logically, so a mutation
         // while a flush is in flight could be unmerged away at its completion.
@@ -4127,15 +4189,34 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             self.pending_last_processed.is_none(),
             "update_index while an async flush is in flight"
         );
-        self.maybe_load(loader)?;
-        // Disjoint fields: `data` is the table `f` mutates, `levels` is the
-        // read-only description of the blobs below it.
-        let (result, changed) = f(self.data.make_mut(), &self.levels)?;
-        if changed {
-            self.state.mark_dirty();
+        let Some(unloaded) = self.as_unloaded_state() else {
+            // Disjoint fields: `data` is the table `f` mutates, `levels` is the
+            // read-only description of the blobs below it.
+            let (result, changed) = f(self.data.make_mut(), &self.levels)?;
+            if changed {
+                self.state.mark_dirty();
+            }
+            self.report_loaded_keys_count();
+            return Ok(result);
+        };
+        debug_assert_eq!(
+            l0.is_some(),
+            self.levels.l0().is_some(),
+            "an unloaded cell is updated with its L0 blob"
+        );
+        let mut merged = l0.unwrap_or_default();
+        merged.merge_dirty_no_clean(&self.data);
+        let (result, changed) = f(&mut merged, &self.levels)?;
+        if changed || self.context.ks_config.unloading_disabled() {
+            self.data = ArcCow::new_owned(merged);
+            self.state = if changed || matches!(unloaded, UnloadedState::Dirty) {
+                LargeTableEntryState::DirtyLoaded
+            } else {
+                LargeTableEntryState::Loaded
+            };
+            self.report_loaded_keys_count();
         }
-        self.report_loaded_keys_count();
-        Ok(Some(result))
+        Ok(result)
     }
 
     /// Pass 1 helper: queues a normal async flush if this entry is dirty and its
