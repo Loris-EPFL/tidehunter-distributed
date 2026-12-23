@@ -141,13 +141,12 @@ fn a_packed_data_break_fail_stops_and_keeps_the_confirmed_writes() {
         },
     );
     let db = fixture.open();
-    db.write_batch(batch(&fixture, 1, 1), vec![put(1, 1)])
-        .expect("the first write is confirmed");
+    on_owner(1, || db.write_batch(vec![put(1, 1)])).expect("the first write is confirmed");
     db.core.clients[1]
         .client
         .lock()
         .leased_test_fail_write(-libc::ENODEV);
-    db.write_batch(batch(&fixture, 1, 2), vec![put(2, 2)])
+    on_owner(1, || db.write_batch(vec![put(2, 2)]))
         .expect_err("a lost completion is never confirmed");
     assert!(db.core.ensure_healthy().is_err(), "the database fail-stops");
     let first = db
@@ -170,8 +169,7 @@ fn a_packed_data_break_fail_stops_and_keeps_the_confirmed_writes() {
     drop(db);
     let mut reopened = fixture.open();
     assert_eq!(value(&mut reopened, 1), Some(vec![1; 32]));
-    reopened
-        .write_batch(batch(&fixture, 1, 3), vec![put(3, 3)])
+    on_owner(1, || reopened.write_batch(vec![put(3, 3)]))
         .expect("the reopened database accepts a new write");
     assert_eq!(value(&mut reopened, 3), Some(vec![3; 32]));
 }
