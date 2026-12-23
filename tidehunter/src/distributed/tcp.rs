@@ -355,6 +355,12 @@ const ARCHIVE_SHARD_BUDGET: Duration = Duration::from_secs(30);
 /// still ends with a timeout error.
 const FENCE_SYNC_BYTES_PER_SECOND: u64 = 100 << 20;
 
+/// What a fence adds to a time limit for writing back `unsynced_bytes`: the
+/// client's deadline and the owner's flush barrier both grow by it.
+fn fence_write_back(unsynced_bytes: u64) -> Duration {
+    Duration::from_secs(unsynced_bytes.div_ceil(FENCE_SYNC_BYTES_PER_SECOND))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TcpLimits {
     pub max_frame_bytes: usize,
@@ -1157,9 +1163,8 @@ impl Request {
             }
             // The fence writes back the unsynced tail of the stream it seals.
             Self::Fence { unsynced_bytes, .. } => {
-                let write_back =
-                    Duration::from_secs(unsynced_bytes.div_ceil(FENCE_SYNC_BYTES_PER_SECOND));
-                return data_timeout.max(LIFECYCLE_TIMEOUT.saturating_add(write_back));
+                return data_timeout
+                    .max(LIFECYCLE_TIMEOUT.saturating_add(fence_write_back(*unsynced_bytes)));
             }
             // The owner exports every retained file before it replies.
             Self::OpenLiveArchive { archive_shards, .. } => {
