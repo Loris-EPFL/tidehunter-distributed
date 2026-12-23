@@ -345,6 +345,23 @@ fn validate_bounds_rejects_streams_and_cells() {
     assert!(error.to_string().contains("cells"), "{error}");
 }
 
+#[test]
+fn a_region_file_above_64_mib_is_read() {
+    let (_dir, path) = path();
+    let mut store = HybridRegionStore::new(path.clone());
+    store.store(region(v(1, 1))).expect("store");
+    // Trailing bytes stand in for the cells of a large region.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open the file")
+        .set_len(64 * 1024 * 1024 + 1)
+        .expect("sparse length");
+    HybridRegionStore::read(&path)
+        .expect("a large region is read")
+        .expect("the region exists");
+}
+
 fn region_with_streams(count: usize) -> HybridControlRegion {
     let mut over = region(v(1, 1));
     over.streams = (0..count)
