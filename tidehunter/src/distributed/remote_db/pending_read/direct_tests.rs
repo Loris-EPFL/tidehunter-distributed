@@ -587,29 +587,40 @@ fn a_read_deadline_blames_only_the_owner_that_did_not_answer() {
     assert_eq!(
         error.late_owners(),
         [0],
-        "the owner never asked is not blamed"
+        "the owner that answered is not blamed"
     );
+    drop(stalled);
+}
+
+#[test]
+fn a_cold_page_asks_every_owner_at_once() {
+    let case = MultiOwnerCase::with_timeout(2, 1, BLAME_TIMEOUT);
+    let stalled = [
+        case.reads.direct.stall_control_for_test(0),
+        case.reads.direct.stall_control_for_test(1),
+    ];
+    let error = case
+        .reads
+        .read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT, None)
+        .expect_err("no owner answers");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert_eq!(error.late_owners(), [0, 1], "both owners were asked");
     drop(stalled);
 }
 
 #[test]
 fn an_owner_asked_with_little_time_left_is_not_blamed() {
     let case = MultiOwnerCase::with_timeout(2, 1, BLAME_TIMEOUT);
-    let slow = case.reads.direct.stall_control_for_test(0);
-    let stalled = case.reads.direct.stall_control_for_test(1);
-    let reads = Arc::clone(&case.reads);
-    let positions = case.positions.clone();
-    let reader = std::thread::spawn(move || {
-        reads.read_members_before(&positions, Instant::now() + BLAME_TIMEOUT, None)
-    });
-    // The first owner answers only after more than half of the deadline has
-    // passed: the passing time is the condition under test.
-    std::thread::sleep(BLAME_TIMEOUT * 5 / 8);
-    drop(slow);
-    let error = reader
-        .join()
-        .expect("reader thread completes")
-        .expect_err("the second owner gets too little time");
+    let stalled = case.reads.direct.stall_control_for_test(0);
+    // Less than half of the read timeout is left when the owner is asked.
+    let error = case
+        .reads
+        .read_members_before(
+            &case.positions,
+            Instant::now() + BLAME_TIMEOUT * 3 / 8,
+            None,
+        )
+        .expect_err("the owner gets too little time");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     assert!(
         error.late_owners().is_empty(),
