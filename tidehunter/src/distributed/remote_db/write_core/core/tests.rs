@@ -115,9 +115,11 @@ fn finish_failure_releases_every_waiter_without_reusing_unknowns() {
     let fixture = Fixture::new();
     let database = fixture.open();
     let core = Arc::clone(&database.core);
-    let sequence = core
-        .sequencer
-        .allocate(fixture.config.storage.database, core.epoch);
+    let sequence = core.sequencer.allocate(
+        fixture.config.storage.database,
+        core.epoch,
+        Default::default(),
+    );
     let version = BatchVersion {
         epoch: core.epoch,
         sequence,

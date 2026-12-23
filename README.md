@@ -25,9 +25,9 @@ Each key space has a name and some parameters are configured per key space.
 The sharded-WAL path keeps its WAL, index, read-grant protocol, durability
 receipts, and existing locks independent of transport. A common engine
 `Transport` selects the default TCP path or explicit OFI endpoint; OFI then
-selects EFA, EFA-direct, generic verbs, or software TCP. IB, RoCE, and Falcon
-share the verbs API when supported by the local provider, but are not
-interchangeable network technologies; EFA uses a separate SRD provider.
+selects generic verbs or software TCP. IB, RoCE, and Falcon share the verbs API
+when supported by the local provider, but are not interchangeable network
+technologies.
 
 Configuration is structured, for example:
 
@@ -43,9 +43,30 @@ linkage is opt-in. See
 [distributed comparison protocol](docs/distributed/KV_COMPARISON_PROTOCOL.md)
 for capability, evidence, and benchmark-label requirements.
 
-The structured transport configuration uses wire protocol 11. Rebuild all
-participants and regenerate deployment configurations together; older binary
-and string-transport configurations are not compatible with this cutover.
+The control protocol is number 48. A peer with another protocol number or
+transport mode is refused, so rebuild all participants together. See the
+[distributed architecture](docs/distributed/ARCHITECTURE.md).
+
+### Guarantees compared with single-node
+
+Distributed Tidehunter keeps values in one WAL per owner host and the index on a
+coordinator. The goal is the single-node contract.
+
+| Property | Distributed | Why |
+|---|---|---|
+| When a write returns | Same: the value is in a WAL page cache and in the index, no fsync | The WAL is on an owner host |
+| Every later read sees a returned write or a newer one | Same | |
+| A batch is visible whole | Same | One index transaction per batch |
+| The newest write of a key wins | Same | Order is the coordinator's version |
+| State after a crash is a prefix of the write order | Same | Recovery stops at the first missing batch on any owner |
+| Flush makes every earlier write durable | Same | |
+| What a crash can lose | **Weaker**: as single-node, recovery stops at the first missing write and drops returned writes after it; but the gap is wider: an earlier write can still be in flight to another owner, so even a coordinator crash alone can lose a returned write. A returned flush protects everything before it | Writes reach several owners over the network |
+| An error from a write | **Weaker**: a timed-out write can still be applied | The write runs on other machines |
+| Largest batch | **Weaker**: one frame, within the configured batch and group limits (at most 64 MiB) | Single-node bounds a batch by one WAL fragment (`frag_size`) |
+| Availability | **Weaker**: a failed owner stops the database until reopen; owners hold no copies | More machines, no replication |
+| One writer at a time | Same, by a lease instead of a file lock | |
+| Loss of power on the coordinator host | **Stronger**: returned writes stay in the owners' page caches, subject to the crash row above | The data is on other machines |
+| Range iterators | Same: live, no snapshot | |
 
 # Key distribution
 

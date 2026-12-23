@@ -94,26 +94,33 @@ impl OwnerQueue {
     }
 
     #[cfg(test)]
-    pub(crate) fn reserve(&self, allocate: impl FnOnce() -> u64) -> (u64, u64) {
-        let mut order = self.order.lock();
-        self.reserve_ordered(&mut order, allocate)
+    pub(crate) fn reserve(&self, draw: impl FnOnce() -> u64) -> (u64, u64) {
+        let reserved = self.reserve_ordered(&mut self.order.lock(), draw);
+        self.announce(reserved.0);
+        reserved
     }
 
-    fn reserve_ordered(&self, order: &mut u64, allocate: impl FnOnce() -> u64) -> (u64, u64) {
+    fn reserve_ordered(&self, order: &mut u64, draw: impl FnOnce() -> u64) -> (u64, u64) {
         let owner_sequence = *order;
         assert!(owner_sequence < u64::MAX >> 2, "owner generation exhausted");
-        // Global allocation inside this owner lock makes each physical stream's
-        // versions strictly increasing even when independent callers encode.
-        let sequence = allocate();
+        // The global sequence is drawn inside this owner lock, so each physical
+        // stream's versions rise even when independent callers encode.
+        let sequence = draw();
+        *order += 1;
+        (owner_sequence, sequence)
+    }
+
+    /// Marks a reserved entry ALLOCATED; its reserver calls this before
+    /// [`Self::ready`]. Until then the worker finds the head not allocated and
+    /// stops there, as it does at an ALLOCATED one: only a READY entry is
+    /// taken, so no incomplete frame precedes a later one and a control
+    /// waiting behind it keeps waiting.
+    pub(super) fn announce(&self, owner_sequence: u64) {
         let entry = self.entry(owner_sequence);
         *entry.batch.lock() = None;
-        // Release announces the initialized generation. The worker stops at
-        // ALLOCATED; no incomplete frame can precede an acknowledged later one.
         entry
             .state
             .store((owner_sequence << 2) | ALLOCATED, Ordering::Release);
-        *order += 1;
-        (owner_sequence, sequence)
     }
 
     /// Control enqueue and worker snapshots share the allocation order lock.

@@ -49,7 +49,7 @@ struct Reservation<'a> {
 impl Reservation<'_> {
     fn allocate(mut self, sequencer: &Sequencer) -> u64 {
         self.claimed = true;
-        sequencer.allocate([1; 16], 1)
+        sequencer.allocate([1; 16], 1, WriteGrant::default())
     }
 }
 impl Drop for Reservation<'_> {
@@ -303,7 +303,7 @@ fn empty_slot_is_not_an_allocated_zero_generation() {
 #[test]
 fn an_allocation_derives_the_batch_id_from_its_version() {
     let sequencer = Sequencer::with_next(2, 7);
-    let sequence = sequencer.allocate([9; 16], 3);
+    let sequence = sequencer.allocate([9; 16], 3, WriteGrant::default());
     let id = sequencer.slot(sequence).data.lock().id;
     assert_eq!(
         id,
@@ -317,7 +317,7 @@ fn an_allocation_derives_the_batch_id_from_its_version() {
 #[test]
 fn claim_has_one_winner_and_a_loser_does_nothing() {
     let sequencer = Sequencer::new(2);
-    let seq = sequencer.allocate([1; 16], 1);
+    let seq = sequencer.allocate([1; 16], 1, WriteGrant::default());
     assert_eq!(seq, 0, "the first allocation is sequence 0");
     sequencer
         .transition(seq, Resolution::Allocated, Resolution::Ready)
@@ -364,7 +364,7 @@ fn claim_has_one_winner_and_a_loser_does_nothing() {
 #[test]
 fn claim_loses_quietly_on_a_non_durable_generation() {
     let sequencer = Sequencer::new(2);
-    let seq = sequencer.allocate([3; 16], 1);
+    let seq = sequencer.allocate([3; 16], 1, WriteGrant::default());
     // Allocated, not Durable: the claim loses and changes nothing.
     assert!(
         !sequencer.claim(seq).unwrap(),
@@ -384,7 +384,7 @@ fn wait_spinning_takes_an_outcome_installed_before_the_spin() {
     let sequencer = Sequencer::new(4);
     let version = BatchVersion {
         epoch: 1,
-        sequence: sequencer.allocate([3; 16], 1),
+        sequence: sequencer.allocate([3; 16], 1, WriteGrant::default()),
     };
     let counters = crate::distributed::nvmeof::live_metrics::LiveNvmeCounters::default();
     {
@@ -417,7 +417,7 @@ fn wait_spinning_without_an_outcome_counts_a_skip() {
     let sequencer = Sequencer::new(4);
     let version = BatchVersion {
         epoch: 1,
-        sequence: sequencer.allocate([3; 16], 1),
+        sequence: sequencer.allocate([3; 16], 1, WriteGrant::default()),
     };
     let counters = crate::distributed::nvmeof::live_metrics::LiveNvmeCounters::default();
     sequencer
