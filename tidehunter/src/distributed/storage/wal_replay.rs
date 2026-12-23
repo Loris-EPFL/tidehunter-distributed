@@ -92,6 +92,9 @@ const MEMBER_MISMATCH: &str = "WAL member differs from the reference";
 /// Read bound of the WAL root: `MAX_ROOT_ENTRIES` seals of 49 bytes and as
 /// many retired ranges of 16 bytes, with room to spare.
 const MAX_ROOT_BYTES: u64 = 2 * 1024 * 1024;
+// A seal, a retired range and a pending retirement per entry, and a header.
+const _: () =
+    assert!((49 + 16 + 33) * retired_files::MAX_ROOT_ENTRIES as u64 + 4096 <= MAX_ROOT_BYTES);
 pub(super) const FRAME_BOUNDARY: &str = "replay position is not a frame boundary";
 
 /// How a page scan must treat its start offset.

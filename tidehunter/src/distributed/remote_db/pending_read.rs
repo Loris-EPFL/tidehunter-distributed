@@ -27,8 +27,9 @@ pub use read_trace::ReadTraceSnapshot;
 pub(crate) use read_trace::{ReadTraceCallGuard, ReadTraceChild};
 
 /// Builder of the deterministic position hash used by the direct grant
-/// snapshots, page deduplication and the read rings' maps. The keys are engine
-/// positions and numbers this process assigns, never caller text.
+/// snapshots, page deduplication, the read rings' maps and the owner's version
+/// window. The keys are engine positions, versions and numbers this process
+/// assigns, never caller text.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PositionHashBuilder;
 
@@ -86,9 +87,20 @@ impl std::hash::BuildHasher for PositionHashBuilder {
     }
 }
 
-/// Descriptors needed per owner beyond one for each attached WAL file: new
-/// files, sessions and rings.
-const FD_HEADROOM_PER_OWNER: u64 = 256;
+/// Descriptors needed per owner beyond the archived WAL files: the files the
+/// owner writes during this run (one subsystem of them), sessions and rings.
+const FD_HEADROOM_PER_OWNER: u64 = crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM;
+
+/// Warn when the soft open-file limit is too low for `archived` WAL files over
+/// `owners` owners and the files this run adds. Called before any namespace
+/// opens: each attached file holds a descriptor.
+pub(super) fn warn_low_fd_limit(archived: u64, owners: usize) {
+    if let Ok(limits) = std::fs::read_to_string("/proc/self/limits")
+        && let Some(warning) = fd_limit_warning(&limits, archived, owners)
+    {
+        eprintln!("{warning}");
+    }
+}
 
 /// The warning for a soft open-file limit (from `/proc/self/limits`) below what
 /// attaching `files` WAL files needs. Reads attach one descriptor per file and
@@ -104,7 +116,7 @@ fn fd_limit_warning(limits: &str, files: u64, owners: usize) -> Option<String> {
     let need = files + owners as u64 * FD_HEADROOM_PER_OWNER;
     (soft < need).then(|| {
         format!(
-            "open file limit {soft} is below the {need} that reads of {files} WAL files on {owners} owners need; raise LimitNOFILE"
+            "open file limit {soft} is below the {need} that reads of {files} archived WAL files and the new files of {owners} owners need; raise LimitNOFILE"
         )
     })
 }
@@ -378,11 +390,6 @@ impl ReadService {
             config.timeout,
             startups,
         )?;
-        if let Ok(limits) = std::fs::read_to_string("/proc/self/limits")
-            && let Some(warning) = fd_limit_warning(&limits, direct.attachable_wal_files(), owners)
-        {
-            eprintln!("{warning}");
-        }
         Ok(Self {
             state,
             direct: Arc::new(direct),
@@ -468,6 +475,12 @@ impl ReadService {
     #[cfg(test)]
     pub(super) fn direct_checked_out_rings_for_test(&self) -> usize {
         self.direct.checked_out_rings_for_test()
+    }
+
+    /// Take every ring a read of `owner` may claim until the guard drops.
+    #[cfg(test)]
+    pub(super) fn hold_rings_for_test(&self, owner: usize) -> impl Drop + '_ {
+        self.direct.hold_rings_for_test(Some(owner))
     }
 
     #[cfg(test)]

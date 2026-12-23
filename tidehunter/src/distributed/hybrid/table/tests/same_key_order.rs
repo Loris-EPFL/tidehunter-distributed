@@ -245,10 +245,6 @@ impl Order {
         self.table.advance_applied(version(next));
     }
 
-    fn durable(&self, next: u64) {
-        self.cuts.set_durable(version(next));
-    }
-
     /// Flushes every dirty cell at the current flush frontier and unloads it.
     fn flush(&self) {
         let frontier = self.table.last_processed();
@@ -441,7 +437,6 @@ fn batches_committed_in_reverse_order_keep_the_newer_version() {
                     for (key, expected) in NEWER_STATE.iter().enumerate() {
                         assert_eq!(fixture.live(key), *expected, "{case}: key {key}");
                     }
-                    fixture.durable(4);
                     fixture.applied(4);
                     fixture.flush();
                     for (key, expected) in NEWER_STATE.iter().enumerate() {
@@ -457,7 +452,7 @@ fn batches_committed_in_reverse_order_keep_the_newer_version() {
 /// while the older put is held and after it applies; then when the flush cut
 /// lies between the two (the put goes to disk, the tombstone stays in memory),
 /// when the cut passes both, and across reopens. While the put is held the cut
-/// cannot lie between them, so the durable front holds it there afterwards.
+/// cannot lie between them, so the applied front holds it there afterwards.
 #[test]
 fn a_late_older_put_never_revives_a_deleted_key() {
     for on_disk_before in [false, true] {
@@ -479,7 +474,6 @@ fn a_late_older_put_never_revives_a_deleted_key() {
                     ..small_config()
                 },
             );
-            fixture.durable(2);
             if on_disk_before {
                 fixture.put(1, 0);
             }
@@ -490,10 +484,9 @@ fn a_late_older_put_never_revives_a_deleted_key() {
             fixture.flush();
             assert_eq!(fixture.live(0), None, "{case}: the older put is held");
             fixture.put(2, 0);
-            fixture.applied(5);
+            fixture.applied(3);
             assert_eq!(fixture.live(0), None, "{case}: the older put applied late");
             // The cut lies between the put (2) and the delete (4).
-            fixture.durable(3);
             fixture.flush();
             assert_eq!(fixture.live(0), None, "{case}: cut between the two");
             assert_eq!(fixture.table.stored_cut(), version(3), "{case}");
@@ -503,7 +496,7 @@ fn a_late_older_put_never_revives_a_deleted_key() {
                 assert_eq!(fixture.live(0), None, "{case}: after replaying the delete");
                 continue;
             }
-            fixture.durable(10);
+            fixture.applied(5);
             fixture.flush();
             assert_eq!(fixture.live(0), None, "{case}: cut above both");
             assert_eq!(fixture.table.stored_cut(), version(5), "{case}");
@@ -533,7 +526,6 @@ fn a_late_older_write_never_enters_the_value_cache() {
                 },
                 small_config(),
             );
-            fixture.durable(100);
             fixture.put(1, 0);
             fixture.applied(2);
             fixture.flush();
@@ -609,7 +601,6 @@ fn a_checkpoint_excludes_a_held_write_and_the_newer_one_above_it() {
         },
         small_config(),
     );
-    fixture.durable(100);
     fixture.put(1, 0);
     fixture.applied(2);
     // Version 2 is held.
@@ -658,7 +649,6 @@ fn writes_arriving_while_a_flush_runs_survive_it() {
         },
         small_config(),
     );
-    fixture.durable(100);
     fixture.put(1, 0);
     // Version 2 is held; the flush below captures the cut 2.
     fixture.put(3, 0);
@@ -722,7 +712,6 @@ fn a_flat_promotion_racing_a_late_write_keeps_it() {
             },
             small_config(),
         );
-        fixture.durable(100);
         fixture.put(1, 0);
         // Version 2 is held.
         fixture.put(3, 0);
@@ -803,7 +792,6 @@ fn level_promotion_keeps_the_newer_version_of_late_writes() {
         let baseline: Vec<_> = (0..64).map(|key| (key, false)).collect();
         fixture.publish(1, &baseline);
         fixture.applied(2);
-        fixture.durable(2);
         fixture.flush();
         // Version 2 (the lower half) is held; version 4 (every second key)
         // applies first.
@@ -831,12 +819,11 @@ fn level_promotion_keeps_the_newer_version_of_late_writes() {
             }
         };
         check(&fixture, "applied late");
-        fixture.applied(5);
+        fixture.applied(3);
         // The older versions go down first, the newer stay in memory.
-        fixture.durable(3);
         fixture.flush();
         check(&fixture, "cut between");
-        fixture.durable(100);
+        fixture.applied(5);
         fixture.flush();
         check(&fixture, "cut above");
         let levels = fixture.levels(0);
@@ -877,7 +864,6 @@ fn a_flush_applies_a_committed_older_batch_that_is_still_pending() {
             .0
             .write()
             .fp_promote_dirty_pending = FailPoint::latch(latch);
-        fixture.durable(100);
         fixture.put(3, 0);
         // Two members, so staged in the pending table; the promotion thread is
         // parked before it can apply them.
@@ -920,7 +906,6 @@ fn iterators_never_yield_a_late_older_write_over_a_newer_one() {
             },
             small_config(),
         );
-        fixture.durable(100);
         fixture.publish(1, &[(0, false), (1, false), (2, false), (3, false)]);
         fixture.applied(2);
         fixture.flush();
@@ -975,7 +960,6 @@ fn a_cell_kept_loaded_keeps_a_newer_delete_until_the_older_put_arrived() {
                     ..small_config()
                 },
             );
-            fixture.durable(100);
             if on_disk_before {
                 fixture.publish(1, &[(1, false), (0, false)]);
             } else {
@@ -1030,7 +1014,6 @@ fn a_late_write_survives_a_flush_completion_over_a_promoted_overlay() {
             },
             small_config(),
         );
-        fixture.durable(100);
         fixture.publish(1, &[(0, false), (1, false)]);
         // Version 2 is held; the flush below captures the cut 2.
         fixture.put(3, 0);
@@ -1112,7 +1095,6 @@ fn full_keys_sharing_a_reduction_share_one_version_order() {
             twin[4] = 0xBB;
             fixture.keys[1] = twin;
             assert_eq!(fixture.reduced(0), fixture.reduced(1), "{case}");
-            fixture.durable(100);
             fixture.applied(2);
             // Version 2 (older key) is held; version 3 writes the newer key.
             fixture.publish(3, &[(newer_key, newer_is_delete)]);
@@ -1177,7 +1159,6 @@ impl Relocated {
             },
             small_config(),
         );
-        fixture.durable(100);
         fixture.put(1, 0);
         fixture.applied(2);
         if flushed {

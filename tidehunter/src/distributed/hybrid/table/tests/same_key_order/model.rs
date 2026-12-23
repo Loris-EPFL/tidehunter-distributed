@@ -32,7 +32,6 @@ struct Model {
     case: String,
     pending: Vec<Batch>,
     next_sequence: u64,
-    durable: u64,
     /// Per key, the applied writes: `(sequence, operation_index) -> delete`.
     applied: Vec<BTreeMap<(u64, u32), bool>>,
     checkpoints: Vec<(BatchVersion, CutLatch)>,
@@ -50,7 +49,6 @@ impl Model {
             case,
             pending: Vec::new(),
             next_sequence: 1,
-            durable: 0,
             applied: vec![BTreeMap::new(); keys],
             checkpoints: Vec::new(),
             late_writes: 0,
@@ -155,18 +153,12 @@ impl Model {
     fn step(&mut self, step: usize) {
         match self.rng.gen_range(0..100) {
             0..28 if self.pending.len() < WINDOW => self.issue(),
-            0..58 => {
+            0..66 => {
                 if self.pending.is_empty() {
                     self.issue();
                 } else {
                     self.apply(step);
                 }
-            }
-            // The owners may be ahead of publication: the applied prefix, not
-            // the durable cut, is what bounds a flush then.
-            58..66 => {
-                self.durable = self.rng.gen_range(self.durable..=self.next_sequence + 2);
-                self.fixture.durable(self.durable);
             }
             66..68 => self
                 .fixture
@@ -219,7 +211,6 @@ impl Model {
         }
         self.check_all(STEPS);
         self.checkpoints.clear();
-        self.fixture.durable(self.next_sequence.max(self.durable));
         // A flush queued before the last writes may still be in flight during
         // the first pass, which then leaves its cell dirty.
         self.fixture.flush();

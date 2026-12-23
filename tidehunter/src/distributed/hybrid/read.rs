@@ -689,6 +689,11 @@ impl ValueReader {
         self.decode_pool.decode(desc, tasks).0
     }
 
+    /// What the identity cache answers for `position` without an owner.
+    pub(crate) fn cached_value(&self, ks: KeySpace, position: VersionPosition) -> Option<Bytes> {
+        self.cache.get(position.identity(), ks.0)
+    }
+
     /// The owner node a batch read of `position` would ask, or `None` when
     /// the identity cache answers it. `entries` names the reduced-key read,
     /// which bypasses that cache.

@@ -283,12 +283,10 @@ fn the_stored_target_never_moves_back_under_a_held_checkpoint() {
     let fixture = Fixture::new("hybrid-table-target");
     fixture.publish(RecordKind::Put, 1, 2, 100);
     fixture.table.advance_applied(version(8));
-    fixture.cuts.set_durable(version(8));
     assert_eq!(fixture.table.stored_target(), version(8));
     let (cut, latch) = fixture.table.pin_checkpoint();
     assert_eq!(cut, version(8), "the pin samples the publication watermark");
     fixture.table.advance_applied(version(10));
-    fixture.cuts.set_durable(version(10));
     assert_eq!(
         fixture.table.last_processed(),
         version(8),
@@ -308,7 +306,6 @@ fn a_snapshot_stores_once_and_is_a_no_op_when_nothing_moved() {
     let fixture = Fixture::new("hybrid-table-snapshot");
     fixture.publish(RecordKind::Put, 1, 2, 100);
     fixture.table.advance_applied(version(3));
-    fixture.cuts.set_durable(version(3));
     let first = fixture.table.snapshot().expect("first snapshot");
     assert!(first.stored && !first.forced);
     // The put's cell is dirty and unflushed: the cadence pass does not flush a
@@ -332,7 +329,6 @@ fn a_flushed_cell_lets_the_stored_cut_reach_the_head() {
     let fixture = Fixture::new("hybrid-table-flushed-head");
     fixture.publish(RecordKind::Put, 1, 2, 100);
     fixture.table.advance_applied(version(3));
-    fixture.cuts.set_durable(version(3));
     let forced = fixture
         .table
         .snapshot_for_relocation(version(3))
@@ -349,7 +345,6 @@ fn a_reopen_reads_what_the_stored_region_names() {
     let mut fixture = Fixture::new("hybrid-table-reopen");
     fixture.publish(RecordKind::Put, 1, 2, 100);
     fixture.table.advance_applied(version(3));
-    fixture.cuts.set_durable(version(3));
     // A forced pass flushes every dirty cell; the cadence pass would leave this
     // freshly written cell in memory (it is not byte-stale), and with no owner to
     // replay from, only a flushed cell survives a reopen.
@@ -378,7 +373,6 @@ fn the_first_snapshot_after_a_reopen_advances_to_the_new_epoch() {
     let mut fixture = Fixture::new("hybrid-table-first-snapshot");
     fixture.publish(RecordKind::Put, 1, 2, 100);
     fixture.table.advance_applied(version(3));
-    fixture.cuts.set_durable(version(3));
     fixture.table.snapshot().expect("snapshot");
     fixture.reopen();
     // Zero post-recovery writes: the fronts sit at `{2, 0}`, above the stored
@@ -434,15 +428,15 @@ fn a_reopened_epoch_keeps_earlier_epoch_entries_through_the_l1_clean_up() {
     assert_eq!(blob.len(), 0);
 }
 
-/// What a flusher samples, through production code: `min(durable, applied,
+/// What a flusher samples, through production code: `min(applied,
 /// lowest held latch)`.
 fn flusher_frontier(fixture: &Fixture) -> BatchVersion {
     fixture.table.last_processed()
 }
 
 /// A fixture with one published put, the watermark at `3` and a pin whose hook
-/// runs where concurrent writers and a flusher would act: `applied` and
-/// `durable` move to `9` and `window` observes the table.
+/// runs where concurrent writers and a flusher would act: `applied` moves to
+/// `9` and `window` observes the table.
 fn pin_with_window<T: Send + 'static>(
     name: &str,
     naive: bool,
@@ -451,7 +445,6 @@ fn pin_with_window<T: Send + 'static>(
     let fixture = Fixture::new(name);
     fixture.publish(RecordKind::Put, 1, 2, 100);
     fixture.table.advance_applied(version(3));
-    fixture.cuts.set_durable(version(3));
     if naive {
         fixture.table.set_naive_pin();
     }
@@ -461,7 +454,6 @@ fn pin_with_window<T: Send + 'static>(
     let observed = Arc::clone(&seen);
     fixture.table.set_after_pin_sample(Box::new(move || {
         cuts.set_applied(version(9));
-        cuts.set_durable(version(9));
         *observed.lock() = Some(window(&table));
     }));
     let (cut, latch) = fixture.table.pin_checkpoint();
@@ -472,7 +464,7 @@ fn pin_with_window<T: Send + 'static>(
 #[test]
 fn a_flusher_between_the_sample_and_the_latch_cannot_promote_past_the_cut() {
     // Writers keep publishing between the publication sample and the real latch:
-    // `applied` and `durable` move past the sample, and a flusher computes its
+    // `applied` moves past the sample, and a flusher computes its
     // frontier right there.
     let (fixture, cut, latch, frontier) =
         pin_with_window("hybrid-table-pin-race", false, |table: &HybridTable| {
@@ -562,7 +554,6 @@ fn a_forced_relocation_store_is_refused_above_the_flush_clamp() {
     let fixture = Fixture::new("hybrid-table-relocation");
     fixture.publish(RecordKind::Put, 1, 2, 100);
     fixture.table.advance_applied(version(4));
-    fixture.cuts.set_durable(version(4));
     // The baseline flushes the dirty cell, so the stored region names the head
     // itself and the later forced pass re-covers the same cut. (A baseline taken
     // with the cadence pass would leave the cell dirty, name its frontier `2`,
@@ -575,7 +566,6 @@ fn a_forced_relocation_store_is_refused_above_the_flush_clamp() {
     assert_eq!(baseline.cut, version(4));
     let (_, latch) = fixture.table.pin_checkpoint();
     fixture.table.advance_applied(version(9));
-    fixture.cuts.set_durable(version(9));
     // The latch holds the clamp at 4: a scan cut of 6 cannot be covered, so the
     // pass defers instead of promoting past the held cut.
     let deferred = fixture
@@ -600,7 +590,6 @@ fn a_forced_pass_whose_cut_moved_is_an_ordinary_store() {
     let fixture = Fixture::new("hybrid-table-forced-moved");
     fixture.publish(RecordKind::Put, 1, 2, 100);
     fixture.table.advance_applied(version(4));
-    fixture.cuts.set_durable(version(4));
     // The cadence pass leaves the fresh cell dirty: the region names its
     // anchor, which is bounded by the loader's `last_processed` at the first
     // insert (S4e `anchor_cut`: `min(first batch, bound)`), here the start of
@@ -656,7 +645,6 @@ fn a_region_naming_an_unconfigured_partition_is_refused() {
         .expect("no stored fronts");
     assert!(first.opened_fronts().is_empty());
     first.advance_applied(version(2));
-    cuts.set_durable(version(2));
     first.snapshot().expect("snapshot stores the two streams");
     drop(first);
     let reopened = HybridTable::open_with_partitions(
@@ -722,7 +710,6 @@ fn a_parked_pass_holds_the_single_flight_lock_and_the_next_pass_runs_after_it() 
     let fixture = Fixture::new("hybrid-table-single-flight");
     fixture.publish(RecordKind::Put, 1, 2, 100);
     fixture.table.advance_applied(version(3));
-    fixture.cuts.set_durable(version(3));
     let (entered, resume) = fixture.table.pause_next_pass();
     std::thread::scope(|scope| {
         let first = scope.spawn(|| fixture.table.snapshot());
@@ -735,7 +722,6 @@ fn a_parked_pass_holds_the_single_flight_lock_and_the_next_pass_runs_after_it() 
         );
         let second = scope.spawn(|| fixture.table.snapshot_for_relocation(version(3)));
         fixture.table.advance_applied(version(5));
-        fixture.cuts.set_durable(version(5));
         resume.send(()).expect("resume the first pass");
         let first = first.join().expect("first thread").expect("first pass");
         let second = second.join().expect("second thread").expect("second pass");
@@ -783,7 +769,6 @@ fn concurrent_forced_and_cadence_passes_all_complete() {
                 sequence * 128,
             );
             fixture.table.advance_applied(version(sequence + 1));
-            fixture.cuts.set_durable(version(sequence + 1));
         }
         done.store(true, std::sync::atomic::Ordering::Release);
         for pass in passes {
@@ -811,7 +796,6 @@ fn a_lower_version_inserted_after_the_first_keeps_the_cell_anchored_at_it() {
     fixture.publish(RecordKind::Put, 1, 300, 1000);
     fixture.publish(RecordKind::Put, 2, 200, 2000);
     fixture.table.advance_applied(version(301));
-    fixture.cuts.set_durable(version(301));
     let stored = fixture.table.snapshot().expect("cadence snapshot");
     assert!(
         stored.cut <= version(200),
@@ -827,7 +811,6 @@ fn a_flush_at_a_low_cut_keeps_the_anchor_below_the_lower_version() {
     let fixture = Fixture::new("hybrid-table-anchor-latch");
     fixture.publish(RecordKind::Put, 1, 300, 1000);
     fixture.table.advance_applied(version(150));
-    fixture.cuts.set_durable(version(150));
     let latch = fixture.table.pin_cut(version(150));
     // The forced pass at the clamp flushes the dirty cell at 150.
     fixture
@@ -836,7 +819,6 @@ fn a_flush_at_a_low_cut_keeps_the_anchor_below_the_lower_version() {
         .expect("flush at the low cut");
     fixture.publish(RecordKind::Put, 2, 200, 2000);
     fixture.table.advance_applied(version(301));
-    fixture.cuts.set_durable(version(301));
     drop(latch);
     let stored = fixture.table.snapshot().expect("cadence snapshot");
     assert!(
@@ -862,7 +844,6 @@ fn an_out_of_order_cell_reopens_with_a_cut_that_replays_the_lower_version() {
     fixture.publish(RecordKind::Put, 2, 200, 2000);
     // Both inserts are in; only now may the publication prefix cover them.
     fixture.table.advance_applied(version(301));
-    fixture.cuts.set_durable(version(301));
     let stored = fixture.table.snapshot().expect("cadence snapshot");
     assert!(stored.stored);
     assert!(
@@ -913,7 +894,6 @@ fn a_relocation_view_shows_a_flat_entry_above_q_and_apply_repoints_only_what_it_
     fixture.publish(RecordKind::Put, 1, 2, 100);
     fixture.publish(RecordKind::Put, 1, 4, 200);
     fixture.table.advance_applied(version(5));
-    fixture.cuts.set_durable(version(5));
     fixture
         .table
         .snapshot_for_relocation(version(5))
@@ -1273,7 +1253,6 @@ fn a_reopened_cell_loads_its_flushed_entries_through_the_loader() {
         fixture.publish(RecordKind::Put, key, sequence, offset);
     }
     fixture.table.advance_applied(version(5));
-    fixture.cuts.set_durable(version(5));
     fixture
         .table
         .snapshot_for_relocation(version(5))
@@ -1360,7 +1339,6 @@ fn a_promoted_cell_is_not_pruned_by_the_drop() {
     fixture.publish(RecordKind::Put, 1, 2, 100);
     fixture.publish(RecordKind::Put, 2, 2, 200);
     fixture.table.advance_applied(version(3));
-    fixture.cuts.set_durable(version(3));
     fixture
         .table
         .snapshot_for_relocation(version(3))
@@ -1512,7 +1490,6 @@ fn a_database_with_the_pre_v5_blob_format_is_refused_at_open() {
     let fixture = Fixture::new("hybrid-pre-v5-format");
     fixture.publish(RecordKind::Put, 7, 3, 1_000);
     fixture.table.advance_applied(version(4));
-    fixture.cuts.set_durable(version(4));
     fixture
         .table
         .snapshot_for_relocation(version(4))

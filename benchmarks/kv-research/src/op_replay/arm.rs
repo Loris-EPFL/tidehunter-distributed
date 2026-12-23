@@ -291,7 +291,6 @@ pub(super) fn leased_owner(dir: &Path, native: &Config) -> BackendResult<LeasedO
         live: LiveSpec { write_window: None },
         // Owner-only fixture: the coordinator is opened elsewhere.
         index: None,
-        durable_cut: None,
     };
     LeasedOwner::start(&spec)
 }
