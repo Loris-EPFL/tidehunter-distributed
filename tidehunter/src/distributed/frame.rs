@@ -153,7 +153,9 @@ pub(crate) fn encode(
 }
 
 /// [`encode`] for an `out` that already holds every batch's records at
-/// [`records_offsets`]: writes the headers, the padding and the CRC.
+/// [`records_offsets`]: writes the headers, the padding and the CRC. It fails
+/// if the record headers in `out` are not the ones in memory, as after a
+/// missing or wrong copy. It does not hash the entries.
 pub(crate) fn seal(
     stream: &Stream,
     offset: u64,
@@ -161,6 +163,12 @@ pub(crate) fn seal(
     out: &mut [u8],
 ) -> Result<usize, FrameError> {
     let len = check_frame(offset, batches, out.len())?;
+    let copied = records_offsets(batches)
+        .zip(batches)
+        .all(|(at, batch)| records_match(&out[at..at + batch.records.len()], batch.headers));
+    if !copied {
+        return Err(FrameError::Malformed);
+    }
     write_headers(stream, offset, batches, &mut out[..len]);
     debug_check(&out[..len], stream, offset);
     Ok(len)

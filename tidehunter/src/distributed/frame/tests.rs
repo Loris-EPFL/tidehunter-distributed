@@ -344,6 +344,12 @@ fn sealing_copied_records_gives_the_bytes_of_encode() {
     let sources = sources();
     let batches: Vec<_> = sources.iter().map(Source::borrowed).collect();
     let mut out = vec![0xaa; encoded_len(&batches)];
+    assert_eq!(
+        seal(&stream(), OFFSET, &batches, &mut out),
+        Err(FrameError::Malformed),
+        "no record was copied"
+    );
+    assert!(out.iter().all(|&byte| byte == 0xaa), "bytes were written");
     for (at, batch) in records_offsets(&batches).zip(&batches) {
         out[at..at + batch.records.len()].copy_from_slice(batch.records);
     }
