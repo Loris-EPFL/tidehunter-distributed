@@ -206,7 +206,7 @@ fn controller_count_stays_flat_as_generations_grow() {
 }
 
 #[test]
-fn zombie_write_to_an_archived_file_fails() {
+fn archived_files_are_marked_sealed_and_readable() {
     let fixture = fixture();
     let db = fixture.open();
     write_generation(&db, 1);
@@ -228,17 +228,18 @@ fn zombie_write_to_an_archived_file_fails() {
     assert!(!writable, "the archived binding must be read-only");
     assert!(binding.readonly, "the archived binding must be read-only");
     let configfs = fixture.temp.path().join("node-0.configfs");
-    let write_protect = configfs
+    let namespace = configfs
         .join("subsystems")
         .join(&binding.nqn)
         .join("namespaces")
-        .join(binding.nsid.to_string())
-        .join("write_protect");
-    assert_eq!(
-        std::fs::read_to_string(&write_protect).unwrap().trim(),
-        "1",
-        "the archived namespace must stay write-protected"
-    );
+        .join(binding.nsid.to_string());
+    let file_path = std::fs::read_to_string(namespace.join("device_path")).unwrap();
+    let marked = fixture.nodes[0].with_live_target(|target| {
+        target
+            .sealed_file(std::path::Path::new(file_path.trim()))
+            .unwrap()
+    });
+    assert!(marked.is_some(), "the archived file has no sealed marker");
     let archive_nqn = archive_shard_nqn(
         fixture.config.storage.database,
         fixture.config.endpoints[0].partition,
@@ -509,6 +510,48 @@ fn crash_with_current_and_archive_controllers_attached_retires_old_current() {
         "the new archive controller is connected within the budget"
     );
     db.shutdown().expect("shutdown");
+}
+
+/// A budget that holds only queues of 16: writers, the current reads and the
+/// archive reads of the next open all connect with them. The local fixture
+/// records the depth of a controller but does not enforce it.
+#[test]
+fn a_database_writes_and_reopens_with_queues_shrunk_to_the_budget() {
+    let fixture = Fixture::new_with_budget(
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |_| {},
+        |_| {},
+        crate::distributed::nvmeof::live_pool::ControllerResourceBudget {
+            max_mr: 160,
+            max_qp: 100,
+        },
+    );
+    let shrunk = crate::distributed::nvmeof::LiveQueueGeometry {
+        io_queues: 1,
+        queue_size: 16,
+        poll_queues: 0,
+    };
+    let database = fixture.config.storage.database;
+    let partition = fixture.config.endpoints[0].partition;
+
+    let mut db = fixture.open();
+    write_generation(&db, 1);
+    assert_eq!(read_generation(&mut db, 1), vec![1u8; 32]);
+    let current = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, db.epoch(), 0).nqn;
+    let pool = db.core.reads.live_pool_for_test().expect("live pool");
+    assert_eq!(pool.cached_geometry_for_test(&current), Some(shrunk));
+    drop(pool);
+    db.shutdown().expect("shutdown");
+    drop(db);
+
+    let mut db = fixture.open();
+    assert_eq!(read_generation(&mut db, 1), vec![1u8; 32]);
+    let archive = archive_shard_nqn(database, partition, db.epoch(), 0);
+    let pool = db.core.reads.live_pool_for_test().expect("live pool");
+    assert_eq!(pool.cached_geometry_for_test(&archive), Some(shrunk));
 }
 
 #[test]

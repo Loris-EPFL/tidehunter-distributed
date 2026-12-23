@@ -108,4 +108,6 @@ same budget, so the limit falls as the archive grows. To raise it, use a larger
 Each open also bounds the writers so that the next open fits with everything
 they write archived: what an open accepted can always be opened again. As the
 archive fills the device, the limit falls to zero; the database then opens and
-reads, and every write is refused.
+reads, and every write is refused, relocation and cell drops too, so nothing
+in the database shrinks the archive. Only a device with more MRs, or fewer
+owners per device, raises the limit again.

@@ -59,7 +59,6 @@ event_kinds! {
     ProofStart => "proof_start", ProofEnd => "proof_end",
     ProofFileSyncStart => "proof_file_sync_start", ProofFileSyncEnd => "proof_file_sync_end",
     ProofNamespaceSyncStart => "proof_namespace_sync_start", ProofNamespaceSyncEnd => "proof_namespace_sync_end",
-    FrontierSyncStart => "frontier_sync_start", FrontierSyncEnd => "frontier_sync_end",
     LeaseGrantStart => "lease_grant_start", LeaseGrantEnd => "lease_grant_end",
     LeaseNamespaceSyncStart => "lease_namespace_sync_start", LeaseNamespaceSyncEnd => "lease_namespace_sync_end",
     ExportStart => "export_start", ExportEnd => "export_end",

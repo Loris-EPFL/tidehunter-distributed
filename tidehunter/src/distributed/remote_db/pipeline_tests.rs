@@ -480,7 +480,7 @@ impl Fixture {
             &self.shape,
         )
         .unwrap();
-        client.fence_to(epoch).unwrap();
+        client.fence_to(epoch, Vec::new()).unwrap();
     }
 }
 

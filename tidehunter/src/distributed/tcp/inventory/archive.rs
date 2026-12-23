@@ -231,7 +231,7 @@ impl NodeInventory {
                     // A staged shard whose set differs from the actual archive
                     // set is torn down and rebuilt from the actual set.
                     inventory
-                        .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)))
+                        .released(|| target.revoke_subsystems(std::slice::from_ref(&nqn)))
                         .map_err(TcpError::component)?;
                     inventory
                         .released(|| target.export_archive_shard(&nqn, &items))
@@ -263,36 +263,26 @@ impl NodeInventory {
                 .released(|| target.publish_archive_shard(&shard.nqn))
                 .map_err(TcpError::component)?;
         }
-        // The archive is built and verified before any old subsystem is
-        // disabled. Keep the active epoch's current subsystem and the new
-        // archive. Old archive shards are read-only and superseded by the new
-        // archive: keep them through the synchronous sweep, unpublish them so
-        // no new controller can attach, and defer their namespace teardown
-        // until after the new archive serves. The old writable subsystem is
-        // revoked synchronously, so fencing holds before ArchiveReady.
+        // The archive is built and verified before any old subsystem goes.
+        // Keep the active epoch's current subsystem and the new archive; every
+        // other one loses its port links before ArchiveReady, which deletes
+        // its controllers, and is torn down afterwards. The old epoch is
+        // fenced already: its files in use are protected and drained, and no
+        // writer is left on the others.
         let mut keep_nqns: Vec<String> = shards.iter().map(|shard| shard.nqn.clone()).collect();
         for ((binding_epoch, _), (_, binding, _)) in &inventory.live_bindings {
             if *binding_epoch == epoch && !keep_nqns.iter().any(|nqn| nqn == &binding.nqn) {
                 keep_nqns.push(binding.nqn.clone());
             }
         }
-        let old_archive_nqns: Vec<String> = inventory
-            .released(|| target.owned_archive_subsystem_nqns())
-            .map_err(TcpError::component)?
-            .into_iter()
-            .filter(|nqn| !keep_nqns.iter().any(|keep| keep == nqn))
-            .collect();
-        let mut sweep_keep = keep_nqns.clone();
-        sweep_keep.extend(old_archive_nqns.iter().cloned());
-        inventory
-            .released(|| target.revoke_except_subsystems(&sweep_keep))
+        let old_nqns = inventory
+            .released(|| {
+                let old = target.owned_subsystem_nqns_except(&keep_nqns)?;
+                target.unpublish_subsystems(&old)?;
+                Ok::<_, io::Error>(old)
+            })
             .map_err(TcpError::component)?;
-        if !old_archive_nqns.is_empty() {
-            inventory
-                .released(|| target.unpublish_subsystems(&old_archive_nqns))
-                .map_err(TcpError::component)?;
-            inventory.pending_archive_revoke = old_archive_nqns;
-        }
+        inventory.pending_archive_revoke = old_nqns;
         inventory
             .live_bindings
             .retain(|(binding_epoch, _), _| *binding_epoch >= epoch);
@@ -387,8 +377,8 @@ impl NodeInventory {
                 let exported =
                     inventory.released(|| target.export_archive_shard_staged(&nqn, &items));
                 if let Err(error) = exported {
-                    if let Err(cleanup) = inventory
-                        .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)))
+                    if let Err(cleanup) =
+                        inventory.released(|| target.revoke_subsystems(std::slice::from_ref(&nqn)))
                     {
                         return Err(TcpError::new(format!(
                             "archive staging export failed: {error}; cleanup failed: {cleanup}"
@@ -399,13 +389,13 @@ impl NodeInventory {
             }
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 inventory
-                    .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)))
+                    .released(|| target.revoke_subsystems(std::slice::from_ref(&nqn)))
                     .map_err(TcpError::component)?;
                 let exported =
                     inventory.released(|| target.export_archive_shard_staged(&nqn, &items));
                 if let Err(error) = exported {
-                    if let Err(cleanup) = inventory
-                        .released(|| target.revoke_archive_subsystems(std::slice::from_ref(&nqn)))
+                    if let Err(cleanup) =
+                        inventory.released(|| target.revoke_subsystems(std::slice::from_ref(&nqn)))
                     {
                         return Err(TcpError::new(format!(
                             "archive staging export failed: {error}; cleanup failed: {cleanup}"
@@ -452,7 +442,7 @@ impl NodeInventory {
             .collect();
         if !staged.is_empty() {
             inventory
-                .released(|| target.revoke_archive_subsystems(&staged))
+                .released(|| target.revoke_subsystems(&staged))
                 .map_err(TcpError::component)?;
         }
         Ok(())

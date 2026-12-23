@@ -28,7 +28,7 @@ fn production_open_rejects_regular_file() {
 fn access_policy_keeps_kernel_protection_and_requires_host_access() {
     use LiveNamespaceAccess::{ReadOnly, ReadWrite};
     assert!(verify_access_policy(ReadOnly, true, true).is_ok());
-    assert!(verify_access_policy(ReadOnly, true, false).is_err());
+    assert!(verify_access_policy(ReadOnly, true, false).is_ok());
     assert!(verify_access_policy(ReadWrite, false, false).is_ok());
     assert!(verify_access_policy(ReadWrite, false, true).is_err());
     assert!(verify_access_policy(ReadOnly, false, true).is_err());

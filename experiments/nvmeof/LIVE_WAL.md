@@ -37,6 +37,8 @@ extent is leased before the current one is full (`PreleaseLiveExtent`).
   (`nvmeof/live_target.rs`).
 - The data path trusts its initiators: an authorized controller can change
   namespace write protection. NQN lists are not authentication.
+- After an owner restart, a final target shutdown is refused until a
+  coordinator fences the owner, which seals the latest epoch.
 
 ## Source map
 

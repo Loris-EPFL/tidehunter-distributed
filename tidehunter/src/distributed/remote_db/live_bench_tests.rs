@@ -398,10 +398,6 @@ fn write_counters(
         _ => Value::Null,
     };
     counts["owner_background_only_fsync_calls"] = Value::Null;
-    counts["owner_frontier_file_syncs"] =
-        json!(now.live_frontier_file_syncs - owner.live_frontier_file_syncs);
-    counts["owner_frontier_namespace_syncs"] =
-        json!(now.live_frontier_namespace_syncs - owner.live_frontier_namespace_syncs);
     for stage in ["adoption_async", "adoption_settle"] {
         let samples = counts[format!("{stage}_samples")].as_u64().unwrap();
         counts[format!("{stage}_mean_ns")] = if samples == 0 {
@@ -1130,12 +1126,6 @@ fn owner_delta(
         "wal_file_syncs": sum(|s| s.0.wal_file_syncs),
         "namespace_syncs": sum(|s| s.0.namespace_syncs),
         "inventory_witnesses": sum(|s| s.0.inventory_witnesses),
-        "live_frontier_requests": sum(|s| s.0.live_frontier_requests),
-        "live_frontier_installs": sum(|s| s.0.live_frontier_installs),
-        "live_frontier_bytes": sum(|s| s.0.live_frontier_bytes),
-        "live_frontier_deferred": sum(|s| s.0.live_frontier_deferred),
-        "live_frontier_file_syncs": sum(|s| s.0.live_frontier_file_syncs),
-        "live_frontier_namespace_syncs": sum(|s| s.0.live_frontier_namespace_syncs),
         "frontier_syncer_runs": sum(|s| s.1),
         "frontier_sync_requests": sum(|s| s.2),
     })
@@ -1321,7 +1311,6 @@ fn overhead_case(
             "arm": arm, "tier": row["tier"], "writers": writers, "rep": repetition,
             "puts_per_second": row["puts_per_second"], "p50_us": row["p50_us"], "p99_us": row["p99_us"],
             "wal": row["wal_per_payload"], "device": row["device_per_payload_with_tail"],
-            "installs": row["owner_with_tail"]["live_frontier_installs"],
         })
     );
     db.shutdown().unwrap();

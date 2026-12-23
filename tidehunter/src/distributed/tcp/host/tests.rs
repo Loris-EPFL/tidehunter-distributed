@@ -635,7 +635,13 @@ fn ready_owner_refuses_missing_inventory_or_target_marker() {
                 .host
                 .database(&id)
                 .unwrap()
-                .handle(Request::Fence { epoch: 1 }, TcpLimits::default())
+                .handle(
+                    Request::Fence {
+                        epoch: 1,
+                        starts: Vec::new(),
+                    },
+                    TcpLimits::default(),
+                )
                 .unwrap();
         }
         let root = catalog::database_root(&served.host.core.root, &id);
@@ -735,7 +741,10 @@ fn queued_fence_cannot_pass_drop_and_unrouted_retry_checks_the_durable_high_wate
             node.control.try_submit(ControlWork {
                 id: epoch,
                 session: 0,
-                request: Request::Fence { epoch },
+                request: Request::Fence {
+                    epoch,
+                    starts: Vec::new()
+                },
                 limits: TcpLimits::default(),
                 measured: false,
                 queued: None,

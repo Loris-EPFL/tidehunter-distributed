@@ -132,7 +132,7 @@ fn publish_refuses_a_receipt_of_another_batch_before_touching_the_index() {
     )
     .unwrap();
     assert!(matches!(
-        publish(&batches[0], receipts[1], &table),
+        publish(&batches[0], receipts[1], &table, &[]),
         Err(NativePublicationError::ReceiptMismatch)
     ));
     assert_eq!(
@@ -227,7 +227,7 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
         &retained,
     )
     .unwrap();
-    publish(&batch, receipt, &table).unwrap();
+    publish(&batch, receipt, &table, &[]).unwrap();
     // (key space, key, operation index of the surviving member)
     let members: [(u8, &[u8], u32); 3] = [
         (0, &[0, 0, 0, 1], 4),
