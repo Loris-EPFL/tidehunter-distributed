@@ -137,7 +137,7 @@ struct SealCandidate {
 impl PartitionLog {
     /// Seal up to `SEALS_PER_KICK` passed files in ascending order. Returns
     /// how many were sealed; zero when the next file is not ready. Never waits
-    /// for a grant, adoption or position proof; the only sync it performs is
+    /// for a grant or adoption; the only sync it performs is
     /// the one `fdatasync` plus directory sync of each file it seals.
     pub(crate) fn seal_ready_files(&self) -> Result<usize, StorageError> {
         let mut sealed = 0;

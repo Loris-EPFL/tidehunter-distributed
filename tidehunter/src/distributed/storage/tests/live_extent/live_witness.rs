@@ -23,7 +23,7 @@ fn a_replay_from_a_batch_end_starts_at_the_group_that_contains_it() {
     let end = extent.start + frame.len() as u64;
     log.adopt_live_extent(authority(&config), extent.token, end, false)
         .unwrap();
-    log.persist_live_progress().unwrap();
+    log.sync_for_frontier().unwrap();
     let image = crash_image(&temp, "group-front-image");
     let recovered =
         PartitionLog::recover_live_sealed(&image, &config, metrics(), || Ok(())).unwrap();

@@ -215,7 +215,7 @@ pub(super) fn await_owner_synced(log: &crate::distributed::storage::PartitionLog
     loop {
         log.self_adopt_live_extent()
             .expect("adopt the owner's written frames before the pass");
-        log.persist_live_progress()
+        log.sync_for_frontier()
             .expect("sync the owner before the pass");
         let frontier = log
             .frontier()

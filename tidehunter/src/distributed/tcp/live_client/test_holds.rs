@@ -31,10 +31,15 @@ pub(crate) struct CompletionHold {
 }
 
 impl CompletionHold {
-    fn check(&self) {
+    /// Whether the write this hold names was submitted.
+    pub(crate) fn matched(&self) -> bool {
         // Acquire: pairs with the store of the thread that submitted the write.
+        self.matched.load(Ordering::Acquire)
+    }
+
+    fn check(&self) {
         assert!(
-            self.matched.load(Ordering::Acquire),
+            self.matched(),
             "the hold of {:?} matched no write",
             self.write
         );

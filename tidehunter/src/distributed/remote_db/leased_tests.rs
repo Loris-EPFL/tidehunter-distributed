@@ -1317,16 +1317,22 @@ fn leased_worker_keeps_window_full_and_replies_in_admission_order() {
         let mut client = fixture.writer();
         client.leased_test_set_window(4);
         client.leased_test_single_batch_groups();
-        let _holds = [0, 1, 2, 3].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
+        let holds = [0, 1, 2, 3].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
         let (worker, failure) = worker(&fixture, client);
         let guard = worker.client.lock();
         let replies: Vec<_> = (0..8)
             .map(|n| worker.enqueue(1, vec![fixture.batch(n)]).unwrap())
             .collect();
         drop(guard);
+        // A packed frame holds its slot before its page is written: wait for
+        // the write that carries all four frames, not for the slot count.
         let deadline = Instant::now() + PROGRESS_CAP;
-        while fixture.metrics.snapshot().counts.max_leased_in_flight < 4 {
-            assert!(Instant::now() < deadline);
+        while !holds.iter().all(|hold| hold.matched()) {
+            assert!(
+                Instant::now() < deadline,
+                "the four held frames were never written: {:?}",
+                fixture.metrics.snapshot().counts
+            );
             thread::yield_now();
         }
         for reply in &replies {
@@ -1477,7 +1483,7 @@ fn leased_worker_reports_two_slot_window_and_seal_shape() {
         let mut client = fixture.writer();
         client.leased_test_set_window(2);
         client.leased_test_single_batch_groups();
-        let _holds = [0, 1].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
+        let holds = [0, 1].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
         let (worker, failure) = worker(&fixture, client);
         let guard = worker.client.lock();
         let replies: Vec<_> = (0..4)
@@ -1485,11 +1491,14 @@ fn leased_worker_reports_two_slot_window_and_seal_shape() {
             .collect();
         drop(guard);
         let deadline = Instant::now() + PROGRESS_CAP;
-        // Peak occupancy and its per-submission sample are two atomic updates;
-        // wait until both name the submitted frames before comparing.
+        // Peak occupancy and its per-submission sample are two atomic updates,
+        // and both precede the page write of a packed frame: wait until the
+        // counters name the frames and the held writes are submitted.
         while {
             let counts = fixture.metrics.snapshot().counts;
-            !(counts.max_leased_in_flight >= 2 && counts.leased_slots_in_flight_samples >= 2)
+            !(counts.max_leased_in_flight >= 2
+                && counts.leased_slots_in_flight_samples >= 2
+                && holds.iter().all(|hold| hold.matched()))
         } {
             assert!(
                 Instant::now() < deadline,

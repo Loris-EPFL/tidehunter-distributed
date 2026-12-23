@@ -315,7 +315,7 @@ pub(crate) fn owner_read(
                 reference.batch_address.offset
             );
         }
-        if let Err(error) = log.persist_live_progress() {
+        if let Err(error) = log.sync_for_frontier() {
             panic!(
                 "the owner cannot persist record {} before serving it: {error}",
                 reference.batch_address.offset
