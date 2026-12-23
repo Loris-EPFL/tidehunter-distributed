@@ -327,6 +327,12 @@ pub(crate) const STALE_AUTHORITY: &str = "stale or sealed request authority";
 /// record resolution, prelease, and an adoption that leases the next extent.
 /// `StorageNode::live_inline_export_stats` counts how often each one did.
 /// Other data requests do not use it.
+///
+/// A fence also drains every namespace of the epoch it seals. A write that
+/// still waits for its data from a lost controller holds that drain until the
+/// target tears the controller down: at its keep-alive expiry, at most twice
+/// the 5 s the coordinator requests (`live_connect::keep_alive_tmo`), well
+/// below this bound.
 pub const LIFECYCLE_TIMEOUT: Duration = Duration::from_millis(34_500);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1157,34 +1163,6 @@ impl Request {
                 | Self::OwnerTimelineFetch { .. }
                 | Self::ReadEvidence { .. }
                 | Self::ProcessResources { .. }
-        )
-    }
-    /// Control requests whose protocol makes a repeated identical request safe
-    /// after an unknown outcome, so a spent deadline may retry them once on a
-    /// replaced session. Each kind is justified at its owner handler:
-    /// * `Status`: a read-only query of owner state; it changes nothing.
-    /// * `SessionProbe`: a storage-free inline probe of the latched session
-    ///   state; it grants nothing and reads no log.
-    /// * `Fence`: an equal fence at the owner high-water with a retained Active
-    ///   entry is a no-op that returns the current status; a lower or equal
-    ///   non-Active epoch fails with the same deterministic error.
-    /// * `Seal`: an epoch already Sealed or Abandoned returns `Ok`; the retry
-    ///   completes or no-ops the seal.
-    /// * `OpenLiveExports`: `publish_permanent_segment` returns the existing
-    ///   binding unchanged when the segment identity matches; the retry
-    ///   completes or no-ops the publication. The read lane already retries
-    ///   this exchange on its first read.
-    ///
-    /// Requests that mutate (trim, retire, lease grants, shutdown) or whose
-    /// outcome cannot be re-derived are never retried here.
-    fn is_retry_safe(&self) -> bool {
-        matches!(
-            self,
-            Self::Status { .. }
-                | Self::SessionProbe { .. }
-                | Self::Fence { .. }
-                | Self::Seal { .. }
-                | Self::OpenLiveExports { .. }
         )
     }
 }
@@ -2063,9 +2041,6 @@ pub struct Client {
     /// is unbounded and the kernel keep-alive can hold a lost command.
     /// Capacity: one queue per owner worker; a full reaper fails the resume.
     resume_reaper: Option<std::sync::mpsc::SyncSender<Option<live_client::LiveWriteQueue>>>,
-    /// Test only: the number of lifecycle retries this client has attempted.
-    #[cfg(test)]
-    lifecycle_retries: usize,
     /// Test only: stand-in for the namespace-resolution wait on the write path.
     #[cfg(test)]
     late_namespace_wait: Option<std::sync::Arc<dyn Fn(Instant) -> io::Result<()> + Send + Sync>>,
@@ -2330,10 +2305,10 @@ impl Client {
             return reply;
         }
         if self.diagnostics.is_none() || request.is_measurement_control() {
-            return self.exchange_lifecycle(&request, profile);
+            return self.exchange(&request, profile);
         }
         let mut measured = TcpReadProfile::default();
-        let response = self.exchange_lifecycle(&request, Some(&mut measured));
+        let response = self.exchange(&request, Some(&mut measured));
         if let Some(profile) = profile {
             profile.add(measured);
         }
@@ -2350,34 +2325,6 @@ impl Client {
         profile: Option<&mut TcpReadProfile>,
     ) -> Result<Response, TcpError> {
         self.exchange_correlated(request, profile)
-    }
-    /// One control exchange with a single retry for the requests whose protocol
-    /// makes a repeated identical request safe ([`Request::is_retry_safe`]): a
-    /// typed timeout replaces the session on the same authenticated route and
-    /// re-sends once under a fresh lifecycle budget. A refused replacement
-    /// returns the first error unchanged; a second failure returns its own
-    /// error. The retry never loops.
-    fn exchange_lifecycle(
-        &mut self,
-        request: &Request,
-        profile: Option<&mut TcpReadProfile>,
-    ) -> Result<Response, TcpError> {
-        let error = match self.exchange(request, profile) {
-            Ok(response) => return Ok(response),
-            Err(error) => error,
-        };
-        if !request.is_retry_safe() || error.kind() != io::ErrorKind::TimedOut {
-            return Err(error);
-        }
-        let deadline = Instant::now() + request.timeout(self.timeout);
-        if self.replace_read_session(deadline).is_err() {
-            return Err(error);
-        }
-        #[cfg(test)]
-        {
-            self.lifecycle_retries += 1;
-        }
-        self.exchange(request, None)
     }
     /// Capture/reset this authenticated connection's server clocks. The caller
     /// keeps this extra control exchange outside measured data operations.
