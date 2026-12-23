@@ -2459,6 +2459,73 @@ fn fill_stripes(db: &Arc<Db>) -> KeySpace {
     ks
 }
 
+/// The pass holds no latch while it copies: a region store between its view and
+/// its re-point passes the scan cut and still names the old positions, so the
+/// old file stays until the pass's own store names the copies.
+#[test]
+fn a_region_store_between_the_view_and_the_re_point_keeps_the_old_file() {
+    const LATER_KEY: u64 = 900;
+    let mut fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
+    fixture.config.index.snapshot_unload_threshold = 0;
+    let db = open(&fixture);
+    fill(&db);
+    let epoch = serving_epoch(&db);
+    flush_durable(&db);
+    let (entered, paused) = std::sync::mpsc::sync_channel(1);
+    let (release, resume) = std::sync::mpsc::sync_channel(1);
+    db.remote_for_test()
+        .write_core()
+        .test_hooks
+        .lock()
+        .relocation_copy_pause = Some((entered, resume));
+    let (between, report) = std::thread::scope(|scope| {
+        let release = release;
+        let relocation = scope.spawn(|| pass(&db));
+        paused
+            .recv_timeout(WAIT)
+            .expect("the pass parked between its view and its re-point");
+        let second = db
+            .remote_for_test()
+            .relocation_pass(false, &AtomicBool::new(false))
+            .expect_err("a second pass while this one runs");
+        assert!(
+            second.message().contains("already running"),
+            "unexpected refusal: {second:?}"
+        );
+        // A write above the scan cut: a store covers it only past that cut.
+        put_on(&db, 0, LATER_KEY, 0x5a);
+        flush_durable(&db);
+        let between = db
+            .remote_for_test()
+            .write_core()
+            .flush_index()
+            .expect("store a region while the pass is parked");
+        assert!(
+            owner_wal_exists(&fixture, 0, epoch, 0),
+            "the old file is gone before a store names the copies"
+        );
+        release.send(()).expect("resume the pass");
+        (between, relocation.join().expect("relocation thread"))
+    });
+    assert!(
+        between.cut > report.scan_cut,
+        "the store between stays at the scan cut: {between:?}, {report:?}"
+    );
+    assert!(
+        !owner_wal_exists(&fixture, 0, epoch, 0),
+        "premise: the pass retired the old file"
+    );
+    let (db, _lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 0, close(db));
+    for sequence in 0..SURVIVORS {
+        assert_eq!(
+            value_of(&db, sequence),
+            Some(fill_value(sequence)),
+            "key {sequence} after the pass and a power cut"
+        );
+    }
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
 fn owner_wal_exists(fixture: &Fixture, owner: usize, generation: u64, index: u64) -> bool {
     fixture
         .owner_database_root(owner)
