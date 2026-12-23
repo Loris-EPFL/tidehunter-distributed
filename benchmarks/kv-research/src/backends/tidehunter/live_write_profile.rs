@@ -50,8 +50,6 @@ const COUNTERS: &[&str] = &[
     "leased_worker_spin_skips",
     "leased_page_bytes",
     "leased_pages",
-    "leased_copy_lane_jobs",
-    "leased_copy_inline",
     "leased_bytes",
     "leased_skip_markers",
     "extents_leased",

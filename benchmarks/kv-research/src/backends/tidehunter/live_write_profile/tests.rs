@@ -215,8 +215,6 @@ fn missing_reset_and_error_evidence_fails_closed() {
         "leased_worker_wait_timeouts",
         "leased_page_bytes",
         "leased_pages",
-        "leased_copy_lane_jobs",
-        "leased_copy_inline",
         "leased_bytes",
         "leased_skip_markers",
         "extents_leased",

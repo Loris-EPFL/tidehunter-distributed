@@ -1172,10 +1172,6 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "leased_packed_page_deferral_ns",
     "leased_packed_page_overlap_waits",
     "leased_packed_page_overlap_wait_ns",
-    // Member copies taken by a copy lane versus copied inline by the ordering
-    // thread; the ratio is the copy-lane hit rate. Monotonic `fetch_add`.
-    "leased_copy_lane_jobs",
-    "leased_copy_inline",
     "leased_bytes",
     "leased_frame_encoded_bytes",
     "leased_payload_bytes",
