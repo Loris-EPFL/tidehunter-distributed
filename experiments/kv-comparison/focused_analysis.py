@@ -1038,6 +1038,9 @@ def stages_component_summary(export, cases, ops, writes, reads, floors):
                             'mean_us': barrier['mean_us'] * barrier['count'] / rep['n'],
                             'selection': 'barrier file total per measured API call'})
                 add('residual', stages.get('unattributed'))
+                # The engine no longer records owner append persistence.
+                if 'owner_append_persist_ns' not in stages:
+                    components.pop(OWNER_PERSIST, None)
             for name, value in components.items():
                 row = {**{k: op[k] for k in ('route', 'shape', 'size_bytes', 'concurrency', 'durability',
                        'native_durability', 'key_policy', 'cache_state', 'target_io', 'diagnostics', 'group')},
@@ -1087,6 +1090,8 @@ def stages_component_compare(rows):
             selected_cases[route] = {item['component']: item for item in ranked[0]} if ranked else {}
         maximum = {}
         for component in component_names(key[0]):
+            if component == OWNER_PERSIST and not any(component in cases for cases in selected_cases.values()):
+                continue
             row = {**base, 'component': component, 'case_ids': []}
             for route in route_names:
                 chosen = selected_cases[route].get(component)

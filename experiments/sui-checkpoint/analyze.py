@@ -803,6 +803,10 @@ def adapter_means(stats):
             f'{prefix}_cq_poll_gap': f'{prefix}_cq_poll_gap_samples',
         })
     for stage, denominator in write_denominators.items():
+        # Owners no longer time appends; only old evidence has these stages.
+        if (stage.startswith(('connection_append_', 'storage_append_'))
+                and f'write_profile_{stage}_ns' not in stats):
+            continue
         if stage.startswith('client_'):
             row = multiplexed_profile_mean(
                 stats, stage.removeprefix('client_') + '_ns',

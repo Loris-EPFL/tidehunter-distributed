@@ -112,14 +112,6 @@ pub struct ControlTimelineEvent {
     pub success: Option<bool>,
 }
 
-/// Already-queued same-epoch append commands ahead of the first control barrier.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct ReadyAppendPrefix {
-    pub commands: usize,
-    pub batches: usize,
-    pub encoded_bytes: usize,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OwnerTimelineRecord {
     pub owner: u32,
@@ -131,31 +123,13 @@ pub struct OwnerTimelineRecord {
     pub control_queue_ns: Option<u64>,
     pub session_admission_wait_ns: Option<u64>,
     pub appender_queue_ns: Option<u64>,
-    pub flusher_queue_ns: Option<u64>,
-    pub append_barrier_wait_ns: Option<u64>,
-    pub append_wal_ns: Option<u64>,
-    /// A zero phase on a failed or retried append does not establish that the
-    /// corresponding phase was reached.
-    pub append_validation_ns: Option<u64>,
-    pub append_basic_validation_ns: Option<u64>,
-    pub append_conflict_lookup_ns: Option<u64>,
-    pub append_geometry_capacity_ns: Option<u64>,
-    pub append_metadata_reservation_ns: Option<u64>,
-    pub append_descriptor_preparation_ns: Option<u64>,
-    pub append_errors: u64,
-    pub append_retries: u64,
-    pub append_persist_ns: Option<u64>,
     pub wal_file_persist_ns: Option<u64>,
     pub handler_ns: Option<u64>,
     pub response_ready_ns: Option<u64>,
     pub namespace_persist_ns: Option<u64>,
     pub file_persist_calls: u64,
     pub namespace_persist_calls: u64,
-    pub appended_groups: u64,
-    pub batch_count: Option<usize>,
-    pub encoded_bytes: Option<usize>,
     pub persistence_capture: Option<super::storage::PersistenceCapture>,
-    pub ready_append_prefix: Option<ReadyAppendPrefix>,
 }
 /// A single live group. Versions include sampled calls only.
 #[derive(Debug, Serialize)]

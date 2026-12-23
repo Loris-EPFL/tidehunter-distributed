@@ -632,8 +632,6 @@ fn write_profile_is_sampled_only_on_owning_append_connections() {
     assert_eq!(profile.captured_connections, profile.expected_connections);
     assert_eq!(profile.profile_activation_errors, 0);
     assert_eq!(profile.profile_capture_errors, 0);
-    // Owners only adopt leased frames: their append path records no call.
-    assert_eq!(profile.profile.storage_write.append_calls, 0);
     db.shutdown().unwrap();
 }
 

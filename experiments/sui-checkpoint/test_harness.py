@@ -174,13 +174,13 @@ class DeploymentContract(unittest.TestCase):
         databases = {'db': dict(tls={'transport': 'tcp'}, endpoints=[{}] * 5)}
         stats = dict(write_profile_expected_connections=5, write_profile_captured_connections=5,
                      write_profile_sampled_requests=640, write_profile_available=1,
-                     write_profile_storage_append_calls=640, write_profile_storage_persist_calls=640,
+                     write_profile_storage_persist_calls=640,
                      write_profile_storage_file_persist_calls=640,
-                     write_profile_storage_append_errors=0, write_profile_storage_persist_errors=0)
+                     write_profile_storage_persist_errors=0)
         run.validate_profiles({'db': stats}, databases, 128)
         for change in (dict(write_profile_captured_connections=4, write_profile_available=0),
                        dict(write_profile_sampled_requests=641),
-                       dict(write_profile_storage_append_errors=1),
+                       dict(write_profile_storage_persist_errors=1),
                        dict(write_profile_storage_file_persist_calls=0)):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'write profile'):
                 run.validate_profiles({'db': stats | change}, databases, 128)
