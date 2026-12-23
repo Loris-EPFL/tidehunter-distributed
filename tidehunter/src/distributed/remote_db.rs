@@ -2276,6 +2276,9 @@ impl RemoteDatabase {
         let resume_sender = resume_reaper.sender();
         let resume_writes = config.resume_transient_writes;
         let mut workers = Vec::new();
+        // The read lanes take the map these sessions paged: the workers own
+        // the sessions from here on.
+        let archive_maps: Vec<_> = clients.iter().map(Client::shared_live_archive).collect();
         let write_profile = Arc::new(Mutex::new(WriteProfileSnapshot {
             limit_per_connection: config.write_profile_limit,
             expected_connections: clients.len(),
@@ -2354,6 +2357,9 @@ impl RemoteDatabase {
             let owner = index / lanes_per_owner;
             if let Some(plan) = archive_plans.get(owner) {
                 client.set_archive_plan(*plan);
+            }
+            if let Some(Some(map)) = archive_maps.get(owner) {
+                client.share_live_archive(Arc::clone(map));
             }
         }
         #[cfg(test)]

@@ -117,6 +117,24 @@ fn old_data_reads_after_reopen_use_only_archive_controllers_across_generations()
 }
 
 #[test]
+fn an_open_reads_each_owners_archive_map_over_one_session() {
+    let fixture = fixture();
+    let db = fixture.open();
+    write_generation(&db, 1);
+    db.shutdown().expect("shutdown");
+    drop(db);
+    let served = fixture.nodes[0].live_archives_served();
+    let mut db = fixture.open();
+    assert_eq!(
+        fixture.nodes[0].live_archives_served() - served,
+        1,
+        "the read lane takes the map of the write session"
+    );
+    assert_eq!(read_generation(&mut db, 1), vec![1; 32]);
+    db.shutdown().expect("shutdown");
+}
+
+#[test]
 fn a_database_needing_more_grants_than_the_setting_still_opens() {
     let mut fixture = fixture();
     fixture.config.read_grants_per_owner = 1;

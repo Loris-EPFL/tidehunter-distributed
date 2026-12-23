@@ -1443,6 +1443,8 @@ impl StorageNode {
             before_publish_live_leases: Mutex::new(None),
             #[cfg(test)]
             live_exports_served: AtomicUsize::new(0),
+            #[cfg(test)]
+            live_archives_served: AtomicUsize::new(0),
         });
         let control = control::ControlOwner::start(control_context.clone())?;
         Ok(Arc::new(Self {
@@ -1700,6 +1702,15 @@ impl StorageNode {
             .active(epoch)
             .map_err(TcpError::component)?;
         Ok(log.pause_next_persist())
+    }
+
+    /// Test-only: archive open requests this owner began serving.
+    #[cfg(test)]
+    pub(crate) fn live_archives_served(&self) -> usize {
+        // Relaxed, like the counter it reads: test evidence, not a barrier.
+        self.control_context
+            .live_archives_served
+            .load(Ordering::Relaxed)
     }
 
     /// Test-only: live export exchanges this owner began serving.
@@ -2009,7 +2020,9 @@ pub struct Client {
     route: connect_shared::ReconnectRoute,
     live_config: Option<LiveClientConfig>,
     live_exports: Option<(u64, LiveExportInfo, u64)>,
-    live_archive: Option<live_control::ClientLiveArchive>,
+    /// The archive map of one epoch. It never changes, so sessions of one
+    /// owner share it.
+    live_archive: Option<Arc<live_control::ClientLiveArchive>>,
     /// The coordinator's archive open plan for this epoch, set from the fence
     /// prepare reports before the read lanes start.
     archive_plan: Option<live_archive::ArchiveOpenPlan>,
