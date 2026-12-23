@@ -1837,11 +1837,15 @@ impl super::Client {
         released: &mut Vec<(u64, Receipts)>,
         timeline: Option<&crate::distributed::write_timeline::WriteTimeline>,
     ) -> Result<(), super::TcpError> {
-        if !self.live_write_failed {
-            self.close_leased_extent(released, timeline)?;
-        }
+        let closed = if self.live_write_failed {
+            Ok(())
+        } else {
+            self.close_leased_extent(released, timeline)
+        };
         // The helper holds a controller lease, which the pool shutdown needs.
+        // Joined after the close, which can start one.
         self.live_leased.attacher.join();
+        closed?;
         self.drain_live_queue()
     }
 
