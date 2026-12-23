@@ -130,7 +130,10 @@ impl WriteCore {
         let Some(cut) = self.durable_cut.get() else {
             return Ok(true);
         };
-        let waited = self.wait_published_before(next).and_then(|()| {
+        let published = self.wait_published_before(next);
+        // The log bit of the step that did not finish.
+        let reason = if published.is_err() { 1 } else { 2 };
+        let waited = published.and_then(|()| {
             cut.wait_through(next, self.config.timeout, || {
                 // Relaxed: the canceller sets the flag and then takes the wait
                 // lock, held by this reader until it parks, to notify.
@@ -146,6 +149,11 @@ impl WriteCore {
                 Err(error)
             }
             Err(error) => {
+                // Relaxed: a diagnostic count and its log limit order nothing.
+                self.store_deferrals.fetch_add(1, Ordering::Relaxed);
+                if self.store_deferrals_logged.fetch_or(reason, Ordering::Relaxed) & reason == 0 {
+                    eprintln!("warning: region store deferred, the previous one stays: {error}");
+                }
                 *deferral = Some(error);
                 Ok(false)
             }
@@ -512,7 +520,17 @@ impl WriteCore {
             result = if interrupted {
                 Err(LocalDbError::new("injected shutdown snapshot interruption"))
             } else {
-                self.snapshot_table().map(|_| self.retire_left_files())
+                // A deferred shutdown store is reported: the region on disk is
+                // the previous one.
+                let mut deferral = None;
+                self.snapshot_with_gate(&AtomicBool::new(false), &mut deferral)
+                    .and_then(|_| match deferral.take() {
+                        Some(deferral) => Err(deferral),
+                        None => {
+                            self.retire_left_files();
+                            Ok(())
+                        }
+                    })
             };
         }
         self.stats

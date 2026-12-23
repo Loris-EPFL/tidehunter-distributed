@@ -1193,6 +1193,130 @@ fn a_stored_region_survives_a_power_cut_of_an_owner() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
+/// Two owners whose threshold flush runs once a cell holds two dirty keys.
+fn flushing_two_owner_fixture() -> Fixture {
+    let mut fixture = eager_two_owner_fixture();
+    fixture.config.index.max_dirty_keys = 1;
+    fixture
+}
+
+/// Returns once a blob holds every write that returned before this call: two
+/// later inserts of new keys request a flush whose cut covers them.
+fn flush_written(db: &Db, triggers: u64) {
+    let table = db.remote_for_test().hybrid_table();
+    for trigger in [triggers, triggers + 1] {
+        table.large_table().flusher.barrier();
+        put_on(db, 0, trigger, 0x5a);
+    }
+    table.large_table().flusher.barrier();
+}
+
+/// A threshold flush between the pass's head and its latch writes a blob above
+/// that head. The store waits for it: after owner 1 loses its unsynced tail,
+/// every value the stored region names is still there.
+///
+/// Negative control: wait only through the head: the region names the lost
+/// write.
+#[test]
+fn a_flush_past_the_head_is_synced_before_the_store() {
+    let mut fixture = flushing_two_owner_fixture();
+    let db = open(&fixture);
+    put_on(&db, 1, CUT_KEY, 0xa1);
+    flush_durable(&db);
+    let epoch = serving_epoch(&db);
+    let (entered, resume) = db.remote_for_test().hybrid_table().pause_next_pass();
+    std::thread::scope(|scope| {
+        let resume = resume;
+        let pass = scope.spawn(|| flush_index(&db));
+        entered.recv_timeout(WAIT).expect("the pass parked");
+        put_on(&db, 1, CUT_KEY, 0xb2);
+        flush_written(&db, KEPT_KEY);
+        resume.send(()).expect("resume the pass");
+        pass.join().expect("store thread");
+    });
+    let (db, _lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 1, close(db));
+    assert_eq!(value_of(&db, CUT_KEY), Some(vec![0xb2; VALUE]));
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// A held latch below an earlier flush keeps the store's head under a blob that
+/// already holds a later write. With `older`, the head is in the previous
+/// epoch.
+///
+/// Negative control: wait only through the head: the region names the lost
+/// write.
+fn a_held_latch_below_a_flush_stores_only_synced_blobs(older: bool) {
+    let mut fixture = flushing_two_owner_fixture();
+    let mut db = open(&fixture);
+    put_on(&db, 1, CUT_KEY, 0xa1);
+    flush_durable(&db);
+    flush_index(&db);
+    // Above the stored head, so a store at this cut moves the region.
+    put_on(&db, 0, KEPT_KEY, 0x01);
+    let core = db.remote_for_test().write_core();
+    let held = BatchVersion {
+        epoch: core.epoch,
+        sequence: core.next_sequence(),
+    };
+    if older {
+        core.test_hooks.lock().skip_shutdown_checkpoint = true;
+        db.wait_for_background_threads_to_finish().unwrap();
+        db = open(&fixture);
+    }
+    let epoch = serving_epoch(&db);
+    put_on(&db, 1, CUT_KEY, 0xb2);
+    flush_written(&db, KEPT_KEY + 2);
+    let latch = db.remote_for_test().hybrid_table().pin_cut(held);
+    flush_index(&db);
+    assert_eq!(db.remote_for_test().hybrid_table().stored_cut(), held);
+    drop(latch);
+    let (db, _lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 1, close(db));
+    assert_eq!(value_of(&db, CUT_KEY), Some(vec![0xb2; VALUE]));
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+#[test]
+fn a_held_latch_below_a_flush_waits_for_the_flushed_writes() {
+    a_held_latch_below_a_flush_stores_only_synced_blobs(false);
+}
+
+#[test]
+fn a_held_latch_in_an_older_epoch_waits_for_the_flushed_writes() {
+    a_held_latch_below_a_flush_stores_only_synced_blobs(true);
+}
+
+/// An owner that restarts under a live coordinator while a store waits for its
+/// sync cannot complete the wait: nothing is stored, and closing reports the
+/// deferred store.
+#[test]
+fn an_owner_restart_during_the_store_wait_stores_nothing() {
+    let mut fixture = eager_two_owner_fixture();
+    fixture.config.timeout = Duration::from_secs(5);
+    let db = open(&fixture);
+    put_on(&db, 1, CUT_KEY, 0xa1);
+    flush_durable(&db);
+    flush_index(&db);
+    let stored = db.remote_for_test().hybrid_table().stored_cut();
+    put_on(&db, 1, CUT_KEY, 0xb2);
+    fixture.stop_owners();
+    let targeted = db
+        .remote_for_test()
+        .write_core()
+        .durable_cut_stats()
+        .targeted_syncs;
+    std::thread::scope(|scope| {
+        let pass = scope.spawn(|| db.remote_for_test().write_core().flush_index().map(|_| ()));
+        await_targeted_sync(&db, targeted);
+        fixture.restart_owners().expect("restart the owners");
+        pass.join()
+            .expect("store thread")
+            .expect_err("the restarted owner cannot complete the wait");
+    });
+    assert_eq!(db.remote_for_test().hybrid_table().stored_cut(), stored);
+    db.wait_for_background_threads_to_finish()
+        .expect_err("closing reports the store it could not make");
+}
+
 /// A pass reads the durable ends when it takes the fronts, under its pass lock.
 /// A pass that waited must not store a lower front than a pass that ran first
 /// and retired files below it, so it may not use an end read before it waited.
