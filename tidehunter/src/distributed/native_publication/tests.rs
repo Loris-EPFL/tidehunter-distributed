@@ -2,7 +2,7 @@ use super::*;
 use crate::distributed::codec::BatchLimits;
 use crate::distributed::group::{CompleteGroup, GroupLimits};
 use crate::distributed::storage::{PartitionConfig, PartitionLog, StaticInventory};
-use crate::distributed::types::{BatchId, RequestAuthority};
+use crate::distributed::types::RequestAuthority;
 use crate::key_shape::{KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeySpaceConfig, KeyType};
 use crate::metrics::Metrics;
 use minibytes::Bytes;
@@ -61,13 +61,7 @@ fn batch(sequence: u64) -> CompleteBatch {
     };
     CompleteBatch::new(
         &shape(),
-        BatchId::of_version(
-            [7; 16],
-            BatchVersion {
-                epoch: EPOCH,
-                sequence,
-            },
-        ),
+        [7; 16],
         BatchVersion {
             epoch: EPOCH,
             sequence,
@@ -171,13 +165,7 @@ fn publish_installs_every_member_and_no_cut_sees_half_of_the_batch() {
     };
     let batch = CompleteBatch::new(
         &plain,
-        BatchId::of_version(
-            [7; 16],
-            BatchVersion {
-                epoch: EPOCH,
-                sequence: 0,
-            },
-        ),
+        [7; 16],
         BatchVersion {
             epoch: EPOCH,
             sequence: 0,

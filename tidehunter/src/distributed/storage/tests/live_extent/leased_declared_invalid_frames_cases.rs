@@ -72,7 +72,7 @@ fn leased_repeated_version_cuts_the_same_prefix_live_and_after_reopen() {
     // Version 0 again, with other members.
     let repeated = CompleteBatch::new(
         &shape(),
-        id_for(&config, 0),
+        id_for(&config, 0).database,
         batch(&config, 0).version(),
         batch(&config, 3).mutations().to_vec(),
         config.batch_limits,
@@ -1199,7 +1199,7 @@ fn batch_64k(config: &PartitionConfig, sequence: u64) -> CompleteBatch {
         .collect();
     CompleteBatch::new(
         &shape(),
-        id_for(config, sequence),
+        id_for(config, sequence).database,
         BatchVersion {
             epoch: config.inventory.epoch,
             sequence,

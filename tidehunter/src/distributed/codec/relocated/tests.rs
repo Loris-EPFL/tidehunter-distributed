@@ -68,7 +68,7 @@ fn the_kind_values_are_frozen() {
     assert_eq!(Kind::Relocated as u32, 2);
     let copy = CompleteBatch::new_relocated(
         &shape(),
-        id(),
+        id().database,
         version(),
         vec![put(b"key1", b"v")],
         limits(),
@@ -77,7 +77,7 @@ fn the_kind_values_are_frozen() {
     assert_eq!(&copy.encoded()[8..12], &(2u32 << 30 | 1).to_be_bytes());
     let plain = CompleteBatch::new(
         &shape(),
-        id(),
+        id().database,
         version(),
         vec![put(b"key1", b"v")],
         limits(),
@@ -89,8 +89,14 @@ fn the_kind_values_are_frozen() {
 #[test]
 fn the_flag_survives_encode_decode_and_canonical_ownership() {
     let mutations = vec![put(b"key1", b"first"), put(b"key2", b"second")];
-    let copy = CompleteBatch::new_relocated(&shape(), id(), version(), mutations.clone(), limits())
-        .unwrap();
+    let copy = CompleteBatch::new_relocated(
+        &shape(),
+        id().database,
+        version(),
+        mutations.clone(),
+        limits(),
+    )
+    .unwrap();
     assert!(copy.is_relocated());
     let decoded =
         CompleteBatch::decode(&shape(), &stream(), copy.encoded().clone(), limits()).unwrap();
@@ -100,7 +106,8 @@ fn the_flag_survives_encode_decode_and_canonical_ownership() {
         .unwrap();
     assert!(owned.is_relocated());
     // The same members as a point batch carry no marker.
-    let plain = CompleteBatch::new(&shape(), id(), version(), mutations, limits()).unwrap();
+    let plain =
+        CompleteBatch::new(&shape(), id().database, version(), mutations, limits()).unwrap();
     assert!(!plain.is_relocated());
     assert!(
         !CompleteBatch::decode(&shape(), &stream(), plain.encoded().clone(), limits())
@@ -115,7 +122,7 @@ fn a_copy_member_payload_is_byte_identical_to_its_source_member() {
     // relocated batch at a later one: the record the index CRC covers is the same.
     let source = CompleteBatch::new(
         &shape(),
-        id(),
+        id().database,
         version(),
         vec![put(b"key1", b"unused"), put(b"key2", b"the value")],
         limits(),
@@ -127,7 +134,7 @@ fn a_copy_member_payload_is_byte_identical_to_its_source_member() {
     };
     let copy = CompleteBatch::new_relocated(
         &shape(),
-        BatchId::of_version([1; 16], later),
+        [1; 16],
         later,
         vec![put(b"key2", b"the value")],
         limits(),
@@ -149,7 +156,7 @@ fn only_put_members_are_accepted() {
     assert_eq!(
         CompleteBatch::new_relocated(
             &shape(),
-            id(),
+            id().database,
             version(),
             vec![put(b"key2", b"v"), delete.clone()],
             limits()
@@ -163,16 +170,19 @@ fn only_put_members_are_accepted() {
         last_cell: CellId::Integer(0),
     };
     assert_eq!(
-        CompleteBatch::new_relocated(&shape(), id(), version(), vec![drop], limits()).unwrap_err(),
+        CompleteBatch::new_relocated(&shape(), id().database, version(), vec![drop], limits())
+            .unwrap_err(),
         CodecError::InvalidMutation
     );
     assert_eq!(
-        CompleteBatch::new_relocated(&shape(), id(), version(), vec![], limits()).unwrap_err(),
+        CompleteBatch::new_relocated(&shape(), id().database, version(), vec![], limits())
+            .unwrap_err(),
         CodecError::InvalidOperationCount
     );
     // Forged: a point batch with a tombstone whose header says "relocated" is
     // refused at decode, not skipped.
-    let plain = CompleteBatch::new(&shape(), id(), version(), vec![delete], limits()).unwrap();
+    let plain =
+        CompleteBatch::new(&shape(), id().database, version(), vec![delete], limits()).unwrap();
     let bytes = with_kind(&plain, Kind::Relocated);
     assert_eq!(
         CompleteBatch::decode(&shape(), &stream(), bytes.into(), limits()).unwrap_err(),
@@ -184,7 +194,7 @@ fn only_put_members_are_accepted() {
 fn an_unknown_kind_is_refused() {
     let plain = CompleteBatch::new(
         &shape(),
-        id(),
+        id().database,
         version(),
         vec![put(b"key1", b"v")],
         limits(),

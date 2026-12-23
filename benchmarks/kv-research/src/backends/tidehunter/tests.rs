@@ -32,7 +32,7 @@ fn largest_research_batch_fits_native_group_and_fragment() {
     use tidehunter::distributed::{
         codec::{BatchLimits, CompleteBatch, Mutation},
         group::{CompleteGroup, GroupLimits},
-        types::{BatchId, BatchVersion},
+        types::BatchVersion,
     };
     let shape = KeyShape::new_single(32, 16, KeyType::uniform(64));
     let keyspace = shape.iter_ks().next().unwrap().id();
@@ -53,10 +53,7 @@ fn largest_research_batch_fits_native_group_and_fragment() {
         .collect();
     let batch = CompleteBatch::new(
         &shape,
-        BatchId {
-            database: [1; 16],
-            operation: [2; 16],
-        },
+        [1; 16],
         BatchVersion {
             epoch: 1,
             sequence: 1,

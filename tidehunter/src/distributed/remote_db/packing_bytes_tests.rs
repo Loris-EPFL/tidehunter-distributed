@@ -15,7 +15,7 @@ use std::thread;
 const VALUE_BYTES: [usize; 4] = [100, 512, 1024, 4096];
 const CALLERS: [usize; 3] = [1, 16, 64];
 /// Per cell, a multiple of every caller count.
-const PUTS: usize = 640;
+const PUTS: usize = 6400;
 const MIB: usize = 1024 * 1024;
 
 /// One owner with production-like frame and extent sizes.
@@ -23,7 +23,7 @@ fn fixture() -> Fixture {
     Fixture::new_with_root(
         tempdir::TempDir::new("packing-bytes").expect("temp dir"),
         1,
-        PUTS,
+        640,
         KeyShape::new_single(8, 1, KeyType::uniform(1)),
         64,
         |config| {
@@ -32,7 +32,7 @@ fn fixture() -> Fixture {
             config.storage.fragment_bytes = MIB as u64;
             config.storage.wal_file_bytes = 8 * MIB as u64;
             config.storage.max_reference_metadata_bytes = 64 * MIB;
-            config.max_pending_batches = PUTS;
+            config.max_pending_batches = 640;
             config.max_pending_bytes = 16 * MIB;
         },
         |_| {},

@@ -12,7 +12,7 @@ use crate::distributed::codec::ValidatedMutations;
 use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
 use crate::distributed::reference_directory::ReferenceDirectory;
 use crate::distributed::remote_db::concurrent::{OwnerCharge, WriteCredit, WriteGrant};
-use crate::distributed::types::{BatchId, BatchVersion, PhysicalValueAddress};
+use crate::distributed::types::{BatchVersion, PhysicalValueAddress};
 use crate::distributed::write_timeline::WriteBlockStage;
 use crate::wal::position::IndexCut;
 use smallvec::SmallVec;
@@ -973,17 +973,17 @@ impl WriteCore {
                         epoch: self.epoch,
                         sequence: allocation.sequence,
                     };
-                    let id = BatchId::of_version(self.config.storage.database, version);
-                    if let Some(sample) = sample {
-                        self.write_timeline.batch(sample, id.operation, version);
-                    }
                     // One batch per put, shared by the slot, the owner queue
                     // and the frame that carries it.
                     let batch = Arc::new(
                         plan.validated
-                            .encode(id, version)
+                            .encode(self.config.storage.database, version)
                             .map_err(LocalDbError::component)?,
                     );
+                    if let Some(sample) = sample {
+                        self.write_timeline
+                            .batch(sample, batch.id().operation, version);
+                    }
                     self.write_timeline.batch_event(
                         version,
                         WriteTimelineStage::Prepared,

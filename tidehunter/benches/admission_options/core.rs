@@ -1476,7 +1476,7 @@ fn correctness() {
 #[cfg(all(feature = "experimental-distributed", feature = "test-utils"))]
 fn codec_control(hz: f64, json: &mut impl Write, label: &str) {
     use tidehunter::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
-    use tidehunter::distributed::types::{BatchId, BatchVersion};
+    use tidehunter::distributed::types::BatchVersion;
     use tidehunter::key_shape::{KeyShape, KeySpace, KeyType};
     let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
     for bytes in [64, 1024] {
@@ -1493,10 +1493,7 @@ fn codec_control(hz: f64, json: &mut impl Write, label: &str) {
             black_box(
                 CompleteBatch::new(
                     &shape,
-                    BatchId {
-                        database: [0; 16],
-                        operation: u128::from(n).to_be_bytes(),
-                    },
+                    [0; 16],
                     BatchVersion {
                         epoch: 1,
                         sequence: n,

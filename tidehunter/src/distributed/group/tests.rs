@@ -1,6 +1,6 @@
 use super::*;
 use crate::distributed::codec::Mutation;
-use crate::distributed::types::{BatchId, BatchVersion};
+use crate::distributed::types::BatchVersion;
 use crate::key_shape::KeyType;
 
 /// Log offset the test frames are written at.
@@ -59,7 +59,7 @@ fn live_frame_encoder_matches_the_sealed_copy_for_group_shapes() {
                     };
                     CompleteBatch::new(
                         &shape,
-                        BatchId::of_version([1; 16], version),
+                        [1; 16],
                         version,
                         vec![Mutation::Put {
                             keyspace,
@@ -159,7 +159,7 @@ fn batch(seed: u8, sequence: u64) -> CompleteBatch {
     let version = BatchVersion { epoch: 2, sequence };
     CompleteBatch::new(
         &shape,
-        BatchId::of_version([1; 16], version),
+        [1; 16],
         version,
         vec![
             Mutation::Put {
@@ -238,14 +238,7 @@ fn golden_batches_and_frames_keep_their_bytes() {
                 epoch: 2,
                 sequence: index as u64,
             };
-            CompleteBatch::new(
-                &shape,
-                BatchId::of_version([1; 16], version),
-                version,
-                mutations,
-                batch_limits,
-            )
-            .unwrap()
+            CompleteBatch::new(&shape, [1; 16], version, mutations, batch_limits).unwrap()
         })
         .collect();
     let mut got: Vec<(usize, u64)> = batches
@@ -368,14 +361,8 @@ fn order_epoch_and_capacity_validation_happens_before_emit() {
         epoch: 3,
         sequence: 2,
     };
-    let other_epoch = CompleteBatch::new(
-        &shape(),
-        BatchId::of_version([1; 16], version),
-        version,
-        b.mutations().to_vec(),
-        bl,
-    )
-    .unwrap();
+    let other_epoch =
+        CompleteBatch::new(&shape(), [1; 16], version, b.mutations().to_vec(), bl).unwrap();
     assert_eq!(
         CompleteGroup::new(&shape(), vec![b.clone(), other_epoch], bl, gl).unwrap_err(),
         GroupError::Order
@@ -384,14 +371,8 @@ fn order_epoch_and_capacity_validation_happens_before_emit() {
         epoch: 2,
         sequence: 2,
     };
-    let other_database = CompleteBatch::new(
-        &shape(),
-        BatchId::of_version([2; 16], version),
-        version,
-        b.mutations().to_vec(),
-        bl,
-    )
-    .unwrap();
+    let other_database =
+        CompleteBatch::new(&shape(), [2; 16], version, b.mutations().to_vec(), bl).unwrap();
     assert_eq!(
         CompleteGroup::new(&shape(), vec![b, other_database], bl, gl).unwrap_err(),
         GroupError::Order
@@ -599,7 +580,7 @@ fn owned_decode_is_byte_identical_to_the_copied_member_path() {
                     };
                     CompleteBatch::new(
                         &shape,
-                        BatchId::of_version([1; 16], version),
+                        [1; 16],
                         version,
                         vec![
                             Mutation::Put {

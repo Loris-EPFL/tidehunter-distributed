@@ -222,7 +222,7 @@ impl Fixture {
         let original = self.batch(sequence);
         crate::distributed::codec::CompleteBatch::new(
             &crate::key_shape::KeyShape::from_yaml(&self.config.shape_yaml).unwrap(),
-            original.id(),
+            original.id().database,
             original.version(),
             vec![crate::distributed::codec::Mutation::Put {
                 keyspace: crate::key_shape::KeySpace(0),
@@ -240,7 +240,7 @@ impl Fixture {
         let original = self.batch(sequence);
         crate::distributed::codec::CompleteBatch::new(
             &crate::key_shape::KeyShape::from_yaml(&self.config.shape_yaml).unwrap(),
-            original.id(),
+            original.id().database,
             original.version(),
             vec![crate::distributed::codec::Mutation::Put {
                 keyspace: crate::key_shape::KeySpace(0),
