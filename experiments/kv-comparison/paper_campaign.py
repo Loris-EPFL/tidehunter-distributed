@@ -452,11 +452,10 @@ def parallel_job(selection, kind, *, backend, value_size, client_backend, group,
 
     `kind` is the fleet label (`dist`, `native`, `native48`); the backend is the
     fleet's controller backend, while the client backend names the paper
-    client's engine side. `frame_packing` is a job-level arm: the prepared
-    distributed document carries it, and the engine accepts `pack` only with
-    the native durability tier (remote_db.rs). `cache_off_workloads` runs after
-    the cache-on workloads against a second document with the coordinator
-    read cache at zero.
+    client's engine side. `frame_packing` only labels the job: the engine has one
+    frame layout and no such setting, and the label stays because it is part of
+    the sealed case identity. `cache_off_workloads` runs after the cache-on
+    workloads against a second document with the coordinator read cache at zero.
     """
     entries = parallel_entries(value_size, data_bytes)
     paper = {
@@ -3484,8 +3483,9 @@ def report(root):
                 "or native data device) during the measured phase.",
                 "read_ahead_kb is the data-device queue read_ahead_kb reported by "
                 "every storage host at the measured phase (uniform across hosts).",
-                "frame_packing is the case's job-level frame layout: 'pack' "
-                "(exact-length frames) or 'off' (4096-byte block-rounded frames).",
+                "frame_packing is the case's job label. Distributed runs write "
+                "packed exact-length frames whatever it says; in evidence from "
+                "before 2026-12, 'off' could mean 4096-byte block-rounded frames.",
                 "ops_per_second is calls/s (RAW ops); keys_per_second is keys/s, "
                 "calls/s times the uniform batch size or the RAW keys count in a "
                 "mixed row; latency columns are per timed call.",

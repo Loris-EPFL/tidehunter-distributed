@@ -1,10 +1,10 @@
 //! Exactness of the owner's version lookup over the WAL-replay window.
 use super::*;
 
-fn batch_with(config: &PartitionConfig, id_number: u64, sequence: u64, fill: u8) -> CompleteBatch {
+fn batch_with(config: &PartitionConfig, sequence: u64, fill: u8) -> CompleteBatch {
     CompleteBatch::new(
         &shape(),
-        id_for(config, id_number),
+        id_for(config, sequence),
         BatchVersion {
             epoch: config.inventory.epoch,
             sequence,
@@ -30,7 +30,7 @@ fn group_of(config: &PartitionConfig, batch: CompleteBatch) -> CompleteGroup {
 }
 
 #[test]
-fn version_conflicts_are_exact_after_persistence_and_cost_one_lookup() {
+fn version_retries_are_exact_after_persistence_and_cost_one_lookup() {
     let temp = tempdir::TempDir::new("storage-conflict-version").unwrap();
     let config = config(vec![3], 3);
     let log = PartitionLog::create(
@@ -43,7 +43,7 @@ fn version_conflicts_are_exact_after_persistence_and_cost_one_lookup() {
     let mut receipts = Vec::new();
     for n in 0..40 {
         receipts.push(
-            log.append_complete_batch(authority(&config), &batch_with(&config, n, n, n as u8))
+            log.append_complete_batch(authority(&config), &batch_with(&config, n, n as u8))
                 .unwrap(),
         );
     }
@@ -53,22 +53,11 @@ fn version_conflicts_are_exact_after_persistence_and_cost_one_lookup() {
     let retry = log
         .append_group(
             authority(&config),
-            &group_of(&config, batch_with(&config, 7, 7, 7)),
+            &group_of(&config, batch_with(&config, 7, 7)),
         )
         .unwrap();
     assert_eq!(retry, vec![receipts[7]]);
     assert_eq!(log.stats().appended_groups, before);
-    // A new identity may not reuse an older, already appended version.
-    assert!(matches!(
-        log.append_group(
-            authority(&config),
-            &group_of(&config, batch_with(&config, 100, 3, 1))
-        ),
-        Err(StorageError::VersionConflict)
-    ));
-    // Neither rejected append left an effect.
-    assert_eq!(log.stats().appended_groups, before);
-    assert_eq!(log.lookup(id_for(&config, 100)).unwrap(), None);
     assert_eq!(
         log.lookup_version(BatchVersion {
             epoch: 5,
@@ -77,19 +66,9 @@ fn version_conflicts_are_exact_after_persistence_and_cost_one_lookup() {
         .unwrap(),
         Some(receipts[3])
     );
-    // Only the version names a batch: an operation id under a new version is
-    // a new batch.
-    let again = log
-        .append_group(
-            authority(&config),
-            &group_of(&config, batch_with(&config, 7, 90, 7)),
-        )
-        .unwrap();
-    assert_ne!(again, vec![receipts[7]]);
-    assert_eq!(log.stats().appended_groups, before + 1);
     // A fresh version costs exactly one window lookup.
     let mut profile = StorageWriteProfile::default();
-    let fresh = group_of(&config, batch_with(&config, 200, 200, 2));
+    let fresh = group_of(&config, batch_with(&config, 200, 2));
     log.append_group_profiled(authority(&config), &fresh, &mut profile)
         .unwrap();
     assert_eq!(profile.append_conflict_lookups, 1);
@@ -118,7 +97,7 @@ fn version_lookups_stay_exact_under_concurrent_appends() {
                 let mut mine = Vec::new();
                 for item in 0..per_thread {
                     let n = thread * per_thread + item;
-                    let batch = batch_with(&config, n, n, n as u8);
+                    let batch = batch_with(&config, n, n as u8);
                     mine.push(
                         log.append_group(authority(&config), &group_of(&config, batch))
                             .unwrap()[0],
@@ -144,13 +123,4 @@ fn version_lookups_stay_exact_under_concurrent_appends() {
             Some(*receipt)
         );
     }
-    // Every identity and version is now taken: any conflicting reuse is rejected.
-    let n = 5;
-    assert!(matches!(
-        log.append_group(
-            authority(&config),
-            &group_of(&config, batch_with(&config, 500, n, 1))
-        ),
-        Err(StorageError::VersionConflict)
-    ));
 }

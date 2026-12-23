@@ -17,7 +17,6 @@ use super::replay::{
 };
 use super::table::HybridTable;
 use crate::cell::CellId;
-use crate::crc::CrcFrame;
 use crate::db::WalEntry;
 use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
 use crate::distributed::storage::{DurableBatch, aligned_replay_start};
@@ -75,10 +74,7 @@ fn batch_of(epoch: u64, sequence: u64, keys: &[([u8; 4], &[u8])]) -> CompleteBat
         .collect();
     CompleteBatch::new(
         &shape,
-        BatchId {
-            database: [7; 16],
-            operation: [sequence as u8; 16],
-        },
+        BatchId::of_version([7; 16], version_of(epoch, sequence)),
         version_of(epoch, sequence),
         mutations,
         limits(),
@@ -91,7 +87,7 @@ fn address(partition: u32, offset: u64, batch: &CompleteBatch) -> PhysicalValueA
         partition,
         segment_generation: batch.version().epoch,
         offset,
-        len: batch.encoded().len() as u32 + CrcFrame::CRC_HEADER_LENGTH as u32,
+        len: batch.encoded().len() as u32,
     }
 }
 
@@ -791,10 +787,7 @@ fn a_range_clear_is_one_lone_entry_and_never_a_buffered_position() {
     let keyspace = shape.iter_ks().next().expect("one keyspace").id();
     let clear = CompleteBatch::new(
         &shape,
-        BatchId {
-            database: [7; 16],
-            operation: [9; 16],
-        },
+        BatchId::of_version([7; 16], version(2)),
         version(2),
         vec![Mutation::DropCells {
             keyspace,

@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""The frame layout of a prepared campaign cell.
+"""A campaign job's frame packing label never reaches the engine.
 
-`frame_packing: pack` must reach the prepare document so the prepared
-coordinator writes exact-length frames. An absent key is the block layout and
-must not grow a key in the document; any other value is refused before a
-container starts.
+The engine has one frame layout and refuses the removed `frame_packing` key.
 """
 import unittest
 
@@ -29,21 +26,12 @@ def job(**extra):
 
 
 class FramePackingPrepareTests(unittest.TestCase):
-    def test_absent_frame_packing_keeps_the_block_layout_out_of_the_document(self):
-        prep = controller.external_prepare_input(
-            fleet_config(), job(), "/guest", storage_batches=16384)
-        self.assertNotIn("frame_packing", prep)
-
-    def test_pack_frame_packing_reaches_the_document(self):
-        prep = controller.external_prepare_input(
-            fleet_config(), job(frame_packing="pack"), "/guest", storage_batches=16384)
-        self.assertEqual(prep["frame_packing"], "pack")
-
-    def test_an_unknown_frame_packing_is_refused(self):
-        with self.assertRaises(ValueError):
-            controller.external_prepare_input(
-                fleet_config(), job(frame_packing="blocked"), "/guest",
-                storage_batches=16384)
+    def test_no_packing_label_reaches_the_prepare_document(self):
+        for label in ({}, {"frame_packing": "off"}, {"frame_packing": "pack"}):
+            with self.subTest(label=label):
+                prep = controller.external_prepare_input(
+                    fleet_config(), job(**label), "/guest", storage_batches=16384)
+                self.assertNotIn("frame_packing", prep)
 
 
 if __name__ == "__main__":

@@ -68,13 +68,17 @@ fn frames_of(
         .collect()
 }
 
-/// Encode `batches` as exact packed frames into one 4 KiB page and return the
-/// page with its fill point. The test frames must fit the page.
-fn packed_page(config: &PartitionConfig, batches: &[CompleteBatch]) -> (Vec<u8>, usize) {
+/// Encode `batches` as exact packed frames into the 4 KiB page at log offset
+/// `base` and return the page with its fill point. The frames must fit the page.
+fn packed_page(
+    config: &PartitionConfig,
+    base: u64,
+    batches: &[CompleteBatch],
+) -> (Vec<u8>, usize) {
     let mut page = vec![0u8; 4096];
     let mut fill = 0usize;
     for batch in batches {
-        let frame = LiveFrame::new_exact(
+        let frame = LiveFrame::new(
             &shape(),
             vec![batch.clone()],
             config.batch_limits,
@@ -82,7 +86,9 @@ fn packed_page(config: &PartitionConfig, batches: &[CompleteBatch]) -> (Vec<u8>,
         )
         .unwrap();
         assert!(fill + frame.len() <= page.len(), "test frames fit one page");
-        frame.encode_into_at(&mut page, fill).unwrap();
+        frame
+            .encode_into_at(&log_stream(config), base, &mut page, fill)
+            .unwrap();
         fill += frame.len();
     }
     (page, fill)
@@ -108,7 +114,7 @@ fn write_packed_extent_of(
     batches: &[CompleteBatch],
 ) -> (u64, u64) {
     let extent = log.lease_live_extent(authority(config)).unwrap().0;
-    let (page, fill) = packed_page(config, batches);
+    let (page, fill) = packed_page(config, extent.start, batches);
     write_at(
         &extent.segment.path,
         extent.start % extent.segment.bytes,
@@ -208,15 +214,20 @@ fn a_hole_above_the_strict_root_without_a_marker_stops_at_the_hole() {
     let path = temp.path().join("stream");
     let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (_, first_fill) = packed_page(&config, &frames_of(&config, &[0], None));
-    let (second_page, both_fill) = packed_page(&config, &frames_of(&config, &[0, 1], None));
+    let (_, first_fill) = packed_page(&config, extent.start, &frames_of(&config, &[0], None));
+    let (second_page, both_fill) =
+        packed_page(&config, extent.start, &frames_of(&config, &[0, 1], None));
     assert!(first_fill < both_fill && both_fill < 4096);
     write_at(
         &extent.segment.path,
         extent.start % extent.segment.bytes,
         &second_page,
     );
-    let (later_page, _) = packed_page(&config, &frames_of(&config, &[2, 3], None));
+    let (later_page, _) = packed_page(
+        &config,
+        extent.start + 4096,
+        &frames_of(&config, &[2, 3], None),
+    );
     write_at(
         &extent.segment.path,
         (extent.start + 4096) % extent.segment.bytes,
@@ -259,7 +270,7 @@ fn write_packed_page(
     offset: u64,
     sequences: &[u64],
 ) -> usize {
-    let (page, fill) = packed_page(config, &frames_of(config, sequences, None));
+    let (page, fill) = packed_page(config, offset, &frames_of(config, sequences, None));
     write_at(path, offset % segment_bytes, &page);
     fill
 }
@@ -319,7 +330,7 @@ fn write_full_packed_extent(log: &PartitionLog, config: &PartitionConfig) -> (u6
     let mut fill = 0usize;
     let mut sequence = 0u64;
     loop {
-        let frame = LiveFrame::new_exact(
+        let frame = LiveFrame::new(
             &shape(),
             vec![batch(config, sequence)],
             config.batch_limits,
@@ -332,7 +343,9 @@ fn write_full_packed_extent(log: &PartitionLog, config: &PartitionConfig) -> (u6
         if next > data.len() {
             break;
         }
-        frame.encode_into_at(&mut data, fill).unwrap();
+        frame
+            .encode_into_at(&log_stream(config), extent.start, &mut data, fill)
+            .unwrap();
         fill = next;
         sequence += 1;
     }
@@ -549,8 +562,8 @@ fn a_crash_cut_at_the_packed_page_rewrite_replays_only_the_acknowledged_frames()
     let bytes = extent.segment.bytes;
     let acknowledged = frames_of(&config, &[0, 1], Some(1024));
     let later = frames_of(&config, &[2, 3], Some(1024));
-    let (page, fill) = packed_page(&config, &acknowledged);
-    let (later_page, later_fill) = packed_page(&config, &later);
+    let (page, fill) = packed_page(&config, extent.start, &acknowledged);
+    let (later_page, later_fill) = packed_page(&config, extent.start + 4096, &later);
     assert!(fill < 4096 && later_fill < 4096);
     write_at(&extent.segment.path, extent.start % bytes, &page);
     write_at(
@@ -629,11 +642,12 @@ fn a_packed_tail_crossing_returns_every_recovered_frame() {
     assert_eq!(page.next, None, "the page ends after every recovered frame");
 }
 
-/// Encode `batches` as exact packed frames contiguously; the run may span pages.
-fn packed_run(config: &PartitionConfig, batches: &[CompleteBatch]) -> Vec<u8> {
+/// Encode `batches` as exact packed frames contiguously from log offset `base`;
+/// the run may span pages.
+fn packed_run(config: &PartitionConfig, base: u64, batches: &[CompleteBatch]) -> Vec<u8> {
     let mut run = Vec::new();
     for batch in batches {
-        let frame = LiveFrame::new_exact(
+        let frame = LiveFrame::new(
             &shape(),
             vec![batch.clone()],
             config.batch_limits,
@@ -642,7 +656,9 @@ fn packed_run(config: &PartitionConfig, batches: &[CompleteBatch]) -> Vec<u8> {
         .unwrap();
         let at = run.len();
         run.resize(at + frame.len(), 0);
-        frame.encode_into_at(&mut run, at).unwrap();
+        frame
+            .encode_into_at(&log_stream(config), base, &mut run, at)
+            .unwrap();
     }
     run
 }
@@ -674,7 +690,7 @@ fn a_torn_final_page_tail_is_refused() {
     let bytes = extent.segment.bytes;
     let last_page = extent.end - 4096;
     let frames = frames_of(&config, &[0, 1], None);
-    let (page, fill) = packed_page(&config, &frames);
+    let (page, fill) = packed_page(&config, last_page, &frames);
     write_at(&extent.segment.path, last_page % bytes, &page);
     let tail = last_page + fill as u64;
     // The last page write tore: the zero header at `tail` is followed by a
@@ -717,7 +733,7 @@ fn a_torn_page_before_the_marker_is_refused() {
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let bytes = extent.segment.bytes;
     let frames = frames_of(&config, &[0], None);
-    let (page, fill) = packed_page(&config, &frames);
+    let (page, fill) = packed_page(&config, extent.start, &frames);
     write_at(&extent.segment.path, extent.start % bytes, &page);
     let tail = extent.start + fill as u64;
     let marker = crate::distributed::group::packed::page_ceil(tail);
@@ -757,7 +773,7 @@ fn a_marker_forgery_is_refused() {
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let bytes = extent.segment.bytes;
     let frames = frames_of(&config, &[0], None);
-    let (page, fill) = packed_page(&config, &frames);
+    let (page, fill) = packed_page(&config, extent.start, &frames);
     write_at(&extent.segment.path, extent.start % bytes, &page);
     let tail = extent.start + fill as u64;
     let boundary = crate::distributed::group::packed::page_ceil(tail);
@@ -796,10 +812,10 @@ fn a_cut_inside_a_frame_crossing_a_page_is_refused() {
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let bytes = extent.segment.bytes;
     let frames = frames_of(&config, &[0, 1], None);
-    let frame_len = LiveFrame::exact_frame_len_for_batches(&frames[..1]).unwrap() as u64;
+    let frame_len = LiveFrame::frame_len_for_batches(&frames[..1]).unwrap() as u64;
     // The first frame starts eight bytes below the page boundary.
     let start = extent.start + 4096 - 8;
-    let run = packed_run(&config, &frames);
+    let run = packed_run(&config, start, &frames);
     write_at(&extent.segment.path, start % bytes, &run);
     assert!(start.is_multiple_of(8) && start + frame_len > extent.start + 4096);
     let page = replay_scan(
@@ -1008,8 +1024,8 @@ fn recover_sealed_refuses_a_zero_header_on_an_ordinary_stream() {
     let through = log.state.lock().writer.as_ref().unwrap().position();
     log.persist_wal_through(through).unwrap();
     drop(log);
-    let frame_start =
-        receipt.address().offset - (8 + crate::distributed::group::GROUP_HEADER_LEN) as u64;
+    // The only batch of the frame follows its 8-byte header.
+    let frame_start = receipt.address().offset - 8;
     let file = OpenOptions::new()
         .write(true)
         .open(path.join(format!("wal_{:016x}", frame_start / config.wal_file_bytes)))
@@ -1043,7 +1059,7 @@ fn a_non_live_stream_does_not_cross_packed_padding() {
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     let bytes = extent.segment.bytes;
     let frames = frames_of(&config, &[0], None);
-    let (page, fill) = packed_page(&config, &frames);
+    let (page, fill) = packed_page(&config, extent.start, &frames);
     write_at(&extent.segment.path, extent.start % bytes, &page);
     let marker = crate::distributed::group::packed::page_ceil(extent.start + fill as u64);
     let mut marker_page = [0u8; 4096];

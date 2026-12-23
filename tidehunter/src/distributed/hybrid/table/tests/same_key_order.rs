@@ -10,7 +10,7 @@
 //! [`model`] runs random interleavings against an oracle; the tests here pin the
 //! orders that matter one by one.
 
-use super::{CRC_HEADER, DESCRIPTOR_OFFSET, version};
+use super::{DESCRIPTOR_OFFSET, version};
 use crate::distributed::codec::RecordKind;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
@@ -41,7 +41,7 @@ fn batch_offset(sequence: u64, operation_index: u32) -> u64 {
 
 /// The member address the index holds for that batch offset.
 fn member_address(batch_offset: u64) -> u64 {
-    batch_offset + CRC_HEADER + u64::from(DESCRIPTOR_OFFSET)
+    batch_offset + u64::from(DESCRIPTOR_OFFSET)
 }
 
 fn at(sequence: u64, operation_index: u32) -> VersionPosition {

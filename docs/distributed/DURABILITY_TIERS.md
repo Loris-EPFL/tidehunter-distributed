@@ -38,20 +38,15 @@ entry is processed. A syncer batches fsyncs. An application crash does not lose
 an appended batch; a kernel crash needs the fsync. Applications that need more
 call an explicit flush.
 
-## Packed frames (`frame_packing`)
+## Packed frames
 
-`RemoteDatabaseConfig::frame_packing` (serde `snake_case`) selects the leased
-owner-WAL frame layout. An explicit value wins; an absent key resolves to
-`pack`. `off` rounds every frame up to one 4 KiB block and starts it on a block
-boundary, byte-identical to the earlier writer. `pack` writes exact
-8-byte-aligned frame lengths back to back and uses the 4 KiB block page as the
-write unit: the coordinator appends frames to an open page buffer and rewrites
-that page as frames arrive. At 64 B a packed frame costs about 240 B instead of
-one 4096 B block.
-
-The default is `pack` because it matches single-host parity: the single-host
-value WAL writes each entry at its exact length with 8-byte alignment, while
-the block layout pays one 4 KiB write per small frame.
+The leased owner WAL has one frame layout. The writer puts frames of exact
+8-byte-aligned length back to back and uses the 4 KiB block page as the write
+unit: the coordinator appends frames to an open page buffer and rewrites that
+page as frames arrive. A frame of one 64 B value under a 32-byte key is 128 B. This matches the
+single-host value WAL, which writes each entry at its exact length with 8-byte
+alignment. There is no setting for the layout; a config with the removed
+`frame_packing` key is refused.
 
 Crash rule. A page write starts at the page boundary and reproduces every byte
 below its fill point identically. A later rewrite can therefore change only

@@ -104,9 +104,10 @@ fn exact_era_formats_6_7_and_8_are_refused_by_name_and_unchanged() {
 }
 
 /// Format 5 is the removed per-cell mode, named by its own sentence. Formats
-/// 4 (the fixture above) and 11 get the generic refusal without the pointer.
+/// 4 (the fixture above), 10 (the block frames before the log frames) and 12
+/// get the generic refusal without the pointer.
 #[test]
-fn format_5_is_per_cell_and_formats_below_5_and_above_10_stay_generic() {
+fn format_5_is_per_cell_and_other_formats_outside_the_exact_era_stay_generic() {
     let bytes = with_format(5);
     let (_temp, path) = install(&bytes);
     let error = fencing_generations::read_authority_manifest(&path).unwrap_err();
@@ -117,7 +118,7 @@ fn format_5_is_per_cell_and_formats_below_5_and_above_10_stay_generic() {
         "{message}"
     );
     assert!(message.ends_with("use archive/multi-design"), "{message}");
-    for format in [3u32, 11, 12] {
+    for format in [3u32, 10, 12] {
         let bytes = with_format(format);
         let (_temp, path) = install(&bytes);
         let error = fencing_generations::read_authority_manifest(&path).unwrap_err();
@@ -134,13 +135,13 @@ fn format_5_is_per_cell_and_formats_below_5_and_above_10_stay_generic() {
     }
 }
 
-/// The hybrid writes format 10. A format-9 manifest of the Exact era names a
+/// The hybrid writes format 11. A format-9 manifest of the Exact era names a
 /// committed `checkpoint` that this engine cannot read; the open refuses it by
 /// name before any fence and leaves the file as it was. A newer format is
-/// refused with the generic message, as an older binary refuses format 10. The
+/// refused with the generic message, as an older binary refuses format 11. The
 /// hybrid's own manifest reopens.
 #[test]
-fn exact_era_manifest_with_a_committed_checkpoint_is_refused_and_format_10_reopens() {
+fn exact_era_manifest_with_a_committed_checkpoint_is_refused_and_format_11_reopens() {
     let fixture = Fixture::new();
     let db = fixture.open();
     on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
@@ -148,7 +149,7 @@ fn exact_era_manifest_with_a_committed_checkpoint_is_refused_and_format_10_reope
     drop(db);
     let root = fixture.temp.path().join("authority");
     let current: serde_yaml::Value = read_metadata(&root.join(MANIFEST)).unwrap();
-    assert_eq!(current["format"].as_u64(), Some(10));
+    assert_eq!(current["format"].as_u64(), Some(11));
     fs::write(root.join(MANIFEST), MANIFEST_9).unwrap();
     let before = fs::read(root.join(MANIFEST)).unwrap();
     let error = reopen_result(&fixture).err().unwrap();
@@ -163,13 +164,13 @@ fn exact_era_manifest_with_a_committed_checkpoint_is_refused_and_format_10_reope
     newer
         .as_mapping_mut()
         .unwrap()
-        .insert("format".into(), 11u32.into());
+        .insert("format".into(), 12u32.into());
     install_metadata(&root, MANIFEST, &encode_metadata(&newer).unwrap()).unwrap();
     let error = reopen_result(&fixture).err().unwrap();
     assert!(!error.is_exact_era_manifest());
     let message = error.to_string();
     assert!(
-        message.starts_with("unsupported distributed authority manifest format 11"),
+        message.starts_with("unsupported distributed authority manifest format 12"),
         "{message}"
     );
     for (index, node) in fixture.nodes.iter().enumerate() {

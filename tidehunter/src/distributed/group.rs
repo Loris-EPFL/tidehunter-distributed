@@ -243,17 +243,18 @@ fn check_batches<B: Borrow<CompleteBatch>>(
     if body > limits.max_encoded_bytes {
         return Err(GroupError::TooLarge);
     }
-    let mut previous = None;
+    let mut previous: Option<&CompleteBatch> = None;
     for batch in batches {
         let batch = batch.borrow();
         batch.validate_for(shape, batch_limits)?;
-        let version = batch.version();
-        if previous.is_some_and(|previous: (u64, u64)| {
-            previous.0 != version.epoch || previous.1 >= version.sequence
+        if previous.is_some_and(|previous| {
+            previous.id().database != batch.id().database
+                || previous.version().epoch != batch.version().epoch
+                || previous.version().sequence >= batch.version().sequence
         }) {
             return Err(GroupError::Order);
         }
-        previous = Some((version.epoch, version.sequence));
+        previous = Some(batch);
     }
     Ok(FRAME_HEADER_LEN + body)
 }
@@ -392,7 +393,8 @@ pub enum GroupError {
     TooLarge,
     InvalidFormat,
     TrailingBytes,
-    /// Batches of one frame must share the epoch and have increasing sequences.
+    /// Batches of one frame must share the database and epoch and have
+    /// increasing sequences.
     Order,
     Frame(FrameError),
     Batch(CodecError),

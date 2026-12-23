@@ -2,7 +2,6 @@
 //! frames an owner has in flight: it needs only the reservations the worker
 //! recorded when it submitted them.
 
-use super::FramePacking;
 use super::RemoteDatabase;
 use super::pipeline_tests::Fixture;
 use super::write_core::write::owner_pin::on_owner;
@@ -28,9 +27,6 @@ fn two_owners() -> Fixture {
             // A save flushes every dirty cell, so its cut covers every applied
             // write and its drain drops their reservations.
             config.index.snapshot_unload_threshold = 0;
-            // One write command per frame, so a test can withhold one frame's
-            // completion.
-            config.frame_packing = Some(FramePacking::Off);
         },
         |_| {},
     )

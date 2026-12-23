@@ -115,7 +115,6 @@ fn returned(core: &WriteCore) -> usize {
 fn hold_owner_fixture() -> Fixture {
     Fixture::new_with_config(128, shape(), 2, |config| {
         config.live_nvme.leased_write_window = Some(1);
-        config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
     })
 }
 
@@ -665,8 +664,6 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
         let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 128 * 1024;
-            // This counts reaped frame writes; packed frames share page writes.
-            config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
         });
         let db = fixture.open();
         let core = Arc::clone(&db.core);
@@ -685,7 +682,20 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
         let reaped = held.leased_test_reaped_writes();
         let mut callers = Vec::new();
         for value in 1..=4u8 {
-            let caller = spawn_write(&core, 0, vec![put(1, value)]);
+            // Group A's two batches fill one page exactly (8 frame bytes, then
+            // 2048 and 2040 batch bytes), so B starts in a page of its own and
+            // its write does not wait for A's.
+            let len = match value {
+                1 => 2048 - 12 - 8 - 8,
+                2 => 2040 - 12 - 8 - 8,
+                _ => 32,
+            };
+            let sized = Mutation::Put {
+                keyspace: KeySpace(0),
+                key: 1u32.to_be_bytes().to_vec().into(),
+                value: vec![value; len].into(),
+            };
+            let caller = spawn_write(&core, 0, vec![sized]);
             // The owner entry turns READY after the slot does; the worker
             // forms groups from owner entries.
             wait_for("caller batch READY in the owner queue", || {
@@ -1603,7 +1613,6 @@ fn sixty_four_callers_with_one_slow_owner() {
     let fixture = Fixture::new_with_config(128, shape(), 2, |config| {
         config.max_pending_batches = 128;
         config.live_nvme.leased_write_window = Some(1);
-        config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
     });
     let mut db = fixture.open();
     let core = Arc::clone(&db.core);
@@ -1804,7 +1813,6 @@ fn one_owner_admits_every_pending_batch() {
         |config| {
             config.max_pending_batches = 128;
             config.live_nvme.leased_write_window = Some(1);
-            config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
         },
         |_| {},
     );

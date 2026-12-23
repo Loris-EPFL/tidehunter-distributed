@@ -286,16 +286,18 @@ fn seal_root_crash_cuts_leave_every_file_and_recover() {
     }
 }
 
-/// The live frame of `batch(config, sequence)`, position independent.
-fn frame_of(config: &PartitionConfig, sequence: u64) -> Vec<u8> {
-    let group = CompleteGroup::new_live(
+/// The live frame of `batch(config, sequence)` at `offset`.
+fn frame_of(config: &PartitionConfig, sequence: u64, offset: u64) -> Vec<u8> {
+    let group = CompleteGroup::new(
         &shape(),
         vec![batch(config, sequence)],
         config.batch_limits,
         config.group_limits,
     )
     .unwrap();
-    LiveGroupDescriptor::from_group(&group).unwrap().1.to_vec()
+    LiveGroupDescriptor::from_group(&group, &log_stream(config), offset)
+        .unwrap()
+        .1
 }
 
 /// Design §3 step 3: sequences strictly ascend for the stream. A valid frame
@@ -309,8 +311,8 @@ fn seal_requires_strictly_ascending_batch_sequences() {
         fill(&log, &config, 0, 6);
         log.persist_wal_through(log.appended_frontier()).unwrap();
         let path = temp.path().join("stream");
-        let frame = frame_of(&config, replayed);
-        assert_eq!(frame.len(), 4096);
+        // As long as the frame it replaces: the batches have equal sizes.
+        let frame = frame_of(&config, replayed, offset);
         write_at(
             &path.join(format!("wal_{:016x}", offset / FILE)),
             offset % FILE,

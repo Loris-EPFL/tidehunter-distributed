@@ -20,6 +20,9 @@ fn put(key: u32, value: u8) -> Mutation {
         value: vec![value; 32].into(),
     }
 }
+/// The value length that makes a one-put frame exactly one 4 KiB page: 8 frame
+/// header, 12 batch header, 8 record header and 8 entry bytes before the value.
+const PAGE_FRAME_VALUE_BYTES: usize = 4096 - 8 - 12 - 8 - 8;
 fn get(db: &ConcurrentRemoteDatabase, key: u32) -> Option<Vec<u8>> {
     db.get(KeySpace(0), &key.to_be_bytes())
         .unwrap()
@@ -650,8 +653,8 @@ fn confirmed_frame_behind_held_frame_reads_through_public_api_in_both_extents() 
         let fixture = Fixture::new_with_config(128, shape, 2, |config| {
             config.storage.fragment_bytes = fragment_bytes;
             config.storage.wal_file_bytes = fragment_bytes * 2;
+            config.storage.batch_limits.max_encoded_bytes = 4088;
             config.read_cache_bytes = 0;
-            config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
         });
         let db = ConcurrentRemoteDatabase::new(fixture.open()).unwrap();
         let (_hold, before) = {
@@ -661,7 +664,16 @@ fn confirmed_frame_behind_held_frame_reads_through_public_api_in_both_extents() 
             let initial_start = client.leased_test_extent_ends().expect("a leased extent").0;
             (hold, (reaped, initial_start))
         };
-        on_owner(0, || db.database.submit(vec![put(10, 1)])).unwrap();
+        // The held frame fills its page exactly, so the next frame starts in a
+        // page of its own and its write does not wait for the held one.
+        on_owner(0, || {
+            db.database.submit(vec![Mutation::Put {
+                keyspace: KeySpace(0),
+                key: 10u32.to_be_bytes().to_vec().into(),
+                value: vec![1; PAGE_FRAME_VALUE_BYTES].into(),
+            }])
+        })
+        .unwrap();
         let deadline = Instant::now() + WAIT;
         while db.core_for_test().clients[0]
             .client

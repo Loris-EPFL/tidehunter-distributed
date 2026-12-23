@@ -202,6 +202,21 @@ impl Fixture {
         self.value_batch(sequence, 5000)
     }
 
+    /// A batch whose frame is exactly `pages` blocks, so it shares no block
+    /// with a neighbour and frame positions are block multiples.
+    pub(crate) fn page_batch(&self, sequence: u64, pages: usize) -> tcp::CompleteBatch {
+        let overhead = self.value_batch(sequence, 1).encoded().len() - 1;
+        let batch = self.value_batch(sequence, pages * 4096 - 8 - overhead);
+        assert_eq!(
+            crate::distributed::group::LiveFrame::frame_len_for_batches(std::slice::from_ref(
+                &batch
+            ))
+            .unwrap(),
+            pages * 4096
+        );
+        batch
+    }
+
     /// A batch with one `len`-byte value.
     pub(crate) fn value_batch(&self, sequence: u64, len: usize) -> tcp::CompleteBatch {
         let original = self.batch(sequence);
@@ -220,8 +235,7 @@ impl Fixture {
     }
 
     /// A batch with one 7 KiB value: the fixture's 8192 B batch cap and
-    /// 16,376 B group cap admit it, and a two-member frame still clears
-    /// `LANE_MIN_BYTES` (its block-rounded length is exactly 16,384 B).
+    /// 16,376 B group cap admit a frame of two.
     pub(crate) fn wide_batch(&self, sequence: u64) -> tcp::CompleteBatch {
         let original = self.batch(sequence);
         crate::distributed::codec::CompleteBatch::new(
@@ -449,7 +463,7 @@ fn polled_leased_frame_and_skip_complete_or_report_unsupported() {
             Err(error) => panic!("polled writer setup failed: {error}"),
         };
         client.live_writer.as_mut().unwrap().io = io;
-        let batch = fixture.batch(0);
+        let batch = fixture.page_batch(0, 1);
         if let Err(error) = client.submit_and_drain_leased_group(
             1,
             vec![batch.clone()],
@@ -613,28 +627,27 @@ fn leased_group_limit_is_rejected_before_lease_or_buffer() {
 fn leased_async_adoption_accepts_self_adopted_later_prefix() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
-    write_and_settle(&mut client, &fixture.batch(0));
+    write_and_settle(&mut client, &fixture.page_batch(0, 1));
     // Capture the same identity used by an asynchronous exchange.
     let pending = PendingAdoption {
         target: PendingTarget::Current,
         through: 4096,
         close: false,
     };
-    write(&mut client, &fixture.batch(1));
+    write(&mut client, &fixture.page_batch(1, 1));
     let current = client.live_leased.current.as_ref().unwrap();
     let token = current.lease.extent.token;
     let epoch = current.lease.extent.segment.epoch;
     // Real owner self-adoption publishes the intermediate boundary.
-    let reference = fixture
-        .batch(1)
+    let reference = fixture.page_batch(1, 1)
         .record_reference(
             crate::distributed::storage::receipt_for(
                 &fixture.config.partition,
-                &fixture.batch(1),
+                &fixture.page_batch(1, 1),
                 crate::distributed::storage::member_position(
                     crate::WalPosition::new(4096, 4096),
-                    16,
-                    &fixture.batch(1),
+                    8,
+                    &fixture.page_batch(1, 1),
                 ),
             )
             .address(),
@@ -643,7 +656,7 @@ fn leased_async_adoption_accepts_self_adopted_later_prefix() {
         .unwrap();
     owner_read(&fixture, &reference);
     let reply = client.adopt_live_extent(epoch, token, 4096, false).unwrap();
-    write(&mut client, &fixture.batch(2));
+    write(&mut client, &fixture.page_batch(2, 1));
     assert_eq!(reply.adoption.adopted_end, 8192);
     client
         .live_leased
@@ -664,9 +677,9 @@ fn leased_extent_switch_writes_skip_and_continues_at_fragment_start() {
     use std::os::unix::fs::FileExt;
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
-    let first = fixture.batch(0);
-    let second = fixture.big_batch(1);
-    let third = fixture.big_batch(2);
+    let first = fixture.page_batch(0, 1);
+    let second = fixture.page_batch(1, 2);
+    let third = fixture.page_batch(2, 2);
     let receipts = [
         write(&mut client, &first),
         write(&mut client, &second),
@@ -779,8 +792,8 @@ fn leased_adoption_rejects_shortfall_nonboundary_and_future_offsets() {
     for (through, adopted_end) in [(8192, 4096), (4096, 6144), (4096, 12288)] {
         let fixture = Fixture::new(16384);
         let mut client = fixture.writer();
-        write_and_settle(&mut client, &fixture.batch(0));
-        write(&mut client, &fixture.batch(1));
+        write_and_settle(&mut client, &fixture.page_batch(0, 1));
+        write(&mut client, &fixture.page_batch(1, 1));
         let current = client.live_leased.current.as_ref().unwrap();
         let mut reply = client
             .adopt_live_extent(1, current.lease.extent.token, 8192, false)
@@ -804,7 +817,7 @@ fn leased_adoption_rejects_shortfall_nonboundary_and_future_offsets() {
             client
                 .submit_and_drain_leased_group(
                     1,
-                    vec![fixture.batch(2)],
+                    vec![fixture.page_batch(2, 1)],
                     &WriteTimeline::default(),
                     2
                 )
@@ -824,39 +837,34 @@ fn leased_coordinator_crash_recovers_acknowledged_prefix_and_drops_torn_tail() {
     let mut client = fixture.writer();
     let first = fixture.batch(0);
     let receipt = write(&mut client, &first);
-    let second = fixture.batch(1);
-    let third = fixture.batch(2);
-    let group = crate::distributed::group::CompleteGroup::new_live(
-        &client.shape,
-        vec![second],
-        fixture.config.partition.batch_limits,
-        fixture.config.partition.group_limits,
-    )
-    .unwrap();
-    let (_, torn) =
-        crate::distributed::nvmeof::live_storage::LiveGroupDescriptor::from_group(&group).unwrap();
-    let group = crate::distributed::group::CompleteGroup::new_live(
-        &client.shape,
-        vec![third],
-        fixture.config.partition.batch_limits,
-        fixture.config.partition.group_limits,
-    )
-    .unwrap();
-    let (_, later) =
-        crate::distributed::nvmeof::live_storage::LiveGroupDescriptor::from_group(&group).unwrap();
-    let path = client
-        .live_leased
-        .current
-        .as_ref()
+    let stream = crate::distributed::storage::log_stream(&fixture.config.partition);
+    let frame = |sequence: u64, offset: u64| {
+        let group = crate::distributed::group::CompleteGroup::new(
+            &client.shape,
+            vec![fixture.batch(sequence)],
+            fixture.config.partition.batch_limits,
+            fixture.config.partition.group_limits,
+        )
+        .unwrap();
+        crate::distributed::nvmeof::live_storage::LiveGroupDescriptor::from_group(
+            &group, &stream, offset,
+        )
         .unwrap()
-        .lease
-        .extent
-        .segment
-        .path
-        .clone();
-    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-    file.write_all_at(&torn[..100], 4096).unwrap();
-    file.write_all_at(&later, 8192).unwrap();
+        .1
+    };
+    let current = client.live_leased.current.as_ref().unwrap();
+    let (cursor, segment) = (current.cursor(), current.lease.extent.segment.clone());
+    // The next frame, torn, and a whole frame after its place.
+    let torn = frame(1, cursor);
+    let later = frame(2, cursor + torn.len() as u64);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&segment.path)
+        .unwrap();
+    file.write_all_at(&torn[..torn.len() - 8], cursor % segment.bytes)
+        .unwrap();
+    file.write_all_at(&later, (cursor + torn.len() as u64) % segment.bytes)
+        .unwrap();
     drop(file);
     drop(client); // No settle or close: owner must recover from its WAL.
     let mut recovered = fixture.client();
@@ -1260,16 +1268,30 @@ fn polled_writes_require_a_poll_queue() {
 fn leased_frame_bytes_equal_the_descriptor_path() {
     let fixture = Fixture::new(16384);
     let client = fixture.writer();
-    let group = crate::distributed::group::CompleteGroup::new_live(
+    let batches = vec![fixture.batch(0), fixture.big_batch(1)];
+    let stream = crate::distributed::storage::log_stream(&fixture.config.partition);
+    let offset = 4096 + 8;
+    let group = crate::distributed::group::CompleteGroup::new(
         &client.shape,
-        vec![fixture.batch(0), fixture.big_batch(1)],
+        batches.clone(),
         fixture.config.partition.batch_limits,
         fixture.config.partition.group_limits,
     )
     .unwrap();
-    let (_, expected) =
-        crate::distributed::nvmeof::live_storage::LiveGroupDescriptor::from_group(&group).unwrap();
-    assert_eq!(group.live_frame().unwrap(), expected);
+    let (_, expected) = crate::distributed::nvmeof::live_storage::LiveGroupDescriptor::from_group(
+        &group, &stream, offset,
+    )
+    .unwrap();
+    let frame = crate::distributed::group::LiveFrame::new(
+        &client.shape,
+        batches,
+        fixture.config.partition.batch_limits,
+        fixture.config.partition.group_limits,
+    )
+    .unwrap();
+    let mut bytes = vec![0xa5; frame.len()];
+    frame.encode_into(&stream, offset, &mut bytes).unwrap();
+    assert_eq!(bytes, expected);
 }
 
 #[test]
@@ -1308,7 +1330,7 @@ fn leased_failed_rollover_skip_does_not_sample_any_latency_stage() {
     for result in [Some(-libc::EIO), Some(2048), None] {
         let fixture = Fixture::new(16384);
         let mut client = fixture.writer();
-        write(&mut client, &fixture.batch(0));
+        write(&mut client, &fixture.page_batch(0, 1));
         // The worker drives the prelease before the submitting turn, so the
         // switch reaches the skip. A late prelease defers instead of blocking
         // (see `lease_ahead_switch_waits_when_prelease_is_late`).
@@ -1349,7 +1371,7 @@ fn leased_failed_rollover_skip_does_not_sample_any_latency_stage() {
 fn leased_refused_successor_does_not_sample_extent_switch() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
-    write_and_settle(&mut client, &fixture.batch(0));
+    write_and_settle(&mut client, &fixture.page_batch(0, 1));
     // Without a successor the switch asks for one, and the owner refuses the
     // request after the token change.
     client.live_leased.next = None;
@@ -1392,7 +1414,7 @@ fn leased_switch_preserves_a_multi_block_zero_suffix() {
     use std::os::unix::fs::FileExt;
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
-    write(&mut client, &fixture.batch(0));
+    write(&mut client, &fixture.page_batch(0, 1));
     let old_path = client
         .live_leased
         .current
@@ -1443,8 +1465,8 @@ fn leased_switch_preserves_a_multi_block_zero_suffix() {
 fn leased_lower_through_retry_uses_retired_proof() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
-    write(&mut client, &fixture.batch(0));
-    write(&mut client, &fixture.batch(1));
+    write(&mut client, &fixture.page_batch(0, 1));
+    write(&mut client, &fixture.page_batch(1, 1));
     client.settle_leased_extent(&mut Vec::new(), None).unwrap();
     assert!(
         client
@@ -1494,7 +1516,7 @@ fn leased_lower_through_retry_uses_retired_proof() {
 fn lease_ahead_switch_sends_no_synchronous_owner_request() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
-    write(&mut client, &fixture.batch(0));
+    write(&mut client, &fixture.page_batch(0, 1));
     client.wait_closing_extent(true).unwrap();
     let before = fixture.metrics.snapshot().counts;
     let receipts = client
@@ -1534,7 +1556,7 @@ fn lease_ahead_switch_sends_no_synchronous_owner_request() {
 fn lease_ahead_switch_waits_when_prelease_is_late() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
-    write(&mut client, &fixture.batch(0));
+    write(&mut client, &fixture.page_batch(0, 1));
     assert!(client.live_leased.next.is_none());
     // With no slot in flight the submitting thread drives the adoption step
     // itself, as the serial submit did; the wait is counted.
@@ -1584,7 +1606,7 @@ fn leased_rotation_exports_owner_profiles_and_timeline_stages() {
     for fail in [false, true] {
         let fixture = Fixture::new(16384);
         let mut client = fixture.writer();
-        write_and_settle(&mut client, &fixture.batch(0));
+        write_and_settle(&mut client, &fixture.page_batch(0, 1));
         if fail {
             client.leased_test_fail_write(-libc::EIO);
         }
@@ -1666,7 +1688,7 @@ fn leased_switch_moves_a_delayed_adoption_to_the_closing_extent() {
     use crate::distributed::storage::LivePausePoint;
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
-    write_and_settle(&mut client, &fixture.batch(0));
+    write_and_settle(&mut client, &fixture.page_batch(0, 1));
     let (entered, release) = fixture
         .node
         .log_for_test(1)
@@ -1810,11 +1832,11 @@ fn leased_window_deferred_attempts_do_not_consume_timeline_groups() {
         timeline.arm(1, 1).unwrap();
         assert!(matches!(
             client
-                .submit_leased_group(1, vec![fixture.batch(0)], &timeline, 2, true, false)
+                .submit_leased_group(1, vec![fixture.page_batch(0, 1)], &timeline, 2, true, false)
                 .unwrap(),
             LeasedSubmit::Submitted(1)
         ));
-        let batch = fixture.batch(1);
+        let batch = fixture.page_batch(1, 1);
         let call = timeline.begin(1).unwrap();
         timeline.batch(call, batch.id().operation, batch.version());
         let mut batches: crate::distributed::group::FrameBatches =
@@ -1874,7 +1896,7 @@ fn leased_window_releases_later_completions_before_the_held_front() {
     timeline.arm(4, 1).unwrap();
     let mut calls = Vec::new();
     for sequence in 0..4 {
-        let batch = fixture.batch(sequence);
+        let batch = fixture.page_batch(sequence, 1);
         let call = timeline.begin(sequence).unwrap();
         timeline.batch(call, batch.id().operation, batch.version());
         calls.push(call);
@@ -1900,7 +1922,7 @@ fn leased_window_releases_later_completions_before_the_held_front() {
     let current = client.live_leased.current.as_ref().unwrap();
     assert_eq!((current.cursor(), current.written_end), (16384, 0));
     assert!(
-        matches!(client.submit_leased_group(1, vec![fixture.batch(4)], &timeline, 2, true, false).unwrap(),
+        matches!(client.submit_leased_group(1, vec![fixture.page_batch(4, 1)], &timeline, 2, true, false).unwrap(),
         LeasedSubmit::Deferred(batches) if batches.len() == 1)
     );
     client.leased_test_release_held();
@@ -1921,7 +1943,7 @@ fn leased_window_releases_later_completions_before_the_held_front() {
     assert_eq!(owner.receipt_count(), 4);
     for (_, receipts) in &released {
         let sequence = receipts[0].appended().version().sequence;
-        let batch = fixture.batch(sequence);
+        let batch = fixture.page_batch(sequence, 1);
         let reference = batch
             .record_reference(receipts[0].appended().address(), 0)
             .unwrap();
@@ -1954,7 +1976,7 @@ fn leased_window_crash_recovers_only_contiguous_prefix() {
                 client
                     .submit_leased_group(
                         1,
-                        vec![fixture.batch(sequence)],
+                        vec![fixture.page_batch(sequence, 1)],
                         &timeline,
                         2,
                         true,
@@ -2010,7 +2032,7 @@ fn leased_window_crash_recovers_only_contiguous_prefix() {
             .unwrap()
             .unwrap();
         assert_eq!(log.receipt_count(), 1);
-        let batch = fixture.batch(0);
+        let batch = fixture.page_batch(0, 1);
         let reference = batch
             .record_reference(first.appended().address(), 0)
             .unwrap();
@@ -2031,7 +2053,7 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
                 client
                     .submit_leased_group(
                         1,
-                        vec![fixture.batch(sequence)],
+                        vec![fixture.page_batch(sequence, 1)],
                         &timeline,
                         2,
                         true,
@@ -2055,9 +2077,9 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
         // A two-block frame leaves one block. The next two-block frame needs a skip.
         for sequence in 4..7 {
             let batch = if sequence < 5 {
-                fixture.batch(sequence)
+                fixture.page_batch(sequence, 1)
             } else {
-                fixture.big_batch(sequence)
+                fixture.page_batch(sequence, 2)
             };
             loop {
                 match client
@@ -2076,7 +2098,7 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
         }
         client.drain_leased_flights(&mut released, None).unwrap();
         for sequence in 7..10 {
-            let batch = fixture.big_batch(sequence);
+            let batch = fixture.page_batch(sequence, 2);
             loop {
                 match client
                     .submit_leased_group(1, vec![batch.clone()], &timeline, 2, true, false)
@@ -2098,9 +2120,9 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
             let version = receipts[0].appended().version();
             let sequence = version.sequence;
             let batch = if sequence < 5 {
-                fixture.batch(sequence)
+                fixture.page_batch(sequence, 1)
             } else {
-                fixture.big_batch(sequence)
+                fixture.page_batch(sequence, 2)
             };
             assert_eq!(batch.version(), version);
             let reference = batch
@@ -2115,7 +2137,7 @@ fn leased_window_extent_switch_drains_before_skip_marker() {
 fn leased_periodic_adoption_coalesces_a_prefix_and_a_lifecycle_flush_does_not_wait() {
     let fixture = Fixture::single_partition(1024 * 1024);
     let mut client = fixture.writer();
-    write_and_settle(&mut client, &fixture.batch(0));
+    write_and_settle(&mut client, &fixture.page_batch(0, 1));
     // One frame is below both triggers: the periodic path sends no request.
     client.submit_leased_adoption(false).unwrap();
     assert!(
@@ -2123,7 +2145,7 @@ fn leased_periodic_adoption_coalesces_a_prefix_and_a_lifecycle_flush_does_not_wa
         "one frame must not pay a control round trip"
     );
     for sequence in 1..ADOPTION_COALESCE_FRAMES as u64 {
-        write(&mut client, &fixture.batch(sequence));
+        write(&mut client, &fixture.page_batch(sequence, 1));
     }
     let written = client.live_leased.current.as_ref().unwrap().written_end;
     assert_eq!(written, ADOPTION_COALESCE_FRAMES as u64 * 4096);
@@ -2156,7 +2178,7 @@ fn leased_periodic_adoption_coalesces_a_prefix_and_a_lifecycle_flush_does_not_wa
     assert_eq!(counts.adoption_frontier_samples, 1);
     // A lifecycle flush adopts a sub-threshold prefix at once: a checkpoint,
     // seal or close must never wait for the frame trigger.
-    write(&mut client, &fixture.batch(ADOPTION_COALESCE_FRAMES as u64));
+    write(&mut client, &fixture.page_batch(ADOPTION_COALESCE_FRAMES as u64, 1));
     client.submit_leased_adoption(false).unwrap();
     assert!(!client.leased_adoption_pending());
     client.submit_leased_adoption(true).unwrap();
@@ -2211,66 +2233,6 @@ fn leased_control_close_flushes_the_prefix_without_waiting_for_a_coalesced_reque
 }
 
 #[test]
-fn leased_retention_pressure_flushes_a_prefix_below_the_coalescing_trigger() {
-    let fixture = Fixture::new(16384);
-    let mut client = fixture.writer();
-    // Write-resume retention is what defers a submission; shrink its budget so
-    // a retained 4 KiB frame blocks the next legal frame. The reduced cap makes
-    // the real periodic policy testable without a 64 MiB frame.
-    client.set_resume_writes(true, None);
-    client.leased_test_set_resume_retention(10 * 1024);
-    let timeline = WriteTimeline::default();
-    write_and_settle(&mut client, &fixture.batch(0));
-    assert_eq!(client.leased_test_retained(), (1, 4096));
-    client.submit_leased_adoption(false).unwrap();
-    assert!(
-        !client.leased_adoption_pending(),
-        "one 4 KiB frame is below both coalescing triggers"
-    );
-    // The next frame is legal but no longer fits what the retained prefix
-    // leaves: 4096 + 8192 > 10240.
-    let large = fixture.big_batch(1);
-    assert!(matches!(
-        client
-            .submit_leased_group(1, vec![large.clone()], &timeline, 2, true, false)
-            .unwrap(),
-        LeasedSubmit::Deferred(_)
-    ));
-    // The deferral itself asks for a flush, so the periodic path serves it even
-    // though the written prefix is below both triggers. Without that request
-    // the frame would defer forever.
-    client.submit_leased_adoption(false).unwrap();
-    assert!(
-        client.leased_adoption_pending(),
-        "retention pressure forces one flush adoption"
-    );
-    client.wait_leased_control(&mut Vec::new(), None).unwrap();
-    assert_eq!(
-        client.live_leased.current.as_ref().unwrap().adopted.end,
-        4096,
-        "the flush adopted the retained prefix"
-    );
-    assert_eq!(
-        client.leased_test_retained(),
-        (0, 0),
-        "adoption freed the retained budget"
-    );
-    // The freed budget admits the legal frame on the retry.
-    let LeasedSubmit::Submitted(id) = client
-        .submit_leased_group(1, vec![large], &timeline, 2, true, false)
-        .unwrap()
-    else {
-        panic!("the freed retention budget must admit the legal frame");
-    };
-    client
-        .drain_leased_flights(&mut Vec::new(), Some(&timeline))
-        .unwrap();
-    assert_eq!(fixture.metrics.snapshot().counts.leased_frames, 2);
-    let _ = id;
-    client.close_leased_extent(&mut Vec::new(), None).unwrap();
-}
-
-#[test]
 fn leased_control_flushes_the_prefix_before_closing_the_extent() {
     let fixture = Fixture::new(16384);
     let mut client = fixture.writer();
@@ -2316,7 +2278,7 @@ fn leased_slot_ring_releases_completed_frames_and_pops_the_prefix() {
                 client
                     .submit_leased_group(
                         1,
-                        vec![fixture.batch(sequence)],
+                        vec![fixture.page_batch(sequence, 1)],
                         &timeline,
                         2,
                         true,
@@ -2474,7 +2436,7 @@ fn leased_switch_with_slots_in_flight_releases_per_token() {
                 client
                     .submit_leased_group(
                         1,
-                        vec![fixture.batch(sequence)],
+                        vec![fixture.page_batch(sequence, 1)],
                         &timeline,
                         2,
                         true,
@@ -2490,7 +2452,7 @@ fn leased_switch_with_slots_in_flight_releases_per_token() {
     // writes the marker above the three in-flight frames, and the marker takes
     // the last window slot, so this frame defers to the next harvest turn.
     let LeasedSubmit::Deferred(batches) = client
-        .submit_leased_group(1, vec![fixture.big_batch(3)], &timeline, 2, true, false)
+        .submit_leased_group(1, vec![fixture.page_batch(3, 2)], &timeline, 2, true, false)
         .unwrap()
     else {
         panic!("the switched frame was submitted past the window");
@@ -2558,7 +2520,7 @@ fn leased_switch_with_slots_in_flight_releases_per_token() {
         16384,
         "the successor frame did not start at the successor grant's start"
     );
-    let batch = fixture.big_batch(3);
+    let batch = fixture.page_batch(3, 2);
     let reference = batch
         .record_reference(receipts[0].appended().address(), 0)
         .unwrap();
@@ -2584,7 +2546,7 @@ fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty()
                 client
                     .submit_leased_group(
                         1,
-                        vec![fixture.batch(sequence)],
+                        vec![fixture.page_batch(sequence, 1)],
                         &timeline,
                         2,
                         true,
@@ -2602,7 +2564,7 @@ fn leased_switch_defers_a_successor_on_another_binding_until_the_ring_is_empty()
     let original_nsid = successor.binding.nsid;
     successor.binding.nsid += 1;
     let LeasedSubmit::Deferred(batches) = client
-        .submit_leased_group(1, vec![fixture.big_batch(3)], &timeline, 2, true, false)
+        .submit_leased_group(1, vec![fixture.page_batch(3, 2)], &timeline, 2, true, false)
         .unwrap()
     else {
         panic!("the switch ran across a namespace rebind with slots in flight");
@@ -2672,14 +2634,20 @@ fn an_unsealed_frame_reserves_no_wal_position_and_writes_no_byte() {
     let before = fixture.metrics.snapshot().counts;
     // Dispatch a two-member frame's copies to the lane, then stop before the
     // seal: the lane holds the member blocks and the frame has no WAL position
-    // and no submission (design test 3). Two 7 KiB members round to exactly
-    // 16,384 B, and two jobs fit one lane's `LANE_JOB_DEPTH`, so neither copy
-    // falls back inline on a host with few cores.
+    // and no submission (design test 3). Members of 8192 and 8184 encoded
+    // bytes make a 16,384 B frame, the largest the group cap admits, and two
+    // jobs fit one lane's `LANE_JOB_DEPTH`, so neither copy falls back inline
+    // on a host with few cores.
+    let overhead = fixture.value_batch(1, 1).encoded().len() - 1;
+    let members = vec![
+        fixture.value_batch(1, 8192 - overhead),
+        fixture.value_batch(2, 8184 - overhead),
+    ];
     client.live_leased.hold_dispatch = true;
     let LeasedSubmit::Deferred(returned) = client
         .submit_leased_group(
             1,
-            vec![fixture.wide_batch(1), fixture.wide_batch(2)],
+            members,
             &timeline,
             2,
             true,

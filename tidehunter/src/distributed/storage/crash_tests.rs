@@ -44,24 +44,20 @@ fn authority(config: &PartitionConfig) -> RequestAuthority {
     }
 }
 
-fn batch(config: &PartitionConfig, operation: u64, sequence: u64) -> CompleteBatch {
-    let mut id = BatchId {
-        database: config.inventory.database,
-        operation: [0; 16],
+fn batch(config: &PartitionConfig, sequence: u64) -> CompleteBatch {
+    let version = BatchVersion {
+        epoch: config.inventory.epoch,
+        sequence,
     };
-    id.operation[..8].copy_from_slice(&operation.to_be_bytes());
     CompleteBatch::new(
         &shape(),
-        id,
-        BatchVersion {
-            epoch: config.inventory.epoch,
-            sequence,
-        },
+        BatchId::of_version(config.inventory.database, version),
+        version,
         vec![
             Mutation::Put {
                 keyspace: KeySpace(0),
                 key: b"key1"[..].into(),
-                value: vec![operation as u8; 64].into(),
+                value: vec![sequence as u8; 64].into(),
             },
             Mutation::Delete {
                 keyspace: KeySpace(0),
@@ -91,7 +87,7 @@ fn complete_next_fragment_survives_lost_skip_marker() {
     let complete = loop {
         let n = receipts.len() as u64;
         let receipt = log
-            .append_complete_batch(authority(&config), &batch(&config, n, n))
+            .append_complete_batch(authority(&config), &batch(&config, n))
             .unwrap();
         receipts.push(receipt);
         if receipt.address().offset >= config.fragment_bytes {
@@ -100,10 +96,8 @@ fn complete_next_fragment_survives_lost_skip_marker() {
         log.persist_through(receipt).unwrap();
         old_tail = log.state.lock().appended_end;
     };
-    assert_eq!(
-        complete.address().offset,
-        config.fragment_bytes + 8 + GROUP_HEADER_LEN as u64
-    );
+    // The batch follows the 8-byte frame header.
+    assert_eq!(complete.address().offset, config.fragment_bytes + 8);
     assert!(old_tail + 8 < config.fragment_bytes);
     drop(log);
 
@@ -118,12 +112,7 @@ fn complete_next_fragment_survives_lost_skip_marker() {
     assert_eq!(recovered.receipt_page(0, 256).unwrap(), receipts);
     assert_eq!(
         recovered.read_batch(complete).unwrap().mutations(),
-        batch(
-            &config,
-            receipts.len() as u64 - 1,
-            receipts.len() as u64 - 1
-        )
-        .mutations()
+        batch(&config, receipts.len() as u64 - 1).mutations()
     );
     drop(recovered);
     // A second recovery agrees with the sealed result rather than depending on
@@ -139,11 +128,11 @@ fn truncated_final_frame_never_replays_a_subset_of_its_mutations() {
     let path = temp.path().join("stream");
     let log = PartitionLog::create(&path, config.clone(), &shape(), metrics()).unwrap();
     let prior = log
-        .append_complete_batch(authority(&config), &batch(&config, 0, 0))
+        .append_complete_batch(authority(&config), &batch(&config, 0))
         .unwrap();
     log.persist_through(prior).unwrap();
     let torn = log
-        .append_complete_batch(authority(&config), &batch(&config, 1, 1))
+        .append_complete_batch(authority(&config), &batch(&config, 1))
         .unwrap();
     drop(log);
     let file = wal_file(&path, &config, torn.address().offset);
@@ -163,11 +152,11 @@ fn complete_unpersisted_prefix_recovers_without_skipping_group_boundaries() {
     let config = config(vec![3], 3);
     let path = temp.path().join("stream");
     let log = PartitionLog::create(&path, config.clone(), &shape(), metrics()).unwrap();
-    let original = batch(&config, 0, 0);
+    let original = batch(&config, 0);
     let first = log
         .append_complete_batch(authority(&config), &original)
         .unwrap();
-    let later = batch(&config, 1, 1);
+    let later = batch(&config, 1);
     let second = log
         .append_complete_batch(authority(&config), &later)
         .unwrap();
@@ -197,7 +186,7 @@ fn surviving_group_recovers_all_members_but_inner_frames_cannot_authorize_replay
         let log = PartitionLog::create(&path, config.clone(), &shape(), metrics()).unwrap();
         let group = CompleteGroup::new(
             &shape(),
-            vec![batch(&config, 0, 0), batch(&config, 1, 1)],
+            vec![batch(&config, 0), batch(&config, 1)],
             config.batch_limits,
             config.group_limits,
         )
@@ -210,11 +199,14 @@ fn surviving_group_recovers_all_members_but_inner_frames_cannot_authorize_replay
             let file = wal_file(&path, &config, 0);
             file.write_all_at(&[0; 8], 0).unwrap();
             file.sync_all().unwrap();
-            // Inner batches remain byte-valid, but the complete containing
-            // authority frame is gone. Never scan inner magic as recovery input.
-            let bytes = fs::read(path.join("wal_0000000000000000")).unwrap();
+            // The batches remain byte-valid, but their frame header is gone.
+            // Recovery must never accept a batch without its frame.
+            let bytes = Bytes::from(fs::read(path.join("wal_0000000000000000")).unwrap());
             for receipt in &receipts {
-                assert!(CrcFrame::read_from_slice(&bytes, receipt.address.offset as usize).is_ok());
+                let start = receipt.address.offset as usize;
+                let batch = bytes.slice(start..start + receipt.address.len as usize);
+                CompleteBatch::decode(&shape(), &log_stream(&config), batch, config.batch_limits)
+                    .unwrap();
             }
         }
         let recovered = PartitionLog::recover_sealed(&path, &config, metrics()).unwrap();
@@ -233,12 +225,12 @@ fn torn_sibling_discards_whole_unpersisted_group_and_retains_prior_durable_group
     let path = temp.path().join("stream");
     let log = PartitionLog::create(&path, config.clone(), &shape(), metrics()).unwrap();
     let prior = log
-        .append_complete_batch(authority(&config), &batch(&config, 0, 0))
+        .append_complete_batch(authority(&config), &batch(&config, 0))
         .unwrap();
     log.persist_through(prior).unwrap();
     let group = CompleteGroup::new(
         &shape(),
-        vec![batch(&config, 1, 1), batch(&config, 2, 2)],
+        vec![batch(&config, 1), batch(&config, 2)],
         config.batch_limits,
         config.group_limits,
     )
@@ -266,11 +258,11 @@ fn reported_synced_prefix_survives_loss_of_the_unsynced_suffix() {
     let path = temp.path().join("stream");
     let log = PartitionLog::create(&path, config.clone(), &shape(), metrics()).unwrap();
     let synced = log
-        .append_complete_batch(authority(&config), &batch(&config, 0, 0))
+        .append_complete_batch(authority(&config), &batch(&config, 0))
         .unwrap();
     log.persist_appended().unwrap();
     let lost = [1, 2].map(|n| {
-        log.append_complete_batch(authority(&config), &batch(&config, n, n))
+        log.append_complete_batch(authority(&config), &batch(&config, n))
             .unwrap()
     });
     let progress = log.durable_progress();
@@ -310,7 +302,7 @@ fn recovery_reports_a_hole_only_below_a_later_valid_frame() {
             let mut receipts = Vec::new();
             for n in 0..32 {
                 let receipt = log
-                    .append_complete_batch(authority(&config), &batch(&config, n, n))
+                    .append_complete_batch(authority(&config), &batch(&config, n))
                     .unwrap();
                 receipts.push(receipt);
                 if receipt.address().offset >= config.fragment_bytes {

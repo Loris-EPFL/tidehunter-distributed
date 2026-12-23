@@ -95,7 +95,8 @@ fn wal_replay_restart_stops_at_torn_tail_beyond_position_and_fails_below_it() {
         log.persist_wal_through(through).unwrap();
         let synced_start = log.state.lock().wal_root.as_ref().unwrap().scan_from;
         let last = append(&log, &config, 12);
-        let tail_start = last.address().offset - (8 + GROUP_HEADER_LEN) as u64;
+        // The only batch of the frame follows its 8-byte header.
+        let tail_start = last.address().offset - 8;
         let corrupt = if corrupt_synced {
             synced_start
         } else {
@@ -196,32 +197,25 @@ fn replay_page_walks_groups_skip_markers_and_fragments_in_order() {
             use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
             for n in 0..10 {
                 let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-                let group = CompleteGroup::new_live(
+                let group = CompleteGroup::new(
                     &shape(),
                     vec![batch(&config, n)],
                     config.batch_limits,
                     config.group_limits,
                 )
                 .unwrap();
-                let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(&extent.segment.path)
-                    .unwrap();
-                file.write_all_at(&frame, extent.start % config.wal_file_bytes)
-                    .unwrap();
-                file.write_all_at(
+                let (_, frame) =
+                    LiveGroupDescriptor::from_group(&group, &log_stream(&config), extent.start)
+                        .unwrap();
+                let end = extent.start + frame.len() as u64;
+                write_live_fixture(&extent, extent.start, &frame);
+                write_live_fixture(
+                    &extent,
+                    crate::distributed::group::packed::page_ceil(end),
                     CrcFrame::skip_marker().as_ref(),
-                    (extent.start + frame.len() as u64) % config.wal_file_bytes,
-                )
-                .unwrap();
-                log.adopt_live_extent(
-                    authority(&config),
-                    extent.token,
-                    extent.start + frame.len() as u64,
-                    true,
-                )
-                .unwrap();
+                );
+                log.adopt_live_extent(authority(&config), extent.token, end, true)
+                    .unwrap();
                 receipts.push(log.lookup(id_for(&config, n)).unwrap().unwrap());
             }
             log.persist_appended().unwrap();
@@ -252,8 +246,8 @@ fn replay_page_walks_groups_skip_markers_and_fragments_in_order() {
             // fragment, as unordered kernel writeback can do at a process exit.
             let mut erased = false;
             for pair in receipts.chunks(2).collect::<Vec<_>>().windows(2) {
-                let start = pair[0][0].address().offset - (8 + GROUP_HEADER_LEN) as u64;
-                let next = pair[1][0].address().offset - (8 + GROUP_HEADER_LEN) as u64;
+                let start = pair[0][0].address().offset - 8;
+                let next = pair[1][0].address().offset - 8;
                 let end = (log.decode_group_at(start).unwrap().frame_end + 7) & !7;
                 if end / config.fragment_bytes != next / config.fragment_bytes {
                     let file = OpenOptions::new()
@@ -477,19 +471,18 @@ fn wal_replay_rejects_failed_publication_without_window_authority() {
     )
     .unwrap();
     let first = append(&log, &config, 0);
-    let conflict = CompleteBatch::new(
+    let rejected = CompleteGroup::new(
         &shape(),
-        id_for(&config, 1),
-        first.version(),
-        batch(&config, 1).mutations().to_vec(),
+        vec![batch(&config, 0), batch(&config, 1)],
         config.batch_limits,
+        config.group_limits,
     )
     .unwrap();
     assert!(matches!(
-        log.append_complete_batch(authority(&config), &conflict),
-        Err(StorageError::VersionConflict)
+        log.append_group(authority(&config), &rejected),
+        Err(StorageError::MixedRetry)
     ));
-    assert_eq!(log.lookup(conflict.id()).unwrap(), None);
+    assert_eq!(log.lookup(id_for(&config, 1)).unwrap(), None);
     assert_eq!(log.receipt_count(), 1);
     assert_eq!(log.synced_frontier(), 0);
     log.persist_through(first).unwrap();
@@ -538,8 +531,13 @@ fn wal_replay_live_scan_stops_before_a_later_valid_fragment() {
     let path = temp.path().join("stream");
     let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
     let receipts = (0..3)
-        .map(|n| append_live_fixture(&log, &config, n))
+        .map(|n| {
+            // Asking for a whole fragment puts each frame in its own extent.
+            live_fixture_extent(&log, &config, config.fragment_bytes);
+            append_live_fixture(&log, &config, n)
+        })
         .collect::<Vec<_>>();
+    let first_end = frame_end(receipts[0]);
     let file = OpenOptions::new()
         .write(true)
         .open(path.join("wal_0000000000000000"))
@@ -550,7 +548,7 @@ fn wal_replay_live_scan_stops_before_a_later_valid_fragment() {
     drop(log);
     for _ in 0..2 {
         let log = PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
-        assert_eq!(log.state.lock().appended_end, 4096);
+        assert_eq!(log.state.lock().appended_end, first_end);
         let page = log.replay_page(0, 3, usize::MAX, 0).unwrap();
         assert_eq!(
             page.groups

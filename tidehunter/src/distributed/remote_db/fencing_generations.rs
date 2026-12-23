@@ -33,14 +33,15 @@ use crate::distributed::tcp::{
 
 /// L2 requires a provisioned identity and owner lifecycle metadata.
 ///
-/// Format 10 is the native-index hybrid (I9). The archive branch wrote formats
-/// 6 to 9 with the Exact index; each of them can name a checkpoint that this
-/// engine cannot read. The open refuses every such manifest before any fence.
-/// An older binary refuses a format-10 manifest by its own ceiling. Raising the
-/// constant is the only gate: a database must never open with its Exact
+/// Format 11 is the native-index hybrid (I9) with log frames; format 10 wrote
+/// persistence groups. The archive branch wrote formats 6 to 9 with the Exact
+/// index; each of them can name a checkpoint that this engine cannot read. The
+/// open refuses every earlier manifest before any fence. An older binary refuses
+/// a format-11 manifest by its own ceiling. Raising the constant is the only
+/// gate: a database must never open with its Exact
 /// checkpoint ignored. A database that the archive branch created stays on that
 /// branch (`archive/multi-design`).
-pub(super) const AUTHORITY_FORMAT: u32 = 10;
+pub(super) const AUTHORITY_FORMAT: u32 = 11;
 
 /// The authority manifest formats of the Exact-index engine (`archive/multi-design`):
 /// 6 (unlimited fencing generations), 7 (`DropCells`), 8 (asynchronous

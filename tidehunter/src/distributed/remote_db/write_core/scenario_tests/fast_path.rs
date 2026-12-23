@@ -14,9 +14,6 @@ use crate::distributed::write_timeline::{WriteTimelineExport, WriteTimelineStage
 fn single_flight_fixture() -> Fixture {
     Fixture::new_with_config(128, shape(), 2, |config| {
         config.live_nvme.leased_write_window = Some(1);
-        // A packed page write adds a second in-flight id per frame; these
-        // block-layout overlap tests hold and count one frame id.
-        config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
     })
 }
 

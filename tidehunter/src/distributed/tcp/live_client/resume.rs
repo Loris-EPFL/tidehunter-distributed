@@ -2,16 +2,10 @@
 //!
 //! A break of the coordinator's connection to one owner WAL, while that owner
 //! process keeps running and its coordinator lease stays valid, reconnects the
-//! control session, asks the owner how far each open extent is adopted, and
-//! rewrites only the frames the owner did not adopt as identical bytes at
-//! identical offsets. Every other failure still fail-stops.
-//!
-//! The rewrite is safe because this coordinator is the only writer of the
-//! extent's byte range: the payload is a fixed-offset overwrite of whole
-//! aligned blocks, and the owner's adoption frontier is prefix-monotone, so a
-//! repeat below it is a no-op and a repeat above it is the first execution.
-//! The receipt digest the owner recomputes during adoption then proves that the
-//! rewritten bytes were identical (design W1, sections 4 and 5).
+//! control session and asks the owner how far each open extent is adopted. A
+//! data-queue break resumes only when every page write completed, so nothing is
+//! rewritten: a rewrite that is lost in turn could land over a later frame of
+//! its page. Every other failure still fail-stops.
 //!
 //! Bounds: one reconnect after the first break (`MAX_RESUME_ATTEMPTS`), at most
 //! three resumes without an adopted frame between them
@@ -75,7 +69,6 @@ enum ResumeStep {
     Probe = 3,
     Data = 4,
     Declare = 5,
-    Reopen = 6,
     Bound = 7,
 }
 
@@ -86,7 +79,6 @@ impl ResumeStep {
             Self::Probe => "probe",
             Self::Data => "data",
             Self::Declare => "declare",
-            Self::Reopen => "reopen",
             Self::Bound => "bound",
         }
     }
@@ -576,16 +568,6 @@ impl Client {
         let started = Instant::now();
         let declaration = self.declare_resumed_adoption(kind == BreakKind::Data, ceiling);
         self.resume_step(ResumeStep::Declare, ceiling, started, declaration)?;
-        #[cfg(test)]
-        self.after_resume_step();
-        // Step 6: a detached queue left the settled flights without a device to
-        // report on. Reopen one so their release, and the covering flush the
-        // synchronous tier needs, run on a live namespace.
-        if kind == BreakKind::Data {
-            let started = Instant::now();
-            let reopened = self.reopen_detached_queue(ceiling);
-            self.resume_step(ResumeStep::Reopen, ceiling, started, reopened)?;
-        }
         #[cfg(test)]
         self.after_resume_step();
         // Step 7: the lease is the authority on the right to write, and the
@@ -1178,6 +1160,13 @@ impl Client {
         complete: bool,
         deadline: Instant,
     ) -> Result<(), TcpError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.live_leased.fail_declare_once) {
+            return Err(TcpError::with_kind(
+                io::ErrorKind::ConnectionAborted,
+                "injected declaration break",
+            ));
+        }
         for target in [PendingTarget::Closing, PendingTarget::Current] {
             // A skip still needs the budget: the settlement below runs on the
             // proof this step would have refreshed.
@@ -1457,39 +1446,6 @@ impl Client {
         }
     }
 
-    /// Bind a live queue when a detached one left flights behind. The release
-    /// path and the covering flush of the synchronous tier both need a live
-    /// namespace; the next submission's `ensure_leased_queue` would open the
-    /// same queue one turn later, but the release must not wait for it.
-    ///
-    /// A rewrite opens the queue of the extent it last wrote, which is the
-    /// closing extent when the current one had no retained frame. The queue
-    /// then owns no DMA, so it is drained and rebound rather than detached.
-    fn reopen_detached_queue(&mut self, deadline: Instant) -> Result<(), TcpError> {
-        if self.live_leased.slots.is_empty() {
-            return Ok(());
-        }
-        let Some(leased) = self
-            .live_leased
-            .current
-            .as_ref()
-            .or(self.live_leased.closing.as_ref())
-            .map(|extent| extent.lease.clone())
-        else {
-            return Ok(());
-        };
-        if self
-            .live_writer
-            .as_ref()
-            .is_some_and(|writer| writer.matches(&leased.binding))
-        {
-            return Ok(());
-        }
-        if self.live_writer.is_some() {
-            self.drain_live_queue()?;
-        }
-        self.open_queue_within(&leased, deadline)
-    }
 }
 
 /// Classify a queue error without borrowing the client, so it can run while the

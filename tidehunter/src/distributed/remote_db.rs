@@ -4003,11 +4003,11 @@ mod drop_cells_tests;
 mod durable_cut_tests;
 #[cfg(test)]
 mod format_gate_tests;
+#[cfg(test)]
+mod packing_bytes_tests;
 
 #[cfg(test)]
 mod admission_timeout_tests;
-#[cfg(test)]
-mod frame_packing_tests;
 #[cfg(test)]
 mod seal_mode_config_tests;
 

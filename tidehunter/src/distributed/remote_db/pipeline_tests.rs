@@ -114,7 +114,6 @@ pub(super) fn coordinator_config(
         coordinator_lease_ms: 30_000,
         resume_transient_writes: true,
         live_nvme: live_config(),
-        frame_packing: Default::default(),
         index: Default::default(),
     }
 }
@@ -1532,11 +1531,49 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
 
 /// Room for several frames in one leased extent: frames in flight together
 /// must share an extent, and the default 4 KiB fragment holds a single frame.
-/// Block layout, so one frame is one write.
+/// The held-frame tests write frames of exactly one page, so every frame has a
+/// page write of its own and a held one holds no other back.
 fn frame_room(config: &mut RemoteDatabaseConfig) {
-    config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
+    config.storage.batch_limits.max_encoded_bytes = PAGE_BATCH_BYTES;
     config.storage.fragment_bytes = 64 * 1024;
     config.storage.wal_file_bytes = 256 * 1024;
+    // Page writes of distinct frames run side by side, past the held one.
+    config.target_inflight = Some(8);
+}
+
+/// The batch that fills a one-page frame behind its 8-byte header.
+const PAGE_BATCH_BYTES: usize = 4096 - 8;
+
+/// Value length of a one-record batch of `batch_bytes`: a 12-byte batch header,
+/// an 8-byte record header and 8 entry bytes precede the value.
+const fn value_len(batch_bytes: usize) -> usize {
+    batch_bytes - 12 - 8 - 8
+}
+
+fn sized_put(key: u32, value: u8, batch_bytes: usize) -> Mutation {
+    Mutation::Put {
+        keyspace: KeySpace(0),
+        key: key.to_be_bytes().to_vec().into(),
+        value: vec![value; value_len(batch_bytes)].into(),
+    }
+}
+
+/// A put that is a one-page frame by itself, and the value it stores.
+fn page_put(key: u32, value: u8) -> Mutation {
+    sized_put(key, value, PAGE_BATCH_BYTES)
+}
+
+fn page_value(value: u8) -> Vec<u8> {
+    vec![value; value_len(PAGE_BATCH_BYTES)]
+}
+
+/// Two consecutive keys whose batches fill one page frame together.
+const fn pair_batch_bytes(key: u32) -> usize {
+    if key.is_multiple_of(2) { 2048 } else { 2040 }
+}
+
+fn pair_value(key: u32) -> Vec<u8> {
+    vec![key as u8; value_len(pair_batch_bytes(key))]
 }
 
 /// Hold owner `owner`'s first leased frame completion, so its prefix (and,
@@ -1585,13 +1622,15 @@ fn same_shard_window_appends_successor_before_prefix_is_durable() {
     let connection = Arc::clone(&db.core.clients[0].client);
     let first_guard = connection.lock();
     for key in 0..2u32 {
-        on_owner(0, || db.submit(vec![put(key, key as u8)])).unwrap();
+        let put = sized_put(key, key as u8, pair_batch_bytes(key));
+        on_owner(0, || db.submit(vec![put])).unwrap();
     }
     drop(first_guard);
     assert!(wait_frames_written(&db, 0, reaped, 1));
     let later_guard = connection.lock();
     for key in 2..4u32 {
-        on_owner(0, || db.submit(vec![put(key, key as u8)])).unwrap();
+        let put = sized_put(key, key as u8, pair_batch_bytes(key));
+        on_owner(0, || db.submit(vec![put])).unwrap();
     }
     drop(later_guard);
     drop(connection);
@@ -1635,7 +1674,7 @@ fn same_shard_window_appends_successor_before_prefix_is_durable() {
         );
     }
     for key in 2..4u32 {
-        assert_eq!(value(&mut db, key), Some(vec![key as u8; 32]));
+        assert_eq!(value(&mut db, key), Some(pair_value(key)));
     }
 
     release_frames(&db, 0);
@@ -1648,7 +1687,7 @@ fn same_shard_window_appends_successor_before_prefix_is_durable() {
     assert_eq!(db.core.published_next(), 4);
     assert_eq!(db.core.admission.charges().slots, 0);
     for key in 0..4u32 {
-        assert_eq!(value(&mut db, key), Some(vec![key as u8; 32]));
+        assert_eq!(value(&mut db, key), Some(pair_value(key)));
     }
     db.shutdown().unwrap();
 }
@@ -1661,9 +1700,9 @@ fn held_owner_frame_does_not_block_later_or_cross_owner_confirmation() {
     let fixture = Fixture::new_with_config(128, shape, 2, frame_room);
     let mut db = fixture.open();
     let (_hold, reaped) = hold_first_frame(&db, 0);
-    let held = on_owner(0, || db.submit(vec![put(10, 1)])).unwrap();
+    let held = on_owner(0, || db.submit(vec![page_put(10, 1)])).unwrap();
     assert!(wait_frames_written(&db, 0, reaped, 1));
-    let later_owner = on_owner(0, || db.submit(vec![put(11, 2)])).unwrap();
+    let later_owner = on_owner(0, || db.submit(vec![page_put(11, 2)])).unwrap();
     let other_owner = on_owner(1, || db.submit(vec![put(20, 3)])).unwrap();
     let deadline = Instant::now() + PROGRESS_CAP;
     while value(&mut db, 11).is_none() || value(&mut db, 20).is_none() {
@@ -1674,12 +1713,12 @@ fn held_owner_frame_does_not_block_later_or_cross_owner_confirmation() {
         );
         thread::yield_now();
     }
-    assert_eq!(value(&mut db, 11), Some(vec![2; 32]));
+    assert_eq!(value(&mut db, 11), Some(page_value(2)));
     assert_eq!(value(&mut db, 20), Some(vec![3; 32]));
     assert_eq!(value(&mut db, 10), None, "the held frame is not confirmed");
     release_frames(&db, 0);
     db.drain().unwrap();
-    assert_eq!(value(&mut db, 10), Some(vec![1; 32]));
+    assert_eq!(value(&mut db, 10), Some(page_value(1)));
     db.shutdown().unwrap();
 }
 
@@ -1689,10 +1728,10 @@ fn tail_flush_dispatches_third_group_before_prior_durability() {
     let fixture = Fixture::new_with_config(128, shape, 1, frame_room);
     let mut db = fixture.open();
     let (_hold, reaped) = hold_first_frame(&db, 0);
-    on_owner(0, || db.submit(vec![put(800, 0)])).unwrap();
+    on_owner(0, || db.submit(vec![page_put(800, 0)])).unwrap();
     assert!(wait_frames_written(&db, 0, reaped, 1));
-    on_owner(0, || db.submit(vec![put(801, 1)])).unwrap();
-    on_owner(0, || db.submit(vec![put(802, 2)])).unwrap();
+    on_owner(0, || db.submit(vec![page_put(801, 1)])).unwrap();
+    on_owner(0, || db.submit(vec![page_put(802, 2)])).unwrap();
     let reached_owner = wait_frames_written(&db, 0, reaped, 3);
     let epoch = db.epoch();
     for sequence in [1u64, 2] {
@@ -1727,13 +1766,13 @@ fn tail_flush_dispatches_third_group_before_prior_durability() {
     );
     db.drain().unwrap();
     for key in 800..803u32 {
-        assert_eq!(value(&mut db, key), Some(vec![(key - 800) as u8; 32]));
+        assert_eq!(value(&mut db, key), Some(page_value((key - 800) as u8)));
     }
     db.shutdown().unwrap();
     drop(db);
     let mut reopened = fixture.open();
     for key in 800..803u32 {
-        assert_eq!(value(&mut reopened, key), Some(vec![(key - 800) as u8; 32]));
+        assert_eq!(value(&mut reopened, key), Some(page_value((key - 800) as u8)));
     }
     reopened.shutdown().unwrap();
 }
@@ -1750,10 +1789,10 @@ fn tail_flush_respects_bounded_leased_frame_window() {
     let db = fixture.open();
     let (_hold, reaped) = hold_first_frame(&db, 0);
     let count = WINDOW + 4;
-    on_owner(0, || db.submit(vec![put(900, 0)])).unwrap();
+    on_owner(0, || db.submit(vec![page_put(900, 0)])).unwrap();
     assert!(wait_frames_written(&db, 0, reaped, 1));
     for key in 1..count {
-        on_owner(0, || db.submit(vec![put(900 + key as u32, key as u8)])).unwrap();
+        on_owner(0, || db.submit(vec![page_put(900 + key as u32, key as u8)])).unwrap();
     }
     wait_for_flights(&db, 0, WINDOW);
     let submitted = db.core.clients[0]

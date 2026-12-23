@@ -1424,6 +1424,8 @@ pub(super) struct LeasedWriter {
     /// Notified once per declaration close the owner reported as in progress.
     #[cfg(test)]
     close_in_progress: Option<std::sync::mpsc::SyncSender<()>>,
+    #[cfg(test)]
+    fail_declare_once: bool,
     /// A test rendezvous before the declaration step: the resume announces that
     /// it is about to declare, then waits for the test, so a test can put the
     /// owner into a state that is otherwise a race to enter.
@@ -5237,6 +5239,11 @@ impl super::Client {
         notify: std::sync::mpsc::SyncSender<()>,
     ) {
         self.live_leased.close_in_progress = Some(notify);
+    }
+    /// Fail the next declaration step with a transient break, so a test can see
+    /// the episode's retry heal it.
+    pub(crate) fn leased_test_fail_declare_once(&mut self) {
+        self.live_leased.fail_declare_once = true;
     }
     /// Announce the declaration step on `entered`, then wait on `release`
     /// before it runs, so a test can place the owner in a state that is

@@ -218,7 +218,6 @@ pub fn prepare_external_case(
         write_profile_limit: 0,
         coordinator_lease_ms: 5_000,
         resume_transient_writes: true,
-        frame_packing: Default::default(),
         index: Default::default(),
     };
     fs::write(

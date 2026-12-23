@@ -3,10 +3,10 @@
 //! exhaustive corruption. No input below may panic the decoder.
 
 use super::super::{
-    BatchLimits, CodecError, CompleteBatch, DROP_CELLS_FORMAT_VERSION, FORMAT_VERSION, HEADER_LEN,
-    MEMBER_HEADER_LEN, Mutation,
+    BatchLimits, CodecError, CompleteBatch, HEADER_LEN, Kind, MEMBER_HEADER_LEN, Mutation,
 };
 use crate::cell::CellId;
+use crate::distributed::frame::{Stream, batch_header, parse_batch_header};
 use crate::distributed::types::{BatchId, BatchVersion, PhysicalValueAddress};
 use crate::key_shape::{KeyIndexing, KeyShape, KeyShapeBuilder, KeySpace, KeyType};
 use minibytes::Bytes;
@@ -43,10 +43,7 @@ fn limits() -> BatchLimits {
 }
 
 fn id() -> BatchId {
-    BatchId {
-        database: [3; 16],
-        operation: [4; 16],
-    }
+    BatchId::of_version([3; 16], version())
 }
 
 fn version() -> BatchVersion {
@@ -54,6 +51,21 @@ fn version() -> BatchVersion {
         epoch: 5,
         sequence: 9,
     }
+}
+
+fn stream() -> Stream {
+    Stream {
+        database: [3; 16],
+        partition: 0,
+        epoch: 5,
+    }
+}
+
+/// `batch` with the kind and count of its header replaced.
+fn with_header(batch: &CompleteBatch, kind: Kind, count: u32) -> Vec<u8> {
+    let mut bytes = batch.encoded().to_vec();
+    bytes[..HEADER_LEN].copy_from_slice(&batch_header(version().sequence, kind, count));
+    bytes
 }
 
 fn bytes_cell(prefix: &[u8]) -> CellId {
@@ -73,7 +85,7 @@ fn encode(mutations: Vec<Mutation>) -> Result<CompleteBatch, CodecError> {
 }
 
 fn decode(bytes: Vec<u8>) -> Result<CompleteBatch, CodecError> {
-    CompleteBatch::decode(&shape(), Bytes::from(bytes), limits())
+    CompleteBatch::decode(&shape(), &stream(), Bytes::from(bytes), limits())
 }
 
 fn integer_drop(first: usize, last: usize) -> CompleteBatch {
@@ -111,8 +123,8 @@ fn uniform_and_prefixed_members_round_trip_without_descriptors() {
     ] {
         let batch = encode(vec![mutation.clone()]).unwrap();
         assert_eq!(
-            batch.encoded()[8..10],
-            DROP_CELLS_FORMAT_VERSION.to_be_bytes()
+            parse_batch_header(batch.encoded()),
+            Some((version().sequence, Kind::DropCells, 1))
         );
         assert!(batch.record_descriptors().is_empty());
         assert_eq!(batch.mutations(), std::slice::from_ref(&mutation));
@@ -128,7 +140,7 @@ fn uniform_and_prefixed_members_round_trip_without_descriptors() {
             partition: 0,
             segment_generation: version().epoch,
             offset: 0,
-            len: (batch.encoded().len() + 8) as u32,
+            len: batch.encoded().len() as u32,
         };
         let error = batch.record_reference(address, 0).unwrap_err();
         assert!(matches!(error, CodecError::DropCellsReference));
@@ -155,7 +167,7 @@ fn encoded_size_depends_on_the_endpoints_only() {
         value: vec![1].into(),
     }])
     .unwrap();
-    assert_eq!(point.encoded()[8..10], FORMAT_VERSION.to_be_bytes());
+    assert_eq!(point.kind(), Kind::Point);
 }
 
 #[test]
@@ -268,36 +280,28 @@ fn forged_native_members_fail_closed() {
     trailing.push(0);
     assert!(matches!(decode(trailing), Err(CodecError::TrailingBytes)));
     // A second declared member.
-    let mut count = batch.encoded().to_vec();
-    count[HEADER_LEN - 4..HEADER_LEN].copy_from_slice(&2u32.to_be_bytes());
-    assert!(decode(count).is_err());
+    assert!(decode(with_header(&batch, Kind::DropCells, 2)).is_err());
 }
 
 #[test]
-fn checksum_and_format_mismatches_are_rejected() {
+fn checksum_and_kind_mismatches_are_rejected() {
     let batch = integer_drop(0, 3);
     let mut crc = batch.encoded().to_vec();
     crc[HEADER_LEN + 4] ^= 1;
     assert!(matches!(decode(crc), Err(CodecError::ChecksumMismatch)));
-    // Point format 3 never accepts tag 6; range format 4 never a point.
-    let mut as_point = batch.encoded().to_vec();
-    as_point[8..10].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
-    assert!(decode(as_point).is_err());
+    // Point and relocated batches never accept tag 6; a range batch never a
+    // point entry.
+    assert!(decode(with_header(&batch, Kind::Point, 1)).is_err());
+    assert!(decode(with_header(&batch, Kind::Relocated, 1)).is_err());
     let point = encode(vec![Mutation::Delete {
         keyspace: UNIFORM,
         key: vec![0; 8].into(),
     }])
     .unwrap();
-    let mut as_range = point.encoded().to_vec();
-    as_range[8..10].copy_from_slice(&DROP_CELLS_FORMAT_VERSION.to_be_bytes());
-    assert!(decode(as_range).is_err());
-    // Format 5 is the relocated-copy format (`RELOCATED_FORMAT_VERSION`) and
-    // decodes through its own checks, so the unknown versions are 2 and 6+.
-    for unknown in [2u16, 6, u16::MAX] {
-        let mut format = batch.encoded().to_vec();
-        format[8..10].copy_from_slice(&unknown.to_be_bytes());
-        assert!(matches!(decode(format), Err(CodecError::InvalidFormat)));
-    }
+    assert!(decode(with_header(&point, Kind::DropCells, 1)).is_err());
+    let mut unknown = batch.encoded().to_vec();
+    unknown[8..12].copy_from_slice(&(3u32 << 30 | 1).to_be_bytes());
+    assert!(matches!(decode(unknown), Err(CodecError::InvalidFormat)));
 }
 
 #[test]

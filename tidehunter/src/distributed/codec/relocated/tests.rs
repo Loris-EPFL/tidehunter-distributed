@@ -1,9 +1,10 @@
-//! Format 5 (relocated copies): round trip, byte identity of members, and the
+//! Relocated-copy batches: round trip, byte identity of members, and the
 //! members a relocated batch refuses.
 
 use super::super::MEMBER_HEADER_LEN;
 use super::*;
 use crate::cell::CellId;
+use crate::distributed::frame::{Stream, batch_header, parse_batch_header};
 use crate::key_shape::{KeySpace, KeyType};
 
 fn shape() -> KeyShape {
@@ -17,11 +18,31 @@ fn limits() -> BatchLimits {
     }
 }
 
-fn id() -> BatchId {
-    BatchId {
-        database: [1; 16],
-        operation: [2; 16],
+fn version() -> BatchVersion {
+    BatchVersion {
+        epoch: 4,
+        sequence: 9,
     }
+}
+
+fn id() -> BatchId {
+    BatchId::of_version([1; 16], version())
+}
+
+fn stream() -> Stream {
+    Stream {
+        database: [1; 16],
+        partition: 0,
+        epoch: 4,
+    }
+}
+
+/// `batch` with the kind in its header replaced.
+fn with_kind(batch: &CompleteBatch, kind: Kind) -> Vec<u8> {
+    let mut bytes = batch.encoded().to_vec();
+    let (sequence, _, count) = parse_batch_header(&bytes).unwrap();
+    bytes[..HEADER_LEN].copy_from_slice(&batch_header(sequence, kind, count));
+    bytes
 }
 
 fn put(key: &'static [u8; 4], value: &'static [u8]) -> Mutation {
@@ -40,45 +61,44 @@ fn payload(batch: &CompleteBatch, operation: usize) -> Vec<u8> {
 }
 
 #[test]
-fn the_format_values_are_frozen() {
-    assert_eq!(FORMAT_VERSION, 3);
-    assert_eq!(DROP_CELLS_FORMAT_VERSION, 4);
-    assert_eq!(RELOCATED_FORMAT_VERSION, 5);
-    let version = BatchVersion {
-        epoch: 4,
-        sequence: 9,
-    };
-    let copy =
-        CompleteBatch::new_relocated(&shape(), id(), version, vec![put(b"key1", b"v")], limits())
-            .unwrap();
-    assert_eq!(&copy.encoded()[8..10], &5u16.to_be_bytes());
+fn the_kind_values_are_frozen() {
+    // The top two bits of the word after the sequence, as written to the log.
+    assert_eq!(Kind::Point as u32, 0);
+    assert_eq!(Kind::DropCells as u32, 1);
+    assert_eq!(Kind::Relocated as u32, 2);
+    let copy = CompleteBatch::new_relocated(
+        &shape(),
+        id(),
+        version(),
+        vec![put(b"key1", b"v")],
+        limits(),
+    )
+    .unwrap();
+    assert_eq!(&copy.encoded()[8..12], &(2u32 << 30 | 1).to_be_bytes());
     let plain =
-        CompleteBatch::new(&shape(), id(), version, vec![put(b"key1", b"v")], limits()).unwrap();
-    assert_eq!(&plain.encoded()[8..10], &3u16.to_be_bytes());
-    assert!(!known_format(0) && !known_format(2) && !known_format(6));
+        CompleteBatch::new(&shape(), id(), version(), vec![put(b"key1", b"v")], limits()).unwrap();
+    assert_eq!(&plain.encoded()[8..12], &1u32.to_be_bytes());
 }
 
 #[test]
 fn the_flag_survives_encode_decode_and_canonical_ownership() {
-    let version = BatchVersion {
-        epoch: 4,
-        sequence: 9,
-    };
     let mutations = vec![put(b"key1", b"first"), put(b"key2", b"second")];
     let copy =
-        CompleteBatch::new_relocated(&shape(), id(), version, mutations.clone(), limits()).unwrap();
+        CompleteBatch::new_relocated(&shape(), id(), version(), mutations.clone(), limits())
+            .unwrap();
     assert!(copy.is_relocated());
-    let decoded = CompleteBatch::decode(&shape(), copy.encoded().clone(), limits()).unwrap();
+    let decoded =
+        CompleteBatch::decode(&shape(), &stream(), copy.encoded().clone(), limits()).unwrap();
     assert!(decoded.is_relocated());
     assert_eq!(decoded.mutations(), mutations.as_slice());
-    assert!(decoded.is_relocated());
-    let owned = CompleteBatch::decode_owned(&shape(), copy.encoded().to_vec(), limits()).unwrap();
+    let owned =
+        CompleteBatch::decode_owned(&shape(), &stream(), copy.encoded().to_vec(), limits()).unwrap();
     assert!(owned.is_relocated());
     // The same members as a point batch carry no marker.
-    let plain = CompleteBatch::new(&shape(), id(), version, mutations, limits()).unwrap();
+    let plain = CompleteBatch::new(&shape(), id(), version(), mutations, limits()).unwrap();
     assert!(!plain.is_relocated());
     assert!(
-        !CompleteBatch::decode(&shape(), plain.encoded().clone(), limits())
+        !CompleteBatch::decode(&shape(), &stream(), plain.encoded().clone(), limits())
             .unwrap()
             .is_relocated()
     );
@@ -91,24 +111,19 @@ fn a_copy_member_payload_is_byte_identical_to_its_source_member() {
     let source = CompleteBatch::new(
         &shape(),
         id(),
-        BatchVersion {
-            epoch: 4,
-            sequence: 9,
-        },
+        version(),
         vec![put(b"key1", b"unused"), put(b"key2", b"the value")],
         limits(),
     )
     .unwrap();
+    let later = BatchVersion {
+        epoch: 4,
+        sequence: 40,
+    };
     let copy = CompleteBatch::new_relocated(
         &shape(),
-        BatchId {
-            database: [1; 16],
-            operation: [7; 16],
-        },
-        BatchVersion {
-            epoch: 4,
-            sequence: 40,
-        },
+        BatchId::of_version([1; 16], later),
+        later,
         vec![put(b"key2", b"the value")],
         limits(),
     )
@@ -122,10 +137,6 @@ fn a_copy_member_payload_is_byte_identical_to_its_source_member() {
 
 #[test]
 fn only_put_members_are_accepted() {
-    let version = BatchVersion {
-        epoch: 4,
-        sequence: 9,
-    };
     let delete = Mutation::Delete {
         keyspace: KeySpace(0),
         key: b"key1"[..].into(),
@@ -134,7 +145,7 @@ fn only_put_members_are_accepted() {
         CompleteBatch::new_relocated(
             &shape(),
             id(),
-            version,
+            version(),
             vec![put(b"key2", b"v"), delete.clone()],
             limits()
         )
@@ -147,39 +158,31 @@ fn only_put_members_are_accepted() {
         last_cell: CellId::Integer(0),
     };
     assert_eq!(
-        CompleteBatch::new_relocated(&shape(), id(), version, vec![drop], limits()).unwrap_err(),
+        CompleteBatch::new_relocated(&shape(), id(), version(), vec![drop], limits()).unwrap_err(),
         CodecError::InvalidMutation
     );
     assert_eq!(
-        CompleteBatch::new_relocated(&shape(), id(), version, vec![], limits()).unwrap_err(),
+        CompleteBatch::new_relocated(&shape(), id(), version(), vec![], limits()).unwrap_err(),
         CodecError::InvalidOperationCount
     );
     // Forged: a point batch with a tombstone whose header says "relocated" is
     // refused at decode, not skipped.
-    let plain = CompleteBatch::new(&shape(), id(), version, vec![delete], limits()).unwrap();
-    let mut bytes = plain.encoded().to_vec();
-    bytes[8..10].copy_from_slice(&RELOCATED_FORMAT_VERSION.to_be_bytes());
+    let plain = CompleteBatch::new(&shape(), id(), version(), vec![delete], limits()).unwrap();
+    let bytes = with_kind(&plain, Kind::Relocated);
     assert_eq!(
-        CompleteBatch::decode(&shape(), bytes.into(), limits()).unwrap_err(),
+        CompleteBatch::decode(&shape(), &stream(), bytes.into(), limits()).unwrap_err(),
         CodecError::InvalidMutation
     );
 }
 
 #[test]
-fn an_unknown_format_is_refused() {
-    let version = BatchVersion {
-        epoch: 4,
-        sequence: 9,
-    };
+fn an_unknown_kind_is_refused() {
     let plain =
-        CompleteBatch::new(&shape(), id(), version, vec![put(b"key1", b"v")], limits()).unwrap();
-    for format in [0u16, 1, 2, 6, u16::MAX] {
-        let mut bytes = plain.encoded().to_vec();
-        bytes[8..10].copy_from_slice(&format.to_be_bytes());
-        assert_eq!(
-            CompleteBatch::decode(&shape(), bytes.into(), limits()).unwrap_err(),
-            CodecError::InvalidFormat,
-            "format {format}"
-        );
-    }
+        CompleteBatch::new(&shape(), id(), version(), vec![put(b"key1", b"v")], limits()).unwrap();
+    let mut bytes = plain.encoded().to_vec();
+    bytes[8..12].copy_from_slice(&(3u32 << 30 | 1).to_be_bytes());
+    assert_eq!(
+        CompleteBatch::decode(&shape(), &stream(), bytes.into(), limits()).unwrap_err(),
+        CodecError::InvalidFormat
+    );
 }

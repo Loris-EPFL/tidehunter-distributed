@@ -1,7 +1,6 @@
 //! Frame checks of one live recovery page.
 
 use super::{RecoveryControl, RecoveryStage, expired_message, wave_done};
-use crate::crc::CrcFrame;
 use crate::distributed::nvmeof::live_namespace::retryable_lost_read;
 use crate::distributed::tcp::TcpError;
 use std::io;
