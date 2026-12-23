@@ -1557,24 +1557,6 @@ impl ConcurrentRemoteDatabase {
         self.ensure_healthy()?;
         Ok(result)
     }
-    pub fn read_admission_generation(&self) -> u64 {
-        self.reads.admission_generation()
-    }
-    /// Wait for read credit to change after `observed`. Ordinary reads pass
-    /// `None`: like a native read, load alone never fails them (see
-    /// `ReadService::wait_admission`).
-    ///
-    /// # Errors
-    /// Returns an expired explicit deadline, failure, or closed-owner error.
-    pub fn wait_read_admission(
-        &self,
-        observed: u64,
-        deadline: Option<Instant>,
-    ) -> Result<(), LocalDbError> {
-        self.ensure_healthy()?;
-        self.reads.wait_admission(observed, deadline)?;
-        self.ensure_healthy()
-    }
     /// # Errors
     /// Returns write-owner, transport, or shutdown failures after joining progress.
     pub fn shutdown(mut self) -> Result<(), LocalDbError> {
