@@ -50,16 +50,16 @@ REHEARSAL_PROFILE = "desktop_rehearsal"
 SUI_PROFILE = "desktop_sui_rehearsal"
 RESTORE_CASE_IDS = {campaign.W2: "REH-SUIR-r0", campaign.W2N: "REH-SUIRN-r0"}
 REHEARSAL_ENTRIES = 1200
+REHEARSAL_SECONDS = 2
 REHEARSAL_WRITE_THREADS = 4
 REHEARSAL_MEMORY_MIB = 101 * 1024
 PARAMETERS_NAME = "rehearsal-parameters.yaml"
 
 
-def _small_job(selection, value_size):
+def _small_job(selection, value_size, entries, measurement_seconds):
     source = next(job for job in campaign.fleet_cells(selection)
                   if job["value_size"] == value_size)
     job = copy.deepcopy(source)
-    entries = REHEARSAL_ENTRIES
     if entries % REHEARSAL_WRITE_THREADS:
         raise RuntimeError("rehearsal entries must divide by write threads")
     job["paper"]["entries"] = entries
@@ -69,7 +69,7 @@ def _small_job(selection, value_size):
     job["paper"]["threads"] = 12
     job["paper"]["max_maps"] = 8
     job["paper"]["snapshot_written_bytes"] = 1 << 30
-    job["paper"]["measurement_seconds"] = 2
+    job["paper"]["measurement_seconds"] = measurement_seconds
     job["paper"]["gap_seconds"] = 0
     job["paper"]["cooldown_seconds"] = 0
     job["paper"]["measure_open"] = True
@@ -93,12 +93,12 @@ def _small_job(selection, value_size):
     return job
 
 
-def rehearsal_jobs():
+def rehearsal_jobs(entries=REHEARSAL_ENTRIES, measurement_seconds=REHEARSAL_SECONDS):
     """The six next-fleet paper cells at rehearsal size: every row, both arms."""
     jobs = []
     for selection in campaign.PAPER_SELECTIONS:
         for value_size, _ in campaign.FLEET_BY_SELECTION[selection]["fills"]:
-            jobs.append(_small_job(selection, value_size))
+            jobs.append(_small_job(selection, value_size, entries, measurement_seconds))
     return jobs
 
 
@@ -580,6 +580,10 @@ def _parse_arguments(argv):
     parser.add_argument("--epoch", type=int, help="epoch of the restore fixture")
     parser.add_argument("--network", default="testnet")
     parser.add_argument("--chain-override", default="testnet")
+    parser.add_argument("--entries", type=int, default=REHEARSAL_ENTRIES,
+                        help="keys per paper cell")
+    parser.add_argument("--measurement-seconds", type=int, default=REHEARSAL_SECONDS,
+                        help="length of each paper workload")
     return parser.parse_args(argv)
 
 
@@ -591,7 +595,7 @@ def main(argv=None):
         raise SystemExit(f"evidence directory exists: {evidence}")
     if work.exists():
         raise SystemExit(f"work directory exists: {work}")
-    jobs = rehearsal_jobs()
+    jobs = rehearsal_jobs(args.entries, args.measurement_seconds)
     restores = [selection for selection, case_id in RESTORE_CASE_IDS.items()
                 if args.only is None or args.only in case_id]
     if args.only is not None:

@@ -1921,10 +1921,6 @@ python3 experiments/gcp-rdma/prepare.py --engine "$PWD" \
   --build-container tidehunter-gcp-build
 ```
 
-On the shared desktop, start the command through `~/th/run-slot.sh` and add
-`--desktop-limits`. It holds the build container to 20 MB/s, 300 IOPS, 16 GiB
-and the lab CPU set; the command refuses a desktop container build without it.
-
 The builder resolves the local image to its immutable Docker image ID, records
 that ID and the source-bound recipe hash, and compiles the package and the pinned
 Valkey sources in Rocky 9. The host-side software qualification is not evidence

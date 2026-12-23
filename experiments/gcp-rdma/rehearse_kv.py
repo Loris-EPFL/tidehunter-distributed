@@ -1506,9 +1506,8 @@ class ContainerFleet:
             # 64 MiB pending window = 2624 MiB, or the replay client's ~4.2 GiB.
             memory = (f"{self.coordinator_memory_mib}m"
                       if role == COORDINATOR else "900m")
-            # This host is shared: keep the reserved CPUs free and cap the
-            # lab's disk writes when the operator names them. The coordinator
-            # quota can be lifted to measure the engine instead of the cgroup
+            # The coordinator quota can be lifted to measure the engine
+            # instead of the cgroup
             # (TH_REHEARSAL_COORDINATOR_CPUS: a number, or "none").
             quota = ["--cpus", "2"]
             if role == COORDINATOR:
@@ -1518,11 +1517,6 @@ class ContainerFleet:
                 elif stated:
                     quota = ["--cpus", stated]
             limits = []
-            if os.environ.get("TH_REHEARSAL_CPUSET"):
-                limits += ["--cpuset-cpus", os.environ["TH_REHEARSAL_CPUSET"]]
-            if os.environ.get("TH_REHEARSAL_WRITE_BPS"):
-                limits += ["--device-write-bps",
-                           "/dev/nvme0n1:" + os.environ["TH_REHEARSAL_WRITE_BPS"]]
             if os.environ.get("TH_REHEARSAL_CGROUP_PARENT"):
                 limits += ["--cgroup-parent",
                            os.environ["TH_REHEARSAL_CGROUP_PARENT"]]
@@ -2745,13 +2739,10 @@ OWNER_WORK = DRIVER_WORK + "/ext4"
 def driver_argv(*, image, engine, binary, libs, tag, inner, extra_mounts=()):
     name = CONTAINER_PREFIX + sanitize_tag(tag) + "-driver"
     limits = []
-    if os.environ.get("TH_REHEARSAL_CPUSET"):
-        limits += ["--cpuset-cpus", os.environ["TH_REHEARSAL_CPUSET"]]
     if os.environ.get("TH_REHEARSAL_CGROUP_PARENT"):
         limits += ["--cgroup-parent", os.environ["TH_REHEARSAL_CGROUP_PARENT"]]
     forwarded = []
-    for key in ("TH_REHEARSAL_CPUSET", "TH_REHEARSAL_WRITE_BPS",
-                "TH_REHEARSAL_CGROUP_PARENT",
+    for key in ("TH_REHEARSAL_CGROUP_PARENT",
                 "TH_REHEARSAL_COORDINATOR_CPUS", "TH_LOCAL_UNREVIEWED_CELLS"):
         if os.environ.get(key):
             forwarded += ["-e", f"{key}={os.environ[key]}"]
