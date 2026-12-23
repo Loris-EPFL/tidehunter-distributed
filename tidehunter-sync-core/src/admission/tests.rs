@@ -29,10 +29,10 @@ fn waiter(gate: &Arc<ByteGate>, bytes: &'static [OwnerBytes]) -> thread::JoinHan
 }
 
 fn granted(handle: thread::JoinHandle<Admit>) {
-    assert_eq!(
-        handle.join().expect("waiter thread completes"),
-        Admit::Granted { waited: true }
-    );
+    match handle.join() {
+        Ok(admitted) => assert_eq!(admitted, Admit::Granted { waited: true }),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 #[test]
