@@ -176,6 +176,47 @@ pub struct LiveIoStats {
     pub write_eio_exhausted: u64,
 }
 
+/// The counters of [`LiveIoStats`] the write path compares across a submission
+/// or a harvest pass, so it does not copy the whole block for each write.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WriteStats {
+    pub(crate) submit_calls: u64,
+    pub(crate) submissions: u64,
+    pub(crate) completions: u64,
+    pub(crate) queue_ns: u128,
+    pub(crate) submit_ns: u128,
+    pub(crate) submit_to_cq_ns: u128,
+    pub(crate) timeouts: u64,
+    pub(crate) completed_write_ops: u64,
+    pub(crate) completed_write_bytes: u64,
+    pub(crate) failed_write_ops: u64,
+    pub(crate) short_write_ops: u64,
+    pub(crate) short_write_bytes: u64,
+    pub(crate) write_eio_retries: u64,
+    pub(crate) write_eio_exhausted: u64,
+}
+
+impl From<&LiveIoStats> for WriteStats {
+    fn from(stats: &LiveIoStats) -> Self {
+        Self {
+            submit_calls: stats.submit_calls,
+            submissions: stats.submissions,
+            completions: stats.completions,
+            queue_ns: stats.queue_ns,
+            submit_ns: stats.submit_ns,
+            submit_to_cq_ns: stats.submit_to_cq_ns,
+            timeouts: stats.timeouts,
+            completed_write_ops: stats.completed_write_ops,
+            completed_write_bytes: stats.completed_write_bytes,
+            failed_write_ops: stats.failed_write_ops,
+            short_write_ops: stats.short_write_ops,
+            short_write_bytes: stats.short_write_bytes,
+            write_eio_retries: stats.write_eio_retries,
+            write_eio_exhausted: stats.write_eio_exhausted,
+        }
+    }
+}
+
 /// Read-path counters since a recorded baseline.
 ///
 /// The lane keeps one baseline per ring and folds the delta into its totals at
@@ -1111,6 +1152,10 @@ impl LiveIo {
 
     pub fn stats(&self) -> LiveIoStats {
         self.stats
+    }
+
+    pub(crate) fn write_stats(&self) -> WriteStats {
+        WriteStats::from(&self.stats)
     }
 
     /// Fold the read counters since `recorded` into `recorded` and return the
