@@ -368,6 +368,72 @@ impl ScriptedPages {
     }
 }
 
+/// The pages the device gets for `[base, base + len)`: the buffered bytes and
+/// zeros after them, as a page write copies them.
+fn page_write(pages: &PackedPages, base: u64, len: usize) -> Vec<u8> {
+    let held = pages.buffered(base, len).expect("buffered page");
+    let mut out = vec![0u8; len];
+    out[..held.len()].copy_from_slice(held);
+    out
+}
+
+/// The page buffer reuses the bytes of earlier frames without zeroing them: a
+/// page write still carries exactly the encoded frames and zeros, across a
+/// trim and an extent reset, and recovery's scan finds the same end.
+#[test]
+fn packed_append_over_stale_bytes_writes_the_same_pages() {
+    const PAGE: usize = 4096;
+    let mut scripted = ScriptedPages::new(Fixture::single_partition(1 << 20));
+    let max_frame = scripted.fixture.config.partition.fragment_bytes;
+    scripted.pages.buffer = vec![0xaa; 8 * PAGE];
+    let mut sequence = 1;
+    // The second extent reuses the frames the first one left in the buffer.
+    for _extent in 0..2 {
+        scripted.pages.reset([1; 16], 0);
+        scripted.appended = 0;
+        let mut expected = Vec::new();
+        // The buffer's first byte, in extent offsets.
+        for base in [0, PAGE] {
+            scripted.pages.trim_to(base as u64);
+            while expected.len() < base + PAGE + 512 {
+                let frame = scripted.frame(sequence);
+                let mut bytes = vec![0; frame.len()];
+                frame.encode_into(&mut bytes).expect("encode");
+                expected.extend(bytes);
+                scripted.push(sequence);
+                sequence += 1;
+            }
+            let pages = expected.len().next_multiple_of(PAGE);
+            let written = page_write(&scripted.pages, base as u64, pages - base);
+            assert_eq!(&written[..expected.len() - base], &expected[base..]);
+            assert!(
+                written[expected.len() - base..]
+                    .iter()
+                    .all(|&byte| byte == 0)
+            );
+            // A trimmed buffer starts inside a frame, so recovery's walk is
+            // checked from the start of the extent.
+            if base == 0 {
+                let scan = packed::scan(
+                    |offset, out| {
+                        let at = usize::try_from(offset).expect("offset");
+                        out.copy_from_slice(&written[at..at + out.len()]);
+                        Ok(())
+                    },
+                    0,
+                    pages as u64,
+                    pages as u64,
+                    max_frame,
+                    usize::MAX,
+                )
+                .expect("scan");
+                assert_eq!(scan.accepted_end, expected.len() as u64);
+                assert_eq!(scan.stop, packed::ScanStop::Zero);
+            }
+        }
+    }
+}
+
 /// A page-write record for the scripted state machine, with a deadline that
 /// does not fire during the test.
 fn scripted_write(id: u64, start: u64, end: u64, through: u64) -> PackedPendingWrite {
