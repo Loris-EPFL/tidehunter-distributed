@@ -2074,7 +2074,7 @@ pub struct Client {
     /// it here instead of draining it on the worker thread: `LiveIo::shutdown`
     /// is unbounded and the kernel keep-alive can hold a lost command.
     /// Capacity: one queue per owner worker; a full reaper fails the resume.
-    resume_reaper: Option<std::sync::mpsc::SyncSender<live_client::LiveWriteQueue>>,
+    resume_reaper: Option<std::sync::mpsc::SyncSender<Option<live_client::LiveWriteQueue>>>,
     /// Test only: the number of lifecycle retries this client has attempted.
     #[cfg(test)]
     lifecycle_retries: usize,
