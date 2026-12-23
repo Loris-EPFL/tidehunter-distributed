@@ -3998,9 +3998,9 @@ mod sui_write_gate_tests;
 mod tests;
 
 #[cfg(test)]
-mod large_value_tests;
-#[cfg(test)]
 mod dead_wal_files_tests;
+#[cfg(test)]
+mod large_value_tests;
 #[cfg(test)]
 mod leased_tests;
 #[cfg(test)]

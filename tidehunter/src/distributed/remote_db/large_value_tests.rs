@@ -30,7 +30,10 @@ fn check(db: &mut RemoteDatabase, key: u32, len: usize) {
         .get(KeySpace(0), &key.to_be_bytes())
         .expect("read")
         .expect("present");
-    assert!(stored[..] == value(key, len)[..], "key {key} of {len} bytes");
+    assert!(
+        stored[..] == value(key, len)[..],
+        "key {key} of {len} bytes"
+    );
 }
 
 /// One value of `len` bytes at a time.

@@ -5,12 +5,12 @@
 //! Whole-file retirement requires a durable recovery/reachability decision;
 //! no live values move and physical addresses are never reused.
 
+use super::MAX_FRAME_BYTES;
 use super::codec::{BatchLimits, CodecError, CompleteBatch, Mutation};
 use super::durability::frontier::FrontierError;
 use super::frame::Stream;
 use super::group::{CompleteGroup, FRAME_HEADER_LEN, GroupError, GroupLimits};
 use super::reference_directory::{DirectoryError, ReferenceDirectory, ReferenceDirectoryWriter};
-use super::MAX_FRAME_BYTES;
 use super::types::{
     BatchId, BatchVersion, PhysicalValueAddress, RequestAuthority, ValueRecordReference,
 };
