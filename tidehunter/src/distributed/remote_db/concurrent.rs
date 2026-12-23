@@ -531,13 +531,15 @@ impl Admission {
         }
         let deadline = Instant::now() + self.timeout;
         let mut queues = self.queue.lock();
+        // A take that did not fit may have failed a waiter's retry or been
+        // seen by a drain watcher: serve them, closed or not.
+        let granted = self.grant_waiters(&mut queues);
         // A failure since `healthy` closes admission under this mutex: before
         // here this returns, after here `close` wakes the queued waiter.
+        // Closed, nothing was granted.
         if self.ledger.closed() {
             return Err(self.closed_error());
         }
-        // A take that did not fit may have failed a waiter's retry.
-        let granted = self.grant_waiters(&mut queues);
         // Raised before the retry: a release after it takes the mutex.
         self.ledger.raise();
         // No earlier waiter of this owner, and none waiting only for the

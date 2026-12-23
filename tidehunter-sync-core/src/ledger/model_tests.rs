@@ -1,5 +1,6 @@
 //! Shuttle models of the ledger protocol with the queue a caller puts behind it:
-//! grants never exceed a limit, and a waiter that fits is woken.
+//! grants never exceed a limit, a waiter that fits is woken, and no later caller
+//! passes a queued one.
 
 #![expect(clippy::expect_used, reason = "a model fails by panicking")]
 
@@ -17,6 +18,8 @@ enum Fault {
     GateReadFirst,
     /// A grant that did not fit is taken back without serving the queue.
     UnservedUndo,
+    /// A caller takes without reading the gate.
+    IgnoredGate,
 }
 
 struct Admission {
@@ -119,13 +122,28 @@ impl Admission {
         self.held(requests);
     }
 
-    /// The non-blocking path: a failed take serves the queue.
-    fn offer(&self, requests: usize) {
+    /// Queues a waiter for `requests`, which must not fit, as `acquire` does
+    /// before it parks.
+    fn queue_waiter(&self, requests: usize) {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        self.ledger.raise();
+        assert!(!self.take(&charge(requests)), "the waiter does not fit");
+        *queue = (Some(charge(requests)), false);
+    }
+
+    /// The non-blocking path: a failed take serves the queue. `after_a_waiter`
+    /// marks a call that starts with a waiter queued, which must not take
+    /// before it.
+    fn offer(&self, requests: usize, after_a_waiter: bool) {
         let charge = charge(requests);
-        if !self.ledger.open() {
+        if self.fault != Fault::IgnoredGate && !self.ledger.open() {
             return;
         }
         if self.take(&charge) {
+            if after_a_waiter {
+                let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                assert!(queue.0.is_none(), "a later caller passed a queued waiter");
+            }
             self.held(requests);
             self.release(requests);
         } else if self.fault != Fault::UnservedUndo && !self.ledger.open() {
@@ -153,7 +171,7 @@ fn an_undone_take_wakes_the_waiter(fault: Fault) {
     admission.acquire(1);
     let oversized = {
         let admission = Arc::clone(&admission);
-        thread::spawn(move || admission.offer(2))
+        thread::spawn(move || admission.offer(2, false))
     };
     let waiter = {
         let admission = Arc::clone(&admission);
@@ -163,6 +181,20 @@ fn an_undone_take_wakes_the_waiter(fault: Fault) {
     waiter.join().expect("the waiter finishes");
 }
 
+/// A release frees capacity for the queued waiter; a caller that comes while it
+/// is queued must not take it.
+fn a_later_caller_does_not_pass_a_queued_waiter(fault: Fault) {
+    let admission = Admission::new(1, fault);
+    admission.acquire(1);
+    admission.queue_waiter(1);
+    let later = {
+        let admission = Arc::clone(&admission);
+        thread::spawn(move || admission.offer(1, true))
+    };
+    admission.release(1);
+    later.join().expect("the later caller finishes");
+}
+
 fn contended_grants_stay_within_the_limit() {
     let admission = Admission::new(2, Fault::None);
     let callers: Vec<_> = [1, 2, 1]
@@ -170,7 +202,7 @@ fn contended_grants_stay_within_the_limit() {
         .map(|requests| {
             let admission = Arc::clone(&admission);
             thread::spawn(move || {
-                admission.offer(requests);
+                admission.offer(requests, false);
             })
         })
         .collect();
@@ -192,6 +224,23 @@ fn ledger_release_wakes_the_waiter() {
 fn ledger_undone_take_wakes_the_waiter() {
     shuttle::check_dfs(
         || an_undone_take_wakes_the_waiter(Fault::None),
+        Some(ITERATIONS),
+    );
+}
+
+#[test]
+fn ledger_queued_waiter_is_not_passed() {
+    shuttle::check_dfs(
+        || a_later_caller_does_not_pass_a_queued_waiter(Fault::None),
+        Some(ITERATIONS),
+    );
+}
+
+#[test]
+#[should_panic(expected = "a later caller passed a queued waiter")]
+fn ledger_take_without_the_gate_is_detected() {
+    shuttle::check_dfs(
+        || a_later_caller_does_not_pass_a_queued_waiter(Fault::IgnoredGate),
         Some(ITERATIONS),
     );
 }
