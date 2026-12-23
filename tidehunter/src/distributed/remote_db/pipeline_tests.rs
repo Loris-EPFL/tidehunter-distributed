@@ -116,7 +116,6 @@ pub(super) fn coordinator_config(
         coordinator_lease_ms: 30_000,
         resume_transient_writes: true,
         live_nvme: live_config(),
-        durable_cut: Default::default(),
         frame_packing: Default::default(),
         index: Default::default(),
     }
@@ -912,6 +911,9 @@ fn full_groups_dispatch_before_drain_on_five_nodes_and_recover_exact_state() {
             vec![key as u8; 32].as_slice()
         );
     }
+    // The walk is cut at the publication watermark, which may lag an
+    // acknowledged write.
+    db.drain().unwrap();
     assert_eq!(live_rows(&db, KeySpace(0)).len(), 31);
     db.shutdown().unwrap();
     drop(db);
@@ -1478,6 +1480,10 @@ fn paused_caller_does_not_stall_owner_progress_or_admit_invalid_chunk() {
     drop(guard);
     let deadline = Instant::now() + PROGRESS_CAP;
     let refilled = loop {
+        // The owner counts a leased frame when it adopts it: ask it to sync.
+        observer
+            .durable_progress(1, 1, 0, Duration::from_millis(100), true)
+            .unwrap();
         if observer.stats().unwrap().appended_groups == 3 {
             break true;
         }

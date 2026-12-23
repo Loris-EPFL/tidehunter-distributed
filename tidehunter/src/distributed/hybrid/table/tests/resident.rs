@@ -25,7 +25,6 @@ fn a_latched_cut_stamps_the_value_bytes_captured_at_the_pin() {
     let loader = fixture.table.loader();
 
     slots.set_applied(version(7));
-    slots.set_durable(version(7));
     slots.add_bytes(1_000);
     let latch = slots.pin_cut(version(7));
     slots.add_bytes(500);
@@ -89,9 +88,8 @@ fn position_for(sequence: u64, slot: u32) -> VersionPosition {
     .expect("valid test position")
 }
 
-/// Publish `cells * keys_per_cell` keys in ascending cell bursts, with the
-/// durable cut lagging publication and snapshots triggered by the configured
-/// value-byte cadence. The reservoir of dirty keys must stay bounded well
+/// Publish `cells * keys_per_cell` keys in ascending cell bursts, with
+/// snapshots triggered by the configured value-byte cadence. The reservoir of dirty keys must stay bounded well
 /// below the total written, and forced unloads must actually move cells to
 /// `Unloaded`.
 #[test]
@@ -134,7 +132,6 @@ fn resident_index_keys_and_bytes_stay_bounded_above_the_unload_threshold() {
     let ks_name = shape.iter_ks().next().expect("one keyspace").name();
     let batch_keys = 32u32;
     let value_per_key = 300u64;
-    let durable_lag_batches = 20u64;
     let value = Bytes::from(vec![7u8; 250]);
 
     let mut sequence = 0u64;
@@ -142,9 +139,9 @@ fn resident_index_keys_and_bytes_stay_bounded_above_the_unload_threshold() {
     let mut max_dirty = 0i64;
     let mut max_loaded_bytes = 0i64;
     let mut stored_bytes = 0u64;
-    // Bound: the unload window (192 KiB / 300 B = 640 keys) plus the durable
-    // cut lag (20 batches = 640 keys), the active burst tail, and a snapshot
-    // interval of slack. Four thousand of sixteen thousand keys is generous
+    // Bound: the unload window (192 KiB / 300 B = 640 keys), the active burst
+    // tail, and a snapshot interval of slack. Four thousand of sixteen
+    // thousand keys is generous
     // while still ruling out growth with the total written.
     let bound_keys = 4_096i64;
 
@@ -174,11 +171,6 @@ fn resident_index_keys_and_bytes_stay_bounded_above_the_unload_threshold() {
                 .expect("publish");
             sequence += 1;
             table.advance_applied(version(sequence));
-            if let Some(durable) = sequence.checked_sub(durable_lag_batches)
-                && durable > 0
-            {
-                cuts.set_durable(version(durable));
-            }
             slot += take;
 
             let dirty = metrics.dirty_keys.with_label_values(&[ks_name]).get();

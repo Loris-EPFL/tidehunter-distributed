@@ -163,7 +163,6 @@ impl Differential {
                 .expect("publish");
         }
         self.table.advance_applied(version(sequence + 1));
-        self.cuts.set_durable(version(sequence + 1));
     }
 
     /// One forced pass: flushes every dirty cell, waits for the flushers, and

@@ -480,10 +480,17 @@ impl CompleteBatch {
         self.encoded_crc
     }
 
-    /// CRC-32 of point member `operation_index`'s native entry, when this batch
-    /// was constructed here.
-    pub(crate) fn member_crc(&self, operation_index: u32) -> Option<u32> {
-        self.member_crcs.get(operation_index as usize).copied()
+    /// CRC-32 of the native entry of the member `descriptor` names, which a
+    /// read checks the entry against: the one hashed at construction, or
+    /// hashed here for a decoded batch. `None` if the descriptor is outside the
+    /// payload.
+    pub(crate) fn member_payload_crc(&self, descriptor: &RecordDescriptor) -> Option<u32> {
+        if let Some(&crc) = self.member_crcs.get(descriptor.operation_index as usize) {
+            return Some(crc);
+        }
+        let start = descriptor.offset as usize + MEMBER_HEADER_LEN;
+        let end = (descriptor.offset as usize).checked_add(descriptor.len as usize)?;
+        self.encoded.get(start..end).map(crc32fast::hash)
     }
 
     /// Fallible, bounded parser for arbitrary disk/network backing. Detaches

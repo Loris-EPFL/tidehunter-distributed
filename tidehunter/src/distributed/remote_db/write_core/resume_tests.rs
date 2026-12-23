@@ -204,8 +204,6 @@ fn lease_lapse_between_resume_steps_fail_stops_and_recovers_a_prefix() {
             config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 128 * 1024;
-            config.durable_cut.lag_ms = 3_600_000;
-            config.durable_cut.lag_bytes = Some(1 << 40);
         },
     );
     let mut db = fixture.open();
@@ -331,8 +329,6 @@ fn an_owner_storage_stall_heals_unless_the_lease_really_lapses() {
     fn configuration(config: &mut crate::distributed::remote_db::RemoteDatabaseConfig) {
         config.storage.fragment_bytes = 64 * 1024;
         config.storage.wal_file_bytes = 128 * 1024;
-        config.durable_cut.lag_ms = 3_600_000;
-        config.durable_cut.lag_bytes = Some(1 << 40);
         // The lease copy frozen at break detection is at most 2.5 s (3 s grant
         // minus the 500 ms margin). The stall outlives it, so only a step that
         // re-reads the renewing stamp can pass. The 3 s grant leaves the
@@ -357,6 +353,24 @@ fn an_owner_storage_stall_heals_unless_the_lease_really_lapses() {
                 Some([1u8; 32].as_slice()),
                 "warm batch {sequence} reads back"
             );
+        }
+    }
+
+    /// Waits until the warm writes' adoption and prelease are harvested. The
+    /// stall parks the first live-extent control it sees, and a prelease waits
+    /// for its reply with a lifecycle budget: the test needs that control to
+    /// be the stalled write's adoption.
+    fn await_quiet_controls(db: &super::super::RemoteDatabase) {
+        let deadline = Instant::now() + PROGRESS_CAP;
+        loop {
+            {
+                let client = db.core.clients[1].client.lock();
+                if !client.leased_adoption_pending() && client.leased_test_ahead_state().1 {
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "the warm controls never settled");
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -400,6 +414,7 @@ fn an_owner_storage_stall_heals_unless_the_lease_really_lapses() {
             .lock()
             .leased_test_coalesce_every_frame();
         warm(&mut db);
+        await_quiet_controls(&db);
         let (owner_entered, owner_release) = install_adoption_stall(&fixture);
         let attempts_before = db
             .live_nvmeof_stats()

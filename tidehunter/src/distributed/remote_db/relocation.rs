@@ -68,7 +68,6 @@
 //! never compared: every target and every watermark term is per `(partition,
 //! generation)`, because independent owner WALs have no shared byte order.
 
-use super::concurrent::RelocatedCopies;
 use super::dead_wal_files::core_retire_dead_wal_files;
 use super::file_inventory::{OwnerSpan, span_budget_end};
 use super::owner_sessions::OwnerSessions;
@@ -96,10 +95,11 @@ const BEHIND_POLL: Duration = Duration::from_millis(2);
 /// advance the owner tails and would otherwise store a region every
 /// `snapshot_written_bytes`. Only the timed root runs meanwhile.
 ///
-/// A second pass is refused. A re-point is in no WAL, so no replay position
-/// covers it: the pass stores the re-points itself, after it applies them and
-/// before it retires a file. A second pass could retire originals that the
-/// re-points of the first still replace only in memory.
+/// A second pass is refused, and deferred, not fail-stop. A re-point is in no
+/// WAL, so no replay position covers it: the pass stores the re-points itself,
+/// after it applies them and before it retires a file. A second pass could
+/// retire originals that the re-points of the first still replace only in
+/// memory.
 struct RelocationRunning<'a>(&'a AtomicBool);
 
 impl<'a> RelocationRunning<'a> {
@@ -107,7 +107,7 @@ impl<'a> RelocationRunning<'a> {
         // AcqRel: the release pairs with the snapshot thread's Acquire load,
         // the acquire with the Release of the previous pass.
         if flag.swap(true, Ordering::AcqRel) {
-            return Err(LocalDbError::new("a relocation pass is already running"));
+            return Err(LocalDbError::new("a relocation pass is already running").defer_relocation());
         }
         Ok(Self(flag))
     }
@@ -196,9 +196,9 @@ pub(crate) struct RelocationReport {
     /// was rewritten at the previous target after the dirty re-pointed cells
     /// were flushed and the index WAL synced.
     pub stored_forced: bool,
-    /// The flush frontier the attempted store actually used (for a forced store
-    /// the promotion clamp, for a non-forced one its own cut), or `None` when no
-    /// store was attempted. Evidence for why a pass deferred.
+    /// The flush frontier the attempted store actually used (the promotion
+    /// clamp, or the new cut when the store moved it), or `None` when no store
+    /// was attempted. Evidence for why a pass deferred.
     pub promotion_cut: Option<BatchVersion>,
     /// The final stripe may have mutated the index (its copies, and its drops,
     /// since `relocation_apply` returns no drop count) and did not persist that
@@ -373,7 +373,7 @@ impl ConcurrentRemoteDatabase {
         if let Err(error) = self.relocation_pass(false, cancel) {
             if error.defers_relocation() {
                 self.value_reader().note_relocation_deferral();
-                eprintln!("relocation pass deferred by a filter read: {error}");
+                eprintln!("relocation pass deferred: {error}");
                 return;
             }
             // Relaxed: the flag only selects the outcome; no data is handed off.
@@ -656,14 +656,6 @@ impl ConcurrentRemoteDatabase {
                 .collect::<Result<Vec<_>, _>>()?;
             let (stripe_copied, stripe_rejected, blocked) =
                 self.relocate_cells(q, &plan, &drop_targets, cancel)?;
-            // A newer write applied during the copies can make a re-point
-            // miss, and a delete or range drop can hide a value; either way the
-            // old value in a reclaimed file stays hidden only while that write
-            // survives. Native syncs the value WAL before it deletes files.
-            // Wait until every version allocated so far is durable before this
-            // stripe's starts are adopted, so a power loss never needs a
-            // retired value back.
-            core.await_allocated_durable(cancel)?;
             copied = copied.saturating_add(stripe_copied);
             rejected = rejected.saturating_add(stripe_rejected);
             // A survivor this stripe could not verify or copy keeps its
@@ -676,49 +668,31 @@ impl ConcurrentRemoteDatabase {
                 .map(|&(partition, generation, end)| ((partition, generation), end))
                 .collect();
             // The durable index, the control-region fronts and the allocation
-            // view the watermark reads, in one native snapshot. Under
-            // Amendment 11 the store is a no-op when its target does not
-            // advance, and the re-points of this stripe live only in the
-            // overlay until a store covers them: a re-point keeps the old
-            // version, so nothing else persists it and recovery rebuilds
-            // every position from the batch's own address.
-            // A no-op store is the routine case for this pass: it re-points
-            // and drops *old* versions, while a held checkpoint latch freezes
-            // the target. The returned cut alone cannot tell a real store from
-            // a no-op (a no-op returns the previous target, wherever it sits
-            // relative to `Q`), so the store reports itself.
-            // `relocation_apply` returns no drop count, so a stripe that
-            // copied nothing still counts as mutating when it had a target to
-            // drop against: deferring costs one pass and changes no state,
-            // while adopting early can lose data.
-            // A real store needs its target to advance, but relocation
-            // re-points *old* versions: on an idle database or under a held
-            // latch the normal store is a no-op forever and nothing would
-            // ever be reclaimed. The forced path therefore runs whenever the
-            // normal store did not cover the scan cut. It is unconditional on
-            // mutation, which is unknowable until `relocation_apply` returns
-            // a drop count; a stripe with a target may always have dropped. It
-            // force-flushes the dirty re-pointed cells, syncs the index WAL
-            // and rewrites the region at the previous cut, which is native's
-            // `rebuild_control_region_from(target)` before `wal.gc`.
+            // view the watermark reads, in one native snapshot. The re-points
+            // of this stripe live only in memory until a store writes their
+            // cells: a re-point keeps the old version, so no WAL holds it and
+            // recovery rebuilds every position from the batch's own address.
+            // The store therefore flushes every dirty cell, and rewrites the
+            // region even when its cut does not move, as on an idle database
+            // or under a held checkpoint latch: native's
+            // `rebuild_control_region_from(target)` before `wal.gc`. A stripe
+            // that copied nothing may still have dropped entries
+            // (`relocation_apply` returns no count), so the store runs for it
+            // too.
             let StoredSnapshot {
                 cut,
                 stored,
                 forced,
                 promotion_cut,
                 ..
-            } = core.relocation_store(q, cancel)?;
-            // A forced store keeps the previous target and is bounded by its
-            // flush frontier instead: it returns `stored = true` only when
+            } = core.snapshot_table_for_relocation(q, cancel)?;
+            // A store that keeps the previous cut is bounded by its flush
+            // frontier instead: it returns `stored = true` only when
             // `Q <= last_processed_at_capture`, so `retain_processed` kept
-            // nothing of `[Q, capture)` in the overlay. A non-forced store
-            // must actually cover the scan cut (Amendment 13a). Every
-            // re-pointed version is below `Q` (exclusive as-of view), so
-            // `cut >= Q` covers all of them. The forced branch's safety lives
-            // in the store's flush frontier, so the precondition is checked
-            // here instead of trusted: a forced store is usable only when the
-            // frontier it used reaches `Q`; a non-forced store must cover the
-            // scan cut itself (Amendment 13a).
+            // nothing of `[Q, capture)` in the overlay. The cut must cover the
+            // scan cut (Amendment 13a); every re-pointed version is below `Q`
+            // (exclusive as-of view). The precondition is checked here instead
+            // of trusted.
             let usable = usable_after_snapshot(stored, forced, cut, promotion_cut, q);
             if !usable {
                 // The copies and in-memory re-points stay, unreferenced but
@@ -1000,7 +974,6 @@ impl ConcurrentRemoteDatabase {
                         targets,
                         rejected,
                         blocked,
-                        cancel,
                     )?;
                     bytes = 0;
                 }
@@ -1022,7 +995,6 @@ impl ConcurrentRemoteDatabase {
             &live,
             rejected,
             blocked,
-            cancel,
         )?;
         Ok(copied)
     }
@@ -1043,23 +1015,19 @@ impl ConcurrentRemoteDatabase {
         targets: &[(u32, u64, u64)],
         rejected: &mut u64,
         blocked: &mut BTreeSet<(u32, u64)>,
-        cancel: &AtomicBool,
     ) -> Result<u64, LocalDbError> {
         if chunk.is_empty() {
             return Ok(0);
         }
-        let RelocatedCopies {
-            members,
-            last_version,
-        } = self.write_relocated_batch(keyspace, cell, chunk.as_slice())?;
+        let (members, copied_through) =
+            self.write_relocated_batch(keyspace, cell, chunk.as_slice())?;
         let locations = self.write_core().table.locations();
-        // The invariant: an index entry never names a position that is not
-        // durable-proven. A re-point keeps its entry's old version, so no cut
-        // check on the index covers the copy; on the native tier the copy is
-        // only in the owner's page cache until this returns. On error nothing is
-        // applied: the copies stay unreferenced and the next pass retries.
+        // The copy is only in the owner's page cache, and a re-point is only in
+        // memory: any store that captures the re-point waits for the copies
+        // first.
         self.write_core()
-            .await_copies_durable(last_version, cancel)?;
+            .table
+            .raise_relocation_floor(copied_through);
         #[cfg(test)]
         {
             let pause = self
