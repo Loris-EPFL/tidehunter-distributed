@@ -242,7 +242,6 @@ impl Fixture {
             inbox_spin_us: 0,
             ack_spin_us: 0,
             owner_append_occupancy: 16,
-            pipelined_writes: true,
             leased_submit_redrain: true,
             target_inflight: None,
             max_wait_us: 0,
@@ -261,7 +260,6 @@ impl Fixture {
             coordinator_lease_ms: 30_000,
             resume_transient_writes: true,
             live_nvme: LiveClientConfig {
-                lease_ahead: true,
                 polled_writes: false,
                 host_nqn: "nqn.2026-01.test:r1-dead-files".into(),
                 host_id: [3; 16],

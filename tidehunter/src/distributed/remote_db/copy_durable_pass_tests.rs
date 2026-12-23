@@ -2607,6 +2607,18 @@ fn writes_during_a_relocation_store_do_not_defer_it() {
 /// frontier already passed the scan cut. The next store writes it.
 #[test]
 fn a_checkpoint_pin_during_a_relocation_store_defers_it() {
+    a_relocation_store_under_a_pin(false);
+}
+
+/// A flush writes flat entries whatever its cut, so the pinned flush of a
+/// promoted re-point leaves the cell clean; the next store is still usable,
+/// with no further write of that cell.
+#[test]
+fn a_pinned_flush_of_a_promoted_re_point_does_not_defer_later_stores() {
+    a_relocation_store_under_a_pin(true);
+}
+
+fn a_relocation_store_under_a_pin(promoted: bool) {
     let fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
     let db = open(&fixture);
     write_durable(&db, "a", 0..2);
@@ -2616,6 +2628,11 @@ fn a_checkpoint_pin_during_a_relocation_store_defers_it() {
     let core = db.remote_for_test().write_core();
     let q = core.table.last_processed();
     let new = repoint_key_0(&db);
+    if promoted {
+        core.table
+            .large_table()
+            .test_promote_flat_force(&**core.table);
+    }
     let (parked, resume) = core.table.pause_next_pass();
     let deferred = std::thread::scope(|scope| {
         let resume = resume;
@@ -2631,7 +2648,7 @@ fn a_checkpoint_pin_during_a_relocation_store_defers_it() {
         deferred
     });
     assert!(
-        !deferred.stored,
+        promoted || !deferred.stored,
         "a store that left the re-point out is usable: {deferred:?}"
     );
     let stored = core

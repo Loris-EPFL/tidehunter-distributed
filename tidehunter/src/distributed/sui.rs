@@ -785,21 +785,6 @@ impl Db {
         }
     }
 
-    /// Owner persistence counters of each owner as `(partition, counters)`,
-    /// in endpoint order. `None` for the native backend.
-    pub fn owner_storage_stats_by_partition(
-        &self,
-    ) -> Result<Option<Vec<(u32, super::storage::PartitionStats)>>> {
-        match &self.backend {
-            Backend::Remote(remote) => remote
-                .db
-                .storage_stats_by_partition()
-                .map(Some)
-                .map_err(remote_error),
-            Backend::Native(_) => Ok(None),
-        }
-    }
-
     /// Upper mutation version of the remote published cut (the logical
     /// frontier); `None` before the first publication and for the native
     /// backend. Benchmark observation only.
@@ -2174,16 +2159,6 @@ impl Db {
                     db.live_read_submission_count(),
                 ))
             }
-            _ => None,
-        }
-    }
-    pub fn remote_keyspace_cache_counters(
-        &self,
-    ) -> Option<
-        [super::remote_db::PerKeyspaceReadCacheStats; super::remote_db::KEYSPACE_COUNTER_COUNT],
-    > {
-        match &self.backend {
-            Backend::Remote(remote) => Some(remote.db.per_keyspace_read_cache_stats()),
             _ => None,
         }
     }
