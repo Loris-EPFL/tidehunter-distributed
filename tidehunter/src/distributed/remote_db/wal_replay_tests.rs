@@ -390,6 +390,76 @@ fn wal_replay_second_crash_repeats_suffix_before_committing_completion() {
 }
 
 #[test]
+fn wal_replay_reopen_fails_when_a_record_below_the_stored_synced_end_is_damaged() {
+    // The damaged frame starts above the stored replay front, so only the
+    // region's synced end, sent with the fence, tells the restarted owner that
+    // the stream reached past it. Without that end the scan would cut there and
+    // the open would lose an acknowledged durable batch.
+    use std::os::unix::fs::FileExt;
+    let mut fixture = Fixture::new();
+    fixture.config.index.snapshot_unload_threshold = 0;
+    let db = fixture.open();
+    let first = on_owner(0, || db.write_batch(vec![checkpoint_put(1, 1)])).unwrap();
+    db.core.flush_durable().unwrap();
+    // Hold the index below the second batch: the store then names a front that
+    // replay still needs, while the owner's durable end passes it.
+    let mut above_first = first;
+    above_first.sequence += 1;
+    let latch = db.core.table.pin_cut(above_first);
+    for value in [2, 3] {
+        on_owner(0, || db.write_batch(vec![checkpoint_put(1, value)])).unwrap();
+        db.core.flush_durable().unwrap();
+    }
+    db.flush_index().unwrap();
+    let front = *db
+        .core
+        .table
+        .stored_fronts()
+        .iter()
+        .find(|front| front.partition == 0 && front.generation == 1)
+        .unwrap();
+    let last_start = {
+        let log = fixture.nodes[0].log_for_test(1);
+        let end = log.appended_frontier();
+        let max_frame = fixture.config.storage.group_limits.max_encoded_bytes as u64 + 4096;
+        (0..=max_frame.div_ceil(8))
+            .map(|step| (end & !7).saturating_sub(step * 8))
+            .find(|&offset| {
+                log.decode_group_at(offset)
+                    .is_ok_and(|decoded| decoded.frame_end == end)
+            })
+            .unwrap()
+    };
+    assert!(
+        front.replay_from < last_start && last_start < front.synced_end,
+        "premise: the last frame at {last_start} is between {front:?}"
+    );
+    drop(latch);
+    fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    // Damage the last frame's payload; its header stays valid.
+    let wal_file_bytes = fixture.config.storage.wal_file_bytes;
+    let offset = last_start + 16;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(fixture.owner_database_root(0).join(format!(
+            "epoch_0000000000000001/wal_{:016x}",
+            offset / wal_file_bytes
+        )))
+        .unwrap()
+        .write_all_at(&[0xa5; 8], offset % wal_file_bytes)
+        .unwrap();
+    fixture.restart_owners().unwrap();
+    let error = fixture.try_open_with(fixture.config.clone()).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("replay position is not a frame boundary"),
+        "{error}"
+    );
+}
+
+#[test]
 fn wal_replay_durable_owner_loss_above_the_stored_front_recovers_the_prefix() {
     // A frame made durable after the last stored front and then damaged ends
     // the stream there, as a bad record ends single-node replay. A loss below
