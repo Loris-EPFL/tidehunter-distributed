@@ -279,7 +279,6 @@ struct FileTarget {
 /// twice.
 pub(crate) struct ReadPlan {
     reads: SmallVec<[PlannedRead; 1]>,
-    charge: usize,
 }
 
 impl ReadPlan {
@@ -289,9 +288,15 @@ impl ReadPlan {
         self.reads.len()
     }
 
-    /// Bytes this plan charges.
+    /// Buffer bytes of the direct reads: each block range plus the 4095-byte
+    /// alignment slack of a 4 KiB block.
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
-        self.charge
+        self.reads
+            .iter()
+            .filter(|read| read.len != 0)
+            .map(|read| read.len + 4095)
+            .sum()
     }
 }
 struct Operation {
@@ -549,7 +554,7 @@ impl LiveIo {
     /// A private read ring with no own namespace and no fixed-file table.
     /// Every read names its namespace descriptor in the SQE. The ring keeps a
     /// small idle block cache so one reading thread does not allocate on every
-    /// call; active calls are charged to the global pending-read byte credit.
+    /// call; the pending-read byte budget bounds the blocks of active calls.
     pub(crate) fn new_read_ring(
         block_size: u32,
         entries: usize,
@@ -944,8 +949,7 @@ impl LiveIo {
             .and_then(Option::as_ref)
             .ok_or(LiveIoError::Invalid("invalid namespace slot"))?;
         let reads = self.plan_reads_single(slot.0 as usize + 1, namespace.bytes, ranges)?;
-        let charge = self.plan_charge(&reads)?;
-        Ok(ReadPlan { reads, charge })
+        Ok(ReadPlan { reads })
     }
 
     /// Plan one read against this queue's own namespace.
@@ -958,8 +962,7 @@ impl LiveIo {
             .as_ref()
             .ok_or(LiveIoError::Invalid("queue has no own namespace"))?;
         let reads = self.plan_reads_single(0, namespace.bytes, ranges)?;
-        let charge = self.plan_charge(&reads)?;
-        Ok(ReadPlan { reads, charge })
+        Ok(ReadPlan { reads })
     }
 
     /// Plan one read whose ranges name namespaces by plain descriptor.
@@ -968,8 +971,7 @@ impl LiveIo {
         ranges: &[(RawFd, u64, u64, usize)],
     ) -> Result<ReadPlan, LiveIoError> {
         let reads = self.plan_reads_direct(ranges)?;
-        let charge = self.plan_charge(&reads)?;
-        Ok(ReadPlan { reads, charge })
+        Ok(ReadPlan { reads })
     }
 
     /// Queue one planned direct read without entering the kernel. The caller

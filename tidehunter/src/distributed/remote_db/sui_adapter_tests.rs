@@ -4,6 +4,7 @@
 //! unchanged.
 use super::pipeline_tests::Fixture;
 use super::tests::recovery_metrics;
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -165,6 +166,8 @@ fn sui_iterator_rechecks_authority_health_before_yielding_prefetched_rows() {
     }
 
     let mut iterator = db.iterator(ks);
+    // The second window holds two rows, so one row is buffered after this.
+    assert!(iterator.next().unwrap().is_ok());
     assert!(iterator.next().unwrap().is_ok());
     db.remote_for_test().reads.poison();
     assert!(iterator.next().unwrap().is_err());
@@ -284,6 +287,13 @@ fn sui_adapter_hash_enumeration_and_reduced_key_collisions() {
             assert!(!db.exists(ks, &a).unwrap());
         }
         assert_eq!(db.get(ks, &b).unwrap().unwrap().as_ref(), &[8]);
+        let batch = db
+            .multi_get(ks, &[a.clone(), b.clone()])
+            .into_iter()
+            .map(|value| value.unwrap().map(|value| value.to_vec()))
+            .collect::<Vec<_>>();
+        let hashed = matches!(indexing, KeyIndexing::Hash);
+        assert_eq!(batch, vec![hashed.then(|| vec![7]), Some(vec![8])]);
         db.remove(ks, b.clone()).unwrap();
         assert!(!db.exists(ks, &b).unwrap());
     }
@@ -472,32 +482,27 @@ fn a_checkpoint_drains_before_it_pins_the_floor() {
     let (entered, releasing) = mpsc::sync_channel(1);
     let (resume, released) = mpsc::sync_channel(1);
     core.test_hooks.lock().before_publish = Some((entered, released));
-    let held_operation = fixture.operation(0, 1);
     let held = {
         let db = Arc::clone(&db);
         thread::spawn(move || {
-            db.remote_for_test().write_batch(
-                held_operation,
-                vec![Mutation::Put {
-                    keyspace: ks,
-                    key: 1u32.to_be_bytes().to_vec().into(),
-                    value: vec![1; 32].into(),
-                }],
-            )
+            let held = vec![Mutation::Put {
+                keyspace: ks,
+                key: 1u32.to_be_bytes().to_vec().into(),
+                value: vec![1; 32].into(),
+            }];
+            on_owner(0, || db.remote_for_test().write_batch(held))
         })
     };
     releasing.recv_timeout(WAIT).expect("owner 0 was paused");
     // A batch on another owner publishes and is acknowledged beyond the hole.
-    db.remote_for_test()
-        .write_batch(
-            fixture.operation(1, 2),
-            vec![Mutation::Put {
-                keyspace: ks,
-                key: 2u32.to_be_bytes().to_vec().into(),
-                value: vec![2; 32].into(),
-            }],
-        )
-        .expect("the independent write publishes");
+    on_owner(1, || {
+        db.remote_for_test().write_batch(vec![Mutation::Put {
+            keyspace: ks,
+            key: 2u32.to_be_bytes().to_vec().into(),
+            value: vec![2; 32].into(),
+        }])
+    })
+    .expect("the independent write publishes");
     assert_eq!(core.published_next(), 0, "the held owner keeps the floor");
     // The drain signal proves the checkpoint reached the prefix wait.
     let (drained, drain_entered) = mpsc::sync_channel(1);
@@ -811,15 +816,233 @@ fn iterator_prefetch_refills_at_every_page_boundary() {
                     u64::from(count),
                     "prefetch={prefetch} count={count} reverse={reverse} walks only the in-bound rows"
                 );
-                let pages = u64::from(count).div_ceil(window as u64);
                 assert_eq!(
                     after["iterator_refill_pages"] - before["iterator_refill_pages"],
-                    pages,
+                    window_pages(u64::from(count), window as u64),
                     "prefetch={prefetch} count={count} reverse={reverse} refills at exact page boundaries"
                 );
             }
         }
     }
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+/// Pages a walk of `rows` live entries takes with a window that doubles from one
+/// up to `prefetch`.
+fn window_pages(rows: u64, prefetch: u64) -> u64 {
+    let (mut left, mut window, mut pages) = (rows, 1, 0);
+    while left > 0 {
+        left = left.saturating_sub(window);
+        window = (window * 2).min(prefetch);
+        pages += 1;
+    }
+    pages
+}
+
+/// A caller that takes the first row of a seek pays for that row alone, in
+/// every direction and view; an empty range costs no fetch.
+#[test]
+fn iterator_one_row_seek_fetches_one_value() {
+    use crate::distributed::sui::Db;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    for first in (0..200u32).step_by(4) {
+        let mut batch = db.write_batch();
+        for key in first..first + 4 {
+            batch.write(ks, key_bytes(key), vec![key as u8; 32]);
+        }
+        batch.commit().expect("commit");
+    }
+    for key in 60u32..70 {
+        db.remove(ks, key_bytes(key)).expect("delete");
+    }
+    let reader = &db.remote_for_test().reader;
+    let range =
+        |lower: u32, upper: u32, reverse| (Some(key_bytes(lower)), Some(key_bytes(upper)), reverse);
+    let cases: [(ScanBounds, Option<u32>); 10] = [
+        ((None, None, false), Some(0)),
+        ((None, None, true), Some(199)),
+        (range(50, 150, false), Some(50)),
+        // The newest version of an object: the last row of a bounded range.
+        (range(50, 150, true), Some(149)),
+        // Both ends of the bounded seek lie behind deleted rows.
+        (range(60, 80, false), Some(70)),
+        (range(40, 70, true), Some(59)),
+        (range(60, 70, false), None),
+        (range(60, 70, true), None),
+        (range(500, 600, false), None),
+        (range(500, 600, true), None),
+    ];
+    for checkpoint in [false, true] {
+        for (bounds, expected) in &cases {
+            let mut iterator = if checkpoint {
+                db.checkpoint().iterator(ks)
+            } else {
+                db.iterator(ks)
+            };
+            if bounds.2 {
+                iterator.reverse();
+            }
+            if let Some(lower) = &bounds.0 {
+                iterator.set_lower_bound(lower.clone());
+            }
+            if let Some(upper) = &bounds.1 {
+                iterator.set_upper_bound(upper.clone());
+            }
+            let before = reader.fetched_members_for_test();
+            let first = iterator
+                .next()
+                .map(|row| row.expect("the seek row is readable").0.to_vec());
+            assert_eq!(
+                first,
+                expected.map(key_bytes),
+                "checkpoint={checkpoint} bounds={bounds:?}"
+            );
+            assert_eq!(
+                reader.fetched_members_for_test() - before,
+                u64::from(expected.is_some()),
+                "checkpoint={checkpoint} bounds={bounds:?} fetches the returned row only"
+            );
+        }
+    }
+    // A caller that stops early has fetched less than twice what it took.
+    let before = reader.fetched_members_for_test();
+    let rows = db.iterator(ks).take(4).count();
+    assert_eq!(rows, 4);
+    assert_eq!(
+        reader.fetched_members_for_test() - before,
+        7,
+        "windows 1, 2 and 4"
+    );
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+/// A full scan fetches every row once. With a window of 64 from the first
+/// refill, 1000 rows took 16 value pages; the growing window takes 21.
+#[test]
+fn iterator_full_scan_of_1000_rows_costs_five_pages_more() {
+    use crate::distributed::sui::Db;
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    for first in (0..1000u32).step_by(4) {
+        let mut batch = db.write_batch();
+        for key in first..first + 4 {
+            batch.write(ks, key_bytes(key), vec![key as u8; 32]);
+        }
+        batch.commit().expect("commit");
+    }
+    let reader = &db.remote_for_test().reader;
+    for reverse in [false, true] {
+        let fetched = reader.fetched_members_for_test();
+        let before = iterator_timing(&db);
+        let mut iterator = db.iterator(ks);
+        if reverse {
+            iterator.reverse();
+        }
+        let keys: Vec<Vec<u8>> = iterator
+            .map(|row| row.expect("a scan row").0.to_vec())
+            .collect();
+        let after = iterator_timing(&db);
+        let mut expected: Vec<Vec<u8>> = (0..1000u32).map(key_bytes).collect();
+        if reverse {
+            expected.reverse();
+        }
+        assert_eq!(keys, expected, "reverse={reverse}");
+        assert_eq!(reader.fetched_members_for_test() - fetched, 1000);
+        assert_eq!(
+            after["iterator_refill_pages"] - before["iterator_refill_pages"],
+            21,
+            "reverse={reverse}: 7 growing pages and 14 pages of 64"
+        );
+        assert_eq!(window_pages(1000, 64), 21);
+    }
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
+/// A live iterator reads ahead only what its window allows, so writes ahead of
+/// it show up; while writers run, the order holds and no untouched row is lost.
+#[test]
+fn iterator_window_keeps_the_live_contract_under_concurrent_writes() {
+    use crate::distributed::sui::Db;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    // Keys divisible by ten are never written again.
+    let value = |key: u32| vec![key as u8; 32];
+    for key in (0..2000u32).step_by(10) {
+        db.insert(ks, key_bytes(key), value(key)).expect("insert");
+    }
+
+    // One row taken, nothing behind it is buffered.
+    let mut iterator = db.iterator(ks);
+    let first = iterator.next().expect("a row").expect("readable");
+    assert_eq!(first.0.as_ref(), key_bytes(0).as_slice());
+    db.insert(ks, key_bytes(1), value(1)).expect("insert ahead");
+    db.remove(ks, key_bytes(10)).expect("delete ahead");
+    let second = iterator.next().expect("a row").expect("readable");
+    assert_eq!(second.0.as_ref(), key_bytes(1).as_slice());
+    drop(iterator);
+    db.remove(ks, key_bytes(1)).expect("remove the extra row");
+    db.insert(ks, key_bytes(10), value(10)).expect("restore");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let db = Arc::clone(&db);
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            // Bounded, so that a failed assertion cannot leave it running.
+            for round in 0..20_000u32 {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let key = (round.wrapping_mul(7919) % 200) * 10 + 1 + round % 9;
+                if round % 3 == 0 {
+                    db.remove(ks, key_bytes(key)).expect("delete");
+                } else {
+                    db.insert(ks, key_bytes(key), value(key)).expect("insert");
+                }
+            }
+        })
+    };
+    for pass in 0..6u32 {
+        let reverse = pass % 2 == 1;
+        let mut iterator = db.iterator(ks);
+        if reverse {
+            iterator.reverse();
+        }
+        let mut previous: Option<u32> = None;
+        let mut untouched = 0u32;
+        for row in iterator {
+            let (key, got) = row.expect("a scan row");
+            let key = u32::from_be_bytes(key.as_ref().try_into().expect("a 4 byte key"));
+            assert!(
+                previous.is_none_or(|previous| (key < previous) == reverse && key != previous),
+                "pass {pass}: {key} after {previous:?}"
+            );
+            previous = Some(key);
+            assert_eq!(
+                got.as_ref(),
+                value(key).as_slice(),
+                "pass {pass}: key {key}"
+            );
+            untouched += u32::from(key % 10 == 0);
+        }
+        assert_eq!(untouched, 200, "pass {pass}: every untouched row");
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().expect("writer");
     let _ = db.wait_for_background_threads_to_finish();
 }
 
@@ -837,7 +1060,8 @@ fn iterator_prefetch_yields_prefix_rows_before_a_per_member_error() {
     for first in (0..12u32).step_by(4) {
         let mut batch = db.write_batch();
         for key in first..first + 4 {
-            let value = if key == 3 {
+            // Key 5 is in the third window (rows 3 to 6), after two rows of it.
+            let value = if key == 5 {
                 corrupt.to_vec()
             } else {
                 vec![key as u8; 32]
@@ -856,16 +1080,16 @@ fn iterator_prefetch_yields_prefix_rows_before_a_per_member_error() {
     let results: Vec<_> = db.iterator_with_prefetch(ks, 8).collect();
     assert_eq!(
         results.len(),
-        4,
-        "three rows precede the corrupt member's error: {results:?}; first failure: {:?}",
+        6,
+        "five rows precede the corrupt member's error: {results:?}; first failure: {:?}",
         db.validate_cached_read()
     );
-    for (index, result) in results.iter().take(3).enumerate() {
+    for (index, result) in results.iter().take(5).enumerate() {
         let (key, value) = result.as_ref().expect("a prefix row");
         assert_eq!(key.as_ref(), key_bytes(index as u32).as_slice());
         assert_eq!(value.as_ref(), vec![index as u8; 32].as_slice());
     }
-    let crate::db::DbError::Io(error) = results[3].as_ref().expect_err("the corrupt member") else {
+    let crate::db::DbError::Io(error) = results[5].as_ref().expect_err("the corrupt member") else {
         panic!("the corrupt member fails as an I/O error");
     };
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
@@ -1333,30 +1557,32 @@ fn iterator_counters_publish_once_per_refill_page() {
     let before = iterator_timing(&db);
     let scanned_before = db.scan_records.load(std::sync::atomic::Ordering::Relaxed);
     let mut iterator = db.iterator(ks);
+    // The first window holds one row, the second two.
     assert!(iterator.next().expect("the first scan row").is_ok());
+    assert!(iterator.next().expect("the second scan row").is_ok());
     let after_page = iterator_timing(&db);
     assert_eq!(
         after_page["iterator_refill_pages"] - before["iterator_refill_pages"],
-        1,
-        "one refill page is published"
+        2,
+        "two refill pages are published"
     );
     assert_eq!(
         after_page["iterator_walked_entries"] - before["iterator_walked_entries"],
-        5,
-        "a page of five rows adds five walked entries in one publication"
+        3,
+        "pages of one and two rows add three walked entries"
     );
     assert!(
         after_page["iterator_next_calls"] > before["iterator_next_calls"],
         "the page publishes its call counters"
     );
-    let scanned_after_page = scanned_before + 1;
+    let scanned_after_page = scanned_before + 2;
     assert_eq!(
         db.scan_records.load(std::sync::atomic::Ordering::Relaxed),
         scanned_after_page,
-        "the first returned row is published with the page"
+        "the returned rows are published with their pages"
     );
     let calls_after_page = after_page["iterator_next_calls"];
-    assert!(iterator.next().expect("the second scan row").is_ok());
+    assert!(iterator.next().expect("the third scan row").is_ok());
     let after_second = iterator_timing(&db);
     assert_eq!(
         after_second["iterator_next_calls"], calls_after_page,

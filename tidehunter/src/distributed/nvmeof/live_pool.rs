@@ -121,10 +121,6 @@ fn resource_bound_error(
     )
 }
 
-/// Bound the parallel controller teardown so a wide pool cannot spawn one
-/// thread per controller.
-const SHUTDOWN_WORKERS: usize = 8;
-
 #[derive(Clone)]
 struct Identity {
     target: LiveConnectTarget,
@@ -1648,10 +1644,6 @@ impl LiveControllerPool {
         )
     }
 
-    fn shutdown_worker_count(items: usize) -> usize {
-        items.min(SHUTDOWN_WORKERS)
-    }
-
     fn validate_shutdown(state: &mut State) -> io::Result<()> {
         settle_returned(state);
         for entry in state.entries.values() {
@@ -1753,7 +1745,9 @@ impl LiveControllerPool {
             self.changed.notify_all();
             return Err(error);
         }
-        let worker_count = Self::shutdown_worker_count(items.len());
+        // One thread per controller: a delete blocks in the kernel for every
+        // namespace of its controller, and the pool capacity bounds the count.
+        let worker_count = items.len();
         let results_capacity = items.len();
         let queue = Mutex::new(VecDeque::from(items));
         let results = Mutex::new(Vec::with_capacity(results_capacity));

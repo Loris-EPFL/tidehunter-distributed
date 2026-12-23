@@ -17,6 +17,7 @@
 
 use super::pipeline_tests::Fixture;
 use super::tests::checkpoint_put;
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::distributed::hybrid::region::MAX_REGION_STREAMS;
 use crate::key_shape::KeyType;
@@ -51,8 +52,7 @@ fn read_manifest(fixture: &Fixture) -> AuthorityManifest {
 fn crafted(retained: usize) -> Fixture {
     let fixture = fixture();
     let db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .expect("write");
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).expect("write");
     db.shutdown().expect("shutdown");
     drop(db);
     let mut manifest = read_manifest(&fixture);
@@ -132,8 +132,7 @@ fn the_pressure_gauge_fires_at_75_percent_of_the_bound_and_not_below() {
     let fixture = fixture();
     let db = fixture.open();
     // The publisher's position table is filled by the first publication.
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .expect("write");
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).expect("write");
     // The position table is filled by the tracker's crossings, which parallel
     // publication runs after the acknowledgement: settle so the first batch is
     // crossed before the closure below reads the table.

@@ -264,7 +264,7 @@ impl Client {
     pub(crate) fn set_resume_writes(
         &mut self,
         enabled: bool,
-        reaper: Option<std::sync::mpsc::SyncSender<LiveWriteQueue>>,
+        reaper: Option<std::sync::mpsc::SyncSender<Option<LiveWriteQueue>>>,
     ) {
         self.resume_writes = enabled;
         self.resume_reaper = reaper;
@@ -333,11 +333,29 @@ impl Client {
     /// incarnation, a lapsed lease or a dirty owner fails the database, and the
     /// application reopens it. A shutdown close resumes while it still holds the
     /// writer; only after the drain took the writer is there nothing to resume.
+    ///
+    /// A data break of the packed layout is never resumed. Writes the lost queue
+    /// admitted may still land, and nothing drains them: a page image among them
+    /// is older than the rewritten page and would erase a confirmed frame
+    /// appended to it. The block layout writes each frame once, so its rewrite
+    /// is identical.
     pub(crate) fn resume_after_break(&mut self, kind: BreakKind) -> Result<(), TcpError> {
         // A new attempt owns the failure flag: a refusal below or an episode
         // error sets it again, and a success leaves it clear, so a stale flag
         // can never suppress a later legitimate resume.
         self.live_leased.resume_failed = false;
+        if kind == BreakKind::Data && self.frame_packing.is_pack() {
+            self.live_leased.resume_failed = true;
+            self.record_resume_refused();
+            return Err(self.join_original_break(TcpError::with_kind(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "owner {}: the write queue was lost with writes of unknown state, \
+                     which the packed layout cannot rewrite; reopen required",
+                    self.expected.partition
+                ),
+            )));
+        }
         let now = Instant::now();
         let ceiling = match self.resume_budget(now) {
             Ok(ceiling) => ceiling,
@@ -1109,10 +1127,10 @@ impl Client {
             // A full or stopped reaper must not make the worker wait for DMA, so
             // the queue is parked for the shutdown drain instead of dropped.
             Some(reaper) => {
-                let parked = match reaper.try_send(queue) {
+                let parked = match reaper.try_send(Some(queue)) {
                     Ok(()) => None,
-                    Err(std::sync::mpsc::TrySendError::Full(queue)) => Some(queue),
-                    Err(std::sync::mpsc::TrySendError::Disconnected(queue)) => Some(queue),
+                    Err(std::sync::mpsc::TrySendError::Full(queue)) => queue,
+                    Err(std::sync::mpsc::TrySendError::Disconnected(queue)) => queue,
                 };
                 match parked {
                     Some(queue) => {

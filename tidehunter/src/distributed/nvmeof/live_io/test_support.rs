@@ -99,14 +99,14 @@ impl LiveIo {
 
     /// The result the armed hooks give the next waiting enter, if any.
     pub(super) fn injected_enter(&mut self) -> Option<io::Result<usize>> {
-        let errno = match (self.refused_enters, self.partial_enter.take()) {
-            (Some(errno), _) => errno,
-            (None, Some((count, errno))) => {
+        let errno = match (self.partial_enter.take(), self.refused_enters) {
+            (Some((count, errno)), _) => {
                 if let Err(error) = self.ring.submit_first(count) {
                     return Some(Err(error));
                 }
                 errno
             }
+            (None, Some(errno)) => errno,
             (None, None) => self.next_enter_result.take()?,
         };
         Some(Err(io::Error::from_raw_os_error(errno)))
