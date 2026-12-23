@@ -624,46 +624,10 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
         "Aggregate metadata control time in seconds"
     );
     stage!(
-        "validation",
-        validation_ns,
-        validation_samples,
-        "Aggregate validation time in seconds"
-    );
-    stage!(
-        "publication",
-        publication_ns,
-        publication_samples,
-        "Aggregate publication time in seconds"
-    );
-    stage!(
         "namespace_setup",
         namespace_setup_ns,
         namespace_setup_samples,
         "Aggregate namespace setup time in seconds"
-    );
-    stage!(
-        "grant_resolve",
-        grant_resolve_ns,
-        grant_resolve_samples,
-        "Residual WAL grant resolve exchanges (miss before a subsystem grant or file pin exists) in seconds"
-    );
-    stage!(
-        "read_io",
-        read_io_ns,
-        read_io_samples,
-        "Aggregate read I/O wait time in seconds"
-    );
-    stage!(
-        "read_io_inline",
-        read_io_inline_ns,
-        read_io_inline_samples,
-        "Inline flight I/O stage in seconds: submitting enter return to that flight's CQE harvest; excludes CRC and decode"
-    );
-    stage!(
-        "delivery",
-        delivery_ns,
-        delivery_samples,
-        "Observed CQE to delivered, validated read result in seconds"
     );
     stage!(
         "controller_connect",

@@ -295,24 +295,8 @@ counter_fields!(
     cq_samples,
     control_ns,
     control_samples,
-    validation_ns,
-    validation_samples,
-    publication_ns,
-    publication_samples,
     namespace_setup_ns,
     namespace_setup_samples,
-    /// Residual WAL grant resolves: ResolveLiveRecords for a miss before a
-    /// subsystem grant or a file pin exists. Count and time only those.
-    grant_resolve_ns,
-    grant_resolve_samples,
-    read_io_ns,
-    read_io_samples,
-    /// Inline read flight: submission to its terminal CQE harvest.
-    read_io_inline_ns,
-    read_io_inline_samples,
-    // CQE observed to result delivered to the caller (validation included).
-    delivery_ns,
-    delivery_samples,
     // Blocking controller connect (kernel fabrics create and verification) and
     // idle-controller eviction (delete), excluding pool waits.
     controller_connect_ns,
@@ -473,14 +457,7 @@ pub enum LiveTimingStage {
     Submit,
     Completion,
     Control,
-    Validation,
-    Publication,
     NamespaceSetup,
-    GrantResolve,
-    ReadIo,
-    /// An inline read flight, timed from its submission to its CQE harvest.
-    ReadIoInline,
-    Delivery,
     ControllerConnect,
     ControllerDisconnect,
     LeasedWrite,
@@ -907,17 +884,9 @@ impl LiveNvmeCounters {
             LiveTimingStage::Submit => (&self.submit_ns, &self.submit_samples),
             LiveTimingStage::Completion => (&self.cq_ns, &self.cq_samples),
             LiveTimingStage::Control => (&self.control_ns, &self.control_samples),
-            LiveTimingStage::Validation => (&self.validation_ns, &self.validation_samples),
-            LiveTimingStage::Publication => (&self.publication_ns, &self.publication_samples),
             LiveTimingStage::NamespaceSetup => {
                 (&self.namespace_setup_ns, &self.namespace_setup_samples)
             }
-            LiveTimingStage::GrantResolve => (&self.grant_resolve_ns, &self.grant_resolve_samples),
-            LiveTimingStage::ReadIo => (&self.read_io_ns, &self.read_io_samples),
-            LiveTimingStage::ReadIoInline => {
-                (&self.read_io_inline_ns, &self.read_io_inline_samples)
-            }
-            LiveTimingStage::Delivery => (&self.delivery_ns, &self.delivery_samples),
             LiveTimingStage::ControllerConnect => (
                 &self.controller_connect_ns,
                 &self.controller_connect_samples,

@@ -134,10 +134,8 @@ fn window_freezes_actual_write_and_read_deltas() {
 }
 
 #[test]
-fn window_carries_lane_delivery_connection_and_grant_counters_and_gauge_boundaries() {
+fn window_carries_connection_and_grant_counters_and_gauge_boundaries() {
     let mut start = LiveNvmeStats::default();
-    start.counts.delivery_ns = 1_000;
-    start.counts.delivery_samples = 4;
     start.counts.controller_connect_ns = 50;
     start.counts.controller_connect_samples = 1;
     start.counts.grant_misses = 3;
@@ -145,8 +143,6 @@ fn window_carries_lane_delivery_connection_and_grant_counters_and_gauge_boundari
     start.counts.max_leased_in_flight = 5;
     let mut window = Window::arm(1, Some(start.clone())).unwrap();
     let mut end = start;
-    end.counts.delivery_ns = 2_500;
-    end.counts.delivery_samples = 9;
     end.counts.controller_connect_ns = 350;
     end.counts.controller_connect_samples = 3;
     end.counts.controller_disconnect_ns = 70;
@@ -160,8 +156,6 @@ fn window_carries_lane_delivery_connection_and_grant_counters_and_gauge_boundari
     let result = window.finish().unwrap();
     let counters = &result["stages"]["live_nvmeof"];
     for (name, expected) in [
-        ("delivery_ns", 1_500),
-        ("delivery_samples", 5),
         ("controller_connect_ns", 300),
         ("controller_connect_samples", 2),
         ("controller_disconnect_ns", 70),

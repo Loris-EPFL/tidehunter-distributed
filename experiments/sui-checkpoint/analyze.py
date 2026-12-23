@@ -116,10 +116,6 @@ def live_nvmeof_stats(values):
             pooled = max(counters[name], value)
         counters[name] = pooled
     return dict(available=bool(counters), counters=counters,
-        read_io_samples=counters.get('read_io_samples_total'),
-        read_seconds=counters.get('read_io_seconds_total'),
-        delivery_seconds=counters.get('delivery_seconds_total'),
-        delivery_samples=counters.get('delivery_samples_total'),
         completed_read_ops=counters.get('completed_read_ops_total'),
         completed_read_bytes=counters.get('completed_read_bytes_total'),
         completed_write_ops=counters.get('completed_write_ops_total'),
@@ -128,8 +124,7 @@ def live_nvmeof_stats(values):
         errors=counters.get('errors_total'),
         observed_partitions=counters.get('target_observed_partitions'),
         scope='aggregate per-host live counters, summed over the per-database `db` '
-              'label and carrying no namespace or partition label; '
-              'read_io_seconds includes queue, fabric, target and storage; not a per-value service time')
+              'label and carrying no namespace or partition label')
 
 
 def _microsecond_histograms(values, metric_pattern):

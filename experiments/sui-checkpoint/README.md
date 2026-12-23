@@ -20,10 +20,10 @@ families. The harness now decodes two current sources instead:
 * `tidehunter_nvmeof_live_*` from
   `tidehunter/src/distributed/nvmeof/live_prometheus.rs`. The family is
   aggregate and unlabeled by design: namespace identities remain audit
-  evidence, never metric labels. `read_io_samples_total`, `read_io_seconds_total`,
-  `delivery_seconds_total`, completed read/write ops and bytes,
+  evidence, never metric labels. Completed read/write ops and bytes,
   `namespace_connects_total`, `errors_total` and `target_observed_partitions`
-  are retained. `read_io_seconds` includes queue, fabric, target and storage.
+  are retained. The engine exports no aggregate read or delivery time: read
+  stage times come from the sampled read trace.
 * The coordinator registry supplied through `Db::open_remote_with_metrics`:
   `db_op`, `lookup_mcs`, `large_table_contention`, `index_blob_cache_*`
   and the per-keyspace flush/promote counters. Lock-wait histograms sample

@@ -3826,17 +3826,11 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "unknown_writes": 0, "errors": 0,
         "queue_ns": 0, "queue_samples": 0, "submit_ns": 0, "submit_samples": 0,
         "cq_ns": 0, "cq_samples": 0, "control_ns": 0, "control_samples": 0,
-        "validation_ns": 0, "validation_samples": 0, "publication_ns": 0,
-        "publication_samples": 0, "namespace_setup_ns": 0, "namespace_setup_samples": 0,
-        "grant_resolve_ns": 0, "grant_resolve_samples": 0,
-        "read_io_ns": 0, "read_io_samples": 0,
-        "read_io_inline_ns": 0, "read_io_inline_samples": 0,
+        "namespace_setup_ns": 0, "namespace_setup_samples": 0,
         "route_evidence_dropped": 0, "fence_evidence_dropped": 0
     });
     // Counters added with the multi-flight lanes; every one must be present to difference.
     for name in [
-        "delivery_ns",
-        "delivery_samples",
         "controller_connect_ns",
         "controller_connect_samples",
         "controller_disconnect_ns",
@@ -3981,7 +3975,6 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "leased_put_completion",
         "leased_put_ack",
         "extent_switch",
-        "grant_resolve",
     ] {
         stats[format!("{stage}_ns")] = serde_json::json!(10);
         stats[format!("{stage}_samples")] = serde_json::json!(1);

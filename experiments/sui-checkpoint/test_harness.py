@@ -1189,8 +1189,6 @@ class AggregateMetricCut(unittest.TestCase):
             'tidehunter_adapter{namespace="live/store",stat="local_sampler_stopped"} 0',
             f'tidehunter_nvmeof_live_completed_read_ops_total {reads}',
             'tidehunter_nvmeof_live_completed_read_bytes_total 4096',
-            'tidehunter_nvmeof_live_read_io_samples_total 4',
-            'tidehunter_nvmeof_live_read_io_seconds_total 0.004',
             'tidehunter_nvmeof_live_errors_total 0',
             f'tidehunter_nvmeof_live_namespace_connects_total {connects}',
             'tidehunter_nvmeof_live_target_observed_partitions 2',
