@@ -5,9 +5,8 @@
 
 use super::*;
 use crate::distributed::group::LiveFrame;
-use crate::distributed::storage::wal_replay::hook::{Event, Hook};
 use crate::distributed::storage::wal_replay::{
-    ReplayPage, ReplayStart, StartProof, hook, inject_read_fault,
+    ReplayPage, ReplayStart, StartProof, inject_read_fault,
 };
 use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
@@ -941,55 +940,6 @@ fn a_recovery_fragment_end_crossing_below_the_durable_frontier_is_refused() {
     assert!(
         recovered.lookup(id_for(&config, 1000)).unwrap().is_none(),
         "an unacknowledged successor frame is not published"
-    );
-}
-
-/// A packed tail marker accepted above the persisted root is rewritten with its
-/// zero suffix by the restart durability guard.
-#[test]
-fn a_packed_marker_above_the_root_is_rewritten_by_suffix_rewrite() {
-    let temp = tempdir::TempDir::new("packed-marker-rewrite").unwrap();
-    let config = packed_extent_config();
-    let path = temp.path().join("stream");
-    let log = PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap();
-    let (_, first_end) = write_packed_extent(&log, &config, &[0, 1]);
-    let (_, second_end) = write_packed_extent(&log, &config, &[2, 3]);
-    let marker = crate::distributed::group::packed::page_ceil(first_end);
-    let fragment_end = (first_end / config.fragment_bytes + 1) * config.fragment_bytes;
-    assert!(
-        marker < fragment_end,
-        "premise: the first extent has a skip marker inside its fragment"
-    );
-    // A live barrier syncs the files and advances LIVE_FRONTIER above the
-    // fragment end; the persisted WAL root stays below the first marker.
-    log.persist_appended().unwrap();
-    drop(log);
-    hook::install(Hook::default());
-    let recovered =
-        PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
-    let events = hook::take().unwrap().events;
-    assert_eq!(
-        recovered.appended_frontier(),
-        second_end,
-        "recovery crosses the marker and keeps the successor frames"
-    );
-    let mut expected = vec![0u8; (fragment_end - marker) as usize];
-    expected[..8].copy_from_slice(CrcFrame::skip_marker().as_ref());
-    let rewritten = events
-        .iter()
-        .find(|event| matches!(event, Event::Write { offset, .. } if *offset == marker));
-    let Some(Event::Write { bytes, .. }) = rewritten else {
-        panic!("the packed tail marker above the persisted root was not rewritten: {events:?}");
-    };
-    assert_eq!(
-        bytes, &expected,
-        "the rewrite holds the skip marker and the zero suffix through the fragment end"
-    );
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, Event::Sync { .. })),
-        "the rewritten file is synced before recovery certifies it"
     );
 }
 

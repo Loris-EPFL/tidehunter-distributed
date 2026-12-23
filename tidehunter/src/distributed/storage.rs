@@ -36,12 +36,11 @@ use std::time::{Duration, Instant};
 
 const REGISTRATION: &str = "partition-registration-v5";
 const OLD_REGISTRATION: &str = "partition-registration-v4";
-const SEAL: &str = "partition-seal-v5";
+pub(super) const SEAL: &str = "partition-seal-v5";
 /// Bound of one metadata file. The largest is the authority manifest at the
 /// stream bound: about 8 MiB.
 const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const LIVE_REGISTRATION: &str = "partition-live-nvmeof-v1";
-const LIVE_FRONTIER: &str = "partition-live-frontier-v1";
 /// Exclusive end of the 45-bit stream offset space: a frame must end below
 /// this bound so its start offset fits the V5 packed address.
 pub(crate) const MAX_STREAM_END: u64 = 1u64 << 45;
@@ -220,8 +219,41 @@ struct SealedEnd {
     format: u32,
     epoch: u64,
     generation: u64,
-    frame_count: usize,
     physical_end: u64,
+    /// The scan that sealed the stream left a valid frame above a hole (see
+    /// [`PartitionLog::recovery_found_hole`]). Older formats lack it and are
+    /// refused by their `format`.
+    #[serde(default)]
+    recovery_hole: bool,
+}
+
+/// Version 6: without the frame count, with `recovery_hole`.
+const SEAL_FORMAT: u32 = 6;
+
+/// The stored SEAL of stream `(epoch, generation)` in `path`.
+fn read_seal(path: &Path, epoch: u64, generation: u64) -> Result<SealedEnd, StorageError> {
+    let seal: SealedEnd = read_metadata(&path.join(SEAL))?;
+    if seal.format != SEAL_FORMAT {
+        return Err(StorageError::Invalid(
+            "sealed WAL of an older format: load the database again into a new directory",
+        ));
+    }
+    if seal.epoch != epoch || seal.generation != generation {
+        return Err(StorageError::Invalid("sealed WAL identity mismatch"));
+    }
+    Ok(seal)
+}
+
+/// What the coordinator's stored index says about a stream to recover. The
+/// default reads the whole stream.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScanStart {
+    /// Batches below are in the stored index: the scan starts at the frame that
+    /// holds this offset.
+    pub replay_from: u64,
+    /// End of the last frame the owner had reported synced: a scan that stops
+    /// below it has lost synced data.
+    pub synced_end: u64,
 }
 
 /// Read the durable sealed end used by generation trim after the log is closed.
@@ -233,11 +265,7 @@ pub(crate) fn trim_sealed_end(path: &Path, generation: u64) -> Result<Option<u64
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     }
-    let seal: SealedEnd = read_metadata(&seal_path)?;
-    if seal.format != 5 || seal.epoch != generation || seal.generation != generation {
-        return Err(StorageError::Invalid("sealed WAL identity mismatch"));
-    }
-    Ok(Some(seal.physical_end))
+    Ok(Some(read_seal(path, generation, generation)?.physical_end))
 }
 
 /// Persist the zero end for a never-activated generation before trim intent.
@@ -254,45 +282,14 @@ pub(crate) fn install_empty_trim_seal(path: &Path, generation: u64) -> Result<()
         };
     }
     let seal = SealedEnd {
-        format: 5,
+        format: SEAL_FORMAT,
         epoch: generation,
         generation,
-        frame_count: 0,
         physical_end: 0,
+        recovery_hole: false,
     };
     install_metadata(path, SEAL, &encode_metadata(&seal)?)?;
     Ok(())
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct LiveFrontier {
-    database: [u8; 16],
-    partition: u32,
-    epoch: u64,
-    generation: u64,
-    end: u64,
-    tail: Option<LiveFrontierTail>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct LiveFrontierTail {
-    offset: u64,
-    crc: u32,
-    id: BatchId,
-    version: BatchVersion,
-}
-
-impl LiveFrontier {
-    fn new(config: &PartitionConfig) -> Self {
-        Self {
-            database: config.inventory.database,
-            partition: config.partition,
-            epoch: config.inventory.epoch,
-            generation: config.inventory.segment_generation,
-            end: 0,
-            tail: None,
-        }
-    }
 }
 
 /// Append success is not a durable acknowledgement or index publication.
@@ -381,6 +378,7 @@ const ADOPTION_ROUND_BYTES: u64 = 8 * 1024 * 1024;
 /// First fill of a round's read; it doubles while the round wants more frames.
 const ADOPTION_READ_STEP: usize = 256 * 1024;
 
+/// An accepted and decoded live frame and the CRC its header carries.
 struct ValidatedLiveFrame {
     group: CompleteGroup,
     crc: u32,
@@ -445,12 +443,6 @@ struct State {
     last_live_adoption: Option<super::nvmeof::live_storage::LiveAdoption>,
     live: bool,
     lifecycle: Lifecycle,
-    live_tail: Option<LiveFrontierTail>,
-    /// End below which this handle owes no live-frontier root. Zero after
-    /// create, so the first barrier or fragment crossing installs a root. After
-    /// recovery it is the recovered end: recovery leaves that end described by
-    /// its own durable roots and seal, and a sealed handle has no live tail.
-    live_root_end: u64,
     // Writer drops before the directory lock. The experimental feature strictly
     // joins its native workers; shutdown can wait but cannot release a live path.
     writer: Option<WalWriter>,
@@ -458,6 +450,9 @@ struct State {
     // set. Writers copy it outside `state` under `persistence`, then swap it.
     wal_root: Option<Arc<WalRoot>>,
     references: ReferenceDirectoryWriter,
+    /// Sequence of the last batch of the last adopted or recovered frame; a
+    /// live frame must start above it.
+    last_sequence: Option<u64>,
     appended_end: u64,
     durable_end: u64,
     // Versions at the appended and durable ends; moves with them under this lock.
@@ -487,23 +482,10 @@ pub struct PartitionStats {
     /// Completed immutable used/prepared-file inventory witness file+namespace pairs.
     /// Separate from native WAL barriers; first-file ACKs pay this extra cost.
     pub inventory_witnesses: u64,
-    /// Successful live-frontier file and directory syncs, including attempts
-    /// whose subsequent publication failed; creation/recovery are excluded.
-    pub live_frontier_file_syncs: u64,
-    pub live_frontier_namespace_syncs: u64,
     /// WAL file data syncs (fdatasync) of completed persistence barriers; a
     /// failed barrier does not add to it. Cold-read scoped proofs, creation and
     /// recovery are excluded.
     pub wal_file_syncs: u64,
-    /// Live-frontier persistence requests made by owner adoption control.
-    pub live_frontier_requests: u64,
-    /// Completed live-frontier root installs (temporary file write and sync,
-    /// rename, directory sync) and the root file bytes they wrote.
-    pub live_frontier_installs: u64,
-    pub live_frontier_bytes: u64,
-    /// Syncer barriers that synced the WAL and deferred the live root within a
-    /// fragment (bounded policy; WAL-replay history only).
-    pub live_frontier_deferred: u64,
     /// Stays 0: an owner read requests no persistence. Leaves the wire with the
     /// next format change.
     pub read_persist_requests: u64,
@@ -621,6 +603,9 @@ pub struct PartitionLog {
     replay_next: AtomicU64,
     #[cfg(test)]
     replay_decodes: AtomicU64,
+    /// Bytes read from WAL files by recovery and page scans.
+    #[cfg(test)]
+    scan_read_bytes: AtomicU64,
     // Appended/synced frontier of the durability layer. Set once by the node's
     // control owner, which also owns the single syncer thread. Appends publish
     // into it under `state`, so the frontier follows WAL order exactly.
@@ -682,8 +667,6 @@ pub struct PartitionLog {
     failed_appended_persist: AtomicBool,
     #[cfg(test)]
     fail_namespace_persist: AtomicBool,
-    #[cfg(test)]
-    fail_live_frontier: AtomicU8,
     // Test handshake owner: the selected live operation; capacity one in each
     // direction, blocking send/recv, dropping either peer unblocks shutdown.
     #[cfg(test)]
@@ -728,13 +711,7 @@ impl PartitionLog {
         let metadata = match fs::symlink_metadata(&marker) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return match fs::symlink_metadata(path.join(LIVE_FRONTIER)) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-                    Err(error) => Err(error.into()),
-                    Ok(_) => Err(StorageError::Invalid(
-                        "live frontier lacks its stream registration",
-                    )),
-                };
+                return Ok(false);
             }
             Err(error) => return Err(error.into()),
         };
@@ -810,14 +787,13 @@ impl PartitionLog {
                 last_live_adoption: None,
                 live: false,
                 lifecycle: Lifecycle::Running,
-                live_tail: None,
-                live_root_end: 0,
                 writer: Some(writer),
                 wal_root: Some(Arc::new(wal_root)),
                 references: reference_writer,
                 appended_end: 0,
                 durable_end: 0,
                 progress: ProgressTail::default(),
+                last_sequence: None,
                 namespace_synced_file: None,
                 poison: None,
                 sealed: false,
@@ -831,6 +807,8 @@ impl PartitionLog {
             replay_next: AtomicU64::new(u64::MAX),
             #[cfg(test)]
             replay_decodes: AtomicU64::new(0),
+            #[cfg(test)]
+            scan_read_bytes: AtomicU64::new(0),
             frontier: std::sync::OnceLock::new(),
             sync_profile: Mutex::new(StorageWriteProfile::default()),
             persistence: Mutex::new(()),
@@ -868,8 +846,6 @@ impl PartitionLog {
             failed_appended_persist: AtomicBool::new(false),
             #[cfg(test)]
             fail_namespace_persist: AtomicBool::new(false),
-            #[cfg(test)]
-            fail_live_frontier: AtomicU8::new(0),
             #[cfg(test)]
             live_pause: Mutex::new(None),
             #[cfg(test)]
@@ -917,35 +893,23 @@ impl PartitionLog {
             return Err(StorageError::Invalid("invalid live WAL geometry"));
         }
         let mut log = Self::create_inner(path, config, shape, metrics, prewrite)?;
-        install_metadata(
-            &log.path,
-            LIVE_FRONTIER,
-            &encode_metadata(&LiveFrontier::new(log.config()))?,
-        )?;
         install_metadata(&log.path, LIVE_REGISTRATION, b"live-nvmeof-v1\n")?;
         log.state.lock().live = true;
         log.live_stream = true;
         Ok(log)
     }
 
-    /// Durable end recorded for this live stream, the witness a restart checks
-    /// before any frame scan. A registered live stream always has its durable
-    /// frontier (creation installs it before the live registration); only a
-    /// position proof advances the WAL root, so the frontier is the end a
-    /// fail-stop without a checkpoint leaves behind. The larger of the two
-    /// covers every acknowledged byte.
+    /// Durable end the WAL root records for this live stream, the witness a
+    /// restart checks before any frame scan. Only a position proof or a file
+    /// seal advances it.
     pub(crate) fn live_synced_end(
         path: &Path,
         config: &PartitionConfig,
     ) -> Result<Option<u64>, StorageError> {
-        let root = path.join(wal_replay::ROOT);
-        let root_end = if root.exists() {
-            Some(wal_replay::WalRoot::open(path, config)?.synced_end)
-        } else {
-            None
-        };
-        let frontier_end = wal_replay::read_live_frontier(path, config)?.end;
-        Ok(Some(root_end.unwrap_or(0).max(frontier_end)))
+        if !path.join(wal_replay::ROOT).exists() {
+            return Ok(None);
+        }
+        Ok(Some(wal_replay::WalRoot::open(path, config)?.synced_end))
     }
 
     /// The callback must synchronously revoke and drain all writable targets
@@ -957,7 +921,7 @@ impl PartitionLog {
         revoke_and_drain: impl FnOnce() -> Result<(), StorageError>,
     ) -> Result<Self, StorageError> {
         revoke_and_drain()?;
-        Self::recover_sealed_impl(path, expected, metrics, true)
+        Self::recover_from(path, expected, metrics, true, ScanStart::default())
     }
 
     /// Recover surviving complete frames and permanently seal this old epoch.
@@ -969,14 +933,18 @@ impl PartitionLog {
         expected: &PartitionConfig,
         metrics: Arc<Metrics>,
     ) -> Result<Self, StorageError> {
-        Self::recover_sealed_impl(path, expected, metrics, false)
+        Self::recover_from(path, expected, metrics, false, ScanStart::default())
     }
 
-    fn recover_sealed_impl(
+    /// Load a sealed stream, or scan an unsealed one from `start` and seal it.
+    /// A live stream requires `live_revoked`: its writable targets are revoked
+    /// and drained.
+    pub(crate) fn recover_from(
         path: &Path,
         expected: &PartitionConfig,
         metrics: Arc<Metrics>,
         live_revoked: bool,
+        start: ScanStart,
     ) -> Result<Self, StorageError> {
         let live = Self::is_live_path(path)?;
         if live && !live_revoked {
@@ -1011,7 +979,7 @@ impl PartitionLog {
                 "unsupported legacy distributed mode on_disk: use archive/multi-design",
             ));
         }
-        Self::recover_wal_replay(path, registration, shape, lock, metrics, live)
+        Self::recover_wal_replay(path, registration, shape, lock, metrics, live, start)
     }
 
     pub fn config(&self) -> &PartitionConfig {
@@ -1991,8 +1959,8 @@ impl PartitionLog {
                     validated,
                 } in prepared.into_iter().flatten()
                 {
-                    let result = validated.and_then(|validated| {
-                        self.publish_adoption_frame(&mut state, &mut open, start, len, validated)
+                    let result = validated.and_then(|group| {
+                        self.publish_adoption_frame(&mut state, &mut open, start, len, group)
                     });
                     adoption_round_span.set_end_a(open.adoption.adopted_end);
                     #[cfg(test)]
@@ -2418,8 +2386,8 @@ impl PartitionLog {
     ) -> Result<LiveFrameStep, StorageError> {
         let ValidatedLiveFrame { group, crc } = validated;
         // The order rule of a log, which recovery applies the same way.
-        if let (Some(tail), Some(first)) = (&state.live_tail, group.batches().first())
-            && first.version().sequence <= tail.version.sequence
+        if let (Some(last), Some(first)) = (state.last_sequence, group.batches().first())
+            && first.version().sequence <= last
         {
             return Err(StorageError::IncompleteLiveFrame);
         }
@@ -2768,16 +2736,7 @@ impl PartitionLog {
                 }
             }
         }
-        let tail = group
-            .batches()
-            .last()
-            .ok_or(StorageError::Invalid("empty live group"))?;
-        state.live_tail = Some(LiveFrontierTail {
-            offset: position.offset(),
-            crc,
-            id: tail.id(),
-            version: tail.version(),
-        });
+        state.last_sequence = group.batches().last().map(|batch| batch.version().sequence);
         state.stats.appended_groups += 1;
         adoption.receipt_digest = receipt_digest;
         adoption.receipt_count = receipt_count;
@@ -3075,31 +3034,10 @@ impl PartitionLog {
         (root.generation, root.scan_from, root.synced_end)
     }
 
-    /// Count one adoption-triggered live-frontier persistence request.
-    pub(crate) fn note_live_frontier_request(&self) {
-        self.state.lock().stats.live_frontier_requests += 1;
-    }
-
-    /// Explicit barrier for the live root: after a bounded syncer deferred it,
-    /// install a root covering the durable prefix. A no-op when the root is
-    /// current, the log is not live, or persistence already failed (a failed
-    /// log never writes another root; recovery scans its valid suffix).
-    /// Flush, fence/retire and shutdown call it.
-    pub fn persist_live_root(&self) -> Result<(), StorageError> {
-        {
-            let state = self.state.lock();
-            if !live_root_lags(&state) || persistence_poisoned(&state, PersistScope::Appended) {
-                return Ok(());
-            }
-        }
-        self.persist_scope(PersistScope::Appended, None)
-    }
-
-    /// Live-progress barrier: make everything appended durable and
-    /// install the strict live root over it, so the next report covers it (see
-    /// [`Self::durable_progress`]). A no-op when the report already covers the
-    /// appended end, as on a recovered handle. Returns false when the stream is not
-    /// live: its reports follow every sync, so the syncer serves the nudge.
+    /// Live-progress barrier: make everything appended durable, so the next
+    /// report covers it (see [`Self::durable_progress`]). A no-op when the report
+    /// already covers the appended end, as on a recovered handle. Returns false
+    /// when the stream is not live: the syncer serves the nudge.
     /// The durable-progress nudge does not run this on its worker: it raises the
     /// barrier demand through [`Self::request_live_barrier`] and parks.
     pub fn persist_live_progress(&self) -> Result<bool, StorageError> {
@@ -3227,33 +3165,16 @@ impl PartitionLog {
             // adopted, nothing is persisted yet. No lock is held. A failure of
             // the persist below is armed with `fail_next_appended_persist`
             // (its consumed flag proves it fired), which fails the frontier
-            // for good, as a real sync failure does. `stopping` is read after
-            // this point, so a stop that starts while parked still selects the
-            // barrier policy. The flag is set only when the armed hook is
-            // actually taken, so it proves this pass engaged the hold.
+            // for good, as a real sync failure does. The flag is set only when
+            // the armed hook is actually taken, so it proves this pass engaged
+            // the hold.
             #[cfg(test)]
             if let Some(hook) = self.take_live_pause(LivePausePoint::SyncerBeforePersist) {
                 self.syncer_persist_hold_reached
                     .store(true, Ordering::Release);
                 Self::run_live_pause(hook);
             }
-            // The final drain at syncer shutdown (fence, retire, owner stop)
-            // is an explicit barrier: it leaves the root covering the prefix.
-            // A queued nudge barrier demand also selects the barrier policy:
-            // the nudge's parked poll wakes only on a published report, and a
-            // live stream publishes its report with a root install. The demand
-            // is taken before the `stopping` read: a short-circuit would leave
-            // it queued, and `next_capture` would stay due on it forever while
-            // the stop never clears, spinning the syncer past its exit.
-            let stopping = self
-                .frontier
-                .get()
-                .is_some_and(|frontier| frontier.stopping());
-            self.persist_scope_with(
-                PersistScope::Appended,
-                Some(&mut profile),
-                syncer_root_policy(stopping || barrier_epoch.is_some()),
-            )
+            self.persist_scope(PersistScope::Appended, Some(&mut profile))
         });
         if result.is_ok()
             && let Some(epoch) = barrier_epoch
@@ -3294,16 +3215,7 @@ impl PartitionLog {
         scope: PersistScope<'_>,
         profile: Option<&mut StorageWriteProfile>,
     ) -> Result<(), StorageError> {
-        self.persist_scope_with(scope, profile, RootPolicy::Barrier)
-    }
-
-    fn persist_scope_with(
-        &self,
-        scope: PersistScope<'_>,
-        profile: Option<&mut StorageWriteProfile>,
-        root: RootPolicy,
-    ) -> Result<(), StorageError> {
-        let result = self.persist_scope_inner(scope, profile, root);
+        let result = self.persist_scope_inner(scope, profile);
         if let Err(error) = &result
             && matches!(error, StorageError::Unknown(_) | StorageError::Poisoned)
         {
@@ -3366,7 +3278,6 @@ impl PartitionLog {
         &self,
         scope: PersistScope<'_>,
         profile: Option<&mut StorageWriteProfile>,
-        root: RootPolicy,
     ) -> Result<(), StorageError> {
         let receipt_count = scope.len();
         let mut timing = WriteTiming::new(profile, false);
@@ -3382,7 +3293,7 @@ impl PartitionLog {
         timing.stage(Some(WriteStage::PersistStateLock));
         let state = self.state.lock();
         timing.stage(Some(WriteStage::PersistValidation));
-        let pending = pending_with_root(&state, scope, root)?;
+        let pending = pending_scope(&state, scope)?;
         drop(state);
         if pending.is_none() {
             timing.record(|profile| {
@@ -3399,11 +3310,10 @@ impl PartitionLog {
             self.pause_live_at(LivePausePoint::AppendedPersistenceLocked);
         }
         timing.stage(Some(WriteStage::PersistStateLock));
-        let mut live_frontier = None;
         let (start, end, namespace_synced_file, captured, wal_root) = {
             let mut state = self.state.lock();
             timing.stage(Some(WriteStage::PersistValidation));
-            let Some(requested_end) = pending_with_root(&state, scope, root)? else {
+            let Some(requested_end) = pending_scope(&state, scope)? else {
                 timing.record(|profile| {
                     profile.persist_noops = profile.persist_noops.saturating_add(1);
                 });
@@ -3437,24 +3347,6 @@ impl PartitionLog {
                     cumulative_appended_groups: state.stats.appended_groups,
                 });
             });
-            // The live root only sets the strict recovery prefix; recovery scans
-            // every valid frame beyond it. A barrier always installs it. The
-            // syncer defers it within a fragment, and only with windowed
-            // (WAL-replay) history: on-disk history requires the root at or past
-            // the history root that this barrier may advance.
-            if state.live
-                && (root == RootPolicy::Barrier
-                    || state.appended_end / self.config().fragment_bytes
-                        > state.live_root_end / self.config().fragment_bytes)
-            {
-                let tail = state
-                    .live_tail
-                    .ok_or(StorageError::Invalid("missing live frontier tail"))?;
-                let mut frontier = LiveFrontier::new(self.config());
-                frontier.end = state.appended_end;
-                frontier.tail = Some(tail);
-                live_frontier = Some(frontier);
-            }
             (
                 state.durable_end,
                 state.appended_end,
@@ -3482,10 +3374,8 @@ impl PartitionLog {
         let namespace_sync = previous_namespace.is_none_or(|file| last_file > file);
         let mut witness_persisted = 0u64;
         let mut wal_file_syncs = 0u64;
-        let mut frontier_io = LiveFrontierIo::default();
         let result = (|| -> io::Result<()> {
-            // A root catch-up after a deferred root has no new data to sync.
-            for file_id in (first_file..=last_file).filter(|_| start < end) {
+            for file_id in first_file..=last_file {
                 let offset = file_id
                     .checked_mul(self.config().wal_file_bytes)
                     .ok_or_else(|| io::Error::other("WAL file offset overflow"))?;
@@ -3539,9 +3429,6 @@ impl PartitionLog {
                 &mut timing,
                 &mut witness_persisted,
             )?;
-            if let Some(frontier) = &live_frontier {
-                self.persist_live_frontier(frontier, &mut timing, &mut frontier_io)?;
-            }
             Ok(())
         })();
 
@@ -3551,20 +3438,6 @@ impl PartitionLog {
         state.stats.inventory_witnesses += witness_persisted;
         if result.is_ok() {
             state.stats.wal_file_syncs += wal_file_syncs;
-        }
-        {
-            state.stats.live_frontier_file_syncs += frontier_io.file_syncs;
-            state.stats.live_frontier_namespace_syncs += frontier_io.namespace_syncs;
-            state.stats.live_frontier_installs += frontier_io.installs;
-            state.stats.live_frontier_bytes += frontier_io.bytes;
-            if result.is_ok() {
-                if live_frontier.is_some() {
-                    // Persistence serializes installs; captures only grow.
-                    state.live_root_end = end;
-                } else if state.live {
-                    state.stats.live_frontier_deferred += 1;
-                }
-            }
         }
         result.map_err(|error| {
             state.poison = Some(WriterPoison::Fatal);
@@ -3578,12 +3451,7 @@ impl PartitionLog {
         state.stats.persistence_barriers += 1;
         state.stats.namespace_syncs += u64::from(namespace_sync);
         state.durable_end = end;
-        // A live sync that deferred the strict root publishes no progress: recovery
-        // enforces no frame beyond the root, so a report must not cover one.
-        let reportable = live_frontier.is_some() || !state.live;
-        if reportable {
-            state.progress.synced(captured, end);
-        }
+        state.progress.synced(captured, end);
         self.durable_frontier.store(end, Ordering::Release);
         if namespace_sync {
             state.namespace_synced_file =
@@ -4616,11 +4484,11 @@ impl PartitionLog {
                 highest_wal_end(&self.path, self.config())?.div_ceil(self.config().wal_file_bytes);
             file_inventory::remove_covered(&self.path, file_count.max(1))?;
             let end = SealedEnd {
-                format: 5,
+                format: SEAL_FORMAT,
                 epoch: authority.epoch,
                 generation: self.config().inventory.segment_generation,
-                frame_count: self.references.len(),
                 physical_end: physical_end(&state),
+                recovery_hole: self.recovery_hole,
             };
             if let Some(root) = state.wal_root.as_mut().map(Arc::make_mut) {
                 root.generation = root
@@ -4792,49 +4660,6 @@ pub(crate) fn baseline_write_path() -> bool {
     false
 }
 
-/// The live-root policy of one background syncer round: the barrier policy for
-/// the final drain and for the round that took a queued nudge barrier demand,
-/// the bounded policy otherwise.
-fn syncer_root_policy(barrier: bool) -> RootPolicy {
-    if barrier || baseline_write_path() {
-        RootPolicy::Barrier
-    } else {
-        RootPolicy::Bounded
-    }
-}
-
-/// Live-frontier root policy of one persistence barrier.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RootPolicy {
-    /// Install the root covering the captured prefix, also when only the root
-    /// lags. Every caller except the background syncer.
-    Barrier,
-    /// Background syncer: install the root only on a fragment crossing or with
-    /// on-disk history; otherwise sync the WAL and defer the root.
-    Bounded,
-}
-
-fn live_root_lags(state: &State) -> bool {
-    state.live && state.live_root_end < state.durable_end
-}
-
-/// Pending WAL data, or for a barrier a lagging live root covered at the
-/// current appended end (the data below it is already durable).
-fn pending_with_root(
-    state: &State,
-    scope: PersistScope<'_>,
-    root: RootPolicy,
-) -> Result<Option<u64>, StorageError> {
-    let pending = pending_scope(state, scope)?;
-    if pending.is_none() && root == RootPolicy::Barrier && live_root_lags(state) {
-        if persistence_poisoned(state, scope) {
-            return Err(StorageError::Poisoned);
-        }
-        return Ok(Some(state.durable_end));
-    }
-    Ok(pending)
-}
-
 /// What one persistence call must make durable.
 #[derive(Clone, Copy)]
 enum PersistScope<'a> {
@@ -4884,85 +4709,6 @@ pub(crate) fn encode_metadata(value: &impl Serialize) -> Result<Vec<u8>, Storage
         return Err(StorageError::Invalid("metadata exceeds limit"));
     }
     Ok(CrcFrame::new(&bytes).as_ref().to_vec())
-}
-
-/// Live-frontier root I/O done by one persistence barrier.
-#[derive(Default)]
-struct LiveFrontierIo {
-    file_syncs: u64,
-    namespace_syncs: u64,
-    installs: u64,
-    bytes: u64,
-}
-
-/// Commit the CRC-protected live durability frontier after the WAL file and
-/// its namespace witnesses, before returning any durable receipt.
-impl PartitionLog {
-    fn persist_live_frontier(
-        &self,
-        frontier: &LiveFrontier,
-        timing: &mut WriteTiming<'_>,
-        counts: &mut LiveFrontierIo,
-    ) -> io::Result<()> {
-        let frontier_sync_span = super::owner_events::OwnerEventSpan::new(
-            super::owner_events::OwnerEventKind::FrontierSyncStart,
-            super::owner_events::OwnerEventKind::FrontierSyncEnd,
-            self.config().partition,
-            frontier.end,
-            0,
-        );
-        let path = &self.path;
-        let bytes = encode_metadata(frontier).map_err(io::Error::other)?;
-        let temporary = path.join(format!(".{LIVE_FRONTIER}.pending"));
-        timing.stage(Some(WriteStage::LiveFrontierFile));
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary)?;
-        file.write_all(&bytes)?;
-        counts.bytes += bytes.len() as u64;
-        timing.record(|profile| {
-            profile.live_frontier_file_calls = profile.live_frontier_file_calls.saturating_add(1)
-        });
-        #[cfg(test)]
-        if self.fail_live_frontier.load(Ordering::Acquire) == 1 {
-            return Err(io::Error::other("injected live frontier file sync failure"));
-        }
-        file.sync_all()?;
-        counts.file_syncs += 1;
-        timing.record(|profile| {
-            profile.live_frontier_file_successes =
-                profile.live_frontier_file_successes.saturating_add(1)
-        });
-        timing.stage(None);
-        #[cfg(test)]
-        if self.fail_live_frontier.load(Ordering::Acquire) == 2 {
-            return Err(io::Error::other("injected live frontier rename failure"));
-        }
-        fs::rename(temporary, path.join(LIVE_FRONTIER))?;
-        timing.stage(Some(WriteStage::LiveFrontierNamespace));
-        timing.record(|profile| {
-            profile.live_frontier_namespace_calls =
-                profile.live_frontier_namespace_calls.saturating_add(1)
-        });
-        #[cfg(test)]
-        if self.fail_live_frontier.load(Ordering::Acquire) == 3 {
-            return Err(io::Error::other(
-                "injected live frontier directory sync failure",
-            ));
-        }
-        File::open(path)?.sync_all()?;
-        counts.namespace_syncs += 1;
-        counts.installs += 1;
-        timing.record(|profile| {
-            profile.live_frontier_namespace_successes =
-                profile.live_frontier_namespace_successes.saturating_add(1)
-        });
-        timing.stage(None);
-        frontier_sync_span.end_at(frontier.end);
-        Ok(())
-    }
 }
 
 pub(crate) fn read_metadata<T: serde::de::DeserializeOwned>(

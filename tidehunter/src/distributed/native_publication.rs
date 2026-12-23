@@ -31,10 +31,15 @@ use std::fmt;
 ///
 /// The batch is one this process validated and encoded; untrusted bytes must
 /// pass `CompleteBatch::decode` first.
+///
+/// `source` is the writer's own mutation list the batch was encoded from, in
+/// member order, or empty. The index keeps a key of `source` as it is, as
+/// native keeps its caller's.
 pub(crate) fn publish(
     batch: &CompleteBatch,
     durable: DurableBatch,
     table: &HybridTable,
+    source: &[Mutation],
 ) -> Result<(), NativePublicationError<LocalDbError>> {
     let receipt = durable.appended();
     // The receipt must name this batch and this version: anything else is a
@@ -76,7 +81,7 @@ pub(crate) fn publish(
         table.locations(),
     )?;
     table
-        .insert_published(&members, u64::from(receipt.address().len))
+        .insert_published_from(&members, source, u64::from(receipt.address().len))
         .map_err(NativePublicationError::Install)
 }
 

@@ -40,7 +40,7 @@ COORDINATOR_INTERVAL_COUNTERS = {
     "write_durable_receipt_publication_blocked_batches", "write_append_requests",
     "write_concurrent_admitted",
     "write_out_of_prefix_published_batches"} | AUTHORITY_INTERVAL_COUNTERS
-Q0_OVERHEAD_FIELDS = ("live_frontier_installs", "durable_cut_nudges")
+Q0_OVERHEAD_FIELDS = ("durable_cut_nudges",)
 
 # Live NVMe-oF measurement deltas (kv-research `runner.rs` LIVE_NVMEOF_DELTA_FIELDS). The
 # expected set must be present; the allowed set must equal the Rust delta list exactly, which
@@ -1757,9 +1757,7 @@ OWNER_WRITE_STAGES = ("control_queue", "session_admission_wait", "appender_queue
 LIVE_PERSIST_STAGES = {"persist_total": "persist_calls", "persist_wal_file": "file_persist_calls",
                        "persist_namespace": "namespace_persist_calls",
                        "persist_inventory_file": "inventory_file_persist_calls",
-                       "persist_inventory_namespace": "inventory_namespace_persist_calls",
-                       "live_frontier_file": "live_frontier_file_calls",
-                       "live_frontier_namespace": "live_frontier_namespace_calls"}
+                       "persist_inventory_namespace": "inventory_namespace_persist_calls"}
 
 
 def summarize_correlated_timings(kind, artifact, backend):

@@ -125,8 +125,6 @@ fragment is finished, as single-node, and when a region store or a flush asks
 (`flush_durable`) waits until every version allocated before it is published
 and synced on its owner. Details: [write durability](DURABILITY_TIERS.md).
 
-> Open: owner frontier file and recovery start (PR 2).
-
 ## 4. Read path
 
 The coordinator resolves a key to a position: batch version, operation index,
@@ -167,9 +165,12 @@ Admission and ring sizing: [read tuning](../distributed-read-tuning.md).
 
 ## 5. Recovery
 
-The coordinator loads the control region (version 7, `hybrid/region.rs`). It
-names, for each owner stream, where replay starts. The coordinator reads the
-streams, merges them by version and applies whole batches above the region cut
+The coordinator loads the control region (version 8, `hybrid/region.rs`). It
+names, for each owner stream, where replay starts and the end the owner had
+reported synced. The fence sends both to the owner, which scans an unsealed
+stream from the fragment of the replay start and seals it; a sealed stream is
+not read (`storage/wal_replay.rs`). The coordinator reads the streams, merges
+them by version and applies whole batches above the region cut
 (`hybrid/replay.rs`). Recovery keeps the exact prefix of the version order up
 to the first missing batch and drops every batch above it, also confirmed
 ones (`remote_db/durable_cut.rs`). The dropped ends are recorded in
@@ -183,7 +184,7 @@ sync poisons the stream (`storage/file_seal.rs`).
 
 ## 6. Control plane
 
-- Wire protocol **48** (`tcp.rs` `PROTOCOL`). A peer with another protocol or
+- Wire protocol **50** (`tcp.rs` `PROTOCOL`). A peer with another protocol or
   transport mode is refused; rebuild all processes together. Request and
   response tags are frozen (`tcp/wire_tag_tests.rs`).
 - Every control request has one deadline: the data timeout, or at least 34.5 s
@@ -233,7 +234,8 @@ exported again meanwhile is revoked first (`nvmeof/live_target.rs`).
 - Provision and drop of a database run over authenticated control with a
   durable drop intent (`remote_db/authority_lifecycle.rs`).
 - Old formats are refused by name: the authority manifest is format 10, the
-  control region version 7. Unknown config keys fail at parse.
+  control region version 8, a stream SEAL format 6. Unknown config keys fail at
+  parse.
 
 ### Stream bound
 

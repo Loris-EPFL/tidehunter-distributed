@@ -685,3 +685,28 @@ fn fatal_poison_refuses_position_persist_and_keeps_root_bytes() {
         generation
     );
 }
+
+/// A root of an earlier format covers persistence groups that the frame
+/// reader would drop as a torn tail, so the open refuses it and leaves it.
+#[test]
+fn a_root_of_an_earlier_format_is_refused_without_rewrite() {
+    let temp = tempdir::TempDir::new("wal-root-format").unwrap();
+    let config = live_config();
+    let path = temp.path().join("stream");
+    drop(PartitionLog::create_live(&path, config.clone(), &shape(), metrics()).unwrap());
+    let root = path.join(ROOT);
+    let mut old = fs::read(&root).unwrap();
+    old[..4].copy_from_slice(&2u32.to_le_bytes());
+    let body = old.len() - 4;
+    let crc = crc32fast::hash(&old[..body]);
+    old[body..].copy_from_slice(&crc.to_le_bytes());
+    fs::write(&root, &old).unwrap();
+    let error = PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(()))
+        .err()
+        .expect("an older root must not open");
+    assert!(
+        error.to_string().contains("log frames (format 3)"),
+        "the refusal names the format: {error}"
+    );
+    assert_eq!(fs::read(&root).unwrap(), old, "the refused root changed");
+}

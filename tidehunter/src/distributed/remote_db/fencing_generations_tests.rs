@@ -751,6 +751,7 @@ fn front(partition: u32, generation: u64, replay_from: u64) -> StreamFront {
         partition,
         generation,
         replay_from,
+        synced_end: 0,
     }
 }
 

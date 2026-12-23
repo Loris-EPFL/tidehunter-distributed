@@ -4,7 +4,9 @@
 //! while the service rejects stale epochs. It does not elect a coordinator.
 
 use super::*;
-use crate::distributed::storage::{PartitionLog, encode_metadata, install_metadata, read_metadata};
+use crate::distributed::storage::{
+    PartitionLog, SEAL, ScanStart, encode_metadata, install_metadata, read_metadata,
+};
 use crate::lock::DbLock;
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
@@ -675,13 +677,8 @@ impl NodeInventory {
                 EpochState::Active | EpochState::Sealed => {
                     let path = epoch_path(&config.root, epoch.epoch);
                     directory(&path)?;
-                    let expected = partition_at(&config.partition, epoch.epoch);
                     let active = epoch.state == EpochState::Active;
-                    crate::distributed::storage::update_registration_shape(
-                        &path, &expected, &shape,
-                    )
-                    .map_err(TcpError::component)?;
-                    let log = if PartitionLog::is_live_path(&path).map_err(TcpError::component)? {
+                    if PartitionLog::is_live_path(&path).map_err(TcpError::component)? {
                         let target = live_target.as_mut().ok_or_else(|| {
                             TcpError::new(
                                 "live WAL recovery requires its configured target manager",
@@ -694,32 +691,30 @@ impl NodeInventory {
                         target
                             .verify_live_epoch(&path, active)
                             .map_err(TcpError::component)?;
-                        PartitionLog::recover_live_sealed(&path, &expected, metrics.clone(), || {
-                            Ok(())
-                        })
-                    } else {
-                        PartitionLog::recover_sealed(&path, &expected, metrics.clone())
-                    };
-                    let log = log.map_err(TcpError::component)?;
-                    if crate::distributed::shape_compat::same_compatible(
-                        log.key_shape().as_ref(),
-                        &shape,
-                    )
-                    .is_err()
-                    {
-                        return Err(TcpError::new("node stream schema differs"));
                     }
-                    logs.insert(
+                    // An unsealed stream is scanned at the next fence, from the
+                    // start its coordinator names. Until then it has no log and
+                    // every request for it fails.
+                    if active && !path.join(SEAL).try_exists().map_err(TcpError::component)? {
+                        continue;
+                    }
+                    let log = recover_epoch(
+                        &config.root,
+                        &config.partition,
                         epoch.epoch,
-                        Arc::new(log.retain_local_authority(lock.clone())),
-                    );
+                        &shape,
+                        metrics.clone(),
+                        ScanStart::default(),
+                        lock.clone(),
+                    )?;
+                    logs.insert(epoch.epoch, log);
                     epoch.state = EpochState::Sealed;
                 }
                 EpochState::Abandoned => {}
             }
         }
-        // Restart always seals the old authority, even if it previously shut
-        // down cleanly. It never resumes an old logical counter/writer epoch.
+        // Restart never resumes an old logical counter/writer epoch: its
+        // streams are sealed, or stay unopened until a fence seals them.
         persist(&config.root, &manifest)?;
         // Finish any durable archive retirement cleanup left by a previous
         // owner. The live target reconcile above already removed every owned
@@ -877,11 +872,12 @@ impl NodeInventory {
             shape_yaml: self.config.shape_yaml.clone(),
             highest_fenced_generation: self.manifest.highest_fenced_generation,
             inventory_revision: self.revision,
+            // An epoch still awaiting its fence scan serves nothing.
             active_epoch: self
                 .manifest
                 .epochs
                 .last()
-                .filter(|e| e.state == EpochState::Active)
+                .filter(|e| e.state == EpochState::Active && self.logs.contains_key(&e.epoch))
                 .map(|e| e.epoch),
             healthy,
             max_frame_bytes: HARD_FRAME_LIMIT,
@@ -974,6 +970,7 @@ impl NodeInventory {
             &mut inventory,
             &mut LifecycleSlot::default(),
             epoch,
+            &[],
             false,
             |_| Ok(()),
         )
@@ -984,6 +981,7 @@ impl NodeInventory {
         inventory: &mut H,
         slot: &mut LifecycleSlot,
         epoch: u64,
+        starts: &[(u64, ScanStart)],
         drain_log: impl FnOnce(&Arc<PartitionLog>) -> Result<(), TcpError>,
     ) -> Result<NodeStatus, TcpError> {
         if !inventory.healthy()
@@ -998,14 +996,16 @@ impl NodeInventory {
                 "live recovery requires a strictly higher authority epoch",
             ));
         }
-        Self::fence(inventory, slot, epoch, true, drain_log)
+        Self::fence(inventory, slot, epoch, starts, true, drain_log)
     }
     /// Fence to `epoch`. The caller holds the lifecycle gate (`slot` is its
     /// content) or owns the inventory exclusively. Every sync runs with the
     /// inventory released; the gate keeps the manifest and log set single
     /// writer, and `healthy` stays false until the new epoch is installed.
     /// `drain_log` joins the control owner's workers of the old live log after
-    /// target revocation and before the log is scanned.
+    /// target revocation and before the log is scanned. `starts` names, per
+    /// generation, where the scan of an unsealed stream may start and what it
+    /// must reach; a generation without one is read whole.
     #[allow(
         clippy::expect_used,
         reason = "an open manifest always retains its newest epoch entry"
@@ -1014,6 +1014,7 @@ impl NodeInventory {
         inventory: &mut H,
         slot: &mut LifecycleSlot,
         epoch: u64,
+        starts: &[(u64, ScanStart)],
         recovering: bool,
         drain_log: impl FnOnce(&Arc<PartitionLog>) -> Result<(), TcpError>,
     ) -> Result<NodeStatus, TcpError> {
@@ -1028,6 +1029,7 @@ impl NodeInventory {
         // rejects every other stale or repeated generation.
         let highest = inventory.manifest.highest_fenced_generation;
         if epoch == highest
+            && inventory.logs.contains_key(&epoch)
             && inventory
                 .manifest
                 .epochs
@@ -1075,50 +1077,54 @@ impl NodeInventory {
             .filter(|e| e.state == EpochState::Active)
             .copied()
         {
-            if live {
-                // Revocation and pin release above fence external writers/readers.
-                // Join the control owner's syncer too: both its slot and callback
-                // retain this log and its partition lock until the worker exits.
-                let draining = inventory
-                    .logs
-                    .get(&old.epoch)
-                    .cloned()
-                    .ok_or_else(|| TcpError::new("active live stream missing"))?;
-                inventory.released(|| drain_log(&draining))?;
-                drop(draining);
-                let previous = inventory
-                    .logs
-                    .remove(&old.epoch)
-                    .ok_or_else(|| TcpError::new("active live stream missing"))?;
-                if Arc::strong_count(&previous) != 1 {
-                    inventory.logs.insert(old.epoch, previous);
-                    return Err(TcpError::new(
-                        "old live stream still has outstanding handles; reopen required",
-                    ));
+            // An owner that restarted holds no log: its stream is scanned here.
+            let serving = inventory.logs.get(&old.epoch).cloned();
+            if !live && serving.is_some() {
+                drop(serving);
+                Self::seal_epoch(inventory, slot, old.epoch, |_| Ok(()))?;
+            } else {
+                if let Some(draining) = serving {
+                    // Revocation and pin release above fence external writers/readers.
+                    // Join the control owner's syncer too: both its slot and callback
+                    // retain this log and its partition lock until the worker exits.
+                    inventory.released(|| drain_log(&draining))?;
+                    drop(draining);
+                    let previous = inventory
+                        .logs
+                        .remove(&old.epoch)
+                        .ok_or_else(|| TcpError::new("active live stream missing"))?;
+                    if Arc::strong_count(&previous) != 1 {
+                        inventory.logs.insert(old.epoch, previous);
+                        return Err(TcpError::new(
+                            "old live stream still has outstanding handles; reopen required",
+                        ));
+                    }
+                    let preparation = previous.live_file_preparation_stats();
+                    inventory.retired_prewrite_bytes = inventory
+                        .retired_prewrite_bytes
+                        .saturating_add(preparation.live_file_prewrite_bytes);
+                    inventory.retired_prewrite_ns = inventory
+                        .retired_prewrite_ns
+                        .saturating_add(preparation.live_file_prewrite_ns);
+                    inventory.retired_prewrite_files = inventory
+                        .retired_prewrite_files
+                        .saturating_add(preparation.live_file_prewrite_files);
                 }
-                let preparation = previous.live_file_preparation_stats();
-                inventory.retired_prewrite_bytes = inventory
-                    .retired_prewrite_bytes
-                    .saturating_add(preparation.live_file_prewrite_bytes);
-                inventory.retired_prewrite_ns = inventory
-                    .retired_prewrite_ns
-                    .saturating_add(preparation.live_file_prewrite_ns);
-                inventory.retired_prewrite_files = inventory
-                    .retired_prewrite_files
-                    .saturating_add(preparation.live_file_prewrite_files);
-                drop(previous);
-                let path = epoch_path(&inventory.config.root, old.epoch);
-                let expected = partition_at(&inventory.config.partition, old.epoch);
+                let start = starts
+                    .iter()
+                    .find(|(generation, _)| *generation == old.epoch)
+                    .map_or_else(ScanStart::default, |(_, start)| *start);
+                let root = inventory.config.root.clone();
+                let template = inventory.config.partition.clone();
+                let shape = inventory.shape.clone();
                 let metrics = inventory.metrics.clone();
                 let authority = inventory.lock.clone();
                 // All target capabilities were synchronously drained above.
                 // The core opens its own partition DbLock; no lock is bypassed.
                 let log = inventory.released(|| {
-                    let log =
-                        PartitionLog::recover_live_sealed(&path, &expected, metrics, || Ok(()))
-                            .map_err(TcpError::component)?;
-                    let log = Arc::new(log.retain_local_authority(authority));
-                    Ok::<_, TcpError>(log)
+                    recover_epoch(
+                        &root, &template, old.epoch, &shape, metrics, start, authority,
+                    )
                 })?;
                 inventory.logs.insert(old.epoch, log);
                 inventory
@@ -1129,8 +1135,6 @@ impl NodeInventory {
                     .state = EpochState::Sealed;
                 Self::persist_manifest(inventory)?;
                 inventory.set_healthy(true);
-            } else {
-                Self::seal_epoch(inventory, slot, old.epoch, |_| Ok(()))?;
             }
         }
         inventory.set_healthy(false);
@@ -1285,10 +1289,11 @@ impl NodeInventory {
         {
             return Err(TcpError::new(super::STALE_AUTHORITY));
         }
-        self.logs
-            .get(&epoch)
-            .cloned()
-            .ok_or_else(|| TcpError::new("active stream missing"))
+        self.logs.get(&epoch).cloned().ok_or_else(|| {
+            TcpError::new(format!(
+                "epoch {epoch} awaits its fence scan; reopen required"
+            ))
+        })
     }
     pub(super) fn live_segment_writable(
         &self,
@@ -1842,6 +1847,30 @@ impl NodeInventory {
             .and_then(|e| self.logs.get(&e.epoch))
             .map_or_else(PartitionStats::default, |log| log.stats()))
     }
+}
+/// The sealed log of `epoch`: its SEAL is loaded, or the unsealed stream is
+/// scanned from `start` and sealed. A live stream's writable targets are
+/// revoked and drained before this call.
+fn recover_epoch(
+    root: &Path,
+    template: &PartitionConfig,
+    epoch: u64,
+    shape: &KeyShape,
+    metrics: Arc<Metrics>,
+    start: ScanStart,
+    authority: Arc<DbLock>,
+) -> Result<Arc<PartitionLog>, TcpError> {
+    let path = epoch_path(root, epoch);
+    let expected = partition_at(template, epoch);
+    crate::distributed::storage::update_registration_shape(&path, &expected, shape)
+        .map_err(TcpError::component)?;
+    let live = PartitionLog::is_live_path(&path).map_err(TcpError::component)?;
+    let log = PartitionLog::recover_from(&path, &expected, metrics, live, start)
+        .map_err(TcpError::component)?;
+    if crate::distributed::shape_compat::same_compatible(log.key_shape().as_ref(), shape).is_err() {
+        return Err(TcpError::new("node stream schema differs"));
+    }
+    Ok(Arc::new(log.retain_local_authority(authority)))
 }
 fn partition_at(template: &PartitionConfig, epoch: u64) -> PartitionConfig {
     let mut config = template.clone();

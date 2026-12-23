@@ -364,71 +364,57 @@ fn owner_events_close_proof_and_lease_spans_on_failure() {
 
 #[test]
 fn prepared_prelease_bypasses_receipt_sync_and_preserves_its_capture() {
-    for fail in [false, true] {
-        let (_temp, config, log, current) = prepared_boundary();
-        let end = log.appended_frontier();
-        let namespace = log.state.lock().namespace_synced_file;
-        let stats = log.stats();
-        let (entered, resume) = log.pause_next_persist();
-        let owner = log.clone();
-        let sync = std::thread::spawn(move || {
-            let mut profile = StorageWriteProfile::default();
-            let result = owner.persist_appended_profiled(&mut profile);
-            (result, profile)
-        });
-        entered.recv_timeout(PROGRESS_CAP).unwrap();
-        assert!(log.persistence.is_locked());
-        let owner = log.clone();
-        let auth = authority(&config);
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let grant = std::thread::spawn(move || {
-            tx.send(owner.prelease_live_extent(auth, current.token))
-                .unwrap();
-        });
-        let granted = rx.recv_timeout(PROGRESS_CAP);
-        let before_resume = (log.synced_frontier(), log.appended_frontier(), log.stats());
-        if fail {
-            log.fail_live_frontier.store(1, Ordering::Release);
-        }
-        resume.send(()).unwrap();
-        grant.join().unwrap();
-        let (result, profile) = sync.join().unwrap();
-        let (next, lease_profile) = granted.unwrap().unwrap();
-        assert_eq!(next.segment.file_index, 1);
-        assert_eq!(
-            (next.start, next.end),
-            (
-                config.wal_file_bytes,
-                config.wal_file_bytes + config.fragment_bytes
-            )
-        );
-        assert_ne!(next.token, current.token);
-        assert_eq!(lease_profile.namespace_sync_ns, 0);
-        assert_eq!(
-            log.state
-                .lock()
-                .live_test_diagnostics
-                .lease
-                .persistence_wait_ns,
-            0
-        );
-        assert_eq!(before_resume, (0, end, stats));
-        assert_eq!(log.state.lock().namespace_synced_file, namespace);
-        let capture = profile.persistence_capture.unwrap();
-        assert_eq!(capture.durable_end, 0);
-        assert_eq!(capture.captured_appended_end, end);
-        if fail {
-            assert!(result.is_err());
-            assert_eq!(log.synced_frontier(), 0);
-            assert!(matches!(
-                log.prelease_live_extent(auth, current.token),
-                Err(StorageError::Poisoned)
-            ));
-        } else {
-            assert_eq!(result.unwrap(), end);
-            assert_eq!(log.synced_frontier(), end);
-        }
-    }
+    let (_temp, config, log, current) = prepared_boundary();
+    let end = log.appended_frontier();
+    let namespace = log.state.lock().namespace_synced_file;
+    let stats = log.stats();
+    let (entered, resume) = log.pause_next_persist();
+    let owner = log.clone();
+    let sync = std::thread::spawn(move || {
+        let mut profile = StorageWriteProfile::default();
+        let result = owner.persist_appended_profiled(&mut profile);
+        (result, profile)
+    });
+    entered.recv_timeout(PROGRESS_CAP).unwrap();
+    assert!(log.persistence.is_locked());
+    let owner = log.clone();
+    let auth = authority(&config);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let grant = std::thread::spawn(move || {
+        tx.send(owner.prelease_live_extent(auth, current.token))
+            .unwrap();
+    });
+    let granted = rx.recv_timeout(PROGRESS_CAP);
+    let before_resume = (log.synced_frontier(), log.appended_frontier(), log.stats());
+    resume.send(()).unwrap();
+    grant.join().unwrap();
+    let (result, profile) = sync.join().unwrap();
+    let (next, lease_profile) = granted.unwrap().unwrap();
+    assert_eq!(next.segment.file_index, 1);
+    assert_eq!(
+        (next.start, next.end),
+        (
+            config.wal_file_bytes,
+            config.wal_file_bytes + config.fragment_bytes
+        )
+    );
+    assert_ne!(next.token, current.token);
+    assert_eq!(lease_profile.namespace_sync_ns, 0);
+    assert_eq!(
+        log.state
+            .lock()
+            .live_test_diagnostics
+            .lease
+            .persistence_wait_ns,
+        0
+    );
+    assert_eq!(before_resume, (0, end, stats));
+    assert_eq!(log.state.lock().namespace_synced_file, namespace);
+    let capture = profile.persistence_capture.unwrap();
+    assert_eq!(capture.durable_end, 0);
+    assert_eq!(capture.captured_appended_end, end);
+    assert_eq!(result.unwrap(), end);
+    assert_eq!(log.synced_frontier(), end);
 }
 
 #[test]

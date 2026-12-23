@@ -196,6 +196,7 @@ impl WriteCore {
         let result = self.publisher.wait_owning_caller(
             self,
             version,
+            &inputs[0],
             deadline,
             self.config.ack_spin(),
             self.publication_counters.as_deref(),
@@ -278,6 +279,8 @@ impl WriteCore {
         let version = self.publisher.wait_owning_caller(
             self,
             version,
+            // A relocated batch indexes nothing.
+            &[],
             Instant::now() + self.outcome_timeout,
             self.config.ack_spin(),
             self.publication_counters.as_deref(),

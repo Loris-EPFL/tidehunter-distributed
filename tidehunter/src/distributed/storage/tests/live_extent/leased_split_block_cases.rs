@@ -225,13 +225,16 @@ fn seal_with_open_and_preleased_extents_adopts_across_the_skip_marker() {
     assert_eq!(log.receipt_count(), 2);
     assert_eq!(log.synced_frontier(), next.start + frame.len() as u64);
     assert!(log.state.lock().next_live_extent.is_none());
+    let receipts = log.receipt_page(0, 16).unwrap();
     drop(log);
     let recovered =
         PartitionLog::recover_live_sealed(&temp.path().join("stream"), &config, metrics(), || {
             Ok(())
         })
         .unwrap();
-    assert_eq!(recovered.receipt_count(), 2);
+    for receipt in receipts {
+        assert_eq!(recovered.read_batch(receipt).unwrap().id(), receipt.id());
+    }
 }
 
 /// A seal retires the syncer before it drains frames that were written but
@@ -256,14 +259,13 @@ fn seal_after_a_retired_syncer_adopts_a_written_unadopted_frame() {
         end,
         "the seal persist covers the frame it adopted"
     );
+    let receipt = log.receipt_page(0, 1).unwrap().remove(0);
     drop(log);
     let recovered =
         PartitionLog::recover_live_sealed(&temp.path().join("stream"), &config, metrics(), || {
             Ok(())
         })
         .unwrap();
-    assert_eq!(recovered.receipt_count(), 1);
-    let receipt = recovered.receipt_page(0, 1).unwrap().remove(0);
     assert_eq!(
         recovered.read_batch(receipt).unwrap().mutations(),
         batch(&config, 0).mutations(),

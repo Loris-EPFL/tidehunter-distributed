@@ -840,7 +840,19 @@ fn a_crash_at_every_snapshot_boundary_never_leaves_an_older_row_above_its_end() 
         let fixture = fixture_eager();
         let db = open(&fixture);
         let first = epoch(&db);
-        fill(&db);
+        let ks = fill(&db);
+        // Generation 1 ends above its last stored row, so that a store of
+        // generation 2 has something to advance: a store, more writes, then a
+        // close without the shutdown store.
+        let core = db.remote_for_test().write_core();
+        core.flush_index().expect("store generation 1's row");
+        for sequence in 0..EXTRA {
+            let mut batch = db.write_batch();
+            batch.write(ks, key(sequence), vec![(sequence % 251) as u8; VALUE]);
+            batch.commit().expect("write above the row");
+        }
+        core.flush_durable().expect("certify");
+        core.test_hooks.lock().skip_shutdown_checkpoint = true;
         db.wait_for_background_threads_to_finish().unwrap();
 
         let db = open(&fixture);
@@ -1488,9 +1500,9 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     file.sync_all().unwrap();
     drop(file);
     fixture.restart_owners().unwrap();
-    // Checked before the coordinator opens: an owner scan that resumed behind
-    // the invalid frame would also break the coordinator's replay, and the
-    // adopted end is the observable that names the cause.
+    // The coordinator's fence scans and seals the crashed stream; the adopted
+    // end names the cause when a scan resumes behind the invalid frame.
+    let db = open(&fixture);
     {
         let sealed = fixture.nodes[0].sealed_log_for_test(generation);
         eprintln!(
@@ -1503,7 +1515,6 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
             "the owner scan stops at the invalid frame: the adopted end is the synced end"
         );
     }
-    let db = open(&fixture);
     assert_eq!(db.get(ks, &key(0)).unwrap().unwrap().as_ref(), &[11; 128]);
     // `index` is the position of the corrupted frame among keys 1..=3. Frames
     // below it were covered by the second barrier and must read back byte-exact;

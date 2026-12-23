@@ -64,28 +64,9 @@ fn leased_declared_invalid_frames_poison_only_the_unvalidated_suffix() {
 }
 
 /// Adoption and the recovery scan apply one version check to one window: a
-/// repeated version cuts the same prefix live and after a crash, and SEAL
-/// counts the batches a graceful seal counts.
+/// repeated version cuts the same prefix live and after a crash.
 #[test]
 fn leased_repeated_version_cuts_the_same_prefix_live_and_after_reopen() {
-    let seal_count = |temp: &tempdir::TempDir| {
-        read_metadata::<SealedEnd>(&temp.path().join("stream").join(SEAL))
-            .unwrap()
-            .frame_count
-    };
-    let (temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let mut end = 0;
-    for n in 0..3 {
-        let (_, frame) = encoded(&config, vec![batch(&config, n)], end);
-        write(&extent, end, &frame);
-        end += frame.len() as u64;
-    }
-    log.adopt_live_extent(authority(&config), extent.token, end, false)
-        .unwrap();
-    log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
-    assert_eq!(seal_count(&temp), 3);
-
     let (temp, config, log) = fixture();
     let extent = log.lease_live_extent(authority(&config)).unwrap().0;
     // Version 0 again, with other members.
@@ -118,7 +99,6 @@ fn leased_repeated_version_cuts_the_same_prefix_live_and_after_reopen() {
         .unwrap();
     assert_eq!(recovered.receipt_count(), 3);
     assert_eq!(recovered.lookup_version(version).unwrap(), first);
-    assert_eq!(seal_count(&temp), 3);
 }
 
 /// A replay page of a crashed stream leases exactly the stored member frames,
@@ -205,8 +185,8 @@ fn leased_frame_behind_the_seal_is_not_recovered() {
             let recovered =
                 PartitionLog::recover_live_sealed(&path, &config, metrics(), || Ok(())).unwrap();
             assert_eq!(
-                recovered.receipt_count(),
-                1,
+                recovered.appended_frontier(),
+                first.len() as u64,
                 "synced_above={synced_above} open={open}"
             );
         }
@@ -402,16 +382,18 @@ fn leased_recovery_crosses_skip_and_retains_fatal_root_corruption() {
         let second = log.lease_live_extent(authority(&config)).unwrap().0;
         let (_, frame) = encoded(&config, vec![batch(&config, 2)], second.start);
         write(&second, second.start, &frame);
+        let mut start = ScanStart::default();
         if rooted_defect {
-            log.persist_appended().unwrap();
+            start.synced_end = log.persist_appended().unwrap();
             write(&first, 100, &[99]);
         }
         drop(log);
-        let result = PartitionLog::recover_live_sealed(
+        let result = PartitionLog::recover_from(
             &temp.path().join("stream"),
             &config,
             metrics(),
-            || Ok(()),
+            true,
+            start,
         );
         if rooted_defect {
             assert!(result.is_err());
@@ -507,13 +489,14 @@ fn leased_seal_adopts_and_persists_complete_frames_after_revocation() {
     log.seal_live_epoch(authority(&config), || Ok(())).unwrap();
     assert_eq!(log.receipt_count(), 1);
     assert_eq!(log.synced_frontier(), frame.len() as u64);
+    let receipt = log.receipt_page(0, 1).unwrap()[0];
     drop(log);
     let recovered =
         PartitionLog::recover_live_sealed(&temp.path().join("stream"), &config, metrics(), || {
             Ok(())
         })
         .unwrap();
-    assert_eq!(recovered.receipt_count(), 1);
+    assert_eq!(recovered.read_batch(receipt).unwrap().id(), receipt.id());
 }
 
 #[test]
@@ -741,10 +724,11 @@ fn leased_bytes_changed_after_the_round_read_never_publish_a_different_tail_crc(
             assert!(log.state.lock().poison.is_none());
             log.self_adopt_live_extent().unwrap();
             log.persist_appended().unwrap();
-            let tail = log.state.lock().live_tail.unwrap();
+            let receipts = log.receipt_page(0, 16).unwrap();
+            assert_eq!(receipts.len(), 1);
             assert_eq!(
-                tail.crc,
-                u32::from_be_bytes(frame[4..8].try_into().unwrap())
+                log.read_batch(receipts[0]).unwrap().encoded(),
+                batch(&config, 0).encoded()
             );
         }
         drop(log);
@@ -1003,6 +987,7 @@ fn leased_seal_and_flush_scan_past_a_concurrent_adopter() {
         assert_eq!(log.synced_frontier(), end);
         resume_reader.send(()).unwrap();
         read.join().unwrap().unwrap();
+        let receipts = log.receipt_page(0, 16).unwrap();
         drop(log);
         let recovered = PartitionLog::recover_live_sealed(
             &temp.path().join("stream"),
@@ -1011,7 +996,9 @@ fn leased_seal_and_flush_scan_past_a_concurrent_adopter() {
             || Ok(()),
         )
         .unwrap();
-        assert_eq!(recovered.receipt_count(), 2);
+        for receipt in receipts {
+            assert_eq!(recovered.read_batch(receipt).unwrap().id(), receipt.id());
+        }
     }
 }
 
