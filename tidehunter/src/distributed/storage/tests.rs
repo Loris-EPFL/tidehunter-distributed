@@ -108,7 +108,7 @@ fn append_live_batch(
 /// frame.
 #[test]
 fn live_adoption_rejects_member_corruption_behind_a_valid_outer_crc() {
-    use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
+    use crate::distributed::storage::live_append::LiveGroupDescriptor;
     let temp = tempdir::TempDir::new("live-adoption-corrupt-member").unwrap();
     let config = live_config();
     let path = temp.path().join("stream");

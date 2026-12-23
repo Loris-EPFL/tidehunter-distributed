@@ -60,7 +60,6 @@ pub struct CompleteGroup {
     batches: Vec<CompleteBatch>,
     /// Offset of each batch from the start of the frame.
     batch_offsets: Vec<u32>,
-    len: usize,
 }
 
 /// The batches of one frame or owner group, inline for a lone put.
@@ -220,20 +219,19 @@ impl LiveFrame {
     }
 }
 
-/// Check the batches of one frame against the schema and limits and return the
-/// frame length.
+/// Check the batches of one frame against the schema and limits.
 fn check_batches<B: Borrow<CompleteBatch>>(
     shape: &KeyShape,
     batches: &[B],
     batch_limits: BatchLimits,
     limits: GroupLimits,
-) -> Result<usize, GroupError> {
+) -> Result<(), GroupError> {
     batch_limits.validate()?;
-    let len = frame_len_of(batches, limits)?;
+    frame_len_of(batches, limits)?;
     for batch in batches {
         batch.borrow().validate_for(shape, batch_limits)?;
     }
-    Ok(len)
+    Ok(())
 }
 
 /// The frame length of `batches`, if they fit `limits` and are in log order.
@@ -271,11 +269,10 @@ impl CompleteGroup {
         batch_limits: BatchLimits,
         limits: GroupLimits,
     ) -> Result<Self, GroupError> {
-        let len = check_batches(shape, &batches, batch_limits, limits)?;
+        check_batches(shape, &batches, batch_limits, limits)?;
         Ok(Self {
             batch_offsets: offsets(&batches).collect(),
             batches,
-            len,
         })
     }
 
@@ -301,7 +298,6 @@ impl CompleteGroup {
         Ok(Self {
             batches,
             batch_offsets,
-            len,
         })
     }
 
@@ -339,23 +335,6 @@ impl CompleteGroup {
     /// Offset of each batch from the start of the frame.
     pub fn batch_offsets(&self) -> &[u32] {
         &self.batch_offsets
-    }
-
-    /// Bytes of the frame, header included.
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Write the frame of this group for `offset` of `stream` into `out`, which
-    /// is [`Self::len`] bytes.
-    pub(crate) fn encode_into(
-        &self,
-        stream: &Stream,
-        offset: u64,
-        out: &mut [u8],
-    ) -> Result<(), GroupError> {
-        frame::encode(stream, offset, &sources(&self.batches), out)?;
-        Ok(())
     }
 }
 

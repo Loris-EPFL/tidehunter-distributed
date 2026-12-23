@@ -3,6 +3,26 @@ use crate::distributed::codec::Mutation;
 use crate::distributed::types::BatchVersion;
 use crate::key_shape::KeyType;
 
+impl CompleteGroup {
+    /// Bytes of the frame, header included.
+    pub(crate) fn len(&self) -> usize {
+        // Construction bounded the sum.
+        FRAME_HEADER_LEN + Self::encoded_len_for_batches(&self.batches).expect("bounded frame")
+    }
+
+    /// Write the frame of this group for `offset` of `stream` into `out`, which
+    /// is [`Self::len`] bytes.
+    pub(crate) fn encode_into(
+        &self,
+        stream: &Stream,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<(), GroupError> {
+        frame::encode(stream, offset, &sources(&self.batches), out)?;
+        Ok(())
+    }
+}
+
 /// Log offset the test frames are written at.
 const OFFSET: u64 = 4096;
 

@@ -805,7 +805,7 @@ fn leased_coordinator_crash_recovers_acknowledged_prefix_and_drops_torn_tail() {
             fixture.config.partition.group_limits,
         )
         .unwrap();
-        crate::distributed::nvmeof::live_storage::LiveGroupDescriptor::from_group(
+        crate::distributed::storage::live_append::LiveGroupDescriptor::from_group(
             &group, &stream, offset,
         )
         .unwrap()
@@ -1216,7 +1216,7 @@ fn leased_frame_bytes_equal_the_descriptor_path() {
         fixture.config.partition.group_limits,
     )
     .unwrap();
-    let (_, expected) = crate::distributed::nvmeof::live_storage::LiveGroupDescriptor::from_group(
+    let (_, expected) = crate::distributed::storage::live_append::LiveGroupDescriptor::from_group(
         &group, &stream, offset,
     )
     .unwrap();

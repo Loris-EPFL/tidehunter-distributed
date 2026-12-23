@@ -2,7 +2,7 @@
 //! acknowledgements precede the sync, so an owner process crash must keep every
 //! acknowledged frame; a kernel crash may lose only a clean unsynced suffix.
 use super::*;
-use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
+use crate::distributed::storage::live_append::LiveGroupDescriptor;
 use crate::distributed::storage::live_append::{live_fixture_extent, write_live_fixture};
 use std::path::PathBuf;
 
