@@ -366,7 +366,7 @@ impl ConcurrentRemoteDatabase {
         if let Err(error) = self.relocation_pass(false, cancel) {
             if error.defers_relocation() {
                 self.value_reader().note_relocation_deferral();
-                eprintln!("relocation pass deferred by a filter read: {error}");
+                eprintln!("relocation pass deferred: {error}");
                 return;
             }
             // Relaxed: the flag only selects the outcome; no data is handed off.

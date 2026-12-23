@@ -1,11 +1,13 @@
 //! The fresh-`DropCells` publication barrier.
 //!
 //! A fresh `DropCells` slot is the one order-sensitive index operation: it
-//! clears a cell range at its own version, so a *lower*-version point insert
-//! arriving after the clear would resurrect an entry the range dropped. The
-//! barrier therefore defers publication of every sequence above the range until
-//! the range's own lower prefix is published, and the range itself publishes
-//! only when the contiguous prefix reaches it.
+//! removes whole cells at its own version, so a *lower*-version point insert
+//! arriving after the clear would resurrect an entry the range dropped, and a
+//! *higher*-version batch still applying would lose the rows it holds pending
+//! in a removed cell. The range therefore publishes only when the contiguous
+//! prefix reaches it, and until then every higher batch with a row in the
+//! dropped cells ([`DropScope`]) waits. Other batches publish: only the
+//! applied prefix holds back, as their own outcomes need no prefix.
 //!
 //! The barrier lives here, not in the publication state, because two threads
 //! meet on it: the caller that allocates the fresh range (cold, control class)
@@ -25,14 +27,27 @@
 //! form: the actor releases the gate before it touches the index.
 
 use super::super::LocalDbError;
+use crate::cell::CellId;
+use crate::key_shape::KeySpace;
 use parking_lot::{Condvar, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Instant;
 use tidehunter_sync_core::range_flag::RangeFlag;
+
+/// The cells an unresolved range removes.
+#[derive(Debug)]
+pub(in crate::distributed::remote_db) struct DropScope {
+    pub keyspace: KeySpace,
+    pub first: CellId,
+    pub last: CellId,
+}
 
 #[derive(Default)]
 struct BarrierState {
     /// The unresolved fresh range's sequence, if any.
     sequence: Option<u64>,
+    /// The cells of that range; `None` holds back every higher batch.
+    scope: Option<Arc<DropScope>>,
     /// Durable sequences above `sequence` whose publication the actor deferred,
     /// in the order they were seen. Bounded by the sequencer window: every
     /// entry is a distinct admitted sequence.
@@ -93,6 +108,12 @@ impl RangeGate {
         self.state.lock().sequence
     }
 
+    /// The cells of the unresolved range, when it is scoped. Called only after
+    /// [`Self::sequence`] named a range.
+    pub(super) fn scope(&self) -> Option<Arc<DropScope>> {
+        self.state.lock().scope.clone()
+    }
+
     /// Defers a durable sequence above the barrier.
     pub(super) fn defer(&self, sequence: u64) -> Deferred {
         let mut state = self.state.lock();
@@ -123,6 +144,7 @@ impl RangeGate {
         let mut state = self.state.lock();
         state.sequence?;
         state.sequence = None;
+        state.scope = None;
         // The range published before the tracker releases it.
         self.pending.lower();
         let deferred = std::mem::take(&mut state.deferred);
@@ -172,11 +194,12 @@ impl RangeAllocation<'_> {
     /// range already installed one (the caller found [`Self::busy`] false but
     /// must still handle a racing owner of the gate): the installed barrier is
     /// kept.
-    pub(super) fn install(&mut self, sequence: u64) -> bool {
+    pub(super) fn install(&mut self, sequence: u64, scope: Option<DropScope>) -> bool {
         if self.state.sequence.is_some() {
             return false;
         }
         self.state.sequence = Some(sequence);
+        self.state.scope = scope.map(Arc::new);
         true
     }
 }

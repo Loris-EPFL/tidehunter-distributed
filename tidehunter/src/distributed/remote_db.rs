@@ -33,7 +33,7 @@ use super::tcp::{
     Client, DEFAULT_ARCHIVE_QUEUE_SIZE, MAX_ARCHIVE_QUEUE_SIZE, NodeStatus, OwnerGenerationState,
     Receipts, TlsFiles,
 };
-use super::types::{BatchId, BatchVersion, MutationVersion};
+use super::types::{BatchVersion, MutationVersion};
 use super::write_timeline::{WriteTimeline, WriteTimelineSample, WriteTimelineStage, WriteWait};
 use crate::key_shape::{KeyShape, KeySpace};
 use crate::lock::DbLock;
@@ -869,6 +869,16 @@ impl RemoteDatabaseConfig {
         Ok(())
     }
 
+    /// This configuration with at least `grants` read grants per owner, checked
+    /// against the read memory allowance.
+    fn with_read_grants(mut self, grants: usize) -> Result<Self, LocalDbError> {
+        if grants > self.read_grants_per_owner {
+            self.read_grants_per_owner = grants;
+            self.validate_read_memory()?;
+        }
+        Ok(self)
+    }
+
     /// Refuse a ring pool whose read memory does not fit the coordinator read
     /// memory allowance, so a high concurrency bound fails at open instead of
     /// over-committing read memory.
@@ -896,7 +906,7 @@ impl RemoteDatabaseConfig {
             .ok_or_else(|| LocalDbError::new("read memory charge overflows"))?;
         if needed > self.read_memory_allowance_bytes {
             return Err(LocalDbError::new(format!(
-                "read rings exceed the coordinator read memory allowance: {rings} rings x {ring_bytes} bytes, plus {} read_grants_per_owner x {} bytes and {} owner pins x {} bytes metadata per owner over {owners} owners, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
+                "read rings exceed the coordinator read memory allowance: {rings} rings x {ring_bytes} bytes, plus {} read_grants_per_owner x {} bytes and {} owner pins x {} bytes metadata per owner over {owners} owners, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes; raise read_memory_allowance_bytes to at least {needed}",
                 self.read_grants_per_owner,
                 super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES,
                 self.owner_live_pin_capacity(),
@@ -2037,7 +2047,12 @@ impl RemoteDatabase {
         // untouched and no owner fenced. Trimming first is not possible: an
         // owner trim is fenced by the reserved generation itself. The soft
         // pressure signal after open is what keeps databases from getting here.
-        check_stream_bound(config.endpoints.len(), manifest.generations.len())?;
+        // Only generations that served get a stream (see `seed_positions`), so
+        // any number of failed opens leaves the bound alone.
+        check_stream_bound(
+            config.endpoints.len(),
+            fencing_generations::served_below(&manifest, manifest.next_generation).len(),
+        )?;
         // One durable replacement folds a previous reservation into Aborted,
         // appends Reserved(g) and advances the never-reused counter before ANY
         // owner may activate g. A failed partial fence is aborted by the next open.
@@ -2056,6 +2071,9 @@ impl RemoteDatabase {
             Some(OpenInterruption::AfterFences(count)) => Some(count),
             _ => None,
         };
+        // The authority's served retained generations: the streams this open
+        // loads and replays, and one recovery entry per served epoch.
+        let served_retained = fencing_generations::served_below(&manifest, epoch);
         #[cfg(not(any(test, feature = "test-utils")))]
         let fence_count = clients.len();
         #[cfg(any(test, feature = "test-utils"))]
@@ -2079,7 +2097,7 @@ impl RemoteDatabase {
                 .map_err(|error| {
                     LocalDbError::with_kind(error.kind(), format!("inventory sweep: {error}"))
                 })?;
-            let history =
+            let mut history =
                 fencing_generations::owner_history(partition, &entries, &manifest, epoch)?;
             // The tail of each retained older stream is what its owner reports;
             // nothing is derived from replay (see `seed_positions`).
@@ -2098,6 +2116,9 @@ impl RemoteDatabase {
                     ),
                 })
                 .collect();
+            // The tails above cover aborted reservations too, so that data in
+            // one fails the open. They hold none and get no stream.
+            history.retain(|generation| served_retained.binary_search(generation).is_ok());
             if let Some(metrics) = &live_metrics {
                 metrics.record_fence(super::nvmeof::live_metrics::LiveFenceEvidence {
                     partition: config.endpoints[node].partition,
@@ -2193,16 +2214,29 @@ impl RemoteDatabase {
                 plan.geometry.io_queues, plan.geometry.queue_size, plan.geometry.poll_queues,
             );
         }
-        for (plan, report) in archive_plans.iter().zip(&reports) {
-            let needed = usize::try_from(plan.archive_shards)
-                .unwrap_or(usize::MAX)
-                .saturating_add(usize::try_from(report.current_controllers).unwrap_or(usize::MAX));
-            if needed > config.read_grants_per_owner {
-                return Err(LocalDbError::new(format!(
-                    "archive shards plus current controllers ({needed}) exceed read_grants_per_owner ({})",
-                    config.read_grants_per_owner
-                )));
-            }
+        // A grant caches one subsystem: each archive shard, and each current
+        // shard this generation can grow to. `read_grants_per_owner` is a
+        // wish; a database that needs more gets it, within the allowance.
+        // One more than the cap fills: the unretired files need not start at
+        // a subsystem boundary.
+        let current_shards = super::nvmeof::MAX_UNRETIRED_FILES_PER_OWNER
+            .div_ceil(super::nvmeof::live_storage::FILES_PER_SUBSYSTEM)
+            + 1;
+        let needed = archive_plans
+            .iter()
+            .zip(&reports)
+            .map(|(plan, report)| {
+                u64::from(plan.archive_shards)
+                    + u64::from(report.current_controllers).max(current_shards)
+            })
+            .max()
+            .unwrap_or(0);
+        let config = config.with_read_grants(usize::try_from(needed).unwrap_or(usize::MAX))?;
+        if let Some(pool) = &live_pool {
+            let clients = config.endpoints.len() * RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER;
+            pool.raise_capacity(
+                clients.saturating_mul(config.read_grants_per_owner.saturating_add(1)),
+            );
         }
         // Recovery is permitted only AFTER every registered node was fenced.
         // Unavailable RF1 nodes stop recovery; max observed sequence is not a
@@ -2224,9 +2258,6 @@ impl RemoteDatabase {
                 retained_streams.push((*partition, generation));
             }
         }
-        // The authority's served retained generations: the recovery plan writes
-        // one entry per served epoch older than this open's epoch.
-        let served_retained = fencing_generations::served_below(&manifest, epoch);
         // The cut record is checked before the table opens, so an old format
         // reports its named refusal before a region-version mismatch.
         let loaded_record = durable_cut::CutRecord::load(&path, config.storage.database, epoch)?;
@@ -3975,6 +4006,8 @@ fn signal_worker_wake(fd: &std::os::fd::OwnedFd) -> Result<(), LocalDbError> {
 
 struct ClientWorker {
     client: Arc<Mutex<Client>>,
+    /// End of the highest extent granted to this owner's writer.
+    granted_end: Arc<std::sync::atomic::AtomicU64>,
     sender: Option<Arc<OwnerSender>>,
     /// The worker owns this fd. Command senders and CQEs add to its counter.
     /// The worker reads it after poll; drop closes it after the queue stops.
@@ -4249,6 +4282,9 @@ mod empty_value_tests;
 
 #[cfg(test)]
 mod save_drain_tests;
+
+#[cfg(test)]
+mod stream_room_tests;
 
 #[cfg(test)]
 mod reduced_key_batch_tests;

@@ -347,8 +347,6 @@ struct InFlightRequest {
 
 enum Opened {
     Grant(usize),
-    /// Every grant slot is busy; retry after a flight completes.
-    NoCapacity,
     /// This pass made no progress: a pin table entry is busy or the
     /// controller pool had no free slot. The next progress pass retries.
     Retry,
@@ -403,6 +401,8 @@ pub(crate) struct FileSlot {
     controller_lost: std::sync::atomic::AtomicBool,
     key: PinKey,
     lease: Option<Arc<LiveControllerLease>>,
+    /// Read since the last pass that looked for a file to detach.
+    used: std::sync::atomic::AtomicBool,
 }
 
 impl FileSlot {
@@ -417,6 +417,7 @@ impl FileSlot {
             controller_lost: std::sync::atomic::AtomicBool::new(false),
             key,
             lease,
+            used: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
@@ -449,6 +450,11 @@ impl FileSlot {
     /// back-off released the last active reference of a deferred retirement,
     /// `notify` is true and the caller must publish a retire-pending notice.
     pub(crate) fn try_acquire(&self) -> Result<(), bool> {
+        // Relaxed: a hint for the choice of a file to detach; it publishes no
+        // data. Stored only when clear, so warm reads do not write the line.
+        if !self.used.load(Ordering::Relaxed) {
+            self.used.store(true, Ordering::Relaxed);
+        }
         match self.gate.try_enter() {
             Acquire::Entered => Ok(()),
             Acquire::Retiring { notify } => Err(notify),
@@ -576,6 +582,30 @@ impl LiveReadCache {
     }
 
     /// Index a newly opened grant in the direct lookup table.
+    /// Before another grant: at the capacity, retire the least recently used
+    /// idle one. When every grant has a read in flight the cache goes over its
+    /// capacity, because a read must not fail for want of a grant; the busy
+    /// ones are bounded by the reads in flight.
+    fn make_grant_room(&mut self, client: &mut Client) -> Result<(), TcpError> {
+        if self.grants.len() < self.grant_capacity {
+            return Ok(());
+        }
+        let victim = lru_victim((0..self.grants.len()).map(|index| {
+            (
+                index,
+                self.grant_evictable(index),
+                self.grants[index].last_used,
+            )
+        }));
+        if let Some(victim) = victim {
+            self.retire(client, victim)?;
+            if let Some(counters) = &client.live_counters {
+                counters.record_grant_eviction();
+            }
+        }
+        Ok(())
+    }
+
     fn push_grant(&mut self, grant: Grant) -> usize {
         let index = self.grants.len();
         let key = grant.scope.key();
@@ -813,38 +843,18 @@ impl LiveReadCache {
         PinReady::Ready { location, lease }
     }
 
-    /// Detach exactly one namespace slot from an idle grant, leaving the grant
-    /// and its other namespace slots intact. This is the lane-local half of
-    /// owner pin-set fullness: a full set wakes every lane to release one slot
-    /// with zero in-flight operations, never retiring a whole subsystem grant.
+    /// Detach exactly one idle namespace slot, leaving its grant and the other
+    /// slots intact. This is the lane-local half of owner pin-set fullness: a
+    /// full set wakes every lane to release one slot with zero in-flight
+    /// operations, never retiring a whole subsystem grant. A file read since
+    /// the last pass is passed over once (second chance).
     pub(crate) fn release_one_idle_slot(&mut self, keep: Option<PinKey>) -> bool {
-        let mut victim: Option<(u64, usize, usize)> = None;
-        for (index, grant) in self.grants.iter().enumerate() {
-            if !self.grant_idle(index) {
-                continue;
-            }
-            for slot_index in 0..grant.scope.slots.len() {
-                if !self.slot_attached(index, slot_index) {
-                    continue;
-                }
-                if let Some(file_slot) = self.direct_file_at(index, slot_index)
-                    && (file_slot.active() > 0 || file_slot.is_retiring())
-                {
-                    continue;
-                }
-                let Some((generation, file)) = grant.scope.slot_identity(slot_index) else {
-                    continue;
-                };
-                let key = (grant.authority, grant.scope.partition, generation, file);
-                if keep == Some(key) {
-                    continue;
-                }
-                if victim.is_none_or(|(used, _, _)| grant.last_used < used) {
-                    victim = Some((grant.last_used, index, slot_index));
-                }
-            }
-        }
-        let Some((_, index, slot_index)) = victim else {
+        // The first pass clears the flags it passes over. The second takes any
+        // idle slot, so files that are all in use cannot block a new one.
+        let Some((index, slot_index)) = self
+            .idle_slot(keep, true)
+            .or_else(|| self.idle_slot(keep, false))
+        else {
             return false;
         };
         let grant = &self.grants[index];
@@ -863,6 +873,40 @@ impl LiveReadCache {
         } else {
             self.owner_pins.detach(key)
         }
+    }
+
+    /// The first attached slot with no read in flight, other than `keep`. With
+    /// `spare_used`, a file read since an earlier pass is passed over and its
+    /// flag cleared.
+    fn idle_slot(&self, keep: Option<PinKey>, spare_used: bool) -> Option<(usize, usize)> {
+        for (index, grant) in self.grants.iter().enumerate() {
+            if grant.outstanding() != 0 {
+                continue;
+            }
+            for slot_index in 0..grant.scope.slots.len() {
+                if !self.slot_attached(index, slot_index) {
+                    continue;
+                }
+                let file_slot = self.files.get(&(grant.id, slot_index));
+                if file_slot.is_some_and(|slot| slot.active() > 0 || slot.is_retiring()) {
+                    continue;
+                }
+                let Some((generation, file)) = grant.scope.slot_identity(slot_index) else {
+                    continue;
+                };
+                if keep == Some((grant.authority, grant.scope.partition, generation, file)) {
+                    continue;
+                }
+                // Relaxed: see `FileSlot::try_acquire`.
+                if spare_used
+                    && file_slot.is_some_and(|slot| slot.used.swap(false, Ordering::Relaxed))
+                {
+                    continue;
+                }
+                return Some((index, slot_index));
+            }
+        }
+        None
     }
 
     /// Retire the direct file slots of one generation's victim WAL files.
@@ -1248,22 +1292,7 @@ impl LiveReadCache {
             // The grant was retired while its pin was being ensured: the lease
             // drops and the fresh grant path below re-resolves the same hit.
         }
-        if self.grants.len() >= self.grant_capacity {
-            let victim = lru_victim((0..self.grants.len()).map(|index| {
-                (
-                    index,
-                    self.grant_evictable(index),
-                    self.grants[index].last_used,
-                )
-            }));
-            let Some(victim) = victim else {
-                return Ok(Opened::NoCapacity);
-            };
-            self.retire(client, victim)?;
-            if let Some(counters) = &client.live_counters {
-                counters.record_grant_eviction();
-            }
-        }
+        self.make_grant_room(client)?;
         if let Some(counters) = &client.live_counters {
             counters.record_grant_miss();
             counters.record_metadata_request();
@@ -1443,10 +1472,6 @@ impl LiveReadCache {
                 )
             }),
             Opened::Retry => Ok(None),
-            Opened::NoCapacity => Err(TcpError::with_kind(
-                std::io::ErrorKind::WouldBlock,
-                "live read grant capacity full",
-            )),
         }
     }
 
@@ -1862,22 +1887,7 @@ impl LiveReadCache {
             transport,
             geometry,
         };
-        if self.grants.len() >= self.grant_capacity {
-            let victim = lru_victim((0..self.grants.len()).map(|index| {
-                (
-                    index,
-                    self.grant_evictable(index),
-                    self.grants[index].last_used,
-                )
-            }));
-            let Some(victim) = victim else {
-                return Ok(Opened::NoCapacity);
-            };
-            self.retire(client, victim)?;
-            if let Some(counters) = &client.live_counters {
-                counters.record_grant_eviction();
-            }
-        }
+        self.make_grant_room(client)?;
         let scope = GrantScope {
             // Entering this path means the member's address names the
             // generation the write core currently serves.

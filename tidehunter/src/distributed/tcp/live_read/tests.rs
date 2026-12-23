@@ -98,6 +98,33 @@ fn direct_control_cache_with_grant(
 }
 
 #[test]
+fn a_file_read_since_the_last_release_is_passed_over() {
+    let mut fixture = fixture();
+    let slots: Vec<_> = (0..3)
+        .map(|file| direct_file_slot(&fixture, (1, 2, 1, file)))
+        .collect();
+    let mut cache = direct_control_cache_with_grant(&mut fixture, &slots[0]);
+    cache.grants[0].scope.files_per_subsystem = 3;
+    cache.grants[0].scope.slots = vec![None; 3];
+    cache.files.insert((1, 1), Arc::clone(&slots[1]));
+    cache.files.insert((1, 2), Arc::clone(&slots[2]));
+    let attached = |cache: &LiveReadCache| {
+        (0..3)
+            .filter(|index| cache.files.contains_key(&(1, *index)))
+            .collect::<Vec<_>>()
+    };
+
+    // All three are new: one pass clears the flags, the next takes the first.
+    cache.release_one_idle_slot(None);
+    assert_eq!(attached(&cache), [1, 2]);
+
+    slots[1].try_acquire().expect("live slot");
+    slots[1].release().expect("held reference");
+    cache.release_one_idle_slot(None);
+    assert_eq!(attached(&cache), [1]);
+}
+
+#[test]
 fn resolve_direct_reopens_a_live_file_while_a_prior_slot_retires() {
     let mut fixture = fixture();
     let pool = Arc::new(
@@ -234,6 +261,24 @@ fn capacity_eviction_skips_a_grant_with_an_active_direct_reader() {
         cache.grant_evictable(0),
         "the same grant is evictable after its reader releases"
     );
+}
+
+#[test]
+fn a_full_grant_cache_goes_over_its_capacity_rather_than_refuse() {
+    let mut fixture = fixture();
+    let slot = direct_file_slot(&fixture, (1, 2, 1, 0));
+    slot.try_acquire().expect("active direct reference");
+    let mut cache = direct_control_cache_with_grant(&mut fixture, &slot);
+    cache.set_grant_capacity(1);
+    cache
+        .make_grant_room(&mut fixture.client)
+        .expect("a busy grant is no refusal");
+    assert_eq!(cache.grants.len(), 1, "the busy grant is kept");
+    slot.release().expect("reference releases");
+    cache
+        .make_grant_room(&mut fixture.client)
+        .expect("eviction");
+    assert!(cache.grants.is_empty(), "the idle grant makes the room");
 }
 
 #[test]

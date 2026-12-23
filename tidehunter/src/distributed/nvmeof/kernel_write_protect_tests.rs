@@ -5,6 +5,9 @@
 //! Ignored by default: it needs root, `nvmet`, `nvmet-tcp`, `nvme-tcp`, a
 //! mounted configfs and a loopback listener. CI runs it in the kernel proof
 //! job. The fixture is a real configfs target, never the ordinary-file model.
+// nvmet is a Linux kernel target.
+#![cfg(target_os = "linux")]
+
 use super::live_connect::{
     ControllerAdoption, LiveConnectTarget, LiveConnectionRegistry, RegistryMode,
 };
@@ -19,7 +22,7 @@ use super::{LiveTargetConfig, NvmeofTransport};
 use crate::distributed::tcp::host_identity::{NQN_PREFIX, effective_host_nqn, subsystem_scope};
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
@@ -29,6 +32,10 @@ use std::time::{Duration, Instant};
 use super::live_connect::tests::{kernel_log, write_kernel_log};
 
 const NVMET: &str = "/sys/kernel/config/nvmet";
+
+/// One block aligned for direct I/O.
+#[repr(C, align(4096))]
+struct DirectBlock([u8; 4096]);
 
 fn write_block(path: &Path, fill: u8) -> io::Result<()> {
     let file = OpenOptions::new().read(true).write(true).open(path)?;
@@ -139,9 +146,59 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
         Some(&file),
         "write protection must leave a durable sealed marker"
     );
+    // A fence drains the namespace by disabling and enabling it. The kernel
+    // must keep the protection across that, also for a controller that
+    // connects afterwards, and an attached host must keep its open file.
+    // Direct I/O: a page-cache read would not reach the target.
+    let held = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&namespace_path)
+        .expect("open the namespace for reading before the drain");
+    manager
+        .drain(std::slice::from_ref(&binding))
+        .expect("drain the protected namespace under an attached controller");
+    // The host handles the namespace-changed event on its own work queue and
+    // gives no signal to wait on. The read below holds with or without it.
+    std::thread::sleep(Duration::from_secs(1));
+    let mut block = Box::new(DirectBlock([0; 4096]));
+    held.read_exact_at(&mut block.0, 0)
+        .expect("read through the file opened before the drain");
+    assert_eq!(
+        &block.0[..16],
+        &[0xab; 16],
+        "the open file read other bytes after the drain"
+    );
+    drop(held);
     controller
         .disconnect(Instant::now() + Duration::from_secs(20))
         .expect("disconnect the remote controller");
+    let (mut controller, namespace) = connections
+        .connect(
+            &target,
+            &config.host_nqn,
+            rand::random::<[u8; 16]>(),
+            LiveNamespaceAccess::ReadWrite,
+            ControllerAdoption::Fresh {
+                owner_incarnation: None,
+            },
+            Instant::now() + Duration::from_secs(20),
+        )
+        .expect("connect after the drain");
+    let drained_path = namespace.namespace_path.clone();
+    drop(namespace);
+    assert!(
+        write_block(&drained_path, 0xef).is_err(),
+        "a drained namespace lost its write protection"
+    );
+    assert_eq!(
+        &read_block(&drained_path).expect("read after the drain")[..16],
+        &[0xab; 16],
+        "the drained namespace lost the last durable bytes"
+    );
+    controller
+        .disconnect(Instant::now() + Duration::from_secs(20))
+        .expect("disconnect the second controller");
     manager.shutdown().expect("shut the target down");
 
     let scope = format!("{NQN_PREFIX}{}", subsystem_scope(&database, partition));

@@ -86,7 +86,33 @@ impl std::hash::BuildHasher for PositionHashBuilder {
     }
 }
 
+/// Descriptors needed per owner beyond one for each attached WAL file: new
+/// files, sessions and rings.
+const FD_HEADROOM_PER_OWNER: u64 = 256;
+
+/// The warning for a soft open-file limit (from `/proc/self/limits`) below what
+/// attaching `files` WAL files needs. Reads attach one descriptor per file and
+/// fail once the limit is reached.
+fn fd_limit_warning(limits: &str, files: u64, owners: usize) -> Option<String> {
+    let soft: u64 = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let need = files + owners as u64 * FD_HEADROOM_PER_OWNER;
+    (soft < need).then(|| {
+        format!(
+            "open file limit {soft} is below the {need} that reads of {files} WAL files on {owners} owners need; raise LimitNOFILE"
+        )
+    })
+}
+
 const MAX_REQUEST_MEMBERS: usize = 256;
+
+/// Member frames of one call, inline for a get.
+pub(crate) type Frames = smallvec::SmallVec<[Bytes; 1]>;
 /// A call that must be split: it has too many block bytes for the gate, or no
 /// shared ring is free for a page of several owners.
 const SPLIT: &str = "read request must split";
@@ -352,6 +378,11 @@ impl ReadService {
             config.timeout,
             startups,
         )?;
+        if let Ok(limits) = std::fs::read_to_string("/proc/self/limits")
+            && let Some(warning) = fd_limit_warning(&limits, direct.attachable_wal_files(), owners)
+        {
+            eprintln!("{warning}");
+        }
         Ok(Self {
             state,
             direct: Arc::new(direct),
@@ -369,7 +400,7 @@ impl ReadService {
         position: &PhysicalValueAddress,
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
-    ) -> Result<Vec<Bytes>, LocalDbError> {
+    ) -> Result<Frames, LocalDbError> {
         self.direct
             .read_members(&[(node, *position)], deadline, trace, self.max_bytes())
     }
@@ -398,7 +429,7 @@ impl ReadService {
                 frames.extend(self.read_members_before(&members[split..], deadline, trace)?);
                 Ok(frames)
             }
-            result => result,
+            result => result.map(Frames::into_vec),
         }
     }
 
@@ -522,3 +553,5 @@ mod concurrent;
 
 #[cfg(test)]
 mod direct_tests;
+#[cfg(test)]
+mod fd_limit_tests;
