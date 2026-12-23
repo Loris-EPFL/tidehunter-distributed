@@ -65,6 +65,8 @@ mod durable_progress;
 pub use durable_progress::LogDurableProgress;
 use durable_progress::ProgressTail;
 mod file_inventory_page;
+#[cfg(test)]
+pub(crate) mod live_append;
 mod local_types;
 pub use local_types::{LocalDbError, LocalDbStats, LocalInventoryConfig};
 mod retired_files;
@@ -78,7 +80,7 @@ pub use file_retirement::{
     RetireProof, RetirementOutcome, RetirementWitness, UnlinkOutcome, WalInode,
 };
 mod relocation_scan;
-pub use relocation_scan::{RelocationBatch, RelocationPage, RelocationPut};
+pub use relocation_scan::{RelocationBatch, RelocationCursor, RelocationPage, RelocationPut};
 mod file_seal;
 mod leased_member;
 mod lifecycle;
@@ -221,14 +223,9 @@ struct SealedEnd {
     epoch: u64,
     generation: u64,
     physical_end: u64,
-    /// The scan that sealed the stream left a valid frame above a hole (see
-    /// [`PartitionLog::recovery_found_hole`]). Older formats lack it and are
-    /// refused by their `format`.
-    #[serde(default)]
-    recovery_hole: bool,
 }
 
-/// Version 6: without the frame count, with `recovery_hole`.
+/// Version 6: without the frame count.
 const SEAL_FORMAT: u32 = 6;
 
 /// The stored SEAL of stream `(epoch, generation)` in `path`.
@@ -287,7 +284,6 @@ pub(crate) fn install_empty_trim_seal(path: &Path, generation: u64) -> Result<()
         epoch: generation,
         generation,
         physical_end: 0,
-        recovery_hole: false,
     };
     install_metadata(path, SEAL, &encode_metadata(&seal)?)?;
     Ok(())
@@ -630,6 +626,12 @@ pub struct PartitionLog {
     /// Bytes read from WAL files by recovery and page scans.
     #[cfg(test)]
     scan_read_bytes: AtomicU64,
+    /// Directory reads that list WAL files, and the file `stat`s of the
+    /// archive listing. Relaxed: test counters, they order nothing.
+    #[cfg(test)]
+    listing_scans: AtomicU64,
+    #[cfg(test)]
+    listing_stats: AtomicU64,
     // Appended/synced frontier of the durability layer. Set once by the node's
     // control owner, which also owns the single syncer thread. Appends publish
     // into it under `state`, so the frontier follows WAL order exactly.
@@ -836,6 +838,10 @@ impl PartitionLog {
             replay_decodes: AtomicU64::new(0),
             #[cfg(test)]
             scan_read_bytes: AtomicU64::new(0),
+            #[cfg(test)]
+            listing_scans: AtomicU64::new(0),
+            #[cfg(test)]
+            listing_stats: AtomicU64::new(0),
             frontier: std::sync::OnceLock::new(),
             sync_profile: Mutex::new(StorageWriteProfile::default()),
             persistence: Mutex::new(()),
@@ -973,6 +979,20 @@ impl PartitionLog {
         live_revoked: bool,
         start: ScanStart,
     ) -> Result<Self, StorageError> {
+        Self::recover_adopting(path, expected, None, metrics, live_revoked, start)
+    }
+
+    /// [`Self::recover_from`] that first adopts `adopt`, a compatible
+    /// canonical shape: the stored registration must keep the same entries and
+    /// may only be extended by appended keyspaces.
+    pub(crate) fn recover_adopting(
+        path: &Path,
+        expected: &PartitionConfig,
+        adopt: Option<&KeyShape>,
+        metrics: Arc<Metrics>,
+        live_revoked: bool,
+        start: ScanStart,
+    ) -> Result<Self, StorageError> {
         let live = Self::is_live_path(path)?;
         if live && !live_revoked {
             return Err(StorageError::Invalid(
@@ -991,11 +1011,14 @@ impl PartitionLog {
                 "obsolete partition registration format; recreate the experimental database",
             ));
         }
-        let registration: Registration = read_metadata(&registration_path)?;
+        let mut registration: Registration = read_metadata(&registration_path)?;
         if registration.format != 5 || registration.config != *expected {
             return Err(StorageError::Invalid(
                 "registration differs from expected inventory/configuration",
             ));
+        }
+        if let Some(adopt) = adopt {
+            adopt_registration_shape(&path, &mut registration, adopt)?;
         }
         let shape = KeyShape::from_yaml(&registration.shape_yaml)
             .map_err(|_| StorageError::Invalid("invalid stored key shape"))?;
@@ -1036,6 +1059,7 @@ impl PartitionLog {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn key_shape(&self) -> Arc<KeyShape> {
         self.shape.load_full()
     }
@@ -2298,23 +2322,12 @@ impl PartitionLog {
         len: u64,
         validated: ValidatedLiveFrame,
     ) -> Result<LiveFrameStep, StorageError> {
-        // The order rule of a log, which recovery applies the same way.
+        // The order rule of a log, which recovery applies the same way. With the
+        // rising sequences inside a frame it makes every version new.
         if let (Some(last), Some(first)) = (state.last_sequence, validated.batches.first())
             && first.sequence <= last
         {
             return Err(StorageError::IncompleteLiveFrame);
-        }
-        let epoch = self.config().inventory.epoch;
-        for batch in &validated.batches {
-            // A version names one batch. An operation id can return with a new
-            // version: a retry after the coordinator forgot the first one.
-            let version = BatchVersion {
-                epoch,
-                sequence: batch.sequence,
-            };
-            if self.references.lookup_version(version).is_some() {
-                return Err(StorageError::IncompleteLiveFrame);
-            }
         }
         ReferenceDirectory::check_fresh_total_capacity(
             self.config().max_batches.min(1024),
@@ -2694,200 +2707,6 @@ impl PartitionLog {
         Ok(())
     }
 
-    /// Construct a one-batch group. Callers that need throughput group several
-    /// batches into one `append_group` call to amortize persistence.
-    pub fn append_complete_batch(
-        &self,
-        authority: RequestAuthority,
-        batch: &CompleteBatch,
-    ) -> Result<AppendedBatch, StorageError> {
-        let shape = self.shape.load();
-        let group = CompleteGroup::new(
-            shape.as_ref(),
-            vec![batch.clone()],
-            self.config().batch_limits,
-            self.config().group_limits,
-        )?;
-        Ok(self.append_group(authority, &group)?.remove(0))
-    }
-
-    /// Append whole application batches under one recoverable group frame.
-    /// Every batch becomes recovery-eligible together, never via an inner CRC
-    /// frame alone. A bounded suffix of complete groups may await persistence;
-    /// the durable frontier advances only after a serial flusher syncs its
-    /// captured prefix. All-existing retries return their original receipts.
-    /// Mixed old/new groups are rejected before effects.
-    pub fn append_group(
-        &self,
-        authority: RequestAuthority,
-        group: &CompleteGroup,
-    ) -> Result<Vec<AppendedBatch>, StorageError> {
-        self.append_group_impl(authority, group, None)
-    }
-
-    /// Identical append semantics with opt-in, accumulating local stage timings.
-    pub fn append_group_profiled(
-        &self,
-        authority: RequestAuthority,
-        group: &CompleteGroup,
-        profile: &mut StorageWriteProfile,
-    ) -> Result<Vec<AppendedBatch>, StorageError> {
-        self.append_group_impl(authority, group, Some(profile))
-    }
-
-    fn append_group_impl(
-        &self,
-        authority: RequestAuthority,
-        group: &CompleteGroup,
-        profile: Option<&mut StorageWriteProfile>,
-    ) -> Result<Vec<AppendedBatch>, StorageError> {
-        let mut timing = WriteTiming::new(profile, true);
-        timing.stage(Some(WriteStage::AppendBasicValidation));
-        let config = self.config();
-        if authority.epoch != config.inventory.epoch {
-            return Err(StorageError::Fenced);
-        }
-        timing.stage(Some(WriteStage::AppendLock));
-        let mut state = self.state.lock();
-        timing.stage(Some(WriteStage::AppendBasicValidation));
-        if state.poison.is_some() {
-            return Err(StorageError::Poisoned);
-        }
-        if state.sealed {
-            return Err(StorageError::Sealed);
-        }
-        if state.live {
-            return Err(StorageError::Invalid(
-                "ordinary append forbidden in live WAL stream",
-            ));
-        }
-        // The typed group's immutable bytes were verified by its private
-        // constructor/decoder. Recheck schema and admission limits here without
-        // hashing/copying all values again under the partition's admission lock.
-        // Raw network/disk bytes must still use the complete group decoder.
-        let shape = self.shape.load();
-        group.validate_for(shape.as_ref(), config.batch_limits, config.group_limits)?;
-        let mut previous = Vec::new();
-        for batch in group.batches() {
-            timing.stage(Some(WriteStage::AppendBasicValidation));
-            validate_batch(config, batch)?;
-            timing.stage(Some(WriteStage::AppendConflictLookup));
-            let found = self.references.lookup_version(batch.version());
-            timing.record(|profile| profile.count_lookup());
-            // The same rule as adoption: a version names one batch.
-            match found {
-                Some(receipt) if receipt.id != batch.id() => {
-                    return Err(StorageError::VersionConflict);
-                }
-                Some(receipt) => previous.push(receipt),
-                None => {}
-            }
-        }
-        if previous.len() == group.batches().len() {
-            timing.record(|profile| {
-                profile.append_retries = profile.append_retries.saturating_add(1);
-            });
-            timing.success(previous.len());
-            return Ok(previous);
-        }
-        if !previous.is_empty() {
-            return Err(StorageError::MixedRetry);
-        }
-        timing.stage(Some(WriteStage::AppendGeometryCapacity));
-        self.receipt_count()
-            .checked_add(group.batches().len())
-            .ok_or(StorageError::Capacity)?;
-        let descriptor_count = group.batches().iter().try_fold(0usize, |count, batch| {
-            count
-                .checked_add(batch.record_descriptors().len())
-                .ok_or(StorageError::Capacity)
-        })?;
-        ReferenceDirectory::check_fresh_total_capacity(
-            config.max_batches.min(1024),
-            config.max_reference_metadata_bytes,
-            group.batches().len(),
-            descriptor_count,
-        )?;
-        timing.stage(Some(WriteStage::AppendDescriptorPreparation));
-        let stream = log_stream(config);
-        // Refuse a frame that would reach the 45-bit stream offset bound before
-        // any state change or provisional poison.
-        let next = state
-            .writer
-            .as_ref()
-            .ok_or(StorageError::Sealed)?
-            .position();
-        let aligned = self.config().layout().align(group.len() as u64);
-        check_stream_end(next, aligned)?;
-        // Native allocation can advance before a write panics. parking_lot does
-        // not poison on unwind: retain this explicit poison until all storage
-        // and metadata effects finish. Otherwise a caller catching a panic could
-        // append an acknowledged group behind an unrecoverable allocation hole.
-        // The held state lock keeps this provisional poison private on success.
-        state.poison = Some(WriterPoison::Fatal);
-        timing.stage(Some(WriteStage::AppendWal));
-        #[cfg(test)]
-        crate::failpoints::write_model::boundary("append_before");
-        let mut encoded = Ok(());
-        let guard = match state
-            .writer
-            .as_ref()
-            .ok_or(StorageError::Sealed)?
-            .write_with(group.len(), |offset, frame| {
-                encoded = group.encode_into(&stream, offset, frame);
-            }) {
-            Ok(guard) => guard,
-            Err(error) => {
-                state.poison = Some(WriterPoison::Fatal);
-                return Err(StorageError::Unknown(error));
-            }
-        };
-        let position = *guard.wal_position();
-        let group_end = position.offset() + position.frame_len() as u64;
-        drop(guard); // Native storage copy only, never native index publication.
-        // The group was checked against the frame writer's rules above; the
-        // poison stays if it still refused.
-        encoded?;
-        #[cfg(test)]
-        crate::failpoints::write_model::boundary("append_after");
-        timing.stage(Some(WriteStage::AppendPublication));
-        let receipts: Vec<_> = group
-            .batches()
-            .iter()
-            .zip(group.batch_offsets())
-            .map(|(batch, offset)| {
-                receipt_for(config, batch, member_position(position, *offset, batch))
-            })
-            .collect();
-        // The directory validates all members before publishing one group prefix.
-        // Any unexpected post-append error is UNKNOWN and forces sealed recovery.
-        if let Err(error) = state.references.publish_group(&receipts, group_end) {
-            state.poison = Some(WriterPoison::Fatal);
-            return Err(StorageError::Unknown(WalError::Io(io::Error::other(error))));
-        }
-        state.appended_end = group_end;
-        if let Some(last) = group.batches().last() {
-            state.progress.appended(last.version());
-        }
-        if let Some(frontier) = self.frontier.get()
-            && frontier
-                .publish_appended(group_end, group.batches().len() as u64)
-                .is_err()
-        {
-            // The WAL bytes exist but the frontier cannot cover them.
-            return Err(StorageError::Unknown(WalError::Io(io::Error::other(
-                "durability frontier rejected an appended group",
-            ))));
-        }
-        state.stats.appended_groups += 1;
-        state.poison = None;
-        timing.record(|profile| {
-            profile.appended_groups = profile.appended_groups.saturating_add(1);
-        });
-        timing.success(receipts.len());
-        Ok(receipts)
-    }
-
     /// Persist the fully appended prefix captured by the serialized flusher.
     /// Later concurrent appends are not covered by this publication.
     /// Allocation alone never promotes durability.
@@ -3068,6 +2887,36 @@ impl PartitionLog {
         self.frontier.get()
     }
 
+    /// Upper bound of the bytes not yet durable: from the durable end to the
+    /// end of the granted extents, which hold whatever the target wrote.
+    pub(crate) fn unsynced_bytes_bound(&self) -> u64 {
+        let state = self.state.lock();
+        state
+            .open_live_extent
+            .iter()
+            .chain(&state.next_live_extent)
+            .map(|open| open.extent.end)
+            .fold(state.appended_end, u64::max)
+            .saturating_sub(state.durable_end)
+    }
+
+    /// The same bound for a stream the owner has not recovered since it
+    /// restarted: its WAL files above the durable end its root records, as the
+    /// pages the previous process left may still be dirty.
+    pub(crate) fn stored_unsynced_bytes_bound(
+        path: &Path,
+        config: &PartitionConfig,
+    ) -> Result<u64, StorageError> {
+        let synced_end = Self::live_synced_end(path, config)?.unwrap_or(0);
+        let mut end = synced_end;
+        for entry in fs::read_dir(path)? {
+            if let Some((id, len)) = wal_file_entry(&entry?, config)? {
+                end = end.max(id * config.wal_file_bytes + len);
+            }
+        }
+        Ok(end - synced_end)
+    }
+
     /// Create (once) this log's frontier, starting at its durable end and already
     /// covering anything appended before the call. Appends publish into it under
     /// the state lock, so attaching can neither miss nor duplicate a group.
@@ -3093,8 +2942,7 @@ impl PartitionLog {
     }
 
     /// Syncer body: make everything appended durable and keep its stage timings
-    /// for the waiter that triggered it. Runs on the single syncer thread. It
-    /// uses the bounded live-root policy; explicit barriers catch the root up.
+    /// for the waiter that triggered it. Runs on the single syncer thread.
     pub fn sync_for_frontier(&self) -> io::Result<u64> {
         let mut profile = StorageWriteProfile::default();
         // The barrier demand is taken before the adoption scan: a round that
@@ -3178,7 +3026,7 @@ impl PartitionLog {
         profile: Option<&mut StorageWriteProfile>,
     ) -> Result<(), StorageError> {
         let receipt_count = scope.len();
-        let mut timing = WriteTiming::new(profile, false);
+        let mut timing = WriteTiming::new(profile);
         timing.record(|profile| profile.persistence_capture = None);
         if receipt_count == Some(0) {
             timing.record(|profile| {
@@ -3188,9 +3036,9 @@ impl PartitionLog {
             return Ok(());
         }
 
-        timing.stage(Some(WriteStage::PersistStateLock));
+        timing.stage(Some(WriteStage::StateLock));
         let state = self.state.lock();
-        timing.stage(Some(WriteStage::PersistValidation));
+        timing.stage(Some(WriteStage::Validation));
         let pending = pending_scope(&state, scope)?;
         drop(state);
         if pending.is_none() {
@@ -3201,16 +3049,16 @@ impl PartitionLog {
             return Ok(());
         }
 
-        timing.stage(Some(WriteStage::PersistSerializationLock));
+        timing.stage(Some(WriteStage::SerializationLock));
         let _persistence = self.persistence.lock();
         #[cfg(test)]
         if matches!(scope, PersistScope::Appended) {
             self.pause_live_at(LivePausePoint::AppendedPersistenceLocked);
         }
-        timing.stage(Some(WriteStage::PersistStateLock));
+        timing.stage(Some(WriteStage::StateLock));
         let (start, end, namespace_synced_file, captured, wal_root) = {
             let mut state = self.state.lock();
-            timing.stage(Some(WriteStage::PersistValidation));
+            timing.stage(Some(WriteStage::Validation));
             let Some(requested_end) = pending_scope(&state, scope)? else {
                 timing.record(|profile| {
                     profile.persist_noops = profile.persist_noops.saturating_add(1);
@@ -3299,7 +3147,7 @@ impl PartitionLog {
                 timing.record(|profile| {
                     profile.file_persist_calls = profile.file_persist_calls.saturating_add(1);
                 });
-                timing.stage(Some(WriteStage::PersistFile));
+                timing.stage(Some(WriteStage::File));
                 #[cfg(test)]
                 crate::failpoints::write_model::boundary("file_sync_before");
                 self.wal.persist_frame_file(WalPosition::new(offset, 1))?;
@@ -3316,7 +3164,7 @@ impl PartitionLog {
                     profile.namespace_persist_calls =
                         profile.namespace_persist_calls.saturating_add(1);
                 });
-                timing.stage(Some(WriteStage::PersistNamespace));
+                timing.stage(Some(WriteStage::Namespace));
                 #[cfg(test)]
                 if self.fail_namespace_persist.swap(false, Ordering::AcqRel) {
                     return Err(io::Error::other(
@@ -3336,9 +3184,9 @@ impl PartitionLog {
             Ok(())
         })();
 
-        timing.stage(Some(WriteStage::PersistStateLock));
+        timing.stage(Some(WriteStage::StateLock));
         let mut state = self.state.lock();
-        timing.stage(Some(WriteStage::PersistPublication));
+        timing.stage(Some(WriteStage::Publication));
         if result.is_ok() {
             state.stats.wal_file_syncs += wal_file_syncs;
         }
@@ -3718,12 +3566,35 @@ impl PartitionLog {
         &self,
         file_index: u64,
     ) -> Result<super::nvmeof::live_storage::LiveWalSegment, StorageError> {
-        let config = self.config();
-        let path = config.layout().wal_file_name(
-            &self.path,
-            crate::wal::position::WalFileId::from_u64(file_index),
-        );
+        let path = self.live_file_path(file_index);
         let metadata = fs::metadata(&path)?;
+        self.live_segment_of(file_index, path, &metadata)
+    }
+
+    /// The `lstat` of one WAL file, `None` when it is gone.
+    pub(crate) fn live_file_metadata(
+        &self,
+        file_index: u64,
+    ) -> Result<Option<(PathBuf, fs::Metadata)>, StorageError> {
+        #[cfg(test)]
+        self.listing_stats.fetch_add(1, Ordering::Relaxed);
+        let path = self.live_file_path(file_index);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => Ok(Some((path, metadata))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The namespace segment of the WAL file at `path` that `metadata`
+    /// describes.
+    pub(crate) fn live_segment_of(
+        &self,
+        file_index: u64,
+        path: PathBuf,
+        metadata: &fs::Metadata,
+    ) -> Result<super::nvmeof::live_storage::LiveWalSegment, StorageError> {
+        let config = self.config();
         if metadata.len() != config.wal_file_bytes || !metadata.len().is_multiple_of(4096) {
             return Err(StorageError::Invalid("invalid live namespace geometry"));
         }
@@ -4130,6 +4001,46 @@ impl PartitionLog {
         self.references.receipt_page(start, limit)
     }
 
+    /// The indices of the WAL files that no retirement removed or is removing,
+    /// ascending: one directory read, no `stat` of a file. A log holds up to
+    /// thousands of files, and a paged listing would read the directory again
+    /// for every page.
+    pub(crate) fn retained_file_indices(&self) -> Result<Vec<u64>, StorageError> {
+        #[cfg(test)]
+        self.listing_scans.fetch_add(1, Ordering::Relaxed);
+        let mut indices = Vec::new();
+        for entry in fs::read_dir(&self.path)? {
+            if let Some(id) = wal_file_id(&entry?)? {
+                indices.push(id);
+            }
+        }
+        indices.sort_unstable();
+        let file_bytes = self.config().wal_file_bytes;
+        {
+            let state = self.state.lock();
+            if let Some(root) = state.wal_root.as_ref() {
+                indices.retain(|id| {
+                    let start = id.saturating_mul(file_bytes);
+                    !root.retired.contains(start)
+                        && !root
+                            .cleanup_pending
+                            .iter()
+                            .any(|entry| entry.start == start)
+                });
+            }
+        }
+        Ok(indices)
+    }
+
+    /// Directory reads and file `stat`s of the archive listing so far.
+    #[cfg(test)]
+    pub(crate) fn listing_counts(&self) -> (u64, u64) {
+        (
+            self.listing_scans.load(Ordering::Relaxed),
+            self.listing_stats.load(Ordering::Relaxed),
+        )
+    }
+
     /// Existing file offsets in bounded sorted pages, not an ownership proof.
     pub fn wal_file_page(
         &self,
@@ -4140,6 +4051,8 @@ impl PartitionLog {
             return Err(StorageError::Invalid("invalid WAL file page limit"));
         }
         let mut result = Vec::with_capacity(limit);
+        #[cfg(test)]
+        self.listing_scans.fetch_add(1, Ordering::Relaxed);
         for entry in fs::read_dir(&self.path)? {
             let entry = entry?;
             let Some((id, _)) = wal_file_entry(&entry, self.config())? else {
@@ -4375,7 +4288,7 @@ impl PartitionLog {
         drop(state.next_live_extent.take());
         drop(state.writer.take());
         state.sealed = true; // I/O errors must never reopen this writer.
-        if let Err(error) = self.wal.persist_registered_files() {
+        if let Err(error) = self.wal.persist_registered_files_from(state.durable_end) {
             state.poison = Some(WriterPoison::Fatal);
             return Err(StorageError::Unknown(WalError::Io(error)));
         }
@@ -4385,7 +4298,6 @@ impl PartitionLog {
                 epoch: authority.epoch,
                 generation: self.config().inventory.segment_generation,
                 physical_end: physical_end(&state),
-                recovery_hole: self.recovery_hole,
             };
             if let Some(root) = state.wal_root.as_mut().map(Arc::make_mut) {
                 root.generation = root
@@ -4403,7 +4315,7 @@ impl PartitionLog {
         })?;
         // The seal synced every registered file under this lock hold, so it covers the
         // whole appended tail. Recovery rejects a scan that ends below the sealed end,
-        // so the seal bounds the report like a live root.
+        // so the sealed end is reported as synced.
         let captured = state.progress.capture();
         state.durable_end = end.physical_end;
         state.progress.synced(captured, end.physical_end);
@@ -4413,21 +4325,13 @@ impl PartitionLog {
     }
 }
 
-/// Adopt a compatible canonical shape before WAL recovery. The stored
-/// registration must keep the same entries and may only be extended by
-/// appended keyspaces; the replacement is atomic and idempotent.
-pub(crate) fn update_registration_shape(
+/// Replace the stored shape of `registration` with a compatible canonical one;
+/// the replacement is atomic and idempotent.
+fn adopt_registration_shape(
     path: &Path,
-    expected: &PartitionConfig,
+    registration: &mut Registration,
     expected_shape: &KeyShape,
 ) -> Result<(), StorageError> {
-    let registration_path = path.join(REGISTRATION);
-    let mut registration: Registration = read_metadata(&registration_path)?;
-    if registration.format != 5 || registration.config != *expected {
-        return Err(StorageError::Invalid(
-            "registration differs from expected inventory/configuration",
-        ));
-    }
     let stored = KeyShape::from_yaml(&registration.shape_yaml)
         .map_err(|_| StorageError::Invalid("invalid stored key shape"))?;
     crate::distributed::shape_compat::prefix_extension(&stored, expected_shape)
@@ -4437,7 +4341,7 @@ pub(crate) fn update_registration_shape(
         .map_err(|_| StorageError::Invalid("invalid key shape"))?;
     if registration.shape_yaml != shape_yaml {
         registration.shape_yaml = shape_yaml;
-        let metadata = encode_metadata(&registration)?;
+        let metadata = encode_metadata(registration)?;
         install_metadata(path, REGISTRATION, &metadata).map_err(StorageError::from)?;
     }
     Ok(())
@@ -4620,6 +4524,18 @@ pub(crate) fn encode_metadata(value: &impl Serialize) -> Result<Vec<u8>, Storage
 pub(crate) fn read_metadata<T: serde::de::DeserializeOwned>(
     path: &Path,
 ) -> Result<T, StorageError> {
+    decode_metadata(&read_metadata_payload(path)?)
+}
+
+/// Decode the payload [`read_metadata_payload`] returned.
+pub(crate) fn decode_metadata<T: serde::de::DeserializeOwned>(
+    payload: &[u8],
+) -> Result<T, StorageError> {
+    serde_yaml::from_slice(payload).map_err(|_| StorageError::Invalid("metadata format invalid"))
+}
+
+/// The checked payload of a metadata file, for a caller that decodes it twice.
+pub(crate) fn read_metadata_payload(path: &Path) -> Result<Vec<u8>, StorageError> {
     let file = File::open(path)?;
     if file.metadata()?.len() > MAX_METADATA_BYTES {
         return Err(StorageError::Invalid("metadata exceeds limit"));
@@ -4631,7 +4547,9 @@ pub(crate) fn read_metadata<T: serde::de::DeserializeOwned>(
     if payload.len() + 8 != bytes.len() {
         return Err(StorageError::Invalid("metadata trailing bytes"));
     }
-    serde_yaml::from_slice(payload).map_err(|_| StorageError::Invalid("metadata format invalid"))
+    // The frame header precedes the payload.
+    bytes.drain(..8);
+    Ok(bytes)
 }
 
 pub(crate) fn install_metadata(path: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -4653,6 +4571,20 @@ fn wal_file_entry(
     entry: &fs::DirEntry,
     config: &PartitionConfig,
 ) -> Result<Option<(u64, u64)>, StorageError> {
+    let Some(id) = wal_file_id(entry)? else {
+        return Ok(None);
+    };
+    let metadata = entry.metadata()?;
+    if !entry.file_type()?.is_file() || metadata.len() > config.wal_file_bytes {
+        return Err(StorageError::Invalid("invalid WAL file"));
+    }
+    id.checked_mul(config.wal_file_bytes)
+        .ok_or(StorageError::Invalid("WAL file offset overflow"))?;
+    Ok(Some((id, metadata.len())))
+}
+
+/// The file index a log directory entry names, `None` for another file.
+fn wal_file_id(entry: &fs::DirEntry) -> Result<Option<u64>, StorageError> {
     let name = entry.file_name();
     let name = name
         .to_str()
@@ -4670,15 +4602,9 @@ fn wal_file_entry(
     {
         return Err(StorageError::Invalid("noncanonical WAL filename"));
     }
-    let id =
-        u64::from_str_radix(name, 16).map_err(|_| StorageError::Invalid("invalid WAL filename"))?;
-    let metadata = entry.metadata()?;
-    if !entry.file_type()?.is_file() || metadata.len() > config.wal_file_bytes {
-        return Err(StorageError::Invalid("invalid WAL file"));
-    }
-    id.checked_mul(config.wal_file_bytes)
-        .ok_or(StorageError::Invalid("WAL file offset overflow"))?;
-    Ok(Some((id, metadata.len())))
+    u64::from_str_radix(name, 16)
+        .map(Some)
+        .map_err(|_| StorageError::Invalid("invalid WAL filename"))
 }
 
 fn highest_wal_end(path: &Path, config: &PartitionConfig) -> Result<u64, StorageError> {
@@ -4712,10 +4638,8 @@ pub enum StorageError {
     WrongDatabase,
     Fenced,
     Sealed,
-    VersionConflict,
     Capacity,
     NeedsPersistence,
-    MixedRetry,
     Poisoned,
     /// Unresolved external bytes failed frame/identity validation; no no-effect
     /// result is implied. Revocation and frontier-based recovery are required.

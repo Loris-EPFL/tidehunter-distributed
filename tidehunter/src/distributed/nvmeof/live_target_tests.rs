@@ -1357,6 +1357,34 @@ fn crash_before_tombstone_release_is_durable_repeats_retirement() {
     reopened.shutdown().unwrap();
 }
 
+/// The unlink of a retired file frees its inode, and a newer WAL file can take
+/// it before the cleanup runs. That file's export is not the retired file. A
+/// hard link puts the newer path on the inode here.
+#[test]
+fn retirement_cleanup_ignores_a_newer_export_on_the_retired_inode() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    let binding = manager
+        .export_permanent(&f.name(0), f.file.clone(), false)
+        .unwrap();
+    manager.revoke(&binding).unwrap();
+    let newer = LiveFileIdentity {
+        path: f.file.path.with_file_name("wal_0000000000000009"),
+        ..f.file.clone()
+    };
+    fs::hard_link(&f.file.path, &newer.path).unwrap();
+    fs::remove_file(&f.file.path).unwrap();
+    manager.export_permanent(&f.name(1), newer, false).unwrap();
+    manager.retire_deleted_file(&f.file).unwrap();
+    assert!(manager.sealed_file(&f.file.path).unwrap().is_none());
+    assert!(
+        !manager
+            .finish_retired_file(&f.file.path, f.file.device, f.file.inode)
+            .unwrap()
+    );
+    manager.shutdown().unwrap();
+}
+
 /// A restart refuses a file shorter than the synced end requires; a file past
 /// it may be empty, as nothing in it was promised.
 #[test]

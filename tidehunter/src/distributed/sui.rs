@@ -255,12 +255,6 @@ pub(crate) fn visit_write_connection_profile(
         read_response_recheck_ns,
         read_response_recheck_samples,
         read_response_recheck_errors,
-        append_inventory_wait_ns,
-        append_inventory_residence_ns,
-        append_decode_ns,
-        append_group_build_ns,
-        append_wal_ns,
-        append_persist_ns,
         control_queue_ns,
         control_queue_samples,
         control_execution_ns,
@@ -413,21 +407,6 @@ pub(crate) fn visit_write_connection_profile(
     fields!(
         "write_profile_storage_",
         profile.storage_write;
-        append_calls,
-        append_errors,
-        append_retries,
-        appended_groups,
-        appended_receipts,
-        append_total_ns,
-        append_state_lock_wait_ns,
-        append_validation_ns,
-        append_basic_validation_ns,
-        append_conflict_lookup_ns,
-        append_geometry_capacity_ns,
-        append_metadata_reservation_ns,
-        append_descriptor_preparation_ns,
-        append_wal_ns,
-        append_publication_ns,
         persist_calls,
         persist_errors,
         persist_noops,
@@ -766,8 +745,8 @@ impl Db {
         }
     }
 
-    /// Owner persistence counters summed over owners (WAL syncs, live-frontier
-    /// requests and installs). `None` for the native backend.
+    /// Owner persistence counters summed over owners (appends, WAL and namespace
+    /// syncs). `None` for the native backend.
     pub fn owner_storage_stats(&self) -> Result<Option<super::storage::PartitionStats>> {
         match &self.backend {
             Backend::Remote(remote) => remote.db.storage_stats().map(Some).map_err(remote_error),

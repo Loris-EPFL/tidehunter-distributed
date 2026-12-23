@@ -3904,8 +3904,6 @@ fn live_interval_requires_complete_monotone_route_counters() {
         "extent_preleases",
         "extent_switch_waits",
         "resume_attempts",
-        "resume_rewrites",
-        "resume_frames",
         "resume_refused",
         "publication_lag_ns",
         "publication_lag_samples",

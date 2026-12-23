@@ -1218,12 +1218,10 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "failed_write_ops",
     "short_write_ops",
     "short_write_bytes",
-    // W1 write resume: attempts past the decision checks, attempts that rewrote
-    // at least one frame, the frames they rewrote, and refused attempts. All are
-    // monotonic event counts (`fetch_add` in live_metrics.rs), not gauges.
+    // W1 write resume: attempts past the decision checks and refused attempts.
+    // Both are monotonic event counts (`fetch_add` in live_metrics.rs), not
+    // gauges.
     "resume_attempts",
-    "resume_rewrites",
-    "resume_frames",
     "resume_refused",
     // Failed resume attempts by the step that failed (stall diagnostics).
     "resume_failed_step_session",

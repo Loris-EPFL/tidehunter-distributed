@@ -545,6 +545,19 @@ class StagesAnalysisTests(unittest.TestCase):
             self.assertIsNone(put_rows['network (wire, both stacks, TLS, dispatch)']['mean_us'])
             self.assertAlmostEqual(sum(r['mean_us'] for r in put_rows.values() if r['mean_us'] is not None), 12)
             self.assertIn('Largest components', '\n'.join(focused_analysis.stages_markdown('component_compare', compare, {})))
+            # New evidence has no append persistence: network and owner stay separated.
+            trace['timeline']['owner_records'][0] = {'owner': 0, 'envelope_id': 5, 'handler_ns': 4000}
+            (put / 'write-timeline.json').write_text(json.dumps(trace))
+            writes, reads, _ = focused_analysis.stages_decompositions(root, cases, {})
+            current = focused_analysis.stages_component_summary(root, cases, ops, writes, reads, {})
+            put_rows = {r['component']: r for r in current if r['case_id'] == 'put'}
+            self.assertEqual(put_rows['network (wire, both stacks, TLS, dispatch)']['mean_us'], 2)
+            self.assertEqual(put_rows['owner software']['mean_us'], 4)
+            self.assertNotIn(focused_analysis.OWNER_PERSIST, put_rows)
+            self.assertNotIn(focused_analysis.EXCHANGE_UNSEPARATED,
+                             [name for name, row in put_rows.items() if row['mean_us'] is not None])
+            self.assertNotIn(focused_analysis.OWNER_PERSIST, [row['component'] for row in
+                             focused_analysis.stages_component_compare(current) if row['action'] == 'put'])
 
     def test_write_floor_raw_log_and_size_labeled_excess(self):
         floor_jobs = [{'case_id': f'floor-{repeat}', 'group': 'G11W', 'case_kind': 'ssd_write_floor',

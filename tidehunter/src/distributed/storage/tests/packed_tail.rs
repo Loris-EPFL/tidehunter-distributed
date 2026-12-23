@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::distributed::group::LiveFrame;
+use crate::distributed::storage::live_append::tail_marker_offset;
 use crate::distributed::storage::wal_replay::{
     ReplayPage, ReplayStart, StartProof, inject_read_fault,
 };
@@ -73,13 +74,7 @@ fn packed_page(config: &PartitionConfig, base: u64, batches: &[CompleteBatch]) -
     let mut page = vec![0u8; 4096];
     let mut fill = 0usize;
     for batch in batches {
-        let frame = LiveFrame::new(
-            &shape(),
-            vec![batch.clone()],
-            config.batch_limits,
-            config.group_limits,
-        )
-        .unwrap();
+        let frame = LiveFrame::new(vec![batch.clone()], config.group_limits).unwrap();
         assert!(fill + frame.len() <= page.len(), "test frames fit one page");
         frame
             .encode_into_at(&log_stream(config), base, &mut page, fill)
@@ -116,9 +111,7 @@ fn write_exact_fill_extent(log: &PartitionLog, config: &PartitionConfig) -> (u64
         let rest = data.len() - fill;
         let value_len = if rest > 2048 { 1024 } else { rest - 8 - empty };
         let frame = LiveFrame::new(
-            &shape(),
             frames_of(config, &[sequence], Some(value_len)),
-            config.batch_limits,
             config.group_limits,
         )
         .unwrap();
@@ -431,13 +424,7 @@ fn write_full_packed_extent(log: &PartitionLog, config: &PartitionConfig) -> (u6
     let mut fill = 0usize;
     let mut sequence = 0u64;
     loop {
-        let frame = LiveFrame::new(
-            &shape(),
-            vec![batch(config, sequence)],
-            config.batch_limits,
-            config.group_limits,
-        )
-        .unwrap();
+        let frame = LiveFrame::new(vec![batch(config, sequence)], config.group_limits).unwrap();
         let Some(next) = fill.checked_add(frame.len()) else {
             break;
         };
@@ -748,13 +735,7 @@ fn a_packed_tail_crossing_returns_every_recovered_frame() {
 fn packed_run(config: &PartitionConfig, base: u64, batches: &[CompleteBatch]) -> Vec<u8> {
     let mut run = Vec::new();
     for batch in batches {
-        let frame = LiveFrame::new(
-            &shape(),
-            vec![batch.clone()],
-            config.batch_limits,
-            config.group_limits,
-        )
-        .unwrap();
+        let frame = LiveFrame::new(vec![batch.clone()], config.group_limits).unwrap();
         let at = run.len();
         run.resize(at + frame.len(), 0);
         frame
@@ -1012,39 +993,6 @@ fn packed_tail_io_error_fails_recovery() {
         assert_eq!(recovered.appended_frontier(), second_end, "{read:?}");
         assert_eq!(recovered.receipt_count(), 4, "{read:?}");
     }
-}
-
-/// Recovery of an ordinary stream refuses a zero header below its durable
-/// frontier: the packed tail rule never applies to an ordinary stream.
-#[test]
-fn recover_sealed_refuses_a_zero_header_on_an_ordinary_stream() {
-    let temp = tempdir::TempDir::new("ordinary-zero-refusal").unwrap();
-    let config = config(vec![3], 3);
-    let path = temp.path().join("stream");
-    let log = PartitionLog::create(&path, config.clone(), &shape(), metrics()).unwrap();
-    let receipt = log
-        .append_complete_batch(authority(&config), &batch(&config, 0))
-        .unwrap();
-    let through = log.state.lock().writer.as_ref().unwrap().position();
-    log.persist_wal_through(through).unwrap();
-    drop(log);
-    // The only batch of the frame follows its 8-byte header.
-    let frame_start = receipt.address().offset - 8;
-    let file = OpenOptions::new()
-        .write(true)
-        .open(path.join(format!("wal_{:016x}", frame_start / config.wal_file_bytes)))
-        .unwrap();
-    file.write_all_at(&[0; 8], frame_start % config.wal_file_bytes)
-        .unwrap();
-    file.sync_all().unwrap();
-    let error = match PartitionLog::recover_sealed(&path, &config, metrics()) {
-        Ok(_) => panic!("a zero header below the durable frontier must fail recovery"),
-        Err(error) => error,
-    };
-    assert!(
-        matches!(&error, StorageError::Invalid(_)),
-        "ordinary stream zero header: {error}"
-    );
 }
 
 /// The packed tail rule is for live streams only: on an ordinary stream the

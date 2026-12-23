@@ -504,7 +504,7 @@ pub(crate) fn rebuild_control_region(
         cut,
         table.shape(),
         streams,
-        table.cell_bytes(),
+        snapshot.flushed_at,
         table.locations().stored(),
         byte_counter,
         published_floor,

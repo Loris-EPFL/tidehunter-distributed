@@ -36,19 +36,10 @@ fn read_extent(client: &Client) -> (Vec<u8>, u64, u64) {
 
 /// Decode the frame the scan placed at `offset` of the fixture's log.
 fn decode_frame(fixture: &Fixture, offset: u64, frame: &[u8]) -> CompleteGroup {
-    CompleteGroup::decode(
-        &crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape"),
+    CompleteGroup::accept(
         &log_stream(&fixture.config.partition),
         offset,
         minibytes::Bytes::copy_from_slice(frame),
-        crate::distributed::codec::BatchLimits {
-            max_operations: 16,
-            max_encoded_bytes: 128 * 1024,
-        },
-        crate::distributed::group::GroupLimits {
-            max_batches: 8,
-            max_encoded_bytes: 512 * 1024,
-        },
     )
     .expect("packed frame decodes")
 }
@@ -272,7 +263,6 @@ fn packed_crash_cuts_keep_only_the_contiguous_valid_prefix() {
 /// completions and page geometry instead of waiting for the device.
 struct ScriptedPages {
     pages: PackedPages,
-    shape: crate::key_shape::KeyShape,
     stream: crate::distributed::frame::Stream,
     fixture: Fixture,
     appended: u64,
@@ -280,13 +270,10 @@ struct ScriptedPages {
 
 impl ScriptedPages {
     fn new(fixture: Fixture) -> Self {
-        let shape =
-            crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape");
         let mut pages = PackedPages::default();
         pages.reset([1; 16], 0);
         Self {
             pages,
-            shape,
             stream: log_stream(&fixture.config.partition),
             fixture,
             appended: 0,
@@ -295,9 +282,7 @@ impl ScriptedPages {
 
     fn frame(&self, sequence: u64) -> crate::distributed::group::LiveFrame {
         crate::distributed::group::LiveFrame::new(
-            &self.shape,
             vec![self.fixture.batch(sequence)],
-            self.fixture.config.partition.batch_limits,
             self.fixture.config.partition.group_limits,
         )
         .expect("exact frame")
@@ -325,9 +310,7 @@ impl ScriptedPages {
     /// Append one already-built batch as a frame.
     fn push_batch(&mut self, batch: CompleteBatch) -> (u64, u64) {
         let frame = crate::distributed::group::LiveFrame::new(
-            &self.shape,
             vec![batch],
-            self.fixture.config.partition.batch_limits,
             self.fixture.config.partition.group_limits,
         )
         .expect("exact frame");
@@ -377,9 +360,7 @@ fn held_frames_reach_the_pages_as_appended() {
     for (sequence, &value) in values.iter().cycle().take(60).enumerate() {
         let batch = scripted.fixture.value_batch(sequence as u64 + 1, value);
         let frame = crate::distributed::group::LiveFrame::new(
-            &scripted.shape,
             vec![batch.clone()],
-            scripted.fixture.config.partition.batch_limits,
             scripted.fixture.config.partition.group_limits,
         )
         .expect("exact frame");
@@ -583,13 +564,10 @@ fn a_stop_before_the_shared_page_rewrite_keeps_the_large_frame() {
 
 /// The one batch of the frame at `offset` of a large-value fixture's log.
 fn decode_large(fixture: &Fixture, offset: u64, frame: &[u8]) -> CompleteBatch {
-    let group = CompleteGroup::decode(
-        &crate::key_shape::KeyShape::from_yaml(&fixture.config.shape_yaml).expect("shape"),
+    let group = CompleteGroup::accept(
         &log_stream(&fixture.config.partition),
         offset,
         minibytes::Bytes::copy_from_slice(frame),
-        fixture.config.partition.batch_limits,
-        fixture.config.partition.group_limits,
     )
     .expect("packed frame decodes");
     assert_eq!(group.batches().len(), 1);

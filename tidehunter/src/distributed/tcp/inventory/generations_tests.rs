@@ -8,6 +8,8 @@ use super::super::super::generation_control::{
     check_page,
 };
 use super::*;
+use crate::distributed::storage::live_append::append_frame;
+use crate::distributed::tcp::progress_wait_tests::{live_fixture, open_live_node};
 use crate::distributed::tcp::tests::{batch, config, metrics};
 
 const FRAME: usize = 16 * 1024 * 1024;
@@ -45,13 +47,43 @@ fn ledger(inventory: &NodeInventory) -> Vec<(u64, EpochState)> {
         .collect()
 }
 
-fn trim(inventory: &mut NodeInventory, authority: u64, generation: u64) -> Result<(), TcpError> {
-    NodeInventory::trim_generation(
-        &mut &mut *inventory,
-        &mut LifecycleSlot::default(),
-        authority,
-        generation,
+/// Fence through the lifecycle gate the inventory owns, as a live target
+/// requires.
+fn fence(inventory: &mut NodeInventory, epoch: u64) {
+    let lifecycle = inventory.lifecycle.clone();
+    let mut slot = lifecycle.lock();
+    NodeInventory::fence(&mut &mut *inventory, &mut slot, epoch, &[], false, |_| {
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// An inventory with the journal-only live target under `temporary`.
+fn open_live(temporary: &Path) -> NodeInventory {
+    let mut config = config(&temporary.join("node"));
+    let configfs = live_fixture(&mut config, temporary);
+    with_live_target_fixture(configfs, || NodeInventory::open(config, metrics())).unwrap()
+}
+
+/// Generation 1 of a live inventory, holding one adopted frame, sealed by the
+/// fence to generation 2.
+fn sealed_with_one_frame(temporary: &Path) -> (NodeInventory, PathBuf) {
+    let mut inventory = open_live(temporary);
+    fence(&mut inventory, 1);
+    append_frame(
+        inventory.logs.get(&1).unwrap(),
+        RequestAuthority { epoch: 1 },
+        vec![batch(&inventory.config, 1, 0)],
     )
+    .unwrap();
+    fence(&mut inventory, 2);
+    (inventory, temporary.join("node"))
+}
+
+fn trim(inventory: &mut NodeInventory, authority: u64, generation: u64) -> Result<(), TcpError> {
+    let lifecycle = inventory.lifecycle.clone();
+    let mut slot = lifecycle.lock();
+    NodeInventory::trim_generation(&mut &mut *inventory, &mut slot, authority, generation)
 }
 
 #[test]
@@ -212,23 +244,31 @@ fn unregistered_generation_directory_without_intent_is_corruption() {
 #[test]
 fn generation_with_accepted_data_is_blocked() {
     let temporary = tempdir::TempDir::new("owner-generation-data").unwrap();
-    let config = config(&temporary.path().join("node"));
-    let node = StorageNode::open(config.clone(), metrics()).unwrap();
+    let mut config = config(&temporary.path().join("node"));
+    let node = open_live_node(&mut config, temporary.path());
     node.handle(
         Request::Fence {
             epoch: 1,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
         TcpLimits::default(),
     )
     .unwrap();
-    node.stream_log_for_test(1)
-        .append_complete_batch(RequestAuthority { epoch: 1 }, &batch(&config, 1, 0))
-        .unwrap();
+    // No stream frontier: the fence below must own the only log handle.
+    let log = node.inventory.lock().active(1).unwrap();
+    append_frame(
+        &log,
+        RequestAuthority { epoch: 1 },
+        vec![batch(&config, 1, 0)],
+    )
+    .unwrap();
+    drop(log);
     node.handle(
         Request::Fence {
             epoch: 2,
             starts: Vec::new(),
+            unsynced_bytes: 0,
         },
         TcpLimits::default(),
     )
@@ -290,18 +330,7 @@ fn generation_with_accepted_data_is_blocked() {
 #[test]
 fn trim_blocks_file_below_sealed_end() {
     let temporary = tempdir::TempDir::new("owner-trim-below-end").unwrap();
-    let root = temporary.path().join("node");
-    let mut inventory = fenced(&root, 1);
-    inventory
-        .logs
-        .get(&1)
-        .unwrap()
-        .append_complete_batch(
-            RequestAuthority { epoch: 1 },
-            &batch(&inventory.config, 1, 0),
-        )
-        .unwrap();
-    inventory.fence_to(2).unwrap();
+    let (mut inventory, root) = sealed_with_one_frame(temporary.path());
     let end = inventory.logs.get(&1).unwrap().appended_frontier();
     let below = wal_name(&epoch_path(&root, 1), 0);
     assert!(end > 0 && below.exists());
@@ -337,18 +366,7 @@ fn trim_retired_generation_with_unwritten_lookahead() {
     use crate::distributed::storage::{RetireProof, RetirementOutcome};
 
     let temporary = tempdir::TempDir::new("owner-trim-lookahead").unwrap();
-    let root = temporary.path().join("node");
-    let mut inventory = fenced(&root, 1);
-    inventory
-        .logs
-        .get(&1)
-        .unwrap()
-        .append_complete_batch(
-            RequestAuthority { epoch: 1 },
-            &batch(&inventory.config, 1, 0),
-        )
-        .unwrap();
-    inventory.fence_to(2).unwrap();
+    let (mut inventory, root) = sealed_with_one_frame(temporary.path());
     let log = inventory.logs.get(&1).unwrap();
     let end = log.appended_frontier();
     let size = inventory.config.partition.wal_file_bytes;
@@ -384,7 +402,7 @@ fn trim_retired_generation_with_unwritten_lookahead() {
     assert!(!epoch_path(&root, 1).exists());
     assert_eq!(inventory.manifest.trim_pending, None);
     drop(inventory);
-    let reopened = NodeInventory::open(config(&root), metrics()).unwrap();
+    let reopened = open_live(temporary.path());
     assert!(
         !ledger(&reopened)
             .iter()
@@ -513,51 +531,75 @@ fn trim_live_gap(next_fragment: bool) {
     assert_eq!(bytes, frame[start..start + bytes.len()]);
     drop(lease);
     drop(log);
-    if next_fragment {
-        assert_eq!(
-            NodeInventory::trim_readiness(&mut node.inventory.lock(), 2, 1)
-                .unwrap()
-                .0,
-            TrimReadiness::Blocked
-        );
-        assert!(
-            node.with_lifecycle(|inventory, slot| NodeInventory::trim_generation(
-                inventory, slot, 2, 1
-            ))
-            .is_err()
-        );
-        assert_eq!(node.inventory.lock().manifest.trim_pending, None);
-        assert!(extent.segment.path.exists());
-    } else {
-        // Native replay stops at the first bad CRC; later bytes are torn tail.
-        // A direct owner read can still reach them before the file is trimmed.
-        assert_eq!(
-            NodeInventory::trim_readiness(&mut node.inventory.lock(), 2, 1)
-                .unwrap()
-                .0,
-            TrimReadiness::EmptySealed
-        );
-        node.with_lifecycle(|inventory, slot| {
-            NodeInventory::trim_generation(inventory, slot, 2, 1)
-        })
+    // Only the incarnation whose scan found a hole is unclean: a later one
+    // loads the SEAL, so owner sessions can resume again.
+    let clean = |node: &StorageNode| node.inventory.lock().status().unwrap().recovery_clean;
+    assert_eq!(clean(&node), !next_fragment);
+    drop(node);
+    let node = open();
+    assert!(clean(&node));
+    // Native replay stops at the first bad CRC; later bytes are torn tail in
+    // the same fragment and in a later one, and the trim discards them.
+    node.with_lifecycle(|inventory, slot| {
+        NodeInventory::fence(inventory, slot, 3, &[], false, |_| Ok(()))
+    })
+    .unwrap();
+    assert_eq!(
+        NodeInventory::trim_readiness(&mut node.inventory.lock(), 3, 1)
+            .unwrap()
+            .0,
+        TrimReadiness::EmptySealed
+    );
+    node.with_lifecycle(|inventory, slot| NodeInventory::trim_generation(inventory, slot, 3, 1))
         .unwrap();
-        assert!(!extent.segment.path.exists());
-        assert_eq!(node.inventory.lock().manifest.trim_pending, None);
-        drop(node);
-        let reopened = open();
-        assert!(!reopened.inventory.lock().logs.contains_key(&1));
-        assert!(!extent.segment.path.exists());
-    }
+    assert!(!extent.segment.path.exists());
+    assert_eq!(node.inventory.lock().manifest.trim_pending, None);
+    drop(node);
+    let reopened = open();
+    assert!(!reopened.inventory.lock().logs.contains_key(&1));
+    assert!(!extent.segment.path.exists());
 }
 
 #[test]
-fn trim_blocks_recovered_gap() {
+fn trim_discards_recovered_gap() {
     trim_live_gap(true);
 }
 
 #[test]
 fn trim_discards_valid_frame_after_bad_checksum_in_same_fragment() {
     trim_live_gap(false);
+}
+
+/// An unsealed stream is not loaded after a restart, but the previous process
+/// may have left its pages dirty: the status still sizes the next fence.
+#[test]
+fn a_restarted_owner_reports_the_bytes_of_its_unrecovered_stream() {
+    let temporary = tempdir::TempDir::new("owner-restart-unsynced").unwrap();
+    let (config, configfs) = trim_live_fixture(temporary.path());
+    let open = || {
+        StorageNode::bench_open_live_fixture(config.clone(), metrics(), configfs.clone()).unwrap()
+    };
+    let node = open();
+    node.with_lifecycle(|inventory, slot| {
+        NodeInventory::fence(inventory, slot, 1, &[], false, |_| Ok(()))
+    })
+    .unwrap();
+    let log = node.inventory.lock().logs.get(&1).unwrap().clone();
+    let extent = log
+        .lease_live_extent(RequestAuthority { epoch: 1 })
+        .unwrap()
+        .0;
+    drop(log);
+    drop(node);
+    let node = open();
+    assert!(!node.inventory.lock().logs.contains_key(&1));
+    let status = node.inventory.lock().status().unwrap();
+    assert!(
+        status.unsynced_wal_bytes >= extent.end,
+        "{} < {}",
+        status.unsynced_wal_bytes,
+        extent.end
+    );
 }
 
 #[test]

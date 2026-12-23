@@ -7,15 +7,13 @@
 //! the byte frontiers in the log's `State`; every field changes only under that lock.
 //!
 //! Report rule: the synced tail moves only in the persistence publication step, after the
-//! file, namespace and live-root syncs of a capture all returned success. The captured
+//! file and namespace syncs of a capture all returned success. The captured
 //! version is read under the same lock acquisition as the captured byte end, so a report
 //! never names a batch that the sync did not cover. A failed sync leaves it unchanged.
 //!
-//! Strict-root rule: on a live stream, recovery rejects a corrupt frame only below its
-//! strict live root; beyond it, the scan stops at the first defect as at a torn tail. A
-//! sync that defers the root therefore publishes nothing. The synced tail moves only with
-//! a root install (or a seal), so every reported version lies below a root recovery
-//! enforces. The durable-progress nudge installs the root of a lagging stream.
+//! Recovery: the coordinator stores each stream's reported synced end in its region and
+//! sends it with the fence. Recovery rejects a defect below it; beyond it, the scan stops
+//! at the first defect as at a torn tail (`storage/wal_replay.rs`).
 
 use super::BatchVersion;
 
@@ -29,16 +27,15 @@ pub(super) struct ProgressTail {
     appended: Option<BatchVersion>,
     /// Version of the last batch of the synced prefix.
     synced: Option<BatchVersion>,
-    /// WAL end of the synced prefix: the captured end of the latest publication. On a
-    /// live stream it is also covered by the strict live root.
+    /// WAL end of the synced prefix: the captured end of the latest publication.
     synced_end: u64,
     /// Number of times the synced point advanced on this handle.
     generation: u64,
 }
 
 impl ProgressTail {
-    /// A recovered handle: everything below the recovered end is synced and, on a live
-    /// stream, covered by the root that recovery installed. It tracks no versions.
+    /// A recovered handle: everything below the recovered end is synced. It tracks no
+    /// versions.
     pub(super) fn recovered(end: u64) -> Self {
         Self {
             synced_end: end,
@@ -88,9 +85,7 @@ pub struct LogDurableProgress {
     pub appended: Option<BatchVersion>,
     /// Every batch of this stream with a version at or below this one is synced.
     pub synced: Option<BatchVersion>,
-    /// Contiguous appended WAL end, and the WAL end of the synced prefix. On a live
-    /// stream the synced end is the end of its strict live root: data synced beyond it
-    /// is not reported until a root covers it.
+    /// Contiguous appended WAL end, and the WAL end of the synced prefix.
     pub appended_end: u64,
     pub synced_end: u64,
     /// Advances of the synced point on this log handle; restarts with the handle.

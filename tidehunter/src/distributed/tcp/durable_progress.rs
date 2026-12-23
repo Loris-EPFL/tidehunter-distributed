@@ -52,7 +52,7 @@ pub(super) fn new_incarnation() -> Result<[u8; 16], TcpError> {
 /// durable cut.
 ///
 /// Contract: every batch the owner holds in stream `epoch` with a version at or below
-/// `synced` is fsynced (WAL data, namespace and live frontier root). A batch the
+/// `synced` is fsynced (WAL data and namespace). A batch the
 /// coordinator wrote or sent that this report does not cover is unadopted (version above
 /// `appended`) or unsynced (version above `synced`). `synced` is the appended tail
 /// captured by the sync that covered it, never the appended tail at reply time. Versions

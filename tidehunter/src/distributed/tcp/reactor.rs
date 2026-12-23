@@ -1402,12 +1402,6 @@ pub(super) fn serve_session(
                 {
                     let profile = completion.profile;
                     let storage = profile.storage_write;
-                    let phase = |ns| {
-                        (storage.append_calls != 0
-                            && ((storage.append_errors == 0 && storage.append_retries == 0)
-                                || ns != 0))
-                            .then_some(ns)
-                    };
                     let mut error_truncated = false;
                     let error = completion.response.as_ref().err().map(|error| {
                         let mut message = error.to_string();
@@ -1436,27 +1430,6 @@ pub(super) fn serve_session(
                                 .then_some(profile.session_admission_wait_ns),
                             appender_queue_ns: (profile.control_queue_samples != 0)
                                 .then_some(profile.appender_queue_ns),
-                            flusher_queue_ns: (storage.persist_calls != 0)
-                                .then_some(profile.flusher_queue_ns),
-                            append_barrier_wait_ns: (storage.append_calls != 0)
-                                .then_some(profile.append_barrier_wait_ns),
-                            append_wal_ns: (storage.append_calls != 0)
-                                .then_some(profile.append_wal_ns),
-                            append_validation_ns: (storage.append_calls != 0)
-                                .then_some(storage.append_validation_ns),
-                            append_basic_validation_ns: phase(storage.append_basic_validation_ns),
-                            append_conflict_lookup_ns: phase(storage.append_conflict_lookup_ns),
-                            append_geometry_capacity_ns: phase(storage.append_geometry_capacity_ns),
-                            append_metadata_reservation_ns: phase(
-                                storage.append_metadata_reservation_ns,
-                            ),
-                            append_descriptor_preparation_ns: phase(
-                                storage.append_descriptor_preparation_ns,
-                            ),
-                            append_errors: storage.append_errors,
-                            append_retries: storage.append_retries,
-                            append_persist_ns: (storage.persist_calls != 0)
-                                .then_some(profile.append_persist_ns),
                             wal_file_persist_ns: (storage.file_persist_calls != 0)
                                 .then_some(storage.persist_wal_file_ns),
                             handler_ns: Some(profile.handler_ns),
@@ -1465,11 +1438,7 @@ pub(super) fn serve_session(
                                 .then_some(storage.persist_namespace_ns),
                             file_persist_calls: storage.file_persist_calls,
                             namespace_persist_calls: storage.namespace_persist_calls,
-                            appended_groups: storage.appended_groups,
-                            batch_count: None,
-                            encoded_bytes: None,
                             persistence_capture: storage.persistence_capture,
-                            ready_append_prefix: profile.ready_append_prefix,
                         });
                 }
                 if let Some(profile) = diagnostics.as_mut() {

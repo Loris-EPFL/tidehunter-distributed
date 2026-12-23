@@ -495,10 +495,10 @@ fn a_failed_progress_poll_does_not_end_the_durable_wait() {
     let progress = crate::distributed::storage::LivePausePoint::ProgressBeforePersist;
     let (entered, resume) = log.pause_live(progress);
     // Park the persist that would sync the copies: under the current
-    // semantics a raised demand (the relocation scan's deferral, the lag
-    // timer, or the nudge itself) runs a serving round whose Appended persist
-    // covers the copies. The covering pause freezes exactly that persist, so
-    // the copies stay unsynced while the failed poll runs. A shorter persist
+    // semantics a raised demand (the lag timer or the nudge itself) runs a
+    // serving round whose Appended persist covers the copies. The covering
+    // pause freezes exactly that persist, so the copies stay unsynced while
+    // the failed poll runs. A shorter persist
     // (a root catch-up or a lease namespace sync) leaves the pause armed for
     // the covering one.
     let (_cover_entered, cover_resume) =
@@ -573,6 +573,40 @@ fn a_failed_progress_poll_does_not_end_the_durable_wait() {
     }
     core.ensure_healthy()
         .expect("a failed poll is not a database failure");
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// A pass whose scan ends are not synced within the timeout is deferred: a slow
+/// owner does not stop the database.
+#[cfg(feature = "test_methods")]
+#[test]
+fn a_slow_owner_sync_defers_the_background_pass() {
+    let mut fixture = fixture();
+    fixture.config.timeout = Duration::from_secs(5);
+    let db = open(&fixture);
+    let write = |sequence| {
+        let mut batch = db.write_batch();
+        batch.write(db.ks("a"), key(sequence), vec![1; VALUE]);
+        batch.commit().expect("write");
+    };
+    write(0);
+    let remote = db.remote_for_test();
+    let log = fixture.nodes[0].log_for_test(remote.write_core().epoch);
+    let synced_before = await_owner_synced(&log);
+    let (_entered, resume) = log.pause_persist_covering(synced_before.saturating_add(1));
+    write(1);
+    remote.background_relocation_pass(&AtomicBool::new(false));
+    assert_eq!(
+        remote
+            .value_reader()
+            .service_for_test()
+            .relocation_deferrals_for_test(),
+        1
+    );
+    remote
+        .ensure_healthy()
+        .expect("a slow owner only defers the pass");
+    resume.send(()).unwrap();
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
@@ -3017,6 +3051,9 @@ fn a_pinned_file_does_not_stop_the_run_and_the_snapshot_thread_retires_it() {
         );
         std::thread::yield_now();
     }
+    // The retries keep their sessions; the next one opens a broken one again.
+    let broken = core.retirement.lock().break_sessions_for_test();
+    assert!(broken > 0, "no session was kept between the retries");
     fixture.nodes[0].release_session_pins(session);
     while db.remote_for_test().relocation_files_left() > 0 {
         assert!(Instant::now() < deadline, "files are still left");

@@ -347,6 +347,10 @@ impl CutLatches {
     /// The lowest held cut and the value-byte position captured when it was
     /// pinned. Cold: only a flush that stamps its cut's cadence reads it.
     pub(crate) fn min_held_with_bytes(&self) -> Option<(BatchVersion, u64)> {
+        // No latch: the usual case of a per-cell flush walk, without the mutex.
+        // `min_held` fences as `publish_min` requires, so it misses a latch only
+        // when the pin's sample is at or above the caller's frontier loads.
+        self.min_held()?;
         let state = self.state.lock();
         state
             .held
@@ -518,9 +522,7 @@ impl CutSources {
     /// included in the resident-memory bound.
     pub(crate) fn last_processed_with_bytes(&self) -> (BatchVersion, u64) {
         let applied = self.applied();
-        // Match the Dekker ordering of `CutLatches::min_held`/`publish_min`:
-        // the latch read below must not be reordered before the front loads.
-        std::sync::atomic::fence(Ordering::SeqCst);
+        // Its `min_held` fence keeps the latch read after the load above.
         let held = self.latches.min_held_with_bytes();
         let cut = compose_last_processed(applied, held.map(|(cut, _)| cut));
         let bytes = match held {

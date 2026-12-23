@@ -63,6 +63,61 @@ fn leased_declared_invalid_frames_poison_only_the_unvalidated_suffix() {
     }
 }
 
+/// Adoption and recovery hold a frame valid by the same rule, which applies no
+/// schema; the relocation scan, which reduces keys, names a key the schema
+/// refuses.
+#[test]
+fn a_key_the_schema_refuses_is_recovered_as_adopted() {
+    let (temp, config, log) = fixture();
+    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
+    let wider = KeyShape::new_single(8, 1, KeyType::uniform(1));
+    let refused = CompleteBatch::new(
+        &wider,
+        config.inventory.database,
+        batch(&config, 0).version(),
+        vec![Mutation::Put {
+            keyspace: KeySpace(0),
+            key: vec![1; 8].into(),
+            value: b"v"[..].into(),
+        }],
+        config.batch_limits,
+    )
+    .unwrap();
+    let group = CompleteGroup::new(
+        &wider,
+        vec![refused],
+        config.batch_limits,
+        config.group_limits,
+    )
+    .unwrap();
+    let (_, frame) = LiveGroupDescriptor::from_group(&group, &log_stream(&config), 0).unwrap();
+    write(&extent, 0, &frame);
+    let end = frame.len() as u64;
+    log.adopt_live_extent(authority(&config), extent.token, end, false)
+        .unwrap();
+    log.persist_appended().unwrap();
+    drop(log);
+    let recovered =
+        PartitionLog::recover_live_sealed(&temp.path().join("stream"), &config, metrics(), || {
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(recovered.receipt_count(), 1);
+    let error = recovered
+        .relocation_page(RelocationCursor::at(0), end, None, 256, usize::MAX)
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StorageError::Codec(CodecError::InvalidKeyLength {
+                keyspace: 0,
+                actual: 8
+            })
+        ),
+        "{error}"
+    );
+}
+
 /// Adoption and the recovery scan apply one version check to one window: a
 /// repeated version cuts the same prefix live and after a crash.
 #[test]
@@ -312,24 +367,6 @@ fn leased_self_adoption_stops_at_torn_frame_and_flush_discovers_complete_frames(
         log.read_record(&reference).unwrap(),
         batch(&config, 0).mutations()[0]
     );
-}
-
-#[test]
-fn leased_mode_excludes_rpc_append() {
-    let (_temp, config, log) = fixture();
-    let extent = log.lease_live_extent(authority(&config)).unwrap().0;
-    let (group, _) = encoded(&config, vec![batch(&config, 0)], 0);
-    assert!(matches!(
-        log.append_group(authority(&config), &group),
-        Err(StorageError::Invalid(_))
-    ));
-    skip(&extent, 0);
-    log.adopt_live_extent(authority(&config), extent.token, 0, true)
-        .unwrap();
-    assert!(matches!(
-        log.append_group(authority(&config), &group),
-        Err(StorageError::Invalid(_))
-    ));
 }
 
 #[test]

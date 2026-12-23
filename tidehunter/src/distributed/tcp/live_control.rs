@@ -100,13 +100,28 @@ impl ClientLiveArchive {
 impl Client {
     pub(crate) fn live_archive(&self, epoch: u64) -> Option<&ClientLiveArchive> {
         self.live_archive
-            .as_ref()
+            .as_deref()
             .filter(|archive| archive.epoch == epoch)
     }
-    pub(crate) fn live_transport(&self) -> Option<crate::distributed::nvmeof::NvmeofTransport> {
+
+    /// The archive map this session holds, for another session of its owner.
+    pub(crate) fn shared_live_archive(&self) -> Option<Arc<ClientLiveArchive>> {
+        self.live_archive.clone()
+    }
+
+    /// Take the map another session of this owner read for this open, so that
+    /// this one does not page it again.
+    pub(crate) fn share_live_archive(&mut self, archive: Arc<ClientLiveArchive>) {
+        self.live_archive = Some(archive);
+    }
+
+    /// The transport, address and port of the owner's live exports.
+    pub(crate) fn live_fabric(
+        &self,
+    ) -> Option<(crate::distributed::nvmeof::NvmeofTransport, String, u16)> {
         self.live_exports
             .as_ref()
-            .map(|(_, info, _)| info.transport)
+            .map(|(_, info, _)| (info.transport, info.address.clone(), info.service))
     }
     pub(crate) fn retire_archive_files(
         &mut self,
@@ -408,14 +423,14 @@ impl Client {
                 ),
             );
         }
-        self.live_archive = Some(ClientLiveArchive {
+        self.live_archive = Some(Arc::new(ClientLiveArchive {
             epoch,
             map_revision: ready.map_revision,
             shards,
             entries,
             #[cfg(test)]
             pages,
-        });
+        }));
         Ok(())
     }
     #[cfg(test)]

@@ -906,7 +906,8 @@ struct HeldFrame {
     at: u64,
     len: u64,
     frame: crate::distributed::group::LiveFrame,
-    stream: crate::distributed::frame::Stream,
+    /// The frame CRC at `at`.
+    crc: u32,
 }
 
 impl HeldFrame {
@@ -978,13 +979,13 @@ impl PackedPages {
     /// Append one exact frame at `cursor`. The caller has already reserved
     /// `cursor` in the extent, so the bytes here are exactly the bytes the
     /// reservation names. A frame up to `HELD_FRAME_MIN` is encoded here; a
-    /// larger one is held instead.
+    /// larger one is held instead. Returns the frame CRC.
     fn append(
         &mut self,
         cursor: u64,
         frame: &crate::distributed::group::LiveFrame,
         stream: &crate::distributed::frame::Stream,
-    ) -> Result<(), super::TcpError> {
+    ) -> Result<u32, super::TcpError> {
         if self.filled == 0 && self.held.is_empty() {
             if !cursor.is_multiple_of(crate::distributed::group::packed::PACKED_PAGE_BYTES) {
                 return Err(super::TcpError::new(
@@ -1002,14 +1003,15 @@ impl PackedPages {
             .checked_add(frame.len() as u64)
             .ok_or_else(|| super::TcpError::new("packed frame end overflow"))?;
         if frame.len() > HELD_FRAME_MIN {
+            let crc = frame.crc(stream, cursor);
             self.held.push(HeldFrame {
                 at: cursor,
                 len: frame.len() as u64,
                 frame: frame.clone(),
-                stream: *stream,
+                crc,
             });
             self.appended_end = frame_end;
-            return Ok(());
+            return Ok(crc);
         }
         let at = self.filled;
         let end = at
@@ -1025,7 +1027,7 @@ impl PackedPages {
             .map_err(super::TcpError::component)?;
         self.filled = end;
         self.appended_end = frame_end;
-        Ok(())
+        Ok(crate::distributed::frame::header_crc(&self.buffer[at..]))
     }
 
     /// Fill `out` with the pages of the write at `base`: the appended bytes it
@@ -1055,8 +1057,8 @@ impl PackedPages {
             buffered(next, &mut out[local(next)..local(from)])?;
             held.frame
                 .encode_range_into(
-                    &held.stream,
                     held.at,
+                    held.crc,
                     (from - held.at) as usize,
                     &mut out[local(from)..local(to)],
                 )
@@ -1255,8 +1257,8 @@ impl PackedPages {
             self.buffer.copy_within(at..self.filled, at + len);
             held.frame
                 .encode_range_into(
-                    &held.stream,
                     held.at,
+                    held.crc,
                     (from - held.at) as usize,
                     &mut self.buffer[at..at + len],
                 )
@@ -4650,13 +4652,8 @@ impl super::Client {
         // only, never a data-path decision.
         let build_started = (timeline.enabled() || sampled).then(Instant::now);
         // Keep ownership of immutable members, but encode only in the queue buffer.
-        let group = LiveFrame::new(
-            &self.shape,
-            batches,
-            self.expected.batch_limits,
-            self.expected.group_limits,
-        )
-        .map_err(super::TcpError::component)?;
+        let group = LiveFrame::new(batches, self.expected.group_limits)
+            .map_err(super::TcpError::component)?;
         let frame_len = group.len();
         let build_ns = build_started.map(super::elapsed_ns);
         let build_completed = build_started.map(|_| Instant::now());
@@ -4861,7 +4858,6 @@ impl super::Client {
             partition: self.expected.partition,
             epoch,
         };
-        let frame_crc = group.crc(&stream, cursor);
         let mut prefix = current.reserved;
         prefix.end = end;
         let mut receipts = Receipts::with_capacity(group.batches().len());
@@ -4889,11 +4885,6 @@ impl super::Client {
                 .ok_or_else(|| super::TcpError::new("leased receipt count overflow"))?;
             receipts.push(receipt);
         }
-        prefix.digest = extend_live_receipt_digest(prefix.digest, frame_crc);
-        #[cfg(test)]
-        if std::mem::take(&mut self.live_leased.corrupt_next_digest) {
-            prefix.digest ^= 1;
-        }
         // Bind the queue before the prefix or this frame's slot exists. A rebind
         // refuses to replace a queue that still owns DMA, and the slot below is a
         // record for a page write that has not been submitted yet, so it must
@@ -4903,14 +4894,6 @@ impl super::Client {
         if let Err(error) = self.ensure_leased_queue() {
             self.resume_leased_queue_open(error, "bind_queue")?;
         }
-        // Record before submission: owner self-adoption may observe a complete
-        // frame before the initiator has harvested its CQE.
-        self.live_leased
-            .current
-            .as_mut()
-            .ok_or_else(|| super::TcpError::new("lease missing"))?
-            .prefixes
-            .push_back(prefix);
         // The exact frame is appended at the reservation front, bytes before
         // position (I5), and the page write is deferred until the flush policy
         // says so. The frame's slot is completed by that page write.
@@ -4923,8 +4906,21 @@ impl super::Client {
         timeline.live_group_event(sample, Stage::LiveIoStarted);
         let copy_started = sampled.then(Instant::now);
         self.live_leased.framed = last_framed;
-        self.live_leased.packed.append(cursor, &group, &stream)?;
+        let frame_crc = self.live_leased.packed.append(cursor, &group, &stream)?;
         timeline.live_group_event(sample, Stage::LiveFrameEncoded);
+        prefix.digest = extend_live_receipt_digest(prefix.digest, frame_crc);
+        #[cfg(test)]
+        if std::mem::take(&mut self.live_leased.corrupt_next_digest) {
+            prefix.digest ^= 1;
+        }
+        // Record before submission: owner self-adoption may observe a complete
+        // frame before the initiator has harvested its CQE.
+        self.live_leased
+            .current
+            .as_mut()
+            .ok_or_else(|| super::TcpError::new("lease missing"))?
+            .prefixes
+            .push_back(prefix);
         let copy_ns = copy_started.map_or(0, super::elapsed_ns);
         let current = self
             .live_leased

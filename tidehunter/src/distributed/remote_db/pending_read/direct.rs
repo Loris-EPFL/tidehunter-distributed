@@ -1989,7 +1989,7 @@ impl DirectReads {
 
     #[cfg(test)]
     pub(super) fn control_session_broken_for_test(&self, node: usize) -> bool {
-        self.clients[node].lock().session_broken_for_test()
+        self.clients[node].lock().is_broken()
     }
 
     /// Run `hook` on the ring of the next read before it submits.
@@ -2593,7 +2593,9 @@ fn prefetch_owner(
             .live_exports_prefetch_failures
             .fetch_add(1, Ordering::Relaxed);
     }
-    if client_guard.has_archive_plan() {
+    // The open shares the map its write session paged; only a lane without it
+    // asks the owner.
+    if client_guard.has_archive_plan() && client_guard.live_archive(epoch).is_none() {
         client_guard
             .open_live_archive(epoch)
             .map_err(transport_error)?;

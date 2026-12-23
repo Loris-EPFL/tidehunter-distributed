@@ -1252,6 +1252,9 @@ def summarize_write_timeline(samples, evidence):
     for field in ("control_queue_ns", "session_admission_wait_ns", "appender_queue_ns", "flusher_queue_ns",
                   "append_barrier_wait_ns", "append_wal_ns", "append_persist_ns",
                   "wal_file_persist_ns", "namespace_persist_ns", "response_ready_ns", "handler_ns"):
+        # The engine no longer records some of these; only old evidence has them.
+        if not any(field in record for record in owner_records.values()):
+            continue
         for target, records in ((owner_summaries, (owner_records[key] for key in linked_envelopes if key in owner_records)),
                                 (owner_all_summaries, owner_records.values())):
             values = [record[field] for record in records if record.get(field) is not None]

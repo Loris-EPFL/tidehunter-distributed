@@ -104,6 +104,7 @@ fn retiring_the_syncer_adopts_a_written_frame_before_the_seal_and_fence() {
                 Request::Fence {
                     epoch: 2,
                     starts: Vec::new(),
+                    unsynced_bytes: 0,
                 },
             ) else {
                 panic!("expected a higher-epoch fence")

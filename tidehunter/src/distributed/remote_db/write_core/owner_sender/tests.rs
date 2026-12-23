@@ -187,6 +187,21 @@ fn control_handles_preserve_closed_and_deadline_admission_errors() {
     database.shutdown().unwrap();
 }
 
+/// A worker with a full local queue takes no entry, with a control pending or
+/// not.
+#[test]
+fn a_poll_without_budget_takes_no_entry() {
+    let queue = Arc::new(OwnerQueue::new(4));
+    let (sender, receiver) = OwnerSender::channel(1, Arc::clone(&queue), Duration::from_secs(5));
+    let (owner_sequence, _) = queue.reserve(|| 1);
+    let head = queue.head();
+    let bound = |budget| receiver.poll(&queue, budget, |_| {}).0;
+    assert_eq!(bound(0), head);
+    assert_eq!(bound(1), owner_sequence + 1);
+    sender.send(Command::QueueReady).unwrap();
+    assert_eq!(bound(0), head);
+}
+
 #[test]
 fn a_dropped_receiver_stops_the_sender() {
     let queue = Arc::new(OwnerQueue::new(4));

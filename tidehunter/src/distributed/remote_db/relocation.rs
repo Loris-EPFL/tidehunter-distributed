@@ -1179,13 +1179,19 @@ impl ConcurrentRemoteDatabase {
         if let Some(durable) = core.durable_cut.get()
             && q.is_some()
         {
-            durable.wait_through(published_next, self.config.timeout, || {
-                // Relaxed: the canceller sets the flag, then wakes this wait.
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(cancelled());
-                }
-                core.ensure_healthy()
-            })?;
+            durable
+                .wait_through(published_next, self.config.timeout, || {
+                    // Relaxed: the canceller sets the flag, then wakes this wait.
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(cancelled());
+                    }
+                    core.ensure_healthy()
+                })
+                // A slow owner only defers the pass, as it defers a store.
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::TimedOut => error.defer_relocation(),
+                    _ => error,
+                })?;
         }
         Ok((q, streams, any_adopted_start))
     }
@@ -1239,7 +1245,8 @@ impl ConcurrentRemoteDatabase {
                 }
                 cursor.buffer.push_back(batch);
             }
-            cursor.next = page.next;
+            // The client reassembles split replies: a page ends at a frame.
+            cursor.next = page.next.map(|next| next.offset);
         }
         Ok(())
     }

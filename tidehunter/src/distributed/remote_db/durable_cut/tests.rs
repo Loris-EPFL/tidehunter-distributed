@@ -1,4 +1,5 @@
 use super::*;
+use crate::distributed::test_bounds::PROGRESS_CAP;
 
 const DB: [u8; 16] = [7; 16];
 
@@ -439,67 +440,53 @@ fn cut_never_moves_back_and_stale_reports_do_not_lower_it() {
     assert_eq!(tracker.evaluate(7, &[9]), 7);
 }
 
-/// The inbox is pre-filled past several drain passes (owners + 8 messages
-/// each). A loop that received one message beyond the bound would drop the
-/// message at position `drain + 1` of the first pass and `2 * (drain + 1)` of
-/// the second. This layout puts owner 3's only report (which lifts its synced
-/// end and zeroes its mark) exactly there, and owner 0's final report (which
-/// lifts the last pin) at `2 * (drain + 1)`. A lost report of either owner
-/// leaves the cut pinned below `FLOOR`.
+/// The actor has no timer: while a waiter waits, a floor advance alone must
+/// wake it, or the wait ends only at its timeout.
 #[test]
-fn saturated_inbox_handles_every_report() {
-    const OWNERS: usize = 4;
-    const FLOOR: u64 = 50;
-    let shared = Shared {
+fn a_floor_advance_during_a_wait_certifies_without_a_report() {
+    // With no owner the cut is the published floor, so nothing but the
+    // publisher can wake the actor after the waiter's own wake.
+    let shared = Arc::new(Shared {
         epoch: 1,
-        published: AtomicU64::new(FLOOR),
-        owners: (0..OWNERS).map(|_| OwnerShared::default()).collect(),
+        published: AtomicU64::new(0),
+        owners: Box::default(),
         consistent: AtomicU64::new(0),
-        poller_wakes: (0..OWNERS).map(|_| mpsc::sync_channel(1).0).collect(),
+        poller_wakes: Box::default(),
         stopping: AtomicBool::new(false),
         advanced: Mutex::new(()),
         advanced_cv: Condvar::new(),
         counters: Counters::default(),
         publisher: None,
-        park_samples: (0..OWNERS).map(|_| AtomicU64::new(0)).collect(),
-        park_entries: (0..OWNERS).map(|_| AtomicU64::new(0)).collect(),
-        owner_nudges: (0..OWNERS).map(|_| AtomicU64::new(0)).collect(),
+        events: Mutex::new(Events::default()),
+        events_cv: Condvar::new(),
+        waiters: AtomicUsize::new(0),
+        park_samples: Box::default(),
+        park_entries: Box::default(),
+        owner_nudges: Box::default(),
         failure: Mutex::new(None),
+    });
+    let actor_shared = Arc::clone(&shared);
+    let actor = thread::spawn(move || run_actor(&actor_shared, Tracker::new(0)));
+    let cut = DurableCut {
+        shared: Arc::clone(&shared),
+        running: Mutex::new(Some(Running {
+            pollers: Vec::new(),
+            actor,
+        })),
     };
-    for owner in shared.owners.iter() {
-        owner.receipted.store(FLOOR, Ordering::Relaxed);
-    }
-    let drain = OWNERS + 8;
-    let (messages, inbox) = mpsc::sync_channel(64);
-    let report = |messages: &mpsc::SyncSender<Message>, owner, synced_next| {
-        messages
-            .send(Message::Report { owner, synced_next })
-            .unwrap();
-    };
-    // Positions 1..=drain: filler reports keep owners 1 and 2 synced and pin
-    // owners 0 and 3 at 0.
-    for index in 0..drain {
-        match index % 2 {
-            0 => report(&messages, 1, FLOOR),
-            _ => report(&messages, 2, FLOOR),
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| cut.wait_through(5, PROGRESS_CAP, || Ok(())));
+        // The actor consumed the waiter's own wake before the floor moves.
+        while shared.waiters.load(Ordering::SeqCst) == 0 || shared.events.lock().pending {
+            thread::yield_now();
         }
-    }
-    // Position drain + 1: owner 3's only report.
-    report(&messages, OWNERS - 1, FLOOR);
-    // Fill through position 2 * (drain + 1) - 1, then owner 0's final report
-    // at 2 * (drain + 1) lifts the last pin. Stop follows.
-    for _ in drain + 2..2 * (drain + 1) {
-        report(&messages, 1, FLOOR);
-    }
-    report(&messages, 0, FLOOR);
-    messages.send(Message::Stop).unwrap();
-    // A lost Stop then ends the actor by disconnect instead of a hang.
-    drop(messages);
-    run_actor(&inbox, &shared, Tracker::new(OWNERS));
-    assert_eq!(
-        shared.counters.persisted_next.load(Ordering::Relaxed),
-        FLOOR
-    );
+        cut.published(5);
+        waiter
+            .join()
+            .unwrap()
+            .expect("the floor advance woke the actor");
+    });
+    cut.stop();
 }
 
 /// A route whose progress lane cannot wait without spinning fails closed: the

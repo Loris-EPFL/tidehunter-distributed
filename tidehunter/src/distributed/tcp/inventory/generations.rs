@@ -478,9 +478,6 @@ impl NodeInventory {
             let Some(log) = inventory.logs.get(&generation) else {
                 return Ok((TrimReadiness::Blocked, "cleanup"));
             };
-            if log.recovery_found_hole() {
-                return Ok((TrimReadiness::Blocked, "durability proof"));
-            }
             let end = log.appended_frontier();
             Some((end, log.trim_retired_prefix(end)))
         } else {
@@ -602,6 +599,7 @@ impl NodeInventory {
                 inventory.readers.write().logs.remove(&generation);
                 #[cfg(test)]
                 hold_trim_pause(inventory.trim_detach_pause.take());
+                inventory.fenced_archive_files = None;
                 let detached = inventory.logs.remove(&generation);
                 if detached
                     .as_ref()

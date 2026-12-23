@@ -198,6 +198,9 @@ pub(super) struct ControlContext {
     /// a covering reply (see `StorageNode::live_exports_served`).
     #[cfg(test)]
     pub(super) live_exports_served: AtomicUsize,
+    /// Test-only: `OpenLiveArchive` requests this owner began serving.
+    #[cfg(test)]
+    pub(super) live_archives_served: AtomicUsize,
 }
 
 pub(super) struct ControlWork {
@@ -397,7 +400,6 @@ impl Shared {
     ///
     /// Skipped on a sealing, poisoned or closed owner: the preparer would only
     /// fail, and `lease_live_extent_impl` keeps the inline path as the fallback.
-    /// No live root is published here; that stays with the frontier and the cut.
     fn prepare_fenced_epoch(&self, epoch: u64) {
         if self.context.terminal.load(Ordering::Acquire)
             || self.context.poison_pending.load(Ordering::Acquire)
@@ -979,8 +981,8 @@ impl Drop for ControlOwner {
         {
             self.shared.context.poison_readers();
         }
-        // Shutdown drains each syncer, then catches up a deferred live root.
-        // The registry lock is released before any join or file sync.
+        // Shutdown drains each syncer. The registry lock is released before any
+        // join or file sync.
         let syncers = std::mem::take(&mut *self.shared.syncers.lock());
         for SyncerSlot { log, syncer } in syncers {
             // Retirement marks its transition before the frontier stops, so
@@ -1074,13 +1076,15 @@ pub(super) fn is_maintenance_request(request: &Request) -> bool {
     is_retirement_request(request)
         || matches!(
             request,
-            Request::FileInventoryPage { .. } | Request::RelocationPage { .. }
+            Request::FileInventoryPage { .. }
+                | Request::RelocationPage { .. }
+                | Request::RetirementFiles { .. }
         )
 }
 
 /// Maintenance that revokes and unlinks files of the serving stream. Only this
-/// maintenance excludes live export creation; the read-only inventory and
-/// relocation pages overlap exports like any stream work.
+/// maintenance excludes live export creation; the read-only inventory,
+/// relocation and retirement file pages overlap exports like any stream work.
 fn is_retirement_request(request: &Request) -> bool {
     matches!(
         request,
@@ -2646,6 +2650,10 @@ impl ControlContext {
                 archive_shards,
                 write_geometry,
             } => {
+                // Relaxed: a test-only counter of served exchanges. It is
+                // evidence, not a synchronization point.
+                #[cfg(test)]
+                self.live_archives_served.fetch_add(1, Ordering::Relaxed);
                 #[cfg(test)]
                 {
                     let before_archive = self.before_open_live_archive.lock().take();
@@ -3032,11 +3040,17 @@ impl ControlContext {
                 epoch,
                 after,
                 limit,
-            } => self
-                .inventory
-                .lock()
-                .retirement_files(authority_epoch, epoch, after, limit)
-                .map(Response::RetirementFiles),
+            } => {
+                // List the sealed stream outside the inventory lock: stream
+                // requests overlap this page.
+                let log = self
+                    .inventory
+                    .lock()
+                    .retirement_log(authority_epoch, epoch)?;
+                log.wal_file_page(after, limit)
+                    .map(Response::RetirementFiles)
+                    .map_err(TcpError::component)
+            }
             Request::RetireWalFiles {
                 authority_epoch,
                 epoch,
@@ -3087,7 +3101,7 @@ impl ControlContext {
             Request::Status { protocol, database } => Ok(Response::Status(StatusReply::Database(
                 self.session_status(protocol, database, limits)?,
             ))),
-            Request::Fence { epoch, starts } => {
+            Request::Fence { epoch, starts, .. } => {
                 #[cfg(test)]
                 {
                     let before_fence = self.before_fence.lock().take();

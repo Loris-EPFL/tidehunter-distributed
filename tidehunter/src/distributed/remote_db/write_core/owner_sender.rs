@@ -2,7 +2,7 @@ use super::super::{Command, LocalDbError};
 use super::owner_queue::OwnerQueue;
 use parking_lot::{Condvar, Mutex};
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -26,6 +26,9 @@ struct Capacity {
     /// Set once the channel is closed or its receiver is gone, for the READY
     /// wake, which sends nothing and takes no lock.
     stopped: AtomicBool,
+    /// Controls sent and not yet received, never fewer: the worker polls the
+    /// channel, under owner.order, only while it is not zero.
+    pending: AtomicUsize,
     #[cfg(test)]
     full_park: Mutex<Option<mpsc::SyncSender<()>>>,
 }
@@ -126,15 +129,24 @@ impl OwnerSender {
             let Some(sender) = sender.as_ref() else {
                 return Err(mpsc::TrySendError::Disconnected(command));
             };
+            // Counted before the send and under owner.order, so an allocation
+            // after this control publishes the count with its own bound (see
+            // `OwnerReceiver::poll`). Relaxed: the lock orders it.
+            self.capacity.pending.fetch_add(1, Ordering::Relaxed);
             sender
                 .try_send(OrderedCommand {
                     before_owner_seq,
                     command,
                 })
-                .map_err(|error| match error {
-                    mpsc::TrySendError::Full(ordered) => mpsc::TrySendError::Full(ordered.command),
-                    mpsc::TrySendError::Disconnected(ordered) => {
-                        mpsc::TrySendError::Disconnected(ordered.command)
+                .map_err(|error| {
+                    self.capacity.pending.fetch_sub(1, Ordering::Relaxed);
+                    match error {
+                        mpsc::TrySendError::Full(ordered) => {
+                            mpsc::TrySendError::Full(ordered.command)
+                        }
+                        mpsc::TrySendError::Disconnected(ordered) => {
+                            mpsc::TrySendError::Disconnected(ordered.command)
+                        }
                     }
                 })
         });
@@ -206,20 +218,34 @@ impl OwnerReceiver {
         }
     }
 
+    /// Accounts for one received control.
     fn notify_capacity(&self) {
+        self.capacity.pending.fetch_sub(1, Ordering::Relaxed);
         let mut state = self.capacity.state.lock();
         state.generation = state.generation.wrapping_add(1);
         self.capacity.changed.notify_all();
     }
 
     /// Capture controls and the allocation bound in one owner-order section.
-    /// Notify capacity only after releasing owner.order.
+    /// Notify capacity only after releasing owner.order. With no control
+    /// pending it takes no lock: the bound alone is read.
     pub fn poll(
         &self,
         queue: &OwnerQueue,
         budget: usize,
         mut accept: impl FnMut(OrderedCommand),
     ) -> (u64, bool) {
+        // The bound first (Acquire): a control sent before an allocation
+        // below it was counted before that allocation released the bound, so
+        // the count read after it includes the control. A control that the
+        // count misses has a fence at or above the bound.
+        let below = queue.allocated_below();
+        if self.capacity.pending.load(Ordering::Relaxed) == 0
+            && !self.capacity.stopped.load(Ordering::Acquire)
+        {
+            // A full local queue takes nothing more, as the empty loop below.
+            return (if budget == 0 { queue.head() } else { below }, false);
+        }
         let mut received = 0;
         let mut disconnected = false;
         let bound = queue.capture_order(|next| {

@@ -299,8 +299,6 @@ total time divided by 256, NVMe/TCP over loopback on a CI runner (run
   control region version 9, the owner WAL root format 3, a stream SEAL format 6.
   Unknown config keys fail at parse.
 
-> Open: removal of the non-live append path.
-
 ### Stream bound
 
 The control region holds one stream per owner and retained generation that
