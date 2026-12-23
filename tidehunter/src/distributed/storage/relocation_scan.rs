@@ -91,7 +91,7 @@ pub struct RelocationPage {
     /// retired interval: the stream's oldest unretired position at `from`.
     pub start: u64,
     /// Adopted end of the stream when the page was taken. Below the requested
-    /// end the page is empty and the coordinator retries later.
+    /// end the page is empty.
     pub available_end: u64,
     pub batches: Vec<RelocationBatch>,
     /// Next cursor, or `None` once `end` is reached.
@@ -102,10 +102,9 @@ impl PartitionLog {
     /// Metadata of the complete batches in `[from, end)`, at most `max_bytes`
     /// of reply (one put at least). `end` must not
     /// exceed the adopted end; otherwise the page is empty with the current
-    /// `available_end`, a deferral and not an error. A deferred page raises a
-    /// barrier demand so the syncer's adoption publishes leased bytes above
-    /// the adopted end before it persists. Takes `state` only to copy the
-    /// root and adopted end; reads and decoding run without it.
+    /// `available_end`; the coordinator syncs its scan end before it asks, so
+    /// for it that is an error. Takes `state` only to copy the root and
+    /// adopted end; reads and decoding run without it.
     pub fn relocation_page(
         &self,
         from: RelocationCursor,
@@ -134,15 +133,6 @@ impl PartitionLog {
             }
         }
         if end > available_end {
-            // The cut is above the adopted end: leased bytes become visible
-            // in `appended_end` only when the syncer's adoption publishes
-            // them. Raise a barrier demand so the serving round adopts before
-            // it persists; the coordinator's next poll then sees the fresh
-            // end. Memory-only: this worker runs no file I/O, and a failed or
-            // ended frontier leaves the page deferred as before.
-            if let Some(frontier) = self.frontier.get() {
-                let _ = frontier.request_barrier_sync();
-            }
             return Ok(RelocationPage {
                 start,
                 available_end,
