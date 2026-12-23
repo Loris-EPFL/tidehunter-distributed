@@ -427,6 +427,32 @@ fn held_frames_reach_the_pages_as_appended() {
     );
 }
 
+/// A large frame that starts in the page an in-flight write ends in does not
+/// wait for it: its pages above that one are written beside it.
+#[test]
+fn a_held_frame_writes_its_free_pages_beside_an_in_flight_write() {
+    let mut scripted = ScriptedPages::new(Fixture::large_values(256 * 1024));
+    let max_write = 64 * page_end();
+    let mut disk = Vec::new();
+    let first = scripted.push_batch(scripted.fixture.value_batch(1, 100_000));
+    scripted.flush_into(&mut disk, 1, max_write);
+    let second = scripted.push_batch(scripted.fixture.value_batch(2, 100_000));
+    scripted.flush_into(&mut disk, 2, max_write);
+    let writes: Vec<_> = scripted
+        .pages
+        .inflight
+        .iter()
+        .map(|write| (write.start, write.end))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            (0, packed::page_ceil(first.1)),
+            (packed::page_ceil(first.1), packed::page_ceil(second.1)),
+        ]
+    );
+}
+
 /// A large frame is on the owner once its own write lands, whether or not the
 /// frame after it in its last page was written too.
 #[test]
