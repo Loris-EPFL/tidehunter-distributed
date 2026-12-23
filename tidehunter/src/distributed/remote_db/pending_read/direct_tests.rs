@@ -757,6 +757,35 @@ fn assert_next_reads_serve(case: &Case) {
     }
 }
 
+/// The read profile sample counts a failed read as selected and not completed.
+/// A retired member takes no sample, for its second read takes it.
+#[test]
+fn a_failed_read_takes_a_sample_and_a_retired_member_none() {
+    let case = Case::new(2);
+    let diagnostics = &case.reads.state.diagnostics;
+    let sample = || {
+        (
+            diagnostics.remaining.load(Ordering::Relaxed),
+            diagnostics.completed.load(Ordering::Relaxed),
+        )
+    };
+    diagnostics.remaining.store(4, Ordering::Relaxed);
+    case.reads.direct.arm_next_completion_result_for_test(512);
+    read_first(&case).expect_err("the short read fails");
+    assert_eq!(
+        sample(),
+        (3, 0),
+        "(samples left, completed) after a failure"
+    );
+    diagnostics.record_read::<()>(&Err(LocalDbError::with_kind(
+        std::io::ErrorKind::NotFound,
+        "retired member",
+    )));
+    assert_eq!(sample(), (3, 0), "a retired member takes no sample");
+    read_first(&case).expect("the next read returns the member");
+    assert_eq!(sample(), (2, 1), "(samples left, completed) after a read");
+}
+
 #[test]
 fn direct_short_read_on_a_live_controller_fails_only_that_read() {
     let case = Case::new(2);

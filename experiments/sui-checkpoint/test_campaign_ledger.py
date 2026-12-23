@@ -121,32 +121,6 @@ class ArtifactGate(unittest.TestCase):
             self.assertEqual(entry['status'], 'passed')
 
 
-class NotReached(unittest.TestCase):
-    """A point the replay cannot produce is labelled, not failed."""
-
-    def test_a_not_reached_cell_is_recorded_and_runs_again(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'ledger.json'
-            record = ledger.Ledger(path)
-            entry = record.begin(stage='stage1', cell_id='S1-4-during-flush-synchronous',
-                                 config_hash='h')
-            record.not_reached(entry, 'not reached: no flush in replay')
-            record.save()
-            loaded = ledger.Ledger(path)
-            loaded.load()
-            self.assertEqual(loaded.status('stage1', 'S1-4-during-flush-synchronous'),
-                             'not_reached')
-            self.assertIn('no flush in replay',
-                          loaded.entries[('stage1', 'S1-4-during-flush-synchronous')]['failure'])
-            planned = ledger.plan([dict(id='S1-4-during-flush-synchronous', stage='stage1',
-                                        config_hash='h')], loaded)
-            self.assertEqual([row['id'] for row in planned],
-                             ['S1-4-during-flush-synchronous'])
-
-    def test_the_status_is_part_of_the_admitted_set(self):
-        self.assertIn('not_reached', ledger.STATUSES)
-
-
 class Planning(unittest.TestCase):
     def ledger(self, statuses, hashes=None):
         value = ledger.Ledger()
@@ -208,11 +182,8 @@ class ReviewedCells(unittest.TestCase):
         ids = {row['id'] for row in ledger.MANUAL_SUI_CELLS}
         for required in ('S1-0-native', 'S1-1-native', 'S1-7-cache0-native',
                          'S1-7-cache128-native', 'S1-7-cache1000-native',
-                         'S1-7-blob1024-native', 'S1-8-native',
-                         'S1-4-mid-frame-native', 'S1-4-after-adoption-native'):
+                         'S1-7-blob1024-native', 'S1-8-native'):
             self.assertIn(required, ids)
-        self.assertNotIn('S1-4-during-flush-native', ids,
-                         'a native flush edge is unreachable')
 
     def test_the_production_geometry_is_the_default_and_the_mechanism_rows_force_theirs(self):
         for row in ledger.MANUAL_SUI_CELLS:
@@ -236,50 +207,11 @@ class ReviewedCells(unittest.TestCase):
         self.assertEqual(ledger.run_arguments(ledger.cell('M1-c4-native')),
                          ['--driver-concurrency', '4'])
 
-    def test_every_controller_loss_cell_paces_its_replay_for_the_mid_replay_point(self):
-        """S1-4/M7 must outlast the injection gate.
-
-        The measured node answers its endpoints ~4.4 s after it starts and the
-        unpaced replay of the 1,776-checkpoint fixture ends 8-9 s in, so the
-        fleet-A injections all landed on the start-up ramp (fleet A's
-        `S1-4-mid-frame-native` and `-synchronous` evidence). 34 ms per
-        checkpoint is 60.4 s of replay, half of it 30.2 s: past the gate and
-        with 30 s of replay left for the injector's preflight and verification.
-        """
-        paced = [row for row in ledger.MANUAL_SUI_CELLS
-                 if row['id'].startswith(('S1-4-', 'M7-'))]
-        self.assertEqual(len(paced), 4, 'two points x S1-4/M7 at native')
-        for row in paced:
-            with self.subTest(cell=row['id']):
-                self.assertEqual(ledger.run_arguments(row), ['--pacing-ms', '34'])
-                # Half of 1,776 x 34 ms is 30.2 s: 4.4 s of start-up plus the
-                # injector's 7 s preflight leave 18.8 s of margin.
-                self.assertGreater(1776 * 34 / 2000, 4.4 + 7.0)
-
     def test_a_reviewed_stage_is_the_only_filter(self):
         self.assertEqual({row['stage'] for row in ledger.cells('stage1')}, {'stage1'})
         self.assertEqual({row['stage'] for row in ledger.cells('stage2')}, {'stage2'})
         with self.assertRaises(ValueError):
             ledger.cells('stage3')
-
-
-class TerminalInvalid(unittest.TestCase):
-    """A second `not_reached` attempt is terminal (F22)."""
-
-    def test_an_invalid_cell_is_never_planned_again(self):
-        cells = [cell('a'), cell('b')]
-        value = ledger.Ledger()
-        entry = value.begin(stage='stage3', cell_id='a', config_hash='h')
-        value.invalidate(entry, 'not reached on attempt 2: no flush edge')
-        self.assertEqual([row['id'] for row in ledger.plan(cells, value)], ['b'])
-        self.assertEqual([row['id'] for row in ledger.plan(cells, value, only=['a'])], [])
-
-    def test_a_pending_not_reached_cell_still_runs_once_more(self):
-        cells = [cell('a')]
-        value = ledger.Ledger()
-        entry = value.begin(stage='stage3', cell_id='a', config_hash='h')
-        value.not_reached(entry, 'no flush edge')
-        self.assertEqual([row['id'] for row in ledger.plan(cells, value)], ['a'])
 
 
 if __name__ == '__main__':

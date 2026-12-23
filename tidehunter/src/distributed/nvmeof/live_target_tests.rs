@@ -1095,6 +1095,58 @@ fn write_protect_refuses_a_namespace_whose_identify_uuids_differ() {
     );
 }
 
+/// A power loss must not leave a marker whose file or file name is lost, so a
+/// marker is published only after both syncs: a failed one publishes nothing,
+/// also for the other files of its batch, and a retry succeeds.
+#[test]
+fn a_marker_is_published_only_after_its_file_and_directory_are_synced() {
+    for (batch, fail_directory) in [(false, false), (false, true), (true, false), (true, true)] {
+        let f = Fixture::new();
+        let manager = f.open().unwrap();
+        let directory = f._tmp.path().join("epoch");
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("wal");
+        fs::write(&path, [7u8; 4096]).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let second = LiveFileIdentity {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            ..f.file.clone()
+        };
+        let mut files = vec![&second];
+        if batch {
+            files.insert(0, &f.file);
+        }
+        let seal = || match batch {
+            true => manager.write_sealed_all(files.iter().copied()),
+            false => manager.write_sealed(&second),
+        };
+        FAIL_MARKED_SYNC.lock().push(if fail_directory {
+            directory.clone()
+        } else {
+            second.path.clone()
+        });
+
+        seal().unwrap_err();
+        for file in &files {
+            assert_eq!(manager.sealed_file(&file.path).unwrap(), None);
+        }
+        let pending = fs::read_dir(f.config.state_dir.join("sealed"))
+            .unwrap()
+            .count();
+        assert_eq!(pending, 0, "no staged marker is left");
+
+        seal().unwrap();
+        for file in &files {
+            assert_eq!(
+                manager.sealed_file(&file.path).unwrap().as_ref(),
+                Some(*file)
+            );
+        }
+    }
+}
+
 #[test]
 fn inode_reuse_on_different_wal_path_does_not_match_marker() {
     let f = Fixture::new();

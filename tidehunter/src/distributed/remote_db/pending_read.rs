@@ -408,8 +408,11 @@ impl ReadService {
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
     ) -> Result<Frames, LocalDbError> {
-        self.direct
-            .read_members(&[(node, *position)], deadline, trace, self.max_bytes())
+        let result =
+            self.direct
+                .read_members(&[(node, *position)], deadline, trace, self.max_bytes());
+        self.state.diagnostics.record_read(&result);
+        result
     }
 
     /// Read several members of one page on private rings owned by this calling
@@ -436,7 +439,10 @@ impl ReadService {
                 frames.extend(self.read_members_before(&members[split..], deadline, trace)?);
                 Ok(frames)
             }
-            result => result.map(Frames::into_vec),
+            result => {
+                self.state.diagnostics.record_read(&result);
+                result.map(Frames::into_vec)
+            }
         }
     }
 
