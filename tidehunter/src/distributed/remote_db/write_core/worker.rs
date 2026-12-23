@@ -105,6 +105,7 @@ impl ClientWorker {
         // start); recording is opt-in so no other route retains an entry, and the
         // worker drains it after each submission.
         client.enable_lease_reservations();
+        let granted_end = client.granted_end();
         let thread_wake = Arc::clone(&worker_wake);
         let leased_write_window = client.leased_write_window();
         let client = Arc::new(Mutex::new(client));
@@ -1172,6 +1173,7 @@ impl ClientWorker {
         sender.set_worker(thread.thread().clone());
         Ok(Self {
             client,
+            granted_end,
             sender: Some(Arc::new(sender)),
             worker_wake,
             thread: Mutex::new(Some(thread)),

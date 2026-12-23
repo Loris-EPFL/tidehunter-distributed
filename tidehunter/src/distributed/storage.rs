@@ -45,7 +45,7 @@ const LIVE_REGISTRATION: &str = "partition-live-nvmeof-v1";
 const LIVE_FRONTIER: &str = "partition-live-frontier-v1";
 /// Exclusive end of the 45-bit stream offset space: a frame must end below
 /// this bound so its start offset fits the V5 packed address.
-const MAX_STREAM_END: u64 = 1u64 << 45;
+pub(crate) const MAX_STREAM_END: u64 = 1u64 << 45;
 
 /// Refuses a frame whose exclusive end reaches the 45-bit offset bound.
 fn check_stream_end(start: u64, len: u64) -> Result<(), StorageError> {

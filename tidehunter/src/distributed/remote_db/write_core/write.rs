@@ -410,6 +410,7 @@ impl WriteCore {
             } else {
                 first
             };
+            let owner = self.owner_with_room(owner, kind != WindowKind::Point)?;
             // Two complete-batch metadata vectors (slot and owner, each with
             // the member CRCs) and the reduced keys publication derives. Values
             // have only the caller input and one canonical encoding.
@@ -498,6 +499,26 @@ impl WriteCore {
             return pinned;
         }
         candidate_owners(next_owner_draw(), self.clients.len())
+    }
+
+    /// `owner`, or the next owner whose stream has room. `cold` batches
+    /// (relocation copies, cell drops) free space and keep a smaller reserve.
+    fn owner_with_room(&self, owner: usize, cold: bool) -> Result<usize, LocalDbError> {
+        let owners = self.clients.len();
+        (0..owners)
+            .map(|step| (owner + step) % owners)
+            .find(|&candidate| {
+                // Relaxed: a hint; the reserve covers a stale read.
+                let end = self.clients[candidate].granted_end.load(Ordering::Relaxed);
+                !self.room.full(candidate, end, cold)
+            })
+            .ok_or_else(|| {
+                LocalDbError::with_kind(
+                    std::io::ErrorKind::StorageFull,
+                    "every owner WAL stream is full; relocation frees files, a reopen starts \
+                     new streams",
+                )
+            })
     }
 
     /// Two choices: `first`, or `second` when it has fewer unfinished batches,
