@@ -195,7 +195,6 @@ impl Fixture {
         client
             .configure_live_nvme(
                 &LiveClientConfig {
-                    polled_writes: false,
                     host_nqn: "nqn.2026-01.test:leased".into(),
                     host_id: [1; 16],
                     owner_identities: Default::default(),
@@ -432,95 +431,6 @@ fn write_and_settle(client: &mut Client, batch: &tcp::CompleteBatch) -> tcp::Dur
     let receipt = write(client, batch);
     client.wait_leased_control(&mut Vec::new(), None).unwrap();
     receipt
-}
-
-#[test]
-fn polled_leased_frame_and_skip_complete_or_report_unsupported() {
-    use crate::distributed::nvmeof::live_io::{LiveIo, LiveIoError};
-    use crate::distributed::nvmeof::live_namespace::{LiveNamespace, LiveNamespaceAccess};
-    let unsupported = |errno| {
-        assert!(
-            matches!(errno, Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)),
-            "unexpected polled writer errno: {errno:?}"
-        );
-        eprintln!("local filesystem or kernel rejects polled writes: errno={errno:?}");
-    };
-    let unsupported_write = |client: &mut Client, error: super::super::TcpError| {
-        assert!(
-            error.to_string().starts_with("leased write failed"),
-            "unexpected polled writer error: {error}"
-        );
-        let io = &mut client.live_writer.as_mut().unwrap().io;
-        unsupported(io.last_write_errno());
-        assert_eq!(io.outstanding(), 0);
-        assert!(io.shutdown().unwrap().is_empty());
-    };
-    {
-        let fixture = Fixture::new(16384);
-        let mut client = fixture.writer();
-        let mut config = client.live_config.clone().unwrap();
-        config.polled_writes = true;
-        config.queue_geometry.poll_queues = 1;
-        client
-            .configure_live_nvme(
-                &config,
-                crate::distributed::remote_db::RemoteDatabaseConfig::MAX_OWNER_APPEND_OCCUPANCY,
-            )
-            .unwrap();
-        let leased = client.lease_live_extent(1).unwrap();
-        let path = leased.extent.segment.path.clone();
-        let namespace = LiveNamespace::open_local_file(
-            &path,
-            leased.binding.bytes,
-            leased.binding.block_size,
-            LiveNamespaceAccess::ReadWrite,
-        )
-        .unwrap();
-        client.install_leased_extent(leased).unwrap();
-        // The ordinary local fixture stays interrupt-driven. Replace only
-        // this test's queue so it exercises the actual leased completion path.
-        client.ensure_leased_queue().unwrap();
-        let io = match LiveIo::new(namespace, 4, config.max_inflight_bytes, true) {
-            Ok(io) => io,
-            Err(LiveIoError::Io(error)) => {
-                unsupported(error.raw_os_error());
-                return;
-            }
-            Err(error) => panic!("polled writer setup failed: {error}"),
-        };
-        client.live_writer.as_mut().unwrap().io = io;
-        let batch = fixture.page_batch(0, 1);
-        if let Err(error) = client.submit_and_drain_leased_group(
-            1,
-            vec![batch.clone()],
-            &WriteTimeline::default(),
-            2,
-        ) {
-            unsupported_write(&mut client, error);
-            return;
-        }
-        let cursor = client.live_leased.current.as_ref().unwrap().cursor();
-        if let Err(error) = client.write_leased_skip() {
-            unsupported_write(&mut client, error);
-            return;
-        }
-        client.drain_leased_flights(&mut Vec::new(), None).unwrap();
-        assert_eq!(client.live_writer.as_ref().unwrap().io.outstanding(), 0);
-        assert_eq!(fixture.metrics.snapshot().counts.completed_write_ops, 2);
-        let file = std::fs::File::open(path).unwrap();
-        let mut marker = [0; 8];
-        std::os::unix::fs::FileExt::read_exact_at(&file, &mut marker, cursor).unwrap();
-        assert_eq!(&marker, crate::crc::CrcFrame::skip_marker().as_ref());
-        // Local IOPOLL can reject an already-written block at close too,
-        // not just ring setup or the first write. Keep the documented
-        // unsupported outcome through the final closing skip as well.
-        if let Err(error) = client.close_live_writer(&mut Vec::new(), None) {
-            unsupported_write(&mut client, error);
-            return;
-        }
-        let log = fixture.node.inventory.lock().active(1).unwrap();
-        assert_eq!(log.receipt_count(), 1);
-    }
 }
 
 #[cfg(all(target_os = "linux", feature = "test-utils"))]
@@ -1040,8 +950,7 @@ fn omitted_optional_keys_default_and_removed_write_mode_is_rejected() {
         "max_inflight_requests": 4, "max_inflight_bytes": 65536,
         "connect_timeout_ms": 1000, "io_timeout_ms": 1000,
     });
-    let config: LiveClientConfig = serde_json::from_value(value.clone()).unwrap();
-    assert!(!config.polled_writes);
+    serde_json::from_value::<LiveClientConfig>(value.clone()).unwrap();
     for (key, refused) in [
         ("leased_durability", "synchronous"),
         ("leased_sync", "native"),
@@ -1289,26 +1198,6 @@ fn leased_checks_epoch_before_write() {
             .is_err()
     );
     assert_eq!(fixture.metrics.snapshot().counts.metadata_requests, 0);
-}
-
-#[test]
-fn polled_writes_require_a_poll_queue() {
-    let mut config: LiveClientConfig = serde_json::from_value(serde_json::json!({
-        "host_nqn": "nqn.2026-01.test:leased", "host_id": vec![1; 16],
-        "max_inflight_requests": 4, "max_inflight_bytes": 65536,
-        "connect_timeout_ms": 1000, "io_timeout_ms": 1000,
-        "polled_writes": true,
-    }))
-    .unwrap();
-    assert_eq!(
-        config.validate(),
-        Err("polled live writes require a poll queue")
-    );
-    config.queue_geometry.poll_queues = 1;
-    assert!(config.validate().is_ok());
-    config.polled_writes = false;
-    config.queue_geometry.poll_queues = 0;
-    assert!(config.validate().is_ok());
 }
 
 #[test]

@@ -82,9 +82,7 @@ class NextFleetCampaignTest(unittest.TestCase):
                      for selection, job in jobs.items()}
             expected = narrow if size == 16384 else wide
             self.assertEqual(names[native], expected)
-            # The polled read is a distributed transport option beside read-c1.
-            self.assertEqual(names[dist], expected if size == 16384 else
-                             expected[:1] + ["sweep-read-c1-polled"] + expected[1:])
+            self.assertEqual(names[dist], expected)
             matched_settings.compare_arm_jobs(jobs[native], jobs[dist])
         jobs[campaign.W3B]["paper"]["workloads"].pop()
         with self.assertRaisesRegex(matched_settings.MatchedSettingsError, "rows or their order"):
@@ -133,7 +131,6 @@ class NextFleetCampaignTest(unittest.TestCase):
             self.assertEqual(job["owner_count"], 5)
             self.assertEqual(job["coordinator_read_memory_allowance_bytes"], 512 * 1024**2)
             self.assertFalse(job.get("read_lanes"))
-            self.assertFalse(job.get("live_poll_queues"))
         for job in (campaign.fleet_cells(campaign.W3A)
                     + campaign.fleet_cells(campaign.W3B)):
             self.assertEqual(job["backend"], "native")
@@ -181,8 +178,8 @@ class NextFleetCampaignTest(unittest.TestCase):
                              101 * 1024 if selection in (campaign.W2N, campaign.W3A, campaign.W3B)
                              else 108 * 1024)
         self.assertEqual(prices[campaign.W2], (4, 9668, 3616))
-        self.assertEqual(prices[campaign.W1A], (4, 9668, 5694))
-        self.assertEqual(prices[campaign.W1B], (4, 9668, 5025))
+        self.assertEqual(prices[campaign.W1A], (4, 9668, 5592))
+        self.assertEqual(prices[campaign.W1B], (4, 9668, 4923))
         self.assertEqual(prices[campaign.W3A], (4, 1612, 984))
         self.assertEqual(prices[campaign.W3B], (3, 1210, 672))
         self.assertEqual(prices[campaign.W2N], (4, 1612, 603))
@@ -208,9 +205,9 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual([row["launchable"] for row in plan["windows"]],
                          [True] * 6)
         self.assertEqual([row["budget"]["spent_cents"] for row in plan["windows"]],
-                         [80542, 84158, 84761, 90455, 95480, 96464])
+                         [80542, 84158, 84761, 90353, 95276, 96260])
         self.assertEqual([row["budget"]["estimated_cents"] for row in plan["windows"]],
-                         [3616, 603, 5694, 5025, 984, 672])
+                         [3616, 603, 5592, 4923, 984, 672])
         self.assertEqual([row["budget"]["ceiling_cents"] for row in plan["windows"]],
                          [9668, 1612, 9668, 9668, 1612, 1210])
         self.assertEqual(plan["image_receipt"], {
@@ -221,7 +218,7 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual((plan["budget"]["cap_usd"], plan["budget"]["stop_usd"]),
                          (2500.0, 2500.0))
         self.assertEqual((plan["estimated_cents"], plan["admitted_ceiling_cents"]),
-                         (16594, 33438))
+                         (16390, 33438))
         self.assertEqual(plan["launchable_windows"], 6)
         text = campaign.format_plan(plan)
         self.assertNotIn("NOT LAUNCHABLE", text)
@@ -357,30 +354,6 @@ class NextFleetCampaignTest(unittest.TestCase):
                          campaign.W2_SUI_TOOL_SHA256)
         self.assertEqual(campaign.fleet_cells(campaign.W2N)[0]["sui_tool_sha256"],
                          campaign.W2N_SUI_TOOL_SHA256)
-
-    def test_workload_document_overrides_polled_queues(self):
-        options = {"path": "/tmp/db", "external_remote_config": {
-            "live_nvme": {"queue_geometry": {"io_queues": 4, "queue_size": 128,
-                                             "poll_queues": 0},
-                          "polled_writes": False}}}
-        calls = []
-        api = mock.MagicMock()
-        api.dump.side_effect = lambda path, value: calls.append((path, value))
-        workload = {"name": "sweep-write-c1-interrupt", "live_poll_queues": 0,
-                    "live_polled_writes": False}
-        paper_campaign._workload_config_document(
-            Path("/tmp/case"), None, options, workload, api)
-        self.assertEqual(calls[-1][0].name,
-                         "paper-config-row-sweep-write-c1-interrupt.json")
-        workload = {"name": "sweep-write-c1-polled", "live_poll_queues": 1,
-                    "live_polled_writes": True}
-        paper_campaign._workload_config_document(
-            Path("/tmp/case"), None, options, workload, api)
-        live = calls[-1][1]["external_remote_config"]["live_nvme"]
-        self.assertEqual(live["queue_geometry"]["poll_queues"], 1)
-        self.assertTrue(live["polled_writes"])
-        self.assertNotIn("read_lanes", calls[-1][1]["external_remote_config"])
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,6 @@ fn config(write_geometry: LiveQueueGeometry) -> LiveClientConfig {
         max_inflight_bytes: 4 * 1024 * 1024,
         connect_timeout_ms: 1000,
         io_timeout_ms: 1000,
-        polled_writes: false,
         queue_geometry: write_geometry,
         archive_io_queues: None,
         archive_queue_size: None,
@@ -45,7 +44,6 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
     let write = LiveQueueGeometry {
         io_queues: 4,
         queue_size: 128,
-        poll_queues: 0,
     };
     let reports: Vec<_> = (0..5).map(|_| report(1024, 1)).collect();
     let plans = plan_archive_open(&reports, &config(write), irdma())
@@ -73,7 +71,6 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
         LiveQueueGeometry {
             io_queues: 3,
             queue_size: 128,
-            poll_queues: 0,
         },
         "the budget gate reduces io_a only when needed"
     );
@@ -84,7 +81,6 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
         LiveQueueGeometry {
             io_queues: 2,
             queue_size: 128,
-            poll_queues: 0,
         },
         "the budget gate reduces io_a to two queues"
     );
@@ -96,7 +92,6 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
         LiveQueueGeometry {
             io_queues: 1,
             queue_size: 128,
-            poll_queues: 0,
         },
         "the tightest fitting geometry is one I/O queue"
     );
@@ -160,7 +155,6 @@ fn cpu_queue_count_is_a_soft_preference() {
     let write = LiveQueueGeometry {
         io_queues: 4,
         queue_size: 128,
-        poll_queues: 0,
     };
     let reports: Vec<_> = (0..5).map(|_| report(1024, 1)).collect();
     let plans = plan_archive_open(&reports, &config(write), irdma())
@@ -168,27 +162,12 @@ fn cpu_queue_count_is_a_soft_preference() {
     let queues: u32 = plans
         .iter()
         .map(|plan| {
-            (plan.write_geometry.io_queues + plan.write_geometry.poll_queues + 1)
-                + plan.archive_shards * (plan.geometry.io_queues + plan.geometry.poll_queues + 1)
+            (plan.write_geometry.io_queues + 1)
+                + plan.archive_shards * (plan.geometry.io_queues + 1)
         })
         .sum();
     assert_eq!(queues, 50, "the worked example has 50 connected queues");
     assert!(queues > 16, "the queue count exceeds the CPU count");
-}
-
-#[test]
-fn polled_write_rows_keep_their_poll_queue() {
-    let write = LiveQueueGeometry {
-        io_queues: 4,
-        queue_size: 128,
-        poll_queues: 1,
-    };
-    let plans = plan_archive_open(&[report(1024, 1)], &config(write), irdma())
-        .expect("polled archive geometry fits");
-    assert_eq!(
-        plans[0].geometry, write,
-        "a polled row keeps its poll queue and base read geometry"
-    );
 }
 
 #[test]
@@ -215,7 +194,6 @@ fn budget_exhaustion_is_typed_and_names_the_geometry() {
         LiveQueueGeometry {
             io_queues: 1,
             queue_size: 16,
-            poll_queues: 0,
         },
         "the refusal names the selected archive geometry"
     );
@@ -246,7 +224,6 @@ fn configured_archive_read_io_cap_lowers_the_geometry() {
     let write = LiveQueueGeometry {
         io_queues: 4,
         queue_size: 128,
-        poll_queues: 0,
     };
     let mut capped = config(write);
     capped.archive_read_io_cap = Some(2);
@@ -257,7 +234,6 @@ fn configured_archive_read_io_cap_lowers_the_geometry() {
         LiveQueueGeometry {
             io_queues: 2,
             queue_size: 128,
-            poll_queues: 0,
         },
         "the configured cap lowers the archive read I/O queue count"
     );
@@ -276,7 +252,6 @@ fn tcp_has_no_mr_qp_budget() {
     let write = LiveQueueGeometry {
         io_queues: 4,
         queue_size: 128,
-        poll_queues: 0,
     };
     let plans = plan_archive_open(&[report(1024, 1)], &config(write), None)
         .expect("TCP has no MR/QP limit");
@@ -296,7 +271,6 @@ fn rdma_like_limit_refuses_before_any_connect() {
         LiveQueueGeometry {
             io_queues: 1,
             queue_size: 16,
-            poll_queues: 0,
         },
         "the refusal names the smallest archive geometry"
     );
@@ -309,7 +283,6 @@ fn archive_geometry_defaults_to_128_and_explicit_override_wins() {
     let write = LiveQueueGeometry {
         io_queues: 4,
         queue_size: 32,
-        poll_queues: 0,
     };
     let plans = plan_archive_open(&[report(1024, 1)], &config(write), irdma())
         .expect("the default archive geometry fits the irdma budget");
@@ -318,7 +291,6 @@ fn archive_geometry_defaults_to_128_and_explicit_override_wins() {
         LiveQueueGeometry {
             io_queues: 4,
             queue_size: 128,
-            poll_queues: 0,
         },
         "the archive queue size defaults to 128, not the base queue size"
     );
@@ -331,7 +303,6 @@ fn archive_geometry_defaults_to_128_and_explicit_override_wins() {
         LiveQueueGeometry {
             io_queues: 4,
             queue_size: 32,
-            poll_queues: 0,
         },
         "archive_queue_size overrides the default"
     );
@@ -344,7 +315,6 @@ fn archive_geometry_defaults_to_128_and_explicit_override_wins() {
         LiveQueueGeometry {
             io_queues: 8,
             queue_size: 128,
-            poll_queues: 0,
         },
         "archive_io_queues overrides the base geometry"
     );
@@ -363,7 +333,6 @@ fn budget_gate_reduces_the_explicit_archive_geometry() {
     let write = LiveQueueGeometry {
         io_queues: 4,
         queue_size: 128,
-        poll_queues: 0,
     };
     let mut explicit = config(write);
     explicit.archive_io_queues = Some(8);
@@ -384,7 +353,6 @@ fn budget_gate_reduces_the_explicit_archive_geometry() {
         LiveQueueGeometry {
             io_queues: 1,
             queue_size: 128,
-            poll_queues: 0,
         },
         "the budget gate reduces the explicit archive geometry to one queue"
     );
@@ -395,7 +363,6 @@ fn configured_cap_still_caps_the_explicit_archive_geometry() {
     let write = LiveQueueGeometry {
         io_queues: 4,
         queue_size: 128,
-        poll_queues: 0,
     };
     let mut capped = config(write);
     capped.archive_io_queues = Some(8);
@@ -407,7 +374,6 @@ fn configured_cap_still_caps_the_explicit_archive_geometry() {
         LiveQueueGeometry {
             io_queues: 2,
             queue_size: 128,
-            poll_queues: 0,
         },
         "an explicit cap lowers the explicit archive geometry"
     );
@@ -427,7 +393,6 @@ fn archive_queue_size_override_sets_the_archive_queue_size() {
     let write = LiveQueueGeometry {
         io_queues: 4,
         queue_size: 128,
-        poll_queues: 0,
     };
     let mut sized = config(write);
     sized.archive_queue_size = Some(32);
@@ -438,7 +403,6 @@ fn archive_queue_size_override_sets_the_archive_queue_size() {
         LiveQueueGeometry {
             io_queues: 4,
             queue_size: 32,
-            poll_queues: 0,
         },
         "archive_queue_size overrides the base queue size"
     );
@@ -449,7 +413,6 @@ fn w1a_budget_usage_is_5440_mr_and_80_qp() {
     let write = LiveQueueGeometry {
         io_queues: 4,
         queue_size: 32,
-        poll_queues: 0,
     };
     let reports: Vec<_> = (0..5).map(|_| report(1024, 1)).collect();
     let exact = plan_archive_open(&reports, &config(write), Some(budget(5440, 80)))

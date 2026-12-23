@@ -407,7 +407,7 @@ def main(argv=None):
                 'port_id': service,
                 'max_databases': 1,
                 'max_inflight_requests': 32,
-                'queue_geometry': {'io_queues': 4, 'queue_size': 128, 'poll_queues': 0},
+                'queue_geometry': {'io_queues': 4, 'queue_size': 128},
                 'max_inflight_bytes': 16 * 1024 * 1024,
                 'connect_timeout_ms': 30000,
                 'io_timeout_ms': 30000,

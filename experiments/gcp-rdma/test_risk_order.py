@@ -18,9 +18,9 @@ class RiskOrderTests(unittest.TestCase):
         self.assertEqual(digest, risk_order.READS_GEOMETRY_MATRIX_SHA256)
         spec = manual_campaign.REVIEWED_SPECS["nvmeof_reads_geometry"]
         self.assertEqual(spec["suite"], "kv")
-        self.assertEqual(spec["job_count"], 74)
+        self.assertEqual(spec["job_count"], 72)
         self.assertEqual(spec["matrix_sha256"], digest)
-        document = {"matrix_sha256": digest, "planned_cases": 74,
+        document = {"matrix_sha256": digest, "planned_cases": 72,
                     "case_ids": [j["case_id"] for j in jobs]}
         self.assertTrue(risk_order.validate_order(jobs, document))
         with self.assertRaises(ValueError):

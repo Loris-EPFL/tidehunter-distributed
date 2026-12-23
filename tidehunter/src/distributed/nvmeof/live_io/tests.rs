@@ -244,141 +244,6 @@ fn a_replaced_namespace_takes_the_next_writes() {
 }
 
 #[test]
-fn polled_ring_reads_or_reports_unsupported() {
-    fn unsupported(error: LiveIoError) {
-        let LiveIoError::Io(error) = error else {
-            panic!("polled read failed without an OS unsupported error: {error}");
-        };
-        assert!(
-            matches!(
-                error.raw_os_error(),
-                Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
-            ),
-            "unexpected polled I/O error: {error}"
-        );
-        eprintln!("local filesystem or kernel rejects polled I/O: {error}");
-    }
-
-    let (_dir, mut interrupt) = fixture();
-    let expected = write_pattern(&mut interrupt, 0, 17);
-    let mut polled = match LiveIo::new(
-        interrupt.namespace.as_ref().unwrap().clone(),
-        4,
-        65536,
-        true,
-    ) {
-        Ok(io) => io,
-        Err(error) => {
-            unsupported(error);
-            return;
-        }
-    };
-    let timeout = Duration::from_millis(10);
-    let before_wait = (polled.stats.submit_ns, polled.stats.submissions);
-    let started = Instant::now();
-    assert!(!polled.wait(timeout).unwrap());
-    assert!(started.elapsed() >= timeout);
-    assert!(
-        started.elapsed() < crate::distributed::test_bounds::PROGRESS_CAP,
-        "polled wait exceeded its hang guard"
-    );
-    assert_eq!(
-        (polled.stats.submit_ns, polled.stats.submissions),
-        before_wait
-    );
-    assert_eq!(
-        polled
-            .submit_reads(1, &[(20, 64)], Instant::now() + Duration::from_secs(10))
-            .unwrap(),
-        LiveSubmitOutcome::Submitted
-    );
-    assert!(polled.wait(Duration::from_secs(10)).unwrap());
-    let mut completions = polled.progress().unwrap();
-    assert_eq!(
-        completions.len(),
-        1,
-        "the polled CQE retires exactly one completion"
-    );
-    let completed = completions.remove(0);
-    match completed.result {
-        Ok(LiveIoResult::Reads(records)) => {
-            assert_eq!(records.len(), 1);
-            assert_eq!(&records[0][..], &expected[20..84]);
-        }
-        Err(error) => unsupported(error),
-        Ok(LiveIoResult::Written | LiveIoResult::Flushed) => {
-            panic!("polled read returned a write completion")
-        }
-    }
-    assert_eq!(polled.outstanding(), 0);
-    assert!(polled.shutdown().unwrap().is_empty());
-}
-
-#[test]
-fn polled_ring_writes_or_reports_unsupported() {
-    let (_dir, interrupt) = fixture();
-    let mut polled = match LiveIo::new(
-        interrupt.namespace.as_ref().unwrap().clone(),
-        4,
-        65536,
-        true,
-    ) {
-        Ok(io) => io,
-        Err(LiveIoError::Io(error)) => {
-            assert_iopoll_unsupported(error.raw_os_error());
-            return;
-        }
-        Err(error) => panic!("polled write ring setup failed: {error}"),
-    };
-    let expected = vec![0xa5; 4096];
-    for id in [1, 2] {
-        assert_eq!(
-            polled
-                .submit_write(id, 0, &expected, Instant::now() + Duration::from_secs(10))
-                .unwrap(),
-            LiveSubmitOutcome::Submitted
-        );
-        assert!(polled.wait(Duration::from_secs(10)).unwrap());
-        let mut completions = polled.progress().unwrap();
-        assert_eq!(
-            completions.len(),
-            1,
-            "the polled write retires exactly one completion"
-        );
-        let completed = completions.remove(0);
-        assert_eq!(completed.id, id);
-        match completed.result {
-            Ok(LiveIoResult::Written) => {}
-            Err(LiveIoError::UnknownWrite) => {
-                assert_iopoll_unsupported(polled.last_write_errno());
-                assert_eq!(polled.outstanding(), 0);
-                assert!(polled.shutdown().unwrap().is_empty());
-                return;
-            }
-            result => panic!("unexpected polled write completion: {result:?}"),
-        }
-    }
-    let mut actual = vec![0; 4096];
-    std::os::unix::fs::FileExt::read_exact_at(
-        &std::fs::File::open(_dir.path().join("wal")).unwrap(),
-        &mut actual,
-        0,
-    )
-    .unwrap();
-    assert_eq!(actual, expected);
-    assert_eq!(polled.stats().completed_write_ops, 2);
-    assert!(polled.shutdown().unwrap().is_empty());
-}
-
-fn assert_iopoll_unsupported(errno: Option<i32>) {
-    assert!(
-        matches!(errno, Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)),
-        "unexpected polled I/O errno: {errno:?}"
-    );
-    eprintln!("local filesystem or kernel rejects polled I/O: errno={errno:?}");
-}
-
-#[test]
 fn owned_write_buffer_recycles_on_drop_success_and_failed_cqe() {
     let (_dir, mut io) = fixture_limits(8192, 2, 8191);
     let initial = io.credit();
@@ -688,7 +553,7 @@ fn fixture_limits(bytes: u64, slots: usize, budget: usize) -> (tempdir::TempDir,
     file.set_len(bytes).unwrap();
     let namespace =
         LiveNamespace::open_local_file(&path, bytes, 4096, LiveNamespaceAccess::ReadWrite).unwrap();
-    let io = LiveIo::new(namespace, slots, budget, false).unwrap();
+    let io = LiveIo::new(namespace, slots, budget).unwrap();
     (dir, io)
 }
 fn completion(io: &mut LiveIo) -> LiveCompletion {
@@ -757,7 +622,7 @@ fn attached_files_read_the_selected_namespace_and_reject_wrong_block_size() {
     ));
     let namespace =
         LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadShared).unwrap();
-    let mut readonly = LiveIo::new(namespace, 2, 16384, false).unwrap();
+    let mut readonly = LiveIo::new(namespace, 2, 16384).unwrap();
     assert!(matches!(
         readonly.submit_write(3, 0, &[0; 4096], deadline),
         Err(LiveIoError::Invalid("namespace is read only"))
@@ -937,7 +802,7 @@ fn blocks_returned_together_never_queue_more_bytes_than_the_budget() {
     let namespace =
         LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadWrite).unwrap();
     // Eight slots (so the channel could hold eight blocks) but a budget of two.
-    let mut io = LiveIo::new(namespace, 8, 2 * block, false).unwrap();
+    let mut io = LiveIo::new(namespace, 8, 2 * block).unwrap();
     let data = write_pattern(&mut io, 0, 9);
     // Lent blocks leave the budget, so all eight reads succeed and stay retained.
     let retained: Vec<Bytes> = (0..8)
@@ -2054,7 +1919,7 @@ fn direct_read_ring_reads_two_namespaces_in_one_submit_and_wait() {
     let second =
         LiveNamespace::open_local_file(&second_path, 8192, 4096, LiveNamespaceAccess::ReadShared)
             .unwrap();
-    let mut ring = LiveIo::new_read_ring(4096, 8, 128 * 1024, false).unwrap();
+    let mut ring = LiveIo::new_read_ring(4096, 8, 128 * 1024).unwrap();
     let plan = ring
         .plan_read_request_direct(&[
             (first.file.as_raw_fd(), 8192, 17, 13),
@@ -2109,7 +1974,7 @@ fn direct_read_completion_names_the_failed_descriptor() {
         .open(&bad_path)
         .unwrap();
     let bad_fd = bad_file.as_raw_fd();
-    let mut ring = LiveIo::new_read_ring(4096, 4, 128 * 1024, false).unwrap();
+    let mut ring = LiveIo::new_read_ring(4096, 4, 128 * 1024).unwrap();
     let plan = ring
         .plan_read_request_direct(&[
             (good.file.as_raw_fd(), 4096, 0, 512),
@@ -2147,7 +2012,7 @@ fn direct_read_ring_bounds_its_retained_buffer_cache() {
     let namespace =
         LiveNamespace::open_local_file(&path, bytes as u64, 4096, LiveNamespaceAccess::ReadShared)
             .unwrap();
-    let mut ring = LiveIo::new_read_ring(4096, 4, 256 * 1024, false).unwrap();
+    let mut ring = LiveIo::new_read_ring(4096, 4, 256 * 1024).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let small = ring
         .plan_read_request_direct(&[(namespace.file.as_raw_fd(), bytes as u64, 64, 512)])
@@ -2205,7 +2070,7 @@ fn direct_read_ring_retries_an_eagain_submit() {
     std::fs::write(&path, &expected).unwrap();
     let namespace =
         LiveNamespace::open_local_file(&path, 8192, 4096, LiveNamespaceAccess::ReadShared).unwrap();
-    let mut ring = LiveIo::new_read_ring(4096, 4, 128 * 1024, false).unwrap();
+    let mut ring = LiveIo::new_read_ring(4096, 4, 128 * 1024).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let plan = ring
         .plan_read_request_direct(&[(namespace.file.as_raw_fd(), 8192, 0, 512)])
@@ -2256,7 +2121,7 @@ fn direct_read_ring_retries_a_merged_range_after_eio() {
     let namespace =
         LiveNamespace::open_local_file(&path, 16384, 4096, LiveNamespaceAccess::ReadShared)
             .unwrap();
-    let mut ring = LiveIo::new_read_ring(4096, 4, 128 * 1024, false).unwrap();
+    let mut ring = LiveIo::new_read_ring(4096, 4, 128 * 1024).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let plan = ring
         .plan_read_request_direct(&[(namespace.file.as_raw_fd(), 16384, 0, 16384)])

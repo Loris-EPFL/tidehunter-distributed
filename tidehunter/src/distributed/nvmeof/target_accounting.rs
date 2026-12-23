@@ -69,11 +69,10 @@ impl fmt::Display for ControllerBudgetExhausted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "controller budget exhausted: archive geometry {io}/{poll}/{size} needs \
+            "controller budget exhausted: archive geometry {io}/{size} needs \
              {requested_mr} MRs and {requested_qp} QPs; owner uses {used_mr}/{used_qp}; \
              bound is {max_mr} MRs and {max_qp} QPs",
             io = self.geometry.io_queues,
-            poll = self.geometry.poll_queues,
             size = self.geometry.queue_size,
             requested_mr = self.requested_mr,
             requested_qp = self.requested_qp,

@@ -2340,7 +2340,7 @@ class KernelProbeReportTests(unittest.TestCase):
             path = directory / "nvmeof_floor_result.json"
             path.write_text(json.dumps({
                 "schema": 1, "case_id": job["case_id"], "kind": "nvmeof_floor",
-                "owner_index": job["owner_index"], "io_mode": job["io_mode"],
+                "owner_index": job["owner_index"],
                 "queue_geometry": job["queue_geometry"], "workload": workload,
                 "points": [{"queue_depth": depth, "pattern": workload["rw"], "iops": 1000.0,
                             "total_ios": 1000, "mean_ns": 80000.0, "p50_ns": 78000.0,
@@ -2354,7 +2354,7 @@ class KernelProbeReportTests(unittest.TestCase):
             path = directory / "trace_result.json"
             path.write_text(json.dumps({
                 "schema": 1, "case_id": job["case_id"], "kind": "nvmeof_stage_trace",
-                "owner_index": job["owner_index"], "io_mode": job["io_mode"],
+                "owner_index": job["owner_index"],
                 "queue_geometry": job["queue_geometry"], "workload": job["workload"],
                 "parsed": {"coordinator": {"host": {"count": 1}, "target": {"count": 0}},
                            "owner": {"host": {"count": 0}, "target": {"count": 1}}},

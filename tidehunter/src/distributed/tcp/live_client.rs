@@ -81,10 +81,7 @@ pub struct LiveClientConfig {
     pub max_inflight_bytes: usize,
     pub connect_timeout_ms: u64,
     pub io_timeout_ms: u64,
-    /// Use IOPOLL for leased writes; requires a controller poll queue.
-    /// No write sets FUA or DSYNC, polled or not; the owner's sync makes it durable.
-    #[serde(default)]
-    pub polled_writes: bool,
+    /// No write sets FUA or DSYNC; the owner's sync makes it durable.
     #[serde(default)]
     pub queue_geometry: LiveQueueGeometry,
     /// Optional explicit archive I/O queue count. Absent uses
@@ -165,8 +162,6 @@ struct LiveClientConfigInput {
     io_timeout_ms: u64,
     #[serde(default, deserialize_with = "accept_only_native_leased_durability")]
     leased_durability: (),
-    #[serde(default)]
-    polled_writes: bool,
     #[serde(default, deserialize_with = "reject_removed_inline_reads")]
     inline_reads: (),
     #[serde(default)]
@@ -200,7 +195,6 @@ impl<'de> serde::Deserialize<'de> for LiveClientConfig {
             max_inflight_bytes: input.max_inflight_bytes,
             connect_timeout_ms: input.connect_timeout_ms,
             io_timeout_ms: input.io_timeout_ms,
-            polled_writes: input.polled_writes,
             queue_geometry: input.queue_geometry,
             archive_io_queues: input.archive_io_queues,
             archive_queue_size: input.archive_queue_size,
@@ -317,7 +311,6 @@ impl LiveClientConfig {
             max_inflight_bytes: self.max_inflight_bytes,
             connect_timeout_ms: self.connect_timeout_ms,
             io_timeout_ms: self.io_timeout_ms,
-            polled_writes: self.polled_writes,
             queue_geometry: self.queue_geometry,
             archive_io_queues: self.archive_io_queues,
             archive_queue_size: self.archive_queue_size,
@@ -346,10 +339,6 @@ impl LiveClientConfig {
                 return Err("invalid or duplicate live NVMe-oF owner initiator identity");
             }
         }
-        if self.polled_writes && self.queue_geometry.poll_queues == 0 {
-            return Err("polled live writes require a poll queue");
-        }
-
         if self
             .archive_io_queues
             .is_some_and(|queues| !(1..=16).contains(&queues))
@@ -2839,7 +2828,6 @@ impl super::Client {
         target: crate::distributed::nvmeof::live_connect::LiveConnectTarget,
         namespace: Arc<crate::distributed::nvmeof::live_namespace::LiveNamespace>,
         lease: Option<Arc<crate::distributed::nvmeof::live_pool::LiveControllerLease>>,
-        polled: bool,
     ) -> Result<LiveWriteQueue, super::TcpError> {
         if let Some(mut queue) = previous {
             queue
@@ -2863,7 +2851,6 @@ impl super::Client {
             namespace,
             config.max_inflight_requests,
             config.max_inflight_bytes,
-            polled,
         )
         .map_err(super::TcpError::component)?;
         io.configure_write_pool(self.leased_write_window(), self.leased_write_frame_bytes()?)
@@ -2983,8 +2970,7 @@ impl super::Client {
                 LiveNamespaceAccess::ReadWrite,
             )
             .map_err(super::TcpError::component)?;
-            self.live_writer =
-                Some(self.queue_for(previous, target, Arc::new(namespace), None, false)?);
+            self.live_writer = Some(self.queue_for(previous, target, Arc::new(namespace), None)?);
             if !reused {
                 self.register_leased_worker_wake();
             }
@@ -3103,9 +3089,7 @@ impl super::Client {
                 },
             );
         }
-        let polled = config.polled_writes;
-        self.live_writer =
-            Some(self.queue_for(previous, target, namespace, Some(lease), polled)?);
+        self.live_writer = Some(self.queue_for(previous, target, namespace, Some(lease))?);
         if !reused {
             self.register_leased_worker_wake();
         }
@@ -3153,13 +3137,6 @@ impl super::Client {
 
     fn register_leased_worker_wake(&mut self) {
         self.live_leased.worker_wake_registered = false;
-        if self
-            .live_config
-            .as_ref()
-            .is_some_and(|config| config.polled_writes)
-        {
-            return;
-        }
         if let (Some(fd), Some(writer)) = (self.live_leased.worker_wake, &mut self.live_writer) {
             if writer.io.register_worker_wake(fd).is_ok() {
                 self.live_leased.worker_wake_registered = true;
@@ -4233,13 +4210,7 @@ impl super::Client {
         // One call covers at most the clamp window and never runs past the
         // flight deadline; the caller repeats it until that deadline.
         let window_end = deadline.min(now + LEASED_WAIT_CLAMP);
-        let polled = self
-            .live_config
-            .as_ref()
-            .is_some_and(|config| config.polled_writes);
-        // An IOPOLL ring is already driven by short non-blocking enters, so the
-        // spin below would only repeat its work.
-        if !polled && !remaining.is_zero() && self.wait_spin_enabled() {
+        if !remaining.is_zero() && self.wait_spin_enabled() {
             if self.leased_spin_expected(now) {
                 // The spin is dead time for a frame whose SQE the kernel has
                 // not received: enter it first, so the spin cannot delay the
@@ -4268,11 +4239,9 @@ impl super::Client {
             .live_writer
             .as_mut()
             .ok_or_else(|| super::TcpError::new("live queue missing"))?;
-        let waited = writer.io.wait(if polled {
-            std::time::Duration::ZERO
-        } else {
-            window_end.saturating_duration_since(Instant::now())
-        });
+        let waited = writer
+            .io
+            .wait(window_end.saturating_duration_since(Instant::now()));
         let completed = match waited {
             Ok(completed) => completed,
             Err(error) => {
@@ -4284,7 +4253,7 @@ impl super::Client {
             }
         };
         if let Some(counters) = &self.live_counters {
-            counters.record_leased_worker_wait(!polled && !completed);
+            counters.record_leased_worker_wait(!completed);
         }
         Ok(())
     }

@@ -72,7 +72,6 @@ class PerfSpecTest(unittest.TestCase):
         self.assertEqual({cell['read_cache_bytes'] for cell in cells.values()}, {0})
         self.assertEqual({cell['value_cache_size'] for cell in cells.values()}, {0})
         self.assertEqual({cell['io_queues'] for cell in cells.values()}, {4, 8, 16})
-        self.assertEqual({cell['poll_queues'] for cell in cells.values()}, {0, 1, 2})
         self.assertEqual({cell['offered_ops_per_second'] for cell in cells.values()},
                          {None, 50_000, 100_000, 200_000, 400_000, 800_000})
         self.assertEqual({cell.get('batch_size') for cell in cells.values()
@@ -92,7 +91,7 @@ class PerfSpecTest(unittest.TestCase):
         two_tier = manual._reviewed_jobs(manual.two_tier_spec())
         self.assertEqual(manual._digest(manual._json(two_tier)), manual.TWO_TIER_MATRIX_SHA256)
         self.assertEqual(manual.TWO_TIER_MATRIX_SHA256,
-                         '901970a0e921694d10adcf8e2cf72be37d4206d2e47bf6cec27b4114ecb42e15')
+                         'd0f1185155fa43b7fa16c7bbeb33d853440487cb0332b732d2a28c816cd419ec')
 
     def test_dry_run_prints_cells_window_and_gate(self):
         with mock.patch.object(manual.gcp_budget, 'load', return_value=planned_budget(370.0)):
@@ -163,11 +162,10 @@ class PreparedAdmissionTest(unittest.TestCase):
             emitted = config['backend']['options']
             actual = emitted['external_remote_config']
             if job.get('live_io_queues') is not None:
-                # A queue probe pins the io queue count; its poll count is the
-                # cell's own reviewed value (zero unless the cell polls).
+                # A queue probe pins the io queue count.
                 self.assertEqual(actual['live_nvme']['queue_geometry'],
-                                 {'io_queues': job['live_io_queues'], 'queue_size': 128,
-                                  'poll_queues': job.get('live_poll_queues', 0)}, job['case_id'])
+                                 {'io_queues': job['live_io_queues'], 'queue_size': 128},
+                                 job['case_id'])
             if job.get('perf_family'):
                 planned = cloud.perf_planned_knobs(job)
                 self.assertEqual(emitted['coordinator_read_cache_bytes'],

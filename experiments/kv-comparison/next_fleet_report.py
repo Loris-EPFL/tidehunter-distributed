@@ -155,8 +155,23 @@ def _case_directories(root, scratch):
             yield receipt.parent
 
 
+def _with_archived_rows(wanted, job):
+    """`wanted` with the polled read rows that an archived cell's own job states,
+    at their place. NVMe-oF polling was removed, so no current cell has them.
+    """
+    rows = list(wanted["paper"]["workloads"])
+    names = {row["name"] for row in rows}
+    for index, row in enumerate(job["paper"]["workloads"]):
+        if row.get("live_poll_queues") is not None and row["name"] not in names:
+            rows.insert(index, row)
+    return {**wanted, "paper": {**wanted["paper"], "workloads": rows}}
+
+
 def load_round(directories, expected, scratch, plan=None):
-    """The cases of one round, exactly the expected cells."""
+    """The cases of one round, exactly the expected cells.
+
+    A cell with archived polled rows adds them to its entry of `expected`.
+    """
     cells = {}
     for root in directories:
         for directory in _case_directories(root, scratch):
@@ -171,6 +186,7 @@ def load_round(directories, expected, scratch, plan=None):
             case = {"dir": directory, "receipt": receipt, "job": job, "key": key}
             if selection not in RESTORE:
                 case["result"] = _json(directory / "paper_result.json")
+                expected[key] = _with_archived_rows(expected[key], job)
                 _check_workloads(case, expected[key], plan and plan[key]["phases"])
             cells[key] = case
     return cells
@@ -889,7 +905,7 @@ def write_report(out, skeleton, data, skipped, rounds, verdicts, ran, facts):
 def build(rounds_spec, out, *, manifest=None, rehearsal=False, tool_receipts=(),
           accept_missing=(), skeleton=SKELETON):
     """Collect, check and write the report; returns the repeat plan."""
-    expected = definitions(rehearsal)
+    expected = dict(definitions(rehearsal))
     history = _json(NOISE)
     _require(len(rounds_spec) <= MAX_ROUNDS, f"at most {MAX_ROUNDS} rounds")
     with tempfile.TemporaryDirectory() as temp:
@@ -905,6 +921,7 @@ def build(rounds_spec, out, *, manifest=None, rehearsal=False, tool_receipts=(),
                                    expected)
             wanted = expected if plan is None else {key: expected[key] for key in plan}
             rounds[name] = load_round(directories, wanted, scratch, plan)
+            expected.update((key, wanted[key]) for key in rounds[name])
             absent = sorted(
                 f"{selection}:{size}" for selection, size in set(wanted) - set(rounds[name])
                 if f"{name}:{selection}:{size}" not in accept_missing)

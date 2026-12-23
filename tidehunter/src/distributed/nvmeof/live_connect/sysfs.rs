@@ -44,7 +44,7 @@ pub(super) fn verify_queue_geometry(
         .parse::<u32>()
         .map_err(|_| invalid("invalid controller queue size"))?;
     // queue_count includes the admin queue; sqsize is zero-based.
-    if count != geometry.io_queues + geometry.poll_queues + 1 || size != geometry.queue_size - 1 {
+    if count != geometry.io_queues + 1 || size != geometry.queue_size - 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unexpected controller queue geometry: queue_count={count}, sqsize={size}"),

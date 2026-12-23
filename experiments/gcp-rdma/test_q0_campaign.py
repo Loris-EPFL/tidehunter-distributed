@@ -254,7 +254,7 @@ class DispatchTests(unittest.TestCase):
         nqn = 'nqn.2014-08.org.nvmexpress:uuid:01234567-89ab-4def-8123-456789abcdef'
         keys = ('max_inflight_requests', 'max_inflight_bytes', 'connect_timeout_ms',
                 'io_timeout_ms', 'inline_reads', 'queue_geometry', 'export_mode',
-                'polled_writes', 'leased_write_window', 'write_mode')
+                'leased_write_window', 'write_mode')
         prepared = {key: live[key] for key in keys if key in live}
         prepared.update(host_nqn=nqn, host_id=controller.live_host_identity(nqn))
         self.assertEqual(controller.admit_prepared_live_client(prepared, live), nqn)

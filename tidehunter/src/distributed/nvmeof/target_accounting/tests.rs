@@ -1,22 +1,19 @@
 use super::*;
 
 #[test]
-fn queue_cost_extrapolates_across_io_poll_and_queue_size() {
+fn queue_cost_extrapolates_across_io_queues_and_queue_size() {
     for io in 1..=16u32 {
-        for poll in 0..=4u32 {
-            for queue_size in [16u32, 32, 64, 128] {
-                let geometry = LiveQueueGeometry {
-                    io_queues: io,
-                    poll_queues: poll,
-                    queue_size,
-                };
-                let queues = u64::from(io + poll + 1);
-                assert_eq!(
-                    controller_resources(geometry),
-                    (queues * u64::from(queue_size), queues),
-                    "geometry {io}/{poll}/{queue_size}"
-                );
-            }
+        for queue_size in [16u32, 32, 64, 128] {
+            let geometry = LiveQueueGeometry {
+                io_queues: io,
+                queue_size,
+            };
+            let queues = u64::from(io + 1);
+            assert_eq!(
+                controller_resources(geometry),
+                (queues * u64::from(queue_size), queues),
+                "geometry {io}/{queue_size}"
+            );
         }
     }
 }
@@ -33,12 +30,10 @@ fn archive_budget_accepts_the_worked_example_and_refuses_overflow() {
     let write = LiveQueueGeometry {
         io_queues: 4,
         queue_size: 128,
-        poll_queues: 0,
     };
     let archive = LiveQueueGeometry {
         io_queues: 1,
         queue_size: 128,
-        poll_queues: 0,
     };
     // Five owners are validated per owner: one current shard, one extra
     // current reserve, one archive shard and the reconnect reserve.
@@ -70,12 +65,10 @@ fn archive_budget_refuses_a_third_current_shard_before_archive_creation() {
     let write = LiveQueueGeometry {
         io_queues: 4,
         queue_size: 128,
-        poll_queues: 0,
     };
     let archive = LiveQueueGeometry {
         io_queues: 1,
         queue_size: 128,
-        poll_queues: 0,
     };
     // Two current shards plus the extra reserve, one archive shard and the
     // reconnect reserve fit a 3000-MR budget; three current shards plus the

@@ -10,9 +10,7 @@ use std::time::Duration;
 /// Whether the kernel reports `IORING_FEAT_EXT_ARG`.
 ///
 /// This is a kernel property, not a ring option, so one probe serves every
-/// ring, and it records what the kernel reports instead of a version test. The
-/// read path does not rely on it for polled I/O: an IOPOLL enter ignores the
-/// `EXT_ARG` timeout, so only interrupt-ring waits use a timed enter.
+/// ring, and it records what the kernel reports instead of a version test.
 static TIMED_WAIT_SUPPORTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     IoUring::new(2).is_ok_and(|ring| ring.params().is_feature_ext_arg())
 });
@@ -105,18 +103,6 @@ pub(crate) fn allocate(file: &File, len: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// The io_uring features this ring was created with, as the kernel reports
-/// them. A flag is present only when the kernel accepted it: no version test
-/// decides it, because a vendor kernel can backport one flag and not another.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct RingFeatures {
-    /// `IORING_SETUP_IOPOLL` was requested and is in effect.
-    pub(crate) iopoll: bool,
-    /// The kernel reports `IORING_FEAT_EXT_ARG`. It is honored on interrupt
-    /// rings only: an IOPOLL enter ignores the timeout.
-    pub(crate) ext_arg: bool,
-}
-
 /// Mark an entry as naming a registered file index instead of a descriptor.
 fn with_fixed_file(entry: io_uring::squeue::Entry, fixed_file: bool) -> io_uring::squeue::Entry {
     if fixed_file {
@@ -129,37 +115,12 @@ fn with_fixed_file(entry: io_uring::squeue::Entry, fixed_file: bool) -> io_uring
 /// One io_uring owned by a single queue thread, without SQPOLL.
 pub(crate) struct Ring {
     ring: IoUring,
-    features: RingFeatures,
 }
 
 impl Ring {
-    /// `polled` requests IOPOLL; the ring never falls back to interrupt mode.
-    /// The requested setup flags are read back from the built ring, so the
-    /// feature set records what the kernel accepted.
-    pub(crate) fn new(entries: u32, polled: bool) -> io::Result<Self> {
-        let mut builder = IoUring::builder();
-        builder.dontfork();
-        if polled {
-            builder.setup_iopoll();
-        }
-        let ring = builder.build(entries)?;
-        let features = RingFeatures {
-            iopoll: ring.params().is_setup_iopoll(),
-            ext_arg: timed_wait_supported(),
-        };
-        if polled && !features.iopoll {
-            // The kernel accepted the ring but not polled completions: refuse
-            // rather than serve this queue with interrupt completions.
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "IORING_SETUP_IOPOLL not in effect",
-            ));
-        }
-        Ok(Self { ring, features })
-    }
-
-    pub(crate) fn features(&self) -> RingFeatures {
-        self.features
+    pub(crate) fn new(entries: u32) -> io::Result<Self> {
+        let ring = IoUring::builder().dontfork().build(entries)?;
+        Ok(Self { ring })
     }
 
     /// Register `files` for `IOSQE_FIXED_FILE` submissions.
@@ -290,14 +251,9 @@ impl Ring {
         }
     }
 
-    /// Submit queued entries; `reap` also enters the kernel with nothing
-    /// queued, as an IOPOLL ring must to make progress.
-    pub(crate) fn submit(&mut self, reap: bool) -> io::Result<usize> {
-        if reap {
-            self.ring.submit_and_wait(0)
-        } else {
-            self.ring.submit()
-        }
+    /// Submit queued entries.
+    pub(crate) fn submit(&mut self) -> io::Result<usize> {
+        self.ring.submit()
     }
 
     /// The next completion as `(user_data, result)`.

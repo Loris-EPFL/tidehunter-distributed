@@ -88,22 +88,10 @@ NEXT_LADDER_SECONDS = 10
 NEXT_LADDER_WARMUP_SECONDS = 3
 NEXT_IN_MEMORY_KEYS_MAX = 4_194_304
 NEXT_SCALING_CONCURRENCY = (8, 36)
-NEXT_POLL_CONCURRENCY = (1,)
-NEXT_POLL_QUEUES = 2
-# The get_many lane arm: one I/O queue and four lanes, polled against
-# interrupt-driven, so the lane ring's IOPOLL effect is isolated.
-NEXT_GET_MANY_POLL_QUEUES = 4
 # The small overnight diagnostic window `diag1`: one repetition, every fix
 # measured once. It runs on one 2-host distributed fleet and one 1-host native
 # fleet, with a USD 35 ceiling including requalification.
 DIAG_KERNEL_CASE_KINDS = ("nvmeof_floor", "nvmeof_stage_trace")
-DIAG_POLL_QUEUES = 4
-DIAG_POLL_MIXES = ("read-uniform", "put-new", "get-many-32")
-DIAG_POLL_CONCURRENCY = (1, 16)
-DIAG_FLOOR_POLL = (0, 4)
-# The poll-0 controls that receive the hand-off spin arm (PR #318).
-DIAG_SPIN_TARGETS = {("put-new", 1), ("put-new", 16), ("read-uniform", 1)}
-DIAG_TRACE_POLL = (0, 4)
 # The whole next window runs with a 24 GiB process cap on both sides. The
 # 16 GiB default produced the measured artifacts (1-owner reads at the lease
 # bound, native 8 KiB put peak 15.26 GiB); every process of every fleet takes
@@ -361,7 +349,7 @@ PROFILES = {
         "windows": {"default": None},
     },
     # The next fair window: capacity above both engines, caller scaling to c36,
-    # the publication and polled-queue arms, the frame-size sweep, concurrent
+    # the publication arm, the frame-size sweep, concurrent
     # replay reads, and the 24 GiB reruns of the cap-limited cells. Every cell
     # repeats three times. Q3 and Q4 stay omitted.
     "next": {
@@ -381,11 +369,8 @@ PROFILES = {
         "ladder_queue_capacity": NEXT_LADDER_QUEUE_CAPACITY,
         "ladder_ceiling_margin": NEXT_LADDER_CEILING_MARGIN,
         "scaling_concurrency": NEXT_SCALING_CONCURRENCY,
-        "poll_concurrency": NEXT_POLL_CONCURRENCY,
         "scaling_mixes": ("read-uniform", "put-new"),
-        "poll_mixes": ("read-uniform",),
-        "get_many_poll": True,
-        # SPIN-AB.md: the inbox-only spin at put-new c16 against its poll-0
+        # SPIN-AB.md: the inbox-only spin at put-new c16 against its spin-off
         # control; the arm is part of the reviewed next-window matrix.
         "spin_ab": True,
         # batch 32 at c1 is the 37 KiB frame and at c16 the 173 KiB frame;
@@ -436,13 +421,6 @@ PROFILES = {
         "ladder_put_owners": (1,),
         "scaling_mixes": (),
         "scaling_concurrency": (),
-        # The hand-off spin cells are built only when the profile sets this
-        # flag, i.e. after PR #318 merges.
-        "spin_arm": False,
-        "poll_mixes": (),
-        "poll_concurrency": (),
-        "diag_poll": True,
-        "get_many_poll": False,
         "q5_cells": (),
         "q6_cells": ((1, 8, 1),),
         "replay_depths": (1,),
@@ -484,9 +462,7 @@ PROFILES = {
         "ladder_queue_capacity": NEXT_LADDER_QUEUE_CAPACITY,
         "ladder_ceiling_margin": NEXT_LADDER_CEILING_MARGIN,
         "scaling_concurrency": NEXT_SCALING_CONCURRENCY,
-        "poll_concurrency": NEXT_POLL_CONCURRENCY,
         "scaling_mixes": ("read-uniform", "put-new"),
-        "poll_mixes": ("read-uniform",),
         "q5_cells": ((32, 1), (32, 16), (256, 16)),
         "q6_cells": ((4, 1, 1), (4, 8, 1)),
         "ladder_put_owners": (5,),
@@ -567,10 +543,10 @@ PROFILES = {
 
 # The reduced next window the user chose: only the cells whose result the
 # post-campaign fixes change and that diag1 measures once, all at three
-# repetitions. It keeps the polled arms with their poll-0 controls, the
-# publication P arm with its serial control, the concurrent-get Q6 replay, the
-# spin arm with its control, the Q2 8-shard capacity points, the Q5 batch-32
-# cells, and the six kernel cells in their own reviewed window.
+# repetitions. It keeps the publication P arm with its serial control, the
+# concurrent-get Q6 replay, the spin arm with its control, the Q2 8-shard
+# capacity points, the Q5 batch-32 cells, and the three kernel cells in their
+# own reviewed window.
 PROFILES["next-reduced"] = {
     **PROFILES["next"],
     "name": "next-reduced",
@@ -617,20 +593,14 @@ PACK_IDENTITY = frozenset({"case_id", "selection", "group", "profile",
 # changes one switch, so every workload and dataset field is identical by
 # construction. A control is a source cell with its native twin; an arm gets no
 # twin of its own, and its control's twin is the comparison.
-# The opt-in bounded spin on the two write hand-off waits (PR #318), 20 us,
-# against the poll-0 control.
-SPIN_ARM = "handoff_spin"
-SPIN_ARM_OVERRIDES = {"inbox_spin_us": 20, "ack_spin_us": 20}
-# The next-window arm of SPIN-AB.md: inbox only, one arm alternating with its
-# poll-0 control, three repetitions.
+# The arm of SPIN-AB.md: the opt-in bounded spin on the write inbox wait, one
+# arm alternating with its spin-off control, three repetitions.
 INBOX_SPIN_ARM = "inbox_spin"
 INBOX_SPIN_OVERRIDES = {"inbox_spin_us": 20, "ack_spin_us": 0}
-POLL_ARM = "poll_queues"
 ARM_IDENTITY = frozenset({"case_id", "selection", "group", "profile",
                           "fair_role", "fair_arm", "fair_label",
                           "fair_twin_source", "fair_control_case",
-                          "remote_config_overrides", "live_poll_queues",
-                          "live_polled_writes"})
+                          "remote_config_overrides"})
 
 
 def profile_for(name):
@@ -827,41 +797,17 @@ def _paired(jobs, sources, profile):
         _twin(jobs, source, profile)
 
 
-def _poll_arm(jobs, control, question, queues=NEXT_POLL_QUEUES,
-              polled_writes=False):
-    """One polled-queue cell that differs from its interrupt control only in the arm."""
-    if control.get("fair_role") != "source" or control["backend"] == "native":
-        raise ValueError("a poll arm needs a distributed source control")
-    arm = {key: copy.deepcopy(value) for key, value in control.items()
-           if key not in ARM_IDENTITY}
-    arm.update(fair_role="poll_arm", fair_arm=POLL_ARM,
-               fair_label=control["fair_label"] + "-poll" + str(queues),
-               fair_control_case=control["case_id"],
-               live_poll_queues=queues)
-    # _clone_job resets the live write flags of a live-route clone, so the
-    # polled-write arm must state its switch in the overrides as well.
-    overrides = {"live_polled_writes": True} if polled_writes else {}
-    return cloud_campaign._clone_job(
-        jobs, control["selection"], arm, control["group"],
-        case_label=f"{question}-{arm['fair_label']}",
-        profile=(f"{control['selection']}-{question}-{arm['fair_label']}-"
-                 f"{control['backend']}-r{control['repeat']}"),
-        repeat=control["repeat"], **overrides)
-
-
-def _spin_arm(jobs, control, question, *,
-              arm_switch=SPIN_ARM, overrides=SPIN_ARM_OVERRIDES,
-              suffix="-spin20"):
-    """One hand-off-spin cell that differs from its poll-0 control only in the
+def _spin_arm(jobs, control, question):
+    """One inbox-spin cell that differs from its spin-off control only in the
     opt-in spin budgets."""
     if control.get("fair_role") != "source" or control["backend"] == "native":
         raise ValueError("a spin arm needs a distributed source control")
     arm = {key: copy.deepcopy(value) for key, value in control.items()
            if key not in ARM_IDENTITY}
-    arm.update(fair_role="spin_arm", fair_arm=arm_switch,
-               fair_label=control["fair_label"] + suffix,
+    arm.update(fair_role="spin_arm", fair_arm=INBOX_SPIN_ARM,
+               fair_label=control["fair_label"] + "-inbox20",
                fair_control_case=control["case_id"],
-               remote_config_overrides=copy.deepcopy(overrides))
+               remote_config_overrides=copy.deepcopy(INBOX_SPIN_OVERRIDES))
     return cloud_campaign._clone_job(
         jobs, control["selection"], arm, control["group"],
         case_label=f"{question}-{arm['fair_label']}",
@@ -1249,30 +1195,10 @@ def next_q1_jobs(profile):
     return jobs
 
 
-def next_poll_jobs(profile):
-    """The polled completion-queue arm at the profile's callers."""
-    jobs = []
-    keys = in_memory_keys(profile, 1024)
-    for name in profile["poll_mixes"]:
-        mix = NEXT_MIXES[name]
-        for concurrency in profile["poll_concurrency"]:
-            label = f"poll-{name}-s1024-c{concurrency}-o1"
-            shape = _scaling_shape(keys, mix, concurrency)
-            shape.update(live_io_queues=4, live_inline_reads=True)
-            for repeat in _repeat_range(profile):
-                control = _cell(jobs, profile, "q1", label, owners=1,
-                                backend=distributed_backend(profile),
-                                shape=shape, repeat=repeat)
-                _paired(jobs, [control], profile)
-                _poll_arm(jobs, control, "q1")
-    return jobs
-
-
 def reduced_kernel_jobs(profile):
-    """The six kernel cells in their own fleet, for the reduced window.
+    """The three kernel cells in their own fleet, for the reduced window.
 
-    The cells keep their diag1 case identities and the diag1 25-cell spec; the
-    window's reviewed skip set covers the 19 mem cells it does not run. The
+    The cells keep their diag1 case identities. The
     fleet family is renamed so the reduced profile lists it as a separate
     two-host window after the next mem windows.
     """
@@ -1293,7 +1219,7 @@ def reduced_kernel_jobs(profile):
 
 
 def next_spin_ab_jobs(profile):
-    """SPIN-AB.md: the inbox-only spin at put-new c16 against its poll-0 control.
+    """SPIN-AB.md: the inbox-only spin at put-new c16 against its spin-off control.
 
     One control, its native twin, and one inbox-only arm per repetition, so the
     arm alternates with its control inside the invocation.
@@ -1305,45 +1231,13 @@ def next_spin_ab_jobs(profile):
     shape = {"keys": keys, "value_size": 1024, "concurrency": 16,
              "distribution": "uniform", "mix": cloud_campaign.mix(put=100),
              "put_key_policy": "new",
-             "live_io_queues": 4, "live_inline_reads": True,
-             "live_poll_queues": 0, "live_polled_writes": False}
+             "live_io_queues": 4, "live_inline_reads": True}
     for repeat in _repeat_range(profile):
         control = _cell(jobs, profile, "q1", "spin-put-new-s1024-c16-o1",
                         owners=1, backend=distributed_backend(profile),
                         shape=shape, repeat=repeat)
         _paired(jobs, [control], profile)
-        _spin_arm(jobs, control, "q1", arm_switch=INBOX_SPIN_ARM,
-                  overrides=INBOX_SPIN_OVERRIDES, suffix="-inbox20")
-    return jobs
-
-
-def next_get_many_poll_jobs(profile):
-    """The get_many poll A/B: 64 B values at c1, one owner.
-
-    The control uses the finished campaign's live geometry (io_queues 4, queue
-    size 128, inline reads, automatic read lanes); the arm copies it and polls
-    four completion queues. Both carry 32 keys per call, with no puts.
-    """
-    if not profile.get("get_many_poll"):
-        return []
-    jobs = []
-    keys = in_memory_keys(profile, 64)
-    shape = {"keys": keys, "value_size": 64, "concurrency": 1,
-             "batch_size": 32, "distribution": "uniform",
-             "mix": cloud_campaign.mix(get_many=100)}
-    for repeat in _repeat_range(profile):
-        control = _cell(jobs, profile, "q1",
-                        "get-many-32-s64-c1-o1-poll", owners=1,
-                        backend=distributed_backend(profile),
-                        shape={**copy.deepcopy(shape),
-                               "live_io_queues": 4,
-                               "live_inline_reads": True,
-                               "live_poll_queues": 0,
-                               "live_polled_writes": False},
-                        repeat=repeat)
-        _paired(jobs, [control], profile)
-        _poll_arm(jobs, control, "q1",
-                  queues=NEXT_GET_MANY_POLL_QUEUES)
+        _spin_arm(jobs, control, "q1")
     return jobs
 
 
@@ -1525,30 +1419,6 @@ def next_memory_jobs(profile):
     return jobs
 
 
-def diag_poll_jobs(profile):
-    """Polling A/B at c1 and c16: read, put and get_many on one owner."""
-    if not profile.get("diag_poll"):
-        return []
-    jobs = []
-    keys = in_memory_keys(profile, 1024)
-    for name in DIAG_POLL_MIXES:
-        mix = NEXT_MIXES[name]
-        for concurrency in DIAG_POLL_CONCURRENCY:
-            label = f"diag-poll-{name}-s1024-c{concurrency}-o1"
-            shape = _scaling_shape(keys, mix, concurrency)
-            shape.update(live_io_queues=4, live_inline_reads=True,
-                         live_poll_queues=0, live_polled_writes=False)
-            control = _cell(jobs, profile, "q1", label, owners=1,
-                            backend=distributed_backend(profile), shape=shape)
-            _paired(jobs, [control], profile)
-            _poll_arm(jobs, control, "q1", queues=DIAG_POLL_QUEUES,
-                      polled_writes=True)
-            if (profile.get("spin_arm")
-                    and (name, concurrency) in DIAG_SPIN_TARGETS):
-                _spin_arm(jobs, control, "q1")
-    return jobs
-
-
 def diag_kernel_jobs(profile):
     """The NVMe-oF floor and stage-trace cells (KernelPath's schema)."""
     if not profile.get("kernel_cells"):
@@ -1570,40 +1440,32 @@ def diag_kernel_jobs(profile):
             case_label=f"q1-{label}",
             profile=f"{selection}-q1-{label}-{job['backend']}-r0", repeat=0)
 
+    queue_geometry = {"io_queues": 4, "queue_size": 128}
     for rw in ("read", "write"):
-        for poll in DIAG_FLOOR_POLL:
-            add("nvmeof_floor", f"kernel-floor-{rw}-poll{poll}",
-                io_mode="interrupt" if poll == 0 else "polled",
-                queue_geometry={"io_queues": 4, "queue_size": 128,
-                                "poll_queues": poll},
-                workload={"rw": rw, "bs": 4096, "iodepth": [1, 4, 16],
-                          "numjobs": 1, "direct": True, "runtime_s": 30,
-                          "ramp_s": 5},
-                warm={"namespace_bytes": 67108864}, timeout_s=180)
-    for rw in ("read",):
-        for poll in DIAG_TRACE_POLL:
-            add("nvmeof_stage_trace", f"kernel-trace-{rw}-poll{poll}",
-                roles=["coordinator", "owner"],
-                io_mode="interrupt" if poll == 0 else "polled",
-                queue_geometry={"io_queues": 4, "queue_size": 128,
-                                "poll_queues": poll},
-                workload={"rw": rw, "bs": 4096, "iodepth": 1,
-                          "numjobs": 1, "operations": 20000},
-                trace={"buffer_kb": 16384, "clock": "mono", "window_s": 10,
-                       "events": ["nvme_setup_cmd", "nvme_complete_rq",
-                                  "nvmet_req_init", "nvmet_req_complete"]},
-                timeout_s=300)
+        add("nvmeof_floor", f"kernel-floor-{rw}",
+            queue_geometry=dict(queue_geometry),
+            workload={"rw": rw, "bs": 4096, "iodepth": [1, 4, 16],
+                      "numjobs": 1, "direct": True, "runtime_s": 30,
+                      "ramp_s": 5},
+            warm={"namespace_bytes": 67108864}, timeout_s=180)
+    add("nvmeof_stage_trace", "kernel-trace-read",
+        roles=["coordinator", "owner"],
+        queue_geometry=dict(queue_geometry),
+        workload={"rw": "read", "bs": 4096, "iodepth": 1,
+                  "numjobs": 1, "operations": 20000},
+        trace={"buffer_kb": 16384, "clock": "mono", "window_s": 10,
+               "events": ["nvme_setup_cmd", "nvme_complete_rq",
+                          "nvmet_req_init", "nvmet_req_complete"]},
+        timeout_s=300)
     return jobs
 
 
-DIAG_BUILDERS = (diag_poll_jobs, next_q2_jobs, next_memory_jobs,
-                 next_q6_jobs, diag_kernel_jobs)
-NEXT_BUILDERS = (next_q1_jobs, next_poll_jobs,
-                 next_spin_ab_jobs, next_get_many_poll_jobs, next_q2_jobs,
+DIAG_BUILDERS = (next_q2_jobs, next_memory_jobs, next_q6_jobs,
+                 diag_kernel_jobs)
+NEXT_BUILDERS = (next_q1_jobs, next_spin_ab_jobs, next_q2_jobs,
                  next_q5_jobs, next_q6_jobs, next_memory_jobs)
 
-REDUCED_BUILDERS = (next_poll_jobs, next_spin_ab_jobs,
-                    next_get_many_poll_jobs, next_q2_jobs, next_q5_jobs,
+REDUCED_BUILDERS = (next_spin_ab_jobs, next_q2_jobs, next_q5_jobs,
                     next_q6_jobs, reduced_kernel_jobs)
 DEFAULT_BUILDERS = (q1_jobs, q2_jobs, q3_jobs, q4_jobs, q5_jobs, q6_jobs,
                     five_owner_jobs)
@@ -1698,7 +1560,7 @@ def _validate_cell(profile, job):
             raise ValueError("kernel path cell must use the distributed backend")
         if job.get("owner_count") != 1 or job.get("measurement_operations") != 0:
             raise ValueError("kernel path cell is one bounded one-owner cell")
-        required = ["transport", "owner_index", "io_mode", "queue_geometry",
+        required = ["transport", "owner_index", "queue_geometry",
                     "workload", "timeout_s"]
         required += (["roles", "trace"]
                      if job["case_kind"] == "nvmeof_stage_trace" else ["warm"])
@@ -1727,24 +1589,11 @@ def _validate_cell(profile, job):
             raise ValueError("the Q1 pack arm covers pure-read or pure-put cells only")
     if job.get("fair_role") == "pack_arm" and "frame_packing" not in job:
         raise ValueError("a pack arm must state frame_packing")
-    if job.get("fair_role") in ("poll_arm", "spin_arm"):
-        arm = job.get("fair_arm")
-        if arm == SPIN_ARM:
-            if job.get("remote_config_overrides") != SPIN_ARM_OVERRIDES:
-                raise ValueError("spin arm lacks the reviewed spin budgets")
-            if job.get("live_poll_queues") not in (None, 0):
-                raise ValueError("spin arm must keep its poll-0 control")
-        elif arm == INBOX_SPIN_ARM:
-            if job.get("remote_config_overrides") != INBOX_SPIN_OVERRIDES:
-                raise ValueError("inbox spin arm lacks the reviewed spin budget")
-            if job.get("live_poll_queues") not in (None, 0):
-                raise ValueError("inbox spin arm must keep its poll-0 control")
-        elif arm == POLL_ARM:
-            if job.get("live_poll_queues") not in (NEXT_POLL_QUEUES,
-                                                   NEXT_GET_MANY_POLL_QUEUES):
-                raise ValueError("poll arm lacks the reviewed queue geometry")
-        else:
+    if job.get("fair_role") == "spin_arm":
+        if job.get("fair_arm") != INBOX_SPIN_ARM:
             raise ValueError("engine arm role names no reviewed arm")
+        if job.get("remote_config_overrides") != INBOX_SPIN_OVERRIDES:
+            raise ValueError("inbox spin arm lacks the reviewed spin budget")
     elif job.get("fair_arm") not in (None, PACK_ARM):
         raise ValueError("an arm switch is admitted only on its arm role")
     if job.get("fair_role") == "pack_arm" and job.get("fair_arm") != PACK_ARM:
@@ -1832,7 +1681,7 @@ def _validate_twins(jobs, profile):
             raise ValueError("native twin names an unknown source cell")
         _admit_twin_equality(source, twin, profile)
     packs = [job for job in jobs if job.get("fair_role") == "pack_arm"]
-    arms = [job for job in jobs if job.get("fair_role") == "poll_arm"]
+    arms = [job for job in jobs if job.get("fair_role") == "spin_arm"]
     if twin_sources & {job["case_id"] for job in packs + arms}:
         raise ValueError("an engine arm must not carry a native twin")
     for pack in packs:
