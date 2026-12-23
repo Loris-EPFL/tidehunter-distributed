@@ -1469,6 +1469,9 @@ impl PartitionLog {
         // tail. Unwritten space at the tail is not a hole.
         let mut gap = false;
         let mut recovery_hole = false;
+        // The first rejected record that was written (not unwritten space),
+        // where it costs nothing to tell: the header is read already.
+        let mut damaged_at = None;
         // Live streams stop globally at an invalid tail. Ordinary owner-RPC
         // streams scan fragments independently, including after a lost skip.
         // In both cases only present WAL files bound the uncheckpointed suffix.
@@ -1544,6 +1547,7 @@ impl PartitionLog {
                         return Err(required_frame_error(error, cursor < strict_end));
                     }
                     gap = true;
+                    damaged_at.get_or_insert(cursor);
                     if live {
                         break;
                     }
@@ -1551,18 +1555,21 @@ impl PartitionLog {
                 cursor = fragment_end;
                 continue;
             }
+            let written = header.is_some_and(|header| header != [0; 8]);
             let decoded =
                 match current_file.and_then(|file| self.decode_group_from_file(file, cursor)) {
                     Ok(decoded) => decoded,
                     Err(error) if cursor < strict_end || !frame_missing_or_invalid(&error) => {
                         return Err(required_frame_error(error, cursor < strict_end));
                     }
-                    Err(_) if live => {
-                        gap = true;
-                        break;
-                    }
                     Err(_) => {
                         gap = true;
+                        if written {
+                            damaged_at.get_or_insert(cursor);
+                        }
+                        if live {
+                            break;
+                        }
                         cursor = fragment_end;
                         continue;
                     }
@@ -1580,6 +1587,7 @@ impl PartitionLog {
                     ));
                 }
                 gap = true;
+                damaged_at.get_or_insert(cursor);
                 break;
             }
             // Only the version names a batch; a late retry repeats an
@@ -1592,6 +1600,7 @@ impl PartitionLog {
             if duplicate {
                 if cursor >= strict_end && live {
                     gap = true;
+                    damaged_at.get_or_insert(cursor);
                     break;
                 }
                 return Err(StorageError::Invalid("duplicate version in replay suffix"));
@@ -1625,6 +1634,13 @@ impl PartitionLog {
         }
         if cursor < strict_end {
             return Err(StorageError::Invalid("corrupt durable WAL frame"));
+        }
+        if let Some(offset) = damaged_at {
+            eprintln!(
+                "warning: owner partition {} generation {}: record damaged above the last \
+                 stored index position at offset {offset}, recovered up to {physical_end}",
+                expected.partition, expected.inventory.epoch,
+            );
         }
         // The frames recovered here are older than every later sync, and the
         // index will name them: sync every file and the directory now.

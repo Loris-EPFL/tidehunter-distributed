@@ -88,7 +88,10 @@ fn a_fence_scan_reads_only_from_the_start_and_a_sealed_stream_nothing() {
 
     std::fs::remove_file(path.join(SEAL)).unwrap();
     let whole = recover(&path, &config, 0, 0).unwrap();
-    assert!(bytes_read(&whole) > 7 * PAGE, "the control reads every frame");
+    assert!(
+        bytes_read(&whole) > 7 * PAGE,
+        "the control reads every frame"
+    );
 }
 
 #[test]

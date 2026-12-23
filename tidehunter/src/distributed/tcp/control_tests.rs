@@ -3136,6 +3136,7 @@ pub(super) mod live_fencing {
                 .open(&leased.extent.segment.path)
                 .unwrap();
             let offset = leased.extent.start % leased.extent.segment.bytes;
+            let held_end = leased.extent.start + frame.len() as u64;
             let held = Mutex::new(Some(frame));
             // The admitted command: it runs once, whoever gets to it first.
             let execute = Arc::new(move || {
@@ -3172,8 +3173,8 @@ pub(super) mod live_fencing {
             drop(node);
             let node = open();
             assert_eq!(
-                node.sealed_log_for_test(1).receipt_count(),
-                1,
+                node.sealed_log_for_test(1).appended_frontier(),
+                held_end,
                 "seal={seal}: the held write belongs to the sealed stream"
             );
         }
@@ -3252,7 +3253,7 @@ fn protocol_rejects_the_previous_version() {
     let mut preface = std::io::Cursor::new(Vec::new());
     write_transport_mode(&mut preface, &Transport::TcpTrusted).unwrap();
     let mut preface = preface.into_inner();
-    assert_eq!(PROTOCOL, 47);
+    assert_eq!(PROTOCOL, 49);
     preface[4..6].copy_from_slice(&u16::try_from(PROTOCOL - 1).unwrap().to_be_bytes());
     assert!(read_transport_mode(&mut &preface[..], &Transport::TcpTrusted).is_err());
 }
