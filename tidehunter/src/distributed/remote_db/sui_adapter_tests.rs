@@ -1875,6 +1875,50 @@ fn live_iterator_keeps_a_moved_row_when_a_key_appears_before_it() {
     let _ = db.wait_for_background_threads_to_finish();
 }
 
+/// A page is bounded by bytes as well as by rows: with large records an
+/// iterator buffers no more than native needs, plus the byte bound.
+#[test]
+fn iterator_pages_of_large_records_are_bounded_by_bytes() {
+    use crate::distributed::sui::Db;
+    use crate::key_shape::{KeyShape, KeyType};
+    const ROWS: u32 = 64;
+    const LEN: usize = 1 << 20;
+    let shape = KeyShape::new_single(4, 1, KeyType::uniform(1));
+    let fixture = Fixture::new_with_config(128, shape, 2, |config| {
+        config.storage.batch_limits.max_encoded_bytes = LEN + 64 * 1024;
+        config.storage.group_limits.max_encoded_bytes = LEN + 128 * 1024;
+        config.storage.fragment_bytes = 2 * LEN as u64;
+        config.storage.wal_file_bytes = 8 * LEN as u64;
+        config.max_pending_bytes = 8 * LEN;
+        config.live_nvme.max_inflight_bytes = 34 * LEN;
+        config.read_cache_bytes = 0;
+    });
+    let path = fixture.temp.path().join("authority");
+    let db = Db::open_remote_local_fixture(&path, fixture.shape.clone(), fixture.config.clone())
+        .expect("open the fixture database");
+    let ks = db.ks("root");
+    for key in 0..ROWS {
+        db.insert(ks, key_bytes(key), vec![key as u8; LEN])
+            .expect("insert");
+    }
+    let reader = &db.remote_for_test().reader;
+    let before = reader.fetched_members_for_test();
+    let mut returned = 0;
+    for row in db.iterator(ks) {
+        let (key, value) = row.expect("readable");
+        assert_eq!(key.as_ref(), &key_bytes(returned)[..]);
+        assert!(value.len() == LEN && value[LEN - 1] == returned as u8);
+        returned += 1;
+        // One record fills the byte bound, so nothing is fetched ahead.
+        assert_eq!(
+            reader.fetched_members_for_test() - before,
+            u64::from(returned)
+        );
+    }
+    assert_eq!(returned, ROWS);
+    let _ = db.wait_for_background_threads_to_finish();
+}
+
 /// A page deadline names its owner: the iterator fails at that owner's first
 /// row and does not wait for the owner a second time.
 #[test]
