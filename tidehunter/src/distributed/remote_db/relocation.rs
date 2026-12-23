@@ -1239,7 +1239,8 @@ impl ConcurrentRemoteDatabase {
                 }
                 cursor.buffer.push_back(batch);
             }
-            cursor.next = page.next;
+            // The client reassembles split replies: a page ends at a frame.
+            cursor.next = page.next.map(|next| next.offset);
         }
         Ok(())
     }
