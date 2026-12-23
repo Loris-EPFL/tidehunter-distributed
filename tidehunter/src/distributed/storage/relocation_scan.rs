@@ -13,6 +13,10 @@
 //! scan cut: the page then names only the first batch at or above the cut,
 //! without its puts.
 //!
+//! A reply holds at most one TCP frame: a page that does not fit ends between
+//! batches or between the puts of one, and its cursor names the rest, as a
+//! replay page does.
+//!
 //! The position is an owner-side full-address DTO ([`OwnerPosition`]): the
 //! owner has no location table, so it carries `(partition, generation)`
 //! directly and the coordinator translates it at the boundary. The copy ladder
@@ -46,6 +50,40 @@ pub struct RelocationBatch {
     pub puts: Vec<RelocationPut>,
 }
 
+/// Where a relocation page starts: the group frame at WAL offset `offset`,
+/// after `batches` of its batches and `puts` puts of the next batch. Both
+/// counts are zero at a frame boundary.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct RelocationCursor {
+    pub offset: u64,
+    pub batches: u32,
+    pub puts: u32,
+}
+
+impl RelocationCursor {
+    pub(crate) fn at(offset: u64) -> Self {
+        Self {
+            offset,
+            batches: 0,
+            puts: 0,
+        }
+    }
+
+    /// Inside a group frame, so the reply that names it ends inside a page.
+    pub(crate) fn is_split(self) -> bool {
+        self.batches != 0 || self.puts != 0
+    }
+}
+
+/// Wire bytes of a page reply besides its batches (fixed-width encoding):
+/// envelope, tags, start, adopted end, batch count and cursor.
+const REPLY_BYTES: usize = 128;
+/// Wire bytes of a batch besides its puts: version, address and put count.
+const BATCH_BYTES: usize = 48;
+/// Wire bytes of a put besides its reduced key: keyspace, position and key
+/// length.
+const PUT_BYTES: usize = 53;
+
 /// One page of the relocation scan.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RelocationPage {
@@ -57,11 +95,12 @@ pub struct RelocationPage {
     pub available_end: u64,
     pub batches: Vec<RelocationBatch>,
     /// Next cursor, or `None` once `end` is reached.
-    pub next: Option<u64>,
+    pub next: Option<RelocationCursor>,
 }
 
 impl PartitionLog {
-    /// Metadata of the complete batches in `[from, end)`. `end` must not
+    /// Metadata of the complete batches in `[from, end)`, at most `max_bytes`
+    /// of reply (one put at least). `end` must not
     /// exceed the adopted end; otherwise the page is empty with the current
     /// `available_end`, a deferral and not an error. A deferred page raises a
     /// barrier demand so the syncer's adoption publishes leased bytes above
@@ -69,7 +108,7 @@ impl PartitionLog {
     /// root and adopted end; reads and decoding run without it.
     pub fn relocation_page(
         &self,
-        from: u64,
+        from: RelocationCursor,
         end: u64,
         cut: Option<BatchVersion>,
         limit: usize,
@@ -82,7 +121,7 @@ impl PartitionLog {
             }
             (state.appended_end, state.wal_root.clone())
         };
-        let mut start = from;
+        let mut start = from.offset;
         while start < end {
             let file_start = start / self.config().wal_file_bytes * self.config().wal_file_bytes;
             // The WAL root is the only retirement record; no root, none retired.
@@ -114,7 +153,7 @@ impl PartitionLog {
         if let Some(cut) = cut {
             let (batches, next) = self.cut_page(
                 cut,
-                from,
+                from.offset,
                 end,
                 available_end,
                 root.as_deref(),
@@ -125,7 +164,7 @@ impl PartitionLog {
                 start,
                 available_end,
                 batches,
-                next,
+                next: next.map(RelocationCursor::at),
             });
         }
         // `end` is a coverage requirement, not a frame bound: a receipt end
@@ -134,7 +173,7 @@ impl PartitionLog {
         // start below `end`.
         let page = self.replay_groups(
             ReplayStart {
-                at: from,
+                at: from.offset,
                 end,
                 proof: StartProof::Walk,
                 live: self.live_stream,
@@ -145,21 +184,70 @@ impl PartitionLog {
             limit,
             max_bytes,
         )?;
+        if from.is_split()
+            && page
+                .groups
+                .first()
+                .is_none_or(|group| group.position.offset() != from.offset)
+        {
+            return Err(StorageError::Invalid(
+                "relocation cursor names no group frame",
+            ));
+        }
         let shape = self.shape.load();
-        let mut batches = Vec::with_capacity(page.groups.iter().map(|g| g.receipts.len()).sum());
-        for decoded in &page.groups {
-            for (batch, receipt) in decoded.group.batches().iter().zip(&decoded.receipts) {
+        let mut room = max_bytes.saturating_sub(REPLY_BYTES);
+        let mut batches: Vec<RelocationBatch> =
+            Vec::with_capacity(page.groups.iter().map(|g| g.receipts.len()).sum());
+        let mut next = page.next.map(RelocationCursor::at);
+        'page: for decoded in &page.groups {
+            let offset = decoded.position.offset();
+            let (skipped, mut sent) = if offset == from.offset {
+                (from.batches, from.puts)
+            } else {
+                (0, 0)
+            };
+            let members = decoded.group.batches().iter().zip(&decoded.receipts);
+            for (index, (batch, receipt)) in (0u32..).zip(members).skip(skipped as usize) {
                 if receipt.address().offset >= end {
                     break;
                 }
+                let done = std::mem::take(&mut sent);
+                let cut_at = |puts| {
+                    Some(RelocationCursor {
+                        offset,
+                        batches: index,
+                        puts,
+                    })
+                };
+                // What does not fit starts the next reply; a reply takes at
+                // least one batch and one of its puts.
+                if room < BATCH_BYTES && !batches.is_empty() {
+                    next = cut_at(done);
+                    break 'page;
+                }
+                room = room.saturating_sub(BATCH_BYTES);
                 let mut puts = Vec::new();
-                for (index, mutation) in batch.mutations().iter().enumerate() {
-                    let Mutation::Put { keyspace, key, .. } = mutation else {
-                        continue;
-                    };
+                let mut full = None;
+                let members =
+                    batch
+                        .mutations()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(member, mutation)| match mutation {
+                            Mutation::Put { keyspace, key, .. } => Some((member, *keyspace, key)),
+                            _ => None,
+                        });
+                for (put, (member, keyspace, key)) in (0u32..).zip(members).skip(done as usize) {
+                    let reduced_key = shape.ks(keyspace).reduce_key(key);
+                    let size = PUT_BYTES + reduced_key.len();
+                    if size > room && !(batches.is_empty() && puts.is_empty()) {
+                        full = Some(put);
+                        break;
+                    }
+                    room = room.saturating_sub(size);
                     let descriptor = batch
                         .record_descriptors()
-                        .get(index)
+                        .get(member)
                         .ok_or(StorageError::Invalid(FRAME_BOUNDARY))?;
                     let address = OwnerPosition::member_address(receipt.address(), *descriptor)
                         .ok_or(StorageError::Invalid(FRAME_BOUNDARY))?;
@@ -171,21 +259,27 @@ impl PartitionLog {
                     puts.push(RelocationPut {
                         keyspace: keyspace.0,
                         position,
-                        reduced_key: Bytes::from(shape.ks(*keyspace).reduce_key(key).into_owned()),
+                        reduced_key: Bytes::from(reduced_key.into_owned()),
                     });
                 }
-                batches.push(RelocationBatch {
-                    version: batch.version(),
-                    address: receipt.address(),
-                    puts,
-                });
+                if full.is_none() || !puts.is_empty() {
+                    batches.push(RelocationBatch {
+                        version: batch.version(),
+                        address: receipt.address(),
+                        puts,
+                    });
+                }
+                if let Some(put) = full {
+                    next = cut_at(put);
+                    break 'page;
+                }
             }
         }
         Ok(RelocationPage {
             start,
             available_end,
             batches,
-            next: page.next,
+            next,
         })
     }
 
