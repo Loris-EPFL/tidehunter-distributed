@@ -663,8 +663,9 @@ ARM_SPECIFIC_PAPER_KEYS = frozenset(("client_backend", "fill_rate", "batch_limit
 def compare_arm_jobs(native_job, distributed_job):
     """Refuse two cells that would not run the same rows with the same settings.
 
-    A row that sets `live_poll_queues` tests a distributed transport option and
-    has no single-node counterpart; every other row and setting must be equal.
+    A row that sets `live_poll_queues` (the removed NVMe-oF polling, present in
+    archived jobs) has no single-node counterpart; every other row and setting
+    must be equal.
     """
     def shared(job):
         paper = {key: value for key, value in job["paper"].items()
@@ -689,14 +690,16 @@ def compare_arm_jobs(native_job, distributed_job):
 # What an open logs when it takes NVMe queues below the configured ones to fit
 # the RDMA device's registrations; nothing else reports it.
 _QUEUE_BUDGET_LINE = re.compile(r"live (?:controller|archive) budget")
+# Logs of binaries with NVMe-oF polling also state `poll_queues`.
 _QUEUE_GEOMETRY = re.compile(
-    r"LiveQueueGeometry \{ io_queues: (\d+), queue_size: (\d+), poll_queues: (\d+) \}")
+    r"LiveQueueGeometry \{ io_queues: (\d+), queue_size: (\d+)(?:, poll_queues: (\d+))? \}")
 _ARCHIVE_GEOMETRY = re.compile(
-    r"live archive geometry: io_queues=(\d+) queue_size=(\d+) poll_queues=(\d+)")
+    r"live archive geometry: io_queues=(\d+) queue_size=(\d+)(?: poll_queues=(\d+))?")
 
 
 def _geometry(numbers):
-    return dict(zip(("io_queues", "queue_size", "poll_queues"), map(int, numbers)))
+    return {name: int(number) for name, number
+            in zip(("io_queues", "queue_size", "poll_queues"), numbers) if number}
 
 
 def queue_geometry_evidence(log_text, requested=None):

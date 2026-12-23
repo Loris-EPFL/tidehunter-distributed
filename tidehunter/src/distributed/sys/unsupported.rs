@@ -52,24 +52,12 @@ pub(crate) fn allocate(_file: &File, _len: u64) -> io::Result<()> {
     Err(unsupported())
 }
 
-/// The io_uring features this ring was created with. No ring exists here, so
-/// none is present.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct RingFeatures {
-    pub(crate) iopoll: bool,
-    pub(crate) ext_arg: bool,
-}
-
 /// Uninhabited: [`Ring::new`] always fails, so no other method can run.
 pub(crate) enum Ring {}
 
 impl Ring {
-    pub(crate) fn new(_entries: u32, _polled: bool) -> io::Result<Self> {
+    pub(crate) fn new(_entries: u32) -> io::Result<Self> {
         Err(unsupported())
-    }
-
-    pub(crate) fn features(&self) -> RingFeatures {
-        match *self {}
     }
 
     pub(crate) fn register_files_sparse(&self, _nr: u32) -> io::Result<()> {
@@ -133,7 +121,7 @@ impl Ring {
         match *self {}
     }
 
-    pub(crate) fn submit(&mut self, _reap: bool) -> io::Result<usize> {
+    pub(crate) fn submit(&mut self) -> io::Result<usize> {
         match *self {}
     }
 

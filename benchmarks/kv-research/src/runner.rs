@@ -1125,7 +1125,7 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "grant_misses",
     "grant_evictions",
     "copy_bytes_avoided",
-    // Every io_uring enter on the read path: submit, wait, or polled reap.
+    // Every io_uring enter on the read path: submit or wait.
     "read_enters",
     "leased_frame_batches",
     "write_submit_calls",

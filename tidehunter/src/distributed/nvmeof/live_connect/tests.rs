@@ -15,8 +15,7 @@ fn live_queue_geometry_defaults_to_four_128_entry_queues() {
         LiveQueueGeometry::default(),
         LiveQueueGeometry {
             io_queues: 4,
-            queue_size: 128,
-            poll_queues: 0
+            queue_size: 128
         }
     );
 }
@@ -26,17 +25,14 @@ fn live_queue_geometry_validates_all_bounds() {
     assert!(LiveQueueGeometry::default().validate().is_ok());
     for io_queues in [1, 16] {
         for queue_size in [2, 128] {
-            for poll_queues in [0, 4] {
-                assert!(
-                    LiveQueueGeometry {
-                        io_queues,
-                        queue_size,
-                        poll_queues
-                    }
-                    .validate()
-                    .is_ok()
-                );
-            }
+            assert!(
+                LiveQueueGeometry {
+                    io_queues,
+                    queue_size
+                }
+                .validate()
+                .is_ok()
+            );
         }
     }
     for geometry in [
@@ -56,16 +52,12 @@ fn live_queue_geometry_validates_all_bounds() {
             queue_size: 129,
             ..Default::default()
         },
-        LiveQueueGeometry {
-            poll_queues: 5,
-            ..Default::default()
-        },
     ] {
         assert!(geometry.validate().is_err());
     }
     assert!(
         serde_json::from_value::<LiveQueueGeometry>(serde_json::json!({
-            "io_queues": 1, "queue_size": 32, "poll_queues": 0, "unknown": 0
+            "io_queues": 1, "queue_size": 32, "unknown": 0
         }))
         .is_err()
     );
@@ -93,7 +85,6 @@ fn old_connect_target_defaults_geometry_and_pins_connect_options() {
     target.geometry = LiveQueueGeometry {
         io_queues: 1,
         queue_size: 32,
-        poll_queues: 1,
     };
     assert_eq!(
         connect_options(
@@ -104,7 +95,7 @@ fn old_connect_target_defaults_geometry_and_pins_connect_options() {
         ),
         expected.replace(
             "nr_io_queues=4,queue_size=128",
-            "nr_io_queues=1,queue_size=32,nr_poll_queues=1"
+            "nr_io_queues=1,queue_size=32"
         )
     );
     let other = connect_options(
@@ -154,19 +145,11 @@ fn queue_geometry_admission_requires_exact_readable_kernel_attributes() {
             LiveQueueGeometry {
                 io_queues: 1,
                 queue_size: 32,
-                poll_queues: 0,
             },
             "2",
             "31",
         ),
-        (
-            LiveQueueGeometry {
-                poll_queues: 1,
-                ..Default::default()
-            },
-            "6",
-            "127",
-        ),
+        (LiveQueueGeometry::default(), "5", "127"),
     ] {
         std::fs::write(path.join("queue_count"), count).unwrap();
         std::fs::write(path.join("sqsize"), size).unwrap();
@@ -1761,7 +1744,6 @@ fn adoption_target(nqn: &str, nsid: u32) -> LiveConnectTarget {
         geometry: LiveQueueGeometry {
             io_queues: 1,
             queue_size: 32,
-            poll_queues: 0,
         },
     }
 }
@@ -1808,7 +1790,7 @@ fn fixture_controller(
     }
     std::fs::write(
         path.join("queue_count"),
-        (geometry.io_queues + geometry.poll_queues + 1).to_string(),
+        (geometry.io_queues + 1).to_string(),
     )
     .unwrap();
     std::fs::write(path.join("sqsize"), (geometry.queue_size - 1).to_string()).unwrap();
@@ -2483,7 +2465,6 @@ fn recovery_counts_only_adoptable_pre_existing_intents() {
     moved.target.geometry = LiveQueueGeometry {
         io_queues: 2,
         queue_size: 64,
-        poll_queues: 0,
     };
     assert_eq!(
         seed_and_retire(&registry, &root, &target, 23, "live", &moved),
@@ -2620,7 +2601,6 @@ fn geometry_mismatch_at_reconcile_retires_the_controller_and_removes_the_intent(
         LiveQueueGeometry {
             io_queues: 2,
             queue_size: 64,
-            poll_queues: 0,
         },
     );
     let intent_path = registry.reserve(&adoption_intent(&target)).unwrap();
@@ -2664,7 +2644,6 @@ fn caller_geometry_change_declines_adoption_and_unblocks_the_next_connect() {
     changed.geometry = LiveQueueGeometry {
         io_queues: 2,
         queue_size: 64,
-        poll_queues: 0,
     };
     let remover = remove_controller_when_deleted(controller_dir.clone());
     let deadline = Instant::now() + PROGRESS_CAP;

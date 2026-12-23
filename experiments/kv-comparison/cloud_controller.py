@@ -2773,9 +2773,8 @@ def admit_prepared_live_client(live_client, prep):
                     queue_geometry=prep["queue_geometry"])
     if "export_mode" in prep:
         expected["export_mode"] = "per_owner"
-    for key, default in (("polled_writes", False), ("leased_write_window", None)):
-        if key in live_client or key in prep:
-            expected[key] = prep.get(key, default)
+    if "leased_write_window" in live_client or "leased_write_window" in prep:
+        expected["leased_write_window"] = prep.get("leased_write_window")
     if "write_mode" in prep:  # Only an admitted archive binary requests this key.
         expected["write_mode"] = "leased"
     if live_client != expected:
@@ -2835,11 +2834,9 @@ def external_prepare_input(config, job, guest_root, *, storage_batches, binary_s
     if job.get("nvmeof_route") == "live":
         live_transport = {"tidehunter_nvme_tcp": "tcp", "tidehunter_nvme_rdma": "rdma"}.get(job["backend"])
         prep["live_nvmeof"] = live_nvme_preparation(config, case, live_transport)
-        prep["live_nvmeof"].update(polled_writes=job.get("live_polled_writes", False),
-                                   leased_write_window=job.get("live_leased_write_window"),
+        prep["live_nvmeof"].update(leased_write_window=job.get("live_leased_write_window"),
                                    queue_geometry={"io_queues": job.get("live_io_queues", 4),
-                                                   "queue_size": job.get("live_io_queue_size", 128),
-                                                   "poll_queues": job.get("live_poll_queues", 0)})
+                                                   "queue_size": job.get("live_io_queue_size", 128)})
         if binary_seal is not None:
             owner_memory = (owner_process_budget(config, job, 0)[1] if job.get("owner_topology")
                             else config["fleet"]["server_memory_mib"])
@@ -6726,8 +6723,6 @@ class Controller:
                         "--targets", str(targets_path),
                         "--nr-io-queues", str(geometry["io_queues"]),
                         "--queue-size", str(geometry["queue_size"])]
-                if geometry["poll_queues"]:
-                    argv += ["--nr-poll-queues", str(geometry["poll_queues"])]
                 if job["workload"]["rw"] == "write":
                     argv.append("--writable")
                 return json.loads(command(argv, timeout=min(180, max(1, self.remaining()))))
@@ -6737,9 +6732,7 @@ class Controller:
             if (connect.get("phase") != "connected" or connect.get("transport") != transport
                     or not isinstance(requested, dict)
                     or requested.get("nr_io_queues") != geometry["io_queues"]
-                    or requested.get("queue_size") != geometry["queue_size"]
-                    or requested.get("nr_poll_queues", geometry["poll_queues"])
-                        != geometry["poll_queues"]):
+                    or requested.get("queue_size") != geometry["queue_size"]):
                 raise InfrastructureError("path floor namespace connection incomplete")
             bindings = connect.get("bindings")
             if not isinstance(bindings, list) or len(bindings) != 1:
@@ -6901,8 +6894,6 @@ class Controller:
                             "--iodepth=" + str(spec["iodepth"]),
                             "--size=" + str(exported["image_bytes"]),
                             "--number_ios=" + str(spec["operations"]), "--thread=1"]
-                    if job["io_mode"] == "polled":
-                        argv.append("--hipri=1")
                     if not writable:
                         argv.append("--readonly")
                     admit_fio_point(argv, target, writable)

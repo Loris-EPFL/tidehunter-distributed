@@ -33,16 +33,14 @@ TRACE = """\
 """
 
 
-def floor_job(rw="read", poll_queues=4, io_mode="polled"):
+def floor_job(rw="read"):
     return {
         "case_kind": probe.FLOOR_CASE_KIND,
         "case_id": "floor-1",
         "backend": "tidehunter_nvmeof",
         "transport": "rdma",
         "owner_index": 0,
-        "io_mode": io_mode,
-        "queue_geometry": {"io_queues": 4, "queue_size": 128,
-                           "poll_queues": poll_queues},
+        "queue_geometry": {"io_queues": 4, "queue_size": 128},
         "workload": {"rw": rw, "bs": 4096, "iodepth": [1, 4],
                      "numjobs": 1, "direct": True,
                      "runtime_s": 10, "ramp_s": 2},
@@ -59,8 +57,7 @@ def trace_job():
         "transport": "rdma",
         "roles": ["coordinator", "owner"],
         "owner_index": 0,
-        "io_mode": "polled",
-        "queue_geometry": {"io_queues": 4, "queue_size": 128, "poll_queues": 4},
+        "queue_geometry": {"io_queues": 4, "queue_size": 128},
         "workload": {"rw": "read", "bs": 4096, "iodepth": 4,
                      "numjobs": 1, "operations": 20000},
         "trace": {"buffer_kb": 16384, "clock": "mono", "window_s": 10,
@@ -79,11 +76,6 @@ class FloorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             probe.validate_floor_job(dict(floor_job(), transport="tcp-fabric"))
 
-    def test_rejects_interrupt_with_a_poll_queue(self):
-        job = floor_job(poll_queues=4, io_mode="interrupt")
-        with self.assertRaises(ValueError):
-            probe.validate_floor_job(job)
-
     def test_namespace_bytes_must_be_positive_integer(self):
         for value in (0, -4096, "1g", 4095):
             job = floor_job()
@@ -91,15 +83,12 @@ class FloorTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 probe.validate_floor_job(job)
 
-    def test_fio_argv_carries_hipri_only_when_polled(self):
+    def test_fio_argv_is_readonly_only_for_reads(self):
         job = floor_job()
-        polled = probe.fio_argv("fio", "/dev/nvme0n1", job["workload"], 4096, 4, True)
-        self.assertIn("--hipri=1", polled)
-        self.assertIn("--readonly", polled)
-        event = probe.fio_argv("fio", "/dev/nvme0n1", job["workload"], 4096, 4, False)
-        self.assertNotIn("--hipri=1", event)
+        read = probe.fio_argv("fio", "/dev/nvme0n1", job["workload"], 4096, 4)
+        self.assertIn("--readonly", read)
         write = probe.fio_argv("fio", "/dev/nvme0n1",
-                               {**job["workload"], "rw": "write"}, 4096, 4, True)
+                               {**job["workload"], "rw": "write"}, 4096, 4)
         self.assertNotIn("--readonly", write)
         self.assertIn("--rw=randwrite", write)
         self.assertIn("--ramp_time=2", write)

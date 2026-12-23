@@ -260,8 +260,7 @@ fn remote_config(db: u8, addresses: &[String]) -> BackendResult<RemoteDatabaseCo
             "max_inflight_bytes": 4 * 1024 * 1024,
             "connect_timeout_ms": 10_000,
             "io_timeout_ms": 60_000,
-            "leased_write_window": 1,
-            "polled_writes": false
+            "leased_write_window": 1
         }
     });
     let config: RemoteDatabaseConfig = serde_json::from_value(document)?;

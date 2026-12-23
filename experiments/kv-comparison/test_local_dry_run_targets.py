@@ -498,7 +498,7 @@ class KernelPortsContractTests(unittest.TestCase):
 class KernelGeometryAdmissionTests(unittest.TestCase):
     """The client records each controller it connected; the harness admits those records exactly."""
 
-    GEOMETRY = {"io_queues": 1, "queue_size": 32, "poll_queues": 0}
+    GEOMETRY = {"io_queues": 1, "queue_size": 32}
 
     def setUp(self):
         self.live = {"host_id": [1] * 16, "address": "10.99.0.2", "service": 4420,

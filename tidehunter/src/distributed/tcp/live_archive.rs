@@ -45,7 +45,6 @@ pub(crate) fn archive_geometry(
     LiveQueueGeometry {
         io_queues,
         queue_size: archive_queue_size.unwrap_or(DEFAULT_ARCHIVE_QUEUE_SIZE),
-        poll_queues: read_geometry.poll_queues,
     }
 }
 

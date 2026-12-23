@@ -122,11 +122,6 @@ impl NodeInventory {
     ) -> Result<LiveArchiveReady, TcpError> {
         geometry.validate().map_err(TcpError::new)?;
         write_geometry.validate().map_err(TcpError::new)?;
-        if geometry.poll_queues > 1 || write_geometry.poll_queues > 1 {
-            return Err(TcpError::new(
-                "archive poll geometry exceeds configured mode",
-            ));
-        }
         inventory.active(epoch)?;
         if let Some(existing) = inventory
             .live_archive

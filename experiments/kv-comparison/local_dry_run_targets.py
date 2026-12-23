@@ -36,7 +36,7 @@ KERNEL_PORT_STATE = Path("/run/tidehunter-kernel-live-ports")
 IPV4_PORT_SYSCTLS = Path("/proc/sys/net/ipv4")
 KERNEL_SERVICE_PORTS = range(20000, 65535, 2)
 # The client connects with this geometry; the proof must record exactly its queue and submission counts.
-KERNEL_QUEUE_GEOMETRY = {"io_queues": 1, "queue_size": 32, "poll_queues": 0}
+KERNEL_QUEUE_GEOMETRY = {"io_queues": 1, "queue_size": 32}
 # Bound every diagnostic listing; evidence must not grow with host state.
 DIAGNOSTIC_ENTRIES = 256
 
@@ -570,7 +570,7 @@ def _admit_kernel_geometry(record, lifecycles, geometry, io_timeout_ms):
     agree on controller instance, subsystem, host, geometry and keep-alive. The kernel reuses
     instance numbers: the same name under another pair is a new controller and is admitted.
     """
-    queue_count = geometry["io_queues"] + geometry["poll_queues"] + 1
+    queue_count = geometry["io_queues"] + 1
     sqsize = geometry["queue_size"] - 1
     keep_alive_tmo = kernel_keep_alive_tmo(io_timeout_ms)
     controller_keys = {"queue_count", "sqsize", "sysfs_device", "sysfs_inode", "keep_alive_tmo"}

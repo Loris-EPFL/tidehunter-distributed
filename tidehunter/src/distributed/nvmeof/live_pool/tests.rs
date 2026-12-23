@@ -443,7 +443,6 @@ fn sealed_target(nqn: &str) -> LiveConnectTarget {
     target.geometry = LiveQueueGeometry {
         io_queues: 1,
         queue_size: 32,
-        poll_queues: 0,
     };
     target
 }

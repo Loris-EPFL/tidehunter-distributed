@@ -88,37 +88,6 @@ pub(crate) fn record_read_io_delta(
     );
 }
 
-/// `queue/io_poll` of an opened block device, or `None` when the attribute is
-/// absent (a kernel without poll support, or a test fixture). The caller must
-/// never assume IOPOLL support from the controller geometry alone.
-pub(crate) fn block_io_poll_at(
-    block_root: &std::path::Path,
-    namespace: &std::path::Path,
-) -> Option<bool> {
-    let name = namespace.file_name()?.to_str()?;
-    let value = std::fs::read_to_string(block_root.join(name).join("queue/io_poll")).ok()?;
-    Some(value.trim() == "1")
-}
-
-/// The ring choice for one grant. A missing attribute is not an assumption of
-/// support: production uses the interrupt ring and counts the grant. The
-/// caller gives `cfg(test)` fixtures without a sysfs device their configured
-/// ring; the fake-sysfs test still exercises `None` explicitly.
-pub(crate) fn grant_ring_polled(requested: bool, device_poll: Option<bool>) -> bool {
-    requested && device_poll == Some(true)
-}
-
-/// A polled lane ring is admitted only when the controller readback carries the
-/// configured poll queues; otherwise `io_uring` would submit HIPRI reads to a
-/// queue without poll support and return EOPNOTSUPP.
-pub(crate) fn polled_geometry_matches(
-    geometry: &crate::distributed::nvmeof::LiveQueueGeometry,
-    controller: &crate::distributed::nvmeof::live_metrics::LiveControllerEvidence,
-) -> bool {
-    controller.queue_count == geometry.io_queues + geometry.poll_queues + 1
-        && controller.sqsize == geometry.queue_size - 1
-}
-
 struct Grant {
     id: u64,
     scope: GrantScope,
@@ -442,9 +411,6 @@ pub(crate) struct LiveReadCache {
     /// Grant id and slot of the last file detached for room: the next search
     /// starts after it.
     release_hand: Option<(u64, usize)>,
-    /// Ring mode chosen by the owner's live namespaces. All direct rings use
-    /// the same completion mode.
-    ring_polled: Option<bool>,
     #[cfg(test)]
     next_resolve_fault: Option<std::io::ErrorKind>,
     grant_capacity: usize,
@@ -494,7 +460,6 @@ impl LiveReadCache {
             files: HashMap::new(),
             pending_retire: Vec::new(),
             release_hand: None,
-            ring_polled: None,
             #[cfg(test)]
             next_resolve_fault: None,
             grant_capacity: LIVE_READ_CACHE_CAPACITY,
@@ -2246,48 +2211,6 @@ impl LiveReadCache {
                 },
             });
         }
-        let geometry = target.geometry;
-        let poll_requested = geometry.poll_queues > 0;
-        let device_poll = if poll_requested {
-            block_io_poll_at(std::path::Path::new("/sys/block"), &opened.namespace_path)
-        } else {
-            None
-        };
-        let fixture_missing = cfg!(test) && device_poll.is_none();
-        let lane_polled = if fixture_missing {
-            poll_requested
-        } else {
-            grant_ring_polled(poll_requested, device_poll)
-        };
-        let poll_unsupported = poll_requested && device_poll != Some(true) && !fixture_missing;
-        if lane_polled
-            && let Some(controller) = lease.evidence()
-            && !polled_geometry_matches(&geometry, &controller)
-        {
-            return Err(failed(format!(
-                "polled lane ring refused for controller {} namespace {}: controller has queue_count={} sqsize={}, expected {} and {} (nr_poll_queues={})",
-                lease.binding().nqn,
-                opened.namespace_path.display(),
-                controller.queue_count,
-                controller.sqsize,
-                geometry.io_queues + geometry.poll_queues + 1,
-                geometry.queue_size - 1,
-                geometry.poll_queues
-            )));
-        }
-        if poll_unsupported {
-            return Err(failed(format!(
-                "polled read ring refused for controller {} namespace {}: block device has queue/io_poll!=1",
-                lease.binding().nqn,
-                opened.namespace_path.display()
-            )));
-        }
-        if self.ring_polled.is_some_and(|polled| polled != lane_polled) {
-            return Err(failed(
-                "live read namespace io_poll mode differs from the service ring mode",
-            ));
-        }
-        self.ring_polled = Some(lane_polled);
         if attach {
             let slot_index = (target.nsid - 1) as usize;
             let key = scope

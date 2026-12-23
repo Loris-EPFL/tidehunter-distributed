@@ -70,7 +70,6 @@ check_go() {
   # 2 package content
   if [ "$(grep -c fleet_memory_mib "$pkg/package/source/experiments/gcp-rdma/gcp_runtime.py" || true)" -lt 1 ]; then echo "FAIL fleet_memory_mib absent"; rc=1; fi
   if [ ! -f "$pkg/package/source/experiments/gcp-rdma/nvmeof_path_probe.py" ]; then echo "FAIL nvmeof_path_probe.py absent"; rc=1; fi
-  if [ "$(strings "$pkg/package/runtime/bin/kv-research" | grep -c poll_queues || true)" -lt 1 ]; then echo "FAIL poll_queues absent from binary"; rc=1; fi
   for f in kv-research valkey-server valkey-cli valkey-benchmark; do
     if [ ! -f "$pkg/package/runtime/bin/$f" ]; then echo "FAIL runtime/bin/$f absent (valkey trio)"; rc=1; fi
   done

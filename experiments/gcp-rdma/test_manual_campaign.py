@@ -258,9 +258,9 @@ class ManualCampaignTest(unittest.TestCase):
                 self.assertNotIn('spdk_comparison', spec)
                 self.assertEqual(spec['matrix_sha256'], manual.FOCUSED_MATRIX_SHA256[selection])
                 self.assertEqual(spec['matrix_sha256'], {
-                    'nvmeof_path_compact': 'd830e7c32fd715a794328445a26c2d9e62a76188d5dbd12a9471712a90212772',
-                    'nvmeof_path_core': 'f59942def5dc313b09c41dffa0df4d604f57e110f359dd12b2af75f5deea121c',
-                    'nvmeof_path_fix': '0945ea33732adc6b701b2e437ac379111afbcd8bed423662fe0047091335f2c3',
+                    'nvmeof_path_compact': '8596d2b1c97a6d36bf69aeffc3cf705ff597e7cc169811804d6c4c24180e6cae',
+                    'nvmeof_path_core': 'b101ca7a5e39d80fcfc7698759bd4f03500470c248b163d198cb359c5f4ff284',
+                    'nvmeof_path_fix': '0dac463ba1d7daf4e5aad28cfd50ab2f9979078b74371c75d6161a73e7c87740',
                     'nvmeof_first_put': 'bc17406e8712b9ad7f49662554bcca316cff7c87774216c39c5cc42aebe1efdc',
                     'nvmeof_contracts_crossing2': 'a51a42c7606fbc98afa436fca1695ce621cce20603f6497b9baa2b75a4af2ea9',
                     'nvmeof_parallel_writes': '64def2342711b6f17b65796ff907fcc6b390c9d7cee9e93ed85d8623c8e32aa4',
@@ -277,7 +277,7 @@ class ManualCampaignTest(unittest.TestCase):
                     'nvmeof_p16_redrain_ab': '36681e83990a39f3c36e730d805e05f1f58f3ecf5a67bf64b49888e45795e152',
                     'nvmeof_q0': 'ec7b1e585125b53a952b97f8da54b4fb10376c9b54db1f45163c8d442b9a82ec',
                     'nvmeof_f7_highmem32': '25ef27bc334edc0d07a84061427893063e162f16f8f1a986ea99d758ca2c05dd',
-                    'nvmeof_reads_geometry': '1bd52092a5575a1d90ed20d22fd338266faa5a5520d5c48984e3d8b4ce460e62',
+                    'nvmeof_reads_geometry': '329fc9c24a1d0cca27dd0368535f294dcd82e266f8415cfc1c00cf66b9cf9b0a',
                     'nvmeof_reads_geometry_rest': 'c2dca3767f92ad198cc2b4529b21a964032829dace6dd432a383ac9c9488305e',
                     'nvmeof_reads_geometry_rest2': '1614f7de371b6127d0691a3141c9bc44bc51b32a56ec6bbd7405ab686d630be7',
                     'nvmeof_contracts_crossing': 'df39156bd7680bb8702a4270f87ea98a68af9321564e2634f54a7d09170db150',
@@ -1050,12 +1050,12 @@ class CampaignBWindowTest(unittest.TestCase):
     def test_campaign_b_w3_window_binds_and_quotes(self):
         spec = manual.campaign_b_spec('w3')
         jobs = manual._reviewed_jobs(spec)
-        self.assertEqual(len(jobs), 103)
+        self.assertEqual(len(jobs), 101)
         self.assertTrue(all(job['case_id'].startswith('CB3-') for job in jobs))
         plan = manual.dry_run(spec)
-        self.assertEqual(plan['cells'], 103)
+        self.assertEqual(plan['cells'], 101)
         self.assertEqual(plan['matrix_sha256'], spec['matrix_sha256'])
-        self.assertEqual(plan['modeled_minutes'], 117.1)
+        self.assertEqual(plan['modeled_minutes'], 115.7)
         self.assertEqual(plan['reservation_seconds'], 14400)
         # The run-upper-bound reasoning covers the compute base (the W2
         # pattern): 7890 cents fits the reviewed 9000-cent run bound.
@@ -2663,7 +2663,7 @@ class ReviewedKvMatrixRegressionTests(unittest.TestCase):
             ('nvmeof_f6', 42),
             ('nvmeof_f6b', 58),
             ('nvmeof_f8', 36),
-            ('nvmeof_reads_geometry', 74),
+            ('nvmeof_reads_geometry', 72),
             ('nvmeof_reads_geometry_rest', 20),
             ('nvmeof_reads_geometry_rest2', 18),
         )
@@ -2707,7 +2707,7 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         """A one-variable probe measures the engine, not the ~56 us traced call."""
         jobs = manual._reviewed_jobs(manual.two_tier_spec())
         probes = [job for job in jobs if job.get("series_suffix")]
-        self.assertEqual(len(probes), 46)
+        self.assertEqual(len(probes), 44)
         diagnostics = [job for job in probes if job.get("diagnostic") == "read_profile"]
         self.assertEqual({job["read_profile"] for job in diagnostics}, {4096})
         self.assertEqual({job["case_id"].rsplit("-diag-", 1)[1] for job in diagnostics},
@@ -2855,11 +2855,11 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         digest = hashlib.sha256(json.dumps(jobs, sort_keys=True,
                                  separators=(',', ':')).encode()).hexdigest()
         self.assertEqual(digest, manual.TWO_TIER_MATRIX_SHA256)
-        self.assertEqual(len({job['case_id'] for job in jobs}), 110)
+        self.assertEqual(len({job['case_id'] for job in jobs}), 108)
         self.assertTrue(all(job['case_id'].startswith('5o-') for job in jobs))
         self.assertEqual(Counter(job['durability_tier'] for job in jobs),
-                         {'synchronous': 32, 'native': 78})
-        self.assertEqual(Counter(job['cache'] for job in jobs if 'case_kind' not in job), {'off': 103})
+                         {'synchronous': 32, 'native': 76})
+        self.assertEqual(Counter(job['cache'] for job in jobs if 'case_kind' not in job), {'off': 101})
         for job in jobs:
             self.assertEqual(job['coordinator_cache_bytes'], 0)
             self.assertNotIn('value_cache_size', job)
@@ -2925,7 +2925,7 @@ class FiveOwnerCampaignTest(unittest.TestCase):
             {key: value for key, value in manual.TWO_TIER_SOURCE_SPEC.items()
              if key != 'suite'})
         cold = [job for job in source if job['cohort'] == 'cold_os_cache']
-        self.assertEqual(len(source), 111)
+        self.assertEqual(len(source), 109)
         # The cold cell is a pure read, so its synchronous copy is dropped with the
         # other read copies and only the native-tier cold cell remains.
         self.assertEqual(len(cold), 1)
@@ -2963,7 +2963,7 @@ class FiveOwnerCampaignTest(unittest.TestCase):
     def test_headline_repeats_keep_every_r0_cell_byte_identical(self):
         jobs = manual._reviewed_jobs(manual.two_tier_spec())
         r0 = [job for job in jobs if job['repeat'] == 0 and 'live_io_queues' not in job]
-        self.assertEqual(len(r0), 100)
+        self.assertEqual(len(r0), 98)
         repeats = [job for job in jobs if job['repeat'] != 0]
         # The read repeats keep only their tier-independent native copy.
         self.assertEqual(len(repeats), 6)
@@ -3040,8 +3040,8 @@ class FiveOwnerCampaignTest(unittest.TestCase):
 
     def test_dry_run_prints_the_reviewed_plan(self):
         plan = manual.dry_run()
-        self.assertEqual(plan['cells'], 110)
-        self.assertEqual(len(plan['ids']), 110)
+        self.assertEqual(plan['cells'], 108)
+        self.assertEqual(len(plan['ids']), 108)
         self.assertEqual(plan['ids'][0],
                          '5o-0288-tidehunter_nvme_rdma-1024-offered-50000-primary_rf1-synchronous-r0')
         self.assertIn('5o-0328-tidehunter_nvme_rdma-1024-read-concurrent-primary_rf1-native-r0-sui-cap-read-800000',
@@ -3051,8 +3051,8 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         self.assertEqual(plan['compute_cents'], 4931)
         self.assertEqual(plan['ceiling_cents'], 6042)
         self.assertEqual(plan['matrix_sha256'], manual.TWO_TIER_MATRIX_SHA256)
-        self.assertEqual(plan['modeled_minutes'], 122.0)
-        self.assertEqual(plan['spare_minutes'], 28.0)
+        self.assertEqual(plan['modeled_minutes'], 120.6)
+        self.assertEqual(plan['spare_minutes'], 29.4)
         self.assertEqual(plan['campaign']['line'], '860.00 + 60.42 = 920.42 <= 1190.00')
         self.assertGreaterEqual(plan['spare_minutes'], manual.TWO_TIER_MARGIN_MINUTES)
         self.assertLessEqual(plan['campaign']['total_cents'], plan['campaign']['limit_cents'])
@@ -3060,7 +3060,7 @@ class FiveOwnerCampaignTest(unittest.TestCase):
         with redirect_stdout(output):
             self.assertEqual(manual.main(['--dry-run']), 0)
         printed = output.getvalue()
-        self.assertIn('"cells": 110', printed)
+        self.assertIn('"cells": 108', printed)
         self.assertIn('"reservation_seconds": 9000', printed)
         self.assertIn('"ceiling_cents": 6042', printed)
 
@@ -3210,28 +3210,22 @@ class NativeTwinCampaignTest(unittest.TestCase):
              if key != 'suite'})
         native = manual._reviewed_jobs(manual.native_twin_spec())
         probes = [job for job in distributed if 'live_io_queues' in job]
-        initiator_probes = [job for job in distributed
-                            if job.get('live_poll_queues') or job.get('cpu_dma_latency')]
         armed = [job for job in distributed if job.get('read_profile') not in (None, 'off')]
         self.assertEqual(len(probes), 4)
-        self.assertEqual(len(initiator_probes), 2)
         self.assertEqual(len(armed), 2)
-        # The twin mirrors neither the initiator probes nor the trace-on
+        # The twin mirrors neither the queue-width probes nor the trace-on
         # diagnostics, whose armed profile would distort a one-host comparison.
         floors = [job for job in distributed if job.get('case_kind') in
                   manual.workflow_input.cloud_campaign.FLOOR_CASE_KINDS]
         self.assertEqual(len(distributed),
-                         len(native) + len(probes) + len(initiator_probes) + len(armed)
+                         len(native) + len(probes) + len(armed)
                          + len(floors) - len(manual.TWO_TIER_FLOOR_TWIN_CELLS))
         remaining = [job for job in native if 'case_kind' not in job]
         for source in distributed:
-            if ('live_io_queues' in source or source.get('live_poll_queues')
-                    or source.get('cpu_dma_latency')
+            if ('live_io_queues' in source
                     or source.get('read_profile') not in (None, 'off')
                     or source.get('case_kind') in
                     manual.workflow_input.cloud_campaign.FLOOR_CASE_KINDS):
-                # Polled queues and the PM QoS arm need the distributed fleet, so
-                # the one-host native twin never mirrors them.
                 continue
             tier = source['durability_tier']
             durability = manual.workflow_input.cloud_campaign.NATIVE_TWIN_DURABILITY[tier]

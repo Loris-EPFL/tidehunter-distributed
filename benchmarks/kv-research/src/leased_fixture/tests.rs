@@ -34,7 +34,6 @@ fn benchmark_spec_translates_to_the_leased_per_owner_route() {
         let config = spec.remote_config().unwrap();
         let live = &config.live_nvme;
         assert_eq!(live.leased_write_window, Some(1));
-        assert!(!live.polled_writes);
         assert_eq!(live.host_id, spec.host_id);
         assert_eq!(config.read_cache_bytes, 0);
         assert_eq!(config.storage.max_batches_per_partition, 262_144);

@@ -186,7 +186,7 @@ REVIEWED_CONTRACT_MID_SPEC = {**copy.deepcopy(REVIEWED_CONTRACT_SPEC), 'value_si
 # bytes. The coordinator read cache and the value LRU stay disabled in every
 # cell by owner decision. `legacy_case_ids` keeps the old matrix numbers
 # traceable; the digests below bind the exact cell order, ids and fields.
-TWO_TIER_SOURCE_CELLS = 111
+TWO_TIER_SOURCE_CELLS = 109
 TWO_TIER_HEADLINE_REPEATS = {
     'profiles': ['read-concurrent', 'write-concurrent'], 'value_size': 8192,
     'concurrency': 16, 'repeats': [1, 2]}
@@ -217,8 +217,7 @@ TWO_TIER_MARGIN_MINUTES = 15
 # only the client shard count, so a sharded client series is comparable with the
 # single-shard rows. The capacity probes, the read latency probes and the durable
 # write latency probes are all duration-bound: ten seconds of closed-loop calls at
-# 1, 4, 8 and 16 callers, the read series with and without the live polled queues
-# (L1), and one PM QoS arm (L2) at 1 and 16 callers.
+# 1, 4, 8 and 16 callers, and one PM QoS arm (L2) at 1 and 16 callers.
 #
 # A duration-bound cell must never end on its operation ceiling before its
 # wall-clock bound. The 2-owner stage3-4 rehearsal stopped on S3-B1-c8-native-cache0
@@ -279,13 +278,6 @@ TWO_TIER_CELL_SERIES = [
                      'measurement_seconds': TWO_TIER_BOUND_SECONDS,
                      'measurement_operations': TWO_TIER_READ_CEILING}}
       for c in (1, 2, 4, 8, 16)],
-    *[{'profiles': ['read-concurrent'], 'cohort': 'primary_rf1', 'value_size': 1024,
-       'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-read-c' + str(c) + '-poll1',
-       'overrides': {'concurrency': c, 'client_shards': c, 'live_poll_queues': 1,
-                     'caller_dispatch': True,
-                     'measurement_seconds': TWO_TIER_BOUND_SECONDS,
-                     'measurement_operations': TWO_TIER_READ_CEILING}}
-      for c in (1, 16)],
     *[{'profiles': ['read-concurrent'], 'cohort': 'primary_rf1', 'value_size': 8192,
        'repeat': 0, 'tiers': ['native'], 'suffix': 'sui-read-8k-c' + str(c),
        'overrides': {'concurrency': c, 'client_shards': c, 'caller_dispatch': True,
@@ -387,7 +379,7 @@ TWO_TIER_CELL_SERIES = [
       for c in (1, 16)],
 ]
 # Cells each source-series entry adds per durability tier of its source cell.
-TWO_TIER_SERIES_CELLS = 46
+TWO_TIER_SERIES_CELLS = 44
 
 TWO_TIER_SOURCE_SPEC = {
     'schema_version': 1, 'suite': 'kv', 'mode': 'standard-with-live-nvmeof', 'seed': 1775,
@@ -454,17 +446,17 @@ TWO_TIER_SOURCE_SPEC = {
 TWO_TIER_FLOOR_CELLS = workflow_input.cloud_campaign.FLOOR_CELLS_V1
 TWO_TIER_FLOOR_TWIN_CELLS = workflow_input.cloud_campaign.FLOOR_TWIN_CELLS_V1
 
-TWO_TIER_SOURCE_MATRIX_SHA256 = '91ecf73625b38ab266c16c6e2a80900455fb836580a1a4a64d5719e3be7dee0d'
+TWO_TIER_SOURCE_MATRIX_SHA256 = '6c7c0ba07233d62f5b471fbae9dcb25a386ef0729f7e1c27c6cb9dca6f955ee2'
 # The launch matrix: the reviewed source without its two cold-OS-cache cells.
 # The legacy number 348 named only those cells, so it is not part of the 70-cell
 # mapping; every other cell keeps its exact id, fields and legacy number.
-TWO_TIER_CELLS = 110
+TWO_TIER_CELLS = 108
 TWO_TIER_SPEC = copy.deepcopy(TWO_TIER_SOURCE_SPEC)
 TWO_TIER_SPEC['cohorts'] = ['primary_rf1']
 TWO_TIER_SPEC['max_cases'] = TWO_TIER_CELLS
 TWO_TIER_SPEC['legacy_case_ids']['numbers'].pop(
     'tidehunter_nvme_rdma-65536-cold-os-large-cold_os_cache-r0')
-TWO_TIER_MATRIX_SHA256 = '901970a0e921694d10adcf8e2cf72be37d4206d2e47bf6cec27b4114ecb42e15'
+TWO_TIER_MATRIX_SHA256 = 'd0f1185155fa43b7fa16c7bbeb33d853440487cb0332b732d2a28c816cd419ec'
 
 # Native single-host twin. The 68 mirrorable distributed cells map one to one
 # onto 68 native cells on one z4m-highmem-16 host: the same profile, operation
@@ -539,13 +531,13 @@ PERF_SPEC = {
     'perf_variant': workflow_input.cloud_campaign.PERF_VARIANT,
     'perf_diagnostics': True, 'owner_hosts': 5,
 }
-PERF_MATRIX_SHA256 = 'e0efe6d215dde78e5e128ac1d6d21eaaac9b48b664ad2f2b7b8cf36f4a4c0976'
+PERF_MATRIX_SHA256 = '80c15a208980f0ba2e8fc135719cee32ca6a900487ff53b77945bce653718d2d'
 
 # Matrix digests bind the exact reviewed job order and content.
 FOCUSED_MATRIX_SHA256 = {
-    'nvmeof_path_compact': 'd830e7c32fd715a794328445a26c2d9e62a76188d5dbd12a9471712a90212772',
-    'nvmeof_path_core': 'f59942def5dc313b09c41dffa0df4d604f57e110f359dd12b2af75f5deea121c',
-    'nvmeof_path_fix': '0945ea33732adc6b701b2e437ac379111afbcd8bed423662fe0047091335f2c3',
+    'nvmeof_path_compact': '8596d2b1c97a6d36bf69aeffc3cf705ff597e7cc169811804d6c4c24180e6cae',
+    'nvmeof_path_core': 'b101ca7a5e39d80fcfc7698759bd4f03500470c248b163d198cb359c5f4ff284',
+    'nvmeof_path_fix': '0dac463ba1d7daf4e5aad28cfd50ab2f9979078b74371c75d6161a73e7c87740',
     'nvmeof_first_put': 'bc17406e8712b9ad7f49662554bcca316cff7c87774216c39c5cc42aebe1efdc',
     'nvmeof_contracts': 'cb960b1bcddd75fe950d5648b79644b217f3243e1fa6e45b3b427c5964ea699a',
     'nvmeof_contracts_crossing': 'df39156bd7680bb8702a4270f87ea98a68af9321564e2634f54a7d09170db150',
@@ -556,7 +548,7 @@ FOCUSED_MATRIX_SHA256 = {
     'nvmeof_f6b': 'f5e680e6959f3a74369bae97c21354b6dc2911f0b6e15f048c6e7172e4c823de',
     'nvmeof_f8': '30e7121a926003ebe18e691425db063c4093a942efdf5528913003720b9d5e1a',
     'nvmeof_f7_highmem32': '25ef27bc334edc0d07a84061427893063e162f16f8f1a986ea99d758ca2c05dd',
-    'nvmeof_reads_geometry': '1bd52092a5575a1d90ed20d22fd338266faa5a5520d5c48984e3d8b4ce460e62',
+    'nvmeof_reads_geometry': '329fc9c24a1d0cca27dd0368535f294dcd82e266f8415cfc1c00cf66b9cf9b0a',
     'nvmeof_reads_geometry_rest': 'c2dca3767f92ad198cc2b4529b21a964032829dace6dd432a383ac9c9488305e',
     'nvmeof_reads_geometry_rest2': '1614f7de371b6127d0691a3141c9bc44bc51b32a56ec6bbd7405ab686d630be7',
     'valkey_rdma_reads': 'fbbecb9ecba897a624c388dc7ab51fe080fd2ce3363edfebf4b6069c5454c0a2',

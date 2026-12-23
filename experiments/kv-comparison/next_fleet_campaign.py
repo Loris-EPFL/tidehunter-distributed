@@ -183,16 +183,9 @@ def _case_workloads(fleet, value_size, wide):
 
     Reads run first, on the filled state; `-again` reads repeat two of them in
     the same cell. `wide` (4 and 1 KiB) adds the high-concurrency rows, the
-    ones that exercise the lock and serialization work. The distributed cell
-    adds one polled single-caller read, a transport option the single node has
-    not; it changes no state.
+    ones that exercise the lock and serialization work.
     """
     workloads = [paper_campaign._parallel_workload("read", 1)]
-    if wide and not fleet["native"]:
-        polled = _named("read", 1, "sweep-read-c1-polled")
-        polled["live_poll_queues"] = 1
-        polled["live_polled_writes"] = False
-        workloads.append(polled)
     workloads.extend(paper_campaign._parallel_workload("read", callers)
                      for callers in (4, 8, 16))
     workloads.extend([_named("read", 1, "read-c1-again"),

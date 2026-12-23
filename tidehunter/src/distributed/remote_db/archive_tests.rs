@@ -550,7 +550,6 @@ fn a_database_writes_and_reopens_with_queues_shrunk_to_the_budget() {
     let shrunk = crate::distributed::nvmeof::LiveQueueGeometry {
         io_queues: 1,
         queue_size: 16,
-        poll_queues: 0,
     };
     let database = fixture.config.storage.database;
     let partition = fixture.config.endpoints[0].partition;

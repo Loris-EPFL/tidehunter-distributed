@@ -113,8 +113,6 @@ fn held_bytes(
 /// The existing fail-stop bound from `live_io.rs`; the reaper never frees a
 /// buffer before its terminal CQE.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
-/// Consecutive polled completion checks before one short sleep.
-const POLLED_SPINS: u32 = 64;
 /// On a missed eventfd wake, a waiter rechecks the snapshot/control state
 /// after this slice instead of sleeping until its deadline.
 const OWNER_WAKE_SLICE: Duration = Duration::from_millis(5);
@@ -423,7 +421,6 @@ struct RingSlab {
     shared_counters: Option<Arc<LiveNvmeCounters>>,
     pool: Arc<RingPools>,
     max_bytes: usize,
-    polled: bool,
     #[cfg(test)]
     created: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -450,7 +447,6 @@ impl RingSlab {
         max_rings: usize,
         owners: usize,
         max_bytes: usize,
-        polled: bool,
         metrics: Option<Arc<LiveNvmeMetrics>>,
         shared_counters: Option<Arc<LiveNvmeCounters>>,
     ) -> Self {
@@ -463,7 +459,6 @@ impl RingSlab {
             shared_counters,
             pool,
             max_bytes,
-            polled,
             #[cfg(test)]
             created: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -527,7 +522,6 @@ impl RingSlab {
             LIVE_BLOCK_SIZE,
             READ_RING_ENTRIES,
             self.max_bytes.max(MAX_MEMBER_BLOCK_BYTES),
-            self.polled,
         )
         .map_err(|error| LocalDbError::new(format!("create read ring: {error}")))?;
         if let Some(metrics) = &self.metrics
@@ -859,7 +853,6 @@ impl DirectReads {
         wal_file_bytes: u64,
         max_requests: usize,
         max_bytes: usize,
-        polled: bool,
         grant_capacity: usize,
         timeout: Duration,
         startup: Vec<OwnerStartup>,
@@ -872,7 +865,6 @@ impl DirectReads {
             max_requests,
             startup.len(),
             max_bytes,
-            polled,
             metrics,
             shared_counters,
         ));
@@ -1716,7 +1708,6 @@ impl DirectReads {
 
             let mut completion = None;
             let mut progress_error = None;
-            let mut polled_spins = 0u32;
             loop {
                 let node = resolved.first().map_or(0, |(_, node)| *node);
                 if now >= io_deadline {
@@ -1769,28 +1760,6 @@ impl DirectReads {
                     let error = self.protocol_error("live read completed without a result");
                     let _ = call.finish();
                     return Err(error);
-                }
-                if call.ring().polled() {
-                    if let Err(error) = call
-                        .ring_mut()
-                        .progress_with(|done| completion = Some(done))
-                    {
-                        progress_error = Some(error);
-                        break;
-                    }
-                    if completion.is_some() {
-                        break;
-                    }
-                    std::hint::spin_loop();
-                    polled_spins = polled_spins.saturating_add(1);
-                    if polled_spins >= POLLED_SPINS {
-                        polled_spins = 0;
-                        thread::sleep(Duration::from_micros(50));
-                    } else {
-                        thread::yield_now();
-                    }
-                    now = Instant::now();
-                    continue;
                 }
                 let remaining = io_deadline.saturating_duration_since(now);
                 let waited = call.ring_mut().submit_and_wait_reads(pending, remaining);
@@ -2680,11 +2649,7 @@ fn run_reaper(shared: &ReaperShared) {
         }
         let now = Instant::now();
         let mut timeout_ms = i32::MAX;
-        let mut polled = false;
         for job in &jobs {
-            if job.ring.io.polled() {
-                polled = true;
-            }
             let remaining = job.drain_deadline.saturating_duration_since(now);
             if remaining.is_zero() && job.ring.io.outstanding() > 0 {
                 abort_reaper(
@@ -2695,9 +2660,6 @@ fn run_reaper(shared: &ReaperShared) {
             let millis = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
             timeout_ms = timeout_ms.min(millis.max(0));
         }
-        if polled {
-            timeout_ms = timeout_ms.min(1);
-        }
         let mut fds = Vec::with_capacity(jobs.len() + 1);
         fds.push(libc::pollfd {
             fd: shared.wake.as_raw_fd(),
@@ -2705,13 +2667,11 @@ fn run_reaper(shared: &ReaperShared) {
             revents: 0,
         });
         for job in &jobs {
-            if !job.ring.io.polled() {
-                fds.push(libc::pollfd {
-                    fd: job.ring.io.ring_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
-            }
+            fds.push(libc::pollfd {
+                fd: job.ring.io.ring_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
         }
         // SAFETY: every pollfd names a live descriptor held by the reaper's
         // eventfd or a job ring owned by this thread; poll retains no pointer.

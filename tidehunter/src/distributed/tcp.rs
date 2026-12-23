@@ -196,7 +196,9 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// and profile replies and the owner transport counters of PartitionStats.
 /// 60 adds the request identity to LeaseLiveExtent, so a repeat of a plain
 /// lease whose reply was lost grants nothing (payload change in place).
-const PROTOCOL: u32 = 60;
+/// 61 removes the poll queue count from the live queue geometry (payloads
+/// change in place).
+const PROTOCOL: u32 = 61;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;

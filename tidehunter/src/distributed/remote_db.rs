@@ -1881,8 +1881,8 @@ impl RemoteDatabase {
         })?;
         if let Some(plan) = archive_plans.first() {
             eprintln!(
-                "live archive geometry: io_queues={} queue_size={} poll_queues={}",
-                plan.geometry.io_queues, plan.geometry.queue_size, plan.geometry.poll_queues,
+                "live archive geometry: io_queues={} queue_size={}",
+                plan.geometry.io_queues, plan.geometry.queue_size,
             );
         }
         let controller_end = archive_plans.first().map_or(u64::MAX, |plan| {

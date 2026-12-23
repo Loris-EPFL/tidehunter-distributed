@@ -48,7 +48,6 @@ pub(super) fn configure(config: &mut RemoteDatabaseConfig, profile: LeasedCase) 
         // is the module's progress cap as a hang guard, not a latency premise.
         connect_timeout_ms: PROGRESS_CAP.as_millis() as u64,
         io_timeout_ms: PROGRESS_CAP.as_millis() as u64,
-        polled_writes: false,
         queue_geometry: Default::default(),
         archive_io_queues: None,
         archive_queue_size: None,

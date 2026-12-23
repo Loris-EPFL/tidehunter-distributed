@@ -82,11 +82,10 @@ impl std::fmt::Display for ControllerBudgetExhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "live controller resource bound exhausted: adding controller geometry {io}/{poll}/{size} \
+            "live controller resource bound exhausted: adding controller geometry {io}/{size} \
              needs {add_mr} MRs and {add_qp} QPs; pool uses {used_mr}/{used_qp}; \
              bound is {max_mr} MRs and {max_qp} QPs ({capacity} controllers of this geometry)",
             io = self.geometry.io_queues,
-            poll = self.geometry.poll_queues,
             size = self.geometry.queue_size,
             add_mr = self.requested.0,
             add_qp = self.requested.1,

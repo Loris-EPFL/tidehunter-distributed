@@ -27,7 +27,7 @@ MAX_GROUP_BYTES = MAX_BATCH_BYTES + 4096
 MAX_BATCH_OPERATIONS = 999_999
 VALUE_FRAGMENT_BYTES = 160 * MIB
 LIVE_TRANSPORTS = ('tcp', 'rdma')
-DEFAULT_QUEUE_GEOMETRY = dict(io_queues=4, queue_size=128, poll_queues=0)
+DEFAULT_QUEUE_GEOMETRY = dict(io_queues=4, queue_size=128)
 OWNER_MAX_PENDING_COMPLETIONS = 4096
 # One partition owns a 64-port window: 16 public slots, 16 commissioning slots
 # and 32 spare. Each database is its own owner process, so each database takes
@@ -134,7 +134,7 @@ def live_deployment(live_nvme, geometry):
              and value['host_nqn'].startswith('nqn.')
              and len(value['host_nqn']) <= 223
              and isinstance(geometry, dict)
-             and set(geometry) == {'io_queues', 'queue_size', 'poll_queues'}
+             and set(geometry) == {'io_queues', 'queue_size'}
              and all(type(x) is int for x in geometry.values()))
     if not valid:
         raise ValueError('invalid live NVMe-oF deployment')

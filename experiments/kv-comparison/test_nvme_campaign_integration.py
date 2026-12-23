@@ -159,11 +159,9 @@ class CampaignModeTests(unittest.TestCase):
             bad['live_nvmeof']['counters'][field] = value
             self.assertIn(reason, cloud_campaign.qualify_live_nvme_measurement(bad, job, self.exported(job))['reasons'])
         info = {'configuration': {'live_export_mode': 'per_owner',
-                'live_queue_geometry': {'io_queues': 1, 'queue_size': 32, 'poll_queues': 0},
+                'live_queue_geometry': {'io_queues': 1, 'queue_size': 32},
                 'live_write': {
                                'acknowledgement_contract': 'leased extent: page-cache write'}}}
-        if 'live_polled_writes' in job:
-            info['configuration']['live_polled_writes'] = job['live_polled_writes']
         if job['selection'] in ('nvmeof_parallel_writes', 'nvmeof_single_caller', 'nvmeof_f6', 'nvmeof_f6b', 'nvmeof_f8', 'nvmeof_f7_highmem32', 'nvmeof_reads_geometry', 'nvmeof_reads_geometry_rest', 'nvmeof_reads_geometry_rest2'):
             window = job.get('live_leased_write_window')
             info['configuration'].update(live_leased_write_window=window,
@@ -174,20 +172,14 @@ class CampaignModeTests(unittest.TestCase):
             bad['configuration'][field] = None
             with self.assertRaisesRegex(ValueError, 'live export mode or queue geometry differs'):
                 cloud_campaign.admit_live_write_contract(job, bad)
-        for field, value in (('live_polled_writes', True),):
-            bad = copy.deepcopy(info)
-            bad['configuration'][field] = value
-            with self.assertRaisesRegex(ValueError, 'live export mode or queue geometry differs'):
-                cloud_campaign.admit_live_write_contract(job, bad)
-        for field, default in (('live_polled_writes', False),):
-            explicit_job = dict(job, **{field: default})
-            missing_info = copy.deepcopy(info)
-            missing_info['configuration'].pop(field, None)
-            with self.assertRaisesRegex(ValueError, 'live export mode or queue geometry differs'):
-                cloud_campaign.admit_live_write_contract(explicit_job, missing_info)
-            explicit_info = copy.deepcopy(info)
-            explicit_info['configuration'][field] = default
-            cloud_campaign.admit_live_write_contract(explicit_job, explicit_info)
+        # Archived evidence of a binary with NVMe-oF polling states its poll queues.
+        archived = copy.deepcopy(info)
+        archived['configuration'].update(live_polled_writes=False,
+            live_queue_geometry={'io_queues': 1, 'queue_size': 32, 'poll_queues': 0})
+        cloud_campaign.admit_live_write_contract(job, archived)
+        archived['configuration']['live_queue_geometry']['poll_queues'] = 1
+        with self.assertRaisesRegex(ValueError, 'live export mode or queue geometry differs'):
+            cloud_campaign.admit_live_write_contract(job, archived)
 
     def test_planned_write_capacity_counts_writes_and_rounds_up_per_owner(self):
         job = dict(owner_count=5, keys=11, warmup_operations=2, measurement_operations=8,
@@ -220,8 +212,7 @@ class CampaignModeTests(unittest.TestCase):
             job = next(j for j in jobs if j.get('live_leased_write_window') == window
                        and j.get('live_write_mode') == 'leased')
             configuration = dict(live_export_mode=job['live_export_mode'],
-                live_queue_geometry=dict(io_queues=1, queue_size=32, poll_queues=0),
-                live_polled_writes=False,
+                live_queue_geometry=dict(io_queues=1, queue_size=32),
                 live_leased_write_window=window, live_leased_write_window_bound=31 if window is None else window,
                 live_write=dict(write_mode='leased', acknowledgement_contract='leased extent: page-cache write'))
             cloud_campaign.admit_live_write_contract(job, dict(configuration=configuration))
@@ -242,14 +233,10 @@ class CampaignModeTests(unittest.TestCase):
         prep = {'max_inflight_requests': 32, 'max_inflight_bytes': 16777216,
                 'connect_timeout_ms': 30000, 'io_timeout_ms': 30000,
                 'export_mode': 'per_owner',
-                'polled_writes': False,
-                'queue_geometry': {'io_queues': 1, 'queue_size': 32, 'poll_queues': 0}}
+                'queue_geometry': {'io_queues': 1, 'queue_size': 32}}
         client = {**prep, 'host_nqn': host_nqn,
                   'host_id': controller.live_host_identity(host_nqn)}
         self.assertEqual(controller.admit_prepared_live_client(client, prep), host_nqn)
-        polled_prep = dict(prep, polled_writes=True)
-        polled_client = dict(client, polled_writes=True)
-        self.assertEqual(controller.admit_prepared_live_client(polled_client, polled_prep), host_nqn)
         for field in client:
             changed = dict(client)
             changed[field] = None
@@ -280,10 +267,8 @@ class CampaignModeTests(unittest.TestCase):
                    and j['mix']['read'] == 100)
         info = {'configuration': {
             'live_export_mode': job['live_export_mode'],
-            'live_polled_writes': False,
             'live_queue_geometry': {'io_queues': job['live_io_queues'],
-                                    'queue_size': job['live_io_queue_size'],
-                                    'poll_queues': job['live_poll_queues']},
+                                    'queue_size': job['live_io_queue_size']},
             'live_write': {'acknowledgement_contract': 'leased extent: page-cache write'}}}
         cloud_campaign.admit_live_write_contract(job, info)
         info['configuration']['live_write']['acknowledgement_contract'] = 'wrong'

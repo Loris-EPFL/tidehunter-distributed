@@ -20,9 +20,6 @@ publishes them to its frontier and syncs them. The reply carries a running
 CRC-32 over the frame CRCs, which the coordinator compares with its own. The
 next extent is leased before the current one is full (`PreleaseLiveExtent`).
 
-`polled_writes` (default off) uses IOPOLL for the writes. It needs
-`queue_geometry.poll_queues >= 1` (`tcp/live_client.rs`).
-
 ## Target rules
 
 - A namespace is a WAL file exported with `buffered_io=1`

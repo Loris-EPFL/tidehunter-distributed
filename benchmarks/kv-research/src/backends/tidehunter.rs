@@ -188,8 +188,6 @@ struct ExternalLiveNvmeof {
     archive_queue_size: Option<u32>,
     #[serde(default)]
     archive_read_io_cap: Option<u32>,
-    #[serde(default)]
-    polled_writes: bool,
     #[serde(
         default,
         rename = "inline_reads",
@@ -496,7 +494,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     }).collect();
     let (host_id, host_nqn) = &live_identities[0];
     let live_client = tidehunter::distributed::tcp::LiveClientConfig {
-        polled_writes: live.polled_writes,
         host_nqn: host_nqn.clone(),
         host_id: *host_id,
         owner_identities: live_identities
@@ -1114,7 +1111,6 @@ async fn open_with_shape_and_index(
     };
     effective_configuration["live_leased_write_window_bound"] =
         serde_json::json!(live.max_inflight_requests.min(occupancy));
-    effective_configuration["live_polled_writes"] = serde_json::json!(live.polled_writes);
     let live_write_evidence = serde_json::json!({
         "acknowledgement_contract": tidehunter::distributed::tcp::LiveClientConfig::acknowledgement(),
         "recovery_outcome": "an operation with a lost acknowledgement can be present after recovery: unknown outcome, not exactly-once",

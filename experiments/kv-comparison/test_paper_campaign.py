@@ -1275,11 +1275,15 @@ class RunPhaseBracketTest(unittest.TestCase):
 
     def test_a_distributed_phase_records_queues_the_engine_reduced(self):
         gate = ('live archive budget gate reduced the queues (max_mr=16383 max_qp=2044): '
-                'write LiveQueueGeometry { io_queues: 4, queue_size: 128, poll_queues: 0 } '
-                '-> LiveQueueGeometry { io_queues: 4, queue_size: 64, poll_queues: 0 }, '
-                'archive LiveQueueGeometry { io_queues: 4, queue_size: 128, poll_queues: 0 } '
-                '-> LiveQueueGeometry { io_queues: 1, queue_size: 64, poll_queues: 0 }')
-        lines = [gate, "live archive geometry: io_queues=1 queue_size=64 poll_queues=0"]
+                'write LiveQueueGeometry { io_queues: 4, queue_size: 128 } '
+                '-> LiveQueueGeometry { io_queues: 4, queue_size: 64 }, '
+                'archive LiveQueueGeometry { io_queues: 4, queue_size: 128 } '
+                '-> LiveQueueGeometry { io_queues: 1, queue_size: 64 }')
+        lines = [gate, "live archive geometry: io_queues=1 queue_size=64"]
+        archived = paper_campaign.matched_settings.queue_geometry_evidence(
+            "live archive geometry: io_queues=1 queue_size=64 poll_queues=0")
+        self.assertEqual(archived["archive"],
+                         [{"io_queues": 1, "queue_size": 64, "poll_queues": 0}])
 
         class Gated(self.FakePopen):
             def __init__(self, backend, log):
@@ -1295,11 +1299,11 @@ class RunPhaseBracketTest(unittest.TestCase):
         self.assertEqual(run(self.FakePopen)["reduced"], [])
         self.assertEqual(run(Gated), {
             "requested": None,
-            "archive": [{"io_queues": 1, "queue_size": 64, "poll_queues": 0}],
+            "archive": [{"io_queues": 1, "queue_size": 64}],
             "reduced": [{
                 "line": gate[:512],
-                "write": {"io_queues": 4, "queue_size": 64, "poll_queues": 0},
-                "archive": {"io_queues": 1, "queue_size": 64, "poll_queues": 0}}]})
+                "write": {"io_queues": 4, "queue_size": 64},
+                "archive": {"io_queues": 1, "queue_size": 64}}]})
 
     def test_proc_snapshots_capture_before_blocking_http_scrape(self):
         holder, events = {}, []

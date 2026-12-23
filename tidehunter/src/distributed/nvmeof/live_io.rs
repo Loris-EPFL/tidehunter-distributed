@@ -3,7 +3,7 @@
 //! caller. Cancellation and deadlines report only after all operations retire.
 use super::live_namespace::{LiveNamespace, LiveNamespaceAccess};
 use crate::distributed::remote_db::pending_read::PositionHashBuilder;
-use crate::distributed::sys::{Ring, Sqe};
+use crate::distributed::sys::{Ring, Sqe, timed_wait_supported};
 use minibytes::Bytes;
 use smallvec::SmallVec;
 use std::collections::{HashMap, VecDeque};
@@ -139,18 +139,13 @@ pub struct LiveIoStats {
     /// io_uring enter calls that consumed at least one SQE.
     #[serde(default)]
     pub submit_calls: u64,
-    /// Every io_uring enter this queue issued: a submit, a wait, or a polled
-    /// reap with nothing queued. The inline read path merges its submit and its
-    /// wait into one enter, so this counter is where that saving is visible.
+    /// Every io_uring enter this queue issued: a submit or a wait. The inline
+    /// read path merges its submit and its wait into one enter, so this counter
+    /// is where that saving is visible.
     #[serde(default)]
     pub enters: u64,
-    /// The queue's ring was created with `IORING_SETUP_IOPOLL` in effect.
-    /// Filled once at creation from the ring itself: a feature probe, not an
-    /// error.
-    #[serde(default)]
-    pub ring_iopoll: bool,
-    /// The queue's ring reports `IORING_FEAT_EXT_ARG`, so a timed enter can
-    /// wait. Filled once at creation from the ring itself.
+    /// The kernel reports `IORING_FEAT_EXT_ARG`, so a timed enter can wait.
+    /// Filled once at creation.
     #[serde(default)]
     pub ring_ext_arg: bool,
     /// The queue's namespace descriptors are in the ring's registered file
@@ -452,7 +447,6 @@ pub struct LiveIo {
     slot_registered: Vec<bool>,
     own_registered: bool,
     fixed_table: bool,
-    polled: bool,
     slots: usize,
     max_bytes: usize,
     allocated_bytes: usize,
@@ -553,13 +547,10 @@ pub struct LiveIo {
     expire_after_submit: bool,
 }
 impl LiveIo {
-    /// Polled queues require kernel and device IOPOLL support. A setup or I/O
-    /// error is returned; the queue never switches to interrupt mode.
     pub fn new(
         namespace: impl Into<Arc<LiveNamespace>>,
         max_inflight_slots: usize,
         max_inflight_bytes: usize,
-        polled: bool,
     ) -> Result<Self, LiveIoError> {
         let namespace = namespace.into();
         let block_size = namespace.block_size;
@@ -568,7 +559,6 @@ impl LiveIo {
             block_size,
             max_inflight_slots,
             max_inflight_bytes,
-            polled,
             true,
         )
     }
@@ -581,9 +571,8 @@ impl LiveIo {
         block_size: u32,
         entries: usize,
         max_bytes: usize,
-        polled: bool,
     ) -> Result<Self, LiveIoError> {
-        let mut io = Self::create(None, block_size, entries, max_bytes, polled, false)?;
+        let mut io = Self::create(None, block_size, entries, max_bytes, false)?;
         io.max_retain_bytes = READ_RING_RETAIN_BYTES;
         // Returned blocks wait in this channel while the ring sits idle in the
         // pool. Bound that idle memory by the same retain cap as the block
@@ -603,16 +592,12 @@ impl LiveIo {
         block_size: u32,
         max_inflight_slots: usize,
         max_inflight_bytes: usize,
-        polled: bool,
         sparse_table: bool,
     ) -> Result<Self, LiveIoError> {
         if max_inflight_slots == 0 || max_inflight_slots > 32768 || max_inflight_bytes == 0 {
             return Err(LiveIoError::Invalid("invalid queue limits"));
         }
-        let ring = Ring::new(max_inflight_slots.next_power_of_two() as u32, polled)?;
-        // Record what the ring actually negotiated, so a diagnostic export can
-        // tell a polled queue from an interrupt one.
-        let features = ring.features();
+        let ring = Ring::new(max_inflight_slots.next_power_of_two() as u32)?;
         // At most one returned block per slot is queued, and no more than
         // `max_inflight_bytes` of them (see `ReturnLane`).
         let (sender, returns) = mpsc::sync_channel(max_inflight_slots);
@@ -635,7 +620,6 @@ impl LiveIo {
             slot_registered: Vec::new(),
             own_registered: false,
             fixed_table: false,
-            polled,
             slots: max_inflight_slots,
             max_bytes: max_inflight_bytes,
             allocated_bytes: 0,
@@ -655,8 +639,7 @@ impl LiveIo {
             fatal_at: None,
             submit_failure: None,
             stats: LiveIoStats {
-                ring_iopoll: features.iopoll,
-                ring_ext_arg: features.ext_arg,
+                ring_ext_arg: timed_wait_supported(),
                 ..LiveIoStats::default()
             },
             used_bytes: 0,
@@ -1026,8 +1009,7 @@ impl LiveIo {
     }
 
     /// Submit every queued SQE and wait up to `timeout` for `wait_nr`
-    /// completions. Interrupt rings use one timed enter; IOPOLL rings make one
-    /// non-blocking polled enter and return whether a completion is ready.
+    /// completions, with one timed enter.
     pub(crate) fn submit_and_wait_reads(
         &mut self,
         wait_nr: usize,
@@ -1044,7 +1026,6 @@ impl LiveIo {
         let injected: Option<io::Result<usize>> = None;
         let result = match injected {
             Some(result) => result,
-            None if self.polled => self.ring.submit(true),
             None => {
                 let wait_nr = u32::try_from(wait_nr)
                     .map_err(|_| LiveIoError::Invalid("wait count overflow"))?;
@@ -1167,11 +1148,6 @@ impl LiveIo {
     /// Accepted SQE operations without a terminal CQE.
     pub(crate) fn outstanding(&self) -> usize {
         self.operations.len()
-    }
-
-    /// Whether this queue polls completions instead of sleeping on its ring.
-    pub(crate) fn polled(&self) -> bool {
-        self.polled
     }
 
     /// Whether this queue is closed or has recorded a submission failure.
@@ -1864,23 +1840,9 @@ impl LiveIo {
         // left to drain, `shutdown` would otherwise only drop the ring.
         let _ = self.flush_submissions();
     }
-    /// Submit queued SQEs and wait for a CQE until the timeout. Polled queues
-    /// spin with non-blocking kernel enters; interrupt queues sleep.
+    /// Submit queued SQEs and sleep until a CQE or the timeout.
     /// Does not harvest completions; `progress` retains that responsibility.
     pub fn wait(&mut self, timeout: Duration) -> Result<bool, LiveIoError> {
-        if self.polled {
-            let deadline = Instant::now()
-                .checked_add(timeout)
-                .ok_or(LiveIoError::Invalid("wait deadline overflow"))?;
-            while !self.completion_ready() {
-                if Instant::now() >= deadline {
-                    return Ok(false);
-                }
-                self.flush_submissions()?;
-                std::hint::spin_loop();
-            }
-            return Ok(true);
-        }
         let pending = self.ring.queued();
         let started = Instant::now();
         #[cfg(test)]
@@ -1922,7 +1884,7 @@ impl LiveIo {
     /// unconsumed SQEs queued for the next call.
     fn flush_submissions(&mut self) -> Result<(), LiveIoError> {
         let pending = self.ring.queued();
-        if pending == 0 && !self.polled {
+        if pending == 0 {
             return Ok(());
         }
         let started = Instant::now();
@@ -1934,7 +1896,7 @@ impl LiveIo {
         let refused: Option<io::Result<usize>> = None;
         let result = match refused {
             Some(result) => result,
-            None => self.ring.submit(self.polled),
+            None => self.ring.submit(),
         };
         self.account_submissions(pending, started);
         if let Err(error) = result {
@@ -1997,16 +1959,12 @@ impl LiveIo {
                 trace.event_io("live_io_sqe_submitted", queue, token);
             }
         }
-        // A polled enter with no queued SQE only reaps completions: it is not
-        // submission time. The interrupt ring keeps its accounting unchanged.
-        if pending > 0 || !self.polled {
-            self.stats.submit_ns += elapsed.as_nanos();
-            if requests != 0 {
-                // An inline flight's I/O stage starts when the enter that posts
-                // it starts, so a merged submit-and-wait enter stays inside the
-                // stage exactly as the separate wait enter did before.
-                self.last_submit_at = Some(started);
-            }
+        self.stats.submit_ns += elapsed.as_nanos();
+        if requests != 0 {
+            // An inline flight's I/O stage starts when the enter that posts it
+            // starts, so a merged submit-and-wait enter stays inside the stage
+            // exactly as the separate wait enter did before.
+            self.last_submit_at = Some(started);
         }
         // Wake-poll entries are not data submissions: keep the per-frame
         // submission counters on the request SQEs only.

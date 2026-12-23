@@ -700,7 +700,7 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             "read_enters_total",
             c.read_enters,
             false,
-            "Read-path io_uring enter calls: submit, wait or polled reap",
+            "Read-path io_uring enter calls: submit or wait",
         ),
         (
             "owner_drains_total",

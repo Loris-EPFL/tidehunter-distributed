@@ -569,7 +569,7 @@ class CampaignBW3Tests(unittest.TestCase):
     def test_w3_carries_every_five_owner_cell_under_the_campaign_b_fixes(self):
         source = self._five_owner_kv()
         w3 = campaign.make_focused_matrix("campaign_b_w3")
-        self.assertEqual(len(source), 103)
+        self.assertEqual(len(source), 101)
         self.assertEqual(len(w3), campaign.FOCUSED_COUNTS["campaign_b_w3"])
 
         def shape(job):
@@ -590,7 +590,7 @@ class CampaignBW3Tests(unittest.TestCase):
             self.assertNotIn("case_kind", job)
             self.assertNotIn("owner_topology", job)
             self.assertLessEqual(len(job["case_id"]), 160)
-        self.assertEqual(len({job["case_id"] for job in w3}), 103)
+        self.assertEqual(len({job["case_id"] for job in w3}), 101)
 
     def test_w3_order_runs_the_canaries_first_then_the_profile_groups(self):
         source = self._five_owner_kv()

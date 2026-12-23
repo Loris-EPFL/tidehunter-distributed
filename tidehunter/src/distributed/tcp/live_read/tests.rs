@@ -29,7 +29,6 @@ fn fixture() -> DirectFixture {
     let metrics = LiveNvmeMetrics::new();
     client.live_counters = Some(metrics.register().unwrap());
     client.live_config = Some(LiveClientConfig {
-        polled_writes: false,
         host_nqn: "nqn.2026-01.test:host".into(),
         host_id: [1; 16],
         owner_identities: Default::default(),

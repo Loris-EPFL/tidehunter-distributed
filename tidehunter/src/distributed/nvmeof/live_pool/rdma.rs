@@ -46,9 +46,9 @@ impl ControllerResourceBudget {
 }
 
 /// `(MRs, QPs)` one controller consumes for `geometry`: one admin queue plus
-/// every I/O and poll queue, each with an MR pool of `queue_size` entries.
+/// every I/O queue, each with an MR pool of `queue_size` entries.
 pub(crate) fn controller_resources(geometry: LiveQueueGeometry) -> (u64, u64) {
-    let queues = u64::from(geometry.io_queues) + u64::from(geometry.poll_queues) + 1;
+    let queues = u64::from(geometry.io_queues) + 1;
     (
         queues.saturating_mul(u64::from(geometry.queue_size)),
         queues,
