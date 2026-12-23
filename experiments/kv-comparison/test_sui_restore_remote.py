@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -99,7 +100,30 @@ class Monitor:
         pass
 
 
+def processes_under(root):
+    """PIDs whose command line names `root`: owners and their unit supervisors."""
+    found = []
+    for command in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            if os.fsencode(root) in command.read_bytes():
+                found.append(int(command.parent.name))
+        except OSError:
+            pass
+    return found
+
+
 class RemoteStoreUseTest(unittest.TestCase):
+    def end_units(self, root):
+        """Stop every unit the cell left, and wait until nothing writes to `root`."""
+        for record in (root / "units").glob("*.json"):
+            subprocess.run([str(root / "tools/systemctl"), "stop", record.stem], check=True,
+                           timeout=60)
+        deadline = time.monotonic() + 30
+        while processes_under(root):
+            self.assertLess(time.monotonic(), deadline,
+                            f"processes of the cell still run: {processes_under(root)}")
+            time.sleep(0.02)
+
     def run_cell(self, *, without_settings=(), requested=None, failing=None):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -120,6 +144,8 @@ class RemoteStoreUseTest(unittest.TestCase):
             "TIDEHUNTER_REHEARSAL_UNITS": str(root / "units")})
         environment.start()
         self.addCleanup(environment.stop)
+        # Runs before the environment and the directory go away.
+        self.addCleanup(self.end_units, root)
         os.environ.pop("TIDEHUNTER_OWNER_EVENTS", None)
 
         job = next_fleet_campaign.fleet_cells(sui.SELECTION)[0]
@@ -160,8 +186,6 @@ class RemoteStoreUseTest(unittest.TestCase):
                     {"host": {"root": str(node / "storage")}, "ready": entry["ready"],
                      "stop": entry["stop"], "requests": int(namespace == requested)}))
                 nodes.append(entry)
-            self.addCleanup(lambda: [Path(entry["stop"]).touch() for entry in nodes
-                                     if Path(entry["stop"]).parent.is_dir()])
             return deploy, {}, nodes
 
         def copy_input(job, workspace, clients, phase_state, deadline, stop_event):
