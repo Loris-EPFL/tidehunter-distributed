@@ -1161,7 +1161,7 @@ fn leased_rotation_profile_native_geometry() {
                 let original = fixture.batch(sequence);
                 CompleteBatch::new(
                     &shape,
-                    original.id(),
+                    original.id().database,
                     original.version(),
                     vec![Mutation::Put {
                         keyspace: KeySpace(0),

@@ -17,7 +17,7 @@ fn append_page_frame(log: &PartitionLog, config: &PartitionConfig, n: u64) -> Ap
     let version = version(config, n);
     let item = CompleteBatch::new(
         &shape(),
-        BatchId::of_version(config.inventory.database, version),
+        config.inventory.database,
         version,
         vec![Mutation::Put {
             keyspace: KeySpace(0),

@@ -47,7 +47,7 @@ fn replay_live_wal_page_carries_every_batch_without_values() {
     let shape = KeyShape::from_yaml(&fixture.config.shape_yaml).unwrap();
     let relocated = CompleteBatch::new_relocated(
         &shape,
-        original.id(),
+        original.id().database,
         original.version(),
         original.mutations().to_vec(),
         fixture.config.partition.batch_limits,

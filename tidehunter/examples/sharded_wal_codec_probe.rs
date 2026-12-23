@@ -58,7 +58,8 @@ fn main() {
                     value: vec![n as u8; value_bytes].into(),
                 })
                 .collect();
-            let batch = CompleteBatch::new(&shape, id, version, mutations.clone(), limits).unwrap();
+            let batch = CompleteBatch::new(&shape, id.database, version, mutations.clone(), limits)
+                .unwrap();
             let address = PhysicalValueAddress {
                 partition: 0,
                 segment_generation: 3,
@@ -96,7 +97,7 @@ fn main() {
                         black_box(
                             CompleteBatch::new(
                                 black_box(&shape),
-                                id,
+                                id.database,
                                 version,
                                 black_box(mutations.clone()),
                                 limits,

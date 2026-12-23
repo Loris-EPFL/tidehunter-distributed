@@ -21,9 +21,7 @@ use crate::db::WalEntry;
 use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation, ReplayBatch};
 use crate::distributed::storage::{DurableBatch, aligned_replay_start};
 use crate::distributed::tcp::{RecoveryControl, RecoveryPage, TcpError};
-use crate::distributed::types::{
-    BatchId, BatchVersion, PhysicalValueAddress, RecordDescriptor, RecordKind,
-};
+use crate::distributed::types::{BatchVersion, PhysicalValueAddress, RecordDescriptor, RecordKind};
 use crate::key_shape::{KeyShape, KeyType};
 use crate::wal_replay::{ReplayFrame, ReplaySource};
 use minibytes::Bytes;
@@ -74,7 +72,7 @@ fn batch_of(epoch: u64, sequence: u64, keys: &[([u8; 4], &[u8])]) -> CompleteBat
         .collect();
     CompleteBatch::new(
         &shape,
-        BatchId::of_version([7; 16], version_of(epoch, sequence)),
+        [7; 16],
         version_of(epoch, sequence),
         mutations,
         limits(),
@@ -794,7 +792,7 @@ fn a_range_clear_is_one_lone_entry_and_never_a_buffered_position() {
     let keyspace = shape.iter_ks().next().expect("one keyspace").id();
     let clear = CompleteBatch::new(
         &shape,
-        BatchId::of_version([7; 16], version(2)),
+        [7; 16],
         version(2),
         vec![Mutation::DropCells {
             keyspace,
@@ -878,14 +876,8 @@ fn relocated_batch(sequence: u64, keys: &[([u8; 4], &[u8])]) -> CompleteBatch {
             value: value.to_vec().into(),
         })
         .collect();
-    CompleteBatch::new_relocated(
-        &shape,
-        BatchId::of_version([7; 16], version(sequence)),
-        version(sequence),
-        mutations,
-        limits(),
-    )
-    .expect("valid relocated batch")
+    CompleteBatch::new_relocated(&shape, [7; 16], version(sequence), mutations, limits())
+        .expect("valid relocated batch")
 }
 
 /// Folds the frames the index would receive into "which version wrote each key
@@ -944,7 +936,7 @@ fn replay_counts_relocated_copies_and_excludes_range_clears() {
     let keyspace = shape.iter_ks().next().expect("one keyspace").id();
     let clear = CompleteBatch::new(
         &shape,
-        BatchId::of_version([7; 16], version(3)),
+        [7; 16],
         version(3),
         vec![Mutation::DropCells {
             keyspace,
@@ -1093,7 +1085,7 @@ fn delete_batch(sequence: u64, key: [u8; 4]) -> CompleteBatch {
     let keyspace = shape.iter_ks().next().expect("one keyspace").id();
     CompleteBatch::new(
         &shape,
-        BatchId::of_version([7; 16], version(sequence)),
+        [7; 16],
         version(sequence),
         vec![Mutation::Delete {
             keyspace,

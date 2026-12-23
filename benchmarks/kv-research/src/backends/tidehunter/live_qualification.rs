@@ -736,7 +736,7 @@ fn run_local_file(input: &Input, output: &Path) -> BackendResult<()> {
         group::{CompleteGroup, GroupLimits},
         nvmeof::live_storage::LiveGroupDescriptor,
         storage::{PartitionConfig, PartitionLog, StaticInventory},
-        types::{BatchId, BatchVersion, RequestAuthority},
+        types::{BatchVersion, RequestAuthority},
     };
     let shape = KeyShape::new_single(32, 16, KeyType::uniform(64));
     let ks = shape.iter_ks().next().ok_or("missing keyspace")?.id();
@@ -777,7 +777,7 @@ fn run_local_file(input: &Input, output: &Path) -> BackendResult<()> {
         };
         let batch = CompleteBatch::new(
             &shape,
-            BatchId::of_version(input.namespace, version),
+            input.namespace,
             version,
             vec![
                 Mutation::Put {

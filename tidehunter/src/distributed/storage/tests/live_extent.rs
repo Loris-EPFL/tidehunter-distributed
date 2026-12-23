@@ -215,7 +215,7 @@ fn split_block_fixture() -> (tempdir::TempDir, PartitionConfig, PartitionLog) {
 fn sized_batch(config: &PartitionConfig, sequence: u64, size: usize) -> CompleteBatch {
     CompleteBatch::new(
         &shape(),
-        id_for(config, sequence),
+        id_for(config, sequence).database,
         BatchVersion {
             epoch: config.inventory.epoch,
             sequence,

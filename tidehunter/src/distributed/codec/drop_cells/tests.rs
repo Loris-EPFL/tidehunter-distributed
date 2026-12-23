@@ -81,7 +81,7 @@ fn drop_member(keyspace: KeySpace, first: CellId, last: CellId) -> Mutation {
 }
 
 fn encode(mutations: Vec<Mutation>) -> Result<CompleteBatch, CodecError> {
-    CompleteBatch::new(&shape(), id(), version(), mutations, limits())
+    CompleteBatch::new(&shape(), id().database, version(), mutations, limits())
 }
 
 fn decode(bytes: Vec<u8>) -> Result<CompleteBatch, CodecError> {

@@ -240,12 +240,19 @@ impl<'a> ValidatedMutations<'a> {
         self.routing_heap_bound
     }
 
+    /// The batch of `version` in the log of `database`.
     pub(crate) fn encode(
         &self,
-        id: BatchId,
+        database: [u8; 16],
         version: BatchVersion,
     ) -> Result<CompleteBatch, CodecError> {
-        CompleteBatch::encode_validated(id, version, self.mutations, self.encoded_len, self.kind)
+        CompleteBatch::encode_validated(
+            database,
+            version,
+            self.mutations,
+            self.encoded_len,
+            self.kind,
+        )
     }
 }
 
@@ -340,29 +347,27 @@ impl CompleteBatch {
         })
     }
 
+    /// The batch of `version` in the log of `database`. Its id is derived from
+    /// both, as [`BatchId::of_version`] names it.
     pub fn new(
         shape: &KeyShape,
-        id: BatchId,
+        database: [u8; 16],
         version: BatchVersion,
         mutations: Vec<Mutation>,
         limits: BatchLimits,
     ) -> Result<Self, CodecError> {
         let size = Self::encoded_len_for_mutations(shape, &mutations, limits)?;
-        Self::encode_validated(id, version, &mutations, size, Kind::Point)
+        Self::encode_validated(database, version, &mutations, size, Kind::Point)
     }
 
     fn encode_validated(
-        id: BatchId,
+        database: [u8; 16],
         version: BatchVersion,
         mutations: &[Mutation],
         size: usize,
         kind: Kind,
     ) -> Result<Self, CodecError> {
-        debug_assert_eq!(
-            id,
-            BatchId::of_version(id.database, version),
-            "a batch id is derived from its version"
-        );
+        let id = BatchId::of_version(database, version);
         let range = matches!(mutations, [Mutation::DropCells { .. }]);
         let kind = if range { Kind::DropCells } else { kind };
         let count = u32::try_from(mutations.len()).map_err(|_| CodecError::TooLarge)?;

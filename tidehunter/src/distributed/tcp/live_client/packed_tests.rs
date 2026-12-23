@@ -901,7 +901,7 @@ fn batch_with_value_len(
         .expect("the fixture batch carries a put");
     CompleteBatch::new(
         shape,
-        base.id(),
+        base.id().database,
         base.version(),
         vec![Mutation::Put {
             keyspace,
@@ -1108,7 +1108,7 @@ fn pack_mode_measures_file_and_submitted_write_amplification() {
             .expect("the fixture batch carries a put");
         let batch = CompleteBatch::new(
             &shape,
-            original.id(),
+            original.id().database,
             original.version(),
             vec![mutation],
             config.batch_limits,
@@ -1292,7 +1292,7 @@ fn batch_with_values(
         .collect();
     CompleteBatch::new(
         shape,
-        base.id(),
+        base.id().database,
         base.version(),
         mutations,
         config.batch_limits,

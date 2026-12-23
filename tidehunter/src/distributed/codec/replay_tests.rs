@@ -14,8 +14,7 @@ fn batch(mutations: Vec<Mutation>) -> CompleteBatch {
         epoch: 1,
         sequence: 1,
     };
-    let id = BatchId::of_version([1; 16], version);
-    CompleteBatch::new(&shape(), id, version, mutations, limits).unwrap()
+    CompleteBatch::new(&shape(), [1; 16], version, mutations, limits).unwrap()
 }
 
 fn put(value: usize) -> Mutation {
