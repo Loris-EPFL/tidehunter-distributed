@@ -142,6 +142,34 @@ fn every_burst_of_mixed_requests_completes_without_a_further_submit() {
     live_fencing::shutdown(&node, 1);
 }
 
+/// A published active stream is read while another thread holds the inventory;
+/// a stale epoch and a sealed one still get the locked lookup's refusal.
+#[test]
+fn active_stream_lookup_takes_no_inventory_lock() {
+    let temp = tempdir::TempDir::new("control-active-lookup").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config, metrics()).unwrap();
+    node.inventory.lock().fence_to(1).unwrap();
+    let held = node.inventory.lock();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let reader = node.clone();
+    let thread = std::thread::spawn(move || {
+        sender
+            .send(reader.control_context.active_log(1).is_ok())
+            .unwrap();
+    });
+    assert!(receiver.recv_timeout(PROGRESS_CAP).unwrap());
+    drop(held);
+    thread.join().unwrap();
+
+    assert!(node.control_context.active_log(2).is_err());
+    node.inventory.lock().seal(1).unwrap();
+    assert!(
+        node.control_context.active_log(1).is_err(),
+        "a sealed epoch stayed published"
+    );
+}
+
 /// The retired CheckpointPosition tag reaches the owner as a clear refusal,
 /// not as a position proof or a flush barrier.
 #[test]
