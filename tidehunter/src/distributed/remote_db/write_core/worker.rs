@@ -341,7 +341,7 @@ impl ClientWorker {
                         // as unknown and its frame is replayed after a restart.
                         let mut submitted_frame = false;
                         if deferred.is_none()
-                            && client.leased_frames_in_flight() < client.leased_write_window()
+                            && client.leased_flights_in_flight() < client.leased_write_window()
                             // A sampled profile stops dispatch at its limit until
                             // the capture below has closed it.
                             && (!profile_enabled || profile_requests < write_profile_limit)
@@ -908,7 +908,7 @@ impl ClientWorker {
                     // append" park is dropped while the window has room.
                     if client.leased_flights_in_flight() != 0
                         && (deferred.is_some()
-                            || client.leased_frames_in_flight() >= client.leased_write_window()
+                            || client.leased_flights_in_flight() >= client.leased_write_window()
                             || !matches!(queued.front(), Some(WorkerItem::Control(_))))
                     {
                         if !worker_queue.park(WaitAt::Io) && !queue_credit_blocked {
