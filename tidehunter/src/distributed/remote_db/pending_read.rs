@@ -27,8 +27,8 @@ pub use read_trace::ReadTraceSnapshot;
 pub(crate) use read_trace::{ReadTraceCallGuard, ReadTraceChild};
 
 /// Builder of the deterministic position hash used by the direct grant
-/// snapshots and page deduplication. The keys are engine positions, never
-/// caller text.
+/// snapshots, page deduplication and the read rings' maps. The keys are engine
+/// positions and numbers this process assigns, never caller text.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PositionHashBuilder;
 
@@ -84,6 +84,29 @@ impl std::hash::BuildHasher for PositionHashBuilder {
     fn build_hasher(&self) -> Self::Hasher {
         PositionHasher::default()
     }
+}
+
+/// Descriptors needed per owner beyond one for each attached WAL file: new
+/// files, sessions and rings.
+const FD_HEADROOM_PER_OWNER: u64 = 256;
+
+/// The warning for a soft open-file limit (from `/proc/self/limits`) below what
+/// attaching `files` WAL files needs. Reads attach one descriptor per file and
+/// fail once the limit is reached.
+fn fd_limit_warning(limits: &str, files: u64, owners: usize) -> Option<String> {
+    let soft: u64 = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let need = files + owners as u64 * FD_HEADROOM_PER_OWNER;
+    (soft < need).then(|| {
+        format!(
+            "open file limit {soft} is below the {need} that reads of {files} WAL files on {owners} owners need; raise LimitNOFILE"
+        )
+    })
 }
 
 const MAX_REQUEST_MEMBERS: usize = 256;
@@ -352,6 +375,11 @@ impl ReadService {
             config.timeout,
             startups,
         )?;
+        if let Ok(limits) = std::fs::read_to_string("/proc/self/limits")
+            && let Some(warning) = fd_limit_warning(&limits, direct.attachable_wal_files(), owners)
+        {
+            eprintln!("{warning}");
+        }
         Ok(Self {
             state,
             direct: Arc::new(direct),
@@ -513,5 +541,25 @@ impl Drop for ReadService {
 
 mod concurrent;
 
+#[cfg(test)]
+mod fd_limit_tests {
+    use super::fd_limit_warning;
+
+    #[test]
+    fn a_short_open_file_limit_is_reported() {
+        let limits = "Limit                     Soft Limit           Hard Limit           Units     \n\
+                      Max open files            1024                 524288               files     \n";
+        assert_eq!(fd_limit_warning(limits, 512, 2), None);
+        let warning = fd_limit_warning(limits, 513, 2).unwrap();
+        assert!(
+            warning.contains("limit 1024 is below the 1025"),
+            "{warning}"
+        );
+        assert_eq!(
+            fd_limit_warning("Max open files unlimited", 1 << 40, 1),
+            None
+        );
+    }
+}
 #[cfg(test)]
 mod direct_tests;

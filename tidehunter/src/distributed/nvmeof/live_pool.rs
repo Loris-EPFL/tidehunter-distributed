@@ -11,6 +11,7 @@ use super::{LiveQueueGeometry, NvmeofTransport};
 use crate::distributed::tcp::checkpoint::RetirementResult;
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -438,7 +439,9 @@ struct State {
 }
 pub struct LiveControllerPool {
     registry: LiveConnectionRegistry,
-    capacity: usize,
+    /// Controller entries the pool keeps before it evicts idle ones. Raised at
+    /// open when the database needs more grants than configured.
+    capacity: AtomicUsize,
     max_pending: usize,
     /// Explicit MR/QP budget override; `None` resolves lazily on the first
     /// RDMA acquire and never probes for TCP targets.
@@ -578,6 +581,11 @@ impl LiveControllerPool {
         Self::with_resource_budget(registry, max_controllers, max_pending, None)
     }
 
+    pub(crate) fn raise_capacity(&self, controllers: usize) {
+        // Relaxed: raised during open, before the threads that read it start.
+        self.capacity.fetch_max(controllers, Ordering::Relaxed);
+    }
+
     pub(crate) fn with_resource_budget(
         registry: LiveConnectionRegistry,
         max_controllers: usize,
@@ -590,7 +598,7 @@ impl LiveControllerPool {
         registry.enforce_adopt_budget(resource_budget, max_controllers)?;
         Ok(Self {
             registry,
-            capacity: max_controllers,
+            capacity: AtomicUsize::new(max_controllers),
             max_pending,
             resource_budget,
             rdma_budget: OnceLock::new(),
@@ -1112,7 +1120,9 @@ impl LiveControllerPool {
         if *checked == Some(budget) {
             return Ok(());
         }
-        self.registry.enforce_adopt_budget(budget, self.capacity)?;
+        // Relaxed: see `raise_capacity`.
+        self.registry
+            .enforce_adopt_budget(budget, self.capacity.load(Ordering::Relaxed))?;
         *checked = Some(budget);
         Ok(())
     }
@@ -1297,7 +1307,8 @@ impl LiveControllerPool {
                         result?;
                         continue;
                     }
-                    if state.entries.len() >= self.capacity {
+                    // Relaxed: see `raise_capacity`.
+                    if state.entries.len() >= self.capacity.load(Ordering::Relaxed) {
                         let idle = state
                             .entries
                             .iter()

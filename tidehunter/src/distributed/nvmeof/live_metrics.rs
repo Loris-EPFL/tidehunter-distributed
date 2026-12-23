@@ -389,10 +389,7 @@ counter_fields!(
     actor_busy_samples,
     /// Publication passes the actor ran.
     actor_passes,
-    /// Control messages the actor took during its pre-park spin.
-    actor_spin_hits,
-    /// Pre-park spins that found nothing and fell back to the blocking control
-    /// receive.
+    /// Blocking control receives of the actor after its linger window.
     actor_parks,
     /// Frames the owner worker published on its own thread.
     inline_installs,
@@ -994,14 +991,7 @@ impl LiveNvmeCounters {
         self.leased_ack_spin_skips.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// One control message the actor took during its pre-park spin.
-    pub(crate) fn record_actor_spin_hit(&self) {
-        // Relaxed: evidence only.
-        self.actor_spin_hits.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One pre-park spin that found nothing and fell back to the blocking
-    /// control receive.
+    /// One blocking control receive of the actor after its linger window.
     pub(crate) fn record_actor_park(&self) {
         // Relaxed: evidence only.
         self.actor_parks.fetch_add(1, Ordering::Relaxed);

@@ -4,7 +4,6 @@
         "actor_busy_samples",
         "actor_parks",
         "actor_passes",
-        "actor_spin_hits",
         "adopt_close_scan_bytes",
         "adopt_close_scan_ns",
         "adopt_owner_ns",

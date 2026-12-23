@@ -57,6 +57,12 @@ pub(super) fn check_stream_bound(owners: usize, retained: usize) -> Result<(), L
              bound, escalate for the offline fenced trim tool (not built)."
         )));
     }
+    if (StreamPressure { streams }).is_soft() {
+        eprintln!(
+            "warning: {streams} of {MAX_REGION_STREAMS} owner streams are in use; a generation \
+             with data stays until relocation retires it, and an open past the bound is refused"
+        );
+    }
     Ok(())
 }
 

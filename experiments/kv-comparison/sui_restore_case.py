@@ -2044,6 +2044,9 @@ def run_case(controller, job, api_module):
                     "action": "sui_restore_prepare_host", "case_id": case_id,
                     "host_index": host_index, "archive_b64": archive_b64,
                     "file_count": len(host_nodes)}, case=case_id, timeout=90)
+            # Before the first start: a start that fails or loses its reply may
+            # have left owners running, and every host is asked to stop them.
+            owners_started = True
             for host_index in range(len(config["fleet"]["nodes"])):
                 host_nodes = _owner_host_nodes(nodes, host_index)
                 service_seconds = max(60, int(restore_deadline - time.monotonic()) + 60)
@@ -2052,7 +2055,6 @@ def run_case(controller, job, api_module):
                     "host_index": host_index, "nodes": host_nodes,
                     "timeout_seconds": service_seconds}, case=case_id, timeout=120)
                 receipt.setdefault("owners", []).extend(result["owners"])
-            owners_started = True
         restore_monitor = _RestoreMonitor(
             controller, job, workspace, restore_root, workspace / "input",
             phase_state, stop_event, watchdog_event, watchdog_reason,

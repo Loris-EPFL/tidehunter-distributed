@@ -51,7 +51,9 @@
 //! An insertion takes its shard lock once: admission, placement and the copy
 //! of a value up to [`COPY_UNDER_LOCK_BYTES`] happen in one hold. A larger
 //! value is copied outside the lock, between an admission check and the
-//! insertion, to bound the hold.
+//! insertion, to bound the hold. The entries of one batch in one shard share
+//! a hold, bounded by [`COPY_UNDER_LOCK_BYTES`] copied and
+//! [`MAX_ENTRIES_UNDER_LOCK`] entries.
 //!
 //! # Retained memory
 //!
@@ -97,6 +99,7 @@ use crate::distributed::shard_lock::StableHasher;
 use crate::distributed::types::MutationVersion;
 use minibytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
+use smallvec::SmallVec;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash};
 use std::mem::size_of;
@@ -106,6 +109,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 const WAYS: usize = 4;
 // Bound insertion latency independently of configured capacity.
 const MAX_EVICTION_STEPS: usize = 64;
+// Bounds a shared hold also for members that copy nothing or very little.
+const MAX_ENTRIES_UNDER_LOCK: usize = 64;
 // Account for Entry allocator overhead without claiming a portable chunk size.
 // This is a model, not an allocator or RSS guarantee.
 const ENTRY_ALLOCATOR_BYTES: usize = 8;
@@ -1090,6 +1095,52 @@ impl ReadCache {
             rejected => {
                 shard.counters.record_rejection(&rejected);
                 false
+            }
+        }
+    }
+
+    /// [`Self::insert_prepared`] for the members of one batch: entries of one
+    /// shard go in under one hold of it, which ends once it copied
+    /// [`COPY_UNDER_LOCK_BYTES`] or inserted [`MAX_ENTRIES_UNDER_LOCK`]. A
+    /// larger value takes its own path, which copies outside the lock.
+    pub(super) fn insert_batch(&self, mut prepared: SmallVec<[ShardedPreparation; 1]>) {
+        if !self.enabled {
+            return;
+        }
+        prepared.sort_unstable_by_key(|one| one.shard & self.mask);
+        let small = |one: &ShardedPreparation| {
+            matches!(&one.preparation,
+                InsertPreparation::Prepared(entry) if entry.value.len() <= COPY_UNDER_LOCK_BYTES)
+        };
+        let mut rest = prepared.into_iter().peekable();
+        while let Some(first) = rest.next() {
+            let index = first.shard & self.mask;
+            let InsertPreparation::Prepared(entry) = first.preparation else {
+                self.insert_prepared(first);
+                continue;
+            };
+            if entry.value.len() > COPY_UNDER_LOCK_BYTES {
+                self.insert_prepared(ShardedPreparation {
+                    shard: index,
+                    preparation: InsertPreparation::Prepared(entry),
+                });
+                continue;
+            }
+            let mut copied = entry.value.len();
+            let mut held = 1;
+            let mut table = self.shards[index].table.lock();
+            table.insert(entry);
+            while copied < COPY_UNDER_LOCK_BYTES && held < MAX_ENTRIES_UNDER_LOCK {
+                let Some(ShardedPreparation {
+                    preparation: InsertPreparation::Prepared(entry),
+                    ..
+                }) = rest.next_if(|one| one.shard & self.mask == index && small(one))
+                else {
+                    break;
+                };
+                copied += entry.value.len();
+                held += 1;
+                table.insert(entry);
             }
         }
     }

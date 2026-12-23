@@ -37,12 +37,14 @@ use std::time::{Duration, Instant};
 const REGISTRATION: &str = "partition-registration-v5";
 const OLD_REGISTRATION: &str = "partition-registration-v4";
 const SEAL: &str = "partition-seal-v5";
-const MAX_METADATA_BYTES: u64 = 1024 * 1024;
+/// Bound of one metadata file. The largest is the authority manifest at the
+/// stream bound: about 8 MiB.
+const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const LIVE_REGISTRATION: &str = "partition-live-nvmeof-v1";
 const LIVE_FRONTIER: &str = "partition-live-frontier-v1";
 /// Exclusive end of the 45-bit stream offset space: a frame must end below
 /// this bound so its start offset fits the V5 packed address.
-const MAX_STREAM_END: u64 = 1u64 << 45;
+pub(crate) const MAX_STREAM_END: u64 = 1u64 << 45;
 
 /// Refuses a frame whose exclusive end reaches the 45-bit offset bound.
 fn check_stream_end(start: u64, len: u64) -> Result<(), StorageError> {
@@ -90,8 +92,7 @@ use write_profile::{WriteStage, WriteTiming, duration_ns};
 
 /// Full static inventory for one database epoch, copied durably to every node.
 /// The caller must hold the unique database authority; this is not a consensus
-/// service. Placement is deterministic by original operation identity, so a retry
-/// cannot silently choose a different partition in this inventory.
+/// service. A batch may be on any partition of the inventory.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StaticInventory {
     pub database: [u8; 16],
@@ -111,26 +112,6 @@ impl StaticInventory {
             ));
         }
         Ok(())
-    }
-
-    /// The owner an operation id hashes to. A write may instead go to a second
-    /// owner the writer picks, so this is not where an existing batch lives.
-    pub fn partition_for(&self, id: BatchId) -> Result<u32, StorageError> {
-        self.validate()?;
-        self.partition_for_validated(id)
-    }
-
-    /// Reuse an inventory whose immutable partition ordering was validated on
-    /// open; foreign identities remain rejected on every placement.
-    pub(crate) fn partition_for_validated(&self, id: BatchId) -> Result<u32, StorageError> {
-        if id.database != self.database {
-            return Err(StorageError::WrongDatabase);
-        }
-        // Stable across hosts/restarts; not std::hash's process-specific seed.
-        let hash = id.operation.iter().fold(0xcbf29ce484222325u64, |h, b| {
-            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-        });
-        Ok(self.partitions[(hash % self.partitions.len() as u64) as usize])
     }
 }
 
@@ -572,6 +553,8 @@ pub(crate) struct LiveTestDiagnostics {
     exports: Vec<LiveTestExport>,
     dropped_exports: u64,
     pub adoption: LiveTestAdoption,
+    /// Replaces `MAX_UNRETIRED_FILES_PER_OWNER`.
+    pub file_cap: Option<u64>,
 }
 
 #[cfg(test)]
@@ -928,10 +911,6 @@ impl PartitionLog {
             || !config.wal_file_bytes.is_multiple_of(4096)
             || config.wal_file_bytes > i64::MAX as u64
             || config.wal_file_bytes >= MAX_STREAM_END
-            || config
-                .wal_file_bytes
-                .checked_mul(super::nvmeof::MAX_CURRENT_FILES_PER_OWNER)
-                .is_none_or(|end| end >= MAX_STREAM_END)
             || max_frame >= (1 << 30)
             || max_frame as u64 > config.fragment_bytes
         {
@@ -1281,11 +1260,9 @@ impl PartitionLog {
             let Some(writer) = state.writer.as_ref() else {
                 return Ok(None);
             };
+            self.check_file_cap(&state, target)?;
             (target, previous, writer.external_file_preparer())
         };
-        if target >= super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
-            return Err(Self::current_file_cap_exhausted(config, target));
-        }
         let prepare_ensure_span = super::owner_events::OwnerEventSpan::new(
             super::owner_events::OwnerEventKind::PrepareEnsureStart,
             super::owner_events::OwnerEventKind::PrepareEnsureEnd,
@@ -1573,16 +1550,36 @@ impl PartitionLog {
         Ok((extent, profile, true))
     }
 
-    /// Typed refusal for a current-generation file at or beyond the per-owner
-    /// cap. `file_index` is the refused file, so the owner already holds
-    /// `file_index` current files (indices `0..file_index`).
-    fn current_file_cap_exhausted(config: &PartitionConfig, file_index: u64) -> StorageError {
-        StorageError::CurrentFileCapExhausted(super::nvmeof::CurrentFileCapExhausted {
-            database: config.inventory.database,
-            partition: config.partition,
-            current_files: file_index,
-            cap: super::nvmeof::MAX_CURRENT_FILES_PER_OWNER,
-        })
+    /// Refuses current-generation file `file` when the files below it that are
+    /// not retired already fill the per-owner cap. Every retired file lies
+    /// below the allocator.
+    fn check_file_cap(&self, state: &State, file: u64) -> Result<(), StorageError> {
+        let config = self.config();
+        let retired = state
+            .wal_root
+            .as_ref()
+            .map_or(0, |root| root.retired.file_count(config.wal_file_bytes));
+        let held = file.saturating_sub(retired);
+        let cap = super::nvmeof::MAX_UNRETIRED_FILES_PER_OWNER;
+        #[cfg(test)]
+        let cap = state.live_test_diagnostics.file_cap.unwrap_or(cap);
+        if held < cap {
+            return Ok(());
+        }
+        Err(StorageError::CurrentFileCapExhausted(
+            super::nvmeof::CurrentFileCapExhausted {
+                database: config.inventory.database,
+                partition: config.partition,
+                current_files: held,
+                cap,
+            },
+        ))
+    }
+
+    /// [`Self::check_file_cap`] of the file the next live grant would start in.
+    pub(crate) fn check_next_grant_file_cap(&self) -> Result<(), StorageError> {
+        let file = self.next_live_grant_file_index()?;
+        self.check_file_cap(&self.state.lock(), file)
     }
 
     /// Validate without changing the allocator; both grant paths use this check.
@@ -1648,9 +1645,7 @@ impl PartitionLog {
         check_stream_end(start, len)?;
         let end = start + len;
         let file = crate::wal::position::WalFileId::from_u64(start / config.wal_file_bytes);
-        if file.as_u64() >= super::nvmeof::MAX_CURRENT_FILES_PER_OWNER {
-            return Err(Self::current_file_cap_exhausted(config, file.as_u64()));
-        }
+        self.check_file_cap(state, file.as_u64())?;
         let preparer = state
             .writer
             .as_ref()
@@ -3992,6 +3987,12 @@ impl PartitionLog {
         }
         state.namespace_synced_file =
             Some(crate::wal::position::WalFileId::from_u64(namespace_synced));
+    }
+
+    /// Test hook: replace the unretired file cap.
+    #[cfg(test)]
+    pub(crate) fn set_file_cap_for_test(&self, cap: u64) {
+        self.state.lock().live_test_diagnostics.file_cap = Some(cap);
     }
 
     /// Path of one live WAL file.

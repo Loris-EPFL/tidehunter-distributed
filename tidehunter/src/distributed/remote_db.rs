@@ -33,7 +33,7 @@ use super::tcp::{
     Client, DEFAULT_ARCHIVE_QUEUE_SIZE, MAX_ARCHIVE_QUEUE_SIZE, NodeStatus, OwnerGenerationState,
     Receipts, TlsFiles,
 };
-use super::types::{BatchId, BatchVersion, MutationVersion};
+use super::types::{BatchVersion, MutationVersion};
 use super::write_timeline::{WriteTimeline, WriteTimelineSample, WriteTimelineStage, WriteWait};
 use crate::key_shape::{KeyShape, KeySpace};
 use crate::lock::DbLock;
@@ -333,7 +333,6 @@ pub struct RemoteDatabaseConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_timeout: Option<Duration>,
     /// Resident suffix identities and ordering slots, not a lifetime write limit.
-    /// Completed identities leave the bounded retry window as newer batches publish.
     pub max_admitted_batches: usize,
     /// Unfinished batches and writes waiting for an outcome. Every owner keeps
     /// at least one write window, so with many owners the total can be above
@@ -344,11 +343,6 @@ pub struct RemoteDatabaseConfig {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) fixed_window: bool,
-    /// Writes keep the owner their operation id hashes to, so a test chooses
-    /// the owner by choosing the id.
-    #[cfg(test)]
-    #[serde(skip)]
-    pub(crate) pin_hash_owner: bool,
     pub max_pending_bytes: usize,
     /// Queued and active append commands per owner; one transport slot is reserved for control.
     #[serde(default = "default_owner_append_occupancy")]
@@ -685,6 +679,16 @@ impl RemoteDatabaseConfig {
         Ok(())
     }
 
+    /// This configuration with at least `grants` read grants per owner, checked
+    /// against the read memory allowance.
+    fn with_read_grants(mut self, grants: usize) -> Result<Self, LocalDbError> {
+        if grants > self.read_grants_per_owner {
+            self.read_grants_per_owner = grants;
+            self.validate_read_memory()?;
+        }
+        Ok(self)
+    }
+
     /// Refuse a ring pool whose read memory does not fit the coordinator read
     /// memory allowance, so a high concurrency bound fails at open instead of
     /// over-committing read memory.
@@ -712,7 +716,7 @@ impl RemoteDatabaseConfig {
             .ok_or_else(|| LocalDbError::new("read memory charge overflows"))?;
         if needed > self.read_memory_allowance_bytes {
             return Err(LocalDbError::new(format!(
-                "read rings exceed the coordinator read memory allowance: {rings} rings x {ring_bytes} bytes, plus {} read_grants_per_owner x {} bytes and {} owner pins x {} bytes metadata per owner over {owners} owners, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes",
+                "read rings exceed the coordinator read memory allowance: {rings} rings x {ring_bytes} bytes, plus {} read_grants_per_owner x {} bytes and {} owner pins x {} bytes metadata per owner over {owners} owners, {} cache and {} pending bytes, need {needed} bytes; the allowance is {} bytes; raise read_memory_allowance_bytes to at least {needed}",
                 self.read_grants_per_owner,
                 super::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES,
                 self.owner_live_pin_capacity(),
@@ -1159,13 +1163,6 @@ struct StreamPosition {
     complete: bool,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-struct RecentReceipt {
-    id: BatchId,
-    version: BatchVersion,
-    digest: super::types::PayloadDigest,
-}
-
 /// R1 durable callback cursor of one stream: the next relocation scan of
 /// `(partition, fencing_generation)` starts at file-aligned offset `from`.
 /// Monotone across adopted cursors; never an owner replay cursor.
@@ -1469,12 +1466,6 @@ impl RemoteDatabase {
             .live_metrics
             .as_ref()
             .map(|metrics| metrics.snapshot())
-    }
-
-    /// Resident completed/in-flight authority bookkeeping, excluding pageable
-    /// receipt files, allocator overhead and the separately reported index.
-    pub fn metadata_history_bytes(&self) -> usize {
-        self.core.metadata_history_bytes()
     }
 
     /// Summed byte tail of the serving owner streams, the snapshot cadence
@@ -1998,16 +1989,26 @@ impl RemoteDatabase {
                 plan.geometry.io_queues, plan.geometry.queue_size, plan.geometry.poll_queues,
             );
         }
-        for (plan, report) in archive_plans.iter().zip(&reports) {
-            let needed = usize::try_from(plan.archive_shards)
-                .unwrap_or(usize::MAX)
-                .saturating_add(usize::try_from(report.current_controllers).unwrap_or(usize::MAX));
-            if needed > config.read_grants_per_owner {
-                return Err(LocalDbError::new(format!(
-                    "archive shards plus current controllers ({needed}) exceed read_grants_per_owner ({})",
-                    config.read_grants_per_owner
-                )));
-            }
+        // A grant caches one subsystem: each archive shard, and each current
+        // shard this generation can grow to. `read_grants_per_owner` is a
+        // wish; a database that needs more gets it, within the allowance.
+        let current_shards = super::nvmeof::MAX_UNRETIRED_FILES_PER_OWNER
+            .div_ceil(super::nvmeof::live_storage::FILES_PER_SUBSYSTEM);
+        let needed = archive_plans
+            .iter()
+            .zip(&reports)
+            .map(|(plan, report)| {
+                u64::from(plan.archive_shards)
+                    + u64::from(report.current_controllers).max(current_shards)
+            })
+            .max()
+            .unwrap_or(0);
+        let config = config.with_read_grants(usize::try_from(needed).unwrap_or(usize::MAX))?;
+        if let Some(pool) = &live_pool {
+            let clients = config.endpoints.len() * RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER;
+            pool.raise_capacity(
+                clients.saturating_mul(config.read_grants_per_owner.saturating_add(1)),
+            );
         }
         // Recovery is permitted only AFTER every registered node was fenced.
         // Unavailable RF1 nodes stop recovery; max observed sequence is not a
@@ -2140,8 +2141,10 @@ impl RemoteDatabase {
         // stored front resumes there; one without (a generation opened and not
         // yet snapshotted) replays from its start. Batches below the loaded
         // region's cut are read again and dropped by the replay merge.
-        let mut fronts = Vec::new();
         let mut live_streams = Vec::new();
+        // The retained streams that still hold a batch to replay.
+        let mut pending_fronts = Vec::new();
+        let mut pending_streams = Vec::new();
         for (node, partition) in partitions.iter().enumerate() {
             for generation in histories[node].iter().copied() {
                 live_streams.push((*partition, generation));
@@ -2159,7 +2162,20 @@ impl RemoteDatabase {
                             }
                         }
                     };
-                fronts.push(front);
+                // A final tail at the stored front: every batch of the stream
+                // is in the stored index, so no page is asked for it. A tail
+                // below the front means the owner lost bytes the index covers;
+                // the page request then refuses the open.
+                let covered = owner_tails.iter().any(|tail| {
+                    tail.partition == *partition
+                        && tail.generation == generation
+                        && tail.complete
+                        && tail.durable_end == front.replay_from
+                });
+                if !covered {
+                    pending_streams.push((*partition, generation));
+                    pending_fronts.push(front);
+                }
             }
         }
         recovery_stats.stale_region_rows_skipped = u64::try_from(
@@ -2187,8 +2203,8 @@ impl RemoteDatabase {
                 &table,
                 &mut transport,
                 |version| cut_plan.keep(version),
-                &fronts,
-                &live_streams,
+                &pending_fronts,
+                &pending_streams,
             )?
         };
         // Count the replayed suffix in the index's value-byte counter before
@@ -2486,7 +2502,6 @@ impl RemoteDatabase {
             write_timeline,
             live_pool,
             live_metrics,
-            inventory: config.inventory(epoch),
             config,
             shape,
             path,
@@ -2494,9 +2509,6 @@ impl RemoteDatabase {
             table,
             partition_indexes,
             publisher: write_core::core::PublisherState {
-                // Out-of-window retries are re-applied, as native has no operation
-                // ids; the window fills at publication (owner-accepted weakening).
-                recent: write_core::receipts::ReceiptWindow::new(),
                 positions,
                 callback_starts,
                 published_next: 0,
@@ -2587,6 +2599,7 @@ impl RemoteDatabase {
             &settings_shape,
             &owner_statuses,
         )?;
+        database.core.table.start_flat_promotion()?;
         if let Some(guard) = &mut live_open_guard {
             guard.disarm();
         }
@@ -2617,26 +2630,19 @@ impl RemoteDatabase {
     }
 
     /// Enqueue without acknowledging durability. Capacity rejection has no effect.
-    /// `operation` comes from the caller's own counter or generator, never from
-    /// untrusted input: the in-flight and receipt maps hash it with a seeded
-    /// hash that does not resist chosen collisions.
-    pub fn submit(
-        &self,
-        operation: [u8; 16],
-        mutations: Vec<Mutation>,
-    ) -> Result<BatchVersion, LocalDbError> {
-        self.core.submit(operation, mutations)
+    pub fn submit(&self, mutations: Vec<Mutation>) -> Result<BatchVersion, LocalDbError> {
+        self.core.submit(mutations)
     }
 
-    /// Validate the entire window, including retry conflicts, before allocating
-    /// any member. A window is admitted in consecutive segments, one per run of
-    /// one owner within its share; later segments wait for their owner's
-    /// credit. A capacity, deadline or closed error in a later segment can leave
-    /// earlier segments admitted (an uncertain prefix).
+    /// Validate the entire window before allocating any member. A window is
+    /// admitted in consecutive segments, one per run of one owner within its
+    /// share; later segments wait for their owner's credit. A capacity,
+    /// deadline or closed error in a later segment can leave earlier segments
+    /// admitted (an uncertain prefix).
     /// `drain` remains the durable acknowledgement.
     pub fn submit_many(
         &self,
-        batches: &[([u8; 16], Vec<Mutation>)],
+        batches: &[Vec<Mutation>],
     ) -> Result<Vec<BatchVersion>, LocalDbError> {
         self.core.submit_many(batches)
     }
@@ -2645,15 +2651,10 @@ impl RemoteDatabase {
         self.core.drain()
     }
 
-    /// Write one batch and wait for its publication. `operation` comes from the
-    /// caller's own counter or generator, never from untrusted input: the maps
-    /// keyed by it do not resist chosen collisions.
-    pub fn write_batch(
-        &self,
-        operation: [u8; 16],
-        mutations: Vec<Mutation>,
-    ) -> Result<BatchVersion, LocalDbError> {
-        self.core.write(operation, mutations, None)
+    /// Write one batch and wait for its publication. Each call is a new write:
+    /// a repeat after an unknown outcome is a second write with a later version.
+    pub fn write_batch(&self, mutations: Vec<Mutation>) -> Result<BatchVersion, LocalDbError> {
+        self.core.write(mutations, None)
     }
 
     /// The value of `key` at `cut`, given what the index names for it.
@@ -3689,6 +3690,8 @@ fn signal_worker_wake(fd: &std::os::fd::OwnedFd) -> Result<(), LocalDbError> {
 
 struct ClientWorker {
     client: Arc<Mutex<Client>>,
+    /// End of the highest extent granted to this owner's writer.
+    granted_end: Arc<std::sync::atomic::AtomicU64>,
     sender: Option<Arc<OwnerSender>>,
     /// The worker owns this fd. Command senders and CQEs add to its counter.
     /// The worker reads it after poll; drop closes it after the queue stops.
@@ -3962,6 +3965,9 @@ mod empty_value_tests;
 
 #[cfg(test)]
 mod save_drain_tests;
+
+#[cfg(test)]
+mod stream_room_tests;
 
 #[cfg(test)]
 mod reduced_key_batch_tests;

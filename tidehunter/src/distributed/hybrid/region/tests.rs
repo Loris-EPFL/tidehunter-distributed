@@ -2,8 +2,8 @@
 
 use super::super::location::StreamLocation;
 use super::{
-    HybridControlRegion, HybridRegionStore, MAX_CONTROL_REGION_BYTES, MAX_REGION_STREAMS,
-    OlderStream, StreamFront, max_region_cells, older_replay_from, snapshot_due, stale_threshold,
+    HybridControlRegion, HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront,
+    max_region_cells, older_replay_from, snapshot_due, stale_threshold,
 };
 use crate::cell::CellId;
 use crate::container::LargeTableContainer;
@@ -345,6 +345,23 @@ fn validate_bounds_rejects_streams_and_cells() {
     assert!(error.to_string().contains("cells"), "{error}");
 }
 
+#[test]
+fn a_region_file_above_64_mib_is_read() {
+    let (_dir, path) = path();
+    let mut store = HybridRegionStore::new(path.clone());
+    store.store(region(v(1, 1))).expect("store");
+    // Trailing bytes stand in for the cells of a large region.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open the file")
+        .set_len(64 * 1024 * 1024 + 1)
+        .expect("sparse length");
+    HybridRegionStore::read(&path)
+        .expect("a large region is read")
+        .expect("the region exists");
+}
+
 fn region_with_streams(count: usize) -> HybridControlRegion {
     let mut over = region(v(1, 1));
     over.streams = (0..count)
@@ -388,16 +405,6 @@ fn max_region_cells_counts_uniform_cells_and_leaves_prefixed_keyspaces_open() {
     let mut builder = crate::key_shape::KeyShapeBuilder::new();
     builder.add_key_space("p", 8, 1, KeyType::prefix_uniform(1, 0));
     assert_eq!(max_region_cells(&builder.build()), usize::MAX);
-}
-
-#[test]
-fn an_oversized_region_file_is_rejected_before_reading() {
-    let (_dir, path) = path();
-    let file = fs::File::create(&path).expect("create");
-    file.set_len(MAX_CONTROL_REGION_BYTES + 1)
-        .expect("sparse len");
-    let error = HybridRegionStore::read(&path).expect_err("too large");
-    assert!(error.to_string().contains("above the"), "{error}");
 }
 
 /// F2, open side: `HybridRegionStore::store` refuses an over-bound region, so a

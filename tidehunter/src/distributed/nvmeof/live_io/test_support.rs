@@ -153,6 +153,6 @@ impl LiveIo {
         deadline: Instant,
         trace: Option<&crate::distributed::remote_db::ReadTraceChild>,
     ) -> Result<LiveSubmitOutcome, LiveIoError> {
-        self.submit_planned(id, plan, deadline, trace, false)
+        self.submit_planned(id, plan, deadline, Instant::now(), trace, false)
     }
 }

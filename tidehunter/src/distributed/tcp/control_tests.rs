@@ -142,6 +142,34 @@ fn every_burst_of_mixed_requests_completes_without_a_further_submit() {
     live_fencing::shutdown(&node, 1);
 }
 
+/// A published active stream is read while another thread holds the inventory;
+/// a stale epoch and a sealed one still get the locked lookup's refusal.
+#[test]
+fn active_stream_lookup_takes_no_inventory_lock() {
+    let temp = tempdir::TempDir::new("control-active-lookup").unwrap();
+    let config = config(&temp.path().join("node"));
+    let node = StorageNode::open(config, metrics()).unwrap();
+    node.inventory.lock().fence_to(1).unwrap();
+    let held = node.inventory.lock();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let reader = node.clone();
+    let thread = std::thread::spawn(move || {
+        sender
+            .send(reader.control_context.active_log(1).is_ok())
+            .unwrap();
+    });
+    assert!(receiver.recv_timeout(PROGRESS_CAP).unwrap());
+    drop(held);
+    thread.join().unwrap();
+
+    assert!(node.control_context.active_log(2).is_err());
+    node.inventory.lock().seal(1).unwrap();
+    assert!(
+        node.control_context.active_log(1).is_err(),
+        "a sealed epoch stayed published"
+    );
+}
+
 /// The retired CheckpointPosition tag reaches the owner as a clear refusal,
 /// not as a position proof or a flush barrier.
 #[test]
@@ -2951,6 +2979,106 @@ pub(super) mod live_fencing {
         drop(log);
         shutdown(&node, 1);
     }
+    #[test]
+    fn a_write_held_at_the_target_lands_before_the_old_epoch_is_scanned() {
+        // A command the target admitted before the fence still executes after
+        // write protection; only disabling the namespace waits for it. Run
+        // late, it lands behind the SEAL record and the owner cannot open the
+        // stream again. The fixture models the kernel: the held command runs
+        // when its namespace is disabled.
+        for seal in [false, true] {
+            let temp = tempdir::TempDir::new("live-held-write").unwrap();
+            let configfs = temp.path().join("configfs");
+            let state_dir = temp.path().join("target");
+            fs::create_dir(&configfs).unwrap();
+            fs::create_dir(&state_dir).unwrap();
+            for directory in ["hosts", "ports", "subsystems"] {
+                fs::create_dir(configfs.join(directory)).unwrap();
+            }
+            let mut config = config(&temp.path().join("node"));
+            config.partition.fragment_bytes = 16 * 1024;
+            config.partition.wal_file_bytes = 32 * 1024;
+            config.live_target = Some(LiveTargetConfig {
+                address: "127.0.0.1".into(),
+                service: 4420,
+                transport: NvmeofTransport::Tcp,
+                host_nqn: crate::distributed::tcp::host_identity::effective_host_nqn(
+                    &config.partition.inventory.database,
+                    config.partition.partition,
+                ),
+                port_id: 42,
+                state_dir,
+                commissioning_port_id: 43,
+                commissioning_service: 4421,
+            });
+            let open = || {
+                StorageNode::bench_open_live_fixture(config.clone(), metrics(), configfs.clone())
+                    .unwrap()
+            };
+            let node = open();
+            node.set_durability(DurabilityConfig::default()).unwrap();
+            fence(&node, 1).unwrap();
+            let Response::LiveLeased(leased) =
+                extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
+            else {
+                panic!("expected the first extent")
+            };
+            let group = CompleteGroup::new_live(
+                &append_shape(&node),
+                vec![batch(&config, 1, 0)],
+                config.partition.batch_limits,
+                config.partition.group_limits,
+            )
+            .unwrap();
+            let (_, frame) = LiveGroupDescriptor::from_group(&group).unwrap();
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(&leased.extent.segment.path)
+                .unwrap();
+            let offset = leased.extent.start % leased.extent.segment.bytes;
+            let held = Mutex::new(Some(frame));
+            // The admitted command: it runs once, whoever gets to it first.
+            let execute = Arc::new(move || {
+                let command = held.lock().take();
+                if let Some(frame) = command {
+                    file.write_all_at(&frame, offset).unwrap();
+                }
+            });
+            let enable = configfs
+                .join("subsystems")
+                .join(&leased.binding.nqn)
+                .join(format!("namespaces/{}/enable", leased.binding.nsid));
+            let drain = execute.clone();
+            node.with_live_target(|target| {
+                target.set_configfs_hook(Box::new(move |_| {
+                    // A disabled namespace: the kernel call that disabled it
+                    // returned only after the admitted command ran.
+                    if fs::read_to_string(&enable).is_ok_and(|state| state.trim() == "0") {
+                        drain();
+                    }
+                    Ok(())
+                }));
+            });
+            if seal {
+                assert!(matches!(
+                    extent_exchange(&node, Request::Seal { epoch: 1 }),
+                    Response::Sealed
+                ));
+            } else {
+                fence(&node, 2).unwrap();
+            }
+            // A target that did not drain the command runs it now.
+            execute();
+            drop(node);
+            let node = open();
+            assert_eq!(
+                node.sealed_log_for_test(1).receipt_count(),
+                1,
+                "seal={seal}: the held write belongs to the sealed stream"
+            );
+        }
+    }
+
     #[test]
     fn leased_lost_reply_recovery_fences_an_unreported_written_prefix() {
         let temp = tempdir::TempDir::new("live-lost-lease-reply").unwrap();
