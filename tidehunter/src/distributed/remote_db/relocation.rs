@@ -6,9 +6,9 @@
 //!
 //! One pass:
 //! 1. Freeze the scan cut `Q` = `Loader::last_processed()` (`min` of the
-//!    Version B durable cut, the contiguous index-applied cut and any held
-//!    checkpoint latch) and, per retained stream `(partition, fencing
-//!    generation)`, the scan interval `[callback start, durable end)`.
+//!    contiguous index-applied cut and any held checkpoint latch) and, per
+//!    retained stream `(partition, fencing generation)`, the scan interval
+//!    `[callback start, durable end)`.
 //! 2. Page each stream's original batches from its owner (`RelocationPage`,
 //!    metadata only) and merge them in global
 //!    `(generation, batch sequence, member)` order with one page and one head
@@ -54,14 +54,16 @@
 //!    dropped, I4b). A copy keeps the logical version and operation index of
 //!    the position it re-points and gets a new address and payload CRC, so the
 //!    winner never changes by version.
-//! 6. Make it durable after each stripe: the pass waits, on the durable cut and
-//!    without a bound, for its copies and every write that hid a value; one
-//!    snapshot stores the re-pointed index and the control region (per-stream
-//!    `replay_from`), one manifest replacement raises the callback starts
-//!    monotonically, then retirement runs under the advanced watermark. Bytes
-//!    below both terms hold no live value, so no `Keep` survivor is ever
-//!    unreachable and no reference walk is needed. A shutdown or a failed
-//!    owner ends the wait with an error.
+//! 6. Make it durable after each stripe: one snapshot waits until every version
+//!    allocated before it is synced on its owner, so also its copies and every
+//!    write that hid a value, then stores the re-pointed index and the control
+//!    region (per-stream `replay_from`). One manifest replacement raises the
+//!    callback starts monotonically, then retirement runs under the advanced
+//!    watermark. Bytes below both terms hold no live value, so no `Keep`
+//!    survivor is ever unreachable and no reference walk is needed. A store
+//!    that is not usable (its wait timed out, or its cut does not cover `Q`)
+//!    defers the pass: no start moves and nothing is retired. A failed owner
+//!    ends the pass with an error.
 //!
 //! A `NoWork` pass copies nothing, stores nothing and moves no start; only its
 //! retirement retry can delete retired files. Offsets of different streams are

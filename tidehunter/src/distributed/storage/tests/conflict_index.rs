@@ -4,7 +4,7 @@ use super::*;
 fn batch_with(config: &PartitionConfig, sequence: u64, fill: u8) -> CompleteBatch {
     CompleteBatch::new(
         &shape(),
-        id_for(config, sequence),
+        id_for(config, sequence).database,
         BatchVersion {
             epoch: config.inventory.epoch,
             sequence,

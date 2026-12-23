@@ -2,7 +2,7 @@ use super::*;
 use crate::distributed::codec::{BatchLimits, CompleteBatch, Mutation};
 use crate::distributed::frame::Stream;
 use crate::distributed::group::{FRAME_HEADER_LEN, GroupLimits, LiveFrame};
-use crate::distributed::types::{BatchId, BatchVersion};
+use crate::distributed::types::BatchVersion;
 use crate::key_shape::{KeyShape, KeyType};
 use minibytes::Bytes;
 
@@ -38,7 +38,7 @@ fn batch(value_len: usize, sequence: u64) -> CompleteBatch {
     let version = BatchVersion { epoch: 2, sequence };
     CompleteBatch::new(
         &shape,
-        BatchId::of_version([1; 16], version),
+        [1; 16],
         version,
         vec![Mutation::Put {
             keyspace,

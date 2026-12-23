@@ -245,7 +245,7 @@ pub(super) fn batch(config: &NodeConfig, epoch: u64, sequence: u64) -> CompleteB
     );
     CompleteBatch::new(
         &shape(),
-        id,
+        id.database,
         BatchVersion { epoch, sequence },
         vec![Mutation::Put {
             keyspace: KeySpace(0),

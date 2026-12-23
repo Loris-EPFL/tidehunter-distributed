@@ -132,37 +132,6 @@ def live_nvmeof_stats(values):
               'read_io_seconds includes queue, fabric, target and storage; not a per-value service time')
 
 
-def live_nvmeof_deltas(before, after):
-    initial, final = live_nvmeof_stats(before), live_nvmeof_stats(after)
-    if not initial['available'] or not final['available']:
-        return dict(available=False, reason='aggregate live NVMe-oF family missing from one snapshot',
-                    by_counter={})
-    if set(initial['counters']) != set(final['counters']):
-        return dict(available=False, reason='aggregate live counter population differs', by_counter={})
-    deltas = {}
-    for name, value in final['counters'].items():
-        previous = initial['counters'][name]
-        if name in LIVE_NVMEOF_GAUGES:
-            deltas[name] = dict(before=previous, after=value)
-        elif value < previous:
-            return dict(available=False, reason='aggregate live counter reset', by_counter={})
-        else:
-            deltas[name] = value - previous
-    return dict(available=True, reason=None, by_counter=deltas,
-                read_io_samples=deltas.get('read_io_samples_total'),
-                completed_read_ops=deltas.get('completed_read_ops_total'),
-                completed_read_bytes=deltas.get('completed_read_bytes_total'),
-                completed_write_ops=deltas.get('completed_write_ops_total'),
-                completed_write_bytes=deltas.get('completed_write_bytes_total'),
-                errors=deltas.get('errors_total'),
-                namespace_connects=deltas.get('namespace_connects_total'),
-                resume_attempts=deltas.get('resume_attempts_total'),
-                resume_rewrites=deltas.get('resume_rewrites_total'),
-                resume_frames=deltas.get('resume_frames_total'),
-                resume_refused=deltas.get('resume_refused_total'),
-                scope='same-host before/after aggregate deltas; unavailable samples remain absent')
-
-
 def _microsecond_histograms(values, metric_pattern):
     """Decode mcs histograms (microsecond buckets) without pooling labels."""
     groups = {}
@@ -821,8 +790,6 @@ def adapter_means(stats):
            ('total', 'serialization_lock_wait', 'state_lock_wait', 'validation', 'publication')},
         'storage_persist_wal_file': 'storage_file_persist_calls',
         'storage_persist_namespace': 'storage_namespace_persist_calls',
-        'storage_persist_inventory_file': 'storage_inventory_file_persist_calls',
-        'storage_persist_inventory_namespace': 'storage_inventory_namespace_persist_calls',
         'connection_control_queue': 'connection_control_queue_samples',
         'connection_control_execution': 'connection_control_execution_samples',
         'polling_request_first_poll_gap': 'polling_request_first_poll_samples',

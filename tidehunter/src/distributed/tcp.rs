@@ -190,7 +190,10 @@ pub use inventory::{FileMaintenanceStats, NodeInventory};
 /// place).
 /// 52 removes `payload_crc` from `OwnerPosition` in the relocation scan reply
 /// (payloads change in place).
-const PROTOCOL: u32 = 52;
+/// 53 removes the inventory witness counters of the statistics replies, the
+/// lease namespace sync time and the preparation and lease sync owner events
+/// (payloads change in place).
+const PROTOCOL: u32 = 53;
 pub(crate) const HARD_FRAME_LIMIT: usize = 64 * 1024 * 1024;
 /// Leave one protocol request slot available for ordered checkpoint control.
 pub(super) const APPEND_COMMAND_WINDOW: usize = reactor::SESSION_REQUESTS - 1;
@@ -1270,7 +1273,6 @@ enum Response {
     Stats {
         groups: u64,
         barriers: u64,
-        inventory_witnesses: u64,
         records: usize,
         metadata: usize,
     },
@@ -1281,7 +1283,6 @@ enum Response {
         groups: u64,
         barriers: u64,
         namespace_syncs: u64,
-        inventory_witnesses: u64,
         records: usize,
         metadata: usize,
     },
@@ -1938,20 +1939,6 @@ impl StorageNode {
     /// This database's geometry must fit the transport's frame bound and its
     /// largest Status reply.
     pub(crate) fn validate_limits(&self, limits: TcpLimits) -> Result<(), TcpError> {
-        if self
-            .inventory
-            .lock()
-            .config
-            .partition
-            .group_limits
-            .max_encoded_bytes
-            > limits.max_frame_bytes.saturating_sub(512)
-        {
-            return Err(TcpError::with_kind(
-                io::ErrorKind::InvalidInput,
-                "transport frame cannot carry configured complete groups",
-            ));
-        }
         // The status no longer grows with retained history; the largest reply
         // carrying generation data is a full inventory page.
         let mut largest_status = self.status()?;

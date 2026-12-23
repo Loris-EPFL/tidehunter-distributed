@@ -749,17 +749,6 @@ impl RemoteDatabaseConfig {
         }
     }
 
-    fn append_byte_budget(&self) -> Result<AppendByteBudget, LocalDbError> {
-        let largest_charge = self
-            .storage
-            .group_limits
-            .max_encoded_bytes
-            .checked_add((self.storage.group_limits.max_batches as usize + 1) * 64)
-            .ok_or_else(|| LocalDbError::new("owner append byte budget overflow"))?;
-        AppendByteBudget::new(super::tcp::APPEND_SESSION_BYTES, 64 * 1024, largest_charge)
-            .map_err(LocalDbError::new)
-    }
-
     /// Validate bounded execution and recovery geometry without filesystem or
     /// network access, so preparation can reject invalid campaigns locally.
     ///
@@ -845,19 +834,20 @@ impl RemoteDatabaseConfig {
                     .and_then(|bytes| bytes.checked_mul(2))
                     .and_then(|bytes| bytes.checked_add(3 * 4095))
                     .ok_or_else(|| LocalDbError::new("live recovery size overflow"))?;
-                let write_bytes = write_frame
-                    .checked_add(4095)
-                    .ok_or_else(|| LocalDbError::new("live write size overflow"))?;
                 // A packed page write reproduces its first page's prefix and
-                // pads its last page, so its buffer can exceed the largest
-                // frame by two pages.
-                let packed_bytes = write_bytes.saturating_add(2 * 4096);
+                // pads its last page, so it can exceed the largest frame by two
+                // pages, up to the page write size; a larger frame spans
+                // several writes.
+                let max_write = write_frame
+                    .checked_add(2 * 4096)
+                    .ok_or_else(|| LocalDbError::new("live packed write size overflow"))?
+                    .min(crate::distributed::tcp::LiveClientConfig::MAX_PAGE_WRITE_BYTES);
                 let refuse = |reason: String| {
                     Err(LocalDbError::new(format!(
                         "live queue or fragment cannot admit the configured write and recovery limits: {reason}"
                     )))
                 };
-                let needed = write_bytes.max(recovery_bytes).max(packed_bytes);
+                let needed = (max_write + 4095).max(recovery_bytes);
                 if live.max_inflight_bytes < needed {
                     return refuse(format!(
                         "live_nvme.max_inflight_bytes {} is below the {needed} bytes one write or \
@@ -884,9 +874,6 @@ impl RemoteDatabaseConfig {
                 // writer's page write budget. Its page flush waits for queue
                 // credit under `max_inflight_bytes`.
                 let page_writes = self.target_inflight.unwrap_or(PACKED_PAGE_INFLIGHT_DEFAULT);
-                let max_write = write_frame
-                    .checked_add(2 * 4096)
-                    .ok_or_else(|| LocalDbError::new("live packed write size overflow"))?;
                 let budget = crate::distributed::tcp::LiveClientConfig::page_write_budget_for(
                     live.max_inflight_bytes,
                 );
@@ -911,7 +898,6 @@ impl RemoteDatabaseConfig {
         self.inventory(1)
             .validate()
             .map_err(LocalDbError::component)?;
-        self.append_byte_budget()?;
         if self
             .endpoints
             .iter()
@@ -3343,7 +3329,6 @@ impl RemoteDatabase {
             total.appended_groups += stats.appended_groups;
             total.persistence_barriers += stats.persistence_barriers;
             total.namespace_syncs += stats.namespace_syncs;
-            total.inventory_witnesses += stats.inventory_witnesses;
             total.wal_file_syncs += stats.wal_file_syncs;
             total.deferred_retirements += stats.deferred_retirements;
             total.registered_records += stats.registered_records;
@@ -4014,6 +3999,8 @@ mod tests;
 
 #[cfg(test)]
 mod dead_wal_files_tests;
+#[cfg(test)]
+mod large_value_tests;
 #[cfg(test)]
 mod leased_tests;
 #[cfg(test)]

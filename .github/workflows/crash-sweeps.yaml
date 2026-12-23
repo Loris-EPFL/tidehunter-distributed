@@ -86,6 +86,8 @@ jobs:
             test: distributed::remote_db::model_check_tests::drop_cells_crash::drop_cells_crash_table
           - name: Fencing, 5000 open and close cycles
             test: distributed::remote_db::fencing_generations::tests::five_thousand_cycles_and_one_hundred_failed_opens_keep_retained_state_bounded
+          - name: Values of 64 and 256 MiB
+            test: distributed::remote_db::large_value_tests::values_of_64_and_256_mib_are_written_read_and_recovered
     steps:
       # The test sources' compile-time paths must exist where the tests run.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

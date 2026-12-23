@@ -18,7 +18,7 @@ use super::tombstone::{self, DroppedDb};
 use super::{HostCore, HostStep, identity};
 use crate::distributed::shape_compat;
 
-use crate::distributed::tcp::{LIFECYCLE_TIMEOUT, StorageNode, TcpError, TcpLimits, WakeFd};
+use crate::distributed::tcp::{LIFECYCLE_TIMEOUT, StorageNode, TcpError, WakeFd};
 use crate::key_shape::KeyShape;
 use crate::lock::DbLock;
 use parking_lot::Mutex;
@@ -104,7 +104,6 @@ enum Job {
         // Boxed: a provision request is far larger than a drop, and the
         // bounded queue stores every slot at the largest variant's size.
         request: Box<ProvisionRequest>,
-        limits: TcpLimits,
         principal: [u8; 32],
         reply: ReplySender<ProvisionAck>,
     },
@@ -173,12 +172,10 @@ impl ActorHandle {
     pub(crate) fn submit_provision(
         &self,
         request: ProvisionRequest,
-        limits: TcpLimits,
         principal: [u8; 32],
     ) -> Result<Reply<ProvisionAck>, TcpError> {
         self.submit(|reply| Job::Provision {
             request: Box::new(request),
-            limits,
             principal,
             reply,
         })
@@ -220,11 +217,10 @@ impl Actor {
             match job {
                 Job::Provision {
                     request,
-                    limits,
                     principal,
                     reply,
                 } => {
-                    reply.send(self.provision(*request, limits, principal));
+                    reply.send(self.provision(*request, principal));
                 }
                 Job::Drop {
                     request,
@@ -277,7 +273,7 @@ impl Actor {
         self.persist(next)
     }
 
-    fn validate_spec(&self, request: &ProvisionRequest, limits: TcpLimits) -> Result<(), TcpError> {
+    fn validate_spec(&self, request: &ProvisionRequest) -> Result<(), TcpError> {
         let hex = identity::database_hex(&request.database);
         let partition = &request.spec.partition;
         if request.database == [0; 16] {
@@ -299,22 +295,15 @@ impl Actor {
         shape_compat::validate_shape(&shape)
             .map_err(|error| invalid_input(format!("ProvisionDatabase {hex}: shape: {error}")))?;
         request.spec.live_target.validate()?;
-        // Fits the actual host transport, not a dedicated node.
-        if partition.group_limits.max_encoded_bytes > limits.max_frame_bytes.saturating_sub(512) {
-            return Err(invalid_input(format!(
-                "ProvisionDatabase {hex}: complete groups exceed the host frame bound"
-            )));
-        }
         Ok(())
     }
 
     fn provision(
         &mut self,
         request: ProvisionRequest,
-        limits: TcpLimits,
         principal: [u8; 32],
     ) -> Result<ProvisionAck, TcpError> {
-        self.validate_spec(&request, limits)?;
+        self.validate_spec(&request)?;
         let hex = identity::database_hex(&request.database);
         if tombstone::load(&self.core.root, &request.database)?.is_some() {
             return Err(invalid_input(format!(

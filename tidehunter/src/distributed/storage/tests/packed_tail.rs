@@ -49,7 +49,7 @@ fn frames_of(
         .map(|sequence| match value_len {
             Some(value_len) => CompleteBatch::new(
                 &shape(),
-                id_for(config, *sequence),
+                id_for(config, *sequence).database,
                 BatchVersion {
                     epoch: config.inventory.epoch,
                     sequence: *sequence,

@@ -81,7 +81,6 @@ const COUNTERS: &[&str] = &[
     "extent_switch_ns",
     "extent_switch_samples",
     "lease_reserve_ns",
-    "lease_namespace_sync_ns",
     "lease_publish_ns",
     "lease_profile_samples",
     "adopt_owner_ns",

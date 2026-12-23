@@ -100,9 +100,9 @@ fn wal_replay_reopen_fails_when_owner_wal_ends_below_checkpoint_position() {
         .unwrap()
         .set_len(0)
         .unwrap();
-    // The owner must fail before serving: the leased target binding detects
-    // the truncated backing file before the WAL scan reaches its end.
-    let error = fixture.restart_owners().err().unwrap();
+    // The fence refuses the lost bytes before it seals the stream.
+    fixture.restart_owners().unwrap();
+    let error = fixture.try_open_with(fixture.config.clone()).err().unwrap();
     assert!(
         error
             .to_string()
@@ -134,9 +134,9 @@ fn wal_replay_reopen_fails_when_owner_wal_is_short_below_its_durable_end() {
         .unwrap()
         .set_len(end - 1)
         .unwrap();
-    // A nonzero truncation below the durable root must name the same cause
-    // before the scan reads a frame the root says exists.
-    let error = fixture.restart_owners().err().unwrap();
+    // A truncation below the synced end loses synced data.
+    fixture.restart_owners().unwrap();
+    let error = fixture.try_open_with(fixture.config.clone()).err().unwrap();
     assert!(
         error
             .to_string()

@@ -1588,9 +1588,7 @@ _STORAGE_WRITE_PROFILE_FIELDS = frozenset("""
     append_descriptor_preparation_ns append_history_ns append_wal_ns append_publication_ns
     persist_calls persist_errors persist_noops persisted_receipts persist_total_ns
     persist_serialization_lock_wait_ns persist_state_lock_wait_ns persist_validation_ns
-    persist_wal_file_ns persist_namespace_ns persist_inventory_file_ns persist_inventory_namespace_ns
-    inventory_file_persist_calls inventory_file_persist_successes inventory_namespace_persist_calls
-    inventory_namespace_persist_successes persist_publication_ns file_persist_calls
+    persist_wal_file_ns persist_namespace_ns persist_publication_ns file_persist_calls
     file_persist_successes
     namespace_persist_calls namespace_persist_successes durable_publications
 """.split())

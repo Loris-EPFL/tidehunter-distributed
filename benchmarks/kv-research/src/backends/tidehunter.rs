@@ -1523,7 +1523,6 @@ impl KvBackend for TidehunterBackend {
                 "persistence_barriers": stats.persistence_barriers,
                 "wal_file_syncs": stats.wal_file_syncs,
                 "namespace_syncs": stats.namespace_syncs,
-                "inventory_witnesses": stats.inventory_witnesses,
                 "deferred_retirements": stats.deferred_retirements,
                 "scope": "summed over owners; latest epoch handle; cumulative",
             }),
@@ -1558,9 +1557,12 @@ impl KvBackend for TidehunterBackend {
             .as_ref()
             .ok_or_else(|| std::io::Error::other("backend is shutting down"))?;
         let mut counters = BTreeMap::new();
+        let mut clocks = BTreeMap::new();
         db.visit_timing_metrics(|name, value| {
             if name.starts_with("read_profile_") {
                 counters.insert(name.to_owned(), value);
+            } else if name.starts_with("scalar_read_") || name.starts_with("bulk_read_") {
+                clocks.insert(name, value);
             }
         });
         let mut partition_counters: BTreeMap<u32, BTreeMap<String, u64>> = BTreeMap::new();
@@ -1576,192 +1578,43 @@ impl KvBackend for TidehunterBackend {
         let get = |name: &str| counters.get(name).copied().unwrap_or(0);
         let selected = get("read_profile_selected");
         let completed = get("read_profile_completed");
-        let owner_responses = get("read_profile_server_response_recheck_samples");
-        let nvme_completed = get("read_profile_nvme_completed");
         let coverage_reason = if selected == 0 {
             "no read flights selected (reads may have resolved locally or workload contained no reads)"
-        } else if owner_responses == 0 && nvme_completed > 0 {
-            "selected NVMe flights bypass owner record-read RPCs; owner timing is not applicable"
-        } else if owner_responses == 0 {
-            "no selected owner responses supplied timing"
         } else {
-            "owner timing covers selected successful responses and error responses with retained profiles; other failures have no owner timing"
+            "the engine records no transport or owner stage clocks"
         };
-        let errors = get("read_profile_errors");
-        let finalization_error = if selected != completed || errors != 0 {
-            Some(format!(
-                "incomplete read profile: {completed}/{selected} selected requests completed; {errors} selected requests failed or lacked a profile"
-            ))
-        } else {
-            None
-        };
-        let make_stages = |counters: &BTreeMap<String, u64>,
-                           owner_only: bool,
-                           coverage_reason: &str| {
-            let get = |name: &str| counters.get(name).copied().unwrap_or(0);
-            let owner_responses = get("read_profile_server_response_recheck_samples");
-            let mut stages = serde_json::Map::new();
-            for (name, sum, count, max) in [
-                (
-                    "nvme_flight",
-                    "read_profile_nvme_flight_ns",
-                    "read_profile_nvme_flight_count",
-                    Some("read_profile_nvme_flight_max_ns"),
-                ),
-                (
-                    "server_planning",
-                    "read_profile_server_planning_ns",
-                    "read_profile_server_planning_count",
-                    Some("read_profile_server_planning_max_ns"),
-                ),
-                (
-                    "server_executor_residence",
-                    "read_profile_server_executor_residence_ns",
-                    "read_profile_server_executor_residence_count",
-                    Some("read_profile_server_executor_residence_max_ns"),
-                ),
-                (
-                    "server_nowait",
-                    "read_profile_server_nowait_ns",
-                    "read_profile_server_nowait_count",
-                    Some("read_profile_server_nowait_max_ns"),
-                ),
-                (
-                    "server_async",
-                    "read_profile_server_async_ns",
-                    "read_profile_server_async_count",
-                    Some("read_profile_server_async_max_ns"),
-                ),
-                (
-                    "server_response_ready",
-                    "read_profile_server_response_ready_ns",
-                    "read_profile_server_response_ready_count",
-                    Some("read_profile_server_response_ready_max_ns"),
-                ),
-                (
-                    "actor_queue",
-                    "read_profile_actor_queue_ns",
-                    "read_profile_actor_timed_success_count",
-                    None,
-                ),
-                (
-                    "actor_service",
-                    "read_profile_actor_service_ns",
-                    "read_profile_actor_timed_success_count",
-                    None,
-                ),
-                (
-                    "inline",
-                    "read_profile_inline_ns",
-                    "read_profile_inline_completed",
-                    None,
-                ),
-                (
-                    "request_encode",
-                    "read_profile_request_encode_ns",
-                    "read_profile_request_encode_count",
-                    None,
-                ),
-                (
-                    "exchange",
-                    "read_profile_exchange_ns",
-                    "read_profile_exchange_count",
-                    None,
-                ),
-                (
-                    "response_decode",
-                    "read_profile_response_decode_ns",
-                    "read_profile_response_decode_count",
-                    None,
-                ),
-                (
-                    "record_verify",
-                    "read_profile_record_verify_ns",
-                    "read_profile_record_verify_count",
-                    None,
-                ),
-                (
-                    "server_handler",
-                    "read_profile_server_handler_ns",
-                    "read_profile_server_response_recheck_samples",
-                    None,
-                ),
-                (
-                    "server_authority_lookup",
-                    "read_profile_server_authority_lookup_ns",
-                    "read_profile_server_response_recheck_samples",
-                    None,
-                ),
-                (
-                    "server_response_recheck_wait",
-                    "read_profile_server_response_recheck_wait_ns",
-                    "read_profile_server_response_recheck_samples",
-                    None,
-                ),
-                (
-                    "server_response_recheck",
-                    "read_profile_server_response_recheck_ns",
-                    "read_profile_server_response_recheck_samples",
-                    None,
-                ),
-                (
-                    "server_record_read",
-                    "read_profile_server_record_read_ns",
-                    "read_profile_server_response_recheck_samples",
-                    None,
-                ),
-                (
-                    "transport_output_queue",
-                    "read_profile_transport_output_queue_ns",
-                    "read_profile_transport_output_queue_samples",
-                    None,
-                ),
-                (
-                    "transport_output_submit",
-                    "read_profile_transport_output_submit_ns",
-                    "read_profile_transport_output_submit_samples",
-                    None,
-                ),
-                (
-                    "transport_output_retire",
-                    "read_profile_transport_output_retire_ns",
-                    "read_profile_transport_output_retire_samples",
-                    None,
-                ),
-                (
-                    "transport_cq_call",
-                    "read_profile_transport_cq_call_ns",
-                    "read_profile_transport_cq_timed_calls",
-                    None,
-                ),
-            ] {
-                if owner_only && !name.starts_with("server_") && !name.starts_with("client_") {
-                    continue;
-                }
-                let n = get(count);
-                let available = n > 0 && counters.contains_key(sum);
-                stages.insert(name.to_owned(), serde_json::json!({
-                "available": available,
-                "sum_ns": if available { Some(get(sum)) } else { None },
-                "count": n,
-                "max_ns": if available { max.and_then(|key| counters.get(key).copied()) } else { None },
-                "unavailable_reason": if available { None } else { Some(if owner_responses == 0 { coverage_reason } else { "no observations for this stage" }) }
-            }));
-            }
-            stages
-        };
-        let stages = make_stages(&counters, false, coverage_reason);
+        let finalization_error = (selected != completed).then(|| {
+            format!("incomplete read profile: {completed}/{selected} selected reads returned their values")
+        });
+        let stages: serde_json::Map<String, serde_json::Value> = ["scalar_read", "bulk_read"]
+            .into_iter()
+            .map(|name| {
+                let clock = |suffix: &str| {
+                    let key = format!("{name}_{suffix}");
+                    clocks.get(key.as_str()).copied().unwrap_or(0)
+                };
+                let calls = clock("calls");
+                let available = selected > 0 && calls > 0;
+                let stage = serde_json::json!({
+                    "available": available,
+                    "sum_ns": available.then(|| clock("ns")),
+                    "count": if available { calls } else { 0 },
+                    "max_ns": null,
+                    "unavailable_reason": (!available).then_some(if selected == 0 {
+                        coverage_reason
+                    } else {
+                        "no observations for this stage"
+                    }),
+                });
+                (name.to_owned(), stage)
+            })
+            .collect();
         let owners: BTreeMap<String, serde_json::Value> = partition_counters
             .into_iter()
             .map(|(partition, counters)| {
-                let stages = make_stages(
-                    &counters,
-                    true,
-                    "no profiled owner responses for this partition",
-                );
                 (
                     partition.to_string(),
-                    serde_json::json!({"stages": stages, "counters": counters}),
+                    serde_json::json!({"stages": {}, "counters": counters}),
                 )
             })
             .collect();
@@ -1774,17 +1627,16 @@ impl KvBackend for TidehunterBackend {
                 "granularity": "API calls contain owner dispatch attempts and logical member indices; SQE tokens are scoped to the child/queue, slots can be reused; coalesced work is explicitly marked",
                 "membership_scope": "members and coalesced_members are logical API indices; coalesced_members identifies members joining pre-existing flights only. Within-attempt duplicates may share one physical reference, so neither membership count nor their difference is a physical I/O count. For live I/O, observed completions are unique paired nonzero (io_queue_id, io_token) events; sealed NVMe events describe logical requests, not SQEs.",
                 "limitations": "best effort; contention and bounded-cap drops are explicit; client elapsed time is not wire or media latency"},
-            "selection_policy": "first N newly admitted remote physical flights (scalar caller-owned, grouped caller-owned or actor); includes failures, excludes coordinator cache hits, index misses and coalesced followers",
-            "grouped_inline_scope": "admission origin, not exclusive caller execution: flights can be handed to the actor after cancellation or the bounded empty-progress burst; inline_ns measures submission to completion and can include actor takeover",
+            "selection_policy": "the first N reads from the owners to return, failed reads and relocation copy reads included; coordinator cache hits, index misses and reads of a retired member take no sample",
             "selected_operations": selected,
             "completed_operations": completed,
-            "coverage": {"selected_remote_requests": selected, "completed_remote_requests": completed, "nvme_completed": nvme_completed, "profiled_owner_responses": owner_responses, "reason": coverage_reason},
+            "coverage": {"selected_remote_requests": selected, "completed_remote_requests": completed, "profiled_owner_responses": 0, "reason": coverage_reason},
             "stages": stages,
             "owners": owners,
             "counters": counters,
-            "clock_scope": "local monotonic elapsed clocks in coordinator, transport and owner; grouped_inline_completed classifies grouped caller admission origin, not executing thread, because progress can be handed to the actor; inline_ns includes elapsed time until completion, not CPU time; actor queue/service are elapsed spans, not CPU time; nvme_flight runs from flight admission to terminal completion and verification, including queueing, not pure network or device time; async starts during SQE preparation before kernel acceptance and ends at CQE observation, including submission retry and progress, not physical device latency; transport CQ call is local provider-call wall time, not wire latency",
-            "overlap_semantics": "API-resolution and remote-flight prefixes are independently selected; stage scopes overlap and may be nested; sums and percentiles are not additive; host timestamps are not subtracted; global and partition snapshots are sequential rather than globally atomic",
-            "unsupported_stages": ["physical_device_io", "wire_latency", "per_stage_percentiles", "per_response_owner_response_codec", "per_response_owner_response_output"],
+            "clock_scope": "scalar_read and bulk_read are coordinator elapsed time of one adapter read call, index resolution, cache and owner reads included, for calls that start while the profile still selects reads",
+            "overlap_semantics": "stage calls include reads answered by the coordinator, so their counts differ from selected_operations; global and partition snapshots are sequential rather than globally atomic",
+            "unsupported_stages": ["transport_stages", "owner_stages", "physical_device_io", "wire_latency", "per_stage_percentiles"],
             "finalization_error": finalization_error
         }))
     }

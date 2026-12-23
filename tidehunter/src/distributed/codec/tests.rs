@@ -42,7 +42,14 @@ fn put(value: &'static [u8]) -> Mutation {
 }
 
 fn batch(mutations: Vec<Mutation>) -> CompleteBatch {
-    CompleteBatch::new(&shape(), identity(), version(), mutations, limits()).unwrap()
+    CompleteBatch::new(
+        &shape(),
+        identity().database,
+        version(),
+        mutations,
+        limits(),
+    )
+    .unwrap()
 }
 
 /// Construction carries each entry's CRC in its record header; a decode checks
@@ -61,7 +68,8 @@ fn carried_checksums_pass_a_full_rehash_at_every_length() {
                 value: vec![seed.wrapping_add(len as u8); len].into(),
             })
             .collect();
-        let built = CompleteBatch::new(&shape(), identity(), version(), mutations, limits).unwrap();
+        let built = CompleteBatch::new(&shape(), identity().database, version(), mutations, limits)
+            .unwrap();
         let decoded = CompleteBatch::decode(&shape(), &stream(), built.encoded().clone(), limits)
             .expect("verifies");
         // Publication reads these and hashes nothing for a built batch.
@@ -99,7 +107,7 @@ fn validated_borrowed_layout_preserves_canonical_identity_and_untrusted_checks()
         },
     ];
     let validated = CompleteBatch::validated_mutations(&shape(), &mutations, limits()).unwrap();
-    let prepared = validated.encode(identity(), version()).unwrap();
+    let prepared = validated.encode(identity().database, version()).unwrap();
     let ordinary = batch(mutations.clone());
     assert_eq!(prepared.encoded(), ordinary.encoded());
     assert_eq!(validated.encoded_len(), prepared.encoded().len());
@@ -334,7 +342,7 @@ fn invalid_native_routing_is_rejected_before_complete_authority_exists() {
         assert_eq!(
             CompleteBatch::new(
                 &target,
-                identity(),
+                identity().database,
                 version(),
                 original.mutations().to_vec(),
                 limits()
@@ -366,7 +374,16 @@ fn invalid_native_routing_is_rejected_before_complete_authority_exists() {
         key: Vec::<u8>::new().into(),
         value: b"value"[..].into(),
     };
-    assert!(CompleteBatch::new(&hashed, identity(), version(), vec![empty_key], limits()).is_ok());
+    assert!(
+        CompleteBatch::new(
+            &hashed,
+            identity().database,
+            version(),
+            vec![empty_key],
+            limits()
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -378,7 +395,7 @@ fn uniform_cell_arithmetic_is_checked_before_authority() {
     let boundary = KeyShape::new_single(4, 1, KeyType::uniform(1usize << 31));
     let accepted = CompleteBatch::new(
         &boundary,
-        identity(),
+        identity().database,
         version(),
         original.mutations().to_vec(),
         limits(),
@@ -403,7 +420,7 @@ fn uniform_cell_arithmetic_is_checked_before_authority() {
         assert_eq!(
             CompleteBatch::new(
                 &target,
-                identity(),
+                identity().database,
                 version(),
                 original.mutations().to_vec(),
                 limits(),
@@ -561,7 +578,7 @@ fn variable_keys_and_empty_values_preserve_native_semantics() {
     }];
     let batch = CompleteBatch::new(
         &variable_shape,
-        identity(),
+        identity().database,
         version(),
         mutations.clone(),
         limits(),
@@ -583,7 +600,7 @@ fn variable_keys_and_empty_values_preserve_native_semantics() {
 #[test]
 fn limits_reject_before_encoded_record_can_exist() {
     assert!(matches!(
-        CompleteBatch::new(&shape(), identity(), version(), vec![], limits()),
+        CompleteBatch::new(&shape(), identity().database, version(), vec![], limits()),
         Err(CodecError::InvalidOperationCount)
     ));
     let mut limit = limits();
@@ -591,7 +608,7 @@ fn limits_reject_before_encoded_record_can_exist() {
     assert!(matches!(
         CompleteBatch::new(
             &shape(),
-            identity(),
+            identity().database,
             version(),
             vec![put(b"a"), put(b"b")],
             limit
@@ -601,7 +618,13 @@ fn limits_reject_before_encoded_record_can_exist() {
     limit = limits();
     limit.max_encoded_bytes = HEADER_LEN + MIN_MEMBER_LEN;
     assert!(matches!(
-        CompleteBatch::new(&shape(), identity(), version(), vec![put(b"a")], limit),
+        CompleteBatch::new(
+            &shape(),
+            identity().database,
+            version(),
+            vec![put(b"a")],
+            limit
+        ),
         Err(CodecError::TooLarge)
     ));
     let invalid = Mutation::Put {
@@ -610,7 +633,13 @@ fn limits_reject_before_encoded_record_can_exist() {
         value: Bytes::new(),
     };
     assert!(matches!(
-        CompleteBatch::new(&shape(), identity(), version(), vec![invalid], limits()),
+        CompleteBatch::new(
+            &shape(),
+            identity().database,
+            version(),
+            vec![invalid],
+            limits()
+        ),
         Err(CodecError::InvalidKeyLength { .. })
     ));
 }
@@ -639,7 +668,7 @@ fn scalar_reads_verify_only_one_member_and_keep_zero_copy_values() {
     };
     let original = CompleteBatch::new(
         &shape(),
-        identity(),
+        identity().database,
         version(),
         vec![large, put(b"tiny")],
         BatchLimits {
@@ -728,14 +757,7 @@ fn grouped_record_verification_preserves_order_ownership_and_every_member_check(
             epoch: 3,
             sequence: sequence as u64,
         };
-        let batch = CompleteBatch::new(
-            &shape(),
-            BatchId::of_version([1; 16], version),
-            version,
-            mutations,
-            bounds,
-        )
-        .unwrap();
+        let batch = CompleteBatch::new(&shape(), [1; 16], version, mutations, bounds).unwrap();
         for operation in (0..17).rev() {
             let reference = batch.record_reference(address(&batch), operation).unwrap();
             records.push((reference, member_bytes(&batch, reference.descriptor)));
@@ -865,8 +887,14 @@ fn mixed_keyspaces_and_repeated_mutations_keep_canonical_membership() {
         },
         put(b"last"),
     ];
-    let original =
-        CompleteBatch::new(&shape, identity(), version(), mutations.clone(), limits()).unwrap();
+    let original = CompleteBatch::new(
+        &shape,
+        identity().database,
+        version(),
+        mutations.clone(),
+        limits(),
+    )
+    .unwrap();
     let decoded =
         CompleteBatch::decode(&shape, &stream(), original.encoded().clone(), limits()).unwrap();
     assert_eq!(original.record_descriptors(), decoded.record_descriptors());

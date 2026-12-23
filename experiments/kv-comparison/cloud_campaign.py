@@ -4050,7 +4050,7 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
     if reasons:
         return {"qualified": False, "reasons": reasons}
     if job.get("selection") in ("valkey_rdma_reads", *NVMEOF_PATH_SELECTIONS):
-        profile_names = ("lease_reserve_ns", "lease_namespace_sync_ns", "lease_publish_ns",
+        profile_names = ("lease_reserve_ns", "lease_publish_ns",
                          "lease_profile_samples", "adopt_owner_ns", "adopt_close_scan_ns",
                          "adopt_close_scan_bytes", "adopt_profile_samples",
                          "extent_preleases", "extent_switch_waits")

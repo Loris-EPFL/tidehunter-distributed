@@ -1,33 +1,30 @@
 //! Batched paper-client calls: size bounds, owner frame-cap checks, distinct
 //! key selection and the machine-readable phase result line.
 //!
-//! The owner frame geometry replicated here mirrors the engine:
-//! `CompleteBatch` header 96 bytes and member header 8 bytes plus the native
-//! `WalEntry::Record` length `4 + key + value` (`distributed/codec.rs`,
-//! `db.rs` `record_len`), wrapped in a group of 16 header bytes plus an
-//! 8-byte-aligned member (`distributed/group.rs`). The frame cap is the
-//! block-rounded group bound used by `distributed/group/packed.rs`'s
-//! `max_frame` and `storage.rs`'s live geometry check.
+//! The owner frame geometry replicated here mirrors the engine: a batch is a
+//! 12-byte header and, per member, an 8-byte record header plus the native
+//! `WalEntry::Record` length `4 + key + value` (`distributed/frame.rs`,
+//! `db.rs` `record_len`). A frame is an 8-byte header and its batches, each
+//! padded to 8 bytes; the group bound counts the padded batches. The frame cap
+//! is the block-rounded group bound of `storage.rs`'s live geometry check.
 
 use crate::configs::{ReadMode, StressClientParameters};
 use crate::occupancy::OccupancySummary;
 use rand::Rng;
 use rand_distr::{Distribution, Zipf};
 use std::collections::{HashMap, HashSet};
-use tidehunter::distributed::group::{CompleteGroup, GROUP_HEADER_LEN};
+use tidehunter::distributed::group::CompleteGroup;
 
 /// Largest batch either flag accepts.
 pub const MAX_BATCH_SIZE: usize = 256;
 
-/// `CompleteBatch::HEADER_LEN` in `distributed/codec.rs`.
-pub const BATCH_HEADER_BYTES: u64 = 96;
+/// The batch header of `distributed/frame.rs`: sequence, kind and count.
+pub const BATCH_HEADER_BYTES: u64 = 12;
 /// `CompleteBatch::MEMBER_HEADER_LEN` in `distributed/codec.rs`.
 pub const MEMBER_HEADER_BYTES: u64 = 8;
 /// `WalEntry::record_len` fixed header (type, keyspace, key length).
 pub const NATIVE_RECORD_HEADER_BYTES: u64 = 4;
-/// `GROUP_HEADER_LEN` in `distributed/group.rs`.
-pub const GROUP_HEADER_BYTES: u64 = GROUP_HEADER_LEN as u64;
-/// Native outer CRC header length (`CrcFrame::CRC_HEADER_LENGTH`).
+/// The frame header of `distributed/frame.rs`: body length and CRC.
 pub const FRAME_HEADER_BYTES: u64 = 8;
 
 /// The owner-side limits that bound one write batch, parsed from the
@@ -68,8 +65,7 @@ impl FrameLimits {
 }
 
 /// Block-rounded physical frame bound for a group bound, matching
-/// `storage.rs` (`(max_encoded + 8 + 4095) & !4095`) and `packed.rs`
-/// (`(group_max + 8).div_ceil(4096) * 4096`).
+/// `storage.rs` (`(max_encoded + 8 + 4095) & !4095`).
 pub fn frame_cap_bytes(group_max_encoded_bytes: u64) -> u64 {
     group_max_encoded_bytes
         .saturating_add(FRAME_HEADER_BYTES)
@@ -81,8 +77,7 @@ fn align4096(bytes: u64) -> u64 {
     bytes.saturating_add(4095) & !4095
 }
 
-/// Encoded `CompleteBatch` payload length for `puts` Put mutations, excluding
-/// the outer native CRC header.
+/// Encoded `CompleteBatch` length for `puts` Put mutations.
 pub fn batch_encoded_bytes(puts: usize, key_len: usize, value_len: usize) -> u64 {
     let member = MEMBER_HEADER_BYTES
         .saturating_add(NATIVE_RECORD_HEADER_BYTES)
@@ -91,14 +86,14 @@ pub fn batch_encoded_bytes(puts: usize, key_len: usize, value_len: usize) -> u64
     BATCH_HEADER_BYTES.saturating_add(puts as u64 * member)
 }
 
-/// `CompleteGroup::encoded_len_for_batches` for one batch, using the engine's
-/// public member alignment (`CompleteGroup::encoded_member_len`).
+/// Frame body bytes of one batch, using the engine's public batch padding
+/// (`CompleteGroup::encoded_member_len`).
 pub fn group_encoded_bytes(batch_bytes: u64) -> u64 {
     let Ok(batch_bytes) = usize::try_from(batch_bytes) else {
         return u64::MAX;
     };
     match CompleteGroup::encoded_member_len(batch_bytes) {
-        Ok(member) => GROUP_HEADER_BYTES.saturating_add(member as u64),
+        Ok(member) => member as u64,
         Err(_) => u64::MAX,
     }
 }

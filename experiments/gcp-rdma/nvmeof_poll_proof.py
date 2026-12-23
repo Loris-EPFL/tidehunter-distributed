@@ -5,8 +5,8 @@ The maintained CI proof in ``.github/scripts/kernel_nvme_tcp_ci.py`` runs it on
 a host root with systemd.  This driver runs the same engine qualification
 client from a privileged container: the kernel is the host kernel, the owner
 process starts as a child, and the qualification proof itself owns connect,
-reads, writes, fences, controller-loss resume, abrupt adoption and target
-reuse.  It is correctness evidence only, never a performance number.
+reads, writes, fences, controller loss (read resume and write fail-stop), abrupt
+adoption and target reuse.  It is correctness evidence only, never a performance number.
 
 Usage inside a privileged container as root:
 
@@ -428,7 +428,7 @@ def run_tier(binary, args, prepared):
             raise RuntimeError("qualification proof incomplete: " + repr(record["checks"]))
         if not args.no_controller_loss:
             if not record["controller_loss"]:
-                raise RuntimeError("controller-loss resume unproven")
+                raise RuntimeError("controller-loss proof missing")
             roles = {row.get("role") for row in supervisor.records}
             if not {"write", "read"} <= roles:
                 raise RuntimeError("controller-loss injection missed a role: " + repr(roles))

@@ -169,7 +169,7 @@ fn replay_preparation_rejects_configured_identity_missing_limits_and_unknown_nod
 fn external_live_replay_preparation_preserves_three_table_domains_and_atomic_output() {
     use crate::mainnet_trace::Trace;
     use tidehunter::distributed::codec::{CompleteBatch, Mutation};
-    use tidehunter::distributed::types::{BatchId, BatchVersion};
+    use tidehunter::distributed::types::BatchVersion;
     let trace = Trace::load(
         &Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../experiments/sui-mainnet/fixture/manifest.json"),
@@ -242,10 +242,7 @@ fn external_live_replay_preparation_preserves_three_table_domains_and_atomic_out
                 .collect();
             CompleteBatch::new(
                 &shape,
-                BatchId {
-                    database: remote.storage.database,
-                    operation: [0; 16],
-                },
+                remote.storage.database,
                 BatchVersion {
                     epoch: 1,
                     sequence: u64::from(batch.phase),

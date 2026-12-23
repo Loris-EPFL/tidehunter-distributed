@@ -5,6 +5,7 @@
 //! Whole-file retirement requires a durable recovery/reachability decision;
 //! no live values move and physical addresses are never reused.
 
+use super::MAX_FRAME_BYTES;
 use super::codec::{BatchLimits, CodecError, CompleteBatch, Mutation};
 use super::durability::frontier::FrontierError;
 use super::frame::Stream;
@@ -53,7 +54,6 @@ fn check_stream_end(start: u64, len: u64) -> Result<(), StorageError> {
     }
     Ok(())
 }
-pub(crate) mod file_inventory;
 pub(crate) mod history;
 pub use history::WAL_REPLAY_WINDOW_BATCHES;
 mod wal_replay;
@@ -363,7 +363,17 @@ struct AdoptionRound {
     maximum_active: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-const ADOPTION_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Adoption keeps a read buffer up to this size for the next round and frees a
+/// larger one, so a large value costs its bytes only while it is read.
+const ADOPTION_RETAIN_BYTES: usize = 64 * 1024 * 1024;
+
+fn retained(buffer: Vec<u8>) -> Vec<u8> {
+    if buffer.capacity() > ADOPTION_RETAIN_BYTES {
+        Vec::new()
+    } else {
+        buffer
+    }
+}
 /// Frames one adoption round validates and publishes. The coordinator coalesces
 /// one request per this many frames too, so one round usually answers one
 /// request.
@@ -458,6 +468,8 @@ struct State {
     // A new file requires a new namespace barrier. Rooted history permits
     // sealed whole-file retirement, never physical address reuse.
     namespace_synced_file: Option<crate::wal::position::WalFileId>,
+    // The highest file preallocated for a grant, by preparation or by a grant.
+    prepared_file: Option<crate::wal::position::WalFileId>,
     poison: Option<WriterPoison>,
     sealed: bool,
     stats: PartitionStats,
@@ -473,12 +485,9 @@ pub struct PartitionStats {
     /// Completed explicit per-group file persistence calls. Creation and sealing
     /// also perform I/O, and background native syncs are not counted here.
     pub persistence_barriers: u64,
-    /// Successful explicit WAL-directory syncs for used or prepared files.
-    /// Creation, sealing and recovery namespace I/O are excluded.
+    /// Successful explicit WAL-directory syncs for used files. Creation,
+    /// sealing and recovery namespace I/O are excluded.
     pub namespace_syncs: u64,
-    /// Completed immutable used/prepared-file inventory witness file+namespace pairs.
-    /// Separate from native WAL barriers; first-file ACKs pay this extra cost.
-    pub inventory_witnesses: u64,
     /// WAL file data syncs (fdatasync) of completed persistence barriers; a
     /// failed barrier does not add to it. Cold-read scoped proofs, creation and
     /// recovery are excluded.
@@ -630,8 +639,6 @@ pub struct PartitionLog {
     // frame followed later: a hole below the recovered tail. Owner continuity input.
     recovery_hole: bool,
     #[cfg(test)]
-    fail_inventory_witness: AtomicU8,
-    #[cfg(test)]
     fail_wal_root: AtomicU8,
     #[cfg(test)]
     fail_wal_retire: AtomicBool,
@@ -664,6 +671,9 @@ pub struct PartitionLog {
     failed_appended_persist: AtomicBool,
     #[cfg(test)]
     fail_namespace_persist: AtomicBool,
+    // Every grant prepares its file, so a test can hold a lease there.
+    #[cfg(test)]
+    unready_grants: AtomicBool,
     // Test handshake owner: the selected live operation; capacity one in each
     // direction, blocking send/recv, dropping either peer unblocks shutdown.
     #[cfg(test)]
@@ -793,6 +803,7 @@ impl PartitionLog {
                 last_sequence: None,
                 file_last_sequences: Default::default(),
                 namespace_synced_file: None,
+                prepared_file: None,
                 poison: None,
                 sealed: false,
                 stats: PartitionStats::default(),
@@ -815,8 +826,6 @@ impl PartitionLog {
             live_read_pins: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             live_stream: false,
             recovery_hole: false,
-            #[cfg(test)]
-            fail_inventory_witness: AtomicU8::new(0),
             #[cfg(test)]
             fail_wal_root: AtomicU8::new(0),
             #[cfg(test)]
@@ -844,6 +853,8 @@ impl PartitionLog {
             failed_appended_persist: AtomicBool::new(false),
             #[cfg(test)]
             fail_namespace_persist: AtomicBool::new(false),
+            #[cfg(test)]
+            unready_grants: AtomicBool::new(false),
             #[cfg(test)]
             live_pause: Mutex::new(None),
             #[cfg(test)]
@@ -1187,11 +1198,12 @@ impl PartitionLog {
         self.prepare_next_live_file_inner()
     }
 
-    /// Prepare the file after the durable namespace highwater, or the file the
-    /// allocator is in when no namespace is published yet (the first file of a
-    /// fenced epoch). At most one file beyond the allocator-position file (two
-    /// beyond the last grant with two-fragment files). Allocation/file sync run
-    /// unlocked; publication uses persistence -> state.
+    /// Preallocate the file after the highest prepared one, or the file the
+    /// allocator is in when none is (the first file of a fenced epoch). At most
+    /// one file beyond the allocator-position file (two beyond the last grant
+    /// with two-fragment files). Allocation runs unlocked. Nothing is synced: as
+    /// in native, a new file and its name become durable with the first barrier
+    /// that covers its bytes.
     fn prepare_next_live_file_inner(&self) -> Result<Option<u64>, StorageError> {
         use crate::wal::position::WalFileId;
         let config = self.config();
@@ -1209,13 +1221,13 @@ impl PartitionLog {
             }
             let position = state.writer.as_ref()?.position();
             let file = position / config.wal_file_bytes;
-            let Some(synced) = state.namespace_synced_file else {
+            let Some(prepared) = state.prepared_file else {
                 return Some((file, None));
             };
-            let target = synced.as_u64() + 1;
-            let near_end = file == synced.as_u64()
+            let target = prepared.as_u64() + 1;
+            let near_end = file == prepared.as_u64()
                 && target * config.wal_file_bytes - position <= 2 * config.fragment_bytes;
-            (near_end || file == target).then_some((target, Some(synced)))
+            (near_end || file == target).then_some((target, Some(prepared)))
         };
         // State alone; never wait for the mapper while holding either owner lock.
         let (target, previous, preparer) = {
@@ -1247,58 +1259,14 @@ impl PartitionLog {
                 .live_file_prepare_failures += 1;
             return Ok(None);
         }
-        let prepare_file_sync_span = super::owner_events::OwnerEventSpan::new(
-            super::owner_events::OwnerEventKind::PrepareFileSyncStart,
-            super::owner_events::OwnerEventKind::PrepareFileSyncEnd,
-            config.partition,
-            target,
-            0,
-        );
-        if let Err(error) = self
-            .wal
-            .persist_frame_file(WalPosition::new(target * config.wal_file_bytes, 1))
-        {
-            self.state.lock().poison = Some(WriterPoison::Fatal);
-            return Err(StorageError::Unknown(WalError::Io(error)));
-        }
-        prepare_file_sync_span.end_at(target);
         #[cfg(test)]
         self.pause_live_at(LivePausePoint::PrepareBeforePublish);
-        let _persistence = self.persistence.lock();
-        {
-            let state = self.state.lock();
-            // A prelease can move position into target while its name remains
-            // unpublished. Only a newer durable namespace publication obsoletes us.
-            if !live(&state) || state.namespace_synced_file != previous {
-                return Ok(None);
-            }
-        }
-        let mut timing = WriteTiming::new(None, false);
-        let mut witnesses = 0;
-        let prepare_witness_span = super::owner_events::OwnerEventSpan::new(
-            super::owner_events::OwnerEventKind::PrepareWitnessStart,
-            super::owner_events::OwnerEventKind::PrepareWitnessEnd,
-            config.partition,
-            target,
-            0,
-        );
-        if let Err(error) = self.persist_namespace_witnesses(
-            target,
-            previous.map(WalFileId::as_u64),
-            &mut timing,
-            &mut witnesses,
-        ) {
-            self.state.lock().poison = Some(WriterPoison::Fatal);
-            return Err(StorageError::Unknown(WalError::Io(error)));
-        }
-        prepare_witness_span.end_at(target);
         let mut state = self.state.lock();
-        if !live(&state) || state.namespace_synced_file != previous {
+        // A grant that moved into the target file prepared it itself.
+        if !live(&state) || state.prepared_file != previous {
             return Ok(None);
         }
-        state.namespace_synced_file = Some(WalFileId::from_u64(target));
-        state.stats.namespace_syncs += 1;
-        state.stats.inventory_witnesses += witnesses;
+        state.prepared_file = Some(WalFileId::from_u64(target));
         state.live_file_preparation.live_files_prepared += 1;
         super::owner_events::record(
             super::owner_events::OwnerEventKind::PreparePublished,
@@ -1333,28 +1301,7 @@ impl PartitionLog {
             && let Some(after) = after
             && let Some((extent, profile)) = self.repeated_prelease_locked(&state, authority, after)
         {
-            if state
-                .namespace_synced_file
-                .is_some_and(|file| file.as_u64() >= extent.segment.file_index)
-            {
-                return Ok((extent, profile, false));
-            }
-            // The first grant installed the successor before its namespace
-            // witness was durable. It still holds persistence through that sync;
-            // wait for it, then recheck the reservation under the state lock.
-            drop(state);
-            #[cfg(test)]
-            self.pause_live_at(LivePausePoint::LeaseWaitingForPersistence);
-            let persistence = self.persistence.lock();
-            state = self.state.lock();
-            if let Some((extent, profile)) = self.repeated_prelease_locked(&state, authority, after)
-                && state
-                    .namespace_synced_file
-                    .is_some_and(|file| file.as_u64() >= extent.segment.file_index)
-            {
-                return Ok((extent, profile, false));
-            }
-            drop(persistence);
+            return Ok((extent, profile, false));
         }
         #[cfg(test)]
         let initial_state_wait_ns = duration_ns(state_started.elapsed());
@@ -1439,8 +1386,6 @@ impl PartitionLog {
             }
             range = self.validate_live_extent_grant(&state, authority, after)?.0;
         }
-        let start = range.start;
-        let previous_namespace = state.namespace_synced_file.map(|file| file.as_u64());
         let lease_grant_span = super::owner_events::OwnerEventSpan::new(
             super::owner_events::OwnerEventKind::LeaseGrantStart,
             super::owner_events::OwnerEventKind::LeaseGrantEnd,
@@ -1448,70 +1393,8 @@ impl PartitionLog {
             range.start,
             0,
         );
-        let (extent, mut profile) =
+        let (extent, profile) =
             self.reserve_live_extent_grant(&mut state, range, after.is_some())?;
-        let last_file = extent.segment.file_index;
-        drop(state);
-        let mut timing = WriteTiming::new(None, false);
-        let mut witnesses = 0;
-        let namespace_sync = previous_namespace.is_none_or(|file| last_file > file);
-        let namespace_started = Instant::now();
-        let result = (|| {
-            if namespace_sync {
-                let lease_namespace_sync_span = super::owner_events::OwnerEventSpan::new(
-                    super::owner_events::OwnerEventKind::LeaseNamespaceSyncStart,
-                    super::owner_events::OwnerEventKind::LeaseNamespaceSyncEnd,
-                    self.config().partition,
-                    last_file,
-                    0,
-                );
-                #[cfg(test)]
-                if let Some(pause) = self.before_persist.take_uncovering() {
-                    pause.park();
-                }
-                // No bytes have been granted yet. Persist preallocation and the
-                // final inode size before making its directory witness durable.
-                self.wal.persist_frame_file(WalPosition::new(start, 1))?;
-                self.persist_namespace_witnesses(
-                    last_file,
-                    previous_namespace,
-                    &mut timing,
-                    &mut witnesses,
-                )?;
-                lease_namespace_sync_span.end_at(last_file);
-            }
-            Ok::<(), io::Error>(())
-        })();
-        profile.namespace_sync_ns = if namespace_sync {
-            duration_ns(namespace_started.elapsed())
-        } else {
-            0
-        };
-        let mut state = self.state.lock();
-        state.stats.inventory_witnesses += witnesses;
-        result.map_err(|error| {
-            state.poison = Some(WriterPoison::Fatal);
-            StorageError::Unknown(WalError::Io(error))
-        })?;
-        if state.is_sealing() || state.sealed {
-            return Err(StorageError::Invalid("live stream is sealing"));
-        }
-        if state.poison.is_some() {
-            return Err(StorageError::Poisoned);
-        }
-        if namespace_sync {
-            state.namespace_synced_file =
-                Some(crate::wal::position::WalFileId::from_u64(last_file));
-            state.stats.namespace_syncs += 1;
-        }
-        // A repeated prelease answers with this grant's own timings, so the
-        // reservation keeps them finalized rather than its initial copy.
-        if let Some(next) = state.next_live_extent.as_mut()
-            && next.extent.token == extent.token
-        {
-            next.lease = profile;
-        }
-        state.poison = None;
         lease_grant_span.end_at(extent.start);
         Ok((extent, profile, true))
     }
@@ -1611,10 +1494,11 @@ impl PartitionLog {
             .as_ref()
             .ok_or(StorageError::Sealed)?
             .external_file_preparer();
-        // Allocation and namespace gate the grant; the mapper never fills
-        // native fragments.
-        let ready =
-            state.namespace_synced_file.is_some_and(|last| last >= file) && preparer.is_ready(file);
+        // Preallocation gates the grant; the mapper never fills native
+        // fragments.
+        let ready = preparer.is_ready(file);
+        #[cfg(test)]
+        let ready = ready && !self.unready_grants.load(Ordering::Relaxed);
         Ok((start..end, ready))
     }
 
@@ -1700,11 +1584,11 @@ impl PartitionLog {
             round: Arc::new(Mutex::new(AdoptionRound::default())),
             lease: super::tcp::LeaseProfile {
                 reserve_ns,
-                namespace_sync_ns: 0,
                 publish_ns: 0,
             },
         };
         let profile = open.lease;
+        state.prepared_file = state.prepared_file.max(Some(file));
         if prelease {
             state.next_live_extent = Some(open);
         } else {
@@ -1943,7 +1827,7 @@ impl PartitionLog {
                     drop(state);
                     adoption_round_span.end_at(cursor_now);
                     drop(prepared);
-                    round.buffer = frames.into_vec();
+                    round.buffer = retained(frames.into_vec());
                     continue 'rounds;
                 }
                 let mut open = state
@@ -1985,7 +1869,7 @@ impl PartitionLog {
                 }
                 // Publication consumed every prepared frame, so no decoded slice
                 // pins the read buffer and taking it back copies nothing.
-                round.buffer = frames.into_vec();
+                round.buffer = retained(frames.into_vec());
                 let adopted_end = open.adoption.adopted_end;
                 state.open_live_extent = Some(open);
                 if let Some(error) = failure {
@@ -2087,10 +1971,10 @@ impl PartitionLog {
     }
 
     /// The longest frame adoption accepts: the group limit and the frame
-    /// header, capped at `ADOPTION_MAX_FRAME_BYTES`.
+    /// header, capped at `MAX_FRAME_BYTES`.
     fn max_live_frame(&self) -> u64 {
         ((self.config().group_limits.max_encoded_bytes + FRAME_HEADER_LEN) as u64)
-            .min(ADOPTION_MAX_FRAME_BYTES as u64)
+            .min(MAX_FRAME_BYTES as u64)
     }
 
     /// The exact length the header at `start` declares, if the shape rule
@@ -2232,7 +2116,7 @@ impl PartitionLog {
         // bytes it uses, so no zero fill.
         if buffer.len() < to {
             if buffer.capacity() < to {
-                let capacity = to.max(buffer.capacity() * 2).min(ADOPTION_MAX_FRAME_BYTES);
+                let capacity = to.max(buffer.capacity() * 2).min(MAX_FRAME_BYTES);
                 buffer.reserve_exact(capacity - buffer.len());
             }
             buffer.resize(to, 0);
@@ -2291,7 +2175,7 @@ impl PartitionLog {
         if buffer.capacity() < len as usize {
             let capacity = (len as usize)
                 .max(buffer.capacity() * 2)
-                .min(ADOPTION_MAX_FRAME_BYTES);
+                .min(MAX_FRAME_BYTES);
             buffer.reserve_exact(capacity - buffer.len());
         }
         // The whole frame is read here, including the block the boundary probe
@@ -2370,7 +2254,7 @@ impl PartitionLog {
         let step = self.publish_adoption_frame(state, open, start, len, validated)?;
         // Publication dropped the group and every slice of `frame`, so the read
         // allocation returns to the extent instead of being reallocated.
-        open.buffer = frame.into_vec();
+        open.buffer = retained(frame.into_vec());
         Ok(step)
     }
 
@@ -2497,7 +2381,7 @@ impl PartitionLog {
             return Err(StorageError::Poisoned);
         }
         open.closing = false;
-        open.buffer = buffer;
+        open.buffer = retained(buffer);
         if let Err(error) = result {
             if state.poison.is_none() {
                 state.poison = Some(if matches!(error, StorageError::IncompleteLiveFrame) {
@@ -2886,9 +2770,6 @@ impl PartitionLog {
             group.batches().len(),
             descriptor_count,
         )?;
-        if group.len() > 64 * 1024 * 1024 {
-            return Err(StorageError::Capacity);
-        }
         timing.stage(Some(WriteStage::AppendDescriptorPreparation));
         let stream = log_stream(config);
         // Refuse a frame that would reach the 45-bit stream offset bound before
@@ -3253,56 +3134,6 @@ impl PartitionLog {
         result
     }
 
-    /// Persist the final names and inventory witnesses after their inodes have
-    /// been synced. Preparation, leases and covering barriers share this sequence.
-    fn persist_namespace_witnesses(
-        &self,
-        last_file: u64,
-        previous_namespace: Option<u64>,
-        timing: &mut WriteTiming<'_>,
-        witness_persisted: &mut u64,
-    ) -> io::Result<()> {
-        if previous_namespace.is_some_and(|file| file >= last_file) {
-            return Ok(());
-        }
-        timing.record(|profile| {
-            profile.namespace_persist_calls = profile.namespace_persist_calls.saturating_add(1);
-        });
-        timing.stage(Some(WriteStage::PersistNamespace));
-        #[cfg(test)]
-        if self.fail_namespace_persist.swap(false, Ordering::AcqRel) {
-            return Err(io::Error::other(
-                "injected namespace persistence failure after file sync",
-            ));
-        }
-        #[cfg(test)]
-        crate::failpoints::write_model::boundary("namespace_sync_before");
-        self.wal.persist_namespace()?;
-        #[cfg(test)]
-        crate::failpoints::write_model::boundary("namespace_sync_after");
-        timing.record(|profile| {
-            profile.namespace_persist_successes =
-                profile.namespace_persist_successes.saturating_add(1);
-        });
-        let witness_start = previous_namespace.map_or(0, |file| file + 1);
-        for file in witness_start..=last_file {
-            #[cfg(test)]
-            let fail_witness = self.fail_inventory_witness.swap(0, Ordering::AcqRel);
-            #[cfg(test)]
-            if fail_witness == 1 {
-                return Err(io::Error::other("injected crash before inventory witness"));
-            }
-            if file_inventory::persist(&self.path, self.config(), file, timing)? {
-                *witness_persisted += 1;
-            }
-            #[cfg(test)]
-            if fail_witness == 2 {
-                return Err(io::Error::other("injected crash after inventory witness"));
-            }
-        }
-        Ok(())
-    }
-
     fn persist_scope_inner(
         &self,
         scope: PersistScope<'_>,
@@ -3399,9 +3230,7 @@ impl PartitionLog {
             .layout()
             .locate_file(end.saturating_sub(1))
             .as_u64();
-        let previous_namespace = namespace_synced_file.map(|file| file.as_u64());
-        let namespace_sync = previous_namespace.is_none_or(|file| last_file > file);
-        let mut witness_persisted = 0u64;
+        let namespace_sync = namespace_synced_file.is_none_or(|file| last_file > file.as_u64());
         let mut wal_file_syncs = 0u64;
         let result = (|| -> io::Result<()> {
             for file_id in first_file..=last_file {
@@ -3420,15 +3249,7 @@ impl PartitionLog {
                 // seal is installed after `sync_sealed_file`, with
                 // `synced_end >= seal.end`. Skipping its sync is correct, and
                 // its path is gone, so a sync would fail and poison the log.
-                // (c) `persist_namespace_witnesses` after this loop still
-                // writes witness metadata for EVERY file from
-                // `previous_namespace + 1` to `last_file` (from 0 when there is
-                // none), retired files included. That is harmless: it is
-                // metadata only and never opens the WAL file, and recovery
-                // explains a retired file by `retired.skip_end`. The cost is
-                // one create, fsync and directory sync per retired file at the
-                // first persist.
-                // (d) Lock order: `persistence`, then `state`. Retirement holds
+                // (c) Lock order: `persistence`, then `state`. Retirement holds
                 // `persistence` across root, unlink and directory sync, so the
                 // retired set captured here cannot change during the loop.
                 if wal_root
@@ -3452,19 +3273,34 @@ impl PartitionLog {
                         profile.file_persist_successes.saturating_add(1);
                 });
             }
-            self.persist_namespace_witnesses(
-                last_file,
-                previous_namespace,
-                &mut timing,
-                &mut witness_persisted,
-            )?;
+            if namespace_sync {
+                timing.record(|profile| {
+                    profile.namespace_persist_calls =
+                        profile.namespace_persist_calls.saturating_add(1);
+                });
+                timing.stage(Some(WriteStage::PersistNamespace));
+                #[cfg(test)]
+                if self.fail_namespace_persist.swap(false, Ordering::AcqRel) {
+                    return Err(io::Error::other(
+                        "injected namespace persistence failure after file sync",
+                    ));
+                }
+                #[cfg(test)]
+                crate::failpoints::write_model::boundary("namespace_sync_before");
+                self.wal.persist_namespace()?;
+                #[cfg(test)]
+                crate::failpoints::write_model::boundary("namespace_sync_after");
+                timing.record(|profile| {
+                    profile.namespace_persist_successes =
+                        profile.namespace_persist_successes.saturating_add(1);
+                });
+            }
             Ok(())
         })();
 
         timing.stage(Some(WriteStage::PersistStateLock));
         let mut state = self.state.lock();
         timing.stage(Some(WriteStage::PersistPublication));
-        state.stats.inventory_witnesses += witness_persisted;
         if result.is_ok() {
             state.stats.wal_file_syncs += wal_file_syncs;
         }
@@ -3816,16 +3652,15 @@ impl PartitionLog {
             .div_ceil(self.config().wal_file_bytes))
     }
 
-    /// Test hook: place the allocator at `position` and set the durable
-    /// namespace high-water to `namespace_synced`.
+    /// Test hook: place the allocator at `position` and set the highest
+    /// prepared file to `prepared`.
     #[cfg(test)]
-    pub(crate) fn set_live_position_for_test(&self, position: u64, namespace_synced: u64) {
+    pub(crate) fn set_live_position_for_test(&self, position: u64, prepared: u64) {
         let mut state = self.state.lock();
         if let Some(writer) = state.writer.as_ref() {
             writer.set_position_for_test(position);
         }
-        state.namespace_synced_file =
-            Some(crate::wal::position::WalFileId::from_u64(namespace_synced));
+        state.prepared_file = Some(crate::wal::position::WalFileId::from_u64(prepared));
     }
 
     /// Test hook: replace the unretired file cap.
@@ -4232,16 +4067,15 @@ impl PartitionLog {
         self.fail_wal_root.store(phase, Ordering::Release);
     }
     #[cfg(test)]
+    pub(crate) fn set_unready_grants(&self) {
+        // Relaxed: a test calls this before it sends the lease commands.
+        self.unready_grants.store(true, Ordering::Relaxed);
+    }
+    #[cfg(test)]
     pub(crate) fn fail_next_namespace_persist(&self) {
         // Force the next persistence through the required namespace-sync path.
         self.state.lock().namespace_synced_file = None;
         self.fail_namespace_persist.store(true, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fail_next_inventory_witness(&self, after: bool) {
-        self.fail_inventory_witness
-            .store(if after { 2 } else { 1 }, Ordering::Release);
     }
 
     /// Handle-local append count, including evicted replay-window receipts.
@@ -4509,9 +4343,6 @@ impl PartitionLog {
             return Err(StorageError::Unknown(WalError::Io(error)));
         }
         let result = (|| -> Result<SealedEnd, StorageError> {
-            let file_count =
-                highest_wal_end(&self.path, self.config())?.div_ceil(self.config().wal_file_bytes);
-            file_inventory::remove_covered(&self.path, file_count.max(1))?;
             let end = SealedEnd {
                 format: SEAL_FORMAT,
                 epoch: authority.epoch,
