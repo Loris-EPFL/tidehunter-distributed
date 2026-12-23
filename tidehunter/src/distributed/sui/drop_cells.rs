@@ -7,7 +7,7 @@
 //! and commits one batch under the shared write gate. It never enumerates
 //! keys, fetches records or takes the exclusive gate.
 
-use super::{Backend, Db, Result, error};
+use super::{Backend, Db, Result, error, remote_error};
 use crate::db::MAX_KEY_LEN;
 use crate::key_shape::{CellRangeError, KeyIndexing, KeySpace};
 use std::sync::atomic::Ordering;
@@ -83,7 +83,7 @@ impl Db {
                 .db
                 .drop_cells(ks, first_cell, last_cell)
                 .map(|_| ())
-                .map_err(error)
+                .map_err(remote_error)
         })
     }
 }
