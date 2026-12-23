@@ -630,7 +630,6 @@ fn receipt(partition: u32, address: &str) -> tcp_cluster::OwnerReceipt {
         boot_id: "b".to_owned(),
         started_unix_ns: 1,
         durability: tcp_cluster::ReceiptDurability {
-            max_unsynced_age_ms: None,
             max_pending_completions: 8,
         },
     }

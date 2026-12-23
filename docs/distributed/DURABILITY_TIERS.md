@@ -27,8 +27,7 @@ Each owner WAL has one frontier and one syncer thread (`value-wal-syncer`,
 - **Synced frontier:** everything below it is durable. Only the syncer moves it,
   after its sync returned.
 - The syncer syncs when a WAL fragment is finished, as single-node (paper
-  §3.1), when a sync is requested, and on stop. `max_unsynced_age_ms`
-  (default unset) adds an age trigger; it does not bound the loss.
+  §3.1), when a sync is requested, and on stop. There is no age or byte bound.
 - A sync error is sticky: the frontier fails, waiters get an error and the
   owner must reopen.
 - A new WAL file is preallocated without a sync: its data and name become

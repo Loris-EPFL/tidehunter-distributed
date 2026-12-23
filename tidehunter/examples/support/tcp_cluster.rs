@@ -295,7 +295,6 @@ fn host_config(
         // owner_wal_prewrite before validating the launch.
         wal_prewrite: false,
         durability: HostDurabilityDefaults {
-            max_unsynced_age_ms: durability.max_unsynced_age_ms,
             max_pending_completions: durability.max_pending_completions,
         },
     })
@@ -326,27 +325,16 @@ fn publish_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Durability fields of a receipt, all required: unlike the launch config, a receipt that omits
-/// the sync age (even when it is `null`) must never be read as the native default.
+/// one must never be read as the native default.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReceiptDurability {
-    #[serde(deserialize_with = "present_option")]
-    pub max_unsynced_age_ms: Option<u64>,
     pub max_pending_completions: usize,
-}
-
-/// `Option` fields default to `None` when absent; going through `deserialize_with` makes the
-/// field required (it may still be an explicit `null`).
-fn present_option<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<u64>, D::Error> {
-    <Option<u64> as Deserialize>::deserialize(deserializer)
 }
 
 impl ReceiptDurability {
     fn of(config: DurabilityConfig) -> Self {
         Self {
-            max_unsynced_age_ms: config.max_unsynced_age_ms,
             max_pending_completions: config.max_pending_completions,
         }
     }

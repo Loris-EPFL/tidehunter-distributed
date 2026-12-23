@@ -67,7 +67,6 @@ where
 #[derive(serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct HostDurabilityDefaultsInput {
-    max_unsynced_age_ms: Option<u64>,
     max_pending_completions: usize,
     #[serde(deserialize_with = "reject_removed_host_durability_tier")]
     tier: (),
@@ -77,7 +76,6 @@ impl Default for HostDurabilityDefaultsInput {
     fn default() -> Self {
         let native = HostDurabilityDefaults::default();
         Self {
-            max_unsynced_age_ms: native.max_unsynced_age_ms,
             max_pending_completions: native.max_pending_completions,
             tier: (),
         }
@@ -88,7 +86,6 @@ impl Default for HostDurabilityDefaultsInput {
 /// contract applies to every database.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct HostDurabilityDefaults {
-    pub max_unsynced_age_ms: Option<u64>,
     pub max_pending_completions: usize,
 }
 
@@ -99,7 +96,6 @@ impl<'de> Deserialize<'de> for HostDurabilityDefaults {
     {
         let input = HostDurabilityDefaultsInput::deserialize(deserializer)?;
         Ok(Self {
-            max_unsynced_age_ms: input.max_unsynced_age_ms,
             max_pending_completions: input.max_pending_completions,
         })
     }
@@ -109,7 +105,6 @@ impl Default for HostDurabilityDefaults {
     fn default() -> Self {
         let native = DurabilityConfig::default();
         Self {
-            max_unsynced_age_ms: native.max_unsynced_age_ms,
             max_pending_completions: native.max_pending_completions,
         }
     }
@@ -362,7 +357,6 @@ impl HostCore {
         #[cfg(not(any(test, feature = "test-utils")))]
         let node = open()?;
         node.set_durability(DurabilityConfig {
-            max_unsynced_age_ms: self.config.durability.max_unsynced_age_ms,
             max_pending_completions: self.config.durability.max_pending_completions,
         })?;
         if let Some(config) = &self.r1_events {

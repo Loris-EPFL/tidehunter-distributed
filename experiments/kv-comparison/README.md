@@ -2275,8 +2275,8 @@ The controller writes a fresh `launch_nonce` into each owner launch file. The
 owner publishes a receipt to `<ready_file>.durability.json` (temporary file,
 fsync, rename, directory fsync) before the ready file. The receipt names the
 owner (partition, address), its process (pid, boot id, start time), the nonce
-and the two-field `durability` object (`max_unsynced_age_ms`,
-`max_pending_completions`). `tide_start` returns it; the controller requires
+and the `durability` object (`max_pending_completions`). `tide_start` returns
+it; the controller requires
 partition, nonce and the receipt shape to match, copies the owner receipts to
 `<case>/owner-durability/node-<i>.durability.json`, and passes them to the
 runner as `external_owner_durability_receipts`. After `nvme_owner_restart`

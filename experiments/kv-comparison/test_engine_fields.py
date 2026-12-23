@@ -30,7 +30,7 @@ SETTINGS_TABLES = (
 # The campaign refuses an owner receipt whose keys differ from these.
 RECEIPTS = (
     (cloud_campaign.OWNER_RECEIPT_FIELDS, "OwnerReceipt"),
-    (frozenset(("max_unsynced_age_ms", "max_pending_completions")), "ReceiptDurability"),
+    (frozenset(("max_pending_completions",)), "ReceiptDurability"),
 )
 
 # Stage timers: each name `x` reads the counters `x_ns` and `x_samples`.
