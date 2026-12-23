@@ -305,6 +305,9 @@ pub struct RemoteDatabaseConfig {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) fixed_window: bool,
+    /// Bytes of the writes that wait for their outcome; at most
+    /// [`Self::MAX_PENDING_BYTES`]. The coordinator holds about this much
+    /// memory for them.
     pub max_pending_bytes: usize,
     /// Queued and active append commands per owner; one transport slot is reserved for control.
     #[serde(default = "default_owner_append_occupancy")]
@@ -645,6 +648,12 @@ impl RemoteDatabaseConfig {
         Ok(self)
     }
 
+    /// Largest `max_pending_bytes`. It admits 14 writers that each hold one
+    /// batch of 100,000 records at 128 MiB encoded (a batch is charged twice
+    /// its encoding plus a few hundred bytes per record), and it stays below
+    /// the `u32` bound the admission ledger asserts for one charge.
+    pub const MAX_PENDING_BYTES: usize = 4000 << 20;
+
     /// Kernel ring state plus the idle block cache and return channel, both
     /// bounded by `READ_RING_RETAIN_BYTES`, per ring.
     const READ_RING_CHARGE_BYTES: usize =
@@ -910,7 +919,7 @@ impl RemoteDatabaseConfig {
             || self.max_pending_batches == 0
             || self.max_pending_batches > 4096
             || self.max_pending_bytes == 0
-            || self.max_pending_bytes > 256 * 1024 * 1024
+            || self.max_pending_bytes > Self::MAX_PENDING_BYTES
             || self.read_memory_allowance_bytes == 0
             // Cache bytes include all fixed arrays and charged live entries.
             || self
@@ -3961,6 +3970,9 @@ mod reduced_key_batch_tests;
 mod sealed_read_pin_tests;
 #[cfg(test)]
 mod shutdown_drain_tests;
+
+#[cfg(test)]
+mod pending_limit_tests;
 
 #[cfg(test)]
 mod archive_tests;
