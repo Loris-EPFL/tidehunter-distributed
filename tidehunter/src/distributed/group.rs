@@ -130,6 +130,7 @@ pub(crate) fn live_member_block_len(batch: &CompleteBatch) -> usize {
 }
 
 /// Validated batches of one frame, not yet encoded.
+#[derive(Clone)]
 pub(crate) struct LiveFrame {
     /// Shared with the slot that publishes them.
     batches: FrameBatches,
@@ -192,6 +193,19 @@ impl LiveFrame {
             return Err(GroupError::InvalidFormat);
         }
         frame::encode(stream, offset, &sources(&self.batches), frame)?;
+        Ok(())
+    }
+
+    /// Fill `out` with bytes `from..from + out.len()` of the frame at `offset`
+    /// of `stream`.
+    pub(crate) fn encode_range_into(
+        &self,
+        stream: &Stream,
+        offset: u64,
+        from: usize,
+        out: &mut [u8],
+    ) -> Result<(), GroupError> {
+        frame::encode_range(stream, offset, &sources(&self.batches), from, out)?;
         Ok(())
     }
 
