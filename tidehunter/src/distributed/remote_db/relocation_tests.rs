@@ -300,7 +300,7 @@ impl Fixture {
 
 /// Forwards each connection to `owner`; while `refuse` is set, a new one is
 /// closed at once, as by a network that drops it.
-fn probe_proxy(owner: std::net::SocketAddr, refuse: Arc<AtomicBool>) -> std::net::SocketAddr {
+fn refusing_proxy(owner: std::net::SocketAddr, refuse: Arc<AtomicBool>) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     thread::spawn(move || {
@@ -328,12 +328,12 @@ fn probe_proxy(owner: std::net::SocketAddr, refuse: Arc<AtomicBool>) -> std::net
 /// One new owner connection that fails during a relocation pass must only
 /// defer the pass: every open session, so writes and reads, is unaffected.
 #[test]
-fn final_read_probe_a_dropped_maintenance_connection_defers_the_pass() {
+fn a_dropped_maintenance_connection_defers_the_pass() {
     let policy = Policy::new();
     let refuse = Arc::new(AtomicBool::new(false));
     let fixture = Fixture::with(1, shape(&policy, &["a"]), TcpLimits::default(), |config| {
         let owner = config.endpoints[0].address.parse().unwrap();
-        config.endpoints[0].address = probe_proxy(owner, Arc::clone(&refuse)).to_string();
+        config.endpoints[0].address = refusing_proxy(owner, Arc::clone(&refuse)).to_string();
     });
     let db = fixture.open();
     let a = db.ks("a");

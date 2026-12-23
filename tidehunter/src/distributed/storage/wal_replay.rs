@@ -21,6 +21,16 @@ fn frame_missing_or_invalid(error: &StorageError) -> bool {
     }
 }
 
+/// [`FRAME_BOUNDARY`] for a frame that is missing or invalid. A read that
+/// failed keeps its own error: the bytes can be right.
+fn boundary_error(error: StorageError) -> StorageError {
+    if frame_missing_or_invalid(&error) {
+        StorageError::Invalid(FRAME_BOUNDARY)
+    } else {
+        error
+    }
+}
+
 /// A frame the durable frontier or root requires is shorter than its header
 /// declares: name the changed WAL file instead of a bare short read.
 fn required_frame_error(error: StorageError, required: bool) -> StorageError {
@@ -802,7 +812,7 @@ impl PartitionLog {
                 let decoded = self
                     .replay_file(&mut file, boundary)
                     .and_then(|file| self.decode_group_from_file(file, boundary))
-                    .map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?;
+                    .map_err(boundary_error)?;
                 boundary = decoded
                     .frame_end
                     .checked_add(7)
@@ -831,10 +841,13 @@ impl PartitionLog {
                 (cursor / self.config().fragment_bytes + 1) * self.config().fragment_bytes;
             let current_file = self
                 .replay_file(&mut file, cursor)
-                .map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?;
-            let header = self
-                .frame_header(current_file, cursor)
-                .map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?;
+                .map_err(boundary_error)?;
+            let header = read_result(
+                RecoveryRead::ScanHeader,
+                cursor,
+                self.frame_header(current_file, cursor),
+            )
+            .map_err(boundary_error)?;
             // A packed live extent pads the unused remainder of its last page
             // with zeros and places the tail marker at the next page boundary
             // (design §15.4), so a page scan reaches a zero header inside a
@@ -856,7 +869,7 @@ impl PartitionLog {
             }
             if header == [0xff; 8] {
                 self.validate_skip_suffix(current_file, cursor, fragment_end)
-                    .map_err(|_| StorageError::Invalid(FRAME_BOUNDARY))?;
+                    .map_err(boundary_error)?;
                 // The witness and the durable bound must sit on a frame
                 // boundary: a cut inside the suffix is corruption, not a
                 // silent truncation. A coverage cut below it only ends the
@@ -869,11 +882,14 @@ impl PartitionLog {
             }
             let decoded = match self.decode_group_from_file(current_file, cursor) {
                 Ok(decoded) => decoded,
-                Err(_) if tolerate_from.is_some_and(|strict_end| cursor >= strict_end) => {
+                Err(error)
+                    if tolerate_from.is_some_and(|strict_end| cursor >= strict_end)
+                        && frame_missing_or_invalid(&error) =>
+                {
                     cursor = fragment_end.min(end);
                     continue;
                 }
-                Err(_) => return Err(StorageError::Invalid(FRAME_BOUNDARY)),
+                Err(error) => return Err(boundary_error(error)),
             };
             if decoded.frame_end > frame_bound {
                 return Err(StorageError::Invalid(FRAME_BOUNDARY));

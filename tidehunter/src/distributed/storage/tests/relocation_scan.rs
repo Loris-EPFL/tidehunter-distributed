@@ -1,4 +1,5 @@
 use super::*;
+use crate::distributed::storage::wal_replay::{RecoveryRead, inject_read_fault};
 
 /// Four adopted groups of three batches each.
 fn grouped_log(path: &Path, config: &PartitionConfig) -> (PartitionLog, Vec<AppendedBatch>) {
@@ -117,6 +118,32 @@ fn split_relocation_replies_decode_their_fragment_linearly() {
     assert_eq!(versions, (0..12).collect::<Vec<_>>());
     assert_eq!(replies, 12);
     assert_eq!(log.replay_decodes.load(Ordering::Relaxed) - before, replies);
+}
+
+/// A read that fails is not a damaged frame: the coordinator retries the first
+/// and stops on the second, so the scan must keep them apart.
+#[test]
+fn a_failed_read_and_a_damaged_frame_give_different_errors() {
+    let temp = tempdir::TempDir::new("relocation-page-errors").unwrap();
+    let config = live_config();
+    let path = temp.path().join("stream");
+    let (log, receipts) = grouped_log(&path, &config);
+    let end = end_of(&receipts[11]);
+    let page = || log.relocation_page(RelocationCursor::at(0), end, None, 256, usize::MAX);
+    inject_read_fault(RecoveryRead::ScanHeader, 0);
+    let failed = page().unwrap_err();
+    assert!(matches!(failed, StorageError::Io(_)), "{failed}");
+    assert_eq!(page().unwrap().batches.len(), 12);
+    let address = receipts[0].address();
+    let id = crate::wal::position::WalFileId::from_u64(address.offset / config.wal_file_bytes);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(config.layout().wal_file_name(&path, id))
+        .unwrap();
+    let inside = address.offset % config.wal_file_bytes + u64::from(address.len) - 1;
+    std::os::unix::fs::FileExt::write_all_at(&file, &[0x5a], inside).unwrap();
+    let damaged = page().unwrap_err();
+    assert!(matches!(damaged, StorageError::Invalid(_)), "{damaged}");
 }
 
 /// With a scan cut the owner names only the first batch at or above it,
