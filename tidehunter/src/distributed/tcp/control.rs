@@ -1479,17 +1479,17 @@ fn run(shared: &Shared) {
                     let prelog_started = Instant::now();
                     let log = shared.context.active_log(epoch)?;
                     #[cfg(test)]
-                    let prelog_inventory_ns = prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    let prelog_inventory_ns =
+                        prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     #[cfg(test)]
                     let prelog_started = Instant::now();
                     let frontier = shared.frontier_for(&log)?;
                     #[cfg(test)]
-                    let prelog_frontier_ns = prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    let adoption = matches!(&request, Request::AdoptLiveExtent { ..
-});
+                    let prelog_frontier_ns =
+                        prelog_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    let adoption = matches!(&request, Request::AdoptLiveExtent { .. });
                     let closes_extent =
-                        matches!(&request, Request::AdoptLiveExtent { close: true, ..
-});
+                        matches!(&request, Request::AdoptLiveExtent { close: true, .. });
                     // frontier_for freezes this authoritative policy before
                     // any extent can be returned to the coordinator.
                     let reply = shared.context.handle_live_extent(request)?;
@@ -1504,7 +1504,10 @@ fn run(shared: &Shared) {
                             let mut profiles = shared.grant_profiles.lock();
                             if profiles.0.len() < 64 {
                                 let file_index = leased.extent.segment.file_index;
-                                let new_file = profiles.0.last().is_none_or(|last| last.file_index != file_index);
+                                let new_file = profiles
+                                    .0
+                                    .last()
+                                    .is_none_or(|last| last.file_index != file_index);
                                 profiles.0.push(TestGrantProfile {
                                     envelope_id: id,
                                     file_index,

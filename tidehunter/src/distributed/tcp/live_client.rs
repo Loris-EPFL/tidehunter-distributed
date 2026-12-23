@@ -2387,8 +2387,7 @@ impl super::Client {
                 Ok(())
             })
         } else {
-            let Some(reply) =
-                self.take_adopt_live_extent(token, pending.through, pending.close)
+            let Some(reply) = self.take_adopt_live_extent(token, pending.through, pending.close)
             else {
                 return Ok(false);
             };

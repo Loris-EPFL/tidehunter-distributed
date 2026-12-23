@@ -2845,9 +2845,8 @@ fn close_in_progress_at_the_owner_is_awaited_then_resumed() {
             declaration
                 .recv_timeout(PROGRESS_CAP)
                 .expect("the resume reached its declaration");
-            let close = scope.spawn(move || {
-                closer.adopt_live_extent(1, closing.token, closing.cursor, true)
-            });
+            let close = scope
+                .spawn(move || closer.adopt_live_extent(1, closing.token, closing.cursor, true));
             entered
                 .recv_timeout(PROGRESS_CAP)
                 .expect("the owner is closing the extent");

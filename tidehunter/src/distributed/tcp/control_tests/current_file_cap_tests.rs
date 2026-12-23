@@ -3,7 +3,7 @@ use super::*;
 use crate::distributed::nvmeof::MAX_CURRENT_FILES_PER_OWNER;
 use crate::distributed::nvmeof::live_storage::LiveWalSegment;
 use std::io::Write;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 
 fn segment_for(root: &std::path::Path, config: &NodeConfig, file_index: u64) -> LiveWalSegment {
     let bytes = config.partition.wal_file_bytes;
@@ -199,4 +199,3 @@ fn concurrent_publication_cannot_pass_the_cap() {
         "no concurrent publisher exported a namespace"
     );
 }
-

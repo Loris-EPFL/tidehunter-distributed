@@ -382,7 +382,6 @@ fn live_adopted_bytes_are_frozen() {
             receipt_digest: 0x0405_0607,
             closed: true,
         },
-        next: None,
         profile: super::AdoptProfile {
             frames: 8,
             adopt_ns: 9,
@@ -398,7 +397,7 @@ fn live_adopted_bytes_are_frozen() {
     golden.extend_from_slice(&[2, 1, 0, 0, 0, 0, 0, 0]);
     golden.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0]);
     golden.extend_from_slice(&[7, 6, 5, 4]);
-    golden.extend_from_slice(&[1, 0]);
+    golden.push(1);
     for field in [8u64, 9, 10, 11] {
         golden.extend_from_slice(&field.to_le_bytes());
     }

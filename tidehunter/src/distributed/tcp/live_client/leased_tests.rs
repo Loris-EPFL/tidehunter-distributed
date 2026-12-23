@@ -634,9 +634,7 @@ fn leased_async_adoption_accepts_self_adopted_later_prefix() {
         )
         .unwrap();
     owner_read(&fixture, &reference);
-    let reply = client
-        .adopt_live_extent(epoch, token, 4096, false)
-        .unwrap();
+    let reply = client.adopt_live_extent(epoch, token, 4096, false).unwrap();
     write(&mut client, &fixture.batch(2));
     assert_eq!(reply.adoption.adopted_end, 8192);
     client
@@ -1452,9 +1450,7 @@ fn leased_lower_through_retry_uses_retired_proof() {
         .lease
         .extent
         .token;
-    let reply = client
-        .adopt_live_extent(1, token, 4096, false)
-        .unwrap();
+    let reply = client.adopt_live_extent(1, token, 4096, false).unwrap();
     assert_eq!(
         (reply.adoption.adopted_end, reply.adoption.receipt_count),
         (8192, 2)

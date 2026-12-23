@@ -594,9 +594,8 @@ impl Client {
         through: u64,
         close: bool,
     ) -> Option<Result<LiveAdopted, TcpError>> {
-        self.take_control().map(|response| {
-            self.validate_live_adoption(response?, token, through, close, false)
-        })
+        self.take_control()
+            .map(|response| self.validate_live_adoption(response?, token, through, close, false))
     }
 
     /// `allow_closed` admits a closed summary for a request that did not ask to
@@ -617,7 +616,8 @@ impl Client {
                     && reply.adoption.adopted_end >= through
                     && reply.adoption.adopted_end.is_multiple_of(8)
                     && (!close || reply.adoption.adopted_end == through)
-                    && (reply.adoption.closed == close || (allow_closed && reply.adoption.closed)) =>
+                    && (reply.adoption.closed == close
+                        || (allow_closed && reply.adoption.closed)) =>
             {
                 Ok(reply)
             }

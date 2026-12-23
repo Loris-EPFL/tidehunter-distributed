@@ -1033,9 +1033,7 @@ impl Client {
                 .live_leased
                 .pending_close
                 .as_ref()
-                .is_some_and(|pending| {
-                    pending.target == target && pending.token == token
-                })
+                .is_some_and(|pending| pending.target == target && pending.token == token)
             {
                 self.await_owner_close(target, epoch, token, deadline)?;
                 continue;
@@ -1870,9 +1868,7 @@ impl Client {
                 .live_leased
                 .pending_close
                 .as_ref()
-                .is_some_and(|pending| {
-                    pending.target == target && pending.token == token
-                });
+                .is_some_and(|pending| pending.target == target && pending.token == token);
             if recorded {
                 if self.reissue_pending_close_once(target, deadline)? {
                     return Ok(());

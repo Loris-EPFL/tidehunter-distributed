@@ -3922,24 +3922,6 @@ impl PartitionLog {
             .div_ceil(self.config().wal_file_bytes))
     }
 
-    /// Test hook: create files `1..=through` through the mapper.
-    #[cfg(test)]
-    pub(crate) fn prepare_files_for_test(&self, through: u64) {
-        let preparer = {
-            let state = self.state.lock();
-            state
-                .writer
-                .as_ref()
-                .expect("live writer")
-                .external_file_preparer()
-        };
-        for file in 1..=through {
-            preparer
-                .ensure(crate::wal::position::WalFileId::from_u64(file))
-                .unwrap_or_else(|error| panic!("prepare file {file}: {error}"));
-        }
-    }
-
     /// Test hook: place the allocator at `position` and set the durable
     /// namespace high-water to `namespace_synced`.
     #[cfg(test)]
