@@ -145,6 +145,86 @@ fn wal_replay_reopen_fails_when_owner_wal_is_short_below_its_durable_end() {
     );
 }
 
+/// Makes `to` the files of `from`: a file keeps the inode of its namesake in
+/// `to`, and what `from` lacks is removed.
+fn mirror(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(to).unwrap().map(Result::unwrap) {
+        if fs::symlink_metadata(from.join(entry.file_name())).is_err() {
+            if entry.file_type().unwrap().is_dir() {
+                fs::remove_dir_all(entry.path()).unwrap();
+            } else {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    }
+    for entry in fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            mirror(&source, &target);
+        } else if kind.is_symlink() {
+            let _ = fs::remove_file(&target);
+            std::os::unix::fs::symlink(fs::read_link(&source).unwrap(), &target).unwrap();
+        } else {
+            super::crash_image::copy_file(&source, &target);
+        }
+    }
+}
+
+#[test]
+fn wal_replay_reopen_fails_when_owner_log_ends_below_the_stored_front() {
+    // The sizes under which the stored front leaves offset zero, as in
+    // `wal_replay_checkpointed_dataset_owner_restart_reads_all_keys`.
+    let mut fixture = Fixture::new_with_config(
+        8192,
+        KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1)),
+        2,
+        |config| {
+            config.storage.fragment_bytes = 64 * 1024;
+            config.storage.wal_file_bytes = 1024 * 1024;
+        },
+    );
+    let db = fixture.open();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
+    db.flush_index().unwrap();
+    let older_end = db
+        .core
+        .with_publisher(|state| state.positions[&(0, 1)].durable_end)
+        .unwrap();
+    let root = fixture.owner_database_root(0).to_path_buf();
+    let older = tempdir::TempDir::new("older-owner-root").unwrap();
+    mirror(&root, older.path());
+    // Enough batches that the stored front moves past the older end: it
+    // advances by fragments, not by batches.
+    for id in 2..2500u32 {
+        on_owner(0, || db.write_batch(vec![checkpoint_put(id, 8)])).unwrap();
+    }
+    db.flush_index().unwrap();
+    let front = db
+        .core
+        .table
+        .stored_fronts()
+        .iter()
+        .find(|front| front.partition == 0 && front.generation == 1)
+        .map(|front| front.replay_from)
+        .unwrap();
+    assert!(front > older_end, "front {front}, older end {older_end}");
+    fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    // The owner comes back without the later batches, which the stored front
+    // covers.
+    mirror(older.path(), &root);
+    fixture.restart_owners().unwrap();
+    let error = fixture.try_open_with(fixture.config.clone()).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("sealed WAL ends below the required position"),
+        "{error}"
+    );
+}
+
 #[test]
 fn empty_unallocated_successor_wal_file_reopens() {
     let mut fixture = Fixture::new();
