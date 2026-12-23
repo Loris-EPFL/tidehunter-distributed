@@ -881,7 +881,16 @@ def pin_irdma_irqs(device, cpus, *, sysfs=Path('/sys'), proc=Path('/proc')):
 
 
 NVME_MULTIPATH = Path('/sys/module/nvme_core/parameters/multipath')
-SINGLE_PATH_BOOT_ARG = 'nvme_core.multipath=N'
+NVME_CONTROLLERS = Path('/sys/class/nvme')
+ENGINE_NQN_PREFIX = 'nqn.2026-01.local.tidehunter:'
+# What would connect a WAL subsystem beside the engine. A second controller of one
+# subsystem can replay writes without an error under native multipath.
+AUTOCONNECT_UNITS = ('nvmf-autoconnect.service', 'nvmefc-boot-connections.service',
+                     'stafd.service', 'stacd.service')
+AUTOCONNECT_RULE = '70-nvmf-autoconnect.rules'
+# In udev's order of precedence.
+UDEV_RULE_DIRS = (Path('/etc/udev/rules.d'), Path('/run/udev/rules.d'),
+                  Path('/usr/lib/udev/rules.d'), Path('/lib/udev/rules.d'))
 
 
 def nvme_multipath():
@@ -892,28 +901,58 @@ def nvme_multipath():
         return None
 
 
-def boot_single_path_nvme():
-    """Reboot this host with native NVMe multipath off; True while rebooting.
-
-    The parameter is read-only, so it takes a boot argument. With multipath on, a
-    second controller of one WAL subsystem could replay writes without an error.
-    """
+def block_autoconnect():
+    """Mask the automatic NVMe-oF connectors and prove it; what each one was."""
     import subprocess
-    if nvme_multipath() != 'Y':
-        return False
-    if SINGLE_PATH_BOOT_ARG in Path('/proc/cmdline').read_text().split():
-        raise RuntimeSafetyError('native NVMe multipath is on despite ' + SINGLE_PATH_BOOT_ARG)
-    subprocess.run(['grubby', '--update-kernel=ALL', '--args=' + SINGLE_PATH_BOOT_ARG],
-                   check=True, timeout=60)
-    subprocess.run(['systemctl', 'reboot'], check=True, timeout=30)
-    return True
+
+    def state(unit):
+        shown = subprocess.run(['systemctl', 'show', unit, '--property=LoadState,ActiveState'],
+                               capture_output=True, text=True, timeout=10, check=True)
+        return dict(line.split('=', 1) for line in shown.stdout.splitlines() if '=' in line)
+
+    def rule():
+        return next((path for path in (root / AUTOCONNECT_RULE for root in UDEV_RULE_DIRS)
+                     if path.is_symlink() or path.exists()), None)
+
+    def rule_runs():
+        path = rule()
+        return path is not None and os.path.realpath(path) != os.devnull
+
+    found = {}
+    for unit in AUTOCONNECT_UNITS:
+        if state(unit).get('LoadState') == 'not-found':
+            found[unit] = 'absent'
+            continue
+        subprocess.run(['systemctl', 'mask', '--now', unit], check=True, timeout=60)
+        after = state(unit)
+        if after.get('LoadState') != 'masked' or after.get('ActiveState') == 'active':
+            raise RuntimeSafetyError(f'automatic NVMe-oF connector {unit} still runs: {after}')
+        found[unit] = 'masked'
+    found[AUTOCONNECT_RULE] = 'absent' if rule() is None else 'masked'
+    if rule_runs():
+        override = UDEV_RULE_DIRS[0] / AUTOCONNECT_RULE
+        override.parent.mkdir(parents=True, exist_ok=True)
+        override.unlink(missing_ok=True)
+        override.symlink_to(os.devnull)
+        subprocess.run(['udevadm', 'control', '--reload'], check=True, timeout=30)
+        if rule_runs():
+            raise RuntimeSafetyError('udev rule ' + str(rule()) + ' still connects controllers')
+    return found
 
 
-def require_single_path(multipath):
-    """Refuse a distributed NVMe coordinator that runs native multipath."""
-    if multipath == 'Y':
-        raise RuntimeSafetyError('the coordinator runs native NVMe multipath; boot it with '
-                                 + SINGLE_PATH_BOOT_ARG)
+def require_no_engine_controller():
+    """Refuse a controller of an engine subsystem before any engine runs here."""
+    found = []
+    for controller in sorted(NVME_CONTROLLERS.glob('nvme*')):
+        try:
+            nqn = (controller / 'subsysnqn').read_text().strip()
+        except FileNotFoundError:
+            continue
+        if nqn.startswith(ENGINE_NQN_PREFIX):
+            found.append(controller.name + ' ' + nqn)
+    if found:
+        raise RuntimeSafetyError('controllers of engine subsystems exist before the run: '
+                                 + ', '.join(found))
 
 
 def pin_admitted_irqs(links, interface):
@@ -946,8 +985,6 @@ def admit_fabrics(config, index, clients, root):
                 'nvme_tcp_requested': nvme_tcp_requested,
                 'nvme_core_multipath': nvme_multipath(),
                 'valkey_rdma_requested': valkey_requested, 'rdma_requested': requested}
-    if index == -1 and (nvme_requested or nvme_tcp_requested):
-        require_single_path(evidence['nvme_core_multipath'])
     if nvme_requested or nvme_tcp_requested:
         if not shutil.which('nvme'):
             raise RuntimeSafetyError('NVMe-oF requires nvme-cli')
@@ -968,6 +1005,10 @@ def admit_fabrics(config, index, clients, root):
             raise RuntimeSafetyError('NVMe target requires configfs at /sys/kernel/config')
         if not Path('/sys/kernel/config/nvmet').is_dir() or not Path('/dev/nvme-fabrics').is_char_device():
             raise RuntimeSafetyError('NVMe-oF target configfs or initiator device is unavailable')
+        if index == -1:
+            # The coordinator, before any engine runs on it.
+            evidence['autoconnect'] = block_autoconnect()
+            require_no_engine_controller()
     if requested:
         if valkey_requested or nvme_requested:
             subprocess.run(['modprobe', 'rdma_cm'], check=True, timeout=30)

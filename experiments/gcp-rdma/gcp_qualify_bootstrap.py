@@ -82,10 +82,6 @@ def admit_fleet_startup(deadline_utc, lifetime_seconds, now=None):
     return remaining
 
 
-# The exit status of `--single-path-boot` when it started a reboot.
-REBOOTING_EXIT = 75
-
-
 def _script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256, mode, *,
             lifetime_seconds=None, **fields):
     gcp_runtime._sha(manifest_sha256)
@@ -113,17 +109,6 @@ def _script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256, mode, 
         arguments['lifetime_seconds'] = bound
     body = (prefix + "\nargs = " + repr(json.dumps(arguments, sort_keys=True)) + "\n"
             "module = target / 'source/experiments/gcp-rdma/gcp_qualify_bootstrap.py'\n"
-            + ("""
-# The coordinator needs a boot argument before anything is mounted or started;
-# the startup script runs again after the reboot and reuses the package.
-if metadata('instance/name') == json.loads(args)['members'][0]['name']:
-    # -B: bytecode in the installed source would fail the inventory check above.
-    single = subprocess.run(['/usr/bin/python3.11', '-B', str(module), '--single-path-boot'],
-                            timeout=120)
-    if single.returncode == """ + str(REBOOTING_EXIT) + """:
-        os._exit(0)
-    single.check_returncode()
-""" if mode == 'fleet' else '') +
             "subprocess.run(['mount', '--bind', str(target), str(target)], check=True, timeout=30)\n"
             "subprocess.run(['mount', '-o', 'remount,bind,ro', str(target)], check=True, timeout=30)\n"
             "remaining = int(deadline - time.time())\n"
@@ -718,11 +703,8 @@ def main():
     parser.add_argument('--package', type=Path)
     parser.add_argument('--bake-proof', type=Path)
     parser.add_argument('--run-id')
-    parser.add_argument('--single-path-boot', action='store_true')
     args = parser.parse_args()
-    if args.single_path_boot:
-        sys.exit(REBOOTING_EXIT if gcp_runtime.boot_single_path_nvme() else 0)
-    elif args.bake_proof is not None:
+    if args.bake_proof is not None:
         gcp_runtime._run(args.run_id)
         print(json.dumps(bake_proof(args.bake_proof.resolve(strict=True), args.run_id), sort_keys=True))
     elif args.guest and args.package:
