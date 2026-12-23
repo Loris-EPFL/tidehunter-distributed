@@ -386,11 +386,6 @@ fn an_unloaded_cell_serves_its_resident_value() {
     db.write_batch(vec![put(&key(1), 1)]).expect("write");
     db.drain().expect("drain");
     db.core.wait_settled().expect("settled");
-    // The durable-cut record of this fixture lags the published prefix; the
-    // native flush frontier is `min(durable, applied)`, so advance the durable
-    // front to the write to let one pass cover it (as the record itself would).
-    db.core.table.cuts().set_durable(db.core.table.current());
-
     db.flush_index()
         .expect("flush the dirty cell into an index blob");
     let cell = fixture.shape.ks(ks).cell_id(&key(1));
@@ -463,9 +458,6 @@ fn a_batch_of_unloaded_cells_answers_from_the_cache() {
     let core = db.remote_for_test().write_core();
     core.wait_settled().expect("settled");
     let table = db.remote_for_test().hybrid_table();
-    // The fixture's durable-cut record lags the published prefix, and the
-    // native flush frontier is `min(durable, applied)`.
-    table.cuts().set_durable(table.current());
     core.flush_index()
         .expect("flush the dirty cell into an index blob");
     for cell in [1u32, 2] {

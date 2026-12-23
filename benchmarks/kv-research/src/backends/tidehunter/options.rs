@@ -37,10 +37,6 @@ pub(super) struct Options {
     /// Owner acknowledgement tier. Applied inside each owner process and confirmed back by it.
     #[serde(default)]
     pub(super) durability_tier: DurabilityTier,
-    /// Local ordinary-file fixture only: coordinator durable-cut tuning.
-    /// External configurations must carry their own `durable_cut`.
-    #[serde(default)]
-    pub(super) durable_cut: Option<tidehunter::distributed::durability::DurableCutConfig>,
     /// Local ordinary-file fixture only: owner WAL geometry (default: native).
     #[serde(default)]
     pub(super) local_geometry: Option<LocalGeometry>,
@@ -175,10 +171,6 @@ pub(super) fn parse_options(value: &serde_json::Value) -> BackendResult<Options>
             && options.transport == Transport::TcpTrusted
             && options.external_owner_durability_receipts.is_empty()
         {
-            if let Some(cut) = &options.durable_cut {
-                cut.validate()
-                    .map_err(|error| format!("{name} durable_cut: {error}"))?;
-            }
             if let Some(geometry) = options.local_geometry {
                 geometry
                     .validate()
@@ -191,12 +183,6 @@ pub(super) fn parse_options(value: &serde_json::Value) -> BackendResult<Options>
         )
         .into());
     };
-    if options.durable_cut.is_some() {
-        return Err(format!(
-            "{name} durable_cut is a local-fixture option; set durable_cut inside external_remote_config"
-        )
-        .into());
-    }
     if options.local_geometry.is_some() {
         return Err(format!("{name} local_geometry is a local-fixture option").into());
     }

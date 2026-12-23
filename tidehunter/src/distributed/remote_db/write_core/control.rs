@@ -7,25 +7,10 @@ use super::core::WriteCore;
 use super::publisher_actor::{CaptureView, ColdWaiterGuard, ControlMsg};
 use crate::distributed::hybrid::StoredSnapshot;
 use crate::distributed::hybrid::region::OlderStream;
-use crate::distributed::tcp::DURABLE_PROGRESS_MAX_WAIT;
 use crate::distributed::types::BatchVersion;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
-
-/// Stores of one relocation stripe that may each capture a new range drop
-/// before the pass defers; see [`WriteCore::relocation_store`].
-const RELOCATION_STORE_ATTEMPTS: u32 = 4;
-
-/// A `wait_through` timeout is retryable: it defers a cadence snapshot and is
-/// returned to an explicit `flush_index` caller without fail-stop. Terminal
-/// owner failures set `cut_failed` and are not matched here.
-fn wait_through_timeout(error: &LocalDbError) -> bool {
-    error.kind() == std::io::ErrorKind::TimedOut
-        || error
-            .message()
-            .contains("durable cut did not cover sequence")
-}
+use std::time::Instant;
 
 impl WriteCore {
     pub(in crate::distributed::remote_db) fn drain(&self) -> Result<(), LocalDbError> {
@@ -43,121 +28,127 @@ impl WriteCore {
     }
 
     /// Native `flush`: waits for the published prefix, then runs one native
-    /// snapshot pass. The pass stores at `min(durable, applied, held latch)`, so a
-    /// native-tier flush does not claim more than the owners made durable (A25).
-    /// A failed pass is fail-stop, as native's snapshot thread is.
+    /// snapshot pass, which stores only what the owners synced. A wait that
+    /// ends first is returned to the caller; any other failed pass is
+    /// fail-stop, as native's snapshot thread is.
     pub(in crate::distributed::remote_db) fn flush_index(
         self: &Arc<Self>,
     ) -> Result<StoredSnapshot, LocalDbError> {
         let next = self.sequencer.next();
         self.wait_published_before(next)?;
-        let result = self.snapshot_table_with_timeout(true);
-        if let Err(error) = &result
-            && !wait_through_timeout(error)
-        {
-            self.fail(LocalDbError::new(error.message()));
+        let never = AtomicBool::new(false);
+        let mut deferral = None;
+        let result = self.snapshot_with_gate(&never, &mut deferral);
+        match (result, deferral) {
+            (_, Some(deferral)) => Err(deferral),
+            (Err(error), None) => {
+                self.fail(LocalDbError::new(error.message()));
+                Err(error)
+            }
+            (result, None) => result,
         }
-        result
     }
 
     /// One cadence snapshot pass over the index, with the retained older
-    /// generations named so the stored region keeps a row for each.
+    /// generations named so the stored region keeps a row for each. A wait for
+    /// the owners that ends first leaves the previous region and files in place,
+    /// and the next cadence check retries; a failed owner or store is an error.
     pub(in crate::distributed::remote_db) fn snapshot_table(
         &self,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_table_with_timeout(false)
+        self.snapshot_with_gate(&AtomicBool::new(false), &mut None)
     }
 
-    /// One bounded sync attempt and one retry per snapshot pass. A slow owner
-    /// leaves the previous region and files in place as a deferred pass (the
-    /// next cadence check retries); a terminal owner or store failure is
-    /// returned as an error. An explicit `flush_index` asks for the timeout as
-    /// its caller's error instead.
-    fn snapshot_table_with_timeout(
+    fn snapshot_with_gate(
         &self,
-        timeout_is_error: bool,
+        cancel: &AtomicBool,
+        deferral: &mut Option<LocalDbError>,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        let mut synced = false;
-        loop {
-            let (older, durable_ends) = self.region_streams()?;
-            let snapshot = self.table.snapshot_with(&older, &durable_ends)?;
-            let Some(target) = snapshot.deferred_sync else {
-                return Ok(snapshot);
+        let (older, durable_ends) = self.region_streams()?;
+        self.table.snapshot_with(&older, &durable_ends, |named| {
+            // An older epoch's streams were synced when they were sealed.
+            let next = if named.epoch < self.epoch {
+                0
+            } else {
+                named.sequence
             };
-            if synced {
-                // The floor moved again while this pass waited. Defer to the
-                // next cadence check rather than looping without a bound.
-                return Ok(snapshot);
-            }
-            // A DropCells clear captured by this pass is not yet proven on the
-            // owners. Sync through its version and retry the pass once; no
-            // snapshot lock is held while waiting. A Synchronous race can see
-            // the floor before advance_applied sets its durable front; return
-            // the pass as deferred so the next check stores it.
-            let Some(cut) = self.durable_cut.get() else {
-                return Ok(snapshot);
-            };
-            if target.epoch != self.epoch {
-                return Err(LocalDbError::new(format!(
-                    "snapshot target {target:?} is outside epoch {}",
-                    self.epoch
-                )));
-            }
-            let lag = Duration::from_millis(self.config.durable_cut.lag_ms);
-            let renudge = lag.min(DURABLE_PROGRESS_MAX_WAIT);
-            match cut.wait_through(target.sequence, self.config.timeout, renudge) {
-                Ok(()) => synced = true,
-                Err(error) if !timeout_is_error && !error.is_durable_cut_failed() => {
-                    return Ok(snapshot);
-                }
-                Err(error) => return Err(error),
-            }
-        }
+            self.await_store_durable(next, cancel, deferral)
+        })
     }
 
-    /// The store that covers one relocation stripe: always the forced one, which
-    /// flushes every dirty cell. A re-point is in no WAL, so this store must
-    /// write it before the old file goes, and a periodic store leaves a cell it
-    /// flushed recently. A store that captured a range drop which is not yet
-    /// durable waits for it without a time bound, as native's value WAL sync
-    /// does, and runs again. After [`RELOCATION_STORE_ATTEMPTS`] stores that
-    /// each captured a new drop it returns the unstored result, and the pass
-    /// defers. Setting `cancel` ends the wait.
-    pub(in crate::distributed::remote_db) fn relocation_store(
+    /// A snapshot that covers a relocation scan cut; see
+    /// `HybridTable::snapshot_for_relocation_with`. It flushes every dirty cell.
+    ///
+    /// It is the store that covers each relocation stripe. A re-point is in no
+    /// WAL, so this store must write it before the old file goes, and a periodic
+    /// store leaves a cell it flushed recently. It waits until every version
+    /// allocated when it runs is synced: the stripe's copies and the newer
+    /// writes that hide its old values, whose files the adopted starts retire;
+    /// native syncs the value WAL before it deletes files. Setting `cancel`
+    /// ends the wait.
+    pub(in crate::distributed::remote_db) fn snapshot_table_for_relocation(
         &self,
         q: BatchVersion,
         cancel: &AtomicBool,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        let mut attempts = 0;
-        loop {
-            attempts += 1;
-            let store = self.snapshot_table_for_relocation(q)?;
-            // Without a durable cut every applied write is durable already.
-            let Some(floor) = store.deferred_sync.filter(|_| {
-                self.durable_cut.get().is_some() && attempts < RELOCATION_STORE_ATTEMPTS
-            }) else {
-                return Ok(store);
-            };
-            if floor.epoch != self.epoch {
-                return Err(LocalDbError::new(format!(
-                    "snapshot target {floor:?} is outside epoch {}",
-                    self.epoch
-                )));
-            }
-            // The floor is an exclusive cut.
-            self.await_durable_below(floor.sequence, cancel)?;
-        }
-    }
-
-    /// A snapshot that covers a relocation scan cut; see
-    /// `HybridTable::snapshot_for_relocation_with`.
-    pub(in crate::distributed::remote_db) fn snapshot_table_for_relocation(
-        &self,
-        q: BatchVersion,
-    ) -> Result<StoredSnapshot, LocalDbError> {
         let (older, durable_ends) = self.region_streams()?;
         self.table
-            .snapshot_for_relocation_with(q, &older, &durable_ends)
+            .snapshot_for_relocation_with(q, &older, &durable_ends, |_| {
+                self.await_store_durable(self.sequencer.next(), cancel, &mut None)
+            })
+    }
+
+    /// The durability gate of a control-region store, native's value WAL sync
+    /// before the region: every batch below `next` is published and synced on
+    /// its owner. The store runs it after its passes captured the cells.
+    ///
+    /// `Ok(false)`: the wait ended first (a slow owner, or `cancel`); the pass
+    /// stores nothing, the previous region stays and `deferral` names why.
+    ///
+    /// # Errors
+    /// A failed owner or database: the prefix cannot become durable.
+    fn await_store_durable(
+        &self,
+        next: u64,
+        cancel: &AtomicBool,
+        deferral: &mut Option<LocalDbError>,
+    ) -> Result<bool, LocalDbError> {
+        let Some(cut) = self.durable_cut.get() else {
+            return Ok(true);
+        };
+        let published = self.wait_published_before(next);
+        // The log bit of the step that did not finish.
+        let reason = if published.is_err() { 1 } else { 2 };
+        let waited = published.and_then(|()| {
+            cut.wait_through(next, self.config.timeout, || {
+                // Relaxed: the canceller sets the flag and then takes the wait
+                // lock, held by this reader until it parks, to notify.
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(LocalDbError::new("durable cut wait cancelled"));
+                }
+                self.ensure_healthy()
+            })
+        });
+        match waited {
+            Ok(()) => Ok(true),
+            Err(error) if error.is_durable_cut_failed() || self.ensure_healthy().is_err() => {
+                Err(error)
+            }
+            Err(error) => {
+                // Relaxed: a diagnostic count and its log limit order nothing.
+                self.store_deferrals.fetch_add(1, Ordering::Relaxed);
+                if self
+                    .store_deferrals_logged
+                    .fetch_or(reason, Ordering::Relaxed)
+                    & reason
+                    == 0
+                {
+                    eprintln!("warning: region store deferred, the previous one stays: {error}");
+                }
+                *deferral = Some(error);
+                Ok(false)
+            }
+        }
     }
 
     /// What one store needs to know about the owner streams.
@@ -258,86 +249,9 @@ impl WriteCore {
         let next = self.sequencer.next();
         self.wait_published_before(next)?;
         if let Some(cut) = self.durable_cut.get() {
-            let renudge = Duration::from_millis(self.config.durable_cut.lag_ms)
-                .min(DURABLE_PROGRESS_MAX_WAIT);
-            cut.wait_through(next, self.config.timeout, renudge)?;
+            cut.wait_through(next, self.config.timeout, || Ok(()))?;
         }
         self.ensure_healthy()
-    }
-
-    /// [`Self::await_copies_durable`] through the last version allocated so
-    /// far.
-    pub(in crate::distributed::remote_db) fn await_allocated_durable(
-        &self,
-        cancel: &AtomicBool,
-    ) -> Result<(), LocalDbError> {
-        match self.sequencer.next().checked_sub(1) {
-            Some(sequence) => self.await_copies_durable(
-                BatchVersion {
-                    epoch: self.epoch,
-                    sequence,
-                },
-                cancel,
-            ),
-            None => Ok(()),
-        }
-    }
-
-    /// Blocks until the owners made every relocation copy up to `last` durable
-    /// and the durable cut says so; the relocation pass calls it before it
-    /// re-points the index at those copies.
-    ///
-    /// A re-point keeps the entry's original version, so no cut check on the
-    /// index ever looks at the copy's version: the invariant "an index entry
-    /// never names a position that is not durable-proven" has to be enforced
-    /// here. On the native tier an owner acknowledges at its page cache, so the
-    /// copy can be lost by a crash that the old bytes survive; re-pointing first
-    /// and retiring the old file would then lose the value. A synchronous owner
-    /// (no durable cut) acknowledged at fsync: nothing to wait for.
-    ///
-    /// The wait is active, not passive: it asks every owner to sync now
-    /// ([`DurableCut::wait_through_unless`]), because an idle native tier would
-    /// otherwise sync only when the cut lag reached `lag_ms`/`lag_bytes`. It
-    /// targets the copy's own version, so later writes cannot extend it. It
-    /// has no time bound: as native's value WAL sync, a slow owner delays the
-    /// run and a failed one fails it.
-    ///
-    /// # Errors
-    /// [`LocalDbError::durable_cut_failed`] when an owner failed, or the
-    /// database's failure once it failed by another path. Setting `cancel` and
-    /// calling [`DurableCut::wake_waiters`] ends the wait at once with an
-    /// error.
-    pub(in crate::distributed::remote_db) fn await_copies_durable(
-        &self,
-        last: BatchVersion,
-        cancel: &AtomicBool,
-    ) -> Result<(), LocalDbError> {
-        let next = (last.epoch == self.epoch)
-            .then(|| last.sequence.checked_add(1))
-            .flatten()
-            .ok_or_else(|| LocalDbError::new("relocation copy version is outside this epoch"))?;
-        self.await_durable_below(next, cancel)
-    }
-
-    /// [`Self::await_copies_durable`] for every version of this epoch below
-    /// sequence `next`.
-    fn await_durable_below(&self, next: u64, cancel: &AtomicBool) -> Result<(), LocalDbError> {
-        let Some(cut) = self.durable_cut.get() else {
-            return Ok(());
-        };
-        let lag = Duration::from_millis(self.config.durable_cut.lag_ms);
-        // A nudge whose poll raced the first request is retried within the
-        // progress maximum, never a whole lag: the wait only raises a flag, so
-        // the retry is free of owner traffic.
-        let renudge = lag.min(DURABLE_PROGRESS_MAX_WAIT);
-        cut.wait_through_unless(next, renudge, || {
-            // Relaxed: the canceller sets the flag and then takes the wait
-            // lock, held by the reader until it parks, to notify.
-            if cancel.load(Ordering::Relaxed) {
-                return Err(LocalDbError::new("durable cut wait cancelled"));
-            }
-            self.ensure_healthy()
-        })
     }
 
     /// Test hook: how many times the poller of `owner` has entered its idle
@@ -572,6 +486,7 @@ impl WriteCore {
         let skip_checkpoint = std::mem::take(&mut self.test_hooks.lock().skip_shutdown_checkpoint);
         #[cfg(not(test))]
         let skip_checkpoint = false;
+        let mut deferred_store = None;
         if result.is_ok() && !skip_checkpoint {
             // Test hooks at the shutdown snapshot: park here (so a test can
             // observe the closed allocation state), or fail before it stores
@@ -596,7 +511,12 @@ impl WriteCore {
             result = if interrupted {
                 Err(LocalDbError::new("injected shutdown snapshot interruption"))
             } else {
-                self.snapshot_table().map(|_| self.retire_left_files())
+                self.snapshot_with_gate(&AtomicBool::new(false), &mut deferred_store)
+                    .map(|_| {
+                        if deferred_store.is_none() {
+                            self.retire_left_files();
+                        }
+                    })
             };
         }
         self.stats
@@ -709,6 +629,11 @@ impl WriteCore {
             .store(elapsed(started), Ordering::Relaxed);
         if result.is_ok() {
             result = after_seal(self);
+        }
+        // Reported only now: the owners still seal, but the region on disk is
+        // the previous one.
+        if let Some(deferral) = deferred_store {
+            combine_error(&mut result, deferral);
         }
         if let Err(error) = &result {
             self.fail(LocalDbError::new(error.message()));

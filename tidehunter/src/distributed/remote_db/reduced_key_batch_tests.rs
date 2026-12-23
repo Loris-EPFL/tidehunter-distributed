@@ -77,15 +77,12 @@ fn positions_of(
         .collect()
 }
 
-/// Publish every write, advance the durable cut the fixture's records lag, and
-/// flush: every dirty cell becomes Unloaded. A read then resolves a member
+/// Publish every write and flush: every dirty cell becomes Unloaded. A read then resolves a member
 /// position, unless the keyspace has a value cache that still holds the key.
 fn unload_all(db: &Arc<Db>) {
     let remote = db.remote_for_test();
     let core = remote.write_core();
     core.wait_settled().expect("settled");
-    let table = remote.hybrid_table();
-    table.cuts().set_durable(table.current());
     core.flush_index()
         .expect("flush the dirty cells into an index blob");
 }

@@ -68,7 +68,6 @@
 //! never compared: every target and every watermark term is per `(partition,
 //! generation)`, because independent owner WALs have no shared byte order.
 
-use super::concurrent::RelocatedCopies;
 use super::dead_wal_files::core_retire_dead_wal_files;
 use super::file_inventory::{OwnerSpan, span_budget_end};
 use super::owner_sessions::OwnerSessions;
@@ -649,14 +648,6 @@ impl ConcurrentRemoteDatabase {
                 .collect::<Result<Vec<_>, _>>()?;
             let (stripe_copied, stripe_rejected, blocked) =
                 self.relocate_cells(q, &plan, &drop_targets, cancel)?;
-            // A newer write applied during the copies can make a re-point
-            // miss, and a delete or range drop can hide a value; either way the
-            // old value in a reclaimed file stays hidden only while that write
-            // survives. Native syncs the value WAL before it deletes files.
-            // Wait until every version allocated so far is durable before this
-            // stripe's starts are adopted, so a power loss never needs a
-            // retired value back.
-            core.await_allocated_durable(cancel)?;
             copied = copied.saturating_add(stripe_copied);
             rejected = rejected.saturating_add(stripe_rejected);
             // A survivor this stripe could not verify or copy keeps its
@@ -686,7 +677,7 @@ impl ConcurrentRemoteDatabase {
                 forced,
                 promotion_cut,
                 ..
-            } = core.relocation_store(q, cancel)?;
+            } = core.snapshot_table_for_relocation(q, cancel)?;
             // A store that keeps the previous cut is bounded by its flush
             // frontier instead: it returns `stored = true` only when
             // `Q <= last_processed_at_capture`, so `retain_processed` kept
@@ -975,7 +966,6 @@ impl ConcurrentRemoteDatabase {
                         targets,
                         rejected,
                         blocked,
-                        cancel,
                     )?;
                     bytes = 0;
                 }
@@ -997,7 +987,6 @@ impl ConcurrentRemoteDatabase {
             &live,
             rejected,
             blocked,
-            cancel,
         )?;
         drop(latch);
         Ok(copied)
@@ -1019,23 +1008,19 @@ impl ConcurrentRemoteDatabase {
         targets: &[(u32, u64, u64)],
         rejected: &mut u64,
         blocked: &mut BTreeSet<(u32, u64)>,
-        cancel: &AtomicBool,
     ) -> Result<u64, LocalDbError> {
         if chunk.is_empty() {
             return Ok(0);
         }
-        let RelocatedCopies {
-            members,
-            last_version,
-        } = self.write_relocated_batch(keyspace, cell, chunk.as_slice())?;
+        let (members, copied_through) =
+            self.write_relocated_batch(keyspace, cell, chunk.as_slice())?;
         let locations = self.write_core().table.locations();
-        // The invariant: an index entry never names a position that is not
-        // durable-proven. A re-point keeps its entry's old version, so no cut
-        // check on the index covers the copy; on the native tier the copy is
-        // only in the owner's page cache until this returns. On error nothing is
-        // applied: the copies stay unreferenced and the next pass retries.
+        // The copy is only in the owner's page cache, and a re-point is only in
+        // memory: any store that captures the re-point waits for the copies
+        // first.
         self.write_core()
-            .await_copies_durable(last_version, cancel)?;
+            .table
+            .raise_relocation_floor(copied_through);
         #[cfg(test)]
         {
             let pause = self

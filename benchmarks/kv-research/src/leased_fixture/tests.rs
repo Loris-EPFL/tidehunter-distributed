@@ -8,7 +8,6 @@ fn spec(root: PathBuf, owners: Vec<FixtureOwner>) -> FixtureSpec {
         wal_file_bytes: 64 * MIB as u64,
         max_admitted_batches: 262_144,
         index: None,
-        durable_cut: None,
     }
     .spec(root, owners)
 }

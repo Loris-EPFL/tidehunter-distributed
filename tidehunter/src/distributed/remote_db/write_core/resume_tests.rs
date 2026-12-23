@@ -204,8 +204,6 @@ fn lease_lapse_between_resume_steps_fail_stops_and_recovers_a_prefix() {
             config.frame_packing = Some(crate::distributed::remote_db::FramePacking::Off);
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 128 * 1024;
-            config.durable_cut.lag_ms = 3_600_000;
-            config.durable_cut.lag_bytes = Some(1 << 40);
         },
     );
     let mut db = fixture.open();
@@ -331,8 +329,6 @@ fn an_owner_storage_stall_heals_unless_the_lease_really_lapses() {
     fn configuration(config: &mut crate::distributed::remote_db::RemoteDatabaseConfig) {
         config.storage.fragment_bytes = 64 * 1024;
         config.storage.wal_file_bytes = 128 * 1024;
-        config.durable_cut.lag_ms = 3_600_000;
-        config.durable_cut.lag_bytes = Some(1 << 40);
         // The lease copy frozen at break detection is at most 2.5 s (3 s grant
         // minus the 500 ms margin). The stall outlives it, so only a step that
         // re-reads the renewing stamp can pass. The 3 s grant leaves the
