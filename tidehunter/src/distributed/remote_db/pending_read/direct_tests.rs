@@ -739,7 +739,7 @@ fn a_broken_pin_session_is_replaced_and_the_next_read_works() {
 }
 
 /// One read of `case`'s first position.
-fn read_first(case: &Case) -> Result<Vec<Bytes>, LocalDbError> {
+fn read_first(case: &Case) -> Result<super::Frames, LocalDbError> {
     let address = case.positions[0]
         .resolve_address(&case.locations)
         .expect("position resolves");
@@ -883,6 +883,8 @@ fn entries_taken_before_a_failed_enter_wait_in_the_reaper() {
             .read_members_before(&case.positions, Instant::now() + WAIT, None)
     };
     read().expect("warm the grants");
+    // A ring holds 4 KiB of this budget: the page takes the rest from the gate.
+    case.reads.set_limits_for_test(Some(512 * 1024));
     let direct = &case.reads.direct;
     direct.hold_reaper_for_test(true);
     direct.arm_next_ring_for_test(|ring| ring.take_then_fail_enter(1, libc::EIO));
@@ -896,12 +898,16 @@ fn entries_taken_before_a_failed_enter_wait_in_the_reaper() {
         1,
         "the taken entry keeps the ring slot"
     );
+    assert!(
+        case.reads.state.gate.used() > 0,
+        "the taken entry keeps the gate bytes"
+    );
     direct.hold_reaper_for_test(false);
     let deadline = Instant::now() + WAIT;
-    while case.reads.direct_checked_out_rings_for_test() > 0 {
+    while case.reads.direct_checked_out_rings_for_test() > 0 || case.reads.state.gate.used() > 0 {
         assert!(
             Instant::now() < deadline,
-            "the reaper harvests the entry and frees the slot"
+            "the reaper harvests the entry and frees the slot and bytes"
         );
         std::thread::yield_now();
     }
@@ -1174,8 +1180,9 @@ fn direct_byte_budget_splits_a_page_and_preserves_order() {
         usize::try_from(aligned).expect("block length") + 4095
     };
     let one = blocks(&addresses[0]).max(blocks(&addresses[1]));
-    // The gate keeps half the budget: it holds one member, not both.
-    case.reads.set_limits_for_test(Some(2 * one + 64));
+    // The gate keeps half the budget, less than one member's blocks: the two
+    // members split, and each runs alone.
+    case.reads.set_limits_for_test(Some(one * 3 / 2));
     let before = case.reads.live_read_submissions_for_test();
     let fresh = case.new_reader(WAIT);
     let rows = vec![
@@ -1204,6 +1211,35 @@ fn direct_byte_budget_splits_a_page_and_preserves_order() {
     assert!(
         !case.reads.failed(),
         "a byte-budget split does not poison the authority"
+    );
+}
+
+#[test]
+fn adjacent_members_of_a_page_share_their_blocks_in_one_wave() {
+    // Eight small members in neighbouring blocks: one merged buffer of them
+    // fits this budget with one ring, eight padded buffers would not.
+    let case = Case::build(8, 1, WAIT);
+    case.reads.set_limits_for_test(Some(40 * 1024));
+    let members: Vec<_> = case
+        .positions
+        .iter()
+        .map(|position| {
+            let address = position
+                .resolve_address(&case.locations)
+                .expect("position resolves");
+            (0, address)
+        })
+        .collect();
+    let before = case.reads.live_read_submissions_for_test();
+    let frames = case
+        .reads
+        .read_members_before(&members, Instant::now() + WAIT, None)
+        .expect("the page reads");
+    assert_eq!(frames, case.frames, "every member in input order");
+    assert_eq!(
+        case.reads.live_read_submissions_for_test() - before,
+        1,
+        "one wave"
     );
 }
 
@@ -1291,7 +1327,7 @@ fn reads_of_one_owner_leave_the_reserves_of_the_others() {
             .read_members_before(members, Instant::now() + deadline, None)
     };
     read(&case.positions, WAIT).expect("warm the grants");
-    let _owner0 = case.reads.direct.hold_rings_for_test(Some(0));
+    let owner0 = case.reads.direct.hold_rings_for_test(Some(0));
     assert_eq!(
         read(&case.positions[1..], WAIT).expect("the other owners read"),
         case.frames[1..],
@@ -1303,6 +1339,12 @@ fn reads_of_one_owner_leave_the_reserves_of_the_others() {
     )
     .expect_err("owner 0's part waits for its reserve to its deadline");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    drop(owner0);
+    assert_eq!(
+        read(&case.positions, WAIT).expect("the rings are back"),
+        case.frames,
+        "a page over every owner reads again"
+    );
 }
 
 #[test]
@@ -1428,7 +1470,7 @@ fn a_failed_construction_leaves_no_control_actor() {
 fn spawn_read(
     case: &Case,
     index: usize,
-) -> std::thread::JoinHandle<Result<Vec<Bytes>, LocalDbError>> {
+) -> std::thread::JoinHandle<Result<super::Frames, LocalDbError>> {
     let address = case.positions[index]
         .resolve_address(&case.locations)
         .expect("position resolves");

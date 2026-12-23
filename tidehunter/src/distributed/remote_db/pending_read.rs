@@ -121,6 +121,9 @@ fn fd_limit_warning(limits: &str, files: u64, owners: usize) -> Option<String> {
 }
 
 const MAX_REQUEST_MEMBERS: usize = 256;
+
+/// Member frames of one call, inline for a get.
+pub(crate) type Frames = smallvec::SmallVec<[Bytes; 1]>;
 /// A call that must be split: it has too many block bytes for the gate, or no
 /// shared ring is free for a page of several owners.
 const SPLIT: &str = "read request must split";
@@ -403,7 +406,7 @@ impl ReadService {
         position: &PhysicalValueAddress,
         deadline: Instant,
         trace: Option<&ReadTraceChild>,
-    ) -> Result<Vec<Bytes>, LocalDbError> {
+    ) -> Result<Frames, LocalDbError> {
         self.direct
             .read_members(&[(node, *position)], deadline, trace, self.max_bytes())
     }
@@ -432,7 +435,7 @@ impl ReadService {
                 frames.extend(self.read_members_before(&members[split..], deadline, trace)?);
                 Ok(frames)
             }
-            result => result,
+            result => result.map(Frames::into_vec),
         }
     }
 
@@ -555,24 +558,6 @@ impl Drop for ReadService {
 mod concurrent;
 
 #[cfg(test)]
-mod fd_limit_tests {
-    use super::fd_limit_warning;
-
-    #[test]
-    fn a_short_open_file_limit_is_reported() {
-        let limits = "Limit                     Soft Limit           Hard Limit           Units     \n\
-                      Max open files            4096                 524288               files     \n";
-        assert_eq!(fd_limit_warning(limits, 2048, 2), None);
-        let warning = fd_limit_warning(limits, 2049, 2).unwrap();
-        assert!(
-            warning.contains("limit 4096 is below the 4097"),
-            "{warning}"
-        );
-        assert_eq!(
-            fd_limit_warning("Max open files unlimited", 1 << 40, 1),
-            None
-        );
-    }
-}
-#[cfg(test)]
 mod direct_tests;
+#[cfg(test)]
+mod fd_limit_tests;

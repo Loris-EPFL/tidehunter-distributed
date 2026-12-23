@@ -231,8 +231,10 @@ fn relocation_compare_and_set_preserves_a_newer_head() {
         let first_copy = old
             .moved_to(0, position(2, 200).offset(), position(2, 200).len())
             .expect("valid first copy");
+        // Its own address, also apart from the overwrite's at 900: a stale
+        // copy at the newer head's address would hide a wrong re-point.
         let stale_copy = old
-            .moved_to(0, position(2, 900).offset(), position(2, 900).len())
+            .moved_to(0, position(2, 700).offset(), position(2, 700).len())
             .expect("valid stale copy");
         if overwrite {
             fixture.publish(RecordKind::Put, 1, 4, 900);

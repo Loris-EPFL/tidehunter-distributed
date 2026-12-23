@@ -347,8 +347,6 @@ struct InFlightRequest {
 
 enum Opened {
     Grant(usize),
-    /// Every grant slot is busy; retry after a flight completes.
-    NoCapacity,
     /// This pass made no progress: a pin table entry is busy or the
     /// controller pool had no free slot. The next progress pass retries.
     Retry,
@@ -588,6 +586,30 @@ impl LiveReadCache {
     }
 
     /// Index a newly opened grant in the direct lookup table.
+    /// Before another grant: at the capacity, retire the least recently used
+    /// idle one. When every grant has a read in flight the cache goes over its
+    /// capacity, because a read must not fail for want of a grant; the busy
+    /// ones are bounded by the reads in flight.
+    fn make_grant_room(&mut self, client: &mut Client) -> Result<(), TcpError> {
+        if self.grants.len() < self.grant_capacity {
+            return Ok(());
+        }
+        let victim = lru_victim((0..self.grants.len()).map(|index| {
+            (
+                index,
+                self.grant_evictable(index),
+                self.grants[index].last_used,
+            )
+        }));
+        if let Some(victim) = victim {
+            self.retire(client, victim)?;
+            if let Some(counters) = &client.live_counters {
+                counters.record_grant_eviction();
+            }
+        }
+        Ok(())
+    }
+
     fn push_grant(&mut self, grant: Grant) -> usize {
         let index = self.grants.len();
         let key = grant.scope.key();
@@ -1297,22 +1319,7 @@ impl LiveReadCache {
             // The grant was retired while its pin was being ensured: the lease
             // drops and the fresh grant path below re-resolves the same hit.
         }
-        if self.grants.len() >= self.grant_capacity {
-            let victim = lru_victim((0..self.grants.len()).map(|index| {
-                (
-                    index,
-                    self.grant_evictable(index),
-                    self.grants[index].last_used,
-                )
-            }));
-            let Some(victim) = victim else {
-                return Ok(Opened::NoCapacity);
-            };
-            self.retire(client, victim)?;
-            if let Some(counters) = &client.live_counters {
-                counters.record_grant_eviction();
-            }
-        }
+        self.make_grant_room(client)?;
         if let Some(counters) = &client.live_counters {
             counters.record_grant_miss();
             counters.record_metadata_request();
@@ -1492,10 +1499,6 @@ impl LiveReadCache {
                 )
             }),
             Opened::Retry => Ok(None),
-            Opened::NoCapacity => Err(TcpError::with_kind(
-                std::io::ErrorKind::WouldBlock,
-                "live read grant capacity full",
-            )),
         }
     }
 
@@ -1911,22 +1914,7 @@ impl LiveReadCache {
             transport,
             geometry,
         };
-        if self.grants.len() >= self.grant_capacity {
-            let victim = lru_victim((0..self.grants.len()).map(|index| {
-                (
-                    index,
-                    self.grant_evictable(index),
-                    self.grants[index].last_used,
-                )
-            }));
-            let Some(victim) = victim else {
-                return Ok(Opened::NoCapacity);
-            };
-            self.retire(client, victim)?;
-            if let Some(counters) = &client.live_counters {
-                counters.record_grant_eviction();
-            }
-        }
+        self.make_grant_room(client)?;
         let scope = GrantScope {
             // Entering this path means the member's address names the
             // generation the write core currently serves.
