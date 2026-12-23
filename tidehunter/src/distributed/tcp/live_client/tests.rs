@@ -91,7 +91,6 @@ fn local_file_reuses_write_queue_with_per_group_stats() {
 #[test]
 fn rejects_invalid_initiator_identity_and_queue_limits() {
     let mut config = LiveClientConfig {
-        lease_ahead: true,
         polled_writes: false,
         host_nqn: "nqn.2014-08.org.nvmexpress:uuid:11111111-1111-1111-1111-111111111111".into(),
         host_id: [1; 16],
@@ -188,7 +187,6 @@ fn rejects_invalid_initiator_identity_and_queue_limits() {
 #[test]
 fn archive_geometry_knobs_parse_default_and_validate() {
     let mut config = LiveClientConfig {
-        lease_ahead: true,
         polled_writes: false,
         host_nqn: "nqn.2014-08.org.nvmexpress:uuid:11111111-1111-1111-1111-111111111111".into(),
         host_id: [1; 16],

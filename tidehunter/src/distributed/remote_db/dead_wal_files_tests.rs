@@ -261,7 +261,6 @@ impl Fixture {
             coordinator_lease_ms: 30_000,
             resume_transient_writes: true,
             live_nvme: LiveClientConfig {
-                lease_ahead: true,
                 polled_writes: false,
                 host_nqn: "nqn.2026-01.test:r1-dead-files".into(),
                 host_id: [3; 16],

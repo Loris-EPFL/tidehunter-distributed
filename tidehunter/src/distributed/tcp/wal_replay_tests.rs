@@ -44,7 +44,7 @@ fn replay_live_wal_page_reads_frames_through_namespace_fixture() {
     use crate::distributed::tcp::live_client::leased_tests::Fixture;
     use crate::distributed::write_timeline::WriteTimeline;
     let fixture = Fixture::new(16384);
-    let mut client = fixture.writer_without_ahead();
+    let mut client = fixture.writer();
     let batches: Vec<_> = (0..3).map(|n| fixture.batch(n)).collect();
     let receipts = client
         .submit_and_drain_leased_group(1, batches.clone(), &WriteTimeline::default(), 1)
@@ -124,7 +124,7 @@ impl PageSource {
         // owner event of this source carries it.
         let fixture = Fixture::new_with_partitions(16384, vec![partition]);
         let (through, live_config, writer) = {
-            let mut writer = fixture.writer_without_ahead();
+            let mut writer = fixture.writer();
             let through = if separate_groups {
                 let mut through = 0;
                 for n in 0..batch_count {
