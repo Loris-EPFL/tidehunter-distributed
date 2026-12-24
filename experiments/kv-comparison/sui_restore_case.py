@@ -1463,7 +1463,8 @@ def _fetch_metrics(port, timeout):
 
 # sui-tool dumps jemalloc heap profiles when SUI_TOOL_HEAP_DIR is set.
 HEAP_DIAGNOSTIC_ENV = {
-    "_RJEM_MALLOC_CONF": "prof:true,prof_active:true,lg_prof_sample:21",
+    # rocksdb links jemalloc unprefixed, so the variable has no `_RJEM_` prefix.
+    "MALLOC_CONF": "prof:true,prof_active:true,lg_prof_sample:21",
     "TH_MEMORY_GAUGE_INTERVAL_SECS": "10",
 }
 HEAP_SCRAPE_SECONDS = 10
