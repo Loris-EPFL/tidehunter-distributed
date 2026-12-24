@@ -283,7 +283,7 @@ PROFILES = {
         "name": "store-rerun",
         "launchable": True,
         "repeats": 1,
-        "owners": (5,),
+        "owners": (5, 3),
         "builder": "store-rerun",
         "selection_prefix": "fair_store_",
         "windows": {"default": None},

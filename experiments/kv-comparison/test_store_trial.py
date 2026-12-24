@@ -1,0 +1,142 @@
+"""Stop rules, settings read-back and admission of the store comparison."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import cloud_campaign
+import next_fleet_campaign
+import store_trial
+import store_trial_case
+import store_trial_host
+
+FLOORS = {**store_trial.limits(), "client_cpus": 16}
+
+
+def cell(name="read-c64", concurrency=64, rate=100_000, share=0.99, cpu_cores=4.0, **extra):
+    """One `cells.json` entry of a ten-second cell."""
+    exposure = 10 * 10**9
+    calls = rate * 10
+    operation = "put" if name.startswith("write") else "read"
+    mix = {"read": 0, "put": 0, "delete": 0, "missing_read": 0, "get_many": 0, "put_batch": 0}
+    mix[operation] = 100
+    return {"name": name, "concurrency": concurrency, "mix": mix, "exposure_ns": exposure,
+            "succeeded": calls,
+            "distributions": {f"{operation}.api.success":
+                              {"count": calls, "mean_ns": share * exposure * concurrency / calls}},
+            "client_cpu": {"clock_ticks_per_second": 100,
+                           "process": {"cpu_ticks": int(cpu_cores * 10 * 100)}}, **extra}
+
+
+class StopRules(unittest.TestCase):
+    def test_a_sound_cell_passes(self):
+        self.assertEqual(store_trial.cell_problems(cell(), FLOORS), [])
+
+    def test_each_rule_stops(self):
+        for bad, text in ((cell(errors_or_wrong_values=1), "errors_or_wrong_values"),
+                          (cell(rate=1000), "below the floor"),
+                          (cell(share=0.5), "inside calls"),
+                          (cell(cpu_cores=15.0), "client uses"),
+                          (cell(error="connection reset"), "connection reset")):
+            problems = store_trial.cell_problems(bad, FLOORS)
+            self.assertTrue(any(text in line for line in problems), (text, problems))
+
+    def test_blob_files_must_exist_exactly_where_values_are_separated(self):
+        self.assertIsNone(store_trial.blob_problem("kvrocks-blob", [1, 2, 3]))
+        self.assertIsNone(store_trial.blob_problem("kvrocks", [0, 0, 0]))
+        self.assertIn("no blob file", store_trial.blob_problem("kvrocks-blob", [1, 0, 3]))
+        self.assertIn("blob files off", store_trial.blob_problem("kvrocks", [0, 5, 0]))
+
+    def test_the_fill_stops_on_a_slow_rate_or_a_silent_data_network(self):
+        job = {"case_id": "T", "keys": 1000, "value_size": 4096}
+
+        def samples(moved):
+            rows = iter([0, moved])
+            return lambda: {"addresses": {"eth1": ["10.0.0.2"]}, "fabric": {},
+                            "counters": {"eth1": {"rx": next(rows), "tx": 0}}}
+
+        for moved, seconds, text in ((10**7, 1.0, None), (10**7, 100.0, "below"),
+                                     (10, 1.0, "moved")):
+            with tempfile.TemporaryDirectory() as directory:
+                result = Path(directory)
+                (result / "live.prom").write_text(
+                    'kv_comparison_keys_completed_total{phase="preload",operation="put"} 1000\n'
+                    'kv_comparison_keys_completed_total{phase="measurement",operation="put"} 9\n')
+                clock = iter([0.0, seconds])
+                floors = {**FLOORS, "fill_keys_per_second": 100, "data_address": "10.0.0.2"}
+                watch = store_trial_case.Watch(job, "kvrocks", floors, result, samples(moved),
+                                               clock=lambda: next(clock))
+                if text is None:
+                    watch()
+                    self.assertEqual(watch.fill["keys_done"], 1000)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, text):
+                        watch()
+
+
+class Settings(unittest.TestCase):
+    def test_read_back_rejects_one_wrong_value(self):
+        planned = store_trial.STORES["kvrocks-blob"]["settings"]
+        self.assertEqual(store_trial.differences("kvrocks", planned, dict(planned)), [])
+        wrong = {**planned, "rocksdb.min_blob_size": "65536"}
+        self.assertIn("min_blob_size", store_trial.differences("kvrocks", planned, wrong)[0])
+
+    def test_tikv_settings_are_compared_in_the_config_document(self):
+        planned = store_trial.STORES["tikv"]["settings"]
+        document = {"storage": {"block-cache": {"capacity": "16GiB"}},
+                    "rocksdb": {"titan": {"enabled": True},
+                                "defaultcf": {"titan": {"min-blob-size": "32KiB"}}},
+                    "raft-engine": {"enable": True}}
+        differences = store_trial.differences("tikv", planned, document)
+        self.assertEqual(len(differences), 1)
+        self.assertIn("min-blob-size", differences[0])
+
+    def test_server_files_carry_the_planned_values_and_injected_wrong_ones(self):
+        request = {"store": "kvrocks", "role": "server", "address": "10.0.0.3",
+                   "settings": store_trial.STORES["kvrocks"]["settings"], "wrong_settings": {}}
+        text = store_trial_host.config_files(request)["kvrocks.conf"]
+        self.assertIn("bind 10.0.0.3\n", text)
+        self.assertIn("workers 16\n", text)
+        request["wrong_settings"] = {"workers": "2"}
+        self.assertIn("workers 2\n", store_trial_host.config_files(request)["kvrocks.conf"])
+
+    def test_only_a_store_trial_directory_is_removed(self):
+        for directory in ("/mnt/data", "relative/store-trial/x", "/mnt/store-trial/../x"):
+            with self.assertRaises(ValueError):
+                store_trial_host.checked({"directory": directory, "role": "server",
+                                          "store": "tikv"})
+
+
+class Admission(unittest.TestCase):
+    def test_the_trial_fleet_runs_four_stores_without_test_limits(self):
+        selection = next_fleet_campaign.TRIAL
+        spec = next_fleet_campaign.cloud_spec(selection)
+        jobs = next_fleet_campaign.admit_spec(spec)
+        self.assertEqual([job["store"] for job in jobs], list(store_trial.TRIAL_STORES))
+        self.assertEqual({job["owner_count"] for job in jobs}, {3})
+        self.assertFalse(any("test_limits" in job for job in jobs))
+        self.assertEqual(spec["owner_hosts"], 3)
+        self.assertEqual(spec["hard_deadline_seconds"], 3 * 3600)
+        tidehunter = jobs[0]
+        self.assertEqual(cloud_campaign.active_owner_count(tidehunter), 3)
+        json.dumps(jobs)
+
+    def test_a_cloud_controller_refuses_test_limits(self):
+        class Refused(Exception):
+            pass
+
+        class Api:
+            SafetyError = Refused
+
+        class Controller:
+            config = {"spec": {"selection": "fair_store_trial"}}
+            local_mode = None
+
+        job = {**next_fleet_campaign.cells_for("fair_store_trial")[1],
+               "test_limits": {"server_memory_mib": 2048}}
+        with self.assertRaisesRegex(Refused, "test limits"):
+            store_trial_case.run_case(Controller(), job, Api)
+
+
+if __name__ == "__main__":
+    unittest.main()

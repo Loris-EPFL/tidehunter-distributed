@@ -307,7 +307,7 @@ def initialize(backend, endpoints, owner, timeout):
         time.sleep(min(1, max(0, deadline - time.monotonic())))
     if backend == "kvrocks":
         ids = [hashlib.sha1((owner + endpoint).encode()).hexdigest() for endpoint in endpoints]
-        topology = "\n".join(f"{ids[i]} {endpoint.rsplit(':', 1)[0]} {endpoint.rsplit(':', 1)[1]} master - {i * 16384 // 5}-{(i + 1) * 16384 // 5 - 1}" for i, endpoint in enumerate(endpoints))
+        topology = "\n".join(f"{ids[i]} {endpoint.rsplit(':', 1)[0]} {endpoint.rsplit(':', 1)[1]} master - {i * 16384 // len(endpoints)}-{(i + 1) * 16384 // len(endpoints) - 1}" for i, endpoint in enumerate(endpoints))
         for endpoint, identity in zip(endpoints, ids):
             version = request(endpoint, "CLUSTERX", "VERSION")
             if int(version) < 0:

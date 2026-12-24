@@ -365,6 +365,12 @@ def rehearsal_owner_count(job):
 def prepare_cell(job, tag, max_keys):
     """Bind a selected campaign cell to the TCP live route and the local budget."""
     cell = copy.deepcopy(job)
+    if cell.get("case_kind") == "store_trial":
+        # The jobs file states its reduced sizes; only the live route changes.
+        if cell["backend"] == "tidehunter_nvme_rdma":
+            cell["backend"] = "tidehunter_nvme_tcp"
+        cell["case_id"] = rehearsal_case_id(job, tag)
+        return cell
     cell["backend"] = "tidehunter_nvme_tcp"
     cell["nvmeof_route"] = "live"
     cell["nvmeof_target"] = cell.get("nvmeof_target", "kernel")
@@ -1748,6 +1754,14 @@ class ContainerMode:
             return self.stop_owner(index, request, case)
         if action == "owner_nvmet_ports":
             return {"nvmet_ports": campaign.nvmet_rdma_ports()}
+        if action == "store_trial":
+            # The store servers are containers of this kernel, beside the owners.
+            script = Path(self.config["repository_root"]) / "experiments/kv-comparison/store_trial_host.py"
+            with tempfile.NamedTemporaryFile("w", suffix=".json") as stream:
+                json.dump(request["request"], stream)
+                stream.flush()
+                return json.loads(campaign.command([sys.executable, "-B", script, request["operation"],
+                                                    stream.name], timeout=timeout))
         if action == "snapshot":
             return self.snapshot_host(index, request)
         if action in ("monitor_start", "monitor_stop"):

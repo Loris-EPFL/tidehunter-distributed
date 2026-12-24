@@ -31,6 +31,8 @@ W3B = "fair_nextfleet_w3b"
 W2N = "fair_sui_restore_native"
 # The old store-comparison cases on both engines; launched alone, so it is in no pair.
 STORE = "fair_store_rerun"
+# The first trial of the new store comparison; its profile is the store one.
+TRIAL = "fair_store_trial"
 PAPER_SELECTIONS = (W1A, W1B, W3A, W3B)
 SELECTIONS = (W2, W1A, W1B, W3A, W3B, W2N)
 PROFILE = "next-fleet"
@@ -97,8 +99,18 @@ STORE_FLEET = {
     "host_setup": None,
     "fills": (),
 }
+TRIAL_FLEET = {
+    "key": "trial", "selection": TRIAL, "label": "store-trial", "hosts": 4, "owners": 3,
+    "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
+    "backend": "tidehunter_nvme_rdma",
+    "client_backend": None, "mode": "standard-with-live-nvmeof", "group": "TRIAL",
+    "window": 8,
+    # Host settings stay as the image has them; only the memory limits are set.
+    "host_setup": None,
+    "fills": (),
+}
 FLEETS = (SUI_FLEET, DIST_FLEET, W1B_FLEET, NATIVE_FLEET, W3B_FLEET,
-          SUI_NATIVE_FLEET, STORE_FLEET)
+          SUI_NATIVE_FLEET, STORE_FLEET, TRIAL_FLEET)
 FLEET_BY_KEY = {fleet["key"]: fleet for fleet in FLEETS}
 FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS}
 FILL_RATES = device_tier.DEVICE_FILL_RATES
@@ -137,6 +149,9 @@ W2_MODELED_SECONDS = (45 + 65) * 60
 # while its measured estimate fits, so the whole reservation is priced.
 STORE_RESERVATION_HOURS = 1
 STORE_CASE_DEADLINE_SECONDS = 1800
+TRIAL_RESERVATION_HOURS = 3
+# One store: start, fill 360 GB, five cells, removal.
+TRIAL_CASE_DEADLINE_SECONDS = 2700
 # Wall seconds expected of one 38-case repeat, stamped on the first job of each
 # repeat. Later repeats use the longest finished one when that is longer.
 STORE_REPEAT_ESTIMATE_SECONDS = 720
@@ -328,7 +343,10 @@ def fleet_cells(selection):
     if fleet is None:
         raise ValueError("not a next-fleet selection: " + str(selection))
     if selection not in _CACHE:
-        if fleet["key"] == "store":
+        if fleet["key"] == "trial":
+            import store_trial_case
+            jobs = store_trial_case.trial_jobs(selection)
+        elif fleet["key"] == "store":
             jobs = _store_jobs(fleet)
         elif fleet["key"] in ("w2", "w2n"):
             jobs = _sui_jobs(fleet)
@@ -426,7 +444,7 @@ def _model_fleet_key(fleet):
 def selection_profile(selection):
     if selection in (W2, W2N):
         return SUI_PROFILE
-    if selection == STORE:
+    if selection in (STORE, TRIAL):
         return STORE_PROFILE
     if selection in PAPER_SELECTIONS:
         return PROFILE
@@ -487,6 +505,8 @@ def _modeled_seconds(fleet, cells):
         return W2_MODELED_SECONDS
     if fleet["key"] == "store":
         return STORE_RESERVATION_HOURS * 3600
+    if fleet["key"] == "trial":
+        return TRIAL_RESERVATION_HOURS * 3600
     return sum(PLAN_PROBE_SECONDS if cell.get("probe") else
                modeled_case_seconds(fleet["selection"], cell["value_size"],
                                     cell["paper"]["workloads"])
@@ -498,6 +518,8 @@ def _reservation_hours(fleet, cells):
         return W2_RESERVATION_HOURS
     if fleet["key"] == "store":
         return STORE_RESERVATION_HOURS
+    if fleet["key"] == "trial":
+        return TRIAL_RESERVATION_HOURS
     modeled_hours = (_modeled_seconds(fleet, cells) + PLAN_FLEET_SECONDS) / 3600
     hours = max(MIN_RESERVATION_HOURS, math.ceil(modeled_hours * PLAN_MARGIN))
     if hours + 1e-9 < modeled_hours * PLAN_MARGIN:
@@ -514,6 +536,8 @@ def _case_deadline_seconds(selection, cells):
         return W2_DEADLINE_SECONDS
     if fleet["key"] == "store":
         return STORE_CASE_DEADLINE_SECONDS
+    if fleet["key"] == "trial":
+        return TRIAL_CASE_DEADLINE_SECONDS
     modeled = max(modeled_case_seconds(selection, cell["value_size"],
                                        cell["paper"]["workloads"])
                   for cell in cells if not cell.get("probe"))
@@ -531,14 +555,15 @@ def cloud_spec(selection, drops=()):
         "selection": selection, "matrix_sha256": fair_campaign._canonical(cells),
         "drops": list(drops), "job_count": len(cells), "max_cases": len(cells),
         "seed": 1775, "repeats": 1,
-        "backends": [fleet["backend"]],
+        "backends": ([fleet["backend"], "kvrocks", "tikv"] if fleet["key"] == "trial"
+                     else [fleet["backend"]]),
         "keys": 4096, "direct_control_arm": True,
         "machine_type": fleet["machine"],
         "case_deadline_seconds": _case_deadline_seconds(selection, cells),
         "hard_deadline_seconds": hours * 3600,
         "export_reserve_seconds": fair_campaign.EXPORT_RESERVE_SECONDS,
         # The store window has a fixed money limit, so it is never extended.
-        "max_extension_seconds": (0 if fleet["key"] == "store"
+        "max_extension_seconds": (0 if fleet["key"] in ("store", "trial")
                                   else fair_campaign.MAX_EXTENSION_SECONDS),
         "reservation_hours": hours, "owner_hosts": fleet["owners"],
         # A failed case is retried once and then listed; the window stops only on an
@@ -546,8 +571,12 @@ def cloud_spec(selection, drops=()):
         "continue_on_case_failure": True, "max_failed_cases": len(cells),
     }
     # The old store runs took no per-case host snapshots.
-    if fleet["key"] != "store":
+    if fleet["key"] not in ("store", "trial"):
         spec["case_telemetry"] = True
+    if fleet["key"] == "trial":
+        import store_trial
+        spec["fleet_memory_mib"] = store_trial.TIDEHUNTER_OWNER_MEMORY_MIB
+        spec["client_memory_mib"] = store_trial.TIDEHUNTER_COORDINATOR_MEMORY_MIB
     if fleet["host_setup"] is not None:
         spec["host_setup"] = {"apply": True,
                               "dirty_bytes": 2 * fair_campaign.GIB,
@@ -583,7 +612,7 @@ def _window(fleet, drops=()):
     modeled = _modeled_seconds(fleet, cells)
     hours = _reservation_hours(fleet, cells)
     spec = cloud_spec(fleet["selection"], drops)
-    overhead = 0 if fleet["key"] in ("w2", "w2n", "store") else PLAN_FLEET_SECONDS
+    overhead = 0 if fleet["key"] in ("w2", "w2n", "store", "trial") else PLAN_FLEET_SECONDS
     window = {
         "fleet": fleet["selection"], "window": fleet["window"],
         "machine": fleet["machine"], "hosts": fleet["hosts"],
@@ -619,7 +648,7 @@ def _quote(window):
 
 def _estimated_cents(window, campaign):
     seconds = window["modeled_seconds"] + (
-        0 if window["spec"].get("selection") in (W2, W2N, STORE) else PLAN_FLEET_SECONDS)
+        0 if window["spec"].get("selection") in (W2, W2N, STORE, TRIAL) else PLAN_FLEET_SECONDS)
     return parallel_campaign._price_cents(
         seconds, window["hosts"], window["machine"], campaign)
 
@@ -708,7 +737,7 @@ def plan(*, value=None, spent_cents=0, rows=None):
         value, selection=FLEET_BY_KEY[LAUNCH_ORDER[0]]["selection"])["campaign"]
     planned, spent = [], spent_cents
     order = (list(LAUNCH_ORDER) if rows is None else
-             [key for key in (*LAUNCH_ORDER, "store")
+             [key for key in (*LAUNCH_ORDER, "store", "trial")
               if FLEET_BY_KEY[key]["selection"] in rows])
     for rank, key in enumerate(order, start=1):
         fleet = FLEET_BY_KEY[key]

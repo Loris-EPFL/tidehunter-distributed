@@ -4186,6 +4186,16 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 observed["monitoring"] = {"complete": False, "error": type(exc).__name__ + ": " + str(exc)}
             observed["monitoring"]["elapsed_seconds"] = time.monotonic() - started
         return observed
+    if action == "store_trial":
+        operation = request["operation"]
+        if operation not in ("start", "cluster", "settings", "blobs", "net", "stop"):
+            raise SafetyError("invalid store comparison operation")
+        script = Path(config["repository_root"]) / "experiments/kv-comparison/store_trial_host.py"
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as stream:
+            json.dump(request["request"], stream)
+            stream.flush()
+            return json.loads(command([sys.executable, "-B", script, operation, stream.name],
+                                      timeout=request["operation_timeout"], env=environment(config)))
     if action == "layout":
         backend, operation = request["backend"], request["operation"]
         if backend not in cloud_layout.BACKENDS or operation not in ("prepare", "start", "probe", "stop", "export", "reset-data"):
@@ -5141,7 +5151,7 @@ class Controller:
         request = {**request, "index": index}
         if self.local_mode is not None:
             return self.local_mode.request(index, request, case=case, timeout=timeout, export=export)
-        if request.get("action") == "layout":
+        if request.get("action") in ("layout", "store_trial"):
             request["operation_timeout"] = timeout
         if request.get("action") == "layout" and request.get("operation") == "probe":
             request["timeout"] = min(request["timeout"], timeout)
@@ -7205,6 +7215,9 @@ class Controller:
             if self.config["spec"].get("selection") != job["selection"]:
                 raise SafetyError("paper selection differs from admitted fleet")
             return paper_campaign.run_case(self, job, sys.modules[__name__])
+        if job.get("case_kind") == "store_trial":
+            import store_trial_case
+            return store_trial_case.run_case(self, job, sys.modules[__name__])
         if job.get("case_kind") == "sui_restore":
             import sui_restore_case
             if self.config["spec"].get("selection") != job["selection"]:
@@ -8802,7 +8815,9 @@ class Controller:
                         database = guarded(prepared["database_path"], self.root, must_exist=True)
                         shutil.rmtree(database)
                     self.shared_native.clear()
-                desired = backend if backend in cloud_layout.BACKENDS else None
+                # A store-comparison case starts and removes its own servers.
+                desired = (backend if backend in cloud_layout.BACKENDS
+                           and job.get("case_kind") != "store_trial" else None)
                 contract = contracts.selected(backend, job.get("ack_contract", "synced"))
                 block = (backend, job["repeat"], contract)
                 if block != active_block:
