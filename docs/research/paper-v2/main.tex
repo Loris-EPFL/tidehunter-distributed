@@ -333,10 +333,12 @@ independently?
 \paragraph{Snapshots.} The coordinator periodically stores a Control Region that
 records, for every cell, its latest flushed index, and for every owner log the
 position replay starts from and the end the owner reported as synced. Writes
-continue meanwhile. A region that captured versions up to a \emph{cut} is stored
-only after each of them is synced on its owner,
+continue meanwhile, so a flushed index may already contain versions above the
+region's \emph{cut}, the version from which recovery applies batches again. The
+region is therefore stored only after every version up to the highest one, $h$,
+that it can name is synced on its owner,
 \[
-\forall v < \mathit{cut}:\quad
+\forall v \le h:\quad
   \mathrm{end}(v) \le \mathit{synced}(\mathrm{owner}(v)),
 \]
 which keeps TideHunter's order: the value log reaches disk before the index that
@@ -347,8 +349,8 @@ previous coordinator on every owner (Section~\ref{sec:leases}). Each owner scans
 its open log from the replay position, keeps whole frames up to the first missing
 or invalid one, syncs them and seals the log (Figure~\ref{fig:recov}). It returns
 the records without their values, since the index needs only keys and positions.
-The coordinator merges the logs by version and applies whole batches above the
-region's cut.
+The coordinator merges the logs by version and applies whole batches from the region's
+cut on.
 
 \begin{figure*}[t]
 \centering
