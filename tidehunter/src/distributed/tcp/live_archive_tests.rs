@@ -421,7 +421,14 @@ fn geometry_candidates_order_depth_then_queues_then_the_write_side() {
     );
     // The smallest candidate, which bounds the writers, does not depend on the
     // archive base.
-    for base in [geometry(4, 128), geometry(8, 64), geometry(16, 32)] {
+    for base in [
+        geometry(4, 128),
+        geometry(8, 64),
+        geometry(16, 32),
+        geometry(4, 20),
+        geometry(4, 16),
+        geometry(4, 8),
+    ] {
         assert_eq!(
             geometry_candidates(geometry(4, 128), base).last(),
             Some(&at(1, 16, 1, 16)),
