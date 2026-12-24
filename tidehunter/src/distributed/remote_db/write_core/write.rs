@@ -566,7 +566,7 @@ impl WriteCore {
             // waiting on a sleeping tracker. Two atomic loads; it fires only
             // in the last `cursor_wake_k` slots of the ring, never per write
             // at low concurrency.
-            let live = self.sequencer.next() - self.sequencer.reuse_next();
+            let live = self.sequencer.retained();
             if live + self.publisher.cursor_wake_k() as u64 >= self.sequencer.capacity() as u64 {
                 self.publisher.wake();
             }

@@ -881,7 +881,7 @@ impl WriteCore {
 
     /// Allocated generations whose slot has not yet returned to the ring.
     pub(in crate::distributed::remote_db) fn retained_slots(&self) -> u64 {
-        self.sequencer.next() - self.sequencer.reuse_next()
+        self.sequencer.retained()
     }
 
     /// Retained generations that are not yet PUBLISHED.
