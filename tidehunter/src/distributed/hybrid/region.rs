@@ -151,9 +151,11 @@ pub(crate) struct HybridControlRegion {
     /// Exclusive published floor read immediately before `byte_counter` at this
     /// store. Replay adds only bytes of batches at or above this version.
     pub(crate) published_floor: BatchVersion,
-    /// Highest snapshot head plus `DropCells` floor stored so far, never
-    /// lowered; `{0, 0}` with no region. Open compares it with the recovered
-    /// state cut and refuses a stored index above the recovered end.
+    /// The highest version any stored region named through (its head, the
+    /// `DropCells` floor, the captured cell frontiers and the relocation
+    /// copies), never lowered; `{0, 0}` with no region. Open compares it with
+    /// the recovered state cut and refuses a stored index above the recovered
+    /// end.
     pub(crate) stored_head: BatchVersion,
 }
 

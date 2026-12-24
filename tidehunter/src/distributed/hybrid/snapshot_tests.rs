@@ -12,7 +12,7 @@
 
 use super::config::HybridIndexConfig;
 use super::loader::CutSources;
-use super::region::snapshot_due;
+use super::region::{HybridRegionStore, snapshot_due};
 use super::snapshot::{
     SnapshotBoundary, inject_snapshot_fault, rebuild_control_region, snapshot_pass_due,
     stored_serving_replay_from,
@@ -439,6 +439,62 @@ fn a_dirty_unflushed_cell_below_the_head_holds_the_cut_back() {
     assert!(
         fixture.indexed(3).is_some(),
         "the flushed put must be in a blob"
+    );
+}
+
+/// Writes flushed while a pass runs lie above its head. The stored region names
+/// through them in `stored_head`, which is what the open compares with the
+/// recovered end, and reopens with them.
+///
+/// Negative control: store the head as `stored_head`: it is below the cell's
+/// frontier.
+#[test]
+fn a_flush_during_a_pass_is_covered_by_stored_head() {
+    let mut fixture = Fixture::eager("hybrid-snapshot-flush-during-pass");
+    fixture.put(3);
+    fixture.advance(4);
+    let (entered, resume) = fixture.table.pause_next_pass();
+    let pass = std::thread::scope(|scope| {
+        // Owned here so a failed assertion releases the pass.
+        let resume = resume;
+        let table = Arc::clone(&fixture.table);
+        let pass = scope.spawn(move || table.snapshot().expect("pass"));
+        entered
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the pass parked");
+        fixture.put(5);
+        fixture.advance(6);
+        resume.send(()).expect("resume the pass");
+        pass.join().expect("pass thread")
+    });
+    assert!(pass.stored, "{pass:?}");
+    let path = fixture.dir.path().join(crate::db::CONTROL_REGION_FILE);
+    let region = HybridRegionStore::read(&path)
+        .expect("read the region")
+        .expect("a stored region");
+    let newest = region
+        .region
+        .snapshot()
+        .iter_cells()
+        .map(|cell| cell.last_processed)
+        .max()
+        .expect("cells");
+    assert_eq!(
+        pass.cut,
+        version(4),
+        "premise: the head is below the writes"
+    );
+    assert_eq!(
+        newest,
+        version(6),
+        "premise: the pass flushed the late write"
+    );
+    assert_eq!(region.stored_head, newest);
+    fixture.reopen();
+    assert_eq!(fixture.table.opened_stored_head(), newest);
+    assert_eq!(
+        fixture.indexed(5).map(|position| position.batch()),
+        Some(version(5))
     );
 }
 
