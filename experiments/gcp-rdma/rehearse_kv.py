@@ -2322,6 +2322,10 @@ def qualification_cell(job):
     small["measurement_seconds"] = None
     small["warmup_seconds"] = None
     small["offered_ops_per_second"] = None
+    # A paper cell states its load inside its paper block, not on the job.
+    small.pop("paper", None)
+    small.setdefault("distribution", "uniform")
+    small.setdefault("concurrency", 1)
     return small
 
 
