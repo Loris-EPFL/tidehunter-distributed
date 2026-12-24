@@ -85,6 +85,8 @@ Cross-checks from the network hardware cover the whole client process, including
 
 {{table_irdma}}
 
+{{table_in_rdma_reads_per_write}}
+
 ## Reopen
 
 {{table_reopen_s}}

@@ -1746,6 +1746,8 @@ class ContainerMode:
             return self.start_owner(index, request, case, timeout)
         if action == "tide_stop":
             return self.stop_owner(index, request, case)
+        if action == "owner_nvmet_ports":
+            return {"nvmet_ports": campaign.nvmet_rdma_ports()}
         if action == "snapshot":
             return self.snapshot_host(index, request)
         if action in ("monitor_start", "monitor_stop"):

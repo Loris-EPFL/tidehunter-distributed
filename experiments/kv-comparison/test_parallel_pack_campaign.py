@@ -12,6 +12,8 @@ import device_tier_campaign
 import device_ra_campaign
 
 
+# The fill logs of these fakes carry no probe line; InlineWriteProofTest covers it.
+@mock.patch.object(paper_campaign, "require_inline_writes", new=lambda log_text, controllers: None)
 class ParallelPackProfileTest(unittest.TestCase):
     def test_pack_selections_map_to_the_pack_profile(self):
         for selection in (parallel_pack_campaign.DIST,
