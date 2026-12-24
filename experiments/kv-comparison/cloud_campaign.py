@@ -3721,6 +3721,13 @@ def make_run_config(job, case_root, options, source_revision, deadline_seconds=1
                                                 or options["native_shards"] != shards):
                 raise ValueError("native_shards differs from the planned case")
             options["native_shards"] = shards
+        if "native_read_width" in job:
+            width = job["native_read_width"]
+            if type(width) is not int or not 1 <= width <= 16:
+                raise ValueError("native_read_width must be an integer in 1..16")
+            if "native_read_width" in options and options["native_read_width"] != width:
+                raise ValueError("native_read_width differs from the planned case")
+            options["native_read_width"] = width
     if job["backend"] in TRANSPORTS:
         if "durability_tier" in options:
             raise ValueError("durability_tier was removed from the main line")
@@ -4064,9 +4071,18 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
             mixed_puts = any(job.get("mix", {}).get(name, 0) for name in ("put", "put_batch"))
             # Each read lane opens one grant per owner. A cell without warmup
             # (a cold-cache row) opens them inside the measurement: 4 lanes x 5
-            # owners = 20 exchanges in the W4-K cold cell. A payload read over
-            # owner RPC would add one request per read, far above this bound.
-            metadata_bound = job["read_lanes"] * job.get("owner_count", 5) + 1
+            # owners = 20 exchanges in the W4-K cold cell. After the read-lane
+            # setting was removed, one private read ring per caller opens the
+            # grants; use the caller count when the job has no read_lanes
+            # field. A payload read over owner RPC would add one request per
+            # read, far above this bound.
+            lanes = job.get("read_lanes")
+            if lanes is None:
+                lanes = job.get("concurrency", 1)
+            if type(lanes) is not int or lanes < 1:
+                reasons.append("invalid live NVMe read-lane bound")
+                lanes = 1
+            metadata_bound = lanes * job.get("owner_count", 5) + 1
             read_metadata = counters["metadata_requests"]
             if mixed_puts:
                 valid = True
@@ -4077,7 +4093,7 @@ def qualify_live_nvme_measurement(evidence, job, backend_info=None):
                         reasons.append("invalid live NVMe counter " + name)
                         valid = False
                 if valid:
-                    metadata_bound += job["read_lanes"] * counters["extents_leased"]
+                    metadata_bound += lanes * counters["extents_leased"]
                     read_metadata -= sum(counters[name] for name in WRITE_METADATA_EXCHANGES)
                 # `read_rpc_count` keeps its schema name but, since owner-RPC
                 # payload reads were removed (2d49a9cc, 7955e78d), it counts live
@@ -5210,7 +5226,8 @@ def summarize_case(directory, *, local_mode=False):
         options = normalized["backend"]["options"]
         for planned, option in (("native_durability", "durability"),
                                 ("native_wal_geometry", "native_wal_geometry"),
-                                ("native_shards", "native_shards")):
+                                ("native_shards", "native_shards"),
+                                ("native_read_width", "native_read_width")):
             if planned in job and options.get(option) != job[planned]:
                 raise ValueError(f"native {option} differs from the planned case")
     admit_durability_tier(job, runtime_options(normalized), result / "manifest.json")

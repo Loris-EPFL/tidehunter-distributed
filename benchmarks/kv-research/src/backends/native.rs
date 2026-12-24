@@ -1,4 +1,5 @@
 mod group_barrier;
+mod parallel_get;
 pub mod replay;
 
 #[cfg(test)]
@@ -8,6 +9,7 @@ use crate::backend::{
     BackendInfo, BackendResult, BatchAtomicity, KvBackend, native_error, unsupported,
 };
 use group_barrier::GroupBarrier;
+use parallel_get::ParallelGet;
 use serde::Deserialize;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -63,6 +65,10 @@ struct Options {
     native_wal_geometry: NativeWalGeometry,
     #[serde(default = "default_native_shards")]
     native_shards: usize,
+    /// Threads that read the keys of one native `get_many`: the caller and
+    /// `native_read_width - 1` prestarted helpers. One keeps scalar reads.
+    #[serde(default = "default_native_read_width")]
+    native_read_width: usize,
     /// Per-keyspace value-cache entries; zero disables the cache (the default).
     #[serde(default)]
     value_cache_size: usize,
@@ -73,6 +79,10 @@ fn default_key_count() -> u64 {
 }
 
 fn default_native_shards() -> usize {
+    1
+}
+
+fn default_native_read_width() -> usize {
     1
 }
 
@@ -103,7 +113,8 @@ struct NativeShard {
 
 /// `open` creates a fixed, nonempty set of at most 16 independent databases.
 pub struct NativeBackend {
-    shards: Vec<NativeShard>,
+    parallel: Option<ParallelGet>,
+    shards: Arc<Vec<NativeShard>>,
     shard_filesystem_device_ids: Vec<u64>,
     config: Arc<Config>,
     durability: Durability,
@@ -111,6 +122,7 @@ pub struct NativeBackend {
     path: PathBuf,
     key_count: u64,
     value_cache_size: usize,
+    native_read_width: usize,
     diagnostics: Mutex<NativeWriteDiagnostics>,
 }
 
@@ -118,6 +130,9 @@ fn parse_options(value: &serde_json::Value) -> BackendResult<Options> {
     let options = Options::deserialize(value)?;
     if !(1..=16).contains(&options.native_shards) {
         return Err("native_shards must be between 1 and 16".into());
+    }
+    if !(1..=16).contains(&options.native_read_width) {
+        return Err("native_read_width must be between 1 and 16".into());
     }
     if options.key_count == 0 {
         return Err("native key_count must be positive".into());
@@ -146,6 +161,12 @@ pub fn normalize_options(value: &mut serde_json::Value) -> BackendResult<()> {
         parsed.native_wal_geometry.name().into(),
     );
     options.insert("native_shards".to_owned(), parsed.native_shards.into());
+    if parsed.native_read_width > 1 {
+        options.insert(
+            "native_read_width".to_owned(),
+            parsed.native_read_width.into(),
+        );
+    }
     Ok(())
 }
 
@@ -263,7 +284,8 @@ pub async fn open(
         });
     }
     Ok(NativeBackend {
-        shards,
+        parallel: None,
+        shards: Arc::new(shards),
         shard_filesystem_device_ids,
         config,
         durability: options.durability,
@@ -271,11 +293,32 @@ pub async fn open(
         path: options.path,
         key_count: options.key_count,
         value_cache_size: options.value_cache_size,
+        native_read_width: options.native_read_width,
         diagnostics: Mutex::default(),
     })
 }
 
 impl NativeBackend {
+    /// Start the fixed helper groups for a parallel native `get_many`.
+    ///
+    /// Call once, after opening and before the backend is shared, so every
+    /// helper thread exists before the measurement window.
+    pub fn set_read_width(&mut self, callers: usize) -> BackendResult<()> {
+        if self.native_read_width <= 1 {
+            return Ok(());
+        }
+        if self.parallel.is_some() {
+            return Err("native parallel get is already configured".into());
+        }
+        let shards = Arc::clone(&self.shards);
+        let get = move |key: &[u8]| {
+            let shard = &shards[shard_index(key, shards.len())];
+            shard.db.get(shard.keyspace, key).map_err(native_error)
+        };
+        self.parallel = Some(ParallelGet::new(get, callers, self.native_read_width)?);
+        Ok(())
+    }
+
     fn shard(&self, key: &[u8]) -> &NativeShard {
         // `open` guarantees 1..=16 shards; the hash result is below this count.
         &self.shards[shard_index(key, self.shards.len())]
@@ -397,7 +440,14 @@ impl NativeBackend {
                 Durability::ValueWalBarrier => "foreground native Db operation on a dedicated benchmark worker, including persistence of all currently registered Value-WAL files and their directory".to_owned(),
                 Durability::ValueWalGroupBarrier => "foreground native Db operation on a dedicated benchmark worker, including a Value-WAL persistence barrier shared with concurrent callers".to_owned(),
             },
-            get_many_strategy: "ordered scalar Db::get calls; returned Bytes retained without copying".to_owned(),
+            get_many_strategy: if self.parallel.is_some() {
+                format!(
+                    "native_parallel_get: ordered scalar Db::get calls on {} prestarted reader threads; returned Bytes retained without copying",
+                    self.native_read_width
+                )
+            } else {
+                "native_sequential_get: ordered scalar Db::get calls; returned Bytes retained without copying".to_owned()
+            },
             batch_atomicity: if self.shards.len() == 1 {
                 BatchAtomicity::CrashRecovery
             } else {
@@ -421,6 +471,8 @@ impl NativeBackend {
                 "value_cache_entries_per_keyspace": self.value_cache_size,
                 "value_cache_entries_per_cell": value_cache_entries_per_cell(self.value_cache_size),
                 "native_shards": self.shards.len(),
+                "native_read_width": self.native_read_width,
+                "native_get_many": if self.parallel.is_some() { "native_parallel_get" } else { "native_sequential_get" },
                 "key_bytes": 32,
                 "keyshape_mutexes": KEYSHAPE_MUTEXES,
                 "keyshape_cells_per_mutex": KEYSHAPE_CELLS_PER_MUTEX,
@@ -575,6 +627,9 @@ impl KvBackend for NativeBackend {
     }
 
     async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
+        if let Some(parallel) = &self.parallel {
+            return parallel.get_many(keys);
+        }
         keys.iter()
             .map(|key| {
                 let shard = self.shard(key);
