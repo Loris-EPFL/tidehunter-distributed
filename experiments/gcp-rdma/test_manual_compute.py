@@ -404,6 +404,23 @@ class ManualComputeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(rec['deleted'])
         self.assertNotIn('deleted_utc', rec)
 
+    async def test_chosen_candidates_take_the_slots_and_the_rest_are_deleted(self):
+        self.state.update(host_count=2, candidate_limit=3)
+        self.compute = Compute(self.config, self.state, self.path, self.api)
+        await self.make_vm()
+        for index in (1, 2):
+            await self.compute.create_vm(index, self.config['image'], self.state['deadline'], 'startup')
+        names = [self.state['run_id'] + '-' + str(index) for index in range(3)]
+        fleet = await self.compute.assign_roles([names[2], names[0]])
+        self.assertEqual([(host['name'], host['index'], host['role']) for host in fleet],
+                         [(names[2], 0, 'coordinator'), (names[0], 1, 'owner')])
+        self.assertEqual({name for kind, action, name in self.api.mutations
+                          if kind == 'instance' and action == 'delete'}, {names[1]})
+        self.assertEqual(await self.compute.admit_guests(), fleet)
+        await self.compute.cleanup()
+        self.assertEqual({name for kind, action, name in self.api.mutations
+                          if kind == 'instance' and action == 'delete'}, set(names))
+
     async def test_compact_owned_creation_and_cleanup_boundaries(self):
         self.state['host_count'] = 2
         self.compute = Compute(self.config, self.state, self.path, self.api)

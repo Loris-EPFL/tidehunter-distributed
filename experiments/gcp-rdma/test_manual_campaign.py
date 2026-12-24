@@ -4200,5 +4200,20 @@ class WindowExtensionRuntimeTest(unittest.TestCase):
                     manual.qualify, 'admit_fleet_startup',
                     side_effect=ValueError('qualification lifetime exceeds bound')))
 
+
+class PlacementRoleTests(unittest.TestCase):
+    def test_the_coordinator_gets_a_server_of_its_own_and_owners_spread(self):
+        servers = dict(zip('abcdefg', 'xxyyzzw'))
+        chosen = manual.choose_roles(servers, 6, 2)
+        self.assertEqual(len(set(chosen)), 6)
+        home = servers[chosen[0]]
+        self.assertTrue(all(servers[name] != home for name in chosen[1:]))
+        self.assertTrue(all([servers[n] for n in chosen[1:]].count(s) <= 2 for s in servers.values()))
+
+    def test_strict_owners_need_as_many_servers_as_hosts(self):
+        self.assertIsNone(manual.choose_roles(dict(zip('abcd', 'xxyy')), 3, 1))
+        self.assertEqual(manual.choose_roles(dict(zip('abcd', 'xxyz')), 3, 1),
+                         ['a', 'c', 'd'])
+
 if __name__ == '__main__':
     unittest.main()

@@ -1972,6 +1972,36 @@ def admit_placement(fleet, placements, *, owners_per_server):
         raise ValueError('placement refused, hosts share a physical server: ' + listing)
 
 
+def placement_candidates(selection, host_count):
+    """VMs to create before the roles are chosen by physical server."""
+    if not isinstance(selection, str) or host_count < 2:
+        return host_count
+    if selection.startswith('fair_scaling_'):
+        return 2 * host_count
+    return host_count + 1 if selection.startswith('fair_store_') else host_count
+
+
+def choose_roles(servers, host_count, owners_per_server):
+    """The coordinator and owners among candidates, as names in slot order, or None.
+
+    `servers` maps each candidate to its physical server, in creation order. No
+    owner shares the coordinator's server; owners spread one per server first.
+    """
+    for coordinator, home in servers.items():
+        if home is None:
+            continue
+        for limit in range(1, owners_per_server + 1):
+            used, owners = {}, []
+            for name, server in servers.items():
+                if (server is not None and server != home and used.get(server, 0) < limit
+                        and len(owners) < host_count - 1):
+                    used[server] = used.get(server, 0) + 1
+                    owners.append(name)
+            if len(owners) == host_count - 1:
+                return [coordinator, *owners]
+    return None
+
+
 def _gate(bucket, state):
     """A VM executes its immutable, identity-bound script only after admission."""
     data = json.dumps({'bucket': bucket, 'run_id': state['run_id'], 'source': state['source_sha256'], 'deadline': state['deadline']}, sort_keys=True)
@@ -3311,21 +3341,42 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         await fleet_compute.create_policy()
         fleet = []
         gated = _gate(config['bucket'], fleet_state)
-        for i in range(host_count):
+        selection = spec.get('selection')
+        candidates = placement_candidates(selection, host_count)
+        # Scaling compares owner counts, so each owner needs its own server;
+        # two store owners may share one, as the receipt then shows.
+        owners_per_server = None
+        if isinstance(selection, str):
+            owners_per_server = (1 if selection.startswith('fair_scaling_')
+                                 else 2 if selection.startswith('fair_store_') else None)
+        if candidates > host_count:
+            fleet_state['candidate_limit'] = candidates
+        chosen = None
+        for i in range(candidates):
             await _blocking(_lease_owned, store, parent)
             fleet.append(await fleet_compute.create_vm(i, base_image, fleet_state['deadline'], gated))
+            if candidates > host_count and len(fleet) >= host_count:
+                await fleet_compute.admit_guests()
+                placements = fleet_state['placement_instances']
+                chosen = choose_roles(
+                    {host['name']: placements[host['name']]['physical_host'] for host in fleet},
+                    host_count, owners_per_server)
+                if chosen is not None:
+                    break
+        if candidates > host_count:
+            (out / 'placement-candidates.json').write_bytes(_json(fleet_state['placement_instances']))
+            if chosen is None:
+                raise ValueError('placement refused: no fleet with a lone coordinator among '
+                                 f'{len(fleet)} candidates')
+            fleet = await fleet_compute.assign_roles(chosen)
         if await fleet_compute.admit_guests() != fleet:
             raise RuntimeError('guest fleet identity changed before admission')
-        selection = spec.get('selection')
         if len(fleet) > 1 and isinstance(selection, str) and selection.startswith('fair_'):
             placements = fleet_state['placement_instances']
-            (out / 'placement.json').write_bytes(_json(placements))
+            (out / 'placement.json').write_bytes(_json(
+                {host['name']: {**placements[host['name']], 'slot': host['index']} for host in fleet}))
             # Before any preparation: a refused fleet is deleted by the cleanup.
-            # Scaling compares owner counts, so each owner needs its own server;
-            # two store owners may share one, as the receipt then shows.
-            admit_placement(fleet, placements, owners_per_server=(
-                1 if selection.startswith('fair_scaling_')
-                else 2 if selection.startswith('fair_store_') else None))
+            admit_placement(fleet, placements, owners_per_server=owners_per_server)
         image = {'path': base_image, 'id': str(base_image_id)}
         await _admit_boot_images(fleet_compute, fleet_state, image)
         pair_hosts = fleet[:2]

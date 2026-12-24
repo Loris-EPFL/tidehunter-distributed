@@ -323,7 +323,8 @@ def validate_runtime(config):
             if any(ip.is_loopback or ip.is_multicast or ip.is_unspecified for ip in addresses):
                 raise RuntimeSafetyError('invalid live pair addresses')
         pair_run = reference['object'].split('/')[1]
-        if ({host['name'] for host in pair} != {pair_run + '-0', pair_run + '-1'}
+        if (len({host['name'] for host in pair
+                 if re.fullmatch(re.escape(pair_run) + r'-[0-9]{1,2}', host['name'])}) != 2
                 or str(pair[0]['id']) == str(pair[1]['id'])
                 or pair[0]['zone'] != pair[1]['zone'] or pair[0]['zone'] != config['fleet'][0]['zone']
                 or len({host[key] for host in pair for key in ('internal_ip', 'rdma_ip')}) != 4):
