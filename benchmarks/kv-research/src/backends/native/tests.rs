@@ -1,6 +1,50 @@
 use super::*;
 
 #[tokio::test]
+async fn native_read_width_parallel_get_preserves_order_and_label() {
+    let guard =
+        tempfile::TempDir::with_prefix("kv-research-native-parallel-").expect("test tree");
+    let root = guard.path().to_path_buf();
+    let options = serde_json::json!({
+        "path": root,
+        "durability": "page_cache",
+        "native_read_width": 4
+    });
+    let registry = prometheus::Registry::new();
+    let mut backend = open(&options, &registry).await.unwrap();
+    backend.set_read_width(2).unwrap();
+    let info = backend.info();
+    assert_eq!(info.configuration["native_read_width"], 4);
+    assert_eq!(info.configuration["native_get_many"], "native_parallel_get");
+    assert!(info.get_many_strategy.starts_with("native_parallel_get:"));
+    let keys: Vec<Bytes> = (0_u8..9)
+        .map(|index| {
+            let mut key = [0_u8; 32];
+            key[0] = index;
+            Bytes::from(key.to_vec())
+        })
+        .collect();
+    for (position, key) in keys.iter().enumerate() {
+        backend
+            .put(
+                key.clone(),
+                Bytes::from(format!("value-{position}").into_bytes()),
+            )
+            .await
+            .unwrap();
+    }
+    let values = backend.get_many(&keys).await.unwrap();
+    assert_eq!(values.len(), keys.len());
+    for (position, value) in values.iter().enumerate() {
+        assert_eq!(
+            value.as_deref(),
+            Some(format!("value-{position}").as_bytes())
+        );
+    }
+    backend.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn sampled_native_scalar_write_reports_real_append_and_index_stages() {
     let guard =
         tempfile::TempDir::with_prefix("kv-research-native-write-profile-").expect("test tree");

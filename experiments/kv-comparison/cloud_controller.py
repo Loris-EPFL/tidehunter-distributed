@@ -5012,6 +5012,8 @@ class Controller:
         self.skipped_case_ids = []
         self.case_checkpoints = {}
         self.retried_cases = []
+        self.repeats_started = []
+        self.repeat_stop = None
 
     def _deadline_epoch(self, monotonic):
         return utc().timestamp() + (monotonic - self.clock())
@@ -8629,6 +8631,11 @@ class Controller:
             time.sleep(1)
         return False
 
+    def completed_repeats(self, repeat_jobs):
+        completed = set(self.completed_case_ids)
+        return sorted(repeat for repeat, case_ids in repeat_jobs.items()
+                      if case_ids and all(case_id in completed for case_id in case_ids))
+
     def run(self):
         error = None
         case_finalization_error = None
@@ -8636,6 +8643,7 @@ class Controller:
         report = {"complete": False}
         time_limit_reached = False
         self.stop_requested = False
+        repeat_jobs = {}
         continue_on_case_failure = self.config["spec"].get("continue_on_case_failure", False)
         max_failed_cases = self.config["spec"].get("max_failed_cases", 0)
         try:
@@ -8643,6 +8651,8 @@ class Controller:
             if isinstance(self.config.get("placement"), dict):
                 dump(self.root / "placement.json", self.config["placement"])
             jobs = controller_matrix(self.config["spec"])
+            for job in jobs:
+                repeat_jobs.setdefault(job["repeat"], []).append(job["case_id"])
             archive_limit = cloud_campaign.WRITE_ENGINE_ARCHIVE_LIMIT_BYTES.get(
                 self.config["spec"].get("selection"))
             if archive_limit is not None:
@@ -8704,6 +8714,7 @@ class Controller:
                     result = self.request(index, request, timeout=300)
                     dump(directory / ("host-%d.json" % (index + 1)), result)
             active_block = None
+            ordered_repeats = set()
             queue = deque((position, job, 1) for position, job in enumerate(jobs))
             while queue:
                 position, job, self.case_attempt = queue.popleft()
@@ -8713,7 +8724,27 @@ class Controller:
                     print("case " + job["case_id"] + " skipped: completed in an earlier window", flush=True)
                     self.skipped_case_ids.append(job["case_id"])
                     continue
+                if job["repeat"] not in ordered_repeats:
+                    estimate = job.get("repeat_estimate_seconds")
+                    if estimate is not None:
+                        if type(estimate) is not int or estimate <= 0:
+                            raise ValueError("repeat_estimate_seconds must be a positive integer")
+                        try:
+                            remaining = self.remaining()
+                        except DeadlineError as exc:
+                            raise CampaignTimeLimit("campaign time limit reached") from exc
+                        if remaining < estimate:
+                            self.repeat_stop = {
+                                "repeat": job["repeat"],
+                                "repeat_estimate_seconds": estimate,
+                                "remaining_seconds": round(remaining, 3),
+                            }
+                            raise CampaignTimeLimit("repeat boundary budget reached")
                 self.client_runtime_seconds(self.config["spec"]["case_deadline_seconds"])
+                if job["repeat"] not in ordered_repeats:
+                    ordered_repeats.add(job["repeat"])
+                    if job["repeat"] not in self.repeats_started:
+                        self.repeats_started.append(job["repeat"])
                 if not self.monitoring_complete:
                     raise InfrastructureError("monitoring failed; refusing the next benchmark case")
                 backend = job["backend"]
@@ -8840,7 +8871,12 @@ class Controller:
                 raise RuntimeError("case finalization: " + case_finalization_error)
         except CampaignTimeLimit:
             time_limit_reached = True
-            self.persist("campaign-outcome.json", {"outcome": "campaign time limit reached"})
+            outcome = {"outcome": "campaign time limit reached",
+                       "repeats_started": sorted(self.repeats_started),
+                       "repeats_completed": self.completed_repeats(repeat_jobs)}
+            if self.repeat_stop is not None:
+                outcome["repeat_stop"] = self.repeat_stop
+            self.persist("campaign-outcome.json", outcome)
             if case_finalization_error:
                 error = "case finalization: " + case_finalization_error
         except CampaignStopRequested:
@@ -8892,6 +8928,8 @@ class Controller:
         if isinstance(report, dict):
             report["failed_cases"] = self.failed_cases
             report["skipped_case_ids"] = list(self.skipped_case_ids)
+            report["repeats_started"] = sorted(self.repeats_started)
+            report["repeats_completed"] = self.completed_repeats(repeat_jobs)
         # A continued window that ran every case to an outcome is not aborted:
         # the failed and skipped cases stay listed in the report, and the
         # receipt keeps the truthful incomplete status of the case rows.

@@ -86,12 +86,102 @@ class DeadlineBoundaryTests(unittest.TestCase):
             runtime.persist = lambda name, value: controller.dump(runtime.root / name, value)
             with patch.object(controller, "platform_module", return_value=None):
                 self.assertEqual(runtime.run(),
-                                 {"complete": False, "failed_cases": [], "skipped_case_ids": []})
+                                 {"complete": False, "failed_cases": [], "skipped_case_ids": [],
+                                  "repeats_started": [], "repeats_completed": []})
             runtime.run_case.assert_not_called()
             runtime.export.assert_called_once_with(None)
             self.assertEqual(json.loads((runtime.root / "campaign-outcome.json").read_text()),
-                             {"outcome": "campaign time limit reached"})
+                             {"outcome": "campaign time limit reached", "repeats_started": [],
+                              "repeats_completed": []})
             runtime.terminate.assert_called_once()
+
+    def test_repeat_boundary_guard_stops_before_a_new_repeat(self):
+        config = config_fixture()
+        runtime = controller.Controller(config, clients_fixture(config), clock=lambda: 100)
+        runtime.bootstrap = Mock()
+        runtime.run_case = Mock(return_value={"status": "completed"})
+        runtime.stop_tide = Mock()
+        runtime.stop_backend = Mock()
+        runtime.export = Mock(return_value={"complete": False})
+        runtime.terminate = Mock(return_value={})
+        runtime.work_end = 130
+        jobs = [
+            {"case_id": "r0-case", "backend": "native", "repeat": 0},
+            {"case_id": "r1-case", "backend": "native", "repeat": 1,
+             "repeat_estimate_seconds": 60},
+        ]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(controller, "controller_matrix", return_value=jobs), \
+                patch.object(controller, "platform_module", return_value=None):
+            runtime.root = Path(tmp)
+            runtime.persist = lambda name, value: controller.dump(runtime.root / name, value)
+            report = runtime.run()
+            outcome = json.loads((runtime.root / "campaign-outcome.json").read_text())
+        runtime.run_case.assert_called_once_with(jobs[0])
+        self.assertEqual(report["repeats_started"], [0])
+        self.assertEqual(report["repeats_completed"], [0])
+        self.assertEqual(outcome["outcome"], "campaign time limit reached")
+        self.assertEqual(outcome["repeats_started"], [0])
+        self.assertEqual(outcome["repeats_completed"], [0])
+        self.assertEqual(outcome["repeat_stop"], {
+            "repeat": 1, "repeat_estimate_seconds": 60, "remaining_seconds": 30.0})
+
+    def test_repeat_boundary_stop_keeps_export_reserve(self):
+        config = config_fixture()
+        runtime = controller.Controller(config, clients_fixture(config), clock=lambda: 100)
+        runtime.bootstrap = Mock()
+        runtime.run_case = Mock(return_value={"status": "completed"})
+        runtime.stop_tide = Mock()
+        runtime.stop_backend = Mock()
+        runtime.export = Mock(return_value={"complete": False})
+        runtime.terminate = Mock(return_value={})
+        runtime.export_reserve_seconds = 600
+        runtime.work_end = 130
+        runtime.end = 730
+        jobs = [
+            {"case_id": "r0-case", "backend": "native", "repeat": 0},
+            {"case_id": "r1-case", "backend": "native", "repeat": 1,
+             "repeat_estimate_seconds": 60},
+        ]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(controller, "controller_matrix", return_value=jobs), \
+                patch.object(controller, "platform_module", return_value=None):
+            runtime.root = Path(tmp)
+            runtime.persist = lambda name, value: controller.dump(runtime.root / name, value)
+            report = runtime.run()
+            outcome = json.loads((runtime.root / "campaign-outcome.json").read_text())
+        self.assertEqual(report["repeats_started"], [0])
+        self.assertEqual(outcome["repeat_stop"]["remaining_seconds"], 30.0)
+        # The work budget excluded the 600 s export reserve; the stop happened
+        # with the full reserve still left to export the completed repeat.
+        self.assertEqual(runtime.end - runtime.clock(), 630)
+        self.assertEqual(runtime.end - runtime.work_end, 600)
+        self.assertEqual(runtime.export_reserve_seconds, 600)
+
+    def test_repeat_estimate_absent_or_within_budget_runs_all_repeats(self):
+        for estimate in (None, 25):
+            with self.subTest(estimate=estimate), tempfile.TemporaryDirectory() as tmp:
+                config = config_fixture()
+                runtime = controller.Controller(config, clients_fixture(config), clock=lambda: 100)
+                runtime.bootstrap = Mock()
+                runtime.run_case = Mock(return_value={"status": "completed"})
+                runtime.stop_tide = Mock()
+                runtime.stop_backend = Mock()
+                runtime.export = Mock(return_value={"complete": True})
+                runtime.terminate = Mock(return_value={})
+                runtime.work_end = 130
+                second = {"case_id": "r1-case", "backend": "native", "repeat": 1}
+                if estimate is not None:
+                    second["repeat_estimate_seconds"] = estimate
+                jobs = [{"case_id": "r0-case", "backend": "native", "repeat": 0}, second]
+                with patch.object(controller, "controller_matrix", return_value=jobs), \
+                        patch.object(controller, "platform_module", return_value=None):
+                    runtime.root = Path(tmp)
+                    runtime.persist = lambda name, value: controller.dump(runtime.root / name, value)
+                    report = runtime.run()
+                self.assertEqual(runtime.run_case.call_count, 2)
+                self.assertEqual(report["repeats_started"], [0, 1])
+                self.assertEqual(report["repeats_completed"], [0, 1])
 
     def test_case_never_admits_or_launches_fractional_budget(self):
         for budgets in ((0.5,), (2.0, 0.5)):
