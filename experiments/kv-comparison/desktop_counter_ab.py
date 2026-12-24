@@ -419,6 +419,9 @@ class LocalHarnessController:
             self.dist_root = None
             self.guest_root = None
 
+    # Owners of a desktop run export over TCP: no in-capsule probe to check.
+    probes_inline_writes = False
+
     def failure_owner_evidence(self, directory):
         return {"available": False, "reason": "desktop counter A/B driver"}
 

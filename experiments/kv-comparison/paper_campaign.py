@@ -1891,10 +1891,11 @@ def _require_owner_inline_writes(controller, job, directory, api):
     settings["param_inline_data_size"] = [
         sorted({port["inline_data_size"] for port in owner}) for owner in ports]
     api.dump(path, settings)
-    # Owners with no RDMA port run over TCP (the desktop rehearsal), where the
-    # coordinator probes nothing.
-    if not any(ports):
+    # The desktop rehearsal runs over TCP, where the coordinator probes nothing.
+    if not getattr(controller, "probes_inline_writes", True):
         return
+    if not all(ports):
+        raise RuntimeError("an owner of an RDMA case has no nvmet RDMA port")
     require_inline_writes((directory / "fill" / "client.log").read_text(errors="replace"),
                           job["owner_count"])
 
