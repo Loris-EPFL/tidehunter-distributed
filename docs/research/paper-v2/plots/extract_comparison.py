@@ -91,6 +91,24 @@ def memory_rows(path: Path) -> list:
     return rows
 
 
+def fleet_b_reads(path: Path) -> list:
+    """Point reads of Valkey over RDMA and Kvrocks at 512 B and 4 KiB, 17
+    November: the text quotes them beside the distributed reads at these sizes,
+    which ran with the same later client scheduling and are not drawn."""
+    rows = []
+    for point in json.loads(path.read_text())["figures"]["cross-reads"]:
+        if point["cohort"] != "F2b" or point["backend"] not in ("valkey_rdma", "kvrocks"):
+            continue
+        if point["size"] in (512, 4096):
+            rows.append({"store": point["backend"], "operation": "read", "ack": "synced",
+                         "value_size": point["size"], "callers": point["c"],
+                         "runs": point["repetition_count"], "calls_per_second": point["rate"],
+                         "p50_micros": point["p50"], "p99_micros": point["p99"],
+                         "inflight": point["mean_inflight"], "client_shards": 16,
+                         "client_limited": point["mean_inflight"] < 14})
+    return rows
+
+
 def new_rows(path: Path) -> tuple[list, str]:
     """The TideHunter rows and how single-node TideHunter read its batches."""
     with path.open(newline="") as handle:
@@ -149,20 +167,25 @@ def main() -> int:
     rows = nov10_rows(args.nov10) + memory_rows(args.memory)
     sources = [args.nov10, args.memory]
     single_batch = "none"
+    left_out = []
     if args.new:
         new, single_batch = new_rows(args.new)
         # A distributed read is shown next to the stores only at their sizes.
         sizes = {(r["operation"], r["value_size"]) for r in rows}
-        rows += [r for r in new if r["store"] != "distributed" or r["operation"] == "write"
+        drawn = [r for r in new if r["store"] != "distributed" or r["operation"] == "write"
                  or (r["operation"], r["value_size"]) in sizes]
+        rows += drawn
+        left_out = [r for r in new if r not in drawn]
         sources.append(args.new)
-    mark_client_limits(rows, args.limits)
+    mark_client_limits(rows + left_out, args.limits)
     sources.append(args.limits)
     OUTPUT.write_text(json.dumps({
         "sources": [{"file": p.name, "path": str(p.resolve()),
                      "sha256": hashlib.sha256(p.read_bytes()).hexdigest()} for p in sources],
         "single_node_batch": single_batch,
         "rows": rows,
+        # Quoted in the text, not drawn.
+        "text_rows": left_out + fleet_b_reads(args.memory),
     }, indent=1) + "\n")
     print(f"wrote {len(rows)} rows to {OUTPUT}")
     return 0

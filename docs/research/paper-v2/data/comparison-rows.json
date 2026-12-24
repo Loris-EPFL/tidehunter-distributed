@@ -2109,5 +2109,91 @@
    "client_limited": true,
    "client_shards": 16
   }
+ ],
+ "text_rows": [
+  {
+   "store": "distributed",
+   "operation": "read",
+   "ack": "memory",
+   "value_size": 512,
+   "callers": 16,
+   "runs": 2,
+   "calls_per_second": 148997.80618352484,
+   "p50_micros": 73.8955,
+   "p99_micros": 276.312,
+   "inflight": 14.1,
+   "client_limited": false,
+   "client_shards": 16
+  },
+  {
+   "store": "distributed",
+   "operation": "read",
+   "ack": "memory",
+   "value_size": 4096,
+   "callers": 16,
+   "runs": 2,
+   "calls_per_second": 148483.47786203705,
+   "p50_micros": 73.44300000000001,
+   "p99_micros": 261.057,
+   "inflight": 14.143,
+   "client_limited": false,
+   "client_shards": 16
+  },
+  {
+   "store": "kvrocks",
+   "operation": "read",
+   "ack": "synced",
+   "value_size": 512,
+   "callers": 16,
+   "runs": 1,
+   "calls_per_second": 135573.43275738126,
+   "p50_micros": 99.858,
+   "p99_micros": 145.096,
+   "inflight": 13.75955727330449,
+   "client_shards": 16,
+   "client_limited": true
+  },
+  {
+   "store": "kvrocks",
+   "operation": "read",
+   "ack": "synced",
+   "value_size": 4096,
+   "callers": 16,
+   "runs": 1,
+   "calls_per_second": 126911.06734841291,
+   "p50_micros": 104.119,
+   "p99_micros": 162.067,
+   "inflight": 13.513171392002166,
+   "client_shards": 16,
+   "client_limited": true
+  },
+  {
+   "store": "valkey_rdma",
+   "operation": "read",
+   "ack": "synced",
+   "value_size": 512,
+   "callers": 16,
+   "runs": 2,
+   "calls_per_second": 195360.9126327116,
+   "p50_micros": 52.8875,
+   "p99_micros": 145.49849999999998,
+   "inflight": 11.528303050066985,
+   "client_shards": 16,
+   "client_limited": true
+  },
+  {
+   "store": "valkey_rdma",
+   "operation": "read",
+   "ack": "synced",
+   "value_size": 4096,
+   "callers": 16,
+   "runs": 2,
+   "calls_per_second": 192508.10502407845,
+   "p50_micros": 52.9785,
+   "p99_micros": 114.179,
+   "inflight": 11.068441836287546,
+   "client_shards": 16,
+   "client_limited": true
+  }
  ]
 }

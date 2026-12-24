@@ -36,16 +36,25 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    this series; the build stops without it.
 4. Comparison with other stores: `plots/extract_comparison.py --nov10
    <curve-runs.csv> --memory <cross-figure-manifest-v3.json>
-   --limits <client-limit.csv> [--new <merged.csv>]`
-   writes `data/comparison-rows.json` with the SHA-256 of every source (both
-   TideHunter systems need two runs per case), and
-   `make_figures.py` then draws `figures/eval-compare-{read,write,batch}.pdf`. The
+   --limits <client-limit.csv> --new <merged.csv>` writes
+   `data/comparison-rows.json` with the SHA-256 of every source, and
+   `make_figures.py` draws `figures/eval-compare-{read,write,batch}.pdf`;
+   `make_numbers.py` checks the claims of Section Q7 against the rows.
    New rows carry `set=new` and the labels `th_distributed`, `th_single` and, for
    the batched reads of single-node TideHunter in parallel,
-   `native_parallel_get`; the build stops if the text describes another way of
-   reading than the rows name. The
-   subsection is built only with `\def\withcomparison{}`; turn it on in
-   `main.tex` once the Distributed TideHunter rows are in.
+   `native_parallel_get`; both TideHunter systems need two runs per case.
+
+   Client scheduling: the 3 to 7 November runs issued calls from one loop of the
+   client; the 17 November runs (memory writes and reads at 512 B and 4 KiB) and
+   single-node TideHunter from 16; each distributed TideHunter case used the
+   count of the rows it is set against (1 for its point and batched reads at 64
+   B, 256 B, 1, 8 and 64 KiB; 16 for writes and for reads at 512 B and 4 KiB).
+   The client build of the TideHunter runs differs from that of the other
+   stores. A point is marked client-limited when the client kept fewer than 14
+   of its 16 calls in flight. The client times a call until its task resumes, so
+   a marked latency may include delay inside the client. The 17 November reads
+   at 512 B and 4 KiB of Valkey over RDMA and Kvrocks are quoted in the text,
+   beside the distributed reads at those sizes, and are not drawn.
 
 ## Page limit
 

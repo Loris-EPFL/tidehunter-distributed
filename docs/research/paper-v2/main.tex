@@ -26,12 +26,8 @@
 % Figures fig:setting and fig:after-write add no result that the text does not
 % state. \smallfiguresfalse (or \dropsmallfigures) drops them for the page limit.
 \newif\ifsmallfigures
-\smallfigurestrue
+\smallfiguresfalse % page limit; \smallfigurestrue restores them
 \ifdefined\dropsmallfigures\smallfiguresfalse\fi
-% The comparison with other stores stays out of main.pdf until the Distributed
-% TideHunter rows are in data/comparison-rows.json. \withcomparison builds it.
-\newif\ifcomparison
-\ifdefined\withcomparison\comparisontrue\fi
 \newcommand{\caveat}[1]{\ifcaveats\ \textcolor{red}{[Caveat: #1]}\fi}
 \raggedbottom
 \title{\Large \bf Distributed TideHunter: A Write-Once Value Log\\ over NVMe-over-Fabrics}
@@ -41,26 +37,27 @@
 \maketitle
 
 \begin{abstract}
-Storage engines that keep the write-ahead log as their value store,
+Storage engines that use the write-ahead log as value store,
 such as TideHunter, write each large value once and find it with one read, but
 one machine's SSDs bound their capacity and write bandwidth. Distributing the log
-is delicate: a storage server adds work to every access, and raw
-block writes let a stale writer corrupt the log. We present Distributed
-TideHunter. A value never changes, so the index needs only its position, and the
-log can live on other machines as NVMe-over-Fabrics blocks. One coordinator
+is delicate: a storage server adds work per access, and raw
+block writes let stale writers corrupt it. We present Distributed
+TideHunter. A value never changes, so the index needs only its position: the
+log can live remotely as NVMe-over-Fabrics blocks. One coordinator
 keeps the index and orders all writes, so its egress link, rather than one SSD,
 bounds write bandwidth.
 Version-ordered recovery, fencing and leases give it single-node
-TideHunter's crash guarantees, with one copy of each value and a longer window of
+TideHunter's crash guarantees, with one copy per value and a longer window of
 unfinished writes. With five storage owners on Google Cloud, against one machine
 of the same type, point reads reach
-\val{read.pct.min}--\val{read.pct.max}\% of single-node throughput; median
-latency is \val{netcost.4k}~\us{} higher at 4~KiB with one caller. A single
-writer is slower, \val{d.4k.write-c1.p50} against \val{s.4k.write-c1.p50}~\us,
-while at 4~KiB with 16 callers, batches of 16 writes reach
-\val{times.4k.write-batch-k16-c16} times the single-node rate. Restoring a Sui
+\val{read.pct.min}--\val{read.pct.max}\% of single-node throughput at
+\val{netcost.4k}~\us{} higher median latency at 4~KiB with one caller. A single
+writer is slower (\val{d.4k.write-c1.p50} against \val{s.4k.write-c1.p50}~\us),
+but 16 callers writing batches of 16 reach
+\val{times.4k.write-batch-k16-c16} times the single-node rate at 4~KiB. Restoring a Sui
 mainnet snapshot takes \val{restore.d.minutes} minutes, against
-\val{restore.s.minutes} on one machine.\caveat{The comparison uses six machines
+\val{restore.s.minutes} on one machine; with data in memory, its median latency is
+near Valkey's.\caveat{The comparison uses six machines
 with five data disks against one machine with one disk.}
 \end{abstract}
 
@@ -111,7 +108,9 @@ same machine type. At 4~KiB with one caller, the network round trip adds about
 \val{netcost.4k}~\us{} to the median of a
 point read and makes a single writer slower. Under heavy write load, five owners
 write faster than one machine: at 16~KiB with 16 callers, the distributed store
-writes \val{times.16k.write-c16} times as fast.
+writes \val{times.16k.write-c16} times as fast. Against other key-value stores,
+with data in memory, its median latency is near Valkey's
+(Section~\ref{sec:eval-compare}).
 
 This paper makes three contributions:
 \begin{itemize}
@@ -536,7 +535,7 @@ of callers.}
 \end{figure*}
 
 \section{Evaluation}\label{sec:evaluation}
-The evaluation answers \ifcomparison seven\else six\fi{} questions:
+The evaluation answers seven questions:
 \begin{enumerate}
 \setlength{\itemsep}{0pt}
 \setlength{\parskip}{0pt}
@@ -548,7 +547,7 @@ The evaluation answers \ifcomparison seven\else six\fi{} questions:
 \item[Q5] Do reads stay fast after heavy overwrites, and how long does reopening
   take?
 \item[Q6] How long does restoring a real blockchain state take?
-\ifcomparison\item[Q7] How does it compare with other key-value stores?\fi
+\item[Q7] How does it compare with other key-value stores?
 \end{enumerate}
 
 \subsection{Experimental Setup}\label{sec:eval-setup}
@@ -824,7 +823,6 @@ on one machine in both configurations.
 on both configurations; the distributed one verifies faster.\caveat{One run of
 each.}
 
-\ifcomparison
 \begin{figure*}[t]
 \centering
 \includegraphics{figures/eval-compare-read.pdf}
@@ -861,74 +859,73 @@ reader threads. A ring marks a rate that the client, not the store, limited.}
 \ifx\cmpsinglebatch\cmpnorows\else\ifx\cmpsinglebatch\cmpbatchtext\else
 \errmessage{single-node batched reads in the data are \cmpsinglebatch: rewrite
 the sentence and the caption, then set cmpbatchtext}\fi\fi
-We compare Distributed and single-node TideHunter with Valkey over RDMA and over
-TCP, Garnet, Kvrocks, Cassandra, TiKV and FoundationDB. Each of these other stores
-keeps one copy of each value on five storage hosts; single-node TideHunter runs on
-one machine. Single-node TideHunter has no network hop, while Distributed
-TideHunter and all the other stores do. We therefore draw single-node
-TideHunter as a reference line, the latency of an in-process call at low load, and
-do not rank it against the networked stores. In a batched read, single-node TideHunter
-spreads the 32 keys over reader threads. One client program drove every store with 4{,}096 keys, which
-fit in memory, chosen uniformly, and with 16 callers. A run made 8{,}192 point
-reads, 4{,}096 overwrites or 2{,}048 reads of 32 keys, and most runs took less
-than one second; we report the median over the runs of a case.
-\ifx\cmpsinglebatch\cmpnorows\else Each case of the distributed system ran
-\val{cmp.runs.distributed} and each case of single-node TideHunter
-\val{cmp.runs.single}, on 24 December; the six machines of the distributed runs
-were in six different availability domains.\fi{} Values range from
-64~B to 64~KiB, so a data set is at most 256~MiB, and page caches were not
-dropped. Reads can therefore be served from memory; these runs show neither SSD
-reads nor a sustained write rate, and their numbers are not comparable with those
-of the 350~GB runs above. Figures~\ref{fig:cmp-read}, \ref{fig:cmp-write}
-and~\ref{fig:cmp-batch} show point reads, overwrites and batched reads, latency
-first. A ring in the throughput panels marks a point where
-the client kept fewer than 14 of its 16 calls in flight on average. There the
-client bounded the rate. The latency of a ringed point was taken at that lower
-load and may include delay inside the client, so it is not comparable with the
-latency of other points.
-Neither version of the client kept up with the fastest systems. TideHunter was measured with a later build of the same client. Distributed
-TideHunter issued its calls from as many loops of the client as the rows it is
-compared with: one for the reads and batched reads, as in the runs of 3 to 7
-November, and 16 for the writes, as in the memory writes of 17 November.
-Single-node TideHunter issued its reads from 16 loops.\caveat{Single-node reads
-were scheduled by a newer, faster client than the other stores; for both
-TideHunter systems the client build differs.}
-\ifx\cmpsinglebatch\cmpnorows\else Single-node TideHunter had only
-\val{cmp.single.inflight.min} to \val{cmp.single.inflight.max} of its 16 calls in
-flight, and no network hop.\fi{}\caveat{The
-other stores were measured in November, in short runs, most below one second, and
-on other fleets than TideHunter.}
+We compare both TideHunter systems with Valkey over RDMA and over TCP, Garnet,
+Kvrocks, Cassandra, TiKV and FoundationDB, each of these with one copy of each
+value on five storage hosts. One client program drove every store with 16 callers
+and 4{,}096 values of 64~B to 64~KiB, which fit in memory, without dropping page
+caches. Runs were short, and we report the median over the runs of a case,
+\val{cmp.runs.new} for TideHunter and \val{cmp.runs.others.min} to
+\val{cmp.runs.others.max} for the other stores, which were measured in November on
+other machines. The distributed system's machines were in six availability
+domains. Single-node TideHunter is a reference without a network hop; it spreads
+the 32 keys of a batch over reader threads. Each distributed TideHunter case used
+the same client scheduling as the rows it is compared with.
 
-\ifx\cmpsinglebatch\cmpnorows\else
-\paragraph{Batched reads.} For values of up to \val{cmp.batch.maxsize}~KiB, the
-client kept at least 14 of its 16 calls in flight for the batched reads of
-Distributed TideHunter, Cassandra, FoundationDB, Kvrocks, TiKV and Garnet. There
-the median latency of those five stores was \val{cmp.batch.p50.min} to
-\val{cmp.batch.p50.max} times that of Distributed TideHunter, and their 99th
-percentile at least \val{cmp.batch.p99.min} times. Valkey's measured median was
-lower than that of Distributed TideHunter at every size up to
-\val{cmp.batch.maxsize}~KiB. All but one of these Valkey points are ringed,
-taken with fewer calls in flight, so we do not rank them; at the unringed one,
-over TCP at \val{cmp.batch.maxsize}~KiB, Valkey's median was
-\val{cmp.batch.valkey.p50}~\us{} against \val{cmp.batch.ours.p50}~\us, and its
-99th percentile \val{cmp.batch.valkey.p99}~\us{} against
-\val{cmp.batch.ours.p99}~\us.
+In Figure~\ref{fig:cmp-write}, the top row replies from memory (both TideHunter
+systems, Valkey over RDMA and Kvrocks) and the bottom row after a log sync or
+commit.
 
-\paragraph{Point reads and writes.} Most points of the point reads and of the
-memory writes are ringed, the distributed system's among them, so we show their
-latencies without ranking them.
-\fi
+A ring marks a point where the client, not the store, set the rate, so that rate
+is a lower bound of what the store can do. Latencies there were taken at
+\val{cmp.ring.min} to 14 calls in flight instead of 16, Valkey's at down to
+\val{cmp.ring.valkey.min} and single-node TideHunter's at
+\val{cmp.single.inflight.min} to \val{cmp.single.inflight.max}, and may include
+delay in the client.
 
-\paragraph{Acknowledgement.} The other stores ran from 3 to 7 November with their
-logs synced, two to six runs per case: Valkey synced its append-only file on every
-write, Kvrocks synced the RocksDB log, Garnet replied after its log commit, TiKV
-after the Raft log write and FoundationDB after the transaction commit; Cassandra
-replied after a quorum write to its commit log, whose persistence on the device we
-did not verify. Kvrocks and Valkey over RDMA were also run on 17 November with
-replies from memory, without a log sync, one or two runs per case. Both TideHunter systems reply
-once a value is in a page cache, of the one machine or of an owner.\caveat{Most writes of the
-other stores wait for a synced log; TideHunter's do not.}
-\fi
+\paragraph{Point reads (Figure~\ref{fig:cmp-read}).} At 1~KiB the median read of
+Distributed TideHunter took \val{cmp.read.distributed.1024.p50}~\us, against
+\val{cmp.read.valkey_rdma.1024.p50} for Valkey over RDMA,
+\val{cmp.read.valkey_tcp.1024.p50} over TCP, \val{cmp.read.disk3.min} to
+\val{cmp.read.disk3.max} for Garnet, Kvrocks and Cassandra,
+\val{cmp.read.tikv.1024.p50} for TiKV and
+\val{cmp.read.foundationdb.1024.p50}~\us{} for FoundationDB. At 64~KiB it took
+\val{cmp.read.distributed.65536.p50}~\us, against
+\val{cmp.read.valkey_rdma.65536.p50} for the next store, Valkey over RDMA. At
+512~B and 4~KiB, TideHunter, Valkey and Kvrocks ran with the later client
+scheduling, so these points are not drawn beside the others. At 4~KiB
+TideHunter's median was \val{cmp.read.distributed.4096.p50}~\us, against
+\val{cmp.read.valkey_rdma.4096.p50} for Valkey over RDMA and
+\val{cmp.read.kvrocks.4096.p50} for Kvrocks, and its 99th percentile of
+\val{cmp.read.distributed.4096.p99}~\us{} was above both
+(\val{cmp.read.valkey_rdma.4096.p99} and \val{cmp.read.kvrocks.4096.p99}~\us).
+At 512~B the medians were \val{cmp.read.distributed.512.p50},
+\val{cmp.read.valkey_rdma.512.p50} and \val{cmp.read.kvrocks.512.p50}~\us, and
+the 99th percentiles \val{cmp.read.distributed.512.p99},
+\val{cmp.read.valkey_rdma.512.p99} and \val{cmp.read.kvrocks.512.p99}~\us.
+
+\paragraph{Writes (Figure~\ref{fig:cmp-write}).} Confirmed from memory, the
+median 4~KiB write took \val{cmp.write.distributed.4096.p50}~\us, against
+\val{cmp.write.valkey_rdma.4096.p50} for Valkey over RDMA and
+\val{cmp.write.kvrocks.4096.p50} for Kvrocks, at
+\val{cmp.write.distributed.4096.kops}{,}000 writes per second against
+\val{cmp.write.valkey_rdma.4096.kops}{,}000 and
+\val{cmp.write.kvrocks.4096.kops}{,}000; all three rates are ringed.
+
+\paragraph{Batched reads (Figure~\ref{fig:cmp-batch}).} At 1~KiB the median
+batched read took \val{cmp.read-batch.distributed.1024.p50}~\us, against
+\val{cmp.read-batch.valkey_rdma.1024.p50} and
+\val{cmp.read-batch.valkey_tcp.1024.p50}~\us{} for Valkey over RDMA and TCP and
+\val{cmp.batch.disk.1024.min} to \val{cmp.batch.disk.1024.max}~\us{} for the
+other stores. Valkey over TCP stalled at 8~KiB, with a 99th percentile of
+\val{cmp.read-batch.valkey_tcp.8192.p99}~\us.
+
+\smallskip\noindent\textbf{Answer:} For values that fit in memory, Distributed
+TideHunter reads and writes single values with median latencies near Valkey's and
+below those of the disk-based stores measured here; Valkey over RDMA reads batches
+faster. Larger data sets were not compared.\caveat{The other stores were measured
+on other dates and machines.}\caveat{Most runs took less than one
+second.}\caveat{Most writes of the other stores wait for a synced log;
+TideHunter's do not.}
 
 \section{Related Work}\label{sec:related-work}
 \paragraph{Log-structured and value-separated stores.} LSM stores such as
