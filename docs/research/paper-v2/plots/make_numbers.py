@@ -112,6 +112,11 @@ def comparison_values(rows: list, text_rows: list) -> dict:
         for other in ("valkey_rdma", "kvrocks"):
             check(ours["p99_micros"] > get(other, "read", size)["p99_micros"],
                   f"our 99th percentile at {size} is above {other}")
+    for size in (512, 4096):
+        ours, valkey = get("distributed", "read", size), get("valkey_rdma", "read", size)
+        check(valkey["calls_per_second"] > ours["calls_per_second"]
+              and valkey["client_limited"],
+              f"Valkey over RDMA reads more at {size}, client-limited")
     others = [get(s, "read", 65536) for s in OTHER_STORES]
     check(min(others, key=lambda r: r["p50_micros"]) is get("valkey_rdma", "read", 65536),
           "Valkey over RDMA is the next store at 64 KiB reads")

@@ -906,6 +906,12 @@ At 512~B the medians were \val{cmp.read.distributed.512.p50},
 \val{cmp.read.valkey_rdma.512.p50} and \val{cmp.read.kvrocks.512.p50}~\us, and
 the 99th percentiles \val{cmp.read.distributed.512.p99},
 \val{cmp.read.valkey_rdma.512.p99} and \val{cmp.read.kvrocks.512.p99}~\us.
+Valkey over RDMA also completed more reads per second at both sizes,
+\val{cmp.read.valkey_rdma.4096.kops}{,}000 against
+\val{cmp.read.distributed.4096.kops}{,}000 at 4~KiB and
+\val{cmp.read.valkey_rdma.512.kops}{,}000 against
+\val{cmp.read.distributed.512.kops}{,}000 at 512~B, although the client limited
+its rate.
 
 \paragraph{Writes (Figure~\ref{fig:cmp-write}).} Confirmed from memory, the
 median 4~KiB write took \val{cmp.write.distributed.4096.p50}~\us, against
