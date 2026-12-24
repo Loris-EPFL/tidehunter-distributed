@@ -197,7 +197,9 @@ fn an_operation_failure_latches_and_returns_neutral_values() {
         .expect("fixture handle is exclusive")
         .close()
         .expect("fixture closes");
+    assert!(!storage.failed(), "no operation failed yet");
     assert_eq!(storage.get(b"key-0001"), None);
+    assert!(storage.failed(), "the failed get is visible to the loops");
     let failure = storage
         .failure()
         .expect("the closed database latches a failure");

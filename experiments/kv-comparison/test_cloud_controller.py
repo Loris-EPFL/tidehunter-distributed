@@ -296,6 +296,46 @@ class ContinuedWindowTests(unittest.TestCase):
             self.assertTrue((Path(tmp) / "cases" / (case + ".attempt1") / "client.log").is_file())
             runtime.reset_case.assert_called_once_with(case)
 
+    def test_a_retry_that_the_work_time_cannot_hold_is_refused(self):
+        config = self._continued_config()
+        jobs = controller.controller_matrix(config["spec"])
+        sized = dict(jobs[1], measurement_sizing={"case_deadline_seconds": 600, "expected_case_seconds": 200})
+        # (job, seconds of the failed attempt, work seconds left after it, retried)
+        for name, job, attempt, left, retried in (
+                ("the attempt does not fit", jobs[1], 620, 64, False),
+                ("the attempt fits", jobs[1], 620, 620, True),
+                ("the case estimate does not fit", sized, 1, 100, False),
+                ("the case estimate fits", sized, 1, 200, True)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                now, ran = [100.0], []
+                matrix = [jobs[0], job, *jobs[2:]]
+
+                def run_case(ran_job):
+                    ran.append(ran_job["case_id"])
+                    (Path(runtime.root) / "cases" / ran_job["case_id"]).mkdir(parents=True)
+                    if ran.count(ran_job["case_id"]) == 1 and ran_job is job:
+                        now[0] += attempt
+                        runtime.work_end = now[0] + left
+                        raise controller.DeadlineError("paper phase deadline reached")
+                    return {"status": "completed"}
+
+                runtime = self._runtime(config, tmp, run_case)
+                runtime.clock = lambda: now[0]
+                with patch.object(controller, "platform_module", return_value=None), \
+                        patch.object(controller, "controller_matrix", return_value=matrix):
+                    report = runtime.run()
+                self.assertEqual(ran.count(job["case_id"]), 2 if retried else 1)
+                self.assertEqual(runtime.reset_case.call_count, int(retried))
+                if retried:
+                    self.assertEqual(report["failed_cases"], [])
+                else:
+                    [failed] = report["failed_cases"]
+                    self.assertEqual(failed["case_id"], job["case_id"])
+                    self.assertIn("not retried: %d s of work time left" % left, failed["error"])
+                    self.assertEqual(runtime.retried_cases, [])
+                    # The other cases still run.
+                    self.assertEqual(len(ran), len(jobs))
+
     def test_lost_host_and_owner_start_failure_stop_the_window(self):
         for error, guard, runs in (
                 (controller.InfrastructureError("guest operation failed: x"),
