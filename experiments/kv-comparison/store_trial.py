@@ -52,6 +52,11 @@ _TIKV = {
 
 # name -> store. `chart` says which write chart a store may join: "memory"
 # replies before a sync, "synced" waits for its log.
+# A store's own `fill_floor` (keys per second) and `case_seconds` replace these.
+# At 45,000 keys/s the fill takes 33 minutes: TiKV, run last, still fits the
+# window.
+STORE_CASE_SECONDS = 2700
+
 STORES = {
     "tidehunter": {
         # `live_io_queues` carries the reads: 8 gave 2.2 times 4 on one owner.
@@ -60,7 +65,8 @@ STORES = {
     },
     "kvrocks": {"kind": "kvrocks", "chart": "memory", "settings": _KVROCKS, "blobs": False},
     "kvrocks-blob": {"kind": "kvrocks", "chart": "memory", "settings": _KVROCKS_BLOB, "blobs": True},
-    "tikv": {"kind": "tikv", "chart": "synced", "settings": _TIKV, "blobs": True},
+    "tikv": {"kind": "tikv", "chart": "synced", "settings": _TIKV, "blobs": True,
+             "fill_floor": 45_000, "case_seconds": 3000},
 }
 TRIAL_STORES = ("tidehunter", "kvrocks", "kvrocks-blob", "tikv")
 
@@ -77,11 +83,11 @@ CLIENT_CPU_SATURATION = 0.9
 FILL_REPORT_SECONDS = 120
 
 
-def limits(test=None):
+def limits(test=None, fill_floor=MIN_FILL_KEYS_PER_SECOND):
     """Server limits and stop rules; `test` replaces them in a correctness run."""
     values = {"server_cpus": SERVER_CPUS, "server_memory_mib": SERVER_MEMORY_MIB,
               "rates": RATE_FLOORS, "share_in_calls": MIN_SHARE_IN_CALLS,
-              "fill_keys_per_second": MIN_FILL_KEYS_PER_SECOND,
+              "fill_keys_per_second": fill_floor,
               "fill_report_seconds": FILL_REPORT_SECONDS, "network_proof": True,
               "settings": {}, "wrong_settings": {}}
     unknown = set(test or {}) - set(values)

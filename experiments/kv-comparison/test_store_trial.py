@@ -114,6 +114,35 @@ class Settings(unittest.TestCase):
 
 
 class Admission(unittest.TestCase):
+    def test_a_failing_reread_is_recorded_and_only_wrong_data_fails_the_case(self):
+        wrong = [False]
+
+        class Api:
+            @staticmethod
+            def reports_wrong_data(directory):
+                return wrong[0]
+
+        def fails():
+            raise RuntimeError("the 8 I/O queues were never observed")
+
+        cells, error = store_trial_case.contained_reread(fails, Path("x"), Api)
+        self.assertEqual(cells, [])
+        self.assertIn("never observed", error)
+        wrong[0] = True
+        with self.assertRaises(RuntimeError):
+            store_trial_case.contained_reread(fails, Path("x"), Api)
+        self.assertEqual(store_trial_case.contained_reread(lambda: [1], Path("x"), Api), ([1], None))
+
+    def test_only_tikv_has_its_own_fill_floor_and_case_limit(self):
+        jobs = next_fleet_campaign.cells_for(next_fleet_campaign.TRIAL)
+        self.assertEqual({job["store"]: (job["fill_floor_keys_per_second"], job["case_limit_seconds"])
+                          for job in jobs},
+                         {"tidehunter": (100_000, 2700), "kvrocks": (100_000, 2700),
+                          "kvrocks-blob": (100_000, 2700), "tikv": (45_000, 3000)})
+        for job in jobs:
+            fill = job["keys"] // job["fill_floor_keys_per_second"]
+            self.assertLess(fill, store_trial_case.fill_deadline_seconds(job))
+
     def test_the_trial_fleet_runs_four_stores_without_test_limits(self):
         selection = next_fleet_campaign.TRIAL
         spec = next_fleet_campaign.cloud_spec(selection)

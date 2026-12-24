@@ -47,7 +47,9 @@ def trial_jobs(selection):
         plan = store_trial.STORES[store]
         common = {"case_id": f"T{index:02d}-{store}", "case_kind": "store_trial", "store": store,
                   "selection": selection, "value_size": 4096, "keys": keys, "repeat": 0,
-                  "owner_count": store_trial.STORAGE_HOSTS, "cells": store_trial.trial_cells()}
+                  "owner_count": store_trial.STORAGE_HOSTS, "cells": store_trial.trial_cells(),
+                  "fill_floor_keys_per_second": plan.get("fill_floor", store_trial.MIN_FILL_KEYS_PER_SECOND),
+                  "case_limit_seconds": plan.get("case_seconds", store_trial.STORE_CASE_SECONDS)}
         if plan["kind"] == "tidehunter":
             job = copy.deepcopy(template)
             job.pop("repeat_estimate_seconds", None)
@@ -66,11 +68,17 @@ def trial_jobs(selection):
     return jobs
 
 
+def job_limits(job):
+    """The server limits and stop rules of one job."""
+    return store_trial.limits(job.get("test_limits"), job["fill_floor_keys_per_second"])
+
+
 def fill_deadline_seconds(job):
-    """A fill slower than the floor, or cells that do not end, hit this bound."""
+    """A fill slower than the floor, or cells that do not end, hit this bound;
+    the job's case limit bounds it too."""
     cells = sum(cell["seconds"] + 30 for cell in job["cells"])
-    floor = store_trial.limits(job.get("test_limits"))["fill_keys_per_second"]
-    return job["keys"] // max(1, floor) + cells + 600
+    floor = job_limits(job)["fill_keys_per_second"]
+    return min(job["keys"] // max(1, floor) + cells + 600, job["case_limit_seconds"])
 
 
 def client_config(job, options, revision, deadline_seconds, cells=None):
@@ -122,6 +130,13 @@ def reread(controller, job, options, floors, directory, environment):
     """
     queues, cells = job["reread"]["io_queues"], job["reread"]["cells"]
     directory.mkdir()
+    # The first client's controllers must be gone, or their queue count would
+    # be taken for the reopened one's.
+    gone_by = time.monotonic() + 60
+    while controller.local_mode is None and queue_geometry_problems(job)[0]:
+        if time.monotonic() >= gone_by:
+            raise RuntimeError("the first client's NVMe controllers did not disconnect")
+        time.sleep(1)
     deadline_seconds = fill_deadline_seconds({**job, "cells": cells})
     config = client_config(job, requeued_options(options, directory, queues),
                            controller.config["source_revision"], deadline_seconds, cells)
@@ -145,6 +160,20 @@ def reread(controller, job, options, floors, directory, environment):
     if [cell["name"] for cell in found] != [cell["name"] for cell in cells]:
         raise RuntimeError("the reopened database has cells without a result")
     return found
+
+
+def contained_reread(run, directory, api_module):
+    """`(cells, None)` of `run()`, or `([], error)` when it failed.
+
+    The reread is an extra: its failure must not fail the first case, which would
+    end the window before the other stores run. Wrong data still does.
+    """
+    try:
+        return run(), None
+    except RuntimeError as error:
+        if api_module.reports_wrong_data(directory):
+            raise
+        return [], f"{type(error).__name__}: {error}"[:2000]
 
 
 def server_options(store, data_addresses, pd_address):
@@ -362,7 +391,7 @@ def run_case(controller, job, api_module):
         raise api_module.SafetyError("test limits are for local correctness runs, never a cloud fleet")
     job = dict(job)
     api_module.apply_case_namespace(job, job, controller.config["prefix"])
-    floors = store_trial.limits(job.get("test_limits"))
+    floors = job_limits(job)
     floors["client_cpus"] = os.cpu_count()
     floors["data_address"] = controller.config["fleet"]["coordinator"]["rdma_address"]
     store = job["store"]
@@ -424,13 +453,18 @@ def run_case(controller, job, api_module):
         watch()
         cells = json.loads((directory / "result/cells.json").read_text())
         planned = [cell["name"] for cell in job["cells"]]
-        if "reread" in job:
-            again = reread(controller, job, options, floors, directory / "reread",
-                           api_module.environment(controller.config))
-            cells += again
-            planned += [cell["name"] for cell in again]
         receipt["cells"] = cells
         receipt["fill"] = watch.fill
+        if "reread" in job:
+            again, error = contained_reread(
+                lambda: reread(controller, job, options, floors, directory / "reread",
+                               api_module.environment(controller.config)),
+                directory / "reread", api_module)
+            if error:
+                receipt["reread_error"] = error
+                print(f"store-trial {job['case_id']}: reread failed: {error}", flush=True)
+            cells += again
+            planned += [cell["name"] for cell in again]
         receipt["time_inside_calls"] = {cell["name"]: store_trial.time_inside_calls(cell)
                                         for cell in cells if cell.get("exposure_ns")}
         receipt["client_limited"] = {cell["name"]: share for cell in cells

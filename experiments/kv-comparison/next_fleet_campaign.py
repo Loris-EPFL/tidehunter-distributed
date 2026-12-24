@@ -170,8 +170,8 @@ W2_MODELED_SECONDS = (45 + 65) * 60
 STORE_RESERVATION_HOURS = 1
 STORE_CASE_DEADLINE_SECONDS = 1800
 TRIAL_RESERVATION_HOURS = 3
-# One store: start, fill 360 GB, five cells, removal.
-TRIAL_CASE_DEADLINE_SECONDS = 2700
+# The longest store: start, a fill at TiKV's floor, five cells, removal.
+TRIAL_CASE_DEADLINE_SECONDS = 3000
 # Wall seconds expected of one 38-case repeat, stamped on the first job of each
 # repeat. Later repeats use the longest finished one when that is longer.
 STORE_REPEAT_ESTIMATE_SECONDS = 720
