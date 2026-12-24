@@ -175,6 +175,13 @@ class SuiRestoreParsingTest(unittest.TestCase):
 
 
 class SuiRestoreSchemaAndInputTest(unittest.TestCase):
+    def test_only_a_memory_controller_kill_counts_as_the_memory_limit(self):
+        log = ("[1.0] Memory cgroup out of memory: Killed process 42 (sui-tool) total-vm:1kB\n"
+               "[2.0] Killed process 7 (other)\n")
+        self.assertTrue(sui._oom_killed(42, log))
+        self.assertFalse(sui._oom_killed(4, log))
+        self.assertFalse(sui._oom_killed(7, log))
+
     def test_restore_command_parallel_flags_and_native_mode(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -207,6 +214,15 @@ class SuiRestoreSchemaAndInputTest(unittest.TestCase):
                     config, base_job, deploy_root, input_root, restore_root)
             self.assertNotIn("TH_SYNC_WRITES", env)
             self.assertEqual(tool, binary)
+            self.assertEqual(argv[0], str(binary))
+            _, limited, _ = sui._restore_command(
+                config, {**base_job, "sui_tool_memory_max_mib": 2048},
+                deploy_root, input_root, restore_root)
+            self.assertEqual(limited[:2], ["systemd-run", "--scope"])
+            self.assertIn("--property=MemoryMax=2048M", limited)
+            self.assertIn("--property=MemorySwapMax=0", limited)
+            self.assertEqual(limited[limited.index("prlimit") + 1:],
+                             ["--nofile=524288:524288", *argv])
             self.assertIn("--num-verify-threads", argv)
             self.assertEqual(argv[argv.index("--num-verify-threads") + 1], "16")
             self.assertIn("--num-parallel-ingest", argv)

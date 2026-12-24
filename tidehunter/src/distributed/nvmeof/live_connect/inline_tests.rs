@@ -214,6 +214,11 @@ fn the_cap_covers_the_disk_and_every_path_disk() {
     for disk in ["nvme3c4n2", "nvme13c4n1", "nvme3c4n11"] {
         assert_eq!(limit(disk), "1024", "{disk}");
     }
+    // A path disk that is listed and gone before its write is skipped.
+    std::os::unix::fs::symlink(root.path().join("removed"), root.path().join("nvme3c5n1")).unwrap();
+    std::fs::write(root.path().join("nvme3n1/queue/max_sectors_kb"), "1024").unwrap();
+    limit_disks(root.path(), "nvme3n1", 4).unwrap();
+    assert_eq!(limit("nvme3n1"), "4");
     // A disk that is still there and takes no limit fails the whole.
     std::fs::remove_dir_all(root.path().join("nvme3c4n1/queue")).unwrap();
     let error = limit_disks(root.path(), "nvme3n1", 4).unwrap_err();

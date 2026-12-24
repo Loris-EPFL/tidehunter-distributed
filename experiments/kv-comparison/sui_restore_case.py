@@ -1151,6 +1151,14 @@ def _restore_command(config, job, deploy_root, input_root, restore_root):
     if runtime_lib.is_dir():
         env["LD_LIBRARY_PATH"] = str(runtime_lib) + (
             ":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+    memory_max = job.get("sui_tool_memory_max_mib")
+    if memory_max:
+        # A scope execs the tool in place, so its PID and process group stay.
+        # Past the limit the kernel kills the tool instead of the host stalling.
+        argv = ["systemd-run", "--scope", "--quiet", "--collect",
+                f"--unit=sui-restore-{os.getpid()}-{time.monotonic_ns()}",
+                f"--property=MemoryMax={int(memory_max)}M", "--property=MemorySwapMax=0", "--",
+                "prlimit", "--nofile=524288:524288", *argv]
     return binary, argv, env
 
 
@@ -1713,6 +1721,12 @@ class _RestoreMonitor:
                 continue
 
 
+def _oom_killed(pid, kernel_log):
+    """True when the kernel's memory controller killed this process."""
+    return any(f"Killed process {pid} " in line and "emory" in line
+               for line in kernel_log.splitlines())
+
+
 def _run_restore_process(controller, job, workspace, deploy_root, input_root,
                         restore_root, phase_state, stop_event, watchdog_event,
                         watchdog_reason, receipt, deadline, monitor, *, events=None):
@@ -1858,6 +1872,12 @@ def _run_restore_process(controller, job, workspace, deploy_root, input_root,
                 pass
             time.sleep(0.5)
     phase_state["phase_seconds"] = round(time.monotonic() - began, 3)
+    if (rc == -signal.SIGKILL and job.get("sui_tool_memory_max_mib")
+            and not (timed_out or watchdog_triggered or throughput_triggered
+                     or stop_event.is_set())):
+        kernel_log = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=30).stdout
+        if _oom_killed(process.pid, kernel_log):
+            receipt["memory_limit_kill_mib"] = job["sui_tool_memory_max_mib"]
     final_snapshot = _strict_verify_snapshot(
         verify_state, expected_objects, time.monotonic())
     final_guard = dict(final_snapshot)
@@ -2092,6 +2112,9 @@ def run_case(controller, job, api_module):
                       and not restore_info.get("timed_out")
                       and not watchdog_event.is_set())
         if not restore_ok:
+            if "memory_limit_kill_mib" in receipt:
+                raise RuntimeError("memory limit: the kernel killed sui-tool at MemoryMax "
+                                   f"{receipt['memory_limit_kill_mib']} MiB")
             guard = ((restore_info.get("strict_verify") or {}).get("guard") or {})
             if guard.get("triggered"):
                 raise RuntimeError(
