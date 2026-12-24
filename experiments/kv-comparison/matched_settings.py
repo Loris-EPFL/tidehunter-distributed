@@ -24,6 +24,22 @@ import re
 
 import yaml
 
+# The coordinator probes every new writable RDMA controller before its first
+# write and logs the result under the controller's subsystem name.
+_INLINE_PROBE = re.compile(
+    r"-p(\d{8})-[^\s:]*: in-capsule writes of \d+ bytes proven \(16 KiB: (yes|no)\)")
+
+
+def require_inline_writes(log_text, owners):
+    """Refuse a log that lacks a 16 KiB proof for some owner or shows a fallback."""
+    results = _INLINE_PROBE.findall(log_text)
+    proven = {partition for partition, verdict in results if verdict == "yes"}
+    fallbacks = sum(verdict == "no" for _, verdict in results)
+    if fallbacks or len(proven) < owners:
+        raise RuntimeError(
+            f"16 KiB in-capsule writes not proven: {len(proven)} of {owners} owners "
+            f"yes, {fallbacks} fallbacks")
+
 
 class MatchedSettingsError(ValueError):
     """A pair of arms is not matched or its evidence is incomplete."""

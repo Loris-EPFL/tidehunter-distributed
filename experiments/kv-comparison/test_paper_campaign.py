@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cloud_campaign
+import matched_settings
 import paper_campaign
 
 
@@ -26,12 +27,16 @@ class InlineWriteProofTest(unittest.TestCase):
             paper_campaign._require_owner_inline_writes(controller, job, Path(tmp), mock.Mock())
 
     def test_only_a_yes_proof_for_every_owner_passes(self):
-        yes = "nvme0: in-capsule writes of 16384 bytes proven (16 KiB: yes)\n"
-        no = "nvme1: in-capsule writes of 4096 bytes proven (16 KiB: no)\n"
-        paper_campaign.require_inline_writes(yes * 5, 5)
-        for log in (yes * 4, yes * 5 + no, ""):
+        def line(owner, verdict="yes"):
+            return (f"nvmeof nqn.x:db-ab-p{owner:08d}-sub-1-2: in-capsule writes of 16384 "
+                    f"bytes proven (16 KiB: {verdict})\n")
+
+        every = "".join(line(owner) for owner in range(5))
+        matched_settings.require_inline_writes(every, 5)
+        # A second proof of one owner never covers a missing one.
+        for log in (every.replace(line(4), line(3)), every + line(1, "no"), ""):
             with self.subTest(log=log), self.assertRaisesRegex(RuntimeError, "not proven"):
-                paper_campaign.require_inline_writes(log, 5)
+                matched_settings.require_inline_writes(log, 5)
 
 
 class JobBuilderTest(unittest.TestCase):
@@ -673,7 +678,7 @@ class ReopenStampTest(unittest.TestCase):
 
 
 # The fill logs of these fakes carry no probe line; InlineWriteProofTest covers it.
-@mock.patch.object(paper_campaign, "require_inline_writes", new=lambda log_text, controllers: None)
+@mock.patch.object(paper_campaign.matched_settings, "require_inline_writes", new=lambda log_text, controllers: None)
 class HarnessCaseTest(unittest.TestCase):
     """One parallel case: fill, reopen probe, then the caller-shaped workloads."""
 
@@ -2103,7 +2108,7 @@ class DeviceReportTest(unittest.TestCase):
 
 
 # The fill logs of these fakes carry no probe line; InlineWriteProofTest covers it.
-@mock.patch.object(paper_campaign, "require_inline_writes", new=lambda log_text, controllers: None)
+@mock.patch.object(paper_campaign.matched_settings, "require_inline_writes", new=lambda log_text, controllers: None)
 class PerPhaseReadCounterTest(unittest.TestCase):
     def test_parse_raw_reads_write_stall_counters(self):
         raw = paper_campaign._parse_raw(

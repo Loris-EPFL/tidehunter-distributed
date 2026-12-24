@@ -198,9 +198,11 @@ class RemoteStoreUseTest(unittest.TestCase):
 
         def restore(*args, **kwargs):
             restore_root, receipt = args[5], args[10]
-            if log is not None:
-                (args[2] / "logs").mkdir(parents=True, exist_ok=True)
-                (args[2] / "logs/sui-tool.log").write_text(log)
+            # The owner is on GCP, so its coordinator proved the in-capsule writes.
+            proof = ("nvmeof nqn.x:db-ab-p00000000-sub-1: in-capsule writes of 16384 "
+                     "bytes proven (16 KiB: yes)\n")
+            (args[2] / "logs").mkdir(parents=True, exist_ok=True)
+            (args[2] / "logs/sui-tool.log").write_text(proof + (log or ""))
             for namespace in USED:
                 store = restore_root / namespace
                 store.mkdir(parents=True)

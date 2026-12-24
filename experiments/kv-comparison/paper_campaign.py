@@ -1867,20 +1867,6 @@ def _read_delta(before, after):
             for index in before}
 
 
-# The coordinator probes every new writable RDMA controller before its first
-# write and logs the result.
-_INLINE_PROBE = re.compile(r"in-capsule writes of \d+ bytes proven \(16 KiB: (yes|no)\)")
-
-
-def require_inline_writes(log_text, controllers):
-    """Refuse a fill whose log lacks a 16 KiB proof for every owner or shows a fallback."""
-    results = _INLINE_PROBE.findall(log_text)
-    if "no" in results or len(results) < controllers:
-        raise RuntimeError(
-            f"16 KiB in-capsule writes not proven: {results.count('yes')} yes, "
-            f"{results.count('no')} no, {controllers} owners")
-
-
 def _require_owner_inline_writes(controller, job, directory, api):
     """Check the fill's probe lines and record each owner's port size as extra evidence."""
     ports = [controller.request(owner, {"action": "owner_nvmet_ports", "case_id": job["case_id"]},
@@ -1896,8 +1882,8 @@ def _require_owner_inline_writes(controller, job, directory, api):
         return
     if not all(ports):
         raise RuntimeError("an owner of an RDMA case has no nvmet RDMA port")
-    require_inline_writes((directory / "fill" / "client.log").read_text(errors="replace"),
-                          job["owner_count"])
+    matched_settings.require_inline_writes(
+        (directory / "fill" / "client.log").read_text(errors="replace"), job["owner_count"])
 
 
 def _between_phase_sample(controller, job, owner_count):
