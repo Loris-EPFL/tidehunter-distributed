@@ -22,6 +22,10 @@ ARMS = {"d": "w1-rows.json", "s": "w3-rows.json", "c": "wc-rows.json"}
 # Single-node batched reads in parallel, when that series exists.
 PARALLEL = "batch-parallel-rows.json"
 ARM_KEYS = {"distributed": "d", "single-node": "s"}
+OTHER_STORES = ("valkey_rdma", "valkey_tcp", "garnet", "kvrocks", "cassandra", "tikv",
+                "foundationdb")
+# The stores the comparison text names as slower in batched reads.
+SLOWER_STORES = ("cassandra", "foundationdb", "kvrocks", "tikv", "garnet")
 WRITE_NAMES = ["write-c1", "write-c8", "write-c16", "sweep-write-c64"]
 
 
@@ -49,6 +53,72 @@ def single_node(rows: dict, size: str, name: str) -> dict:
     if name.startswith("read-batch") and ("p", size, name) in rows:
         return rows["p", size, name]
     return rows["s", size, name]
+
+
+def times_word(count: int) -> str:
+    return {1: "once", 2: "twice"}.get(count, f"{count} times")
+
+
+def comparison_values(rows: list) -> dict:
+    """Numbers of the comparison text, once both TideHunter systems are in."""
+    by_key = {(r["store"], r["operation"], r["ack"], r["value_size"]): r for r in rows}
+    values = {}
+    for arm, store in (("distributed", "distributed"), ("single", "single-node")):
+        runs = sorted({r["runs"] for r in rows if r["store"] == store})
+        if not runs:
+            return {}
+        values[f"cmp.runs.{arm}"] = " to ".join(times_word(n) for n in (runs[:1] if len(runs) == 1
+                                                               else [runs[0], runs[-1]]))
+    inflight = [r["inflight"] for r in rows if r["store"] == "single-node"]
+    values["cmp.single.inflight.min"] = f"{min(inflight):.1f}"
+    values["cmp.single.inflight.max"] = f"{max(inflight):.1f}"
+
+    # The text says the distributed system used as many client loops as the rows
+    # it is compared with: reads with November, memory writes with 17 November.
+    for (store, operation, ack, size), row in by_key.items():
+        if store != "distributed":
+            continue
+        partner_ack = "memory" if operation == "write" else "synced"
+        for other in OTHER_STORES:
+            partner = by_key.get((other, operation, partner_ack, size))
+            if partner and partner["client_shards"] != row["client_shards"]:
+                raise ValueError(f"client loops differ at {operation} {size}: {other}")
+
+    # Batched reads where neither side is bounded by the client: the latency of
+    # the named stores over the distributed one.
+    p50, p99, sizes = [], [], set()
+    for (store, operation, ack, size), row in by_key.items():
+        if store not in SLOWER_STORES or operation != "read-batch":
+            continue
+        ours = by_key.get(("distributed", operation, "memory", size))
+        if ours and not ours["client_limited"] and not row["client_limited"]:
+            p50.append(row["p50_micros"] / ours["p50_micros"])
+            p99.append(row["p99_micros"] / ours["p99_micros"])
+            sizes.add(size)
+    if min(p50) <= 1 or min(p99) <= 1:
+        raise ValueError("a named store is not slower in batched reads: rewrite the text")
+    values["cmp.batch.p50.min"] = f"{min(p50):.1f}"
+    values["cmp.batch.p50.max"] = f"{max(p50):.0f}"
+    values["cmp.batch.p99.min"] = f"{min(p99):.1f}"
+    values["cmp.batch.maxsize"] = f"{max(sizes) // 1024}"
+    # Every named store is unringed at these sizes, or the sentence is wrong.
+    for size in sizes | {64, 256, 1024, 8192}:
+        for store in SLOWER_STORES + ("distributed",):
+            ack = "memory" if store == "distributed" else "synced"
+            if size <= max(sizes) and by_key[store, "read-batch", ack, size]["client_limited"]:
+                raise ValueError(f"{store} is ringed at {size}: rewrite the batched-read text")
+    # The one Valkey batched point below that size which the client did not limit.
+    open_valkey = sorted((s, size) for (s, o, a, size), r in by_key.items()
+                         if s.startswith("valkey") and o == "read-batch" and size <= max(sizes)
+                         and not r["client_limited"])
+    if open_valkey != [("valkey_tcp", max(sizes))]:
+        raise ValueError(f"unringed Valkey batched points changed: {open_valkey}")
+    theirs = by_key["valkey_tcp", "read-batch", "synced", max(sizes)]
+    ours = by_key["distributed", "read-batch", "memory", max(sizes)]
+    for name, row in (("valkey", theirs), ("ours", ours)):
+        values[f"cmp.batch.{name}.p50"] = thousands(row["p50_micros"])
+        values[f"cmp.batch.{name}.p99"] = thousands(row["p99_micros"])
+    return values
 
 
 def row_values(rows: dict) -> dict:
@@ -235,12 +305,7 @@ def main() -> int:
         single_batch = data["single_node_batch"]
         runs = sorted({r["runs"] for r in data["rows"]
                        if r["store"] in ("distributed", "single-node")})
-        inflight = [r["inflight"] for r in data["rows"] if r["store"] == "single-node"]
-        if inflight:
-            values["cmp.single.inflight.min"] = f"{min(inflight):.1f}"
-            values["cmp.single.inflight.max"] = f"{max(inflight):.1f}"
-        if runs:
-            values["cmp.new.runs"] = str(runs[0]) if len(runs) == 1 else f"{runs[0]} to {runs[-1]}"
+        values.update(comparison_values(data["rows"]))
     macros = [
         "% Generated by plots/make_numbers.py from data/. Do not edit.",
         # main.tex stops the build if its text describes another way of reading.

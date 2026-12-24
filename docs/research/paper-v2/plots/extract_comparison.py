@@ -8,7 +8,9 @@ Sources:
             Kvrocks and Valkey, 17 November.
   --new     merged file of the new runs of both TideHunter systems; only its
             rows with set=new, a label in NEW_LABELS and a memory
-            acknowledgement are taken, at least two runs per case. Optional.
+            acknowledgement are taken: at least two runs per case for single-node
+            TideHunter, one or more for the distributed system. A distributed
+            read at a size no November store ran is left out. Optional.
 
   --limits  client-limit.csv: the mean number of calls in flight of every case and
             whether the client, not the store, limited its rate. Every row taken
@@ -44,7 +46,7 @@ NEW_LABELS = {"th_distributed": "distributed", "th_single": "single-node",
               "native_parallel_get": "single-node"}
 # A batched read of single-node TideHunter names how it reads the keys.
 SINGLE_BATCH_LABELS = {"native_parallel_get": "parallel", "th_single": "sequential"}
-MIN_NEW_RUNS = 2
+MIN_NEW_RUNS = {"distributed": 1, "single-node": 2}
 MEMORY_ARMS = {("kvrocks", "page_cache"), ("valkey_rdma", "os_buffered")}
 METRICS = (("calls_per_second", "case_success_calls_per_second"),
            ("p50_micros", "api_p50_us"), ("p99_micros", "api_p99_us"))
@@ -110,9 +112,9 @@ def new_rows(path: Path) -> tuple[list, str]:
         raise ValueError(f"single-node batched reads need one kind of read, found {sorted(batch)}")
     groups = grouped(records, lambda r: (NEW_LABELS[r["label"]], PROFILES[r["profile"]],
                                          int(r["size_bytes"])))
-    short = sorted(key for key, runs in groups.items() if len(runs) < MIN_NEW_RUNS)
+    short = sorted(key for key, runs in groups.items() if len(runs) < MIN_NEW_RUNS[key[0]])
     if short:
-        raise ValueError(f"cases with fewer than {MIN_NEW_RUNS} runs: {short}")
+        raise ValueError(f"cases below {MIN_NEW_RUNS} runs: {short}")
     return ([row(store, operation, "memory", size, runs)
              for (store, operation, size), runs in sorted(groups.items())], batch.pop())
 
@@ -134,6 +136,7 @@ def mark_client_limits(rows: list, path: Path) -> None:
             raise ValueError(f"unknown client-limit mark: {mark['client_limited']}")
         row["inflight"] = float(mark["mean_inflight"])
         row["client_limited"] = mark["client_limited"] == "yes"
+        row["client_shards"] = int(mark["client_shards"])
 
 
 def main() -> int:
@@ -148,7 +151,10 @@ def main() -> int:
     single_batch = "none"
     if args.new:
         new, single_batch = new_rows(args.new)
-        rows += new
+        # A distributed read is shown next to the stores only at their sizes.
+        sizes = {(r["operation"], r["value_size"]) for r in rows}
+        rows += [r for r in new if r["store"] != "distributed" or r["operation"] == "write"
+                 or (r["operation"], r["value_size"]) in sizes]
         sources.append(args.new)
     mark_client_limits(rows, args.limits)
     sources.append(args.limits)

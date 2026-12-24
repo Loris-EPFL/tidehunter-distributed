@@ -37,7 +37,8 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
 4. Comparison with other stores: `plots/extract_comparison.py --nov10
    <curve-runs.csv> --memory <cross-figure-manifest-v3.json>
    --limits <client-limit.csv> [--new <merged.csv>]`
-   writes `data/comparison-rows.json` with the SHA-256 of every source, and
+   writes `data/comparison-rows.json` with the SHA-256 of every source (single-node
+   needs two runs per case, the distributed system one), and
    `make_figures.py` then draws `figures/eval-compare-{read,write,batch}.pdf`. The
    New rows carry `set=new` and the labels `th_distributed`, `th_single` and, for
    the batched reads of single-node TideHunter in parallel,
