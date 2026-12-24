@@ -309,7 +309,7 @@ struct LatchState {
     /// Held cut and the published value-byte position when it was pinned.
     /// The byte position is what a flush cut clamped to this latch stamps;
     /// using the live counter instead would make a cell flushed under a long
-    /// pinned pass look freshly flushed for a whole extra unload window.
+    /// held latch look freshly flushed for a whole extra unload window.
     held: BTreeMap<u64, (BatchVersion, u64)>,
 }
 

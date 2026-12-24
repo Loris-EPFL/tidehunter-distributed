@@ -14,7 +14,9 @@ use crate::Decision;
 use crate::distributed::codec::BatchLimits;
 use crate::distributed::group::GroupLimits;
 use crate::distributed::hybrid::position::VersionPosition;
-use crate::distributed::hybrid::{SnapshotConfig, spawn_snapshot_thread};
+use crate::distributed::hybrid::{
+    SnapshotBoundary, SnapshotConfig, inject_snapshot_fault, spawn_snapshot_thread,
+};
 use crate::distributed::sui::Db;
 use crate::distributed::tcp::{OwnerFault, STALE_AUTHORITY};
 use crate::distributed::types::PhysicalValueAddress;
@@ -1222,6 +1224,17 @@ fn crash_losing_unsynced_tail(
     lost: usize,
     finish: impl FnOnce(),
 ) -> (Arc<Db>, u64) {
+    crash(fixture, epoch, Some(lost), finish)
+}
+
+/// [`crash_losing_unsynced_tail`], or with no `lost` owner a process crash:
+/// every image keeps every byte.
+fn crash(
+    fixture: &mut Fixture,
+    epoch: u64,
+    lost: Option<usize>,
+    finish: impl FnOnce(),
+) -> (Arc<Db>, u64) {
     let image = tempdir::TempDir::new("copy-durable-pass-power-cut").unwrap();
     let owner_images: Vec<_> = (0..fixture.nodes.len())
         .map(|node| {
@@ -1234,14 +1247,16 @@ fn crash_losing_unsynced_tail(
     copy_dir(&fixture.authority(), &coordinator_image);
     // What a power cut keeps: everything the installed root certifies and
     // everything the live frontier fsynced.
-    let log = fixture.nodes[lost].log_for_test(epoch);
-    let durable = log
-        .durable_progress()
-        .synced_end
-        .max(log.position_root_for_test().2)
-        .max(log.frontier().unwrap().synced());
-    drop(log);
-    let lost_bytes = lose_everything_above(&owner_images[lost], epoch, durable);
+    let lost_bytes = lost.map_or(0, |lost| {
+        let log = fixture.nodes[lost].log_for_test(epoch);
+        let durable = log
+            .durable_progress()
+            .synced_end
+            .max(log.position_root_for_test().2)
+            .max(log.frontier().unwrap().synced());
+        drop(log);
+        lose_everything_above(&owner_images[lost], epoch, durable)
+    });
     finish();
     fixture.stop_owners();
     for (node, owner_image) in owner_images.iter().enumerate() {
@@ -1334,9 +1349,210 @@ fn flush_written(db: &Db, triggers: u64) {
     table.large_table().flusher.barrier();
 }
 
-/// A threshold flush between the pass's head and its latch writes a blob above
-/// that head. The store waits for it: after owner 1 loses its unsynced tail,
-/// every value the stored region names is still there.
+/// A run of keys written and flushed while a store is parked, then the store stops
+/// at `boundary` (`None`: it completes) and everything restarts from images;
+/// `lost` names an owner whose unsynced bytes are dropped. The reopened database
+/// holds a prefix of the writes in order, and the whole run when nothing was
+/// lost or the owners had synced it for the store.
+fn writes_during_a_pass(boundary: Option<SnapshotBoundary>, lost: Option<usize>) {
+    const KEYS: std::ops::Range<u64> = 10..18;
+    const TRIGGER: u64 = 100;
+    let owner = |key: u64| (key % 2) as u32;
+    let mut fixture = flushing_two_owner_fixture();
+    let db = open(&fixture);
+    for key in KEYS {
+        put_on(&db, owner(key), key, 0xa1);
+    }
+    flush_durable(&db);
+    flush_index(&db);
+    // Above the stored head, so the parked store has a cut to move to.
+    put_on(&db, 0, TRIGGER - 1, 0x01);
+    flush_durable(&db);
+    let epoch = serving_epoch(&db);
+    let (entered, resume) = db.remote_for_test().hybrid_table().pause_next_pass();
+    std::thread::scope(|scope| {
+        let resume = resume;
+        let pass = scope.spawn(|| {
+            if let Some(boundary) = boundary {
+                inject_snapshot_fault(boundary);
+            }
+            db.remote_for_test().write_core().flush_index()
+        });
+        entered.recv_timeout(WAIT).expect("the store parked");
+        for key in KEYS {
+            put_on(&db, owner(key), key, 0xb2);
+        }
+        flush_written(&db, TRIGGER);
+        resume.send(()).expect("resume the store");
+        let stored = pass.join().expect("store thread");
+        assert_eq!(stored.is_err(), boundary.is_some(), "{stored:?}");
+    });
+    let (db, _) = crash(&mut fixture, epoch, lost, move || {
+        // A store that failed leaves the database failed; the images are taken.
+        let _ = db.wait_for_background_threads_to_finish();
+    });
+    let values: Vec<u8> = KEYS
+        .map(|key| value_of(&db, key).expect("every key was durable before")[0])
+        .collect();
+    let newer = values.iter().take_while(|value| **value == 0xb2).count();
+    assert!(
+        values[newer..].iter().all(|value| *value == 0xa1),
+        "not a prefix of the writes: {values:x?}"
+    );
+    let synced_for_the_store = matches!(
+        boundary,
+        None | Some(SnapshotBoundary::AfterDurableTarget | SnapshotBoundary::AfterDrain)
+    );
+    if lost.is_none() || synced_for_the_store {
+        assert_eq!(newer, values.len(), "an acknowledged write is gone");
+    }
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+const BOUNDARIES: [Option<SnapshotBoundary>; 5] = [
+    Some(SnapshotBoundary::AfterFlush),
+    Some(SnapshotBoundary::AfterIndexSync),
+    Some(SnapshotBoundary::AfterDurableTarget),
+    Some(SnapshotBoundary::AfterDrain),
+    None,
+];
+
+#[test]
+fn a_process_crash_at_each_store_boundary_keeps_the_writes_made_during_it() {
+    for boundary in BOUNDARIES {
+        writes_during_a_pass(boundary, None);
+    }
+}
+
+#[test]
+fn a_power_cut_at_each_store_boundary_leaves_a_prefix_of_the_writes_made_during_it() {
+    for boundary in BOUNDARIES {
+        writes_during_a_pass(boundary, Some(1));
+    }
+}
+
+/// The store waits for a version fixed at capture, on its own thread: with
+/// writers running the whole time every store stores, none defers, its cut
+/// reaches every write published before it began, and the writers progress
+/// while it is parked.
+#[test]
+fn stores_under_constant_writes_complete_without_holding_the_writer() {
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    const STORES: u64 = 20;
+    const WRITERS: u64 = 4;
+    let fixture = eager_two_owner_fixture();
+    let db = open(&fixture);
+    let stop = AtomicBool::new(false);
+    let written = AtomicU64::new(0);
+    let wait_for_writes = || {
+        let target = written.load(Ordering::Acquire) + 4;
+        let deadline = std::time::Instant::now() + WAIT;
+        while written.load(Ordering::Acquire) < target {
+            assert!(std::time::Instant::now() < deadline, "the writer stopped");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    std::thread::scope(|scope| {
+        let _stop = Stop(&stop);
+        for writer in 0..WRITERS {
+            let (db, stop, written) = (&db, &stop, &written);
+            scope.spawn(move || {
+                let mut sequence = 0;
+                while !stop.load(Ordering::Acquire) {
+                    let key = 10 + writer * 16 + sequence % 16;
+                    put_on(db, (sequence % 2) as u32, key, 1);
+                    sequence += 1;
+                    written.fetch_add(1, Ordering::Release);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+        }
+        let core = db.remote_for_test().write_core();
+        let (mut stored_count, mut max_lag) = (0, 0);
+        let mut waited = Duration::ZERO;
+        for _ in 0..STORES {
+            wait_for_writes();
+            let (entered, resume) = core.table.pause_next_pass();
+            let begun = core.next_sequence();
+            let pass = scope.spawn(|| core.snapshot_table().expect("store"));
+            entered.recv_timeout(WAIT).expect("the store parked");
+            wait_for_writes();
+            let resumed = std::time::Instant::now();
+            resume.send(()).expect("resume the store");
+            let stored = pass.join().expect("store thread");
+            waited += resumed.elapsed();
+            stored_count += u64::from(stored.stored);
+            max_lag = max_lag.max(begun.saturating_sub(stored.cut.sequence));
+        }
+        let deferred = core.store_deferrals.load(Ordering::Relaxed);
+        eprintln!(
+            "stores: {stored_count}/{STORES} stored, {deferred} deferred, max lag of the cut \
+             behind the sequence at the start {max_lag}, mean store time {:?}",
+            waited / STORES as u32
+        );
+        assert_eq!((stored_count, deferred), (STORES, 0));
+        assert!(max_lag <= WRITERS, "the cut lags by {max_lag} versions");
+    });
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// A relocation store under a held checkpoint, with a write flushed past its
+/// scan cut while it runs: it stores the re-point, the checkpoint keeps its
+/// view, and after a power cut both the re-point and the newer value are there.
+#[test]
+fn a_relocation_store_under_a_checkpoint_keeps_the_writes_made_during_it() {
+    let mut fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
+    let db = open(&fixture);
+    write_durable(&db, "a", 0..2);
+    db.remote_for_test()
+        .force_rebuild_index()
+        .expect("flush every cell");
+    let core = db.remote_for_test().write_core();
+    let q = core.table.last_processed();
+    let new = repoint_key_0(&db);
+    let old = indexed_first_keyspace(&db, 1);
+    let (checkpoint, latch) = core.table.pin_checkpoint();
+    let (parked, resume) = core.table.pause_next_pass();
+    let stored = std::thread::scope(|scope| {
+        let resume = resume;
+        let store = scope.spawn(|| {
+            core.snapshot_table_for_relocation(q, &AtomicBool::new(false))
+                .expect("relocation store")
+        });
+        parked.recv_timeout(WAIT).expect("the store chose its head");
+        put_on(&db, 0, 1, 0xb2);
+        flush_written(&db, 100);
+        resume.send(()).expect("resume the store");
+        store.join().expect("store thread")
+    });
+    assert!(stored.stored && stored.cut >= q, "{stored:?}, q {q:?}");
+    let seen = core
+        .table
+        .get(db.ks("a"), &key(1), checkpoint)
+        .expect("checkpoint lookup")
+        .expect("indexed at the checkpoint");
+    assert!(seen.same_physical(&old), "{seen:?}, {old:?}");
+    drop(latch);
+
+    let epoch = serving_epoch(&db);
+    let (db, _lost) = crash_losing_unsynced_tail(&mut fixture, epoch, 0, close(db));
+    let reopened = indexed_first_keyspace(&db, 0);
+    assert!(
+        reopened.same_physical(&new),
+        "the stored index lost the re-point: {reopened:?}, new {new:?}"
+    );
+    assert_eq!(value_of(&db, 1), Some(vec![0xb2; VALUE]));
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// A threshold flush while the pass runs writes a blob above its head. The store
+/// waits for it: after owner 1 loses its unsynced tail, every value the stored
+/// region names is still there.
 ///
 /// Negative control: wait only through the head: the region names the lost
 /// write.

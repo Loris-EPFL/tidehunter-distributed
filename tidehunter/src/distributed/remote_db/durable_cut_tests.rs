@@ -775,6 +775,65 @@ fn a_crash_at_any_open_step_after_a_lost_tail_keeps_the_same_prefix() {
     }
 }
 
+/// Writes flushed while a store runs lie above its head. A recovered end below
+/// them must refuse the open, never serve them from the stored index.
+///
+/// Negative control: store the head as `stored_head`: the database opens.
+#[test]
+fn writes_flushed_during_a_store_above_the_recovered_end_refuse_the_open() {
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("durable-cut-stored-during-pass").unwrap(),
+        1,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        |config| {
+            // The store flushes every dirty cell.
+            config.index.snapshot_unload_threshold = 0;
+            config.index.snapshot_written_bytes = u64::MAX;
+            config.storage.fragment_bytes = 64 * 1024;
+            config.storage.wal_file_bytes = 1024 * 1024;
+        },
+        |_| {},
+    );
+    let db = fixture.open();
+    let epoch = db.epoch();
+    on_owner(0, || db.write_batch(vec![put(0, 1)])).unwrap();
+    db.core.flush_durable().unwrap();
+    db.core.wait_settled().unwrap();
+    let (entered, resume) = db.core.table.pause_next_pass();
+    let stored = std::thread::scope(|scope| {
+        let resume = resume;
+        let pass = scope.spawn(|| db.core.snapshot_table().unwrap());
+        entered
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the store parked");
+        on_owner(0, || db.write_batch(vec![put(0, 2)])).unwrap();
+        db.core.wait_settled().unwrap();
+        resume.send(()).expect("resume the store");
+        pass.join().expect("store thread")
+    });
+    assert!(stored.stored, "the snapshot must store: {stored:?}");
+    let cut = db.core.table.stored_cut();
+    let head = db.core.table.region().lock().stored_head();
+    assert!(
+        cut < head,
+        "premise: the region names through {head:?}, above its cut {cut:?}"
+    );
+    write_record(&fixture, &[(epoch, cut.sequence)]);
+    crash(db);
+    let error = match fixture.try_open_with(fixture.config.clone()) {
+        Ok(_) => panic!("a stored index above the recovered end must refuse"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .message()
+            .contains("stored index may reflect writes above the recovered end"),
+        "{error}"
+    );
+}
+
 #[test]
 fn stored_index_above_the_recovered_end_refuses_the_open() {
     let fixture = Fixture::new_with_root(

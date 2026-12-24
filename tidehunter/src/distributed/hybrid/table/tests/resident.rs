@@ -20,9 +20,9 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// A flush cut clamped by a held latch is stamped with the value-byte position
-/// captured at the latch pin, not with the live counter read later. A snapshot
-/// pass pins its head for the whole pass; stamping the live counter would make
-/// every cell it flushes look freshly flushed even when its flush cut did not
+/// captured at the latch pin, not with the live counter read later. A checkpoint
+/// may hold its cut for long; stamping the live counter would make every cell
+/// flushed under it look freshly flushed even when its flush cut did not
 /// advance, keeping the cell resident for an extra full unload window.
 #[test]
 fn a_latched_cut_stamps_the_value_bytes_captured_at_the_pin() {
@@ -403,14 +403,12 @@ fn native_pass_cost(hold: bool) -> PassCost {
     pass_cost(&db.large_table, &metrics, ks_name, write, pass, hold)
 }
 
-/// A running snapshot pass pins the hybrid flush cut at its head, so a flush
-/// keeps every write above the head in the dirty overlay: the overlay holds
-/// everything written during the pass and every write past the dirty limit
-/// requests another flush that cannot shrink it. Native flushes read the live
-/// frontier and stay bounded under the same held pass. Without a further write
-/// the hybrid cells keep those keys after the pass has finished.
+/// A snapshot pass must not hold the flush cut: with writes running while it is
+/// parked, the hybrid overlay, flush count and index bytes keep native's bound.
+/// A pinned cut kept every write made during the pass in the overlay and asked
+/// for one flush, rewriting the cell's blob, per write past the dirty limit.
 #[test]
-fn a_held_snapshot_pass_keeps_the_writes_made_during_it_in_the_overlay() {
+fn a_held_snapshot_pass_keeps_natives_overlay_bound() {
     let bound = (PASS_CELLS * (PASS_DIRTY_LIMIT + 1)) as i64;
     let hybrid_free = hybrid_pass_cost(false);
     let hybrid_held = hybrid_pass_cost(true);
@@ -424,19 +422,15 @@ fn a_held_snapshot_pass_keeps_the_writes_made_during_it_in_the_overlay() {
     assert!(hybrid_free.overlay <= bound, "{hybrid_free:?}");
     assert!(native_free.overlay <= bound, "{native_free:?}");
     assert!(native_held.overlay <= bound, "{native_held:?}");
+    assert!(hybrid_held.overlay <= bound, "{hybrid_held:?}");
+    // One flush per dirty limit's worth of writes, as without a pass, and each
+    // as small: not one per write.
     assert!(
-        hybrid_held.overlay >= i64::from(DURING_PASS),
-        "{hybrid_held:?}"
-    );
-    assert!(
-        hybrid_held.flushes >= u64::from(DURING_PASS) - bound as u64,
-        "{hybrid_held:?}"
-    );
-    // Each of them rewrites the cell's L0 blob.
-    assert!(
-        hybrid_held.index_bytes > 4 * hybrid_free.index_bytes,
+        hybrid_held.flushes <= hybrid_free.flushes + PASS_CELLS as u64,
         "{hybrid_held:?} {hybrid_free:?}"
     );
-    assert_eq!(hybrid_held.overlay_after_pass, hybrid_held.overlay);
-    assert!(hybrid_held.overlay_after_touch <= bound, "{hybrid_held:?}");
+    assert!(
+        hybrid_held.index_bytes <= 2 * hybrid_free.index_bytes,
+        "{hybrid_held:?} {hybrid_free:?}"
+    );
 }
