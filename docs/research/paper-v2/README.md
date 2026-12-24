@@ -76,15 +76,26 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    - 17 November: `p13-cross-store-mid-CI-db1cd37/fleet-output/results/controller.tar.gz`
      and the package `package-root/package/bundle.tar.gz` of the same folder
 
-5. Throughput over owners: `plots/extract_scaling.py --fleet <one owner>
-   --fleet <three owners> --campaign <evidence-2026-12-24>` reads one scaling
-   fleet per owner count and writes `data/scaling-rows.json`, every run kept,
-   with the SHA-256 of every source. A fleet folder holds `placement.json` and
-   one `checkpoints/*.tar.gz` per value size (4 and 16 KiB); the copies used are
-   in `scratch/W4/scaling-evidence/` of the project root, not in this repository.
-   Add the five-owner fleet with one more `--fleet`; the script stops if fleets
-   differ in benchmark binary, in-capsule size or WAL preallocation, if the data
-   size differs within a value size, or if a value size has one owner count only.
+5. Throughput over owners, from `scratch/W4/scaling-evidence/` of the project
+   root (not in this repository):
+
+       python3 plots/extract_scaling.py --fleet out-scale2-o1 \
+           --fleet out-scale2-o3b --fleet out-scale2-o5b \
+           --package packages/manifest-cd601303.json \
+           --package packages/manifest-1c92af72.json \
+           --overlap out-scale2-o5b:read-batch-k16-c16-r2=3 \
+           --overlap out-scale2-o5b:read-c64-r3=3 \
+           --campaign <evidence-2026-12-24>
+
+   It writes `data/scaling-rows.json`, every run kept, with the SHA-256 of every
+   source. A fleet folder holds `placement.json` and one `checkpoints/*.tar.gz`
+   per value size. The one- and three-owner fleets ran package `cd601303`, the
+   five-owner fleet `1c92af72`: the same engine and benchmark sources and
+   `Cargo.lock` in two builds, which the script checks. A 3-second live sample
+   (reported by the campaign runner) overlapped two five-owner runs; they are
+   kept and marked. The script stops if fleets are not spread over availability
+   domains, differ in in-capsule size or WAL preallocation, or in data size
+   within a value size, or if a value size has one owner count only.
 
 ## Page limit
 
@@ -116,7 +127,7 @@ at the text width.
 | Point reads, writes, mixes, batches, reads after writes | `69cf3e5c` (both configurations) | standard system allocator |
 | In-capsule writes | `12ad8173` | standard system allocator |
 | Sui restore | `8ae9d54d` (both configurations) | Sui `43081fcdf6`, jemalloc |
-| Throughput over owners | benchmark binary SHA-256 `dec46095…` | 16 KiB in-capsule size, all fleets |
+| Throughput over owners | packages `cd601303` and `1c92af72`, same engine sources | 16 KiB in-capsule size, all fleets |
 
 The mechanism descriptions and diagrams were checked against the main line
 `w4/e2a-measurement` at `70179a897`.

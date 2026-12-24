@@ -25,8 +25,20 @@
    "sha256": "af29267d08d8b2e38c9bd985102480ef2de20feccee095f234c75c8e54719ce4"
   },
   {
-   "file": "NXW1-paper-next-w1-4096-r0-5a488906fde27ee753c7.tar.gz",
-   "sha256": "5a111fd39ccac5e59d57eef3281b1067f0288a882ea03489ef7099878c38ca16"
+   "file": "out-scale2-o5b/placement.json",
+   "sha256": "718388f9c6ec59ce9d4b6ae6ffc7faa35b3b0419c0dcce20ca7fe1776da3464f"
+  },
+  {
+   "file": "SCALE5-paper-scaling-o5-4096-r0-bd87b8fce9c4330477da.tar.gz",
+   "sha256": "a70d018f2167bafe9ebf7ebcdd15937c0876270e143a4cb055a61ea12014686a"
+  },
+  {
+   "file": "manifest-cd601303.json",
+   "sha256": "ba8f5336d082c197cbdd386f833567480c23551e2b24abd36f25e04bab657b33"
+  },
+  {
+   "file": "manifest-1c92af72.json",
+   "sha256": "f759bc92c478f116dad616c071d1ce48f1a707b0f2e78edc9a48f146273d8fbc"
   },
   {
    "file": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e.tar.gz",
@@ -209,7 +221,8 @@
       }
      ]
     }
-   }
+   },
+   "package_revision": "cd6013035b0279237762e78364a3f96a53473e54"
   },
   {
    "owners": 3,
@@ -386,7 +399,188 @@
       }
      ]
     }
-   }
+   },
+   "package_revision": "cd6013035b0279237762e78364a3f96a53473e54"
+  },
+  {
+   "owners": 5,
+   "value_size": 4096,
+   "case_id": "SCALE5-paper-scaling-o5-4096-r0-bd87b8fce9c4330477da",
+   "binary_sha256": "45c5f1538fabff9f9fdf6297b024246bdfa4251afe7abe81ce1fd155158c0c5a",
+   "inline_data_bytes": 16384,
+   "wal_prewrite": true,
+   "data_bytes": 357209260032,
+   "workloads": {
+    "read-c1": {
+     "callers": 1,
+     "batch": 1,
+     "runs": [
+      {
+       "run": "read-c1",
+       "calls_per_second": 8711.5,
+       "keys_per_second": 8711.5,
+       "mean_micros": 112.674,
+       "in_call": 0.9815595510000001,
+       "client_cpu": 0.0033067922426219935,
+       "device_reads_per_value": 0.6478225184669336,
+       "owner_cache_bytes": 95067361280
+      }
+     ]
+    },
+    "read-c64": {
+     "callers": 64,
+     "batch": 1,
+     "runs": [
+      {
+       "run": "read-c64-r1",
+       "calls_per_second": 495424.082,
+       "keys_per_second": 495424.082,
+       "mean_micros": 126.124,
+       "in_call": 0.9763260455963749,
+       "client_cpu": 0.2530214761915056,
+       "device_reads_per_value": 0.7174764205998411,
+       "owner_cache_bytes": 96029507584
+      },
+      {
+       "run": "read-c64-r2",
+       "calls_per_second": 499032.366,
+       "keys_per_second": 499032.366,
+       "mean_micros": 125.318,
+       "in_call": 0.9771521569123125,
+       "client_cpu": 0.23975102894140632,
+       "device_reads_per_value": 0.6760452604104064,
+       "owner_cache_bytes": 95638069248
+      },
+      {
+       "run": "read-c64-r3",
+       "calls_per_second": 498361.627,
+       "keys_per_second": 498361.627,
+       "mean_micros": 125.338,
+       "in_call": 0.9759945250769687,
+       "client_cpu": 0.26061589951066366,
+       "device_reads_per_value": 0.7210168074356609,
+       "owner_cache_bytes": 96610852864,
+       "overlapped_by_live_sample_seconds": 3.0
+      }
+     ]
+    },
+    "read-batch-k16-c16": {
+     "callers": 16,
+     "batch": 16,
+     "runs": [
+      {
+       "run": "read-batch-k16-c16-r1",
+       "calls_per_second": 37488.14,
+       "keys_per_second": 599810.246,
+       "mean_micros": 383.415,
+       "in_call": 0.89834469988125,
+       "client_cpu": 0.21362937442913404,
+       "device_reads_per_value": 0.7708545343076779,
+       "owner_cache_bytes": 95846416384
+      },
+      {
+       "run": "read-batch-k16-c16-r2",
+       "calls_per_second": 38320.107,
+       "keys_per_second": 613121.713,
+       "mean_micros": 373.342,
+       "in_call": 0.8941565867246251,
+       "client_cpu": 0.21074437327878212,
+       "device_reads_per_value": 0.6731411608873255,
+       "owner_cache_bytes": 96028286976,
+       "overlapped_by_live_sample_seconds": 3.0
+      },
+      {
+       "run": "read-batch-k16-c16-r3",
+       "calls_per_second": 38393.909,
+       "keys_per_second": 614302.539,
+       "mean_micros": 376.447,
+       "in_call": 0.9033294913326876,
+       "client_cpu": 0.19433070173938174,
+       "device_reads_per_value": 0.7433531113409876,
+       "owner_cache_bytes": 96125419520
+      }
+     ]
+    },
+    "write-c64": {
+     "callers": 64,
+     "batch": 1,
+     "runs": [
+      {
+       "run": "write-c64-r1",
+       "calls_per_second": 380352.073,
+       "keys_per_second": 380352.073,
+       "mean_micros": 164.763,
+       "in_call": 0.9791866969327968,
+       "client_cpu": 0.2941292670511107,
+       "wire_bytes_per_second": 1909093813.723361,
+       "write_requests_per_second": 117640.24154231745,
+       "keys_per_frame": 4.722883495230018
+      },
+      {
+       "run": "write-c64-r2",
+       "calls_per_second": 374189.569,
+       "keys_per_second": 374189.569,
+       "mean_micros": 167.474,
+       "in_call": 0.9791722481047812,
+       "client_cpu": 0.3086585212065845,
+       "wire_bytes_per_second": 1878062536.564561,
+       "write_requests_per_second": 115698.82065475796,
+       "keys_per_frame": 4.724158442799612
+      },
+      {
+       "run": "write-c64-r3",
+       "calls_per_second": 387217.109,
+       "keys_per_second": 387217.109,
+       "mean_micros": 161.839,
+       "in_call": 0.9791692141164219,
+       "client_cpu": 0.3207182329960138,
+       "wire_bytes_per_second": 1942543266.7242253,
+       "write_requests_per_second": 119547.3542528359,
+       "keys_per_frame": 4.736953255136389
+      }
+     ]
+    },
+    "write-batch-k16-c16": {
+     "callers": 16,
+     "batch": 16,
+     "runs": [
+      {
+       "run": "write-batch-k16-c16-r1",
+       "calls_per_second": 53563.586,
+       "keys_per_second": 857017.368,
+       "mean_micros": 247.655,
+       "in_call": 0.8290806181768751,
+       "client_cpu": 0.37485628156944184,
+       "wire_bytes_per_second": 3730489372.551083,
+       "write_requests_per_second": 68516.67605471113,
+       "keys_per_frame": 19.332130106399497
+      },
+      {
+       "run": "write-batch-k16-c16-r2",
+       "calls_per_second": 53637.612,
+       "keys_per_second": 858201.798,
+       "mean_micros": 247.377,
+       "in_call": 0.82929447148275,
+       "client_cpu": 0.38532280276425923,
+       "wire_bytes_per_second": 3735661723.97156,
+       "write_requests_per_second": 68646.06544284607,
+       "keys_per_frame": 19.329626587666837
+      },
+      {
+       "run": "write-batch-k16-c16-r3",
+       "calls_per_second": 53630.586,
+       "keys_per_second": 858089.378,
+       "mean_micros": 247.414,
+       "in_call": 0.82930986278775,
+       "client_cpu": 0.3321940683437942,
+       "wire_bytes_per_second": 3735119777.0381737,
+       "write_requests_per_second": 68637.70774301501,
+       "keys_per_frame": 19.336072894047202
+      }
+     ]
+    }
+   },
+   "package_revision": "1c92af7250279aa26ec2e33c772ddfbdc1fc22ec"
   },
   {
    "owners": 1,
@@ -563,7 +757,8 @@
       }
      ]
     }
-   }
+   },
+   "package_revision": "cd6013035b0279237762e78364a3f96a53473e54"
   },
   {
    "owners": 3,
@@ -740,11 +935,11 @@
       }
      ]
     }
-   }
+   },
+   "package_revision": "cd6013035b0279237762e78364a3f96a53473e54"
   }
  ],
  "campaign": {
-  "read_c1_mean_micros": 93.883,
   "single_read_c64_device_reads_per_value": 0.83626588941557,
   "single_read_c64_calls_per_second": 776517.694
  }

@@ -830,49 +830,56 @@ each.}
 
 \subsection{Throughput and the Number of Owners (Q7)}\label{sec:eval-scaling}
 We loaded the same data, \val{data.4k.gb}~GB of 4~KiB values or
-\val{data.16k.gb}~GB of 16~KiB values, onto one and onto three owners, each
-machine on its own physical server, with a newer engine build and an in-capsule
-size of 16~KiB. Each workload ran three times for 60~seconds in turn;
+\val{data.16k.gb}~GB of 16~KiB values, onto one, three and five owners, each
+machine in an availability domain of its own, with a newer engine build and an
+in-capsule size of 16~KiB. One application machine drove all owners, with 64
+callers, or 16 with batches. Each workload ran three times for 60~seconds in turn;
 Figure~\ref{fig:scaling} shows the medians.\caveat{Five owners are not measured
-yet.} The paragraphs below are about 4~KiB values unless they say otherwise.
+with 16~KiB values yet.} The five-owner rates here are below those of Q1, whose
+fleet had its machines close together and ran an older engine build; we have not
+measured which of the two makes the difference. The paragraphs below are about
+4~KiB values unless they say otherwise.
 
 \begin{figure}[t]
 \centering
 \includegraphics{figures/eval-scaling.pdf}
 \caption{Keys per second over the number of owners with 4~KiB (top) and 16~KiB
 values (bottom): the median of three runs, short bars marking the runs, and linear
-growth from one owner (dotted). One and three owners are measured; the axis reaches five for the linear
-line only.}
+growth from one owner (dotted). Five owners are measured with 4~KiB values only.}
 \label{fig:scaling}
 \end{figure}
 
 \paragraph{Single reads.} With 64 callers, reads grew from
 \val{scale.read-c64.1.kops}{,}000 per second with one owner to
-\val{scale.read-c64.3.kops}{,}000 with three, \val{scale.read-c64.3.times} times
-(measured). The rate is about the number of callers over the time of a read,
-\val{scale.read-c64.1.us}~\us{} on average with one owner and
-\val{scale.read-c64.3.us} with three. In the run of Q1, with five owners and an
-older build, a single reader needed \val{camp.d.read-c1.mean}~\us{} per read
-(measured). A read takes no less time under load, so 64 callers could not exceed
-\val{scale.read.bound.5}{,}000 reads per second there, less than five times the
-one-owner rate of these runs; we therefore expect the callers to limit the
-five-owner point. With three owners, the single reader of these runs gives a
-bound of \val{scale.read.bound.3}{,}000, above three times the one-owner rate, so
-the callers alone do not explain the gap. It is
+\val{scale.read-c64.3.kops}{,}000 with three and
+\val{scale.read-c64.5.kops}{,}000 with five (measured), so three to five owners
+bring \val{scale.read-c64.gain35}\% more. The rate is about the number of callers
+over the time of a read, \val{scale.read-c64.1.us}, \val{scale.read-c64.3.us}
+and \val{scale.read-c64.5.us}~\us{} on average. With five owners, a single caller
+needed \val{scale.read-c1.5.us1}~\us{} per read, and a read takes no less time
+under load, so 64 callers cannot exceed \val{scale.read.bound.5}{,}000 reads per
+second there; the measured rate is close to that bound. With three owners, the
+bound from a single caller is \val{scale.read.bound.3}{,}000, above three times
+the one-owner rate, so the callers alone do not explain the gap there. It is
 consistent with fewer reads outstanding at each owner,
 \val{scale.outstanding.1}, \val{scale.outstanding.3} and
 \val{scale.outstanding.5} at one, three and five owners.
 
 \paragraph{Batched reads.} With 16 callers reading batches of 16 keys, 256 reads
-are outstanding, and the rate grew from \val{scale.read-batch-k16-c16.1.kops}{,}000
-to \val{scale.read-batch-k16-c16.3.kops}{,}000 values per second,
-\val{scale.read-batch-k16-c16.3.times} times:
-\val{scale.batch.perowner.1}{,}000 and \val{scale.batch.perowner.3}{,}000 per
-owner (measured). Memory plays a small part: the owners' page cache held
-\val{scale.cache.1.gb} and \val{scale.cache.3.gb}~GB of the data, and they still
-read \val{scale.devr.1.min}--\val{scale.devr.1.max} and
-\val{scale.devr.3.min}--\val{scale.devr.3.max} values from SSD for every value
-returned (measured).
+are outstanding, and the rate grew from
+\val{scale.read-batch-k16-c16.1.kops}{,}000 to
+\val{scale.read-batch-k16-c16.3.kops}{,}000 and
+\val{scale.read-batch-k16-c16.5.kops}{,}000 values per second, three to five
+owners \val{scale.read-batch-k16-c16.gain35}\% more:
+\val{scale.batch.perowner.1}{,}000, \val{scale.batch.perowner.3}{,}000 and
+\val{scale.batch.perowner.5}{,}000 per owner (measured). The owners' page cache
+held \val{scale.cache.1.gb}, \val{scale.cache.3.gb} and
+\val{scale.cache.5.gb}~GB of the data, and they still read
+\val{scale.devr.1.min}--\val{scale.devr.1.max},
+\val{scale.devr.3.min}--\val{scale.devr.3.max} and
+\val{scale.devr.5.min}--\val{scale.devr.5.max} values from SSD for every value
+returned (measured): memory serves a small part with one and three owners and up
+to a third with five.
 
 \paragraph{One owner against one machine.} With 64 callers, one owner served
 \val{scale.read-c64.1.kops}{,}000 reads per second and single-node TideHunter
@@ -882,20 +889,23 @@ the owner; we have not found what does.\caveat{Why one owner is far below one
 machine is open.}
 
 \paragraph{Writes.} With 64 callers, writes grew from
-\val{scale.write-c64.1.kops}{,}000 to \val{scale.write-c64.3.kops}{,}000 per
-second, \val{scale.write-c64.3.times} times. With more owners, each group of
-writes sent to an owner held fewer keys, \val{scale.frame.1} with one owner and
-\val{scale.frame.3} with three, and the coordinator sent
-\val{scale.write.requests.times} times as many write requests (measured). At
-three owners it sent \val{scale.write-c64.3.gbit}~Gbit/s, far below the egress
-limit of 32~Gbit/s, so the link is not the cause; we have not isolated it. Batched
-writes grew \val{scale.write-batch-k16-c16.3.times} times, to
-\val{scale.write-batch-k16-c16.3.gbit}~Gbit/s, close to that limit.
+\val{scale.write-c64.1.kops}{,}000 to \val{scale.write-c64.3.kops}{,}000 and
+\val{scale.write-c64.5.kops}{,}000 per second, three to five owners
+\val{scale.write-c64.gain35}\% more. With more owners, each group of writes sent
+to an owner held fewer keys, \val{scale.frame.1}, \val{scale.frame.3} and
+\val{scale.frame.5}, and with three owners the coordinator sent
+\val{scale.write.requests.times} times as many write requests as with one
+(measured). With five owners it sent \val{scale.write-c64.5.gbit}~Gbit/s, far below
+the egress limit of 32~Gbit/s, so the link is not the cause; we have not isolated
+it. Batched writes grew to \val{scale.write-batch-k16-c16.3.kops}{,}000 and
+\val{scale.write-batch-k16-c16.5.kops}{,}000 values per second with three and five
+owners, \val{scale.write-batch-k16-c16.gain35}\% more from three to five, at
+\val{scale.write-batch-k16-c16.5.gbit}~Gbit/s, close to that limit.
 
 \paragraph{16~KiB values.} Single reads grew from
 \val{scale16.read-c64.1.kops}{,}000 to \val{scale16.read-c64.3.kops}{,}000 per
-second, \val{scale16.read-c64.3.times} times, and batched reads from
-\val{scale16.read-batch-k16-c16.1.kops}{,}000 to
+second, \val{scale16.read-c64.3.times} times from one to three owners, and batched
+reads from \val{scale16.read-batch-k16-c16.1.kops}{,}000 to
 \val{scale16.read-batch-k16-c16.3.kops}{,}000 values per second,
 \val{scale16.read-batch-k16-c16.3.times} times (measured). Writes grew
 \val{scale16.write-c64.3.times} times with single keys, to
@@ -907,22 +917,26 @@ owners the coordinator then sent \val{scale16.write-c64.3.gbit} and
 32~Gbit/s, which is consistent with its link, not the owners, limiting these
 writes.
 
-\paragraph{The client.} The benchmark program was not the limit for 4~KiB values:
-its callers spent \val{scale.incall.single.min}--\val{scale.incall.single.max}\%
-of their time inside calls with single keys,
-\val{scale.incall.readbatch.min}--\val{scale.incall.readbatch.max}\% with read
-batches and \val{scale.incall.writebatch.min}--\val{scale.incall.writebatch.max}\%
-with write batches (measured). With 16~KiB values they spent at least
+\paragraph{The client.} With 4~KiB values, the callers spent at least
+\val{scale.incall.single.min}\% of their time inside calls with single keys and
+\val{scale.incall.readbatch.min}\% with read batches; with write batches they
+spent \val{scale.incall.writebatch.1}\% with one owner,
+\val{scale.incall.writebatch.3}\% with three and
+\val{scale.incall.writebatch.5}\% with five (ringed in
+Figure~\ref{fig:scaling}), while the benchmark used at most \val{scale.cpu.max}\%
+of the coordinator's processors (measured). With 16~KiB values they spent at least
 \val{scale16.incall.other.min}\%, except in batched reads with three owners,
-\val{scale16.incall.readbatch.3}\% (ringed in Figure~\ref{fig:scaling}). There
-the benchmark used at most \val{scale16.readbatch.cpu.3.max}\% of the
-coordinator's processors; we have not isolated the cause.
+\val{scale16.incall.readbatch.3}\% (also ringed). We have not isolated the causes.
 
-\smallskip\noindent\textbf{Answer:} From one to three owners, reads grew
-\val{scale.both.read.times.min} to \val{scale.both.read.times.max} times and
-writes \val{scale.both.write.times.min} to \val{scale.both.write.times.max} times
-at 4 and 16~KiB. One owner serves far fewer 4~KiB reads than a single machine,
-for a reason we have not found.
+\smallskip\noindent\textbf{Answer:} With 4~KiB values, from one to five owners
+single reads grew \val{scale.read-c64.5.times} times, batched reads
+\val{scale.read-batch-k16-c16.5.times}, single writes
+\val{scale.write-c64.5.times} and batched writes
+\val{scale.write-batch-k16-c16.5.times} times; from three to five owners, only
+\val{scale.read-c64.gain35}\%, \val{scale.read-batch-k16-c16.gain35}\%,
+\val{scale.write-c64.gain35}\% and \val{scale.write-batch-k16-c16.gain35}\% more,
+with one application machine driving all owners. One owner serves far fewer reads
+than a single machine, for a reason we have not found.
 
 \begin{figure*}[t]
 \centering

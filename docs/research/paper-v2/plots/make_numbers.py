@@ -407,10 +407,20 @@ def scaling_values(data: dict) -> dict:
             values[f"{prefix}.incall.{kind}.min"] = f"{math.floor(100 * min(shares))}"
             values[f"{prefix}.incall.{kind}.max"] = f"{math.floor(100 * max(shares))}"
 
-    # The 4 KiB text: the callers, not the benchmark, set the pace.
-    check(all(float(values[f"scale.incall.{kind}.min"]) > 85
-              for kind in ("single", "readbatch", "writebatch")),
-          "4 KiB callers spent almost all their time inside calls")
+    # The 4 KiB text: callers inside calls almost all the time, except in batched
+    # writes, whose share falls with more owners.
+    small = by_size[4096]
+    check({1, 3, 5} <= set(small), "one, three and five owners were measured at 4 KiB")
+    check(float(values["scale.incall.single.min"]) > 95
+          and float(values["scale.incall.readbatch.min"]) >= 89,
+          "4 KiB single calls and read batches ran almost all the time")
+    for owners in (1, 3, 5):
+        values[f"scale.incall.writebatch.{owners}"] = (
+            f"{100 * median_of(small, owners, 'write-batch-k16-c16', 'in_call'):.0f}")
+    cpu = max(r["client_cpu"] for f in small.values() for w in f["workloads"].values()
+              for r in w["runs"])
+    check(cpu < 0.5, "the coordinator was far from busy with 4 KiB values")
+    values["scale.cpu.max"] = f"{math.ceil(100 * cpu)}"
     # The 16 KiB text: callers outside calls only in batched reads with three
     # owners, and writes near the coordinator's egress limit.
     big = by_size[16384]
@@ -427,12 +437,6 @@ def scaling_values(data: dict) -> dict:
     for workload in ("write-c64", "write-batch-k16-c16"):
         check(median_of(big, 3, workload, "wire_bytes_per_second") * 8 > 25e9,
               f"16 KiB {workload} traffic is near the egress limit with three owners")
-    for kind in ("read", "write"):
-        times = [float(values[f"{p}.{w}.3.times"]) for p in ("scale", "scale16")
-                 for w in (f"{kind}-c64", f"{kind}-batch-k16-c16")]
-        values[f"scale.both.{kind}.times.min"] = f"{min(times):.1f}"
-        values[f"scale.both.{kind}.times.max"] = f"{max(times):.1f}"
-
     # The claims below are about 4 KiB values.
     fleets = by_size[4096]
 
@@ -441,25 +445,31 @@ def scaling_values(data: dict) -> dict:
 
     values["scale.write.requests.times"] = (
         f"{median(3, 'write-c64', 'write_requests_per_second') / median(1, 'write-c64', 'write_requests_per_second'):.1f}")
-    # Five owners share 64 callers as well; the owner count is the only input.
+    # 64 callers share the owners; the owner count is the only input.
     for owners in (1, 3, 5):
         values[f"scale.outstanding.{owners}"] = f"{64 / owners:.0f}"
 
     campaign = data["campaign"]
+    # The text's three-to-five owner gains.
+    for workload in ("read-c64", "read-batch-k16-c16", "write-c64", "write-batch-k16-c16"):
+        gain = median(5, workload, "keys_per_second") / median(3, workload, "keys_per_second") - 1
+        values[f"scale.{workload}.gain35"] = f"{100 * gain:.0f}"
     one = median(1, "read-c64", "keys_per_second")
-    bound5 = 64 / (campaign["read_c1_mean_micros"] * 1e-6)
+    bound5 = 64 / (median(5, "read-c1", "mean_micros") * 1e-6)
     bound3 = 64 / (median(3, "read-c1", "mean_micros") * 1e-6)
-    check(bound5 < 5 * one, "the Q1 run's callers could not reach five times one owner")
+    check(bound5 < 5 * one and median(5, "read-c64", "keys_per_second") > 0.8 * bound5,
+          "five owners come close to what 64 callers can read")
     check(bound3 > 3 * one and median(3, "read-c64", "keys_per_second") < 3 * one,
           "the callers alone do not explain the gap at three owners")
     single = campaign["single_read_c64_calls_per_second"]
     check(one < 0.3 * single and campaign["single_read_c64_device_reads_per_value"] > 0.8,
           "one owner is far below one machine that reads from its SSD")
-    check(all(float(values[f"scale.devr.{o}.min"]) > 0.8 for o in fleets),
-          "owners read most values from their SSD")
+    check(all(float(values[f"scale.devr.{o}.min"]) > 0.8 for o in (1, 3))
+          and 0.66 <= float(values["scale.devr.5.min"]) < 0.8,
+          "owners read most values from their SSD, at least two thirds with five")
     values["scale.read.bound.3"] = f"{bound3 / 1000:.0f}"
     values["scale.read.bound.5"] = f"{bound5 / 1000:.0f}"
-    values["camp.d.read-c1.mean"] = f"{campaign['read_c1_mean_micros']:.1f}"
+    values["scale.read-c1.5.us1"] = f"{median(5, 'read-c1', 'mean_micros'):.0f}"
     values["scale.single.ssd"] = f"{100 * campaign['single_read_c64_device_reads_per_value']:.0f}"
     return values
 

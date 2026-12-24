@@ -6,17 +6,24 @@ Sources:
               checkpoints/*.tar.gz, one archive per value size (failed attempts,
               named *.attemptN.tar.gz, are left out). Give it once per owner
               count.
+  --package   manifest.json of each package the fleets ran. Fleets may run
+              different builds, but only from the same engine and benchmark
+              sources and Cargo.lock; this checks it.
+  --overlap   <fleet folder>:<run>=<seconds>, a run that a live sample of that
+              length overlapped; it is kept and marked. Repeat per run.
   --campaign  evidence folder of the 23/24 December 2026 campaign, for the single
-              caller of the five-owner run, and for the single machine's rate and
-              the share of values it read from its SSD with 64 callers.
+              machine's rate and the share of values it read from its SSD with 64
+              callers.
 
-Every run of a workload is kept; the figure and the text take the median and
-show the runs. The output names every source with its SHA-256.
+Every fleet spread its machines over availability domains, one per domain. Every
+run of a workload is kept; the figure and the text take the median and show the
+runs. The output names every source with its SHA-256.
 
 Run from the paper directory:
 
-    python3 plots/extract_scaling.py --fleet <o1> --fleet <o3> [--fleet <o5>] \\
-        --campaign <evidence-2026-12-24>
+    python3 plots/extract_scaling.py --fleet <o1> --fleet <o3> --fleet <o5> \\
+        --package <manifest.json> [--package <manifest.json>] \\
+        [--overlap <folder>:<run>=<seconds>] --campaign <evidence-2026-12-24>
 """
 
 from __future__ import annotations
@@ -37,11 +44,13 @@ WORKLOADS = {
     "write-c64": (64, 1),
     "write-batch-k16-c16": (16, 16),
 }
-# The point reads of the five-owner campaign run, and of the single machine.
-CAMPAIGN_DIST = ("out-next-six-77806318/01-fair_nextfleet_w1a/results/case-checkpoints",
-                 "NXW1-paper-next-w1-4096-r0-*.tar.gz")
+# The single machine of the campaign.
 CAMPAIGN_SINGLE = ("out-next-six-77806318/02-fair_nextfleet_w3a/results/case-checkpoints",
                    "NXW3-paper-next-w3-4096-r0-*.tar.gz")
+# Sources that must be the same in every package the fleets ran.
+ENGINE_SOURCES = ("source/tidehunter/", "source/tidehunter-sync-core/",
+                  "source/benchmarks/paper-benchmark/", "source/Cargo.lock")
+BENCHMARK = "runtime/bin/paper-benchmark"
 
 
 def sha256(path: Path) -> str:
@@ -94,18 +103,48 @@ def run_row(tf: tarfile.TarFile, phase: dict) -> dict:
     return row
 
 
-def read_fleet(folder: Path, sources: list) -> list:
+def read_fleet(folder: Path, overlaps: dict, sources: list) -> list:
     """One entry per value size the fleet ran."""
     placement = folder / "placement.json"
-    hosts = [i["physical_host"] for i in json.loads(placement.read_text())["instances"].values()]
+    record = json.loads(placement.read_text())
+    hosts = [i["physical_host"] for i in record["instances"].values()]
     if len(set(hosts)) != len(hosts):
         raise ValueError(f"{folder}: two instances on one physical server")
+    if record["max_distance"] is not None or not all(
+            h.startswith("availability-domain-") for h in hosts):
+        raise ValueError(f"{folder}: not spread over availability domains")
     archives = sorted(a for a in (folder / "checkpoints").glob("*.tar.gz")
                       if not re.search(r"\.attempt\d+\.tar\.gz$", a.name))
     if not archives:
         raise FileNotFoundError(f"no case archives in {folder}")
     sources.append({"file": f"{folder.name}/{placement.name}", "sha256": sha256(placement)})
-    return [read_case(folder, archive, len(hosts), sources) for archive in archives]
+    cases = [read_case(folder, archive, len(hosts), sources) for archive in archives]
+    for name, seconds in overlaps.get(folder.name, {}).items():
+        marked = [r for c in cases for w in c["workloads"].values() for r in w["runs"]
+                  if r["run"] == name]
+        if not marked:
+            raise ValueError(f"{folder}: no run {name} to mark")
+        for run in marked:
+            run["overlapped_by_live_sample_seconds"] = seconds
+    return cases
+
+
+def engine_sources(manifest: dict) -> dict:
+    return {k: v["sha256"] for k, v in manifest["files"].items() if k.startswith(ENGINE_SOURCES)}
+
+
+def check_packages(fleets: list, paths: list, sources: list) -> None:
+    """Every fleet ran a build of one of the packages, all from the same sources."""
+    manifests = [json.loads(p.read_text()) for p in paths]
+    builds = {m["files"][BENCHMARK]["sha256"]: m for m in manifests}
+    unknown = sorted({f["binary_sha256"] for f in fleets} - set(builds))
+    if unknown:
+        raise ValueError(f"no package for the benchmark binaries {unknown}")
+    if len({json.dumps(engine_sources(m), sort_keys=True) for m in manifests}) != 1:
+        raise ValueError("the packages differ in engine or benchmark sources")
+    for fleet in fleets:
+        fleet["package_revision"] = builds[fleet["binary_sha256"]]["revision"]
+    sources.extend({"file": p.name, "sha256": sha256(p)} for p in paths)
 
 
 def read_case(folder: Path, archive: Path, hosts: int, sources: list) -> dict:
@@ -143,32 +182,41 @@ def read_case(folder: Path, archive: Path, hosts: int, sources: list) -> dict:
 
 
 def campaign_values(root: Path, sources: list) -> dict:
-    out = {}
-    for key, (folder, pattern) in (("distributed", CAMPAIGN_DIST), ("single", CAMPAIGN_SINGLE)):
-        (archive,) = sorted((root / folder).glob(pattern))
-        with tarfile.open(archive, "r:gz") as tf:
-            result = json.loads(member(tf, "paper_result.json"))
-            if key == "distributed":
-                out["read_c1_mean_micros"] = float(raw_line(tf, "read-c1")["mean_latency_micros"])
-            else:
-                many = next(p for p in result["phases"]
-                            if p.get("workload") and workload_name(p) == "sweep-read-c64")
-                out["single_read_c64_device_reads_per_value"] = (
-                    many["device_read_ops"] / int(raw_line(tf, "sweep-read-c64")["keys"]))
-                out["single_read_c64_calls_per_second"] = many["calls_per_second"]
-        sources.append({"file": archive.name, "sha256": sha256(archive)})
+    folder, pattern = CAMPAIGN_SINGLE
+    (archive,) = sorted((root / folder).glob(pattern))
+    with tarfile.open(archive, "r:gz") as tf:
+        result = json.loads(member(tf, "paper_result.json"))
+        many = next(p for p in result["phases"]
+                    if p.get("workload") and workload_name(p) == "sweep-read-c64")
+        out = {
+            "single_read_c64_device_reads_per_value":
+                many["device_read_ops"] / int(raw_line(tf, "sweep-read-c64")["keys"]),
+            "single_read_c64_calls_per_second": many["calls_per_second"],
+        }
+    sources.append({"file": archive.name, "sha256": sha256(archive)})
     return out
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--fleet", type=Path, action="append", required=True)
+    parser.add_argument("--package", type=Path, action="append", required=True)
+    parser.add_argument("--overlap", action="append", default=[])
     parser.add_argument("--campaign", type=Path, required=True)
     args = parser.parse_args()
+    overlaps: dict = {}
+    for spec in args.overlap:
+        folder, rest = spec.split(":", 1)
+        run, seconds = rest.split("=", 1)
+        overlaps.setdefault(folder, {})[run] = float(seconds)
+    unused = sorted(set(overlaps) - {f.name for f in args.fleet})
+    if unused:
+        parser.error(f"--overlap names no --fleet folder: {unused}")
     sources: list = []
-    fleets = sorted((c for f in args.fleet for c in read_fleet(f, sources)),
+    fleets = sorted((c for f in args.fleet for c in read_fleet(f, overlaps, sources)),
                     key=lambda c: (c["value_size"], c["owners"]))
-    for field in ("binary_sha256", "inline_data_bytes", "wal_prewrite"):
+    check_packages(fleets, args.package, sources)
+    for field in ("inline_data_bytes", "wal_prewrite"):
         if len({json.dumps(f[field]) for f in fleets}) != 1:
             raise ValueError(f"fleets differ in {field}")
     for size in {f["value_size"] for f in fleets}:
