@@ -881,8 +881,9 @@ of the 350~GB runs above. Figures~\ref{fig:cmp-read}, \ref{fig:cmp-write}
 and~\ref{fig:cmp-batch} show point reads, overwrites and batched reads, latency
 first. A ring in the throughput panels marks a point where
 the client kept fewer than 14 of its 16 calls in flight on average. There the
-client bounded the rate, and the latency was measured at that lower load, so a
-ringed point has, if anything, a latency that favours its store.
+client bounded the rate. The latency of a ringed point was taken at that lower
+load and may include delay inside the client, so it is not comparable with the
+latency of other points.
 Neither version of the client kept up with the fastest systems. TideHunter was measured with a later, faster version of the same
 client. The reads, batched reads and synced writes of 3 to 7 November came from
 one issuing loop of the client; the memory writes of 17 November and the
