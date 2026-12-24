@@ -619,6 +619,9 @@ difference of \val{netcost.1k}--\val{netcost.16k}~\us{} to the network round tri
 and the remote block stack. Median latency was nearly flat up to 64 callers and
 rose at 256.\caveat{Memory is unequal: the uncapped coordinator had about
 117~GiB, the single machine about 99~GiB for values, index and process.}
+\caveat{These reads used four I/O queues per owner; with one owner, more queues
+gave higher rates (Section~\ref{sec:eval-scaling}), and whether and how much that
+changes these results with five owners is not measured.}
 
 \paragraph{Writes.} With one writer, the single-node engine was
 \val{lead.1k.write-c1}, \val{lead.4k.write-c1} and \val{lead.16k.write-c1} times
@@ -739,7 +742,10 @@ batching. At an equal 256 reads in flight, single-node point reads were at least
 as fast at 4~KiB, \val{s.4k.sweep-read-c256.ops} values per second with 256
 callers against \val{d.4k.read-batch-k16-c16.keys} for 16 distributed callers
 with batches of 16, and faster at 1~KiB, \val{s.1k.sweep-read-c256.ops} against
-\val{d.1k.read-batch-k16-c16.keys}.
+\val{d.1k.read-batch-k16-c16.keys}.\caveat{These reads used four I/O queues per
+owner; with one owner, more queues gave higher rates
+(Section~\ref{sec:eval-scaling}), and whether and how much that changes these
+results with five owners is not measured.}
 
 \smallskip\noindent\textbf{Answer:} Batching helps distributed writes, most for
 small values. With 16 callers,
