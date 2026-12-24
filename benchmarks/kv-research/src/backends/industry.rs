@@ -84,13 +84,13 @@ impl Options {
         let o = Self::deserialize(value)?;
         o.ack_contract.validate_for(store.name())?;
         if !o.cluster
-            || o.nodes.len() != 5
-            || o.required_primary_nodes != 5
+            || !matches!(o.nodes.len(), 3 | 5)
+            || o.required_primary_nodes != o.nodes.len()
             || o.required_replication_factor != 1
             || o.request_timeout_ms == 0
         {
             return Err(invalid(
-                "requires cluster=true, five primary endpoints, RF1, and a nonzero timeout",
+                "requires cluster=true, three or five primary endpoints (required_primary_nodes each), RF1, and a nonzero timeout",
             ));
         }
         let mut unique = HashSet::new();
@@ -197,7 +197,7 @@ fn check_config(
 type ClusterView = BTreeMap<String, (String, Vec<(usize, usize)>)>;
 
 // Compare complete per-node views, including each slot's owner, rather than just counts.
-fn topology(nodes: &str) -> BackendResult<(ClusterView, String)> {
+fn topology(nodes: &str, primaries: usize) -> BackendResult<(ClusterView, String)> {
     let mut result = BTreeMap::new();
     let mut covered = vec![false; 16384];
     let mut myself = None;
@@ -254,9 +254,9 @@ fn topology(nodes: &str) -> BackendResult<(ClusterView, String)> {
             return Err(invalid("duplicate cluster node id"));
         }
     }
-    if result.len() != 5 || covered.iter().any(|v| !v) {
+    if result.len() != primaries || covered.iter().any(|v| !v) {
         return Err(invalid(
-            "cluster requires five primaries covering all 16384 slots",
+            "cluster requires every listed primary and all 16384 slots covered",
         ));
     }
     Ok((
@@ -346,10 +346,10 @@ impl IndustryBackend {
             }
             let nodes: String =
                 direct(&mut conn, duration, redis::cmd("CLUSTER").arg("NODES")).await?;
-            let (view, self_id) = topology(&nodes)?;
+            let (view, self_id) = topology(&nodes, options.nodes.len())?;
             if !local_ids.insert(self_id) {
                 return Err(invalid(
-                    "listed endpoints do not identify five distinct primaries",
+                    "listed endpoints do not identify distinct primaries",
                 ));
             }
             if views.first().is_some_and(|previous| previous != &view) {
@@ -401,7 +401,7 @@ impl IndustryBackend {
             measurement_boundary: "async TCP commands through fully materialized responses; OS cache eviction does not guarantee cold-device reads".into(),
             get_many_strategy: "native MGET through redis-rs cross-slot splitter and ordered response combiner; preserves duplicates and nil misses; not atomic".into(),
             batch_atomicity: BatchAtomicity::Unsupported,
-            topology: json!({"cluster":true,"primary_count":5,"slot_count":16384,"primaries":primaries,"routing":"redis-rs cluster slot routing and MOVED/ASK"}),
+            topology: json!({"cluster":true,"primary_count":options.nodes.len(),"slot_count":16384,"primaries":primaries,"routing":"redis-rs cluster slot routing and MOVED/ASK"}),
             configuration: json!({"ack_contract":options.ack_contract,"transport":"plain TCP", "request_timeout_ms":options.request_timeout_ms,"required_replication_factor":1,"node_config":node_config,"node_info":node_info,"storage_tier_evidence":tier,"replica_reads":false,"client_retries":2,"mutation_uncertainty":"transport failures or timeouts can leave mutation outcome unknown; retries may replay SET/DEL"}),
         };
         Ok(Self {

@@ -94,14 +94,23 @@ fn kvrocks_page_cache_requires_wal_and_non_sync_writes() {
 #[test]
 fn topology_rejects_holes_overlap_and_replicas() {
     let good = "a a:1@2 myself,master - 0 0 0 connected 0-3276\nb b:1@2 master - 0 0 0 connected 3277-6553\nc c:1@2 master - 0 0 0 connected 6554-9830\nd d:1@2 master - 0 0 0 connected 9831-13107\ne e:1@2 master - 0 0 0 connected 13108-16383\n";
-    assert!(topology(good).is_ok());
-    assert!(topology(&good.replace("13108-16383", "13109-16383")).is_err());
-    assert!(topology(&good.replace("13108-16383", "13107-16383")).is_err());
+    assert!(topology(good, 5).is_ok());
     assert!(
-        topology(&good.replace(
-            "master - 0 0 0 connected 3277",
-            "slave - 0 0 0 connected 3277"
-        ))
+        topology(good, 3).is_err(),
+        "every listed primary and no other"
+    );
+    let three = "a a:1@2 myself,master - 0 0 0 connected 0-5460\nb b:1@2 master - 0 0 0 connected 5461-10922\nc c:1@2 master - 0 0 0 connected 10923-16383\n";
+    assert!(topology(three, 3).is_ok());
+    assert!(topology(&good.replace("13108-16383", "13109-16383"), 5).is_err());
+    assert!(topology(&good.replace("13108-16383", "13107-16383"), 5).is_err());
+    assert!(
+        topology(
+            &good.replace(
+                "master - 0 0 0 connected 3277",
+                "slave - 0 0 0 connected 3277"
+            ),
+            5
+        )
         .is_err()
     );
 }

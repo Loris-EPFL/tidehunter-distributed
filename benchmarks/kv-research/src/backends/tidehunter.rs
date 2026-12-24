@@ -376,7 +376,7 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         .coordinator_read_memory_allowance_bytes
         .unwrap_or_else(|| coordinator_read_allowance(&input));
     if !input.guest_root.is_absolute()
-        || !matches!(input.addresses.len(), 1 | 2 | 4 | 5 | 16)
+        || !matches!(input.addresses.len(), 1..=5 | 16)
         || input.max_batches_per_partition == 0
         || input.max_batches_per_partition > 1_000_000
         || input
@@ -387,7 +387,7 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
             .checked_add(READ_PENDING_BYTES)
             .is_none_or(|bytes| bytes > coordinator_allowance)
     {
-        return Err("external case requires one, two, four, five or sixteen owners, absolute guest_root, supported positive limits, and budgets including the 64MiB in-flight allowance".into());
+        return Err("external case requires one to five or sixteen owners, absolute guest_root, supported positive limits, and budgets including the 64MiB in-flight allowance".into());
     }
     if input.owner_wal_file_bytes.is_some_and(|bytes| {
         bytes < 2 * input.owner_wal_geometry.fragment_bytes()
