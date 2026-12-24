@@ -58,6 +58,21 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    at 512 B and 4 KiB of Valkey over RDMA and Kvrocks are quoted in the text,
    beside the distributed reads at those sizes, and are not drawn.
 
+   Settings of the other stores (the red note in Q8). Machines: z4m-highmem-16.
+   Each server had 16384 MiB and, in the runs of 3, 4 and 7 November, 8 of the
+   16 processors; in the run of 17 November, 16. TiKV ran with
+   `readpool.unified max-thread-count = 2` and `apply-pool-size = 1`, Kvrocks
+   with `workers 2` (`experiments/kv-comparison/industry_service.py`, since
+   `bab3c260d` of 3 November; the same line is in the 17 November package).
+   Sources, under `checkpoint-work/` of the project root (deployment exports of
+   each run unless said otherwise):
+   - 3 November: `gcp-manual-run-b35a62e24b47faaf/priority-exports/nofile-recovery-2/controller.tar.gz`
+   - 4 November: `gcp-manual-combined-prep-20261104/manual-live-nvmeof-read-observation-20261104T142730Z/canonical-terminal/expanded/deployments/`
+   - 7 November: `benchmark-results/spdk-matched-storage-20261105T004442Z/A.tar.zst`,
+     folder `gcp-full-matrix-campaign-20261106T213227Z-direct/extract/deployments/`
+   - 17 November: `p13-cross-store-mid-CI-db1cd37/fleet-output/results/controller.tar.gz`
+     and the package `package-root/package/bundle.tar.gz` of the same folder
+
 5. Throughput over owners: `plots/extract_scaling.py --fleet <one owner>
    --fleet <three owners> --campaign <evidence-2026-12-24>` reads one scaling
    fleet per owner count and writes `data/scaling-rows.json`, every run kept,
