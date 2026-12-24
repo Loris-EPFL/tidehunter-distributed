@@ -529,8 +529,10 @@ def cloud_spec(selection, drops=()):
         # A failed case is retried once and then listed; the window stops only on an
         # infrastructure error, a failed check case or wrong data.
         "continue_on_case_failure": True, "max_failed_cases": len(cells),
-        "case_telemetry": True,
     }
+    # The old store runs took no per-case host snapshots.
+    if fleet["key"] != "store":
+        spec["case_telemetry"] = True
     if fleet["host_setup"] is not None:
         spec["host_setup"] = {"apply": True,
                               "dirty_bytes": 2 * fair_campaign.GIB,

@@ -8809,7 +8809,7 @@ class Controller:
                         if failure is not None:
                             # The probe and wrong data stop the window; any other
                             # first failure runs once more on this fleet.
-                            if job.get("probe"):
+                            if job.get("probe") or job.get("check_case"):
                                 fatal = "check case failed: " + failure
                             elif reports_wrong_data(self.root / "cases" / job["case_id"]):
                                 fatal = "the engine returned wrong data: " + failure
