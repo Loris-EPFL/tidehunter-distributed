@@ -121,8 +121,8 @@ MAX_RESERVATION_HOURS = device_tier.PLAN_MAX_RESERVATION_HOURS
 W2_MODELED_SECONDS = (45 + 65) * 60
 W2_RESERVATION_HOURS = 4
 W2_DEADLINE_SECONDS = 4 * 3600
-W2_SUI_TOOL_SHA256 = "df4df0d577686005bfcfafc76ed0146975df8252a44e63ce0dc89e10cb640894"
-W2N_SUI_TOOL_SHA256 = "678bcad6bf7b9bb96ab7aee9a600a1beea6e3384c8c595770cb4f94a94e2020d"
+W2_SUI_TOOL_SHA256 = "2c7232f4b69118eb69aa653e7d8b1974ec58de136789684fb0f9f64f908b037d"
+W2N_SUI_TOOL_SHA256 = "f97e4aa4c940c24b2a755a48cf70ae9ff941e95d42a1bd1d612e96af7f22eb93"
 W2_JOB = {
     "case_kind": "sui_restore",
     "selection": W2,
@@ -154,12 +154,14 @@ W2_JOB = {
     # sui-tool's cgroup limit in both arms. A z4m-highmem-16 has 119.4 GiB; 108 GiB
     # leaves the host 11.4 GiB, more than the 8 GiB the watchdog keeps free.
     "sui_tool_memory_max_mib": 108 * 1024,
+    # Sui's original restore batches are up to this large.
+    "max_pending_bytes": 4_194_304_000,
     "expected_objects": 772600000,
     "sui_tool_sha256": W2_SUI_TOOL_SHA256,
 }
 W2N_JOB = copy.deepcopy(W2_JOB)
 for _field in ("owner_count", "owners_per_database", "owner_hosts", "owner_topology",
-               "memory_gauge_interval_secs"):
+               "memory_gauge_interval_secs", "max_pending_bytes"):
     W2N_JOB.pop(_field, None)
 W2N_JOB.update({
     "selection": W2N,
