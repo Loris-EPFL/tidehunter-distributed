@@ -34,27 +34,21 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    69cf3e5c as in the first run, benchmark client 0cdac3e9, another machine of
    the same type, one run per case. The batched-read text and figure describe
    this series; the build stops without it.
-4. Comparison with other stores: `plots/extract_comparison.py --nov10
-   <curve-runs.csv> --memory <cross-figure-manifest-v3.json>
-   --limits <client-limit.csv> --new <merged.csv>` writes
-   `data/comparison-rows.json` with the SHA-256 of every source, and
-   `make_figures.py` draws `figures/eval-compare-{read,write,batch}.pdf`;
-   `make_numbers.py` checks the claims of Section Q7 against the rows.
-   New rows carry `set=new` and the labels `th_distributed`, `th_single` and, for
-   the batched reads of single-node TideHunter in parallel,
-   `native_parallel_get`; both TideHunter systems need two runs per case.
+4. `plots/extract_scaling.py --fleet <one owner> --fleet <three owners>
+   --campaign <evidence-2026-12-24>` reads one scaling fleet per owner count and
+   writes `data/scaling-rows.json` (throughput over the number of owners, every
+   run kept) with the SHA-256 of every source. A fleet folder holds
+   `placement.json` and `checkpoints/*.tar.gz`; the copies used are in
+   `scratch/W4/scaling-evidence/` of the project root, not in this repository.
+   Add the five-owner fleet with one more `--fleet`.
 
-   Client scheduling: the 3 to 7 November runs issued calls from one loop of the
-   client; the 17 November runs (memory writes and reads at 512 B and 4 KiB) and
-   single-node TideHunter from 16; each distributed TideHunter case used the
-   count of the rows it is set against (1 for its point and batched reads at 64
-   B, 256 B, 1, 8 and 64 KiB; 16 for writes and for reads at 512 B and 4 KiB).
-   The client build of the TideHunter runs differs from that of the other
-   stores. A point is marked client-limited when the client kept fewer than 14
-   of its 16 calls in flight. The client times a call until its task resumes, so
-   a marked latency may include delay inside the client. The 17 November reads
-   at 512 B and 4 KiB of Valkey over RDMA and Kvrocks are quoted in the text,
-   beside the distributed reads at those sizes, and are not drawn.
+## Comparison with other stores
+
+The section that compared both TideHunter systems with other key-value stores,
+with its three figures and values, was removed: its results are no longer used,
+and a new comparison will be planned from scratch. The last commit that has the
+section is `00e95d6584`. Its data (`data/comparison-rows.json`) and extractor
+(`plots/extract_comparison.py`) stay in the tree; nothing reads them.
 
 ## Page limit
 
@@ -86,6 +80,7 @@ at the text width.
 | Point reads, writes, mixes, batches, reads after writes | `69cf3e5c` (both configurations) | standard system allocator |
 | In-capsule writes | `12ad8173` | standard system allocator |
 | Sui restore | `8ae9d54d` (both configurations) | Sui `43081fcdf6`, jemalloc |
+| Throughput over owners | benchmark binary SHA-256 `dec46095…` | 16 KiB in-capsule size, both fleets |
 
 The mechanism descriptions and diagrams were checked against the main line
 `w4/e2a-measurement` at `70179a897`.
