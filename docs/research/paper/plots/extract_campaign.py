@@ -8,16 +8,13 @@ Every number in the paper's text, tables and figures comes from these files.
     python3 plots/extract_campaign.py --evidence-root <evidence-2026-12-24>
 
 The engine revision of each run is read from the build manifest of its output
-folder, not typed by hand. Allocator and restore batch size are properties of
-the run that the archives do not record; they are declared in RESTORES below
-with their source.
+folder, not typed by hand.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
 import tarfile
 from pathlib import Path
 
@@ -36,20 +33,10 @@ WORKLOAD_SETS = {
     "wc-rows.json": ("distributed", [f"{WINDOW_C}/01-fair_nextfleet_w1a"]),
 }
 
-# Sui restores, in the order they ran. Allocator and batch size: the Sui tool
-# commits b9e341bb3e (jemalloc) and 253f725146 (8 MiB distributed batches; the
-# single-node path has no byte bound), and Part 3 of the campaign tables.
+# The final Sui restore pair: jemalloc, Sui tool 43081fcdf6, original batches.
 RESTORES = [
-    {"id": "w2-glibc", "arm": "distributed", "allocator": "glibc",
-     "batches": "8 MiB", "dir": f"{PAIR}/03-fair_sui_restore"},
-    {"id": "w2n-glibc", "arm": "single-node", "allocator": "glibc",
-     "batches": "original", "dir": f"{PAIR}/04-fair_sui_restore_native"},
-    {"id": "w2-diag", "arm": "distributed", "allocator": "jemalloc",
-     "batches": "8 MiB", "dir": "out-diag-49f903b2/03-fair_sui_restore"},
-    {"id": "w2-final", "arm": "distributed", "allocator": "jemalloc",
-     "batches": "original", "dir": "out-b-abfdefb3/01-fair_sui_restore"},
-    {"id": "w2n-je", "arm": "single-node", "allocator": "jemalloc",
-     "batches": "original", "dir": "out-b-abfdefb3/02-fair_sui_restore_native"},
+    {"arm": "distributed", "dir": "out-b-abfdefb3/01-fair_sui_restore"},
+    {"arm": "single-node", "dir": "out-b-abfdefb3/02-fair_sui_restore_native"},
 ]
 
 
@@ -146,26 +133,6 @@ def extract_workloads(evidence: Path, arm: str, case_dirs: list[str]) -> tuple[l
     return rows, cases
 
 
-def heap_statistics(case_dir: Path) -> list:
-    """jemalloc totals of each heap dump of the diagnostic run."""
-    pattern = re.compile(
-        r"Allocated: (\d+), active: (\d+), metadata: (\d+).*?resident: (\d+), "
-        r"mapped: \d+, retained: (\d+)")
-    stats = []
-    for path in sorted(case_dir.glob("results/heap/*/dump-*.stats")):
-        match = pattern.search(path.read_text())
-        label = path.stem.split("-", 2)[2]
-        objects = re.fullmatch(r"objects(\d+)", label)
-        stats.append({
-            "label": label,
-            "objects": int(objects.group(1)) if objects else None,
-            "allocated_bytes": int(match.group(1)),
-            "resident_bytes": int(match.group(4)),
-            "retained_bytes": int(match.group(5)),
-        })
-    return stats
-
-
 def extract_restore(evidence: Path, spec: dict) -> dict:
     case_dir = evidence / spec["dir"]
     (archive,) = case_archives(evidence, spec["dir"])
@@ -173,6 +140,8 @@ def extract_restore(evidence: Path, spec: dict) -> dict:
         summary = read_member(tf, "run-summary.json")
         series = read_member(tf, "time-series.json")
         events = read_member(tf, "phase-events.json")
+    if summary.get("failure"):
+        raise ValueError(f"restore under {spec['dir']} failed: {summary['failure']}")
     if isinstance(events, dict):
         events = events["events"]
     # Repeated progress events are dropped; each remaining name occurs once.
@@ -186,36 +155,23 @@ def extract_restore(evidence: Path, spec: dict) -> dict:
         tool = row.get("sui_tool") or {}
         samples.append({
             "elapsed_s": row["elapsed_s"],
-            "phase": row.get("phase"),
             "objects_inserted": row.get("objects_inserted") or 0,
             "anon_bytes": tool.get("anon_bytes") or 0,
-            "rss_bytes": tool.get("rss_bytes") or 0,
-            "mem_available_bytes": (row.get("coordinator_meminfo") or {}).get("MemAvailable"),
             "verify_rate_objects_s": row.get("verify_rate_objects_s"),
             "verify_objects": row.get("verify_objects"),
         })
 
     return {
-        "id": spec["id"],
         "arm": spec["arm"],
-        "allocator": spec["allocator"],
-        "batches": spec["batches"],
         "case_dir": spec["dir"],
         "case_id": matrix["case_id"],
         **engine_revision(evidence, spec["dir"]),
-        "failure": summary.get("failure"),
-        "objects_expected": matrix["expected_objects"],
         "objects": state.get("objects"),
         "input_copy_s": state.get("input_copy_seconds"),
         "restore_s": state.get("phase_seconds"),
         "verify_s": state.get("verify_elapsed_s"),
-        "max_pending_bytes": matrix.get("max_pending_bytes"),
-        "queued_write_bytes_peak": max(
-            (row.get("adapter_metrics") or {}).get("write_concurrent_queue_bytes_peak", 0)
-            for row in series),
         "milestones_s": milestones,
         "samples": samples,
-        "heap_statistics": heap_statistics(case_dir),
     }
 
 

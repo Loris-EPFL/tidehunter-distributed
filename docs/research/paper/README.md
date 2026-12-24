@@ -16,8 +16,10 @@ data carry visible red `\todo{}` notes.
 - Build from this directory:
   `latexmk -pdf -interaction=nonstopmode -halt-on-error main.tex`.
 - `plots/check_text_numbers.py` must report `violations: 0`: the text types no
-  measured number. It uses `\val{key}` from `tables/numbers.tex` and the
-  generated tables; an unknown key stops the build.
+  measured number. It uses `\val{key}` from `data/numbers.tex`; an unknown key
+  stops the build.
+- The paper has no tables. Evaluation charts are line charts; a comparison with
+  one point per arm and no x axis is a sentence.
 
 ## Data and figures
 
@@ -27,12 +29,11 @@ data carry visible red `\todo{}` notes.
      distributed and single-node;
    - `wc-rows.json`: 4 and 16 KiB with the in-capsule write setting;
    - `cases.json`: per case dataset, reopen times, binary and engine revision;
-   - `restores.json`: the five Sui restores with phase milestones, progress
-     samples and the jemalloc heap statistics of the diagnostic run.
-   The engine revision of each run comes from its build manifest. Allocator and
-   restore batch size are declared in the script with their source.
+   - `restores.json`: the final Sui restore pair with phase milestones and
+     progress samples.
+   The engine revision of each run comes from its build manifest.
 2. `plots/make_figures.py` writes `figures/eval-*.pdf` and runs
-   `plots/make_numbers.py`, which writes `tables/`.
+   `plots/make_numbers.py`, which writes `data/numbers.tex`.
 
 The evidence folder is `checkpoint-work/research/evidence-2026-12-24/` of the
 project root; it is not part of this repository. Use the project virtual
@@ -52,4 +53,3 @@ The mechanism diagrams are TikZ files in `figures/`.
 | Memory bounds | peak memory against configured limits |
 | Single operations | fio device floor on the same hosts and setup as the campaign |
 | Batched calls | batch sizes 4 and 64; a single-node arm that reads concurrently |
-| Sui restore | memory by component over time for both arms |

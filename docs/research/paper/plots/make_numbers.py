@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Write the numbers and tables of the text from data/ into tables/.
+"""Write the numbers of the text from data/ into data/numbers.tex.
 
 The text never types a measured number: it uses \\val{key}, defined in
-tables/numbers.tex, and \\input of the generated tables. An unknown key stops
-the build. Run by plots/make_figures.py.
+data/numbers.tex. An unknown key stops the build. Run by plots/make_figures.py.
 """
 
 from __future__ import annotations
@@ -13,13 +12,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
-TABLES = ROOT / "tables"
+NUMBERS = DATA / "numbers.tex"
 
 SIZES = {1024: "1k", 4096: "4k", 16384: "16k"}
-SIZE_TEXT = {"1k": "1 KiB", "4k": "4 KiB", "16k": "16 KiB"}
 # Key prefix -> rows file: distributed, single-node, distributed with the new
 # write setting (window C).
 ARMS = {"d": "w1-rows.json", "s": "w3-rows.json", "c": "wc-rows.json"}
+ARM_KEYS = {"distributed": "d", "single-node": "s"}
 WRITE_NAMES = ["write-c1", "write-c8", "write-c16", "sweep-write-c64"]
 
 
@@ -59,7 +58,8 @@ def row_values(rows: dict) -> dict:
                 values[f"times.{size}.{name}"] = f"{ratio:.1f}"
         if arm == "c":
             change = 100 * (r["calls_per_second"] / rows["d", size, name]["calls_per_second"] - 1)
-            values[f"chg.{size}.{name}"] = f"{change:+.0f}"
+            # "-0" would read as a loss.
+            values[f"chg.{size}.{name}"] = f"{round(change):+d}" if round(change) else "0"
     for size in SIZES.values():
         extra = rows["d", size, "read-c1"]["p50_micros"] - rows["s", size, "read-c1"]["p50_micros"]
         values[f"netcost.{size}"] = f"{extra:.0f}"
@@ -125,12 +125,12 @@ def case_values(cases: list) -> dict:
     return values
 
 
-def revisions(cases: list, runs: dict) -> dict:
+def revisions(cases: list, restores: list) -> dict:
     by_file = {c["rows_file"]: c["engine_commit"][:8] for c in cases}
     return {
         "rev.pair": by_file["w1-rows.json"],
         "rev.setting": by_file["wc-rows.json"],
-        "rev.final": runs["w2-final"]["engine_commit"][:8],
+        "rev.final": restores[0]["engine_commit"][:8],
     }
 
 
@@ -141,154 +141,44 @@ def steady_rate(run: dict) -> float:
             / (mid[-1]["elapsed_s"] - mid[0]["elapsed_s"]))
 
 
-def restore_summary(run: dict) -> dict:
-    samples = run["samples"]
-    summary = {
-        "anon": max(s["anon_bytes"] for s in samples) / 1e9,
-        "rss": max(s["rss_bytes"] for s in samples) / 1e9,
-        "minfree": min(s["mem_available_bytes"] for s in samples if s["mem_available_bytes"]) / 1e9,
-        "objects": run["objects"],
-        "queued": run["queued_write_bytes_peak"] / 1e6,
-    }
-    if not run["failure"]:
-        milestones = run["milestones_s"]
-        summary.update({
-            "rate": steady_rate(run),
-            "restore": run["restore_s"],
-            "copy": run["input_copy_s"],
-            "ingest": milestones["PHASE_READER:object_ingest_done"],
-            "backfill": milestones["PHASE_BACKFILL:done"],
-            "verify": run["verify_s"],
-            "vrate": run["objects"] / run["verify_s"],
-        })
-    return summary
-
-
-def restore_values(runs: dict) -> dict:
+def restore_values(restores: list) -> dict:
     values = {}
-    summaries = {i: restore_summary(r) for i, r in runs.items()}
-    for run_id, s in summaries.items():
-        for field, v in s.items():
-            if field in ("rate", "vrate"):
-                values[f"restore.{run_id}.{field}"] = f"{v / 1000:.0f}{{,}}000"
-            elif field == "objects":
-                values[f"restore.{run_id}.{field}"] = f"{v / 1e6:.0f}"
-            elif field in ("anon", "rss", "minfree"):
-                values[f"restore.{run_id}.{field}"] = f"{v:.1f}"
-            else:
-                values[f"restore.{run_id}.{field}"] = thousands(v)
-        if "restore" in s:
-            values[f"restore.{run_id}.minutes"] = f"{s['restore'] / 60:.1f}"
-            values[f"restore.{run_id}.copyminutes"] = f"{s['copy'] / 60:.0f}"
-    final, native = summaries["w2-final"], summaries["w2n-je"]
-    values["restore.pct"] = f"{100 * (1 - final['restore'] / native['restore']):.0f}"
-    values["restore.objects.total"] = thousands(runs["w2-final"]["objects"])
-    values["restore.jemalloc.native"] = f"{100 * (1 - native['restore'] / summaries['w2n-glibc']['restore']):.0f}"
-    values["restore.pending"] = thousands(runs["w2-final"]["max_pending_bytes"] / 2**20)
-    # jemalloc live bytes during insertion (dumps before ingest finished).
-    live = [h["allocated_bytes"] / 1e9 for h in runs["w2-diag"]["heap_statistics"]
-            if h["label"] not in ("after-ingest", "end")]
-    values["heap.min"], values["heap.max"] = f"{min(live):.0f}", f"{max(live):.0f}"
+    for run in restores:
+        key = f"restore.{ARM_KEYS[run['arm']]}"
+        milestones = run["milestones_s"]
+        values.update({
+            f"{key}.restore": thousands(run["restore_s"]),
+            f"{key}.minutes": f"{run['restore_s'] / 60:.1f}",
+            f"{key}.copyminutes": f"{run['input_copy_s'] / 60:.0f}",
+            f"{key}.ingest": thousands(milestones["PHASE_READER:object_ingest_done"]),
+            f"{key}.verify": thousands(run["verify_s"]),
+            f"{key}.rate": f"{steady_rate(run) / 1000:.0f}{{,}}000",
+            f"{key}.vrate": f"{run['objects'] / run['verify_s'] / 1000:.0f}{{,}}000",
+            f"{key}.anon": f"{max(s['anon_bytes'] for s in run['samples']) / 1e9:.1f}",
+        })
+    seconds = {run["arm"]: run["restore_s"] for run in restores}
+    values["restore.pct"] = f"{100 * (1 - seconds['distributed'] / seconds['single-node']):.0f}"
+    values["restore.objects"] = thousands(restores[0]["objects"])
     return values
-
-
-def tabular(spec: str, header: list, body: list) -> str:
-    lines = [f"\\begin{{tabular}}{{{spec}}}", "\\toprule"]
-    lines += [" & ".join(row) + " \\\\" for row in header]
-    lines.append("\\midrule")
-    for row in body:
-        lines.append("\\midrule" if row is None else " & ".join(row) + " \\\\")
-    lines += ["\\bottomrule", "\\end{tabular}"]
-    return "\n".join(lines) + "\n"
-
-
-def ratio_table(v: dict) -> str:
-    tests = [
-        ("read-c1", "Read, 1 caller"), ("read-c16", "Read, 16 callers"),
-        ("sweep-read-c256", "Read, 256 callers"), ("write-c1", "Write, 1 caller"),
-        ("write-c16", "Write, 16 callers"), ("sweep-write-c64", "Write, 64 callers"),
-        ("mix50-c16", "50/50 mix, 16 callers"),
-        ("write-batch-k16-c16", "Write batch of 16, 16 callers"),
-        ("read-batch-k16-c16", "Read batch of 16, 16 callers"),
-    ]
-    body = [[label] + [v.get(f"ratio.{s}.{n}", "--") for s in SIZES.values()]
-            for n, label in tests]
-    return tabular("lrrr", [["Distributed / single-node ops/s"] + list(SIZE_TEXT.values())], body)
-
-
-def latency_table(v: dict) -> str:
-    body = []
-    for size, text in SIZE_TEXT.items():
-        for name, label in (("read-c1", "read"), ("sweep-read-c1-polled", "read, polled queues"),
-                            ("write-c1", "write")):
-            if f"d.{size}.{name}.p50" not in v:
-                continue
-            body.append([text, label] + [v.get(f"{arm}.{size}.{name}.{q}", "--")
-                                         for arm in ("s", "d") for q in ("p50", "p99")])
-        body.append(None)
-    body.pop()
-    return tabular("llrrrr", [
-        ["", "", "\\multicolumn{2}{c}{Single-node}", "\\multicolumn{2}{c}{Distributed}"],
-        ["Value", "One caller", "p50 (\\us)", "p99 (\\us)", "p50 (\\us)", "p99 (\\us)"],
-    ], body)
-
-
-def fabric_table(v: dict) -> str:
-    body = [[text] + [v[f"fabric.d.{size}.{n}"]
-                      for n in ("write-c1", "write-c16", "write-batch-k16-c16")]
-            for size, text in SIZE_TEXT.items()]
-    return tabular("lrrr", [["Value size", "1 caller", "16 callers", "batches of 16, 16 callers"]], body)
-
-
-def restore_table(runs: dict, v: dict) -> str:
-    order = [
-        ("w2-glibc", "Distributed", "glibc", "8 MiB"),
-        ("w2n-glibc", "Single-node", "glibc", "original"),
-        ("w2-diag", "Distributed", "jemalloc", "8 MiB"),
-        ("w2-final", "Distributed", "jemalloc", "original"),
-        ("w2n-je", "Single-node", "jemalloc", "original"),
-    ]
-    body = []
-    for run_id, arm, allocator, batches in order:
-        get = lambda f: v.get(f"restore.{run_id}.{f}", "--")
-        result = f"failed at {get('objects')} M" if runs[run_id]["failure"] else "verified"
-        body.append([arm, allocator, batches, runs[run_id]["engine_commit"][:8],
-                     get("restore"), get("rate"), get("verify"), get("anon"),
-                     get("minfree"), result])
-    header = [
-        ["", "", "", "", "Restore", "Insert rate", "Verify", "Peak anon.", "Min. free", ""],
-        ["Arm", "Allocator", "Batches", "Engine", "(s)", "(objects/s)", "(s)", "(GB)", "(GB)", "Result"],
-    ]
-    return tabular("lllcrrrrrl", header, body)
 
 
 def main() -> int:
     rows = rows_by_key()
     cases = load("cases.json")
-    runs = {r["id"]: r for r in load("restores.json")}
+    restores = load("restores.json")
     values = row_values(rows)
     for part in (spread_values(rows), summary_values(rows), write_plateau(rows),
-                 case_values(cases),
-                 revisions(cases, runs), restore_values(runs)):
+                 case_values(cases), revisions(cases, restores), restore_values(restores)):
         values.update(part)
 
-    TABLES.mkdir(exist_ok=True)
     macros = [
         "% Generated by plots/make_numbers.py from data/. Do not edit.",
         "\\newcommand{\\val}[1]{\\ifcsname val@#1\\endcsname\\csname val@#1\\endcsname",
         "\\else\\errmessage{undefined value #1}\\fi}",
     ]
     macros += [f"\\expandafter\\def\\csname val@{k}\\endcsname{{{values[k]}}}" for k in sorted(values)]
-    files = {
-        "numbers.tex": "\n".join(macros) + "\n",
-        "ratios.tex": ratio_table(values),
-        "latency.tex": latency_table(values),
-        "fabric-bytes.tex": fabric_table(values),
-        "restore.tex": restore_table(runs, values),
-    }
-    for name, text in files.items():
-        (TABLES / name).write_text(text)
-        print(f"wrote {TABLES / name}")
+    NUMBERS.write_text("\n".join(macros) + "\n")
+    print(f"wrote {NUMBERS}")
     return 0
 
 

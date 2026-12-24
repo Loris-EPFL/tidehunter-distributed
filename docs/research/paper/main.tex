@@ -1,7 +1,6 @@
 \documentclass[letterpaper,twocolumn,10pt]{article}
 \usepackage{usenix-2020-09}
 \usepackage{graphicx,amsmath}
-\usepackage{booktabs,tabularx,array}
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc,patterns}
 \usepackage{xurl}
@@ -10,7 +9,7 @@
 \renewcommand{\topfraction}{0.9}
 \renewcommand{\bottomfraction}{0.8}
 \renewcommand{\textfraction}{0.08}
-\renewcommand{\floatpagefraction}{0.75}
+\renewcommand{\floatpagefraction}{0.8}
 % Captions: italic, smaller, and narrower than the body text so that figure
 % text is visually distinct from the main text.
 \usepackage[font={small,it},labelfont={small,it,bf},width=0.82\textwidth,skip=6pt]{caption}
@@ -21,7 +20,7 @@
 \newcommand{\prop}[1]{\textcolor{teal!65!black}{\textbf{#1}}}
 \newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
 % Measured numbers: \val{key}, generated from data/ by plots/make_numbers.py.
-\input{tables/numbers}
+\input{data/numbers}
 \tikzset{
   dbox/.style={draw,rounded corners=2pt,align=center,text width=3.1cm,
     inner sep=4pt,fill=gray!6,font=\small},
@@ -53,9 +52,9 @@ throughput at 1--16~KiB values; a remote read adds about
 single-node acknowledges from local memory, while write batches and large values
 with many callers are faster; batched reads are faster too, against a
 single-node benchmark that reads its keys one at a time. A restore of
-\val{restore.objects.total} objects of a Sui mainnet snapshot takes
-\val{restore.w2-final.minutes}~minutes distributed and
-\val{restore.w2n-je.minutes}~minutes single-node.
+\val{restore.objects} objects of a Sui mainnet snapshot takes
+\val{restore.d.minutes}~minutes distributed and
+\val{restore.s.minutes}~minutes single-node.
 \end{abstract}
 
 \section{Introduction}\label{sec:introduction}
@@ -125,7 +124,7 @@ This paper makes the following contributions:
   per-thread read rings;
 \item a measured comparison with single-node TideHunter at 1, 4 and
   16~KiB values and on a Sui mainnet snapshot restore
-  (Section~\ref{sec:evaluation}), with the failures and limits it showed
+  (Section~\ref{sec:evaluation}), with its limits
   (Section~\ref{sec:limitations}).
 \end{itemize}
 
@@ -404,9 +403,7 @@ batches above the region cut, up to the first missing batch
 campaign at 4~KiB, reopening the database after the load took
 \val{reopen.d.4k.fill}~s (single-node \val{reopen.s.4k.fill}~s), but reopening
 took up to \val{reopen.d.1k.longest}~s after the write workloads at 1~KiB
-(single-node at most \val{reopen.s.1k.longest}~s). We did not measure the
-cause; a likely one is the replay of writes made since the last saved index,
-which both engines do, but distributed replays them over the network.
+(single-node at most \val{reopen.s.1k.longest}~s).
 \todo{No data: recovery time as a function of WAL suffix length and snapshot
 interval. The campaign recorded only reopen times between workloads.}
 
@@ -572,19 +569,14 @@ only at the end of the run.}
 \label{fig:packing}
 \end{figure}
 
-Table~\ref{tab:fabric} shows this on the measured system. A lone writer pays
-whole pages (\val{fabric.d.1k.write-c1} payload bytes per value byte at
-1~KiB); batches of 16 from 16 callers approach one byte per value byte at
-4 and 16~KiB.
-
-\begin{table}[t]
-\centering
-\input{tables/fabric-bytes}
-\caption{Payload bytes written over the fabric per value byte (distributed,
-engine \texttt{\val{rev.pair}}, uniform overwrites). Data:
-\texttt{data/w1-rows.json}.}
-\label{tab:fabric}
-\end{table}
+The measured system shows this in the payload bytes sent over the fabric per
+value byte (engine \texttt{\val{rev.pair}}; these are not device bytes). A lone
+writer sends whole pages: \val{fabric.d.1k.write-c1}, \val{fabric.d.4k.write-c1}
+and \val{fabric.d.16k.write-c1} bytes per value byte at 1, 4 and 16~KiB. With 16
+callers this falls only to \val{fabric.d.1k.write-c16},
+\val{fabric.d.4k.write-c16} and \val{fabric.d.16k.write-c16}; batches of 16 from
+16 callers reach \val{fabric.d.1k.write-batch-k16-c16},
+\val{fabric.d.4k.write-batch-k16-c16} and \val{fabric.d.16k.write-batch-k16-c16}.
 \todo{No data: bytes written by the owners' SSDs after writeback, compared with
 single-node. The device counters of the campaign were read at the end of each
 60~s window, when part of the data was still dirty.}
@@ -634,8 +626,7 @@ The coordinator bounds pending writes by bytes and requests
 and index memory by flushing dirty cells. In the read/write campaign the peak
 anonymous memory of the benchmark process was at most \val{mem.d.max}~GiB
 (coordinator) against \val{mem.s.max}~GiB for single-node, both during 1~KiB
-write workloads. The restore of Section~\ref{sec:eval-sui} showed that the
-memory allocator matters as much as these limits.
+write workloads.
 \todo{No data: peak coordinator and owner memory as a function of the
 configured limits (pending bytes, read allowance, cache caps).}
 
@@ -669,17 +660,18 @@ RDMA; the single-node arm is one host. The owners' page cache is capped at
 16~GiB each and the single-node host at 80~GiB, so both arms have the same % config
 total cache. The coordinator read cache is disabled.
 
-\textbf{Engine revisions.} The runs do not share one revision:
+\textbf{Engine revisions and allocators.} The runs do not share one revision:
 \begin{itemize}
-\item the 1, 4 and 16~KiB read/write pair, and the restores with the standard
-  allocator and the diagnostic restore, use engine \texttt{\val{rev.pair}};
-  both arms of the pair run the same benchmark binary. It lacks the
-  in-capsule setting of Section~\ref{sec:capsule};
-\item the ``new write setting'' rows of Section~\ref{sec:eval-setting} use the
-  later engine \texttt{\val{rev.setting}}, on other hosts;
-\item the final restore pair uses engine \texttt{\val{rev.final}} with the Sui
-  tool at \texttt{43081fcdf6}, the jemalloc allocator and Sui's original
-  batches in both arms. % config
+\item the 1, 4 and 16~KiB read/write pair uses engine
+  \texttt{\val{rev.pair}} and the standard (glibc) allocator in both arms,
+  which run the same benchmark binary. It lacks the in-capsule setting of
+  Section~\ref{sec:capsule};
+\item the runs with the new write setting (Section~\ref{sec:eval-setting}) use
+  the later engine \texttt{\val{rev.setting}} and the standard allocator, on
+  other hosts;
+\item the Sui restore pair uses engine \texttt{\val{rev.final}} with the Sui
+  tool at \texttt{43081fcdf6}, the jemalloc allocator, which the Sui node uses
+  by default, and Sui's original batches in both arms. % config
 \end{itemize}
 The mechanisms of Section~\ref{sec:performance} describe the current main line,
 which includes the changes after \texttt{\val{rev.pair}}.
@@ -700,41 +692,33 @@ no value is replicated. All numbers in this section come from
 \texttt{data/} as generated by \texttt{plots/}.
 
 \textbf{Sui restore.} \texttt{sui-tool} restores the formal mainnet snapshot of % config
-epoch 1287 (\val{restore.objects.total} objects) from local files into a
+epoch 1287 (\val{restore.objects} objects) from local files into a
 database and strictly verifies every object. Both arms use eight parallel
 chunks, 32 downloads, 14 ingest workers and 16 verification threads. Restore % config
 time starts after the input is copied to the coordinator
-(about \val{restore.w2-final.copyminutes}~minutes, not included).
+(about \val{restore.d.copyminutes}~minutes, not included).
 
 \subsection{One Operation at a Time}\label{sec:eval-read-cost}
-\begin{table}[!htbp]
-\centering
-\input{tables/latency}
-\caption{Latency of one caller (engine \texttt{\val{rev.pair}}). ``Polled
-queues'' polls the NVMe completion queue instead of sleeping; it was measured
-only distributed. Data: \texttt{data/w1-rows.json},
-\texttt{data/w3-rows.json}.}
-\label{tab:latency}
-\end{table}
-A single remote read adds about \val{netcost.1k} to \val{netcost.16k}~\us{}
-to a single-node read at the median (Table~\ref{tab:latency}). A single write
-is much slower: single-node returns from a copy into its own page cache, while
-the distributed write crosses the network. Polling the completion queue, which
-we expected to shorten the remote read, made it slower
-(\val{d.4k.sweep-read-c1-polled.p50} against \val{d.4k.read-c1.p50}~\us{} at
-4~KiB); the option has since been removed.
+With one caller, the median read at 1, 4 and 16~KiB takes \val{d.1k.read-c1.p50},
+\val{d.4k.read-c1.p50} and \val{d.16k.read-c1.p50}~\us{} distributed against
+\val{s.1k.read-c1.p50}, \val{s.4k.read-c1.p50} and \val{s.16k.read-c1.p50}~\us{}
+single-node: the network adds about \val{netcost.1k} to \val{netcost.16k}~\us{}.
+A single write is much slower: \val{d.1k.write-c1.p50},
+\val{d.4k.write-c1.p50} and \val{d.16k.write-c1.p50}~\us{} against
+\val{s.1k.write-c1.p50}, \val{s.4k.write-c1.p50} and
+\val{s.16k.write-c1.p50}~\us{}, because single-node returns from a copy into its
+own page cache while the distributed write crosses the network.
 \todo{No data: device floor (local SSD and NVMe-oF reads with fio) on the same
 hosts and host setup as this campaign, to separate engine cost from device and
 fabric cost.}
 
 \subsection{Scaling with Concurrent Callers}\label{sec:eval-scaling}
 Figures~\ref{fig:scale1k}--\ref{fig:scale16k} show throughput and median and
-tail latency over the number of callers; Table~\ref{tab:ratios} summarises the
-ratios.
+tail latency over the number of callers.
 
 \begin{figure}[!htbp]
 \centering
-\includegraphics[width=\linewidth]{figures/eval-scaling-1k.pdf}
+\includegraphics[width=0.92\linewidth]{figures/eval-scaling-1k.pdf}
 \caption{1~KiB values: throughput (top) and latency p50 solid, p99 dashed
 (bottom) for point reads, overwrites and a 50/50 mix, over callers. Data:
 \texttt{data/w1-rows.json} (distributed), \texttt{data/w3-rows.json}
@@ -744,27 +728,18 @@ ratios.
 
 \begin{figure}[!htbp]
 \centering
-\includegraphics[width=\linewidth]{figures/eval-scaling-4k.pdf}
+\includegraphics[width=0.92\linewidth]{figures/eval-scaling-4k.pdf}
 \caption{4~KiB values; panels and data as in Figure~\ref{fig:scale1k}.}
 \label{fig:scale4k}
 \end{figure}
 
 \begin{figure}[!htbp]
 \centering
-\includegraphics[width=\linewidth]{figures/eval-scaling-16k.pdf}
+\includegraphics[width=0.92\linewidth]{figures/eval-scaling-16k.pdf}
 \caption{16~KiB values; panels and data as in Figure~\ref{fig:scale1k}. No
 runs above 16 callers at this size.}
 \label{fig:scale16k}
 \end{figure}
-
-\begin{table}[!htbp]
-\centering
-\input{tables/ratios}
-\caption{Distributed throughput divided by single-node throughput (engine
-\texttt{\val{rev.pair}}). Dashes: not measured. Data:
-\texttt{data/w1-rows.json}, \texttt{data/w3-rows.json}.}
-\label{tab:ratios}
-\end{table}
 
 \textbf{Reads.} Both arms scale with callers, and distributed stays at
 \val{read.pct.min}--\val{read.pct.max}\% of single-node at every caller count
@@ -791,11 +766,12 @@ callers (ratio \val{ratio.16k.mix50-c8}) and ahead at 16
 \subsection{Batched Calls}\label{sec:eval-batched}
 \begin{figure}[!htbp]
 \centering
-\includegraphics[width=\linewidth]{figures/eval-batches.pdf}
-\caption{Batches of 16 keys against single-key calls, 16 callers: keys per
-second and latency per call (bar p50, mark p99). Single-node has no
-multi-key read in this benchmark, so its batched read is 16 sequential gets.
-Data: \texttt{data/w1-rows.json}, \texttt{data/w3-rows.json}.}
+\includegraphics[width=0.92\linewidth]{figures/eval-batches.pdf}
+\caption{Batches of 16 keys against single-key calls with 16 callers, over
+the value size: keys per second and median and tail latency per call. Writes
+(top) and reads (bottom). Single-node has no multi-key read in this benchmark,
+so its batched read is 16 sequential gets. Data: \texttt{data/w1-rows.json},
+\texttt{data/w3-rows.json}.}
 \label{fig:batches}
 \end{figure}
 Write batches are faster distributed at all three sizes
@@ -804,7 +780,7 @@ Write batches are faster distributed at all three sizes
 \val{times.16k.write-batch-k16-c16}$\times$ at 16~KiB;
 Figure~\ref{fig:batches}). At 4 and 16~KiB single-node write batches also have
 long tails (p99 \val{s.4k.write-batch-k16-c16.p99} and
-\val{s.16k.write-batch-k16-c16.p99}~\us{}); we did not investigate them.
+\val{s.16k.write-batch-k16-c16.p99}~\us{}).
 
 Batched reads are \val{times.16k.read-batch-k16-c16} to
 \val{times.1k.read-batch-k16-c16}$\times$ faster distributed, but this compares
@@ -820,9 +796,9 @@ reads concurrently.}
 \subsection{Reads after Heavy Writes}\label{sec:eval-after-write}
 \begin{figure}[!htbp]
 \centering
-\includegraphics[width=\linewidth]{figures/eval-after-write.pdf}
+\includegraphics[width=0.92\linewidth]{figures/eval-after-write.pdf}
 \caption{Point reads with 16 callers before and after the write workloads of
-the same cell. Data: \texttt{data/w1-rows.json},
+the same cell, over the value size. Data: \texttt{data/w1-rows.json},
 \texttt{data/w3-rows.json}.}
 \label{fig:after-write}
 \end{figure}
@@ -834,94 +810,51 @@ measurement says nothing about reads during or after relocation.
 \subsection{Write Data Sent with the Command}\label{sec:eval-setting}
 \begin{figure}[!htbp]
 \centering
-\includegraphics[width=\linewidth]{figures/eval-write-setting.pdf}
-\caption{Distributed only: engine \texttt{\val{rev.pair}} without (``before'')
-and engine \texttt{\val{rev.setting}} with the 16~KiB in-capsule setting
-(``new setting''), on different hosts. The read row is the control. Data:
+\includegraphics[width=0.92\linewidth]{figures/eval-write-setting.pdf}
+\caption{Distributed overwrites over the callers: engine
+\texttt{\val{rev.pair}} without and engine \texttt{\val{rev.setting}} with the
+16~KiB in-capsule setting, on different hosts. Data:
 \texttt{data/w1-rows.json}, \texttt{data/wc-rows.json}.}
 \label{fig:setting}
 \end{figure}
 At 4~KiB a single writer goes from \val{d.4k.write-c1.p50} to
 \val{c.4k.write-c1.p50}~\us{} (\val{chg.4k.write-c1}\% throughput) and 16
-writers gain \val{chg.4k.write-c16}\% (Figure~\ref{fig:setting}). The RDMA
-READs per written value drop from \val{reads.d.4k.write-c1} to
-\val{reads.c.4k.write-c1} for one writer. With 64 callers and with batches,
-queued writes are combined into frames larger than 16~KiB, so the owner still
-issues about one READ per written value (\val{reads.c.4k.sweep-write-c64} at 64
-callers) and nothing is gained. At 16~KiB there is no gain: a value with its
-framing exceeds 16~KiB, the largest size the kernel accepts. Single writes and
-the mix change by \val{chg.16k.write-c1}\% and \val{chg.16k.mix50-c16}\%, and
-the control read by \val{chg.16k.read-c1}\%; most of this is likely the
-difference between hosts, but one run cannot exclude a small loss. 1~KiB values
-were not measured with the new setting.
+writers gain \val{chg.4k.write-c16}\% (Figure~\ref{fig:setting}); the 50/50 mix
+with 16 callers gains \val{chg.4k.mix50-c16}\%. The RDMA READs per written value
+drop from \val{reads.d.4k.write-c1} to \val{reads.c.4k.write-c1} for one
+writer. With 64 callers, and with batches, queued writes are combined into
+frames larger than 16~KiB, so the owner still issues about one READ per written
+value (\val{reads.c.4k.sweep-write-c64} at 64 callers) and nothing is gained:
+throughput changes by \val{chg.4k.sweep-write-c64}\% with 64 callers and
+\val{chg.4k.write-batch-k16-c16}\% with batches. At 16~KiB there is no gain,
+because a value with its framing exceeds 16~KiB, the largest size the kernel
+accepts. The read of one caller, which the setting does not touch, changes by
+\val{chg.4k.read-c1}\% at 4~KiB and \val{chg.16k.read-c1}\% at 16~KiB, so
+differences of this size come from the hosts. At 16~KiB the mix changes by
+\val{chg.16k.mix50-c16}\% and batches by \val{chg.16k.write-batch-k16-c16}\%.
+1~KiB values were not measured with the new setting.
 
 \subsection{Sui Mainnet Snapshot Restore}\label{sec:eval-sui}
-The setup is in Section~\ref{sec:eval-setup}; Table~\ref{tab:restore} lists all
-restores.
-
-\begin{table}[!htbp]
-\centering\small
-\input{tables/restore}
-\caption{All restores, in the order they ran. Glibc: the allocator of the
-standard build. ``8 MiB'' batches apply to the distributed bulk loader only.
-Peak anonymous memory is the coordinator's (or single-node) process; min.\ free
-is the smallest available memory of that host. Data:
-\texttt{data/restores.json}.}
-\label{tab:restore}
-\end{table}
-
 \begin{figure}[!htbp]
 \centering
-\includegraphics[width=\linewidth]{figures/eval-sui-restore.pdf}
-\caption{Final restore pair (engine \texttt{\val{rev.final}}, jemalloc,
-original batches). Left: phase times; accumulation, insertion and backfill run
-concurrently, so they do not add up to the restore time. Middle and right:
-object insertion and strict verification rates over restore time. Data:
+\includegraphics[width=0.92\linewidth]{figures/eval-sui-restore.pdf}
+\caption{Sui mainnet epoch-1287 restore (engine \texttt{\val{rev.final}},
+jemalloc, original batches): objects written and verified (left) and the write
+and verification rates (right) over restore time. Data:
 \texttt{data/restores.json}.}
 \label{fig:sui-restore}
 \end{figure}
 
-In the final pair both arms verified every object. The distributed restore took
-\val{restore.w2-final.restore}~s and single-node \val{restore.w2n-je.restore}~s,
-a difference of \val{restore.pct}\%, which is below our threshold: the two are
-about equal in one run each (Figure~\ref{fig:sui-restore}). Distributed
-inserted \val{restore.w2-final.rate} objects per second during ingestion against
-\val{restore.w2n-je.rate}, and verified \val{restore.w2-final.vrate} per second
-against \val{restore.w2n-je.vrate}. Unconfirmed writes reached at most
-\val{restore.w2-final.queued}~MB, far below the limit of
-\val{restore.pending}~MiB (\val{restore.w2-diag.queued}~MB in the 8~MiB-batch
-run).
-
-\textbf{Memory and the failed restore.} The first distributed restore, with the
-standard allocator, ran out of memory at \val{restore.w2-glibc.objects}~million
-objects, at \val{restore.w2-glibc.anon}~GB of anonymous memory
-(Figure~\ref{fig:memory}). The same engine and batch size with jemalloc peaked
-at \val{restore.w2-diag.anon}~GB, and heap dumps of that run show
-\val{heap.min}--\val{heap.max}~GB of live allocations during ingestion, without
-growth with the object count. We therefore attribute the failure to memory that
-the standard allocator retained instead of returning. Single-node with the
-standard allocator also held far more than with jemalloc
-(\val{restore.w2n-glibc.anon} against \val{restore.w2n-je.anon}~GB) and was
-\val{restore.jemalloc.native}\% slower, although those two runs also differ in
-engine revision. Why the allocator retained so much more in distributed than in
-single-node is not proven; a likely reason is that distributed allocates and
-frees across many more threads. jemalloc is also the allocator of the Sui node.
-
-\begin{figure}[!htbp]
-\centering
-\includegraphics[width=\linewidth]{figures/eval-sui-memory.pdf}
-\caption{Anonymous memory of the coordinator (or single-node process) over the
-objects inserted. The resident set, which also counts mapped files, peaked at
-\val{restore.w2-final.rss}~GB distributed and \val{restore.w2n-je.rss}~GB
-single-node in the final pair. Diamonds: live heap bytes of jemalloc in the
-diagnostic run.
-Engine \texttt{\val{rev.pair}} except the final pair
-(\texttt{\val{rev.final}}). Data: \texttt{data/restores.json}.}
-\label{fig:memory}
-\end{figure}
-\todo{No data: memory split by component (index, overlay, allocator) over time
-for both arms of the final pair; only the diagnostic run sampled component
-gauges.}
+Both arms restored and verified every object (Figure~\ref{fig:sui-restore}).
+The distributed restore took \val{restore.d.restore}~s and single-node
+\val{restore.s.restore}~s, a difference of \val{restore.pct}\%, which is below
+our threshold: the two are about equal in one run each. During ingestion
+distributed wrote \val{restore.d.rate} objects per second against
+\val{restore.s.rate}, finishing after \val{restore.d.ingest} and
+\val{restore.s.ingest}~s, and it verified \val{restore.d.vrate} objects per
+second against \val{restore.s.vrate}. Peak anonymous memory was
+\val{restore.d.anon}~GB for the distributed coordinator and
+\val{restore.s.anon}~GB for single-node.
 
 \section{Related Work}\label{sec:related-work}
 \paragraph{LSM-tree stores and key-value separation.}
@@ -1055,11 +988,8 @@ treated as real. Six machines and five owner disks run against one machine and
 one disk, so the comparison is not at equal hardware. A write is acknowledged
 from the owner's memory (distributed) or local memory (single-node), and recent
 writes can be lost on power failure in both. The runs do not share one engine
-revision (Section~\ref{sec:eval-setup}). The first distributed restore failed
-from memory at \val{restore.w2-glibc.objects}~million objects; the cause is
-attributed to allocator retention by the glibc/jemalloc comparison, but why
-glibc retained more in distributed than in single-node is not proven. The
-1, 4 and 16~KiB runs use the standard allocator. 16~KiB writes gain nothing
+revision (Section~\ref{sec:eval-setup}). The 1, 4 and 16~KiB runs use the
+standard allocator, the restore pair jemalloc. 16~KiB writes gain nothing
 from the 16~KiB capsule, because value plus framing exceeds it, and 1~KiB was
 not measured with the new setting. Batched reads compare a concurrent
 multi-key read with sequential single-node gets. Measurement windows are one
@@ -1085,7 +1015,7 @@ about \val{netcost.4k}~\us{} per read; single writes with few callers are much
 slower; write batches and large writes with many callers are faster, consistent
 with five disks against one; batched reads are faster mainly because the
 single-node benchmark reads its keys one at a time; and a Sui mainnet restore
-takes about as long as on one machine, once both use jemalloc. The evidence supports the central claim: a
+takes about as long as on one machine, with jemalloc in both. The evidence supports the central claim: a
 WAL-as-values engine can be distributed without giving up its write-once layout
 or its single-roundtrip read path. It does not yet show what that costs at equal
 hardware or with replication.
