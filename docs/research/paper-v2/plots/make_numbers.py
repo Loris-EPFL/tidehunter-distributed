@@ -42,6 +42,14 @@ def rows_by_key() -> dict:
     } if (DATA / PARALLEL).exists() else {})
 
 
+def single_node(rows: dict, size: str, name: str) -> dict:
+    """The single-node row a comparison is made against: its parallel batched
+    read, once measured, replaces the sequential one."""
+    if name == "read-batch-k16-c16" and ("p", size, name) in rows:
+        return rows["p", size, name]
+    return rows["s", size, name]
+
+
 def row_values(rows: dict) -> dict:
     values = {}
     for (arm, size, name), r in rows.items():
@@ -56,7 +64,7 @@ def row_values(rows: dict) -> dict:
             values[f"reads.{key}"] = f"{r['owner_rdma_reads'] / (written / r['value_size']):.2f}"
     for (arm, size, name), r in rows.items():
         if arm in ("d", "c") and ("s", size, name) in rows:
-            ratio = r["calls_per_second"] / rows["s", size, name]["calls_per_second"]
+            ratio = r["calls_per_second"] / single_node(rows, size, name)["calls_per_second"]
             if arm == "d":
                 values[f"ratio.{size}.{name}"] = f"{ratio:.2f}"
                 values[f"pct.{size}.{name}"] = f"{100 * ratio:.0f}"
@@ -113,7 +121,8 @@ def factor_values(rows: dict) -> dict:
         for arm in ("d", "s"):
             for kind, one, many in (("write", "write-c16", "write-batch-k16-c16"),
                                     ("read", "read-c16", "read-batch-k16-c16")):
-                gain = rows[arm, size, many]["keys_per_second"] / rows[arm, size, one]["keys_per_second"]
+                batched = single_node(rows, size, many) if arm == "s" else rows[arm, size, many]
+                gain = batched["keys_per_second"] / rows[arm, size, one]["keys_per_second"]
                 values[f"gain.{arm}.{size}.{kind}"] = f"{gain:.1f}"
         # What the coordinator's link carried during distributed write batches.
         batch = rows["d", size, "write-batch-k16-c16"]
