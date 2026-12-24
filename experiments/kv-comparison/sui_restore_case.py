@@ -1526,11 +1526,13 @@ class _HeapDiagnostics:
                 path = self.directory / f"metrics-{tick:05d}.txt.gz"
                 path.write_bytes(gzip.compress(body, compresslevel=1))
                 self._upload(path)
-            stats = self.directory / "stats.tsv"
-            if tick % HEAP_STATS_EVERY == 0 and stats.is_file():
-                path = self.directory / f"stats-{tick:05d}.tsv"
-                shutil.copyfile(stats, path)
-                self._upload(path)
+            if tick % HEAP_STATS_EVERY == 0:
+                for name in ("stats", "snapshot"):
+                    source = self.directory / (name + ".tsv")
+                    if source.is_file():
+                        path = self.directory / f"{name}-{tick:05d}.tsv"
+                        shutil.copyfile(source, path)
+                        self._upload(path)
         except OSError as error:
             self.phase_state["heap_upload_error"] = repr(error)[:256]
 
