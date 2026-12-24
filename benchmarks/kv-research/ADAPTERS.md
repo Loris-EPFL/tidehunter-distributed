@@ -85,6 +85,8 @@ All clients are optional Cargo dependencies behind individual `tikv`, `cassandra
 | Valkey TCP | `redis = 1.8.0`, default features disabled, `cluster-async` and `tokio-comp`; pinned Valkey server 9.0.7. | Rust 1.88; BSD-3-Clause. | Maintained async cluster client, rather than a second RESP/slot-map implementation. Cloneable multiplexed handles avoid a new adapter-wide mutex. Native MGET routing splits by slot and restores input indices, nils and duplicates. The reviewed client contains unsafe buffer-trait forwarding; this adapter adds no unsafe code. This is not a full transitive dependency audit. |
 | Garnet / Apache Kvrocks | `redis = 1.8.0`, async cluster; Garnet 2.2.5, Kvrocks 2.17.0. | Rust 1.88; BSD-3-Clause client. | Distinct server identities and durability admission share the cluster client; native MGET uses the ordered cross-slot splitter, not an atomic batch. |
 
+| Aerospike Community Edition | `aerospike = 3.1.0` (official client, `async` and `rt-tokio` only: no TLS, serialization or discovery); server 8.2.0.2 (AGPLv3, image pinned by digest in `aerospike_store.py`). | Rust 1.87; Apache-2.0. | Needed because the smart client routes each key to its node and batches per node; a second implementation of that protocol would be neither comparable nor maintained. Released by the maker on 9 December 2026. The client crates contain three `unsafe` uses (buffer length, buffer pool, its lock); this adapter adds none. Not a full transitive audit. |
+
 Manifest support dependencies are purpose-specific: `reqwest` for PD metadata over HTTP, `tonic` for typed TiKV gRPC status handling, `rustls` plus `rustls-pemfile` for explicit verified CQL TLS, and the RocksDB crate/features for the separate native-adapter owner. `foundationdb` disables default convenience recipes and uses embedded **headers only** (`embedded-fdb-include`) with `fdb-7_3`; no client shared library is embedded. Review each client's resolved dependency closure with its exact manifest/lockfile pin; do not accept unrelated version churn. Redis-rs 1.8.0 also declares a target-specific Tokio >=1.51 requirement, so its addition requires updating this workspace's older unified Tokio family.
 
 ## Adapter-specific contract and observation boundary
@@ -139,6 +141,16 @@ Engine metrics stay private; group-barrier metrics carry a `shard` label. See
 Each Garnet node must report `appendonly=yes`, `aof-commit-freq=0`, `aof-commit-wait=yes` and `aof-null-device=no` through CONFIG. The adapter records INFO store and LogDir, but **does not independently verify hybrid-log storage tiering**: Garnet's pinned CONFIG interface does not expose that toggle. A qualifying integrated run additionally requires a lifecycle receipt inspecting the live owned image, effective `--storage-tier`/`--logdir` arguments and storage mounts. Manual adapter admission alone is not full storage-tier qualification. Kvrocks requires `rocksdb.write_options.sync=yes`, `rocksdb.write_options.disable_wal=no`, and cluster mode; the mounted storage device is likewise a separate lifecycle fact. CONFIG snapshots identify cache and maintenance settings where available. Background maintenance remains enabled by lifecycle configuration. Neither OS page-cache eviction nor successful client reads prove cold-device I/O.
 
 See the pinned [Garnet runtime CONFIG implementation](https://github.com/microsoft/garnet/blob/v2.2.5/libs/server/Config/RuntimeServerConfig.cs), [Garnet cluster documentation](https://microsoft.github.io/garnet/docs/cluster/overview), [Kvrocks 2.17.0 configuration](https://github.com/apache/kvrocks/blob/v2.17.0/kvrocks.conf) and [Kvrocks cluster documentation](https://kvrocks.apache.org/docs/cluster). INFO/configuration is sampled at admission, not per operation; configuration changes during a run are outside that snapshot.
+
+### Aerospike
+
+Options: `nodes` (all storage servers, `host:port`), `namespace`, `required_replication_factor` (only 1) and `request_timeout_ms`. At open every node must answer as Community Edition 8.2.0.2, in one cluster of exactly the listed nodes, with replication factor 1, `storage-engine device` and strong consistency off; its namespace and service configuration are recorded in `BackendInfo`. One record per 32-byte key, the value in one blob bin; writes replace the whole record, so the server does not read it first. The client makes no retry.
+
+- A write returns when the record is in the server's streaming write buffer in process memory. The buffer is written to the device when full or after `flush-max-ms` (1000 ms). A crash of the server process can lose acknowledged writes: weaker than a page-cache reply.
+- Community Edition has no multi-record transaction. `get_many` and `put_batch` send one batch request per node in parallel; each record succeeds or fails alone, any failed record fails the call, and `batch_atomicity` is `Unsupported`.
+- The client takes owned values, so a write copies the value (twice in a batch) before the wire buffer.
+
+Server files, settings, join and read-back: `experiments/kv-comparison/aerospike_store.py`.
 
 ### Valkey TCP
 

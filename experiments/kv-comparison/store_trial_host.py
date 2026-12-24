@@ -16,6 +16,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+import aerospike_store
 import fabric_counters
 import industry_service
 import local
@@ -71,6 +72,8 @@ def container(request):
                        "--advertise-addr", f"{address}:20160", "--status-addr", f"{address}:20180",
                        "--pd", f"{pd}:2379", "--data-dir", "/data", "--config", "/config/tikv.toml",
                        "--labels", f"host={address}"]
+    if kind == "aerospike":
+        return argv + aerospike_store.container_arguments()
     if kind == "garnet":
         return argv + ["--user", "0:0", "--entrypoint", "/app/GarnetServer",
                        local.IMAGES["garnet"], *garnet_args(request)]
@@ -129,6 +132,10 @@ def config_files(request):
         return {"kvrocks.conf": store_trial.kvrocks_config(settings_text, request["address"])}
     if kind == "tikv":
         return {"tikv.toml": store_trial.tikv_config(settings_text)}
+    if kind == "aerospike":
+        return {"aerospike.conf": aerospike_store.config_text(
+            settings_text, request["address"], request["addresses"], request["host"],
+            request["port_stride"])}
     return {}
 
 
@@ -185,9 +192,14 @@ def settings(request):
     elif kind == "garnet":
         # Garnet reports few settings; its command line is what it runs with.
         observed = store_trial.garnet_flags(command, request["settings"])
+    elif kind == "aerospike":
+        observed = aerospike_store.running(address, aerospike_store.port(
+            aerospike_store.SERVICE_PORT, request["host"], request["port_stride"]))
     else:
         observed = http_json(f"{address}:20180", "/config")
-    wrong = store_trial.differences(kind, request["settings"], observed)
+    compare = (aerospike_store.differences if kind == "aerospike"
+               else lambda planned, found: store_trial.differences(kind, planned, found))
+    wrong = compare(request["settings"], observed)
     if limits != planned_limits:
         wrong.append(f"server limits: {limits}, planned {planned_limits}")
     return {"observed": observed, "differences": wrong, "image": image}
@@ -203,17 +215,22 @@ def cluster(request):
     addresses, store = request["addresses"], request["store"]
     deadline = time.monotonic() + 120
     kind = store_trial.STORES[store]["kind"]
+    if kind == "aerospike":
+        return {"views": aerospike_store.cluster(addresses, stride=request["port_stride"])}
     if kind != "tikv":
         endpoints = [f"{address}:6379" for address in addresses]
         # Garnet and Valkey join by the same CLUSTER commands.
         industry_service.initialize("kvrocks" if kind == "kvrocks" else "garnet", endpoints,
                                     request["run"], 120)
         while True:
-            state = industry_service.info(industry_service.request(endpoints[0], "CLUSTER", "INFO"))
-            if state.get("cluster_state") == "ok" and state.get("cluster_slots_assigned") == "16384":
-                return {"cluster_info": state}
+            # The client asks every server; gossip reaches the others later.
+            states = [industry_service.info(industry_service.request(endpoint, "CLUSTER", "INFO"))
+                      for endpoint in endpoints]
+            if all(state.get("cluster_state") == "ok" and state.get("cluster_slots_assigned") == "16384"
+                   and state.get("cluster_known_nodes") == str(len(endpoints)) for state in states):
+                return {"cluster_info": states}
             if time.monotonic() > deadline:
-                raise RuntimeError(f"the cluster is not ready: {state}")
+                raise RuntimeError(f"the cluster is not ready: {states}")
             time.sleep(1)
     pd = f"{request['pd_address']}:2379"
     while True:
@@ -252,8 +269,9 @@ def blob_bytes(request):
     pattern = store_trial.STORES[request["store"]].get("tier_files", "*.blob")
     return {"blob_bytes": sum(path.stat().st_size for path in (directory / "data").rglob(pattern)
                               if path.is_file()),
-            "data_bytes": sum(path.stat().st_size for path in (directory / "data").rglob("*")
-                              if path.is_file())}
+            # The space the files take, not their length: some servers preallocate sparsely.
+            "data_bytes": sum(path.stat().st_blocks * 512
+                              for path in (directory / "data").rglob("*") if path.is_file())}
 
 
 def net_counters(request):
@@ -293,11 +311,10 @@ def stop(request):
 def images(request):
     """Every server image of the trial is in this host's Docker cache at its
     pinned digest. The hosts have no route to a registry."""
-    present = {}
-    for name in ("kvrocks", "tikv", "pd", "garnet"):
-        present[name] = run(["docker", "image", "inspect", "--format", "{{.Id}}",
-                             local.IMAGES[name]]).strip()
-    return {"images": present}
+    pinned = {name: local.IMAGES[name] for name in ("kvrocks", "tikv", "pd", "garnet")}
+    pinned["aerospike"] = aerospike_store.IMAGE
+    return {"images": {name: run(["docker", "image", "inspect", "--format", "{{.Id}}", image]).strip()
+                       for name, image in pinned.items()}}
 
 
 ACTIONS = {"images": images, "start": start, "cluster": cluster, "settings": settings,

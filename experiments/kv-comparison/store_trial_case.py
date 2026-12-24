@@ -16,6 +16,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import aerospike_store
 import fabric_counters
 import store_trial
 
@@ -214,9 +215,11 @@ def contained_reread(run, directory):
         return [], f"{type(error).__name__}: {error}"[:2000]
 
 
-def server_options(store, backend, data_addresses, pd_address):
+def server_options(store, backend, data_addresses, pd_address, port_stride=0):
     """The client options of a started server store."""
     kind = store_trial.STORES[store]["kind"]
+    if kind == "aerospike":
+        return aerospike_store.client_options(data_addresses, stride=port_stride)
     if kind == "tikv":
         return {"pd_endpoints": [f"{pd_address}:2379"],
                 "pd_api_endpoints": [f"http://{pd_address}:2379"],
@@ -381,6 +384,7 @@ class Hosts:
                    "pd_address": self.coordinator, "addresses": self.servers,
                    "cpus": self.floors["server_cpus"], "memory_mib": self.floors["server_memory_mib"],
                    "settings": planned, "wrong_settings": self.floors["wrong_settings"],
+                   "port_stride": self.floors["port_stride"],
                    **self.valkey_binary()}
         result = self.controller.request(index, {"action": "store_trial", "operation": operation,
                                                  "request": request},
@@ -406,7 +410,8 @@ def start_servers(hosts, store):
              for line in row["differences"]]
     if wrong:
         raise RuntimeError("running settings differ from the plan: " + "; ".join(wrong))
-    return server_options(store, hosts.job["backend"], hosts.servers, hosts.coordinator)
+    return server_options(store, hosts.job["backend"], hosts.servers, hosts.coordinator,
+                          hosts.floors["port_stride"])
 
 
 def run_client(controller, job, config, directory, deadline_seconds, watch, environment):

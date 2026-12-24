@@ -23,7 +23,7 @@ import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-FEATURES = ["tikv", "cassandra", "foundationdb", "valkey-tcp", "garnet", "kvrocks", "test-utils"]
+FEATURES = ["tikv", "cassandra", "foundationdb", "valkey-tcp", "garnet", "kvrocks", "aerospike", "test-utils"]
 FOCUSED_FEATURES = ["test-utils"]
 ADMISSION_OPTIONS_SOURCES = frozenset({
     "tidehunter/examples/admission_options.rs",

@@ -4,6 +4,8 @@ Settings are stated once, here. The server files are generated from them and the
 values read back from the running servers are compared with them.
 """
 
+import aerospike_store
+
 GIB = 1024**3
 STORAGE_HOSTS = 3
 SERVER_CPUS = 16
@@ -109,6 +111,8 @@ STORES = {
     # `tier_files` must hold data: the SSD tier is in use.
     "garnet": {"kind": "garnet", "chart": "memory", "settings": _GARNET, "blobs": True,
                "tier_files": "*hlog*"},
+    # Community Edition: the index in memory, records on the SSD.
+    "aerospike": {"kind": "aerospike", "chart": "memory", "settings": aerospike_store.SETTINGS},
     # A reference in memory: a smaller data set, more memory per server.
     "valkey": {"kind": "valkey", "chart": "memory", "settings": _VALKEY, "reference": True,
                "memory_mib": 110 * 1024},
@@ -136,6 +140,8 @@ def limits(test=None, fill_floor=MIN_FILL_KEYS_PER_SECOND, memory_mib=SERVER_MEM
               "fill_report_seconds": FILL_REPORT_SECONDS, "network_proof": True,
               # A cell at least this long records the servers' disk use, this often.
               "long_cell_seconds": 600, "disk_sample_seconds": 60,
+              # Zero but where the servers share one machine (Aerospike's ports).
+              "port_stride": 0,
               "settings": {}, "wrong_settings": {}}
     unknown = set(test or {}) - set(values)
     if unknown:
