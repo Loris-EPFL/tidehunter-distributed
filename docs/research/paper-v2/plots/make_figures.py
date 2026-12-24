@@ -9,10 +9,9 @@ It writes line charts as vector PDFs into figures/ and then runs
 plots/make_numbers.py, which writes the numbers of the text into data/. Every
 panel says its better direction above its top-left corner.
 
-The comparison with other stores is drawn when data/comparison-rows.json exists:
-one row per store, operation, value size and number of callers, with the keys
-store, operation ("read" or "write"), value_size, callers, calls_per_second,
-p50_micros and p99_micros. The store names are the keys of STORES.
+The comparison with other stores is drawn when data/comparison-rows.json exists
+(written by plots/extract_comparison.py): reads, overwrites by acknowledgement
+and batched reads with 16 callers over the value size, one line per store.
 """
 
 from __future__ import annotations
@@ -54,11 +53,11 @@ MIX_NAMES = ["mix50-c8", "mix50-c16"]
 OPERATIONS = [("Reads", READ_NAMES), ("Writes", WRITE_NAMES), ("50/50 mix", MIX_NAMES)]
 
 # Comparison with other stores: a colour and a marker of its own for each, so the
-# lines stay apart without colour. The two TideHunter systems keep theirs.
+# lines stay apart without colour. Distributed TideHunter keeps its own.
 STORES = {
     "distributed": ("Distributed TideHunter", COLORS["distributed"], "o", COLORS["distributed"]),
-    "single-node": ("Single-node TideHunter", COLORS["single-node"], "s", "white"),
-    "valkey": ("Valkey", "#009E73", "^", "#009E73"),
+    "valkey_rdma": ("Valkey (RDMA)", "#009E73", "^", "#009E73"),
+    "valkey_tcp": ("Valkey (TCP)", "#009E73", "<", "white"),
     "garnet": ("Garnet", "#D55E00", "v", "white"),
     "kvrocks": ("Kvrocks", "#CC79A7", "D", "#CC79A7"),
     "cassandra": ("Cassandra", "#56B4E9", "P", "white"),
@@ -381,42 +380,61 @@ def plot_sui_restore(runs: list):
     save(fig, "eval-sui-restore.pdf")
 
 
-def plot_comparison(rows: list):
-    """One figure per operation: value sizes in rows, throughput and latency in
-    columns, the number of callers on x, one line per store."""
-    seen: dict = {}
-    for row in rows:
-        key = (row["store"], row["operation"], row["value_size"], row["callers"])
-        if row["store"] not in STORES or row["operation"] not in ("read", "write"):
-            raise ValueError(f"unknown store or operation in comparison rows: {key}")
-        if key in seen:
-            raise ValueError(f"duplicate comparison row: {key}")
-        seen[key] = row
-    stores = [s for s in STORES if any(k[0] == s for k in seen)]
-    handles = [Line2D([0], [0], color=color, marker=marker, markerfacecolor=face, label=label)
-               for label, color, marker, face in (STORES[s] for s in stores)]
-    columns = [("calls_per_second", "kops/s (log)", 1000, HIGHER),
+def size_tick(value_size: int) -> str:
+    return f"{value_size // 1024}Ki" if value_size >= 1024 else str(value_size)
+
+
+def compare_row(fig, axes, rows: dict, operation: str, ack: str | None, keys_per_call: int):
+    """Throughput, p50 and p99 of one operation over the value size."""
+    columns = [("calls_per_second", "kkeys/s (log)" if keys_per_call > 1 else "kops/s (log)",
+                keys_per_call / 1000, HIGHER),
                ("p50_micros", "p50, µs (log)", 1, LOWER),
                ("p99_micros", "p99, µs (log)", 1, LOWER)]
-    for operation in ("read", "write"):
-        fig, axes = plt.subplots(3, 3, figsize=(FULL, 4.6), sharex=True, sharey="col")
-        ticks = sorted({k[3] for k in seen if k[1] == operation})
-        for i, size in enumerate(SIZES):
-            for ax, (metric, ylabel, scale, note) in zip(axes[i], columns):
-                for store in stores:
-                    x = [t for t in ticks if (store, operation, size, t) in seen]
-                    _, color, marker, face = STORES[store]
-                    ax.plot(x, [seen[store, operation, size, t][metric] / scale for t in x],
-                            color=color, marker=marker, markerfacecolor=face)
-                category_axis(ax, ticks, "Callers" if i == 2 else None)
-                ax.set_yscale("log")
-                better(ax, note)
-                ax.set_ylabel(f"{size_label(size)}\n{ylabel}"
-                              if metric == "calls_per_second" else ylabel)
-        for ax in axes[2]:
-            plain_log(ax.yaxis)
+    ticks = [64, 256, 1024, 4096, 16384, 65536]
+    for ax, (metric, ylabel, scale, note) in zip(axes, columns):
+        for store, (_, color, marker, face) in STORES.items():
+            points = sorted((size, row[metric] * scale) for (s, o, a, size), row in rows.items()
+                            if s == store and o == operation and (ack is None or a == ack))
+            if points:
+                ax.plot(*zip(*points), color=color, marker=marker, markerfacecolor=face)
+        ax.set_xscale("log", base=2)
+        ax.set_xticks(ticks)
+        ax.set_xticklabels([size_tick(t) for t in ticks])
+        ax.xaxis.set_minor_locator(NullLocator())
+        ax.set_yscale("log")
+        plain_log(ax.yaxis)
+        better(ax, note)
+        ax.set_ylabel(ylabel)
+        ax.set_xlabel("Value size (bytes)")
+
+
+def plot_comparison(data: dict):
+    """Reads, overwrites by acknowledgement and batched reads of every store."""
+    rows: dict = {}
+    for row in data["rows"]:
+        key = (row["store"], row["operation"], row["ack"], row["value_size"])
+        if row["store"] not in STORES or row["operation"] not in ("read", "write", "read-batch"):
+            raise ValueError(f"unknown store or operation in comparison rows: {key}")
+        if key in rows:
+            raise ValueError(f"duplicate comparison row: {key}")
+        rows[key] = row
+    handles = [Line2D([0], [0], color=color, marker=marker, markerfacecolor=face, label=label)
+               for store, (label, color, marker, face) in STORES.items()
+               if any(k[0] == store for k in rows)]
+    for operation, name, keys in (("read", "read", 1), ("read-batch", "batch", 32)):
+        fig, axes = plt.subplots(1, 3, figsize=(FULL, 2.4))
+        compare_row(fig, axes, rows, operation, None, keys)
         figure_legend(fig, handles, 4)
-        save(fig, f"eval-compare-{operation}.pdf")
+        save(fig, f"eval-compare-{name}.pdf")
+    fig = plt.figure(figsize=(FULL, 4.3))
+    parts = fig.subfigures(2, 1)
+    for part, ack, title in zip(parts, ("memory", "synced"),
+                                ("Confirmed from memory", "Confirmed after a log sync or commit")):
+        axes = part.subplots(1, 3)
+        part.suptitle(title, fontsize=8.5)
+        compare_row(part, axes, rows, "write", ack, 1)
+    figure_legend(fig, handles, 4)
+    save(fig, "eval-compare-write.pdf")
 
 
 def main() -> int:

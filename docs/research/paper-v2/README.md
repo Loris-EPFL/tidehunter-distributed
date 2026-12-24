@@ -33,18 +33,12 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    then stops on purpose: the batched-read paragraph, its figure caption and its
    answer describe the sequential series and must be rewritten and approved
    first. Remove the check after that.
-4. Comparison with other stores: rows in `data/comparison-rows.json`, one per
-   store, operation (`read` or `write`), value size and number of callers, with
-   `calls_per_second`, `p50_micros` and `p99_micros`; the store names are the
-   keys of `STORES` in `plots/make_figures.py`, which then draws
-   `figures/eval-compare-{read,write}.pdf`. The subsection that includes them is
-   marked by a comment in `main.tex`.
-
-## Caveats
-
-Open review points are printed in red with `\caveat{...}`. Remove them before
-submission. To build without them, set `\caveatsfalse` in `main.tex` or run
-`pdflatex '\def\hidecaveats{}\input{main}'`.
+4. Comparison with other stores: `plots/extract_comparison.py --nov10
+   <curve-runs.csv> --memory <cross-figure-manifest-v3.json> [--new <merged.csv>]`
+   writes `data/comparison-rows.json` with the SHA-256 of every source, and
+   `make_figures.py` then draws `figures/eval-compare-{read,write,batch}.pdf`. The
+   subsection is built only with `\def\withcomparison{}`; turn it on in
+   `main.tex` once the Distributed TideHunter rows are in.
 
 ## Page limit
 
