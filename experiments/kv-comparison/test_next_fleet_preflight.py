@@ -70,12 +70,15 @@ class PreflightTest(unittest.TestCase):
             "complete": True, "errors": [], "settings_check": [{"matched": True}],
             "owner_binary_sha256": digest(b"kv"), "paper_binary_sha256": digest(b"paper")}))
         (root / "quotas.json").write_text(json.dumps({"quotas": QUOTAS}))
+        (root / "registry.json").write_text(json.dumps({"version": 2, "runs": {}}))
         gcloud = root / "bin/gcloud"
         gcloud.parent.mkdir()
         gcloud.write_text(
             "#!/bin/sh\n"
             f"[ -e {root}/fail-$1 ] && {{ echo denied >&2; exit 1; }}\n"
-            f"case $1 in auth) echo token ;; compute) cat {root}/quotas.json ;; esac\n")
+            f"[ -e {root}/fail-$1-$2 ] && {{ echo denied >&2; exit 1; }}\n"
+            f"case $1 in auth) echo token ;; compute) cat {root}/quotas.json ;;\n"
+            f"storage) [ \"$2\" = cat ] && cat {root}/registry.json; true ;; esac\n")
         gcloud.chmod(0o755)
 
     def run_checklist(self, change=None, ceiling=10_000):
@@ -157,6 +160,26 @@ with mock.patch.object(p.manual_campaign, "offline_preflight",
                     with self.assertRaises(preflight.Miss):
                         preflight.check_settings(pair, args)
 
+    def test_live_windows_count_and_a_repeated_go_counts_once(self):
+        def live(cents):
+            return lambda root: (root / "registry.json").write_text(json.dumps(
+                {"version": 2, "runs": {"bench-a": {"reservation": {"cents": cents}}}}))
+
+        def one_window(root):
+            self.gos[1] = self.gos[0]
+
+        # USD 100 spent, USD 500 stop, USD 300 per window.
+        for name, change, passes in (
+                ("one window", one_window, True),
+                ("one window, USD 100 live", [one_window, live(10_000)], True),
+                ("one window, USD 101 live", [one_window, live(10_100)], False),
+                ("two windows", [], False)):
+            with self.subTest(name):
+                steps = change if isinstance(change, list) else [change]
+                code, output, launched = self.run_checklist(
+                    lambda root: [step(root) for step in steps], ceiling=30_000)
+                self.assertEqual((code == 0, launched), (passes, passes), output)
+
     def test_every_item_passes_and_the_launch_runs(self):
         code, output, launched = self.run_checklist()
         self.assertEqual(code, 0, output)
@@ -181,7 +204,7 @@ with mock.patch.object(p.manual_campaign, "offline_preflight",
             ("settings comparison", rewrite("rehearsal.json", paper_binary_sha256="0"), {}),
             ("budget cap", None, {"ceiling": 100_000}),
             ("login", lambda root: (root / "fail-auth").touch(), {}),
-            ("bucket", lambda root: (root / "fail-storage").touch(), {}),
+            ("bucket", lambda root: (root / "fail-storage-ls").touch(), {}),
             ("quota for the pair", rewrite("quotas.json", quotas=[
                 row | {"limit": 1} for row in QUOTAS]), {}),
         )

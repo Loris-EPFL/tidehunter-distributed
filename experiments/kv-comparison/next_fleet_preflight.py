@@ -63,7 +63,8 @@ class Pair:
     """The two GOs and the one package both of them launch."""
 
     def __init__(self, go_paths):
-        self.gos = [json.loads(Path(path).read_text()) for path in go_paths]
+        self.paths = [Path(path).resolve() for path in go_paths]
+        self.gos = [json.loads(path.read_text()) for path in self.paths]
         self.root = Path(self.gos[0]["arguments"]["package_dir"])
 
     def manifest(self):
@@ -195,9 +196,20 @@ def check_settings(pair, args):
     return f"{len(rows)} file pairs matched; " + _bound_by_rust_tree(report, pair, args)
 
 
+def _live_cents(bucket):
+    """The reserved ceilings of the windows that run now, from the lease registry."""
+    registry = json.loads(_gcloud(
+        "storage", "cat", f"gs://{bucket}/lifecycle/active-runs.json",
+        "--impersonate-service-account=" + SERVICE_ACCOUNT))
+    return sum(lease["reservation"]["cents"] for lease in registry["runs"].values())
+
+
 def check_budget(pair, args):
-    """Spent money plus both ceilings stays under the cap and the watch stop."""
-    ceiling = sum(manual_campaign.offline_preflight(go)["ceiling_cents"] for go in pair.gos)
+    """Spent money, this launch and every live window stay under the cap and the
+    watch stop. A GO passed twice (one window launched alone) counts once."""
+    gos = list(dict(zip(pair.paths, pair.gos)).values())
+    ceiling = sum(manual_campaign.offline_preflight(go)["ceiling_cents"] for go in gos)
+    live = _live_cents(gos[0]["arguments"]["config"]["bucket"])
     spent, limits = set(), []
     for go in pair.gos:
         campaign = json.loads(Path(go["budget_document"]).read_text())["campaign"]
@@ -205,9 +217,10 @@ def check_budget(pair, args):
         limits.append(min(campaign["cap_usd"], go.get(
             "watch_stop_usd", manual_campaign.CAMPAIGN_CAP_WATCH_STOP_USD)))
     _require(len(spent) == 1, f"the two budget documents differ in spent_usd: {sorted(spent)}")
-    total, limit = spent.pop() + ceiling / 100, min(limits)
-    _require(total <= limit, f"spent plus pair ceiling USD {total:.2f} exceeds USD {limit:.2f}")
-    return f"spent plus pair ceiling USD {total:.2f} of USD {limit:.2f}"
+    total, limit = spent.pop() + (ceiling + live) / 100, min(limits)
+    what = f"spent plus launch and USD {live / 100:.2f} of live ceilings USD {total:.2f}"
+    _require(total <= limit, f"{what} exceeds USD {limit:.2f}")
+    return f"{what} of USD {limit:.2f}"
 
 
 def check_login(pair, args):
