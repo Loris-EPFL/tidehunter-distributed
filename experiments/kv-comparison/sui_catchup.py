@@ -25,6 +25,10 @@ from pathlib import Path
 import fabric_counters
 
 METRICS_PORT = 9184
+# The largest checkpoint commit a node's owner stores take. A limit, not a
+# reservation; it needs the paper owner fragment of almost 1 GiB. The largest
+# mainnet checkpoint of epochs 1349 and 1350 is 7 MB uncompressed.
+MAX_BATCH_BYTES = 768 * 1024 * 1024
 SAMPLE_SECONDS = 2.0
 OWNER_SAMPLE_SECONDS = 30.0
 STALL_SECONDS = 300

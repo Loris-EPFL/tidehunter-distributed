@@ -550,6 +550,15 @@ def _deployment_module():
     return deployment
 
 
+def _catch_up_batch_bytes(job):
+    """A node commits one checkpoint as one unsplit batch, so it needs a batch
+    limit far above the harness default; a restore splits its own batches."""
+    if "catch_up" not in job:
+        return None
+    import sui_catchup
+    return sui_catchup.MAX_BATCH_BYTES
+
+
 def _prepare_deploy(config, job, workspace, restore_root, schema, shape_yamls):
     deploy_root = workspace / "deploy"
     if deploy_root.exists():
@@ -571,7 +580,8 @@ def _prepare_deploy(config, job, workspace, restore_root, schema, shape_yamls):
         owner_wal=job.get("owner_wal", "paper"), live_transport=live_transport,
         live_addresses=live_hosts,
         memory_gauge_interval_secs=job.get("memory_gauge_interval_secs"),
-        max_pending_bytes=job.get("max_pending_bytes"))
+        max_pending_bytes=job.get("max_pending_bytes"),
+        max_batch_bytes=job.get("max_batch_bytes", _catch_up_batch_bytes(job)))
     return deploy_root, config_doc, nodes
 
 

@@ -175,6 +175,8 @@ def restore_job(selection, inputs):
         # does not fit a desktop.
         if not native:
             job["owner_wal"] = "harness"
+            # As large as the small fragment takes; the cloud job uses 768 MiB.
+            job["max_batch_bytes"] = 150 * 1024 * 1024
         job.update({"sui_node_sha256": base._sha256(inputs.sui_node),
                     "catch_up": {
                         "warmup_checkpoints": warmup, "ranges": 3, "range_checkpoints": size,
