@@ -163,11 +163,7 @@ struct UnlinkMessage {
 }
 
 impl UnlinkWorker {
-    fn start(
-        metrics: Arc<Metrics>,
-        label: String,
-        health: Arc<BackgroundHealth>,
-    ) -> Self {
+    fn start(metrics: Arc<Metrics>, label: String, health: Arc<BackgroundHealth>) -> Self {
         let (sender, receiver) = mpsc::channel::<UnlinkMessage>();
         let time_mcs = metrics
             .wal_unlinker_time_mcs

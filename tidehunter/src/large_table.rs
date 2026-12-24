@@ -1050,46 +1050,17 @@ impl<P: IndexPosition> LargeTable<P> {
         self.ks_table(&context.ks_config).pending_dirty[mutex_idx].store(true, Ordering::Release);
     }
 
-    pub fn update_lru(
-        &self,
-        context: &KsContext,
-        reduced_key: Bytes,
-        full_key: Bytes,
-        value: Bytes,
-    ) {
-        if context.ks_config.value_cache_size().is_none() {
-            return;
-        }
-        let (mut row, cell) = self.row(context, &reduced_key);
-        let entry = self.entry_mut(&mut row, &cell);
-        let reduced_key = reduced_key.into_owned();
-        let full_key = full_key.into_owned();
-        let value = value.into_owned();
-        let delta: i64 = (reduced_key.len() + full_key.len() + value.len()) as i64;
-        let previous = {
-            let Some(value_lru) = &mut entry.value_lru else {
-                unreachable!()
-            };
-            value_lru.push(reduced_key, (full_key, value))
-        };
-        entry.apply_lru_change(previous, delta);
-    }
-
-    /// Install a value the read path fetched from its owner, but only while
-    /// `position` is still the key's latest index position. `resolved` is that
-    /// position and what [`Self::get_stamped`] put into its stamp when it
-    /// answered it, or an empty stamp.
+    /// Install a value the read path fetched, but only while `position` is
+    /// still the key's latest index position. `resolved` is that position and
+    /// what [`Self::get_stamped`] put into its stamp when it answered it, or an
+    /// empty stamp.
     ///
-    /// [`Self::update_lru`] installs unconditionally, which the native
-    /// in-process read path gets away with: its resolve and its fill are two
-    /// steps of one call, so a stale fill is normally overwritten by the newer
-    /// write's own publication fill. A remote read resolves a position at a cut,
-    /// fetches the member over the network and only then fills, so a newer
-    /// publication can land in between. Installing the older value would leave
-    /// the LRU serving it to every read whose cut covers the newer write,
-    /// because [`Self::get_checkpoint`] trusts that a resident entry holds the
-    /// key's latest value. This keeps that invariant: a superseded position
-    /// fills nothing.
+    /// A read resolves a position, fetches the value without the row lock (a
+    /// WAL read natively, the owner over the network in the hybrid) and only
+    /// then fills, so a newer write, remove or drop can complete in between.
+    /// Installing the older value would leave the LRU serving it to every
+    /// later read, because the LRU is consulted before the index. A
+    /// superseded position therefore fills nothing.
     ///
     /// The position is still the latest when memory holds the key at it, or
     /// when memory holds nothing for the key and its level blobs are the ones
@@ -1098,7 +1069,6 @@ impl<P: IndexPosition> LargeTable<P> {
     /// order resolve, newer write, flush, unload, refill changes the stamp and
     /// fills nothing; without the flush, memory still holds the newer write or
     /// its tombstone.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn refill_lru<L: Loader<Position = P>>(
         &self,
         context: &KsContext,
@@ -5147,6 +5117,7 @@ pub(crate) struct LargeTableFailPoints(pub(crate) parking_lot::RwLock<LargeTable
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct LargeTableFailPointsInner {
+    pub fp_before_value_cache_refill: crate::failpoints::FailPoint,
     pub fp_insert_before_lock: crate::failpoints::FailPoint,
     pub fp_remove_before_lock: crate::failpoints::FailPoint,
     pub fp_lookup_after_lock_drop: crate::failpoints::FailPoint,
@@ -5189,6 +5160,7 @@ pub(crate) struct LargeTableFailPointsInner {
 
 #[cfg(not(test))]
 impl LargeTableFailPoints {
+    pub fn fp_before_value_cache_refill(&self) {}
     pub fn fp_insert_before_lock(&self) {}
     pub fn fp_remove_before_lock(&self) {}
 
@@ -5220,6 +5192,10 @@ impl LargeTableFailPoints {
 
 #[cfg(test)]
 impl LargeTableFailPoints {
+    pub fn fp_before_value_cache_refill(&self) {
+        self.0.read().fp_before_value_cache_refill.fp();
+    }
+
     pub fn fp_insert_before_lock(&self) {
         self.0.read().fp_insert_before_lock.fp();
     }

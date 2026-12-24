@@ -19,7 +19,7 @@ use crate::index_blob_cache::IndexBlobCache;
 use crate::iterators::IteratorResult;
 use crate::iterators::db_iterator::{DbIterator, IterationSource};
 use crate::key_shape::{KeyShape, KeySpace, KeySpaceDesc, KeySpaces, KeyType};
-use crate::large_table::{GetResult, LargeTable, Loader, PendingBatchOp};
+use crate::large_table::{GetResult, LargeTable, LevelStamp, Loader, PendingBatchOp};
 use crate::lock::DbLock;
 use crate::lookup::RandomRead;
 use crate::metrics::{Metrics, TimerExt};
@@ -1273,7 +1273,11 @@ impl Db {
         let _timer = context.db_op_timer(DbOpKind::Get);
         let reduced_key = context.ks_config.reduce_key(k);
         let deletions = self.value_wal_deletions();
-        match self.large_table.get(context, reduced_key.as_ref(), self)? {
+        let mut stamp = LevelStamp::new();
+        match self
+            .large_table
+            .get_stamped(context, reduced_key.as_ref(), self, Some(&mut stamp))?
+        {
             GetResult::Value(full_key, value) => {
                 if context.ks_config.need_check_index_key() && full_key.as_ref() != k {
                     return Ok(None);
@@ -1287,11 +1291,14 @@ impl Db {
                 let Some(value) = value else {
                     return Ok(None);
                 };
-                self.large_table.update_lru(
+                self.large_table.fp.fp_before_value_cache_refill();
+                self.large_table.refill_lru(
                     context,
                     reduced_key.to_vec().into(),
+                    (w, &stamp),
                     Bytes::from(k.to_vec()),
                     value.clone(),
+                    self,
                 );
                 Ok(Some(value))
             }
@@ -2010,11 +2017,16 @@ impl Db {
                     )?;
                     match record {
                         Some((k, v)) => {
-                            self.large_table.update_lru(
+                            // No level stamp: an iterator step fills only
+                            // while memory still holds this position.
+                            self.large_table.fp.fp_before_value_cache_refill();
+                            self.large_table.refill_lru(
                                 context,
                                 result.key.clone(),
+                                (w, &LevelStamp::new()),
                                 k.clone(),
                                 v.clone(),
+                                self,
                             );
                             (k, v)
                         }
@@ -2627,7 +2639,10 @@ impl Db {
         let _timer = context.db_op_timer(DbOpKind::Get);
         let began = Instant::now();
         let reduced_key = context.ks_config.reduce_key(k);
-        let found = self.large_table.get(context, reduced_key.as_ref(), self)?;
+        let mut stamp = LevelStamp::new();
+        let found =
+            self.large_table
+                .get_stamped(context, reduced_key.as_ref(), self, Some(&mut stamp))?;
         let mut profile = crate::read_probe::NativeReadProfile {
             index_ns: u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX),
             ..Default::default()
@@ -2647,11 +2662,14 @@ impl Db {
                 profile.wal_and_decode_ns =
                     u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 if let Some(value) = &value {
-                    self.large_table.update_lru(
+                    self.large_table.fp.fp_before_value_cache_refill();
+                    self.large_table.refill_lru(
                         context,
                         reduced_key.to_vec().into(),
+                        (position, &stamp),
                         Bytes::from(k.to_vec()),
                         value.clone(),
+                        self,
                     );
                 }
                 value
@@ -3915,6 +3933,10 @@ impl From<bincode::Error> for DbError {
 #[cfg(test)]
 #[path = "db_tests/generated.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "db_tests/test_cache_refill.rs"]
+mod cache_refill_tests;
 
 #[cfg(test)]
 #[path = "db_tests/test_background_health.rs"]

@@ -23,11 +23,7 @@ struct SyncRequest {
 }
 
 impl WalSyncer {
-    pub fn start(
-        metrics: Arc<Metrics>,
-        label: String,
-        health: Arc<BackgroundHealth>,
-    ) -> Self {
+    pub fn start(metrics: Arc<Metrics>, label: String, health: Arc<BackgroundHealth>) -> Self {
         let (sender, receiver) = mpsc::channel();
         let thread_name = format!("{label}-syncer");
         let syncer_thread = WalSyncerThread {
