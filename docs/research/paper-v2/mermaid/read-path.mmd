@@ -1,10 +1,12 @@
 flowchart LR
   A["Caller<br/>Get key"] --> B["Coordinator<br/>Value<br/>Cache"]
-  B -->|"Hit"| HIT["Return Cached<br/>Value<br/>(no network hop)"]
-  B -->|"Miss"| C["Large-Table<br/>Index<br/>Resolve 24 B<br/>position, pin file"]
-  C -->|"One NVMe-oF<br/>read"| D["Storage<br/>Owner<br/>Fetch exact<br/>record bytes"]
-  C -.->|"File retired"| RET["Look Up Key<br/>Again (or report<br/>eviction)"]
-  D --> E["Verify<br/>CRC-32<br/>Decode &amp;<br/>cache"]
+  B -->|"Hit"| HIT["Return<br/>Cached<br/>Value"]
+  B -->|"Miss"| C["Filter &amp;<br/>Index:<br/>24 B<br/>position"]
+  C --> RC["Read<br/>Cache<br/>(by position)"]
+  RC -->|"Hit"| HIT
+  RC -->|"One<br/>NVMe-oF<br/>read"| D["Owner:<br/>4 KiB<br/>blocks"]
+  RC -.->|"File retired"| RET["Look Up<br/>Key Again"]
+  D --> E["Verify<br/>CRC-32,<br/>length, key"]
   E -->|"Valid"| OK["Return Value"]
   E -.->|"Mismatch"| ERR["Integrity Error"]
 
@@ -12,7 +14,7 @@ flowchart LR
   classDef own fill:#f7f2ea,stroke:#8a7458,color:#2a2418
   classDef ok fill:#eaf4ee,stroke:#4f7d60,color:#183322
   classDef err fill:#f9ecec,stroke:#a35b5b,color:#3d1a1a
-  class A,B,C,E,RET co
+  class A,B,C,RC,E,RET co
   class D own
   class HIT,OK ok
   class ERR err

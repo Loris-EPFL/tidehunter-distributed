@@ -105,6 +105,21 @@ def summary_values(rows: dict) -> dict:
     return values
 
 
+def factor_values(rows: dict) -> dict:
+    """Batch gain of each system over its own single-key calls, and the lead of
+    a single single-node writer."""
+    values = {}
+    for size in SIZES.values():
+        for arm in ("d", "s"):
+            for kind, one, many in (("write", "write-c16", "write-batch-k16-c16"),
+                                    ("read", "read-c16", "read-batch-k16-c16")):
+                gain = rows[arm, size, many]["keys_per_second"] / rows[arm, size, one]["keys_per_second"]
+                values[f"gain.{arm}.{size}.{kind}"] = f"{gain:.1f}"
+        lead = rows["s", size, "write-c1"]["calls_per_second"] / rows["d", size, "write-c1"]["calls_per_second"]
+        values[f"lead.{size}.write-c1"] = f"{lead:.1f}"
+    return values
+
+
 def write_plateau(rows: dict) -> dict:
     """Value bytes per second of single-node writes with 8 or more callers."""
     rates = [
@@ -125,6 +140,8 @@ def case_values(cases: list) -> dict:
         arm = "d" if c["arm"] == "distributed" else "s"
         values[f"reopen.{arm}.{size}.fill"] = f"{c['reopen_after_fill_s']:.1f}"
         values[f"reopen.{arm}.{size}.longest"] = f"{c['reopen_longest_s']:.1f}"
+        if c["replayed_records_max"] is not None:
+            values[f"reopen.{arm}.{size}.records"] = f"{c['replayed_records_max'] / 1e6:.0f}"
         logical = c["writes_per_thread"] * c["write_threads"] * c["value_size"]
         values[f"data.{size}.gb"] = f"{logical / 1e9:.0f}"
         values[f"data.{size}.keys"] = f"{c['writes_per_thread'] * c['write_threads'] / 1e6:.0f}"
@@ -152,9 +169,13 @@ def restore_values(restores: list) -> dict:
             f"{key}.rate": f"{steady_rate(run) / 1000:.0f}{{,}}000",
             f"{key}.vrate": f"{run['objects'] / run['verify_s'] / 1000:.0f}{{,}}000",
             f"{key}.anon": f"{max(s['anon_bytes'] for s in run['samples']) / 1e9:.1f}",
+            # The backfill runs beside ingestion and ends after it.
+            f"{key}.backfill": f"{(milestones['PHASE_BACKFILL:done'] - milestones['PHASE_READER:object_ingest_done']) / 60:.0f}",
         })
     seconds = {run["arm"]: run["restore_s"] for run in restores}
     values["restore.pct"] = f"{100 * (1 - seconds['distributed'] / seconds['single-node']):.0f}"
+    verify = {run["arm"]: run["verify_s"] for run in restores}
+    values["restore.vpct"] = f"{100 * (verify['single-node'] / verify['distributed'] - 1):.0f}"
     values["restore.objects"] = thousands(restores[0]["objects"])
     return values
 
@@ -165,7 +186,7 @@ def main() -> int:
     restores = load("restores.json")
     values = row_values(rows)
     for part in (spread_values(rows), summary_values(rows), write_plateau(rows),
-                 case_values(cases), restore_values(restores)):
+                 factor_values(rows), case_values(cases), restore_values(restores)):
         values.update(part)
 
     macros = [

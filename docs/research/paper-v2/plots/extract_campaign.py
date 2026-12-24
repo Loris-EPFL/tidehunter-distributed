@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import tarfile
 from pathlib import Path
 
@@ -53,6 +54,18 @@ def engine_revision(evidence: Path, case_dir: str) -> dict:
 
 def read_member(tf: tarfile.TarFile, name: str):
     return json.load(tf.extractfile(name))
+
+
+def replayed_records_max(tf: tarfile.TarFile) -> int | None:
+    """Most log records any reopen of the case replayed. Only the distributed
+    client logs print it."""
+    counts = [
+        int(n)
+        for name in tf.getnames() if name.endswith("client.log")
+        for n in re.findall(r"RECOVERY REPLAY: tail_entries=(\d+)",
+                            tf.extractfile(name).read().decode(errors="replace"))
+    ]
+    return max(counts) if counts else None
 
 
 def case_archives(evidence: Path, case_dir: str) -> list[Path]:
@@ -107,6 +120,7 @@ def extract_workloads(evidence: Path, arm: str, case_dirs: list[str]) -> tuple[l
                 continue
             with tarfile.open(archive, "r:gz") as tf:
                 result = read_member(tf, "paper_result.json")
+                replayed = replayed_records_max(tf)
             case_id = result["case_id"]
             fill = result["fill"]["argv"]
             value_size = argv_value(fill, "--write-size")
@@ -123,6 +137,7 @@ def extract_workloads(evidence: Path, arm: str, case_dirs: list[str]) -> tuple[l
                 "binary_sha256": result["binary_sha256"],
                 "reopen_after_fill_s": result["reopen_seconds"],
                 "reopen_longest_s": result["reopen_seconds_max"],
+                "replayed_records_max": replayed,
                 **engine_revision(evidence, case_dir),
             })
     rows.sort(key=lambda r: (r["value_size"], r["workload"], r["callers"]))

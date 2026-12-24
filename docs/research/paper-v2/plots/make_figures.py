@@ -6,7 +6,13 @@ Run from the paper directory, after plots/extract_campaign.py:
     python3 plots/make_figures.py
 
 It writes line charts as vector PDFs into figures/ and then runs
-plots/make_numbers.py, which writes the numbers of the text into data/.
+plots/make_numbers.py, which writes the numbers of the text into data/. Every
+panel with a better direction says so above its top-left corner.
+
+The comparison with other stores is drawn when data/comparison-rows.json exists:
+one row per store, operation, value size and number of callers, with the keys
+store, operation ("read" or "write"), value_size, callers, calls_per_second,
+p50_micros and p99_micros. The store names are the keys of STORES.
 """
 
 from __future__ import annotations
@@ -46,6 +52,20 @@ READ_NAMES = [
 WRITE_NAMES = ["write-c1", "write-c8", "write-c16", "sweep-write-c64"]
 MIX_NAMES = ["mix50-c8", "mix50-c16"]
 OPERATIONS = [("Reads", READ_NAMES), ("Writes", WRITE_NAMES), ("50/50 mix", MIX_NAMES)]
+
+# Comparison with other stores: a colour and a marker of its own for each, so the
+# lines stay apart without colour. The two TideHunter systems keep theirs.
+STORES = {
+    "distributed": ("Distributed TideHunter", COLORS["distributed"], "o", COLORS["distributed"]),
+    "single-node": ("Single-node TideHunter", COLORS["single-node"], "s", "white"),
+    "valkey": ("Valkey", "#009E73", "^", "#009E73"),
+    "garnet": ("Garnet", "#D55E00", "v", "white"),
+    "kvrocks": ("Kvrocks", "#CC79A7", "D", "#CC79A7"),
+    "cassandra": ("Cassandra", "#56B4E9", "P", "white"),
+    "tikv": ("TiKV", "#000000", "X", "#000000"),
+    "foundationdb": ("FoundationDB", "#777777", "*", "white"),
+}
+HIGHER, LOWER = "↑ higher is better", "↓ lower is better"
 
 # The captions are set in 9 pt; the figures are included at their own size.
 plt.rcParams.update({
@@ -111,6 +131,13 @@ def category_axis(ax, ticks: list, label: str | None):
         ax.set_xlabel(label)
 
 
+def better(ax, note: str):
+    """The panel's better direction: above its top-left corner, clear of the data."""
+    ax.annotate(note, xy=(0, 1), xycoords="axes fraction", xytext=(0, 1.5),
+                textcoords="offset points", ha="left", va="bottom", fontsize=7,
+                color="0.2", annotation_clip=False)
+
+
 def save(fig, name: str):
     fig.savefig(FIGURES / name, pad_inches=0.02)
     plt.close(fig)
@@ -126,9 +153,9 @@ def arm_handles(linestyle: str = "-") -> list:
 
 
 def scaling_grid(rows_of: dict, series: list, scale: float, ylabel: str, name: str,
-                 extra: list):
+                 extra: list, note: str):
     """Value sizes in rows, operations in columns; callers on a shared x axis."""
-    fig, axes = plt.subplots(3, 3, figsize=(FULL, 3.9), sharex="col", sharey="row")
+    fig, axes = plt.subplots(3, 3, figsize=(FULL, 4.3), sharex="col", sharey="row")
     for i, size in enumerate(SIZES):
         for j, (title, names) in enumerate(OPERATIONS):
             ax = axes[i, j]
@@ -144,8 +171,10 @@ def scaling_grid(rows_of: dict, series: list, scale: float, ylabel: str, name: s
                             **arm_style(arm, linestyle))
             category_axis(ax, ticks, "Callers" if i == 2 else None)
             ax.set_yscale("log")
+            better(ax, note)
             if i == 0:
-                ax.set_title(title)
+                # Above the direction note.
+                ax.set_title(title, pad=13)
             if j == 0:
                 ax.set_ylabel(f"{size_label(size)}\n{ylabel}")
         plain_log(axes[i, 0].yaxis)
@@ -155,11 +184,11 @@ def scaling_grid(rows_of: dict, series: list, scale: float, ylabel: str, name: s
 
 def plot_scaling(rows_of: dict):
     scaling_grid(rows_of, [("calls_per_second", "-")], 1000,
-                 "kops/s (log)", "eval-throughput.pdf", [])
+                 "kops/s (log)", "eval-throughput.pdf", [], HIGHER)
     scaling_grid(rows_of, [("p50_micros", "-"), ("p99_micros", "--")], 1,
                  "latency, µs (log)", "eval-latency.pdf",
                  [Line2D([0], [0], color="0.3", label="p50"),
-                  Line2D([0], [0], color="0.3", linestyle="--", label="p99")])
+                  Line2D([0], [0], color="0.3", linestyle="--", label="p99")], LOWER)
 
 
 def size_lines(ax, rows: list, workload: str, metric: str, scale: float, **style):
@@ -168,15 +197,18 @@ def size_lines(ax, rows: list, workload: str, metric: str, scale: float, **style
 
 
 def plot_batches(rows_of: dict, single_batch_reads: list):
-    fig, axes = plt.subplots(2, 3, figsize=(FULL, 3.0), sharex=True)
-    columns = [("keys_per_second", "thousand keys/s (log)", 1000),
-               ("p50_micros", "p50 per call, µs (log)", 1),
-               ("p99_micros", "p99 per call, µs (log)", 1)]
+    fig = plt.figure(figsize=(FULL, 3.5))
+    # One subfigure per operation, so its name is a row title, not part of a label.
+    parts = fig.subfigures(2, 1)
+    columns = [("keys_per_second", "kkeys/s (log)", 1000, HIGHER),
+               ("p50_micros", "p50 per call, µs (log)", 1, LOWER),
+               ("p99_micros", "p99 per call, µs (log)", 1, LOWER)]
     for i, (kind, one, many) in enumerate([
         ("Writes", "write-c16", "write-batch-k16-c16"),
         ("Reads", "read-c16", "read-batch-k16-c16"),
     ]):
-        for ax, (metric, ylabel, scale) in zip(axes[i], columns):
+        parts[i].suptitle(kind, fontsize=8.5)
+        for ax, (metric, ylabel, scale, note) in zip(parts[i].subplots(1, 3), columns):
             for arm in ARMS:
                 batched = rows_of[arm]
                 if arm == "single-node" and many == "read-batch-k16-c16":
@@ -187,7 +219,8 @@ def plot_batches(rows_of: dict, single_batch_reads: list):
                           "Value size (KiB)" if i == 1 else None)
             ax.set_yscale("log")
             plain_log(ax.yaxis)
-            ax.set_ylabel(f"{kind}: kkeys/s (log)" if metric == "keys_per_second" else ylabel)
+            better(ax, note)
+            ax.set_ylabel(ylabel)
     figure_legend(fig, arm_handles() + [
         Line2D([0], [0], color="0.3", label="16 keys per call"),
         Line2D([0], [0], color="0.3", linestyle="--", label="1 key per call"),
@@ -196,11 +229,11 @@ def plot_batches(rows_of: dict, single_batch_reads: list):
 
 
 def plot_after_write(rows_of: dict):
-    fig, axes = plt.subplots(1, 3, figsize=(FULL, 1.9))
-    columns = [("calls_per_second", "thousand reads/s", 1000),
-               ("p50_micros", "p50 latency, µs", 1),
-               ("p99_micros", "p99 latency, µs", 1)]
-    for ax, (metric, ylabel, scale) in zip(axes, columns):
+    fig, axes = plt.subplots(1, 3, figsize=(FULL, 2.0))
+    columns = [("calls_per_second", "kops/s", 1000, HIGHER),
+               ("p50_micros", "p50 latency, µs", 1, LOWER),
+               ("p99_micros", "p99 latency, µs", 1, LOWER)]
+    for ax, (metric, ylabel, scale, note) in zip(axes, columns):
         for arm in ARMS:
             size_lines(ax, rows_of[arm], "read-c16", metric, scale, **arm_style(arm))
             size_lines(ax, rows_of[arm], "read-c16-post", metric, scale,
@@ -208,6 +241,7 @@ def plot_after_write(rows_of: dict):
         category_axis(ax, [s // 1024 for s in SIZES], "Value size (KiB)")
         # From zero, so a change of a few percent does not look large.
         ax.set_ylim(bottom=0)
+        better(ax, note)
         ax.set_ylabel(ylabel)
     figure_legend(fig, arm_handles() + [
         Line2D([0], [0], color="0.3", label="before writes"),
@@ -217,36 +251,40 @@ def plot_after_write(rows_of: dict):
 
 
 def plot_write_setting(before_rows: list, after_rows: list):
-    """Distributed overwrites over the callers, without and with in-capsule data."""
-    fig, axes = plt.subplots(2, 3, figsize=(FULL, 2.7), sharex=True)
-    columns = [("calls_per_second", "thousand ops/s", 1000),
-               ("p50_micros", "p50 latency, µs", 1),
-               ("p99_micros", "p99 latency, µs", 1)]
-    series = [("With in-capsule data", after_rows, arm_style("distributed")),
-              ("Without", before_rows,
+    """Distributed overwrites over the callers with in-capsule sizes of 4 and 16 KiB."""
+    fig = plt.figure(figsize=(FULL, 3.1))
+    parts = fig.subfigures(2, 1)
+    columns = [("calls_per_second", "kops/s", 1000, HIGHER),
+               ("p50_micros", "p50 latency, µs", 1, LOWER),
+               ("p99_micros", "p99 latency, µs", 1, LOWER)]
+    series = [("In-capsule 16 KiB", after_rows, arm_style("distributed")),
+              ("In-capsule 4 KiB (kernel default)", before_rows,
                {"color": "#56B4E9", "marker": "^", "markerfacecolor": "white",
                 "linestyle": "--"})]
     for i, size in enumerate((4096, 16384)):
         after = index(after_rows, size)
         names = [n for n in WRITE_NAMES if n in after]
         callers = [after[n]["callers"] for n in names]
-        for ax, (metric, ylabel, scale) in zip(axes[i], columns):
+        parts[i].suptitle(f"{size_label(size)} values", fontsize=8.5)
+        axes = parts[i].subplots(1, 3)
+        for ax, (metric, ylabel, scale, note) in zip(axes, columns):
             for label, rows, style in series:
                 picked = index(rows, size)
                 ax.plot(callers, [picked[n][metric] / scale for n in names],
                         label=label, **style)
             category_axis(ax, callers, "Callers" if i == 1 else None)
             ax.set_ylim(bottom=0)
-            ax.set_ylabel(f"{size_label(size)}: {ylabel}"
-                          if metric == "calls_per_second" else ylabel)
-    handles, _ = axes[0, 0].get_legend_handles_labels()
+            better(ax, note)
+            ax.set_ylabel(ylabel)
+    handles, _ = axes[0].get_legend_handles_labels()
     figure_legend(fig, handles, 2)
     save(fig, "eval-write-setting.pdf")
 
 
 def plot_fabric(rows: list):
     """Bytes sent over the network per value byte written, distributed."""
-    fig, ax = plt.subplots(figsize=(COLUMN, 2.0))
+    fig, ax = plt.subplots(figsize=(COLUMN, 2.1))
+    better(ax, LOWER)
     blue = COLORS["distributed"]
     series = [("1 caller", "write-c1", "-", "o", blue),
               ("16 callers", "write-c16", "--", "o", "white"),
@@ -319,14 +357,15 @@ def verification_rate_points(run: dict) -> list:
 
 
 def plot_sui_restore(runs: list):
-    fig, axes = plt.subplots(2, 2, figsize=(FULL, 2.7), sharex=True)
+    fig, axes = plt.subplots(2, 2, figsize=(FULL, 2.9), sharex=True)
+    # Progress counts have no better direction; the caption says so.
     panels = [
-        (axes[0, 0], inserted_points, "written (million objects)"),
-        (axes[0, 1], insertion_rate_points, "write rate (million/s)"),
-        (axes[1, 0], verified_points, "verified (million objects)"),
-        (axes[1, 1], verification_rate_points, "verify rate (million/s)"),
+        (axes[0, 0], inserted_points, "written (M)", None),
+        (axes[0, 1], insertion_rate_points, "write rate (M/s)", HIGHER),
+        (axes[1, 0], verified_points, "verified (M)", None),
+        (axes[1, 1], verification_rate_points, "verify rate (M/s)", HIGHER),
     ]
-    for ax, series, ylabel in panels:
+    for ax, series, ylabel, note in panels:
         for run in runs:
             points = series(run)
             ax.plot([p[0] for p in points], [p[1] for p in points],
@@ -334,10 +373,50 @@ def plot_sui_restore(runs: list):
         ax.set_xlim(0, 42)
         ax.set_ylim(bottom=0)
         ax.set_ylabel(ylabel)
+        if note:
+            better(ax, note)
     for ax in axes[1]:
         ax.set_xlabel("Restore time (min)")
     figure_legend(fig, arm_handles(), 2)
     save(fig, "eval-sui-restore.pdf")
+
+
+def plot_comparison(rows: list):
+    """One figure per operation: value sizes in rows, throughput and latency in
+    columns, the number of callers on x, one line per store."""
+    seen: dict = {}
+    for row in rows:
+        key = (row["store"], row["operation"], row["value_size"], row["callers"])
+        if row["store"] not in STORES or row["operation"] not in ("read", "write"):
+            raise ValueError(f"unknown store or operation in comparison rows: {key}")
+        if key in seen:
+            raise ValueError(f"duplicate comparison row: {key}")
+        seen[key] = row
+    stores = [s for s in STORES if any(k[0] == s for k in seen)]
+    handles = [Line2D([0], [0], color=color, marker=marker, markerfacecolor=face, label=label)
+               for label, color, marker, face in (STORES[s] for s in stores)]
+    columns = [("calls_per_second", "kops/s (log)", 1000, HIGHER),
+               ("p50_micros", "p50, µs (log)", 1, LOWER),
+               ("p99_micros", "p99, µs (log)", 1, LOWER)]
+    for operation in ("read", "write"):
+        fig, axes = plt.subplots(3, 3, figsize=(FULL, 4.6), sharex=True, sharey="col")
+        ticks = sorted({k[3] for k in seen if k[1] == operation})
+        for i, size in enumerate(SIZES):
+            for ax, (metric, ylabel, scale, note) in zip(axes[i], columns):
+                for store in stores:
+                    x = [t for t in ticks if (store, operation, size, t) in seen]
+                    _, color, marker, face = STORES[store]
+                    ax.plot(x, [seen[store, operation, size, t][metric] / scale for t in x],
+                            color=color, marker=marker, markerfacecolor=face)
+                category_axis(ax, ticks, "Callers" if i == 2 else None)
+                ax.set_yscale("log")
+                better(ax, note)
+                ax.set_ylabel(f"{size_label(size)}\n{ylabel}"
+                              if metric == "calls_per_second" else ylabel)
+        for ax in axes[2]:
+            plain_log(ax.yaxis)
+        figure_legend(fig, handles, 4)
+        save(fig, f"eval-compare-{operation}.pdf")
 
 
 def main() -> int:
@@ -354,6 +433,9 @@ def main() -> int:
     plot_write_setting(dist, setting)
     plot_fabric(dist)
     plot_sui_restore(load("restores.json"))
+    comparison = DATA / "comparison-rows.json"
+    if comparison.exists():
+        plot_comparison(load(comparison.name))
     return make_numbers.main()
 
 

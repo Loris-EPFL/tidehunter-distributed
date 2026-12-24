@@ -11,6 +11,7 @@
   "binary_sha256": "de490685bc3c65d0b488d83463452a94cc9c864f45dbf6d5f8e24004a8beff25",
   "reopen_after_fill_s": 0.76,
   "reopen_longest_s": 7.376,
+  "replayed_records_max": 2869642,
   "engine_commit": "69cf3e5c10d9602acadfea052b52f97b72df1537",
   "package_revision": "7780631885728f5199f0bb44382bfed44a6a2c2b"
  },
@@ -26,6 +27,7 @@
   "binary_sha256": "de490685bc3c65d0b488d83463452a94cc9c864f45dbf6d5f8e24004a8beff25",
   "reopen_after_fill_s": 0.793,
   "reopen_longest_s": 11.288,
+  "replayed_records_max": 9452264,
   "engine_commit": "69cf3e5c10d9602acadfea052b52f97b72df1537",
   "package_revision": "7780631885728f5199f0bb44382bfed44a6a2c2b"
  },
@@ -41,6 +43,7 @@
   "binary_sha256": "de490685bc3c65d0b488d83463452a94cc9c864f45dbf6d5f8e24004a8beff25",
   "reopen_after_fill_s": 0.733,
   "reopen_longest_s": 31.612,
+  "replayed_records_max": 35072669,
   "engine_commit": "69cf3e5c10d9602acadfea052b52f97b72df1537",
   "package_revision": "7780631885728f5199f0bb44382bfed44a6a2c2b"
  },
@@ -56,6 +59,7 @@
   "binary_sha256": "de490685bc3c65d0b488d83463452a94cc9c864f45dbf6d5f8e24004a8beff25",
   "reopen_after_fill_s": 1.313,
   "reopen_longest_s": 1.313,
+  "replayed_records_max": null,
   "engine_commit": "69cf3e5c10d9602acadfea052b52f97b72df1537",
   "package_revision": "7780631885728f5199f0bb44382bfed44a6a2c2b"
  },
@@ -71,6 +75,7 @@
   "binary_sha256": "de490685bc3c65d0b488d83463452a94cc9c864f45dbf6d5f8e24004a8beff25",
   "reopen_after_fill_s": 0.462,
   "reopen_longest_s": 1.095,
+  "replayed_records_max": null,
   "engine_commit": "69cf3e5c10d9602acadfea052b52f97b72df1537",
   "package_revision": "7780631885728f5199f0bb44382bfed44a6a2c2b"
  },
@@ -86,6 +91,7 @@
   "binary_sha256": "de490685bc3c65d0b488d83463452a94cc9c864f45dbf6d5f8e24004a8beff25",
   "reopen_after_fill_s": 0.984,
   "reopen_longest_s": 1.474,
+  "replayed_records_max": null,
   "engine_commit": "69cf3e5c10d9602acadfea052b52f97b72df1537",
   "package_revision": "7780631885728f5199f0bb44382bfed44a6a2c2b"
  },
@@ -101,6 +107,7 @@
   "binary_sha256": "b07c78812c79959d11242e50a0724a0c78f4b237bfc7e08ece467445e6965c56",
   "reopen_after_fill_s": 0.611,
   "reopen_longest_s": 1.947,
+  "replayed_records_max": 864484,
   "engine_commit": "12ad8173b80612c97a1089521e877ca33469974a",
   "package_revision": "dbeac15343fee1d5d7bb1b6f443381848ffc7e21"
  },
@@ -116,6 +123,7 @@
   "binary_sha256": "b07c78812c79959d11242e50a0724a0c78f4b237bfc7e08ece467445e6965c56",
   "reopen_after_fill_s": 12.78,
   "reopen_longest_s": 14.435,
+  "replayed_records_max": 13802001,
   "engine_commit": "12ad8173b80612c97a1089521e877ca33469974a",
   "package_revision": "dbeac15343fee1d5d7bb1b6f443381848ffc7e21"
  }

@@ -33,6 +33,13 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    the batched-operations section, its figure caption and its answer describe the
    sequential series and must be rewritten with it.
 
+4. Comparison with other stores: rows in `data/comparison-rows.json`, one per
+   store, operation (`read` or `write`), value size and number of callers, with
+   `calls_per_second`, `p50_micros` and `p99_micros`; the store names are the
+   keys of `STORES` in `plots/make_figures.py`, which then draws
+   `figures/eval-compare-{read,write}.pdf`. The subsection that includes them is
+   marked by a comment in `main.tex`.
+
 ## Diagrams
 
 The protocol and architecture diagrams are Mermaid sources in `mermaid/`,
