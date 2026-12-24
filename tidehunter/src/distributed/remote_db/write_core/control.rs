@@ -544,6 +544,14 @@ impl WriteCore {
                 "asynchronous read failed before shutdown",
             ));
         }
+        #[cfg(test)]
+        {
+            let pause = self.test_hooks.lock().writer_close_pause.take();
+            if let Some((entered, resume)) = pause {
+                let _ = entered.send(());
+                let _ = resume.recv();
+            }
+        }
         let mut drain_failed = false;
         let shutdown_deadline = Instant::now() + self.config.timeout;
         // One thread per owner: a writer close waits for that owner's last
@@ -607,9 +615,11 @@ impl WriteCore {
         }
         // A fail-stopped database never seals: its exports stay for recovery
         // and a sealed marker from a file of unknown content would launder the
-        // truncation that recovery must report. `shutdown_result` reports the
-        // failure either way.
-        if result.is_ok() && !self.concurrent_failure.load(Ordering::Acquire) {
+        // truncation that recovery must report. A failure can arrive after the
+        // drain, from a thread the close does not join: a close that skips the
+        // seals for it returns that failure.
+        result = result.and_then(|()| self.shutdown_result());
+        if result.is_ok() {
             let seals: Vec<_> = self
                 .clients
                 .iter()

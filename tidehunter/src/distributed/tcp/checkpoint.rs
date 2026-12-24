@@ -2,6 +2,7 @@
 //! CheckpointPosition proof had no live caller after the hybrid index.
 
 use super::*;
+use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
 use crate::distributed::storage::{RetireProof, RetirementOutcome, RetirementWitness};
 
 /// A busy controller or owner defers maintenance, but is a refusal for a
@@ -119,12 +120,40 @@ impl Client {
         if self.evict_retirement_files(authority_epoch, &files)? == RetirementResult::Busy {
             return Ok(RetirementResult::Busy);
         }
-        self.retirement_reply(Request::RetireWalFiles {
+        let outcome = self.retirement_reply(Request::RetireWalFiles {
             authority_epoch,
             epoch: authority_epoch,
             files: proofs,
             witness: Some(witness),
-        })
+        })?;
+        if outcome == RetirementResult::Completed {
+            self.forget_retired_members(authority_epoch, &files);
+        }
+        Ok(outcome)
+    }
+
+    /// Close the pool's handles of retired files of the serving export of
+    /// `epoch`. Its controllers are shared with live files and stay connected.
+    ///
+    /// The NQN and namespace ID name one file index of one epoch, and WAL
+    /// positions never go back, so no later file takes them. A handle closes
+    /// only when its last user drops it.
+    fn forget_retired_members(&self, epoch: u64, files: &[u64]) {
+        let Some(pool) = &self.live_pool else {
+            return;
+        };
+        let (database, partition) = (self.expected.inventory.database, self.expected.partition);
+        let bytes = self.expected.wal_file_bytes;
+        pool.forget_members(files.iter().map(|start| {
+            let name = wal_export_name(
+                FILES_PER_SUBSYSTEM,
+                database,
+                partition,
+                epoch,
+                start / bytes,
+            );
+            (name.nqn, name.nsid)
+        }));
     }
 
     /// Disconnect only pinned controllers of the exact files; busy ones defer.

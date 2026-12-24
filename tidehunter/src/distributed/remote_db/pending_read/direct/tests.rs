@@ -1,6 +1,30 @@
 use super::*;
 use std::sync::mpsc;
 
+/// The hand-off of a blocked answer: the actor sends the generation it read
+/// after its own notification, and a later notification ends the reader's wait,
+/// whether it comes before or after the reader starts to wait.
+#[test]
+fn a_notification_after_the_answer_ends_the_wait() {
+    let wait = std::sync::Arc::new(WaitNotify::new());
+    let (answer, answered) = mpsc::sync_channel(1);
+    let actor = {
+        let wait = std::sync::Arc::clone(&wait);
+        std::thread::spawn(move || {
+            wait.notify_all();
+            answer.send(wait.generation()).expect("the reader listens");
+            wait.notify_all();
+        })
+    };
+    let seen = answered.recv().expect("the actor answers");
+    let timed_out = wait.wait_changed(seen, Instant::now() + Duration::from_secs(10));
+    assert!(
+        !timed_out,
+        "the notification after the answer was lost at generation {seen}"
+    );
+    actor.join().expect("actor");
+}
+
 #[test]
 fn one_owner_notification_wakes_every_waiter() {
     let wait = std::sync::Arc::new(WaitNotify::new());
