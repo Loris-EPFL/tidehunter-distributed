@@ -1474,14 +1474,11 @@ impl WalIterator {
             wal.metrics.wal_mmap_bytes.clone(),
             for_writer,
             &wal,
-        )?;
-        // A retained WAL is sealed and never extends a short or unlinked
-        // file, so a missing first map is the end of its scan.
-        let map = if wal.is_retained() {
-            map.ok_or(WalError::EndOfWal)?
-        } else {
-            map.expect("First map must be available") // todo check this is actually true
-        };
+        )?
+        // The file of the first fragment can be gone: GC removes files
+        // between a scan's start position and its first map, and a retained
+        // WAL never extends a short or unlinked file. Both end the scan.
+        .ok_or(WalError::EndOfWal)?;
         Ok(Self {
             maps,
             wal,
