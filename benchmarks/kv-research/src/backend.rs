@@ -147,7 +147,7 @@ impl AckContract {
                 (
                     "valkey_tcp" | "valkey_rdma",
                     Self::OsBuffered | Self::PeriodicSync
-                ) | ("kvrocks", Self::PageCache)
+                ) | ("kvrocks" | "garnet", Self::PageCache)
             )
         {
             Ok(())

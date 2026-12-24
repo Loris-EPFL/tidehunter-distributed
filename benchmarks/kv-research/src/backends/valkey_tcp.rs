@@ -43,14 +43,14 @@ impl Options {
                 "Valkey comparison requires required_replication_factor=1",
             ));
         }
-        if options.required_primary_nodes == 0
-            || (options.cluster && options.required_primary_nodes != 5)
-            || (!options.cluster && options.required_primary_nodes != 1)
-            || (!options.cluster && options.nodes.len() != 1)
-            || (options.cluster && options.nodes.len() != 5)
-        {
+        let listed = if options.cluster {
+            matches!(options.nodes.len(), 3 | 5)
+        } else {
+            options.nodes.len() == 1
+        };
+        if !listed || options.required_primary_nodes != options.nodes.len() {
             return Err(invalid(
-                "standalone requires one node and required_primary_nodes=1; cluster requires exactly five listed primaries",
+                "standalone requires one node and required_primary_nodes=1; cluster requires three or five listed primaries, all required",
             ));
         }
         let mut unique = std::collections::HashSet::new();

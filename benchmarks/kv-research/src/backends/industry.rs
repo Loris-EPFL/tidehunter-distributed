@@ -164,7 +164,14 @@ fn check_config(
         Store::Garnet => &[
             ("appendonly", "yes"),
             ("aof-commit-freq", "0"),
-            ("aof-commit-wait", "yes"),
+            (
+                "aof-commit-wait",
+                if ack_contract == AckContract::PageCache {
+                    "no"
+                } else {
+                    "yes"
+                },
+            ),
             ("aof-null-device", "no"),
         ],
         Store::Kvrocks => &[
@@ -379,7 +386,11 @@ impl IndustryBackend {
         let primaries: Vec<_> = views[0].iter().map(|(id, (address, ranges))| json!({"node_id":id,"address":address,"slots":ranges.iter().map(|(a,b)| b-a+1).sum::<usize>(),"slot_ranges":ranges})).collect();
         let acknowledgement = match store {
             Store::Garnet => {
-                "SET/DEL reply after AOF commit; CONFIG appendonly=yes, aof-commit-freq=0, aof-commit-wait=yes, aof-null-device=no observed on every primary"
+                if options.ack_contract == AckContract::PageCache {
+                    "AOF enabled with a commit per operation; CONFIG aof-commit-wait=no: the reply does not wait for the commit; no power-loss durability guarantee"
+                } else {
+                    "SET/DEL reply after AOF commit; CONFIG appendonly=yes, aof-commit-freq=0, aof-commit-wait=yes, aof-null-device=no observed on every primary"
+                }
             }
             Store::Kvrocks => {
                 options.ack_contract.acknowledgement().unwrap_or("SET/DEL reply with RocksDB WAL enabled and write_options.sync=yes observed on every primary")

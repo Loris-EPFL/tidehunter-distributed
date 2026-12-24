@@ -54,15 +54,19 @@ impl Options {
     fn parse(v: &Value) -> BackendResult<Self> {
         let o: Self = serde_json::from_value(v.clone())?;
         o.ack_contract.validate_for("valkey_rdma")?;
-        let n = if o.cluster { 5 } else { 1 };
+        let listed = if o.cluster {
+            matches!(o.nodes.len(), 3 | 5)
+        } else {
+            o.nodes.len() == 1
+        };
         if o.required_replication_factor != 1
-            || o.required_primary_nodes != n
-            || o.nodes.len() != n
+            || !listed
+            || o.required_primary_nodes != o.nodes.len()
             || o.request_timeout_ms == 0
             || o.request_timeout_ms > 60_000
         {
             return Err(invalid(
-                "Valkey RDMA requires RF1, one standalone or five cluster primaries, and timeout 1..=60000 ms",
+                "Valkey RDMA requires RF1, one standalone or three or five cluster primaries, and timeout 1..=60000 ms",
             ));
         }
         let mut unique = HashSet::new();
@@ -215,7 +219,7 @@ fn topology(s: &str, ids: &HashMap<String, usize>) -> BackendResult<Vec<usize>> 
     }
     if seen.len() != ids.len() || slots.contains(&usize::MAX) {
         return Err(invalid(
-            "cluster must cover all slots with exactly five RDMA-connected primaries",
+            "cluster must cover all slots with exactly the listed RDMA-connected primaries",
         ));
     }
     Ok(slots)
