@@ -807,7 +807,6 @@ fn test_index_based_relocation_filter() {
 }
 
 #[test]
-#[ignore]
 fn test_relocation_strategies_produce_identical_results() {
     let dir1 = tempdir::TempDir::new("test_wal_strategy").unwrap();
     let dir2 = tempdir::TempDir::new("test_index_strategy").unwrap();
@@ -821,6 +820,13 @@ fn test_relocation_strategies_produce_identical_results() {
 
     let metrics_wal = Metrics::new();
     let metrics_index = Metrics::new();
+    // Values large enough that the writes span several WAL files, so the
+    // WAL-based pass has a whole-file target and does work.
+    let value = |prefix: &str, key: u64| {
+        let mut value = format!("{prefix}_{key}").into_bytes();
+        value.resize(8 * 1024, 0);
+        value
+    };
 
     // Create identical databases with identical operations
     let (db_wal, db_index, ks) = {
@@ -842,7 +848,7 @@ fn test_relocation_strategies_produce_identical_results() {
 
         // Apply identical operations to both databases
         for key in 0..1000u64 {
-            let value = format!("value_{}", key).into_bytes();
+            let value = value("value", key);
             db_wal
                 .insert(ks, key.to_be_bytes().to_vec(), value.clone())
                 .unwrap();
@@ -853,7 +859,7 @@ fn test_relocation_strategies_produce_identical_results() {
 
         // Update some entries
         for key in (0..500u64).step_by(2) {
-            let value = format!("updated_value_{}", key).into_bytes();
+            let value = value("updated_value", key);
             db_wal
                 .insert(ks, key.to_be_bytes().to_vec(), value.clone())
                 .unwrap();
