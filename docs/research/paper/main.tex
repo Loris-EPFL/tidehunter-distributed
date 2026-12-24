@@ -777,11 +777,11 @@ single-node caller writes \val{s.1k.write-c1.ops} values per second against
 16~KiB values with eight or more callers, and for batches, it writes
 \val{plateau.min}--\val{plateau.max}~GB of values per second. This ceiling is
 consistent with its one SSD; we did not measure the device's write limit.
-Distributed writes keep growing with callers and spread over five owners, so
-they pass single-node at 64 callers for 4~KiB
-(\val{times.4k.sweep-write-c64}$\times$) and at 8 callers for 16~KiB
-(\val{times.16k.write-c16}$\times$ at 16 callers). At 1~KiB single puts stay
-behind.
+Distributed writes keep growing with callers and pass single-node at 64 callers
+for 4~KiB (\val{times.4k.sweep-write-c64}$\times$) and at 8 callers for 16~KiB
+(\val{times.16k.write-c16}$\times$ at 16 callers). This is consistent with the
+writes being spread over five disks, which the campaign does not isolate. At
+1~KiB single puts stay behind.
 
 \textbf{Mixed.} The mix has one latency distribution; reads and writes are not
 split. Distributed is slower at 1 and 4~KiB. At 16~KiB it is slower at 8
@@ -911,7 +911,10 @@ frees across many more threads. jemalloc is also the allocator of the Sui node.
 \centering
 \includegraphics[width=\linewidth]{figures/eval-sui-memory.pdf}
 \caption{Anonymous memory of the coordinator (or single-node process) over the
-objects inserted. Diamonds: live heap bytes of jemalloc in the diagnostic run.
+objects inserted. The resident set, which also counts mapped files, peaked at
+\val{restore.w2-final.rss}~GB distributed and \val{restore.w2n-je.rss}~GB
+single-node in the final pair. Diamonds: live heap bytes of jemalloc in the
+diagnostic run.
 Engine \texttt{\val{rev.pair}} except the final pair
 (\texttt{\val{rev.final}}). Data: \texttt{data/restores.json}.}
 \label{fig:memory}

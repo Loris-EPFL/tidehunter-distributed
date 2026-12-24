@@ -139,6 +139,10 @@ def extract_workloads(evidence: Path, arm: str, case_dirs: list[str]) -> tuple[l
                 **engine_revision(evidence, case_dir),
             })
     rows.sort(key=lambda r: (r["value_size"], r["workload"], r["callers"]))
+    # The figures index rows by size and workload: a second row would be lost.
+    keys = [(r["value_size"], r["workload"]) for r in rows]
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"duplicate (value size, workload) rows in {case_dirs}")
     return rows, cases
 
 
