@@ -21,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "gcp-rdma"))
 import cloud_campaign
+import fair_campaign
 import manual_campaign
 
 OLD_SIZES = (64, 256, 1024, 8192, 65536)
@@ -30,6 +31,13 @@ STANDARD_PROFILES = ("read-concurrent", "write-concurrent", "read-many32")
 CELL_SIZES = OLD_SIZES + CONTRACT_SIZES
 SPEC_OLD = json.loads((HERE / "cloud-campaign.json").read_text())
 FLEET_HOSTS = 6
+# The single-node rows of the 24 December window count. Its distributed rows do
+# not: all six hosts sat on one physical server, unlike the old runs. Only the
+# distributed cells are measured again.
+RERUN_ENGINES = ("tidehunter_nvme_rdma",)
+WINDOW_HOURS = 1
+# Launch to admitted guest, measured on 24 December.
+SETUP_SECONDS = 600
 REQUIRED_REPEATS = 2
 MAX_REPEATS = 2
 SEED = 1775
@@ -117,7 +125,7 @@ def _label(job):
     return "native_parallel_get" if job["profile"] == "read-many32" else "th_single"
 
 
-def make_new_jobs(repeats, repeat_estimate_seconds=None):
+def make_new_jobs(repeats, repeat_estimate_seconds=None, engines=RERUN_ENGINES):
     if repeat_estimate_seconds is not None:
         if type(repeat_estimate_seconds) is not int or repeat_estimate_seconds <= 0:
             raise ValueError("repeat_estimate_seconds must be a positive integer")
@@ -136,7 +144,11 @@ def make_new_jobs(repeats, repeat_estimate_seconds=None):
             # distributed.  Every repeat is a complete contiguous block.
             if index % 2:
                 pair.reverse()
+            # The position stays that of the two-engine order, so a case ID names
+            # the same cell in every window.
             for position, (backend, job) in enumerate(pair):
+                if backend not in engines:
+                    continue
                 job = _normalise_new(job)
                 job["case_id"] = (
                     f"S{repeat:02d}-{index:02d}-{position}-{backend}-{size}-{profile}-r{repeat}"
@@ -147,7 +159,7 @@ def make_new_jobs(repeats, repeat_estimate_seconds=None):
                 if repeat_estimate_seconds is not None and index == 0 and position == 0:
                     job["repeat_estimate_seconds"] = repeat_estimate_seconds
                 jobs.append(job)
-    if len(jobs) != repeats * 38:
+    if len(jobs) != repeats * len(order) * len(engines):
         raise AssertionError("unexpected job count")
     return [{key: value for key, value in job.items() if not key.startswith("_")}
             for job in jobs]
@@ -261,10 +273,11 @@ def old_reconstruction_diff(new_jobs, pop_path, f2b_path):
 
 def preflight(jobs, labels, diffs, repeats, repeat_estimate_seconds=None):
     failures = []
-    if len(jobs) != repeats * 38:
-        failures.append(f"planned cases {len(jobs)} != {repeats * 38}")
+    per_repeat = 19 * len(RERUN_ENGINES)
+    if len(jobs) != repeats * per_repeat:
+        failures.append(f"planned cases {len(jobs)} != {repeats * per_repeat}")
     if repeats < REQUIRED_REPEATS:
-        failures.append("fewer than three repeats")
+        failures.append("fewer than the required repeats")
     estimates = {}
     for job in jobs:
         if job.get("repeat_estimate_seconds") is not None:
@@ -284,34 +297,22 @@ def preflight(jobs, labels, diffs, repeats, repeat_estimate_seconds=None):
         if type(measured) is not int or measured <= 0:
             failures.append("repeat_estimate_seconds must be positive")
         else:
-            # Repo planning model: 45 min fleet setup plus 15 min margin plus
-            # the measured duration of each required repeat (3).
-            fit_seconds = 45 * 60 + 15 * 60 + REQUIRED_REPEATS * measured
-            if fit_seconds > 2 * 3600:
-                failures.append(f"measured repeat fit {fit_seconds}s exceeds 7200s window")
+            fit_seconds = (SETUP_SECONDS + fair_campaign.EXPORT_RESERVE_SECONDS
+                           + REQUIRED_REPEATS * measured)
+            if fit_seconds > WINDOW_HOURS * 3600:
+                failures.append(f"measured repeat fit {fit_seconds}s exceeds the window")
     orders = defaultdict(list)
     for job in jobs:
         orders[job["repeat"]].append(job)
     for repeat, rows in sorted(orders.items()):
-        if len(rows) != 38:
-            failures.append(f"repeat {repeat} has {len(rows)} jobs, expected 38")
-            continue
-        for index in range(19):
-            pair = rows[index * 2:index * 2 + 2]
-            backends = [row["backend"] for row in pair]
-            if sorted(backends) != ["native", "tidehunter_nvme_rdma"]:
-                failures.append(f"repeat {repeat} cell {index} engines {backends}")
-            expected_first = "native" if index % 2 else "tidehunter_nvme_rdma"
-            if backends[0] != expected_first:
-                failures.append(f"repeat {repeat} cell {index} order {backends}")
-            expected_cell = _cell_order()[index]
-            for row in pair:
-                if (row["value_size"], row["profile"]) != expected_cell:
-                    failures.append(f"{row['case_id']} cell differs from {expected_cell}")
+        cells = [(row["value_size"], row["profile"]) for row in rows]
+        if cells != _cell_order():
+            failures.append(f"repeat {repeat} cells differ from the reviewed order")
+        for row in rows:
+            if row["backend"] not in RERUN_ENGINES:
+                failures.append(f"{row['case_id']} is not a rerun engine")
     for job in jobs:
         backend = job["backend"]
-        if job.get("backend") not in ("tidehunter_nvme_rdma", "native"):
-            failures.append(f"unexpected backend {backend}")
         if backend == "tidehunter_nvme_rdma":
             if job.get("durability_tier") != "native":
                 failures.append(f"{job['case_id']} durability_tier != native")
@@ -338,21 +339,14 @@ def preflight(jobs, labels, diffs, repeats, repeat_estimate_seconds=None):
         other_field = "native_durability" if effective_field == "durability_tier" else "durability_tier"
         if job.get(other_field) is not None:
             failures.append(f"{job['case_id']} carries stray {other_field}")
-    expected_keys = [(size, profile) for size, profile in _cell_order()]
-    if len(expected_keys) != 19:
-        failures.append("cell order is not 19")
-    if len(diffs) != 38:
-        failures.append(f"old diff has {len(diffs)} repeat-0 cases, expected 38")
+    if len(diffs) != per_repeat:
+        failures.append(f"old diff has {len(diffs)} repeat-0 cases, expected {per_repeat}")
     standard_old = [d for d in diffs if d["value_size"] in OLD_SIZES]
-    f2b_old = [d for d in diffs if d["value_size"] in CONTRACT_SIZES and d["backend"] == "tidehunter_nvme_rdma"]
-    native_contract_absent = [d for d in diffs if d["value_size"] in CONTRACT_SIZES
-                              and d["backend"] == "native"]
-    if len(standard_old) != 30 or any(d["old_job_absent"] for d in standard_old):
-        failures.append(f"old CSV-verified standard cells {len(standard_old)} != 30")
+    f2b_old = [d for d in diffs if d["value_size"] in CONTRACT_SIZES]
+    if len(standard_old) != 15 or any(d["old_job_absent"] for d in standard_old):
+        failures.append(f"old CSV-verified standard cells {len(standard_old)} != 15")
     if len(f2b_old) != 4 or any(d["old_job_absent"] for d in f2b_old):
         failures.append(f"old F2b cells {len(f2b_old)} != 4")
-    if len(native_contract_absent) != 4 or any(not d["old_job_absent"] for d in native_contract_absent):
-        failures.append(f"native 512/4096 absent-old cells {len(native_contract_absent)} != 4")
     for d in diffs:
         if d["old_job_absent"]:
             continue
@@ -365,10 +359,9 @@ def preflight(jobs, labels, diffs, repeats, repeat_estimate_seconds=None):
         unexpected = changed - allowed
         if unexpected:
             failures.append(f"{d['case_id_new']} old diff unexpected fields {sorted(unexpected)}")
-    quote2 = ceiling()
-    quote3 = ceiling(hours=3)
-    if quote2["hard_ceiling_usd"] > 50.0:
-        failures.append("2 h ceiling exceeds USD 50")
+    quote = ceiling()
+    if quote["hard_ceiling_usd"] > 50.0:
+        failures.append("ceiling exceeds USD 50")
     return {
         "green": not failures,
         "failures": failures,
@@ -377,24 +370,21 @@ def preflight(jobs, labels, diffs, repeats, repeat_estimate_seconds=None):
         "cells_per_engine_per_repeat": 19,
         "repeat_estimate_seconds": measured,
         "required_fit_seconds": fit_seconds,
-        "window_seconds": 2 * 3600,
+        "window_seconds": WINDOW_HOURS * 3600,
         "repeat_count": repeats,
         "required_repeats": REQUIRED_REPEATS,
         "engines_page_cache_only": True,
         "old_csv_verified_cases": len(standard_old),
         "old_f2b_job_cases": len(f2b_old),
-        "old_native_contract_absent": len(native_contract_absent),
-        "ceiling_2h_usd": quote2["hard_ceiling_usd"],
-        "ceiling_3h_usd": quote3["hard_ceiling_usd"],
+        "ceiling_usd": quote["hard_ceiling_usd"],
         "ceiling_limit_usd": 50.0,
-        "labels": {"distributed": "th_distributed", "single": "th_single",
-                   "single_read_many32": "native_parallel_get"},
+        "labels": {"distributed": "th_distributed"},
     }
 
 
-def ceiling(hosts=FLEET_HOSTS, hours=2):
+def ceiling(hosts=FLEET_HOSTS, hours=WINDOW_HOURS):
     duration, compute, cents = manual_campaign.reservation_quote(
-        {"reservation_hours": hours, "owner_hosts": hosts - 1}, "z4m-highmem-16")
+        {"owner_hosts": hosts - 1}, "z4m-highmem-16", seconds=hours * 3600)
     return {"hosts": hosts, "reservation_hours": hours, "duration_seconds": duration,
             "compute_cents": compute, "ceiling_cents": cents,
             "expected_usd_at_compute": compute / 100.0,
@@ -426,17 +416,15 @@ def main():
         "status": "plan_only_no_cloud_launch",
         "value_sizes": list(CELL_SIZES),
         "cells_per_engine_per_repeat": 19,
-        "engines": ["th_distributed", "native_parallel_get/th_single"],
-        "acknowledgement": "memory: page cache for both engines",
+        "engines": ["th_distributed"],
+        "acknowledgement": "memory: page cache",
         "required_repeats": REQUIRED_REPEATS,
         "planned_repeats": args.repeats,
-        "cases_required": REQUIRED_REPEATS * 38,
+        "cases_required": REQUIRED_REPEATS * 19 * len(RERUN_ENGINES),
         "cases_planned": len(jobs),
-        "fleet": {"stores": ["tidehunter_nvme_rdma", "native"], "hosts": FLEET_HOSTS,
-                  "machine_type": "z4m-highmem-16", "window_hours": 2,
-                  "reservation_30_minute_export_reserve": True},
-        "ceiling_2h": ceiling(),
-        "ceiling_3h": ceiling(hours=3),
+        "fleet": {"stores": list(RERUN_ENGINES), "hosts": FLEET_HOSTS,
+                  "machine_type": "z4m-highmem-16", "window_hours": WINDOW_HOURS},
+        "ceiling": ceiling(),
         "labels": labels,
         "required_case_ids": sorted(required_cases),
         "old_diff": diffs,
@@ -449,10 +437,10 @@ def main():
         json.dumps(preflight_result, indent=2, sort_keys=True) + "\n")
     lines = [
         "# Store comparison rerun plan", "",
-        f"Cases: {len(jobs)} planned, {REQUIRED_REPEATS * 38} required "
-        f"({REQUIRED_REPEATS} repeats x 19 cells x 2 engines).", "",
-        f"Hard ceiling 2 h / 6 hosts: USD {summary['ceiling_2h']['hard_ceiling_usd']:.2f} "
-        f"(compute USD {summary['ceiling_2h']['expected_usd_at_compute']:.2f}).", "",
+        f"Cases: {len(jobs)} planned ({REQUIRED_REPEATS} repeats x 19 distributed cells).", "",
+        f"Hard ceiling {WINDOW_HOURS} h / {FLEET_HOSTS} hosts: USD "
+        f"{summary['ceiling']['hard_ceiling_usd']:.2f} "
+        f"(compute USD {summary['ceiling']['expected_usd_at_compute']:.2f}).", "",
         "## Cells", "",
         "| # | size | profile | caller | planned calls | warmup |",
         "|---:|---:|---|---:|---:|---:|"]
@@ -470,8 +458,9 @@ def main():
         lines.append(f"| {d['case_id_new']} | {d['backend']} | {d['value_size']} | "
                      f"{d['profile']} | {d['old_case_id']} | {changed} |")
     (args.output / "plan.md").write_text("\n".join(lines) + "\n")
-    print(json.dumps({"cases_planned": len(jobs), "cases_required": REQUIRED_REPEATS * 38,
-                      "ceiling_2h_usd": summary["ceiling_2h"]["hard_ceiling_usd"],
+    print(json.dumps({"cases_planned": len(jobs), "green": preflight_result["green"],
+                      "failures": preflight_result["failures"],
+                      "ceiling_usd": summary["ceiling"]["hard_ceiling_usd"],
                       "output": str(args.output)}, sort_keys=True))
 
 

@@ -96,7 +96,7 @@ SUI_NATIVE_FLEET = {
 STORE_FLEET = {
     "key": "store", "selection": STORE, "label": "store-rerun", "hosts": 6, "owners": 5,
     "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
-    "backend": "tidehunter_nvme_rdma", "backends": ("tidehunter_nvme_rdma", "native"),
+    "backend": "tidehunter_nvme_rdma",
     "client_backend": None, "mode": "standard-with-live-nvmeof", "group": "STORE",
     "window": 7,
     # No host setup and no memory settings: the old runs had none, and the data
@@ -147,9 +147,9 @@ PLAN_MARGIN = device_tier.PLAN_RESERVATION_MARGIN
 MIN_RESERVATION_HOURS = device_tier.PLAN_MIN_RESERVATION_HOURS
 MAX_RESERVATION_HOURS = device_tier.PLAN_MAX_RESERVATION_HOURS
 W2_MODELED_SECONDS = (45 + 65) * 60
-# The store window is a fixed two hours: the controller starts a repeat only
+# The store window is a fixed hour: the controller starts a repeat only
 # while its measured estimate fits, so the whole reservation is priced.
-STORE_RESERVATION_HOURS = 2
+STORE_RESERVATION_HOURS = 1
 STORE_CASE_DEADLINE_SECONDS = 1800
 # Wall seconds expected of one 38-case repeat, stamped on the first job of each
 # repeat. Later repeats use the longest finished one when that is longer.
@@ -561,7 +561,7 @@ def cloud_spec(selection, drops=()):
         "selection": selection, "matrix_sha256": fair_campaign._canonical(cells),
         "drops": list(drops), "job_count": len(cells), "max_cases": len(cells),
         "seed": 1775, "repeats": 1,
-        "backends": list(fleet.get("backends", (fleet["backend"],))),
+        "backends": [fleet["backend"]],
         "keys": 4096, "direct_control_arm": True,
         "machine_type": fleet["machine"],
         "case_deadline_seconds": _case_deadline_seconds(selection, cells),

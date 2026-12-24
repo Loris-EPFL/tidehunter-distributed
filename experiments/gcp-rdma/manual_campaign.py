@@ -1078,6 +1078,9 @@ def reservation_seconds(spec):
     if type(hours) is int and reviewed_hours == 1 and hours == 1:
         # One explicitly reviewed one-hour window: the parallel rehearsal.
         return 3600
+    if type(hours) is int and hours == 1 and spec.get('selection') == 'fair_store_rerun':
+        # The distributed store cells alone take a fraction of an hour.
+        return 3600
     if type(hours) is not int or not 2 <= hours <= 6:
         raise ValueError('reservation_hours must be an integer from 2 to 6')
     return hours * 3600
@@ -1950,6 +1953,21 @@ def _stage(store, state, receipt, wheels=None):
         prep = _put_json(store, prefix + 'preparation.json', {'wheels': entries})
         return package, prep['sha256']
     return package, None
+
+
+def admit_placement(fleet, placements, *, owners_apart):
+    """Refuse a fleet whose network path would stay inside one physical server.
+
+    The coordinator (the first host) may share no server with an owner; with
+    `owners_apart` no two owners may share one either.
+    """
+    servers = [placements.get(host['name'], {}).get('physical_host') for host in fleet]
+    listing = ', '.join(f"{host['name']}={server}" for host, server in zip(fleet, servers))
+    if None in servers:
+        raise ValueError('placement refused, a physical host is unknown: ' + listing)
+    coordinator, owners = servers[0], servers[1:]
+    if coordinator in owners or (owners_apart and len(set(owners)) != len(owners)):
+        raise ValueError('placement refused, hosts share a physical server: ' + listing)
 
 
 def _gate(bucket, state):
@@ -3296,6 +3314,13 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
             fleet.append(await fleet_compute.create_vm(i, base_image, fleet_state['deadline'], gated))
         if await fleet_compute.admit_guests() != fleet:
             raise RuntimeError('guest fleet identity changed before admission')
+        selection = spec.get('selection')
+        if len(fleet) > 1 and isinstance(selection, str) and selection.startswith('fair_'):
+            placements = fleet_state['placement_instances']
+            (out / 'placement.json').write_bytes(_json(placements))
+            # Before any preparation: a refused fleet is deleted by the cleanup.
+            admit_placement(fleet, placements, owners_apart=selection.startswith(
+                ('fair_store_', 'fair_scaling_')))
         image = {'path': base_image, 'id': str(base_image_id)}
         await _admit_boot_images(fleet_compute, fleet_state, image)
         pair_hosts = fleet[:2]

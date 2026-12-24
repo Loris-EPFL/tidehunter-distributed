@@ -64,7 +64,7 @@ def emit(selection, repo, package, launch, output, spent_usd):
             "rdma_subnet": "projects/mysten-research/regions/us-central1/subnetworks/falcon-rdma-us-central1-a",
             "zone": "us-central1-a"}],
         "image": "", "image_qualification": None, "machine_type": spec["machine_type"],
-        "max_distance": 1, "project_id": "mysten-research",
+        "max_distance": 3, "project_id": "mysten-research",
         "project_number": "514867804006",
         "service_account": "bench-guest@mysten-research.iam.gserviceaccount.com",
         "version": 1,
