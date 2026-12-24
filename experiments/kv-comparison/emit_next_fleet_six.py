@@ -29,9 +29,9 @@ PAIRS = (
     ("sui-restore", ("next-w2", "next-w2n")),
     ("w1w3-1k", ("next-w1b", "next-w3b")),
 )
-CAP_USD = 2500.0
+CAP_USD = 2700.0
 # The budget guard of this campaign: no launch or extension may cross it.
-STOP_USD = 2400.0
+STOP_USD = 2700.0
 WHEELS = [
     {"path": "/home/hybr1d/th/seal/seal-9a577802/preparation-assets/PyYAML-6.0.2-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
      "sha256": "ec031d5d2feb36d1d1a24380e4db6d43695f3748343d99434e6f5f9156aaa2ed"},

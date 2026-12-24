@@ -18,32 +18,36 @@
     "ceiling_numer": 14500,
     "ceiling_denom": 11834,
     "selection_caps": {
+      "fair_sui_node_validator": {
+        "cap_usd": 2700.0,
+        "watch_stop_usd": 2700.0
+      },
       "fair_sui_restore": {
-        "cap_usd": 2500.0,
-        "watch_stop_usd": 2400.0
+        "cap_usd": 2700.0,
+        "watch_stop_usd": 2700.0
       },
       "fair_sui_restore_native": {
-        "cap_usd": 2500.0,
-        "watch_stop_usd": 2400.0
+        "cap_usd": 2700.0,
+        "watch_stop_usd": 2700.0
       },
       "fair_nextfleet_w1a": {
-        "cap_usd": 2500.0,
-        "watch_stop_usd": 2400.0
+        "cap_usd": 2700.0,
+        "watch_stop_usd": 2700.0
       },
       "fair_nextfleet_w1b": {
-        "cap_usd": 2500.0,
-        "watch_stop_usd": 2400.0
+        "cap_usd": 2700.0,
+        "watch_stop_usd": 2700.0
       },
       "fair_nextfleet_w3a": {
-        "cap_usd": 2500.0,
-        "watch_stop_usd": 2400.0
+        "cap_usd": 2700.0,
+        "watch_stop_usd": 2700.0
       },
       "fair_nextfleet_w3b": {
-        "cap_usd": 2500.0,
-        "watch_stop_usd": 2400.0
+        "cap_usd": 2700.0,
+        "watch_stop_usd": 2700.0
       }
     },
-    "note": "Fair benchmark campaign: cap and stop raised to USD 480 on 2026-12-15 for the parallel-pack-wide windows, then to USD 520 for the device-tier windows, to USD 565 for the device-tier 1 KiB fills, to USD 595 for the batched device-tier rows, to USD 640 for the device-tier readahead follow-up window, to USD 660 for the value-fit cells, and to USD 700 for the default-readahead device-tier follow-up on the cluster and native arms (planned against the measured device-tier spend after the current distributed window; the cluster window ceiling is USD 120.84). Tear down with the window deadline. Same price and the same 14500/11834 compute-to-ceiling ratio as campaign B, so a plan row and the admission cannot describe different money. Raised cap and stop to USD 900 for the approved next disk-bound fleet (W1/W3/W2), with admission per window at measured spend. The W2 cluster and W2N native restore selections carried their own USD 1000 caps and stops for the follow-up windows; W1 and W3 stayed gated at USD 900. On 2026-12-17 the owner approved one USD 1450 cap and stop for the five same-revision next-fleet windows (W2, W1-a 4 KiB+16 KiB, W1-b 1 KiB, W3-a 4 KiB+16 KiB, W3-b 1 KiB), against measured spend USD 805.42 plus the USD 410.88 sum of their ceilings rounded up to the next USD 50. On 2026-12-20 the owner raised the cap and stop to USD 2000. On 2026-12-21 the owner raised the cap and stop to USD 2200. On 2026-12-22 the owner raised the cap and stop to USD 2400 (ledger about USD 1975; one full set of six windows estimated USD 225 to 275, with room for one failed try). On 2026-12-22 the owner set the cap and stop to USD 2500, spent so far USD 1975.31."
+    "note": "Fair benchmark campaign: cap and stop raised to USD 480 on 2026-12-15 for the parallel-pack-wide windows, then to USD 520 for the device-tier windows, to USD 565 for the device-tier 1 KiB fills, to USD 595 for the batched device-tier rows, to USD 640 for the device-tier readahead follow-up window, to USD 660 for the value-fit cells, and to USD 700 for the default-readahead device-tier follow-up on the cluster and native arms (planned against the measured device-tier spend after the current distributed window; the cluster window ceiling is USD 120.84). Tear down with the window deadline. Same price and the same 14500/11834 compute-to-ceiling ratio as campaign B, so a plan row and the admission cannot describe different money. Raised cap and stop to USD 900 for the approved next disk-bound fleet (W1/W3/W2), with admission per window at measured spend. The W2 cluster and W2N native restore selections carried their own USD 1000 caps and stops for the follow-up windows; W1 and W3 stayed gated at USD 900. On 2026-12-17 the owner approved one USD 1450 cap and stop for the five same-revision next-fleet windows (W2, W1-a 4 KiB+16 KiB, W1-b 1 KiB, W3-a 4 KiB+16 KiB, W3-b 1 KiB), against measured spend USD 805.42 plus the USD 410.88 sum of their ceilings rounded up to the next USD 50. On 2026-12-20 the owner raised the cap and stop to USD 2000. On 2026-12-21 the owner raised the cap and stop to USD 2200. On 2026-12-22 the owner raised the cap and stop to USD 2400 (ledger about USD 1975; one full set of six windows estimated USD 225 to 275, with room for one failed try). On 2026-12-22 the owner set the cap and stop to USD 2500, spent so far USD 1975.31. On 2026-12-24 the user raised the cap and stop to USD 2700 for the Sui catch-up and validator tests (spent USD 2275.83; working limit USD 300 of window ceilings)."
   },
   "campaign": {
     "cap_usd": 1200.0,

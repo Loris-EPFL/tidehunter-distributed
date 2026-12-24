@@ -33,6 +33,11 @@ PAPER_SELECTIONS = (W1A, W1B, W3A, W3B)
 SELECTIONS = (W2, W1A, W1B, W3A, W3B, W2N)
 PROFILE = "next-fleet"
 SUI_PROFILE = "sui-restore"
+# A validator under load. Not part of the six-window set: it is planned and
+# emitted on its own.
+SUI_VALIDATOR = "fair_sui_node_validator"
+NODE_SELECTIONS = (SUI_VALIDATOR,)
+NODE_PROFILE = "sui-node"
 LAUNCH_ORDER = ("w2", "w2n", "w1a", "w1b", "w3a", "w3b")
 PINNED_IMAGE_RECEIPT = {W1B: W1A, W3A: W1A, W3B: W1A}
 RESTORE_PINNED_IMAGE_RECEIPT = {W2N: W2}
@@ -85,8 +90,17 @@ SUI_NATIVE_FLEET = {
 }
 FLEETS = (SUI_FLEET, DIST_FLEET, W1B_FLEET, NATIVE_FLEET, W3B_FLEET,
           SUI_NATIVE_FLEET)
-FLEET_BY_KEY = {fleet["key"]: fleet for fleet in FLEETS}
-FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS}
+# The validator is the coordinator host; two hosts are owners and one drives
+# the load. Both arms alternate on the same validator host.
+NODE_FLEETS = ({
+    "key": "validator", "selection": SUI_VALIDATOR, "label": "sui-validator",
+    "hosts": 4, "owners": 3, "machine": "z4m-highmem-16", "local_ssds": 1,
+    "native": False, "backend": "tidehunter_nvme_rdma", "client_backend": None,
+    "mode": "standard-with-live-nvmeof", "group": "SUIV", "window": 7,
+    "host_setup": dict(device_tier._DIST_HOST_SETUP), "fills": (),
+},)
+FLEET_BY_KEY = {fleet["key"]: fleet for fleet in FLEETS + NODE_FLEETS}
+FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS + NODE_FLEETS}
 FILL_RATES = device_tier.DEVICE_FILL_RATES
 # Measured next-fleet duration model (out-next-w1w3-cec86c89, 2026-12-17):
 # W1 4 KiB ran 32 rows (4948 s row elapsed, 951 s reopen, 987 s fill, 25 s
@@ -173,6 +187,39 @@ def _read_allowance():
     """The allowance covering the direct ring pool for five owners."""
     return read_allowance.coordinator_read_allowance_bytes(
         owners=5, cache_bytes=0, max_pending_reads=256, pending_read_bytes=64 * 1024**2)
+
+
+# Expected run time of the validator window and its whole-hour reservation.
+NODE_MODELED_SECONDS = {SUI_VALIDATOR: 105 * 60}
+NODE_RESERVATION_HOURS = 3
+# What a run of the node cases is pinned to: `sui_node_sha256`, the binaries of
+# the load host, the recorded `chain` and `node_memory_max_mib`. None until the
+# desktop proof has produced them; a node window cannot be built without it.
+SUI_NODE_PINS = None
+SUI_NODE_JOB = {
+    "backend": "tidehunter_nvme_rdma",
+    "owner_count": 2,
+    "owners_per_database": 2,
+    "owner_topology": "separate",
+    "databases": ["live/store/perpetual", "live/checkpoints"],
+    "sample_interval_seconds": 30,
+}
+
+
+def _node_jobs(fleet):
+    if SUI_NODE_PINS is None:
+        raise ValueError("the Sui node case is not pinned (SUI_NODE_PINS)")
+    selection = fleet["selection"]
+    kind = fleet["label"].replace("-", "_")
+    job = copy.deepcopy({**SUI_NODE_JOB, **SUI_NODE_PINS})
+    job.update(case_kind=kind, selection=selection, owner_hosts=fleet["owners"],
+               group=fleet["group"], repeat=0, profile=f"{fleet['group']}-{kind}-r0",
+               fair_question=fleet["label"], fair_label="paper-" + fleet["label"],
+               fair_role="source", fair_family="sui")
+    identity = hashlib.sha256(json.dumps(
+        job, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:20]
+    job["case_id"] = f"{fleet['group']}-{kind}-r0-{identity}"
+    return [job]
 
 
 def _named(kind, callers, name):
@@ -276,6 +323,8 @@ def fleet_cells(selection):
     fleet = FLEET_BY_SELECTION.get(selection)
     if fleet is None:
         raise ValueError("not a next-fleet selection: " + str(selection))
+    if selection in NODE_SELECTIONS:
+        return _node_jobs(fleet)
     if selection not in _CACHE:
         jobs = (_sui_jobs(fleet) if fleet["key"] in ("w2", "w2n")
                 else _device_jobs(fleet))
@@ -357,7 +406,8 @@ def cells_for(selection, drops=()):
 
 def matrix(profile_name=None):
     jobs = []
-    for fleet in FLEETS:
+    fleets = NODE_FLEETS if profile_name == NODE_PROFILE else FLEETS
+    for fleet in fleets:
         fleet_profile = selection_profile(fleet["selection"])
         if profile_name is None or fleet_profile == profile_name:
             jobs.extend(fleet_cells(fleet["selection"]))
@@ -371,6 +421,8 @@ def _model_fleet_key(fleet):
 def selection_profile(selection):
     if selection in (W2, W2N):
         return SUI_PROFILE
+    if selection in NODE_SELECTIONS:
+        return NODE_PROFILE
     if selection in PAPER_SELECTIONS:
         return PROFILE
     raise ValueError("not a next-fleet selection: " + str(selection))
@@ -426,6 +478,8 @@ def modeled_case_seconds(selection, value_size, workloads=None):
 
 
 def _modeled_seconds(fleet, cells):
+    if fleet["selection"] in NODE_SELECTIONS:
+        return NODE_MODELED_SECONDS[fleet["selection"]]
     if fleet["key"] in ("w2", "w2n"):
         return W2_MODELED_SECONDS
     return sum(PLAN_PROBE_SECONDS if cell.get("probe") else
@@ -435,6 +489,8 @@ def _modeled_seconds(fleet, cells):
 
 
 def _reservation_hours(fleet, cells):
+    if fleet["selection"] in NODE_SELECTIONS:
+        return NODE_RESERVATION_HOURS
     if fleet["key"] in ("w2", "w2n"):
         return W2_RESERVATION_HOURS
     modeled_hours = (_modeled_seconds(fleet, cells) + PLAN_FLEET_SECONDS) / 3600
@@ -449,6 +505,8 @@ def _reservation_hours(fleet, cells):
 
 def _case_deadline_seconds(selection, cells):
     fleet = FLEET_BY_SELECTION[selection]
+    if selection in NODE_SELECTIONS:
+        return NODE_RESERVATION_HOURS * 3600
     if fleet["key"] in ("w2", "w2n"):
         return W2_DEADLINE_SECONDS
     modeled = max(modeled_case_seconds(selection, cell["value_size"],
@@ -516,7 +574,8 @@ def _window(fleet, drops=()):
     modeled = _modeled_seconds(fleet, cells)
     hours = _reservation_hours(fleet, cells)
     spec = cloud_spec(fleet["selection"], drops)
-    overhead = 0 if fleet["key"] in ("w2", "w2n") else PLAN_FLEET_SECONDS
+    single_case = fleet["key"] in ("w2", "w2n") or fleet["selection"] in NODE_SELECTIONS
+    overhead = 0 if single_case else PLAN_FLEET_SECONDS
     window = {
         "fleet": fleet["selection"], "window": fleet["window"],
         "machine": fleet["machine"], "hosts": fleet["hosts"],
@@ -527,7 +586,7 @@ def _window(fleet, drops=()):
         "cases": [cell["case_id"] for cell in cells],
         "skip_case_ids": [], "case_count": len(cells),
         "workloads": sum(len(cell.get("paper", {}).get("workloads", ())) for cell in cells)
-                      if fleet["key"] not in ("w2", "w2n") else 1,
+                      if not single_case else 1,
         "host_setup": spec["host_setup"], "modeled_seconds": modeled,
         "modeled_hours": modeled / 3600,
         "modeled_hours_with_overhead": (modeled + overhead) / 3600,
@@ -552,7 +611,8 @@ def _quote(window):
 
 def _estimated_cents(window, campaign):
     seconds = window["modeled_seconds"] + (
-        0 if window["spec"].get("selection") in (W2, W2N) else PLAN_FLEET_SECONDS)
+        0 if window["spec"].get("selection") in (W2, W2N, *NODE_SELECTIONS)
+        else PLAN_FLEET_SECONDS)
     return parallel_campaign._price_cents(
         seconds, window["hosts"], window["machine"], campaign)
 
@@ -639,9 +699,14 @@ def plan(*, value=None, spent_cents=0, rows=None):
     """
     campaign = fair_campaign.fair_budget_document(
         value, selection=FLEET_BY_KEY[LAUNCH_ORDER[0]]["selection"])["campaign"]
+    if rows is not None and any(sel in NODE_SELECTIONS for sel in rows):
+        campaign = fair_campaign.fair_budget_document(
+            value, selection=next(sel for sel in rows if sel in NODE_SELECTIONS))["campaign"]
     planned, spent = [], spent_cents
     order = [key for key in LAUNCH_ORDER
              if rows is None or FLEET_BY_KEY[key]["selection"] in rows]
+    order += [fleet["key"] for fleet in NODE_FLEETS
+              if rows is not None and fleet["selection"] in rows]
     for rank, key in enumerate(order, start=1):
         fleet = FLEET_BY_KEY[key]
         window = _window(fleet, () if rows is None else rows[fleet["selection"]])

@@ -203,7 +203,11 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
             shard_cache=0, guest_root=None, write_profile_limit=0,
             owners=None, owner_transports=None, owner_wal='harness',
             live_nvme=None, live_transport=None, live_geometry=None, live_addresses=None,
-            memory_gauge_interval_secs=None, max_pending_bytes=None):
+            memory_gauge_interval_secs=None, max_pending_bytes=None, max_batch_bytes=None):
+    if max_batch_bytes is None:
+        max_batch_bytes = MAX_BATCH_BYTES
+    if type(max_batch_bytes) is not int or not 1 <= max_batch_bytes < 1024 * MIB:
+        raise ValueError('max batch bytes must be a positive integer below 1 GiB')
     if max_pending_bytes is None:
         max_pending_bytes = DEFAULT_MAX_PENDING_BYTES
     if type(max_pending_bytes) is not int or not 1 <= max_pending_bytes <= MAX_PENDING_BYTES_LIMIT:
@@ -279,8 +283,8 @@ def prepare(directory, schema, db_root, *, shape_yamls, hosts, port, transport, 
         }[owner_wal]
         storage = dict(partitions=list(range(owners)),
             batch_limits=dict(max_operations=MAX_BATCH_OPERATIONS,
-                              max_encoded_bytes=MAX_BATCH_BYTES),
-            group_limits=dict(max_batches=64, max_encoded_bytes=MAX_GROUP_BYTES),
+                              max_encoded_bytes=max_batch_bytes),
+            group_limits=dict(max_batches=64, max_encoded_bytes=max_batch_bytes + 4096),
             fragment_bytes=owner_geometry[0],
             wal_file_bytes=owner_geometry[1],
             max_batches_per_partition=1000000,

@@ -162,6 +162,30 @@ def restore_job(selection, inputs):
     if not native:
         job.update({"schema_dir": str(inputs.schema), "transport": "tcp",
                     "live_transport": "tcp"})
+    if inputs.sui_node is not None:
+        epochs = json.loads((inputs.fixture / "checkpoints/epochs.json").read_text())
+        last = epochs[inputs.epoch]
+        highest = max(int(path.name.split(".")[0])
+                      for path in (inputs.fixture / "checkpoints").glob("*.binpb.zst"))
+        warmup = 30
+        # Three equal parts that reach past the next epoch change.
+        size = (highest - last - warmup) // 3
+        end = last + warmup + 3 * size
+        # A restarted node preallocates new owner WAL files; the paper tier
+        # does not fit a desktop.
+        if not native:
+            job["owner_wal"] = "harness"
+            # As large as the small fragment takes; the cloud job uses 768 MiB.
+            job["max_batch_bytes"] = 150 * 1024 * 1024
+        job.update({"sui_node_sha256": base._sha256(inputs.sui_node),
+                    "catch_up": {
+                        "warmup_checkpoints": warmup, "ranges": 3, "range_checkpoints": size,
+                        # One checkpoint at a time, or the replay ends before it
+                        # can be interrupted.
+                        "sample_seconds": 0.05,
+                        "env": {"SUI_CHECKPOINT_EXECUTION_MAX_CONCURRENCY": "1"},
+                        "restarts": [["TERM", last + warmup + size], ["KILL", end - size]],
+                        "audit": str(inputs.state_audit), "schema_dir": str(inputs.schema)}})
     return job
 
 
@@ -188,8 +212,10 @@ def _restore_config(job, inputs, data_root):
     package_root = data_root / "package"
     (package_root / "source").mkdir(parents=True)
     (package_root / "runtime/bin").mkdir(parents=True)
-    for tool, name in ((inputs.sui_tool, "sui-tool"),
-                       (inputs.sui_tool_native, "sui-tool-native")):
+    tools = [(inputs.sui_tool, "sui-tool"), (inputs.sui_tool_native, "sui-tool-native")]
+    if inputs.sui_node is not None:
+        tools.append((inputs.sui_node, "sui-node"))
+    for tool, name in tools:
         shutil.copy2(tool, package_root / "runtime/bin" / name)
         (package_root / "runtime/bin" / name).chmod(0o755)
         # The settings check fails when a tool has no build receipt.
@@ -607,6 +633,9 @@ def _parse_arguments(argv):
     parser.add_argument("--schema", type=Path, help="Sui adapter schema directory")
     parser.add_argument("--sui-tool", type=Path, help="sharded-wal sui-tool (W2)")
     parser.add_argument("--sui-tool-native", type=Path, help="native sui-tool (W2N)")
+    parser.add_argument("--sui-node", type=Path,
+                        help="sharded-wal sui-node; adds the catch-up phase to both restores")
+    parser.add_argument("--state-audit", type=Path, help="state auditor for the catch-up phase")
     parser.add_argument("--epoch", type=int, help="epoch of the restore fixture")
     parser.add_argument("--network", default="testnet")
     parser.add_argument("--chain-override", default="testnet")
@@ -641,6 +670,11 @@ def main(argv=None):
                              + ", ".join("--" + name.replace("_", "-") for name in missing))
         for name in ("fixture", "schema", "sui_tool", "sui_tool_native"):
             setattr(args, name, getattr(args, name).resolve(strict=True))
+        if (args.sui_node is None) != (args.state_audit is None):
+            raise SystemExit("--sui-node and --state-audit go together")
+        if args.sui_node is not None:
+            args.sui_node = args.sui_node.resolve(strict=True)
+            args.state_audit = args.state_audit.resolve(strict=True)
         jobs = jobs + [restore_job(selection, args) for selection in restores]
     if not jobs:
         raise SystemExit("--only selected no rehearsal case")
@@ -662,6 +696,13 @@ def main(argv=None):
                                      parameters, errors))
             if errors:
                 break
+        if not errors and args.sui_node is not None and len(records) == 2:
+            import sui_catchup
+            compared = sui_catchup.compare_audits(
+                *(evidence / "cases" / RESTORE_CASE_IDS[selection] / "catch-up"
+                  for selection in (campaign.W2, campaign.W2N)))
+            _dump(evidence / "audit-compare.json", compared)
+            errors.extend({"case_id": "audit", "error": row} for row in compared["failures"])
         if not errors and args.only is None:
             try:
                 settings = _compare_all_settings(records)

@@ -119,7 +119,7 @@ class EmitNextFleetSixTest(unittest.TestCase):
                 budget = json.loads(Path(go["budget_document"]).read_text())["campaign"]
                 self.assertEqual(budget["spent_usd"], 893.777)
                 self.assertEqual((budget["cap_usd"], budget["watch_stop_usd"]),
-                                 (2500.0, emitter.STOP_USD))
+                                 (2700.0, emitter.STOP_USD))
                 config = go["arguments"]["config"]
                 if pinned:
                     self.assertEqual(config["image"], emitter.BASE_IMAGE)

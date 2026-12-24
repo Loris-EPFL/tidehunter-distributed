@@ -139,7 +139,9 @@ def _collect_effective_settings(job, restore_root, directory, receipt,
         )
         database_dir = next((path for path in candidates if path.is_dir()), None)
         if namespace in unused:
-            if database_dir is not None:
+            # The catch-up node creates its own local epoch stores; that the
+            # owners saw no request for them is still checked below.
+            if database_dir is not None and "catch_up" not in job:
                 errors.append(f"{namespace}: declared unused, but the restore created it")
             errors.extend(_unused_store_errors(namespace, receipt, owner_hosts))
             continue
@@ -548,6 +550,15 @@ def _deployment_module():
     return deployment
 
 
+def _catch_up_batch_bytes(job):
+    """A node commits one checkpoint as one unsplit batch, so it needs a batch
+    limit far above the harness default; a restore splits its own batches."""
+    if "catch_up" not in job:
+        return None
+    import sui_catchup
+    return sui_catchup.MAX_BATCH_BYTES
+
+
 def _prepare_deploy(config, job, workspace, restore_root, schema, shape_yamls):
     deploy_root = workspace / "deploy"
     if deploy_root.exists():
@@ -566,10 +577,11 @@ def _prepare_deploy(config, job, workspace, restore_root, schema, shape_yamls):
         shape_yamls=shape_yamls, hosts=hosts, port=int(job.get("port", 25000)),
         transport=transport, coordinator_cache=0, shard_cache=0,
         guest_root=deploy_root, owners=len(hosts),
-        owner_wal="paper", live_transport=live_transport,
+        owner_wal=job.get("owner_wal", "paper"), live_transport=live_transport,
         live_addresses=live_hosts,
         memory_gauge_interval_secs=job.get("memory_gauge_interval_secs"),
-        max_pending_bytes=job.get("max_pending_bytes"))
+        max_pending_bytes=job.get("max_pending_bytes"),
+        max_batch_bytes=job.get("max_batch_bytes", _catch_up_batch_bytes(job)))
     return deploy_root, config_doc, nodes
 
 
@@ -930,9 +942,10 @@ def _sample_owners(config, request, workspace):
     cc = __import__("cloud_controller")
     host_index = int(request["host_index"])
     state_path = _owner_state_file(workspace, host_index)
+    import sui_catchup
     result = {"host_index": host_index, "meminfo": _meminfo(), "owners": [],
               "filesystem": {}, "net_bytes": _net_bytes(),
-              "fabric": fabric_counters.sample()}
+              "fabric": fabric_counters.sample(), "disks": sui_catchup.diskstats()}
     try:
         usage = shutil.disk_usage(config["fleet"]["data_root"])
         result["filesystem"] = {"total_bytes": usage.total, "used_bytes": usage.used,
@@ -1114,7 +1127,7 @@ def _restore_command(config, job, deploy_root, input_root, restore_root):
         raise ValueError("sealed sui-tool sha256 differs from the reviewed job")
     epoch = int(job["epoch"])
     network = job.get("network", "mainnet")
-    if network not in ("mainnet", "testnet", "devnet", "localnet"):
+    if network not in ("mainnet", "testnet", "devnet", "localnet", "unknown"):
         raise ValueError("unsupported Sui network")
     argv = [str(binary), "download-formal-snapshot",
             "--epoch", str(epoch),
@@ -1127,6 +1140,9 @@ def _restore_command(config, job, deploy_root, input_root, restore_root):
             "--num-parallel-downloads", str(int(job.get("num_parallel_downloads", 32))),
             "--num-parallel-chunks", str(int(job.get("num_parallel_chunks", 8))),
             "--metrics-port", str(int(job.get("metrics_port", 19189)))]
+    if network == "unknown":
+        # A local chain has no default bucket, and a file snapshot needs a name.
+        argv += ["--snapshot-bucket", "local"]
     if job.get("num_verify_threads") is not None:
         value = job["num_verify_threads"]
         if type(value) is not int or value <= 0:
@@ -2147,6 +2163,12 @@ def run_case(controller, job, api_module):
                 raise RuntimeError(
                     "strict verification throughput guard: " + str(guard.get("reason")))
             raise RuntimeError("sui-tool restore did not complete strict verification")
+        if "catch_up" in job:
+            import sui_catchup
+            receipt["catch_up"] = sui_catchup.run(
+                controller, job, case_id, directory, workspace, restore_root, input_root,
+                deploy_root, restore_deadline, restore_monitor, stop_event, watchdog_event,
+                phase_state, events, owner_hosts, _digest)
     except BaseException as exc:
         failure = exc
         receipt["error"] = (type(exc).__name__ + ": " + str(exc))[:MAX_SUMMARY]
