@@ -203,7 +203,12 @@ def patch_node_config(text, *, db_path=None, json_rpc=None, metrics=None,
     if db_path is not None:
         result = _top_level(result, 'db-path', db_path)
     if json_rpc is not None:
-        result = _top_level(result, 'json-rpc-address', json_rpc)
+        # Sui 1.86 serves RPC from `rpc.http-address`; a validator config has
+        # no RPC section at all.
+        if re.search(r'^json-rpc-address:', result, re.MULTILINE):
+            result = _top_level(result, 'json-rpc-address', json_rpc)
+        elif re.search(r'^rpc:[ \t]*$', result, re.MULTILINE):
+            result = _nested(result, 'rpc', 'http-address', json_rpc)
     if metrics is not None:
         result = _top_level(result, 'metrics-address', metrics)
     if admin_port is not None:

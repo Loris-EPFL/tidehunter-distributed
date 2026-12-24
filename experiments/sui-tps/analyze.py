@@ -91,7 +91,7 @@ def phase(runs):
             checkpoints = executed(end) - executed(start)
             client = row['client']
             out = dict(run=run.name, phase=row['id'], checkpoints=checkpoints,
-                       seconds=row['measured_window_seconds'], client=client,
+                       seconds=client['window_seconds'], client=client,
                        errors=results.get('errors'),
                        resources=row['resources'])
             out.update(stores(end, start, checkpoints))

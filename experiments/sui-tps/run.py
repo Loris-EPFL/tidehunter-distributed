@@ -138,18 +138,6 @@ def http_get(url, timeout=10.0):
         return response.read().decode(errors='replace')
 
 
-def rpc(url, method='sui_getLatestCheckpointSequenceNumber', params=None, timeout=5.0):
-    payload = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method,
-                          'params': list(params or [])}).encode()
-    request = urllib.request.Request(url, data=payload,
-                                     headers={'Content-Type': 'application/json'})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        body = json.loads(response.read())
-    if 'error' in body:
-        raise RuntimeError(f'{url}: {body["error"]}')
-    return body.get('result')
-
-
 VERSION_COMMIT = re.compile(r'([0-9a-f]{7,40})$')
 
 
@@ -1272,34 +1260,33 @@ class Run:
         log(f'validators ready: {ready["validators"]}')
         fullnode = self.plan['fullnode']
 
-        # The fullnode is the only node with JSON-RPC. Its first non-genesis
-        # checkpoint proves a quorum of the committee is executing, not just
-        # that each process opened its stores.
+        # The fullnode's first non-genesis checkpoint proves that a quorum of
+        # the committee is executing, not just that each process opened its
+        # stores. Read from its metrics: its RPC is gRPC only.
         sync_started = time.monotonic()
         last_sync = [sync_started]
-        def synced():
-            # `sui_getChainIdentifier` is the call the stress client makes while
-            # it builds its proxy; on a fresh fullnode it fails closed with
-            # "the embedded rpc-store's live index has no committed checkpoint
-            # yet" until the live indexer commits its first checkpoint. Requiring
-            # it here means the load never starts against an unindexed tip.
+
+        def executed():
             try:
-                latest = int(rpc(fullnode['rpc']))
-                chain = rpc(fullnode['rpc'], 'sui_getChainIdentifier', [])
+                samples = metrics.parse_text(http_get(
+                    f'http://127.0.0.1:{fullnode["ports"]["metrics"]}/metrics', timeout=5))
             except Exception:
-                latest, chain = None, None
+                return None
+            return metrics.optional_scalar(samples, 'last_executed_checkpoint')
+
+        def synced():
+            latest = executed()
             if time.monotonic() - last_sync[0] >= 30:
                 last_sync[0] = time.monotonic()
                 log(f'fullnode sync: {time.monotonic() - sync_started:.0f}s '
-                    f'latest={latest} chain={bool(chain)} '
-                    f'(allow {SYNC_SECONDS}s)')
-            return latest is not None and latest >= 1 and bool(chain)
+                    f'latest={latest} (allow {SYNC_SECONDS}s)')
+            return latest is not None and latest >= 1
         while not synced():
             if time.monotonic() - sync_started > SYNC_SECONDS:
                 raise TimeoutError(
                     f'fullnode checkpoint sync did not happen within {SYNC_SECONDS}s')
             time.sleep(0.5)
-        log(f'fullnode at checkpoint {rpc(fullnode["rpc"])}')
+        log(f'fullnode at checkpoint {executed()}')
         # The index commits moments after the first checkpoint; give it a bounded
         # settle window instead of racing the load's first read-after-write.
         time.sleep(FULLNODE_SETTLE_SECONDS)
