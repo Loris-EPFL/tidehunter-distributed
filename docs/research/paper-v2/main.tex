@@ -929,11 +929,12 @@ batched read took \val{cmp.read-batch.distributed.1024.p50}~\us, against
 other stores. Valkey over TCP stalled at 8~KiB, with a 99th percentile of
 \val{cmp.read-batch.valkey_tcp.8192.p99}~\us.
 
-\smallskip\noindent\textbf{Answer:} For data sets that fit in memory and values up to
-8~KiB, Valkey over RDMA has lower median latencies than Distributed TideHunter:
-by a few microseconds for most point reads, and by a larger factor for writes and
-batched reads. The disk-based stores measured here have higher ones. Larger data
-sets were not compared.\caveat{The other stores were measured
+\smallskip\noindent\textbf{Answer:} For data sets that fit in memory, Valkey over RDMA
+has lower median latencies than Distributed TideHunter: by a few microseconds for
+most point reads up to 8~KiB, and by a larger factor for writes and batched reads
+at every size measured for both. Only at 64~KiB are TideHunter's point reads
+faster. The disk-based stores measured here have higher medians. Larger data sets
+were not compared.\caveat{The other stores were measured
 on other dates and machines.}\caveat{Most runs took less than one
 second.}\caveat{Most writes of the other stores wait for a synced log;
 TideHunter's do not.}
