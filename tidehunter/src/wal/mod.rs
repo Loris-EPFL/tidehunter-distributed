@@ -116,6 +116,8 @@ pub struct WalIterator {
     wal: Arc<Wal>,
     maps: WalMaps,
     map: Map,
+    /// Bytes covered by EOF when the current map was made, before its extension.
+    map_existing_bytes: usize,
     position: u64,
     skip_crc: bool,
     /// When false, the iterator does not populate `maps` (each fragment
@@ -1074,13 +1076,15 @@ impl Wal {
         self.maps.load().get(id).cloned()
     }
 
-    /// Resize to fit the map.
-    fn extend_to_map_id(layout: &WalLayout, file: &File, map_id: MapId) -> io::Result<()> {
+    /// Resize file to fit the specified map id, returning its length before
+    /// this extension (the caller bounds its zero-fill to that prefix).
+    fn extend_to_map_id(layout: &WalLayout, file: &File, map_id: MapId) -> io::Result<u64> {
         let end = Self::map_end_in_file(layout, map_id);
-        if file.metadata()?.len() < end {
+        let len = file.metadata()?.len();
+        if len < end {
             file.set_len(end)?;
         }
-        Ok(())
+        Ok(len)
     }
 
     /// Whether `file` is long enough to hold all of fragment `map_id`.
@@ -1472,7 +1476,7 @@ impl WalIterator {
         let mut maps = WalMaps::default();
         let (map_id, _) = wal.layout.locate(position);
         let files = wal.files.load();
-        let map = Self::make_map(
+        let (map, map_existing_bytes) = Self::make_map(
             &wal.layout,
             map_id,
             &files,
@@ -1490,6 +1494,7 @@ impl WalIterator {
             wal,
             position,
             map,
+            map_existing_bytes,
             skip_crc: false,
             for_writer,
         })
@@ -1521,7 +1526,7 @@ impl WalIterator {
         let (map_id, offset) = self.wal.layout.locate(self.position);
         if self.map.id != map_id {
             let files = self.wal.files.load();
-            let Some(map) = Self::make_map(
+            let Some((map, map_existing_bytes)) = Self::make_map(
                 &self.wal.layout,
                 map_id,
                 &files,
@@ -1534,6 +1539,7 @@ impl WalIterator {
                 return Err(WalError::EndOfWal);
             };
             self.map = map;
+            self.map_existing_bytes = map_existing_bytes;
         }
         if self.skip_crc {
             Ok(CrcFrame::read_unchecked_from_bytes(
@@ -1578,7 +1584,7 @@ impl WalIterator {
         wal_mmap_bytes: MetricIntGauge,
         for_writer: bool,
         wal: &Wal,
-    ) -> Result<Option<Map>, WalError> {
+    ) -> Result<Option<(Map, usize)>, WalError> {
         // Check if the file still exists before trying to extend it.
         // GC may have removed the file asynchronously (via the mapper thread)
         // between iterator steps.
@@ -1587,23 +1593,24 @@ impl WalIterator {
         };
         if wal.is_retained() {
             return WalMaps::create_retained_map(file, layout, map_id, wal_mmap_bytes)
+                .map(|map| {
+                    map.map(|map| {
+                        let existing_bytes = map.data.len();
+                        (map, existing_bytes)
+                    })
+                })
                 .map_err(WalError::from);
         }
-        Wal::extend_to_map_id(layout, file, map_id)?;
-        if for_writer {
-            Ok(Some(
-                maps.map(file, layout, map_id, wal_mmap_bytes, wal.populate_maps)
-                    .clone(),
-            ))
+        let old_len = Wal::extend_to_map_id(layout, file, map_id)?;
+        let map = if for_writer {
+            maps.map(file, layout, map_id, wal_mmap_bytes, wal.populate_maps)
+                .clone()
         } else {
-            Ok(Some(WalMaps::create_map(
-                file,
-                layout,
-                map_id,
-                wal_mmap_bytes,
-                wal.populate_maps,
-            )))
-        }
+            WalMaps::create_map(file, layout, map_id, wal_mmap_bytes, wal.populate_maps)
+        };
+        let start = layout.offset_in_wal_file(layout.map_range(map_id).start);
+        let existing_bytes = old_len.saturating_sub(start).min(layout.frag_size) as usize;
+        Ok(Some((map, existing_bytes)))
     }
 
     /// Restores the read window over historical fragments before this
@@ -1789,26 +1796,26 @@ impl WalIterator {
     /// doesn't exist; the writer that takes over from this iterator
     /// will create the file lazily via the mapper thread when its first
     /// write lands there.
-    /// Zeroes the fragment suffix from `position` to the fragment end.
+    /// Clears the fragment suffix a writer's start position invalidates.
     ///
-    /// A writer never resumes above the replay position it was created at, so
-    /// everything after it in the fragment is either a torn frame or space the
-    /// writer has not reached; clearing the whole suffix leaves zeros either
-    /// way and cannot resurrect a stale frame from an earlier generation.
-    fn clear_fragment_from_position(&self, position: u64) {
+    /// Only the suffix that existed at map time can contain stale frames.
+    /// `open_file` may already have rounded EOF up; clearing those extra zero
+    /// bytes is harmless. Never dirty the map's new sparse extension: after a
+    /// crash before the first write, either the old length survives or the
+    /// extension reads as zero, so replay still stops at the first zero header.
+    fn clear_fragment_from_position(&self, position: u64) -> usize {
         let (map_id, offset) = self.wal.layout.locate(position);
         if map_id != self.map.id {
-            return;
+            return 0;
         }
 
-        let map_range = self.wal.layout.map_range(map_id);
-        let fragment_size = (map_range.end - map_range.start) as usize;
-        let bytes_to_zero = fragment_size - offset as usize;
+        let bytes_to_zero = self.map_existing_bytes.saturating_sub(offset as usize);
 
         if bytes_to_zero > 0 {
             let buf = write_buf_at(&self.map.data, offset as usize, bytes_to_zero);
             buf.fill(0);
         }
+        bytes_to_zero
     }
 
     pub fn wal(&self) -> &Wal {
@@ -1992,27 +1999,19 @@ mod tests {
     }
 
     #[test]
-    fn writer_initialization_clears_the_whole_fragment_suffix() {
+    fn writer_initialization_clears_only_bytes_before_extension() {
         for old_len in [0, 512, 2048] {
             let dir = tempdir::TempDir::new("wal-zero-extension").unwrap();
             let layout = index_layout(4, 16 * 4096);
             let wal = Wal::open(dir.path(), layout, Metrics::new()).unwrap();
             wal.files.load().current_file().set_len(old_len).unwrap();
             let iterator = wal.wal_iterator_for_writer(0).unwrap();
-            iterator.clear_fragment_from_position(0);
-            assert!(
-                iterator.map.data.iter().all(|byte| *byte == 0),
-                "the writer's fragment starts zeroed, extension included"
+            assert_eq!(
+                iterator.clear_fragment_from_position(0),
+                usize::try_from(old_len.min(wal.layout.frag_size)).unwrap(),
+                "newly extended bytes must not receive zero-fill writes",
             );
-            // A later start position clears only its own suffix up to the
-            // fragment end.
-            let position = wal.layout.frag_size / 2;
-            iterator.clear_fragment_from_position(position);
-            assert!(
-                iterator.map.data[position as usize..]
-                    .iter()
-                    .all(|byte| *byte == 0)
-            );
+            assert!(iterator.map.data.iter().all(|byte| *byte == 0));
         }
     }
 
@@ -2084,8 +2083,7 @@ mod tests {
                 wal.wal_iterator_for_writer(position).unwrap()
             };
             assert_eq!(iterator.map.id, MapId(1));
-            iterator.clear_fragment_from_position(position);
-            assert!(iterator.map.data.iter().all(|byte| *byte == 0));
+            assert_eq!(iterator.clear_fragment_from_position(position), 1024);
             let writer = iterator.into_writer(None);
             writer
                 .write(&PreparedWalWrite::new(&vec![3; 8]))
@@ -2134,9 +2132,8 @@ mod tests {
             iterator.next().is_err(),
             "the extended WAL contains no frame"
         );
-        // Recovery clears the fragment suffix from the writer's start.
-        iterator.clear_fragment_from_position(0);
-        assert!(iterator.map.data.iter().all(|byte| *byte == 0));
+        // These bytes existed before reopen; retain the old recovery clear.
+        assert_eq!(iterator.clear_fragment_from_position(0), 1024);
         let writer = iterator.into_writer(None);
         let position = writer
             .write(&PreparedWalWrite::new(&vec![5; 100]))
