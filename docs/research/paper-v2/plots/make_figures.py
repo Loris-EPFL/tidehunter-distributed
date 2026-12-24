@@ -260,8 +260,8 @@ def plot_owner_scaling(data: dict):
                 for at, values in zip(x, runs):
                     ax.plot([at] * len(values), values, linestyle="none", marker="_",
                             markersize=8, color="0.15", zorder=3)
-                # Ringed where the callers were often outside calls: the client,
-                # not the owners, may set the rate there.
+                # Ringed where the callers were often outside calls: the owners
+                # alone may not set the rate there.
                 for at, median, f in zip(x, medians, fleets):
                     if np.median([r["in_call"] for r in f["workloads"][name]["runs"]]) < 0.85:
                         ax.plot([at], [median], **CLIENT_LIMITED)
@@ -283,7 +283,7 @@ def plot_owner_scaling(data: dict):
                for label, _, linestyle, face in series]
     handles.append(Line2D([0], [0], color="0.55", linestyle=":", label="linear from one owner"))
     if ringed:
-        handles.append(Line2D([0], [0], label="client-limited rate", **CLIENT_LIMITED))
+        handles.append(Line2D([0], [0], label="callers in calls below 85%", **CLIENT_LIMITED))
     figure_legend(fig, handles, 2)
     save(fig, "eval-scaling.pdf")
 

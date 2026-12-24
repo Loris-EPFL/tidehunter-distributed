@@ -926,7 +926,9 @@ spent \val{scale.incall.writebatch.1}\% with one owner,
 Figure~\ref{fig:scaling}), while the benchmark used at most \val{scale.cpu.max}\%
 of the coordinator's processors (measured). With 16~KiB values they spent at least
 \val{scale16.incall.other.min}\%, except in batched reads with three owners,
-\val{scale16.incall.readbatch.3}\% (also ringed). We have not isolated the causes.
+\val{scale16.incall.readbatch.3}\% (also ringed). We have not isolated the causes;
+the batched writes with five owners also send close to the egress limit, so the
+client or the link may set that rate.
 
 \smallskip\noindent\textbf{Answer:} With 4~KiB values, from one to five owners
 single reads grew \val{scale.read-c64.5.times} times, batched reads
