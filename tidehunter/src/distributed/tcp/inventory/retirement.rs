@@ -32,6 +32,7 @@ impl NodeInventory {
                 "older sealed stream files carry no file seal",
             ));
         }
+        inventory.fenced_archive_files = None;
         let log = inventory.retirement_log(authority_epoch, epoch)?;
         let Some(reservation) = inventory
             .released(|| log.reserve_sealed_retirement(proofs))
@@ -60,7 +61,7 @@ impl NodeInventory {
             let target = live_target(inventory, slot)?;
             if let Some(target) = target {
                 if let Err(error) = Self::revoke_live_files(inventory, target, epoch, &files) {
-                    inventory.healthy = false;
+                    inventory.set_healthy(false);
                     return Err(error);
                 }
                 Some(target)
@@ -101,7 +102,7 @@ impl NodeInventory {
         let (outcome, done, tombstones, cleared) = match result {
             Ok(result) => result,
             Err(error) => {
-                inventory.healthy = false;
+                inventory.set_healthy(false);
                 return Err(error);
             }
         };
@@ -117,7 +118,7 @@ impl NodeInventory {
     }
 
     /// Serving stream: retire durably sealed files proved dead by `witness`.
-    /// No foreground grant, adoption or position proof waits for this call:
+    /// No foreground grant or adoption waits for this call:
     /// it holds the lifecycle gate only for the scoped revoke, never across
     /// the root, unlink or directory syncs.
     pub(in crate::distributed::tcp) fn retire_active_files(
@@ -146,13 +147,54 @@ impl NodeInventory {
         // seals are reported before their first retirement step (the
         // preparer reports seals only after a whole kick).
         let seals = log.file_retirement_state().0;
+        let files: Vec<u64> = proofs.iter().map(|proof| proof.file_start).collect();
+        // Test hook: the proofs are validated and no counter is closed yet.
+        #[cfg(test)]
+        let before_reserve = inventory.lock().before_serving_reserve.take();
+        #[cfg(test)]
+        // A test that dropped its receiver means "do not park".
+        if let Some((entered, resumed)) = before_reserve
+            && entered.send(()).is_ok()
+        {
+            let _ = resumed.recv();
+        }
+        // Close the victims' read-pin counters before the pin check and the
+        // revoke. A resolve that already incremented a counter (but has not
+        // published its token yet) therefore makes this pass Busy; a resolve
+        // that starts after the close fails with NotFound in `live_lease`.
+        // The log's retirement mutex is declared first and held through commit
+        // or rollback, so a closed counter another pass observes always belongs
+        // to a committed pass. Lock order: serving_retirement -> read_admission
+        // (leaf), then serving_retirement -> lifecycle -> inventory; the
+        // live-control gate sits above lifecycle -> inventory on the control
+        // paths that take it.
+        let _retirement = log.lock_serving_retirement();
+        let Some(mut reservation) = log
+            .reserve_serving_retirement(&files)
+            .map_err(TcpError::component)?
+        else {
+            inventory.lock().file_maintenance.busy_retirements += 1;
+            return Ok(RetirementOutcome::Busy);
+        };
+        // Test hook: the victims' counters are closed and no binding is
+        // revoked yet, so a test reads a closed victim while it is still
+        // fully mapped.
+        #[cfg(test)]
+        let after_reserve = inventory.lock().after_serving_reserve.take();
+        #[cfg(test)]
+        if let Some((entered, resumed)) = after_reserve
+            && entered.send(()).is_ok()
+        {
+            let _ = resumed.recv();
+        }
+        #[cfg(test)]
+        let parked: Option<RevokeParkOwner>;
         {
             let mut slot = lifecycle.lock();
             let mut guard = inventory.lock();
             if !Arc::ptr_eq(&guard.active(authority_epoch)?, &log) {
                 return Err(TcpError::new("retirement authority changed"));
             }
-            let files: Vec<u64> = proofs.iter().map(|proof| proof.file_start).collect();
             if guard.victims_pinned(authority_epoch, &files)
                 || !guard.successor_published(&log, authority_epoch)?
             {
@@ -173,15 +215,21 @@ impl NodeInventory {
                 guard.file_maintenance.busy_retirements += 1;
                 return Ok(RetirementOutcome::Busy);
             }
+            // The victims are clean and the successor exists: keep the
+            // counters closed through the revoke and the durable root.
             if let Some(events) = guard.r1_events.as_mut() {
                 events.seals(authority_epoch, &seals);
             }
-            if let Some(target) = live_target(&guard, &mut slot)? {
+            let target = live_target(&guard, &mut slot)?;
+            // A target error above drops the reservation and rolls the
+            // counters back; only a resolved target commits.
+            reservation.commit();
+            if let Some(target) = target {
                 let revoked =
                     match Self::revoke_live_files(&mut guard, target, authority_epoch, &files) {
                         Ok(revoked) => revoked,
                         Err(error) => {
-                            guard.healthy = false;
+                            guard.set_healthy(false);
                             return Err(error);
                         }
                     };
@@ -207,6 +255,20 @@ impl NodeInventory {
                         &serde_json::json!({"tombstone_durable": true}),
                     );
                 }
+            }
+            #[cfg(test)]
+            {
+                parked = guard.after_revoke.take();
+            }
+        }
+        #[cfg(test)]
+        if let Some((entered, resumed)) = parked {
+            // Test hook. This runs on an owner control thread, which must not
+            // panic: a hook left installed by an early return or a failed
+            // assertion has a dropped test end, and that means "do not park".
+            if entered.send(()).is_ok() {
+                // Err only when the test dropped its resume sender: proceed.
+                let _ = resumed.recv();
             }
         }
         let authorized = log
@@ -332,25 +394,58 @@ impl NodeInventory {
     fn record_victim_pins(&self, log: &PartitionLog, epoch: u64, files: &[u64]) {
         use crate::distributed::storage::BusyCause;
         let bytes = self.config.partition.wal_file_bytes;
-        for (_, leases) in self.live_pins.values() {
-            for lease in leases {
-                let file = lease.segment.file_index * bytes;
-                if lease.segment.epoch == epoch && files.contains(&file) {
+        for pin in self.live_pins.values() {
+            for file_pin in &pin.files {
+                let file = file_pin.segment.file_index * bytes;
+                if file_pin.segment.epoch == epoch && files.contains(&file) {
                     log.record_busy(file, BusyCause::RecordPin);
                 }
             }
         }
     }
 
+    /// Test hook: park the next serving retirement between its revoke and its
+    /// retirement root. Nothing marks a victim in that window except the
+    /// scheduler's exclusion of exports, so a test can observe it.
+    #[cfg(test)]
+    pub(in crate::distributed::tcp) fn pause_after_revoke(&mut self) -> RevokeParkTest {
+        let (entered, waiting) = std::sync::mpsc::sync_channel(1);
+        let (release, resumed) = std::sync::mpsc::sync_channel(1);
+        self.after_revoke = Some((entered, resumed));
+        (waiting, release)
+    }
+
+    /// Test hook: park the next serving retirement after its proofs are
+    /// validated and before it closes the victims' counters. A test can then
+    /// resolve a victim and observe the close against an unpublished pin.
+    #[cfg(test)]
+    pub(in crate::distributed::tcp) fn pause_before_serving_reserve(&mut self) -> RevokeParkTest {
+        let (entered, waiting) = std::sync::mpsc::sync_channel(1);
+        let (release, resumed) = std::sync::mpsc::sync_channel(1);
+        self.before_serving_reserve = Some((entered, resumed));
+        (waiting, release)
+    }
+
+    /// Test hook: park the next serving retirement after it closes the
+    /// victims' counters and before it revokes their bindings. A test can then
+    /// read a closed victim while its file is still fully mapped.
+    #[cfg(test)]
+    pub(in crate::distributed::tcp) fn pause_after_serving_reserve(&mut self) -> RevokeParkTest {
+        let (entered, waiting) = std::sync::mpsc::sync_channel(1);
+        let (release, resumed) = std::sync::mpsc::sync_channel(1);
+        self.after_serving_reserve = Some((entered, resumed));
+        (waiting, release)
+    }
+
     /// Any record lease on a victim defers the request. Pins on other files
     /// of the stream never block it.
-    fn victims_pinned(&self, epoch: u64, files: &[u64]) -> bool {
+    pub(in crate::distributed::tcp) fn victims_pinned(&self, epoch: u64, files: &[u64]) -> bool {
         let bytes = self.config.partition.wal_file_bytes;
         let victim = |source: u64, file: u64| source == epoch && files.contains(&(file * bytes));
-        self.live_pins.values().any(|(_, leases)| {
-            leases
+        self.live_pins.values().any(|pin| {
+            pin.files
                 .iter()
-                .any(|lease| victim(lease.segment.epoch, lease.segment.file_index))
+                .any(|file| victim(file.segment.epoch, file.segment.file_index))
         })
     }
 

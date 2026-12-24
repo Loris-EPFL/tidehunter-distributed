@@ -18,6 +18,7 @@ pub(super) fn complete(
     profile: ConnectionProfile,
     measured: bool,
     began: Option<Instant>,
+    diag: super::ControlDiag,
 ) {
     // Retire the admission before publishing the reply. The reply is the last
     // effect of an admitted command, so a thread that holds it (or is ordered
@@ -33,6 +34,14 @@ pub(super) fn complete(
     // flusher beyond `MAX_COMMANDS`, so admission stays bounded. Parked
     // durable-progress polls add at most the progress hub's waiter bound.
     release(shared, charge);
+    // The request's control diagnostic is reported once here, after the
+    // admission is retired and before the reply: the line names the queue
+    // wait, the handling time and the head-of-line blocker of a request that
+    // was slow or was a write-resume probe.
+    diag.report(
+        shared,
+        began.map_or(Duration::ZERO, |began| began.elapsed()),
+    );
     super::deliver(id, completed, response, profile, measured, began);
 }
 

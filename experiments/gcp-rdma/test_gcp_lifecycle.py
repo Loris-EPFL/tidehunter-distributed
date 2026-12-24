@@ -593,5 +593,64 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(Path(tmp, 'results/raw.json').read_bytes(), b'{}')
 
 
+class Machine48CampaignTest(unittest.TestCase):
+    """One 1-host -48 window is admitted and quoted at its own rate."""
+
+    def setUp(self):
+        self.state = {'run_id': 'bench-0123456789abcdef', 'source_sha256': 'a' * 64,
+                      'deadline': '2099-01-01T00:00:00Z', 'instances': [],
+                      'policy': {'name': 'bench-0123456789abcdef-placement',
+                                 'region': 'us-central1'}}
+        self.config = {'machine_type': 'z4m-highmem-48', 'hosts': 1,
+                       'image': 'projects/p/global/images/i',
+                       'service_account': 'bench-guest@mysten-research.iam.gserviceaccount.com'}
+        self.candidate = {'zone': 'us-central1-a', 'ordinary_subnet': 'o',
+                          'rdma_subnet': 'r', 'network_profile': 'default'}
+
+    def test_fleet_hosts_is_bounded(self):
+        import gcp_campaign
+        self.assertEqual(gcp_campaign.fleet_hosts({}), 6)
+        self.assertEqual(gcp_campaign.fleet_hosts({'hosts': 1}), 1)
+        for bad in (0, 7, True, '1', 1.0, None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                gcp_campaign.fleet_hosts({'hosts': bad})
+
+    def test_launch_refuses_a_fleet_size_that_differs_from_the_spec(self):
+        import gcp_campaign
+        api = mock.Mock()
+        api.objects.side_effect = AssertionError('no store before size admission')
+        spec = {'owner_hosts': 5}
+        with self.assertRaisesRegex(ValueError, 'host count differs'):
+            gcp_campaign.launch(api, {**self.config, 'hosts': 2}, {}, self.state,
+                                Path('/tmp/state.json'), {}, spec, '/tmp/out')
+        with self.assertRaises(AssertionError):
+            # Six hosts pass the size check and reach the store.
+            gcp_campaign.launch(api, {**self.config, 'hosts': 6, 'bucket': 'b'}, {}, self.state,
+                                Path('/tmp/state.json'), {}, spec, '/tmp/out')
+
+    def test_48_window_admits_and_quotes_three_x(self):
+        import datetime as dt
+        import gcp_campaign
+        now = dt.datetime.now(dt.timezone.utc)
+        deadline = (now + dt.timedelta(hours=1)).isoformat()
+        config = {**self.config, 'version': 1, 'project_id': 'mysten-research',
+                  'project_number': '1', 'bucket': 'bucket', 'max_distance': 3,
+                  'candidates': [self.candidate]}
+        budget = {'weekly_limit_cents': 10000, 'run_upper_bound_cents': 3945,
+                  'max_duration_seconds': 14400, 'quote_description': 'bounded quote'}
+        gcp_campaign.validate(config, budget, self.state['run_id'],
+                              self.state['source_sha256'], deadline)
+        with self.assertRaisesRegex(ValueError, 'fleet compute base'):
+            gcp_campaign.validate(config, {**budget, 'run_upper_bound_cents': 3944},
+                                  self.state['run_id'], self.state['source_sha256'], deadline)
+        body = instance_body(config, self.candidate,
+                             {**self.state, 'deadline': deadline, 'host_count': 1},
+                             0, 'startup', 'a' * 32)
+        self.assertTrue(body['machineType'].endswith('/z4m-highmem-48'))
+        with self.assertRaises(ValueError):
+            instance_body(config, self.candidate,
+                          {**self.state, 'deadline': deadline, 'host_count': 1},
+                          1, 'startup', 'a' * 32)
+
 if __name__ == '__main__':
     unittest.main()

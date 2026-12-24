@@ -6,19 +6,15 @@
 //! Native Tidehunter derives its index frontier from local `WalGuard`s: every
 //! position below `WalTracker::last_processed` is in the index. A remote
 //! append never touches the coordinator's value WAL, so the hybrid tracks the
-//! same fact with three independent cut fronts (plan invariant I2):
+//! same fact with independent cut fronts (plan invariant I2):
 //!
-//! * [`CutFront`] — the Version B durable cut: every batch below it is owner
-//!   synced (or aborted).
 //! * [`AppliedFront`] — the contiguous index-applied cut, advanced only after
 //!   every member of the batch below it has been inserted into `LargeTable`.
 //! * [`PublishedFront`] — the publication watermark (`current`).
 //!
-//! The flush target is `min(durable, applied, lowest held latch)`. The durable
-//! cut alone is not sufficient: Version B's prefix advances on owner fsyncs,
-//! possibly before the index has inserted every batch at or below it, so
-//! flushing at the durable cut would persist a replay point above versions the
-//! index never applied.
+//! The flush target is `min(applied, lowest held latch)`, as native flushes
+//! whatever the index applied. Owner durability gates only the control-region
+//! store (see `snapshot::rebuild_control_region`).
 //!
 //! The fronts are lock-free for readers: each is a seqlock over the 16 B cut
 //! pair (two `AtomicU64`s plus a sequence marker and a writer flag). `Loader::last_processed` runs at
@@ -32,8 +28,8 @@
 use super::position::VersionPosition;
 use super::region::StreamFront;
 use crate::context::{KsContext, ReadType, WalEntryKind};
-use crate::db::WalEntry;
-use crate::distributed::durability::DurabilityTier;
+use crate::crc::CrcFrame;
+use crate::db::{TaggedIndexEntry, WalEntry};
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
 use crate::index::index_format::IndexFormat;
@@ -43,14 +39,91 @@ use crate::key_shape::KeyShape;
 use crate::key_shape::{KeySpace, KeySpaceDesc};
 use crate::large_table::Loader;
 use crate::lookup::RandomRead;
-use crate::wal::position::{IndexCut, WalPosition};
+use crate::wal::position::{IndexCut, IndexPosition, WalPosition};
 use crate::wal::tracker::SharedLastProcessed;
 use crate::wal::{PreparedWalWrite, Wal, WalError, WalRandomRead, WalWriter};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
+use std::io;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+/// Fixed prefix tag on every hybrid index blob: magic, blob format version,
+/// position row length and reserved bytes. The tag sits after the WAL entry
+/// prefix and before the index-format body. [`Loader::load`] refuses a missing
+/// or wrong tag. A lookup does not read it: the control region version refuses
+/// every database that can name a blob of an older format.
+pub(crate) const BLOB_TAG_LEN: usize = 12;
+const BLOB_TAG_MAGIC: [u8; 4] = *b"THIX";
+const BLOB_FORMAT_VERSION: u32 = 6;
+
+fn blob_tag(position_len: usize) -> [u8; BLOB_TAG_LEN] {
+    let mut tag = [0u8; BLOB_TAG_LEN];
+    tag[0..4].copy_from_slice(&BLOB_TAG_MAGIC);
+    tag[4..8].copy_from_slice(&BLOB_FORMAT_VERSION.to_le_bytes());
+    let encoded_len = u16::try_from(position_len).unwrap_or(u16::MAX);
+    tag[8..10].copy_from_slice(&encoded_len.to_le_bytes());
+    tag
+}
+
+pub(crate) fn validate_blob_tag(tag: &[u8], position_len: usize) -> Result<(), LocalDbError> {
+    if tag.len() != BLOB_TAG_LEN {
+        return Err(LocalDbError::with_kind(
+            io::ErrorKind::InvalidData,
+            format!(
+                "index blob tag is {} bytes; expected {BLOB_TAG_LEN}",
+                tag.len()
+            ),
+        ));
+    }
+    if tag[0..4] != BLOB_TAG_MAGIC {
+        return Err(LocalDbError::with_kind(
+            io::ErrorKind::InvalidData,
+            "index blob has no format tag (missing magic); refusing an untagged blob",
+        ));
+    }
+    let format = u32::from_le_bytes([tag[4], tag[5], tag[6], tag[7]]);
+    if format != BLOB_FORMAT_VERSION {
+        return Err(LocalDbError::with_kind(
+            io::ErrorKind::InvalidData,
+            format!("index blob format tag is {format}; this build requires {BLOB_FORMAT_VERSION}"),
+        ));
+    }
+    let encoded_len = usize::from(u16::from_le_bytes([tag[8], tag[9]]));
+    if encoded_len != position_len {
+        return Err(LocalDbError::with_kind(
+            io::ErrorKind::InvalidData,
+            format!(
+                "index blob position length is {encoded_len}; this build requires {position_len}"
+            ),
+        ));
+    }
+    if tag[10] != 0 || tag[11] != 0 {
+        return Err(LocalDbError::with_kind(
+            io::ErrorKind::InvalidData,
+            "index blob tag reserved bytes are nonzero",
+        ));
+    }
+    Ok(())
+}
+
+fn strip_blob_tag(blob: minibytes::Bytes) -> Result<minibytes::Bytes, LocalDbError> {
+    if blob.len() < BLOB_TAG_LEN {
+        return Err(LocalDbError::with_kind(
+            io::ErrorKind::InvalidData,
+            format!(
+                "index blob is {} bytes, shorter than the {BLOB_TAG_LEN}-byte format tag",
+                blob.len()
+            ),
+        ));
+    }
+    validate_blob_tag(
+        &blob[..BLOB_TAG_LEN],
+        <VersionPosition as IndexPosition>::LENGTH,
+    )?;
+    Ok(blob.slice(BLOB_TAG_LEN..))
+}
 
 /// A cut cell with lock-free reads.
 ///
@@ -196,7 +269,7 @@ macro_rules! cut_front {
 }
 
 cut_front! {
-    /// Version B durable cut: every batch below it is owner synced or aborted.
+    /// A monotone cut, such as the `DropCells` floor.
     CutFront
 }
 cut_front! {
@@ -233,7 +306,11 @@ const NO_LATCH: BatchVersion = BatchVersion {
 #[derive(Debug, Default)]
 struct LatchState {
     next_id: u64,
-    held: BTreeMap<u64, BatchVersion>,
+    /// Held cut and the published value-byte position when it was pinned.
+    /// The byte position is what a flush cut clamped to this latch stamps;
+    /// using the live counter instead would make a cell flushed under a long
+    /// held latch look freshly flushed for a whole extra unload window.
+    held: BTreeMap<u64, (BatchVersion, u64)>,
 }
 
 impl CutLatches {
@@ -244,12 +321,13 @@ impl CutLatches {
         })
     }
 
-    /// Pins `cut` until the returned latch is dropped.
-    pub(crate) fn pin(self: &Arc<Self>, cut: BatchVersion) -> CutLatch {
+    /// Pins `cut` and the value-byte position `bytes` at the pin, until the
+    /// returned latch is dropped.
+    pub(crate) fn pin(self: &Arc<Self>, cut: BatchVersion, bytes: u64) -> CutLatch {
         let mut state = self.state.lock();
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1);
-        state.held.insert(id, cut);
+        state.held.insert(id, (cut, bytes));
         self.publish_min(&state);
         CutLatch {
             id,
@@ -266,6 +344,21 @@ impl CutLatches {
         (min != NO_LATCH).then_some(min)
     }
 
+    /// The lowest held cut and the value-byte position captured when it was
+    /// pinned. Cold: only a flush that stamps its cut's cadence reads it.
+    pub(crate) fn min_held_with_bytes(&self) -> Option<(BatchVersion, u64)> {
+        // No latch: the usual case of a per-cell flush walk, without the mutex.
+        // `min_held` fences as `publish_min` requires, so it misses a latch only
+        // when the pin's sample is at or above the caller's frontier loads.
+        self.min_held()?;
+        let state = self.state.lock();
+        state
+            .held
+            .values()
+            .min_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)))
+            .copied()
+    }
+
     fn release(&self, id: u64) {
         let mut state = self.state.lock();
         state.held.remove(&id);
@@ -278,7 +371,12 @@ impl CutLatches {
         // so a reader's single consistent read can never pair a stale count with
         // a new minimum (two separate loads could, in either store order). A
         // latch at NONE stays representable: NONE != NO_LATCH.
-        let min = state.held.values().copied().min().unwrap_or(NO_LATCH);
+        let min = state
+            .held
+            .values()
+            .map(|(cut, _)| *cut)
+            .min()
+            .unwrap_or(NO_LATCH);
         self.min.store(min);
         // SeqCst fence, the writer half of a store-then-load pair (Dekker): a
         // pin stores its latch here and then samples the publication watermark,
@@ -338,33 +436,31 @@ impl ValueBytes {
 /// the flusher and the snapshot pass.
 #[derive(Clone, Debug)]
 pub(crate) struct CutSources {
-    durable: Arc<CutFront>,
     applied: Arc<AppliedFront>,
     published: Arc<PublishedFront>,
     latches: Arc<CutLatches>,
     bytes: Arc<ValueBytes>,
-    tier: DurabilityTier,
+    epoch: u64,
 }
 
 impl CutSources {
     /// A fresh serving epoch. All cuts start at `(epoch, 0)`, below every real
     /// batch of the epoch.
-    pub(crate) fn new(epoch: u64, tier: DurabilityTier) -> Self {
+    pub(crate) fn new(epoch: u64) -> Self {
         debug_assert!(epoch != 0, "epoch 0 is the reserved NONE cut");
         let start = BatchVersion { epoch, sequence: 0 };
         Self {
-            durable: Arc::new(CutFront::new(start)),
             applied: Arc::new(AppliedFront::new(start)),
             published: Arc::new(PublishedFront::new(start)),
             latches: CutLatches::new(),
             bytes: Arc::new(ValueBytes::new(0)),
-            tier,
+            epoch,
         }
     }
 
-    /// Version B durable cut (cold paths: the durable-cut actor and open).
-    pub(crate) fn set_durable(&self, cut: BatchVersion) {
-        self.durable.advance(cut);
+    /// The serving fencing generation this open runs under.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Contiguous index-applied cut (cold path: publication completion).
@@ -382,13 +478,17 @@ impl CutSources {
         self.bytes.add(bytes);
     }
 
-    /// Pins a cut for a read view (plan invariant I6).
+    /// Pins a cut for a read view (plan invariant I6), recording the published
+    /// value-byte position at the pin for cadence stamping.
+    ///
+    /// Approximation (I2b): a version cut has no intrinsic byte position, so
+    /// the recorded counter is the live published bytes at pin time. It can
+    /// include bytes published above the pinned cut while durable/applied
+    /// lags; that over-stamp is bounded by the publication/durable lag at pin
+    /// time (at Sui's settings about a fragment window plus the in-flight
+    /// pending window) and is accounted for in the resident-memory bound.
     pub(crate) fn pin_cut(&self, cut: BatchVersion) -> CutLatch {
-        self.latches.pin(cut)
-    }
-
-    pub(crate) fn durable(&self) -> BatchVersion {
-        self.durable.get()
+        self.latches.pin(cut, self.bytes.get())
     }
 
     pub(crate) fn applied(&self) -> BatchVersion {
@@ -403,44 +503,62 @@ impl CutSources {
         self.latches.min_held()
     }
 
+    /// The lowest held cut and its pin-time value-byte position.
+    pub(crate) fn lowest_held_with_bytes(&self) -> Option<(BatchVersion, u64)> {
+        self.latches.min_held_with_bytes()
+    }
+
+    /// Cold combined read of the flush frontier and the value-byte position to
+    /// stamp with it: `min(applied, lowest held latch)` and, when that
+    /// cut is the held latch, the byte counter captured when the latch was
+    /// pinned. One consistent latch snapshot; hot `last_processed()` stays
+    /// lock-free.
+    ///
+    /// Approximation (I2b): a version cut has no intrinsic byte position. A
+    /// latch's pin byte count is the published counter at pin time, so it can
+    /// include published bytes above the cut while the applied cut lags; when
+    /// no latch clamps the composed cut the live counter is used. The
+    /// over-stamp is bounded by the publication lag at pin time and must be
+    /// included in the resident-memory bound.
+    pub(crate) fn last_processed_with_bytes(&self) -> (BatchVersion, u64) {
+        let applied = self.applied();
+        // Its `min_held` fence keeps the latch read after the load above.
+        let held = self.latches.min_held_with_bytes();
+        let cut = compose_last_processed(applied, held.map(|(cut, _)| cut));
+        let bytes = match held {
+            Some((held_cut, held_bytes)) if held_cut == cut => held_bytes,
+            _ => self.bytes.get(),
+        };
+        (cut, bytes)
+    }
+
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes.get()
     }
-
-    pub(crate) fn tier(&self) -> DurabilityTier {
-        self.tier
-    }
 }
 
-/// `min(durable, applied, lowest held latch)` (plan invariant I2/I6).
+/// `min(applied, lowest held latch)` (plan invariant I2/I6).
 pub(crate) fn compose_last_processed(
-    durable: BatchVersion,
     applied: BatchVersion,
     held: Option<BatchVersion>,
 ) -> BatchVersion {
-    let mut cut = durable.min(applied);
-    if let Some(held) = held {
-        cut = cut.min(held);
-    }
-    cut
+    held.map_or(applied, |held| applied.min(held))
 }
 
 /// The monotone stored target (Amendment 9).
 ///
-/// The stored target is `max(previous, min(durable, applied, lowest held
+/// The stored target is `max(previous, min(applied, lowest held
 /// latch))`, where `previous` is the cut the stored control region names
 /// (`HybridTable::stored_cut`), not the head of the live index: a held
-/// checkpoint taken below the region cut, or a replayed durable cut that is
-/// still behind, must never lower what the last snapshot already persisted. An
-/// unchanged target makes the store a no-op (the previous region and
-/// `replay_from` are kept).
+/// checkpoint taken below the region cut must never lower what the last
+/// snapshot already persisted. An unchanged target makes the store a no-op
+/// (the previous region and `replay_from` are kept).
 pub(crate) fn next_stored_target(
     previous: BatchVersion,
-    durable: BatchVersion,
     applied: BatchVersion,
     held: Option<BatchVersion>,
 ) -> BatchVersion {
-    previous.max(compose_last_processed(durable, applied, held))
+    previous.max(compose_last_processed(applied, held))
 }
 
 /// `WalError` implements `Debug` only; render it with the failing operation.
@@ -525,27 +643,6 @@ impl HybridLoader {
         }
     }
 
-    /// Release check: every batch below `cut` is owner synced.
-    ///
-    /// Version B establishes the durable cut before publication acknowledges
-    /// the tier, and the snapshot performs no owner RPC. A cut above the
-    /// durable front therefore means the caller asked to persist a version the
-    /// owners have not synced; report it as an invalid request (the leased
-    /// engine's receipt path records the outcome; this check never retries).
-    pub(crate) fn ensure_durable_target(&self, cut: BatchVersion) -> Result<(), LocalDbError> {
-        let durable = self.cuts.durable();
-        if cut <= durable {
-            return Ok(());
-        }
-        Err(LocalDbError::with_kind(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "flush target {cut:?} is above the durable cut {durable:?}: \
-                 the owners have not synced every batch below the target"
-            ),
-        ))
-    }
-
     pub(crate) fn index_wal(&self) -> &Arc<Wal> {
         &self.index_wal
     }
@@ -553,16 +650,53 @@ impl HybridLoader {
     pub(crate) fn index_writer(&self) -> &Arc<WalWriter> {
         &self.index_writer
     }
+
+    /// The reader over the index blob body at `position`, after the WAL entry
+    /// prefix and the format tag. It reads no byte.
+    fn body_reader(
+        &self,
+        position: WalPosition,
+        whole_frame: bool,
+    ) -> Result<WalRandomRead, LocalDbError> {
+        let offset = WalEntry::INDEX_PREFIX_SIZE + BLOB_TAG_LEN;
+        if position.frame_len() < CrcFrame::CRC_HEADER_LENGTH + offset {
+            return Err(LocalDbError::with_kind(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "index blob at index WAL offset {} is a {}-byte frame, shorter than the \
+                     {BLOB_TAG_LEN}-byte format tag",
+                    position.offset(),
+                    position.frame_len()
+                ),
+            ));
+        }
+        if whole_frame {
+            self.index_wal.whole_frame_reader_at(position, offset)
+        } else {
+            self.index_wal.random_reader_at(position, offset)
+        }
+        .map_err(|error| index_wal_error("random reader", error))
+    }
 }
 
 impl Loader for HybridLoader {
     type Position = VersionPosition;
     type Error = LocalDbError;
 
-    /// The value-byte counter at a cut (I2b): the hybrid cadence compares byte
+    /// The value-byte position at a cut (I2b): the hybrid cadence compares byte
     /// distances, not version distances, so the native `cut.byte_position()`
-    /// (always 0 for a version) must never be used here.
-    fn flushed_at_bytes(&self, _cut: BatchVersion) -> u64 {
+    /// (always 0 for a version) must never be used here. A cut clamped by a
+    /// held latch is stamped with the counter captured at the latch pin, not
+    /// the live counter: a snapshot pass can run for minutes while its pinned
+    /// head stays fixed, and stamping the live counter would mark every cell it
+    /// flushed as fresh for another `snapshot_unload_threshold` even though its
+    /// flush cut never advanced.
+    fn flushed_at_bytes(&self, cut: BatchVersion) -> u64 {
+        if let Some((held, bytes)) = self.cuts.lowest_held_with_bytes()
+            && held == cut
+        {
+            return bytes;
+        }
         self.cuts.bytes()
     }
 
@@ -615,7 +749,8 @@ impl Loader for HybridLoader {
                 let context = self.contexts.ks_context(id);
                 context.inc_read(WalEntryKind::Index, read_type);
                 context.inc_read_bytes(WalEntryKind::Index, read_type, frame_len);
-                Ok(ks.index_format().deserialize_index(ks, blob))
+                let body = strip_blob_tag(blob)?;
+                Ok(ks.index_format().deserialize_index(ks, body))
             }
             _ => Err(LocalDbError::new(format!(
                 "index WAL offset {} does not hold an index entry of keyspace {}",
@@ -627,10 +762,7 @@ impl Loader for HybridLoader {
 
     fn index_reader(&self, position: WalPosition) -> Result<WalRandomRead, LocalDbError> {
         let Some(cache) = &self.index_blob_cache else {
-            return self
-                .index_wal
-                .random_reader_at(position, WalEntry::INDEX_PREFIX_SIZE)
-                .map_err(|error| index_wal_error("random reader", error));
+            return self.body_reader(position, false);
         };
         // Called under the row lock by every disk-walking read path, so the
         // probe is non-blocking: a resident blob is served as `Cached`, and a
@@ -640,11 +772,7 @@ impl Loader for HybridLoader {
         if let Some(blob) = cache.peek(position) {
             return Ok(WalRandomRead::Cached(blob));
         }
-        let reader = self
-            .index_wal
-            .random_reader_at(position, WalEntry::INDEX_PREFIX_SIZE)
-            .map_err(|error| index_wal_error("random reader", error))?;
-        Ok(match reader {
+        Ok(match self.body_reader(position, false)? {
             WalRandomRead::File(file) if cache.admit(file.len()) => {
                 WalRandomRead::CachedFill(cache.lazy_reader(position, file))
             }
@@ -661,9 +789,7 @@ impl Loader for HybridLoader {
         {
             return Ok(WalRandomRead::Cached(blob));
         }
-        self.index_wal
-            .whole_frame_reader_at(position, WalEntry::INDEX_PREFIX_SIZE)
-            .map_err(|error| index_wal_error("scan reader", error))
+        self.body_reader(position, true)
     }
 
     fn flush_supported(&self) -> bool {
@@ -687,12 +813,17 @@ impl Loader for HybridLoader {
             .ks_config
             .index_format()
             .serialize_index(data, &context.ks_config);
+        let tag = blob_tag(<VersionPosition as IndexPosition>::LENGTH);
         context
             .metrics
             .flushed_bytes
             .with_label_values(&[name])
-            .inc_by(index.len() as u64);
-        let write = PreparedWalWrite::new(&WalEntry::Index(ks, index));
+            .inc_by((tag.len() + index.len()) as u64);
+        let write = PreparedWalWrite::new(&TaggedIndexEntry {
+            keyspace: ks,
+            tag: &tag,
+            index: &index,
+        });
         context.inc_wal_written(WalEntryKind::Index, write.len() as u64);
         let guard = self
             .index_writer
@@ -705,15 +836,15 @@ impl Loader for HybridLoader {
     /// below what the stored region already names, and a snapshot must not
     /// lower its `replay_from` below that.
     fn snapshot_replay_bound(&self) -> BatchVersion {
-        self.cuts.durable().min(self.cuts.applied())
+        self.cuts.applied()
     }
 
     fn last_processed(&self) -> BatchVersion {
-        compose_last_processed(
-            self.cuts.durable(),
-            self.cuts.applied(),
-            self.cuts.lowest_held(),
-        )
+        compose_last_processed(self.cuts.applied(), self.cuts.lowest_held())
+    }
+
+    fn last_processed_with_bytes(&self) -> (BatchVersion, u64) {
+        self.cuts.last_processed_with_bytes()
     }
 
     fn current(&self) -> BatchVersion {
@@ -829,6 +960,15 @@ impl AllocationView {
         self.streams.len()
     }
 
+    /// Summed byte tail of the serving streams: the value-WAL position
+    /// analogue for the hybrid's byte cadence. Read only by the snapshot
+    /// thread; `Acquire` pairs with the worker's `Release` tail store.
+    pub(crate) fn tail_bytes(&self) -> u64 {
+        self.streams.iter().fold(0u64, |sum, stream| {
+            sum.saturating_add(stream.tail.load(Ordering::Acquire))
+        })
+    }
+
     /// Publishes the highest written end. The worker is the sole writer, so
     /// an absolute store is enough; `Release` orders it after the front store
     /// a reader relies on.
@@ -894,10 +1034,12 @@ impl AllocationView {
                 let dropped = stream.dropped_floor.load(Ordering::Acquire);
                 let generation = stream.generation.load(Ordering::Acquire);
                 let partition = stream.partition.load(Ordering::Acquire);
+                // `synced_end` is set by the store (`bounded_fronts`).
                 StreamFront {
                     partition,
                     generation,
                     replay_from: front.min(tail).min(dropped),
+                    synced_end: 0,
                 }
             })
             .collect()

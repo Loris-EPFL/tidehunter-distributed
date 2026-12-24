@@ -13,6 +13,11 @@ from gcp_manual_image import _json
 from gcp_api import GoogleApi
 from gcp_campaign import GUEST_SERVICE_ACCOUNT, require_permissions
 
+# A cold OAuth refresh can exceed thirty seconds and abort a requalification
+# before any host exists (observed 2026-11-26 03:00Z). Every read here completes
+# in about one second once the token is warm.
+GCLOUD_CALL_SECONDS = 120
+
 USER_PROJECT_PERMISSIONS = (
     'compute.instances.create', 'compute.instances.get', 'compute.instances.list',
     'compute.instances.delete', 'compute.instances.stop', 'compute.instances.setMetadata',
@@ -55,12 +60,18 @@ def permission_preflight(config, *, api=None):
             'guest_resource_permissions': 'not established by this preflight'}
 
 
+def _admit_infrastructure_config(config):
+    """The reviewed project, machine and compact-placement distance."""
+    if (config.get('project_id') != 'mysten-research'
+            or config.get('machine_type', 'z4m-highmem-16') not in {'z4m-highmem-16', 'z4m-highmem-32', 'z4m-highmem-48'}
+            or type(config.get('max_distance')) is not int
+            or config.get('max_distance') not in (1, 2, 3)):
+        raise ValueError('unreviewed infrastructure configuration')
+
+
 async def infrastructure_preflight(config, base_image, execute):
     """Read the exact reviewed image, machine, subnets and Falcon profile."""
-    if (config.get('project_id') != 'mysten-research'
-            or config.get('machine_type', 'z4m-highmem-16') not in {'z4m-highmem-16', 'z4m-highmem-32'}
-            or config.get('max_distance') != 3):
-        raise ValueError('unreviewed infrastructure configuration')
+    _admit_infrastructure_config(config)
     candidate = {'zone': 'us-central1-a',
                  'ordinary_subnet': 'projects/mysten-research/regions/us-central1/subnetworks/default',
                  'rdma_subnet': 'projects/mysten-research/regions/us-central1/subnetworks/falcon-rdma-us-central1-a',
@@ -73,7 +84,8 @@ async def infrastructure_preflight(config, base_image, execute):
 
     async def describe(arguments, expected_name):
         response = await asyncio.wait_for(execute(arguments + [
-            '--project=mysten-research', '--quiet', '--format=json']), timeout=30)
+            '--project=mysten-research', '--quiet', '--format=json']),
+            timeout=GCLOUD_CALL_SECONDS)
         value = _json(response)
         if not isinstance(value, dict) or value.get('name') != expected_name:
             raise ValueError('resource description name mismatch')
@@ -134,7 +146,8 @@ async def quota_preflight(config, execute):
     """Read regional quota; admission sums reservations under its GCS CAS."""
     response = await asyncio.wait_for(execute([
         'compute', 'regions', 'describe', 'us-central1',
-        '--project=' + config['project_id'], '--quiet', '--format=json']), timeout=30)
+        '--project=' + config['project_id'], '--quiet', '--format=json']),
+        timeout=GCLOUD_CALL_SECONDS)
     region = _json(response)
     if not isinstance(region, dict) or region.get('name') != 'us-central1':
         raise ValueError('regional quota identity mismatch')

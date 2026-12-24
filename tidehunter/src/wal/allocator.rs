@@ -65,6 +65,12 @@ impl WalAllocator {
     pub fn position(&self) -> u64 {
         self.position.load(Ordering::Acquire)
     }
+
+    /// Test hook: move the allocator position without allocating.
+    #[cfg(all(test, feature = "experimental-distributed"))]
+    pub(crate) fn set_position_for_test(&self, position: u64) {
+        self.position.store(position, Ordering::Release);
+    }
 }
 
 impl AllocationResult {
@@ -202,6 +208,7 @@ mod tests {
             direct_io: false,
             wal_file_size: frag_size * 10,
             kind: WalKind::Replay,
+            label: WalKind::Replay.name().to_string(),
         }
     }
 }

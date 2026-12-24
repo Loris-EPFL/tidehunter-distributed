@@ -17,7 +17,7 @@ fn rejection(extra: &str) -> String {
 }
 
 #[test]
-fn driver_defaults_to_one_owner_native_tier_and_engine_durable_cut() {
+fn driver_defaults_to_one_owner_and_native_tier() {
     let driver = driver(r#","node_databases":[0]"#);
     assert_eq!(driver.owners, 1, "default owner count: {}", driver.owners);
     assert_eq!(
@@ -25,11 +25,6 @@ fn driver_defaults_to_one_owner_native_tier_and_engine_durable_cut() {
         DurabilityTier::Native,
         "default tier: {:?}",
         driver.tier
-    );
-    assert!(
-        driver.durable_cut.is_none(),
-        "default durable_cut: {:?}",
-        driver.durable_cut
     );
     driver.validate().expect("default driver is valid");
 }
@@ -75,13 +70,6 @@ fn driver_with_repeated_or_empty_node_databases_is_rejected() {
 }
 
 #[test]
-fn driver_with_a_zero_durable_cut_lag_is_rejected() {
-    let extra = r#","node_databases":[0],"durable_cut":{"lag_ms":0,"lag_bytes":1}"#;
-    let error = rejection(extra);
-    assert!(error.contains("durable_cut"), "unexpected refusal: {error}");
-}
-
-#[test]
 fn driver_with_zero_concurrency_or_repetitions_is_rejected() {
     let mut zero_concurrency = driver(r#","node_databases":[0]"#);
     zero_concurrency.concurrency = 0;
@@ -112,7 +100,7 @@ fn driver_at_the_owner_and_node_database_bounds_is_accepted() {
 
 fn owners_with(servers: Vec<JoinHandle<Result<(), TcpError>>>) -> Owners {
     Owners {
-        stop: Arc::new(AtomicBool::new(false)),
+        stop: Arc::new(ServeShutdown::new().expect("owner shutdown wake")),
         servers,
     }
 }
@@ -125,10 +113,7 @@ fn stop_joins_every_owner_and_reports_each_failure_by_partition() {
     let owners = owners_with(vec![healthy, failing, panicking]);
     let stop = Arc::clone(&owners.stop);
     let failures = owners.stop();
-    assert!(
-        stop.load(Ordering::Acquire),
-        "stop must raise the shutdown flag"
-    );
+    assert!(stop.is_stopped(), "stop must raise the shutdown flag");
     assert_eq!(
         failures.len(),
         2,

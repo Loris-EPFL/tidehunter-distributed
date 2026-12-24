@@ -42,6 +42,7 @@ fn cursor(
         next: None,
         scan,
         buffer,
+        members: VecDeque::new(),
         start: Some(start),
         upper,
     }
@@ -52,39 +53,40 @@ fn a_two_generation_cell_classifies_by_its_own_stream() {
     // One cell holding entries of generations 3 and 5 at the same offset 50.
     // Generation 3's target is 100 bytes, generation 5's is 40, so the two
     // entries must land on opposite sides.
-    let targets = [(0, 3, 100), (0, 5, 40)];
-    let old = position(0, 3, 50);
-    let live = position(0, 5, 50);
+    let targets = RelocationTargets::new(vec![(5, 40), (3, 100)]);
+    let old = position(3, 50);
+    let live = position(5, 50);
     assert!(
-        below_target(&old, &targets),
+        targets.below(&old),
         "generation 3 at 50 is below its own 100-byte target"
     );
     assert!(
-        !below_target(&live, &targets),
+        !targets.below(&live),
         "generation 5 at 50 is above its own 40-byte target"
     );
-    // A check that ignored the generation would classify one of them wrongly:
+    assert!(
+        !targets.below(&position(3, 100)),
+        "a target end is exclusive"
+    );
+    // A check that ignored the location would classify one of them wrongly:
     // against generation 3's larger target the live entry looks dead.
-    assert!(!below_target(&live, &[(0, 3, 100)]));
+    assert!(!RelocationTargets::new(vec![(3, 100)]).below(&live));
     // Against generation 5's smaller target the old entry keeps its position.
-    assert!(!below_target(&old, &[(0, 5, 40)]));
+    assert!(!RelocationTargets::new(vec![(5, 40)]).below(&old));
 }
 
-fn position(partition: u32, generation: u64, offset: u64) -> VersionPosition {
-    VersionPosition::from_member(
+fn position(location_id: u32, offset: u64) -> VersionPosition {
+    VersionPosition::from_parts(
         BatchVersion {
-            epoch: generation,
+            epoch: 1,
             sequence: 1,
         },
-        0,
-        crate::distributed::types::PhysicalValueAddress {
-            partition,
-            segment_generation: generation,
-            offset,
-            len: 4096,
-        },
+        location_id,
+        offset,
+        4096,
         0,
     )
+    .expect("valid test position")
 }
 
 #[test]
@@ -170,6 +172,93 @@ fn span_budget_never_passes_a_stream_end() {
 }
 
 #[test]
+fn stripe_range_rounds_down_to_whole_files_and_keeps_one_file() {
+    assert_eq!(stripe_range(0, FILE), FILE, "zero stripe is one file");
+    assert_eq!(
+        stripe_range(FILE - 1, FILE),
+        FILE,
+        "a partial file is one whole file"
+    );
+    assert_eq!(
+        stripe_range(3 * FILE + FILE / 2, FILE),
+        3 * FILE,
+        "a partial stripe rounds down to whole files"
+    );
+}
+
+#[test]
+fn stripe_plan_shares_one_stripe_over_owners_in_generation_order() {
+    let spans = [
+        StripeSpan {
+            partition: 1,
+            generation: 2,
+            start: 0,
+            target: 4 * FILE,
+        },
+        StripeSpan {
+            partition: 1,
+            generation: 1,
+            start: 0,
+            target: 2 * FILE,
+        },
+        StripeSpan {
+            partition: 0,
+            generation: 1,
+            start: FILE,
+            target: 3 * FILE,
+        },
+    ];
+    let plan = stripe_plan(&spans, 3 * FILE);
+    // The stripe is a total byte count: generation 1 partition 0 takes its
+    // two remaining files first, then generation 1 partition 1 takes one.
+    assert_eq!(
+        plan,
+        vec![(0, 1, 3 * FILE), (1, 1, FILE)],
+        "one stripe moves at most 3 files across all owners"
+    );
+    let moved: u64 = plan
+        .iter()
+        .map(|&(partition, generation, end)| {
+            let start = spans
+                .iter()
+                .find(|span| span.partition == partition && span.generation == generation)
+                .map_or(0, |span| span.start);
+            end - start
+        })
+        .sum();
+    assert_eq!(
+        moved,
+        3 * FILE,
+        "the stripe budget is shared, not per stream"
+    );
+}
+
+#[test]
+fn stripe_plan_never_passes_a_target_or_moves_an_exhausted_stream() {
+    let spans = [
+        StripeSpan {
+            partition: 0,
+            generation: 1,
+            start: 2 * FILE,
+            target: 2 * FILE,
+        },
+        StripeSpan {
+            partition: 1,
+            generation: 1,
+            start: FILE,
+            target: 2 * FILE,
+        },
+    ];
+    let plan = stripe_plan(&spans, 4 * FILE);
+    assert_eq!(
+        plan,
+        vec![(1, 1, 2 * FILE)],
+        "an exhausted stream is skipped and a target is never passed"
+    );
+    assert!(stripe_plan(&spans[..1], 4 * FILE).is_empty());
+}
+
+#[test]
 fn callback_starts_only_move_up() {
     let adopted = BTreeMap::from([((0, 1), 2 * FILE)]);
     let proposed = BTreeMap::from([((0, 1), FILE)]);
@@ -177,7 +266,7 @@ fn callback_starts_only_move_up() {
         &adopted,
         &proposed,
         &[vec![1]],
-        &HashMap::from([(0, 0)]),
+        &[(0, 0)].into_iter().collect(),
         FILE,
     )
     .unwrap();
@@ -193,7 +282,7 @@ fn callback_starts_reject_a_misaligned_or_unretained_stream() {
             &adopted,
             &misaligned,
             &[vec![1]],
-            &HashMap::from([(0, 0)]),
+            &[(0, 0)].into_iter().collect(),
             FILE
         )
         .is_err()
@@ -204,7 +293,7 @@ fn callback_starts_reject_a_misaligned_or_unretained_stream() {
             &adopted,
             &unretained,
             &[vec![1]],
-            &HashMap::from([(0, 0)]),
+            &[(0, 0)].into_iter().collect(),
             FILE
         )
         .is_err()
@@ -365,15 +454,16 @@ fn an_unforced_store_must_cover_the_scan_cut_itself() {
 }
 
 #[test]
-fn a_forced_store_is_bounded_by_its_flush_frontier_not_its_cut() {
+fn a_forced_store_must_cover_the_scan_cut_at_both_cut_and_frontier() {
     let q = version(10);
-    // The forced cut is the previous target: it is not the gate value, so it is
-    // varied below, at and above `q` to show that only the frontier the store
-    // used matters.
-    for cut in [version(0), version(9), version(10), version(99)] {
-        assert!(!usable_after_snapshot(true, true, cut, version(9), q));
-        assert!(usable_after_snapshot(true, true, cut, version(10), q));
-        assert!(usable_after_snapshot(true, true, cut, version(11), q));
+    for cut in [version(9), version(10), version(11)] {
+        for promotion_cut in [version(9), version(10), version(11)] {
+            assert_eq!(
+                usable_after_snapshot(true, true, cut, promotion_cut, q),
+                cut >= q && promotion_cut >= q,
+                "cut {cut:?}, promotion {promotion_cut:?}, q {q:?}"
+            );
+        }
     }
 }
 

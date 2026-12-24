@@ -1,43 +1,42 @@
 //! Bounded caller allocation, per-owner handoff and publication state.
 //!
-//! Lock order: key shards in ascending index, then owner order; release both
-//! before acquiring publisher, then slot data. Admission is never held with any
-//! of these locks or across encoding, owner I/O or index flush. A `DropCells`
-//! allocation alone takes publisher before any key or owner lock (see
-//! `drop_cells`); no path holds a key or owner lock and then takes publisher, so
-//! the two orders cannot form a cycle.
+//! Harvesters publish their own frames. One tracker thread (`publisher_actor`)
+//! owns `PublisherState` and advances the global state. Callers observe the
+//! published watermark through `PublishedFloor` and park on it; cold paths
+//! send control requests.
+//!
+//! Lock order: the fresh-range gate, then owner order, which covers only the
+//! draw of an owner and a global sequence; slot data is taken after both.
+//! Admission is never held with any of these locks or across encoding, owner
+//! I/O or index flush.
+//! The publication actor takes a range-gate snapshot and releases it before it
+//! touches any index, owner or slot lock, so the gate can never close a cycle
+//! with the caller's allocate transaction. The tracker takes no `Client`,
+//! owner-queue or flight lock.
 
 pub(super) mod allocation;
-pub(super) mod completion;
+pub(crate) mod completion;
 mod control;
 pub(super) mod core;
-mod dependencies;
 mod drop_cells;
-pub(super) mod inflight;
+mod floor;
+#[cfg(test)]
+mod outcome_deadline_tests;
 pub(super) mod owner_queue;
 pub(super) mod owner_sender;
-mod publisher;
-pub(super) mod receipts;
+pub(in crate::distributed::remote_db) mod publisher_actor;
+#[cfg(test)]
+mod put_stage_tests;
+mod range;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]
 mod scenario_tests;
 mod sequencer;
+pub(super) mod stream_room;
 #[cfg(test)]
 pub(super) mod test_completion;
 pub(super) mod transport_budget;
 mod worker;
 pub(super) mod worker_group;
 pub(super) mod write;
-
-use super::DependencyKey;
-use crate::key_shape::KeySpace;
-
-type Dependency = (KeySpace, DependencyKey);
-
-fn shard_count(parallelism: usize) -> usize {
-    parallelism
-        .saturating_mul(8)
-        .clamp(64, 4096)
-        .next_power_of_two()
-}

@@ -4,14 +4,15 @@
 
 use super::*;
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::AtomicU64;
 
 /// Serves one accepted session to completion. Called on a bounded worker.
 pub(super) type SessionHandler = Arc<
     dyn Fn(
+            u64,
             reactor::Session,
             Option<&dyn rustls::server::danger::ClientCertVerifier>,
-            &AtomicBool,
-            &WakeFd,
+            &ServeShutdown,
         ) -> Result<(), TcpError>
         + Send
         + Sync,
@@ -25,10 +26,9 @@ pub(super) fn serve_listener(
     listener: TcpListener,
     tls: TlsFiles,
     limits: TcpLimits,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<ServeShutdown>,
     handler: SessionHandler,
 ) -> Result<(), TcpError> {
-    tls.transport.validate()?;
     let server = tls.server_config()?;
     let transport = tls.transport;
     listener.set_nonblocking(true)?;
@@ -39,7 +39,22 @@ pub(super) fn serve_listener(
         }
     }
     let connections = Arc::new(AtomicUsize::new(0));
-    let shutdown_wake = Arc::new(WakeFd::for_progress("listener shutdown wake")?);
+    // One identity per accepted connection. Owner read pins are recorded under
+    // it, so a disconnect can release them (`release_session_pins`).
+    let sessions = Arc::new(AtomicU64::new(1));
+    let worker_exited = Arc::new(AtomicBool::new(false));
+    let worker_exit = Arc::new(WakeFd::for_progress("listener worker exit wake")?);
+    struct WorkerExit {
+        exited: Arc<AtomicBool>,
+        wake: Arc<WakeFd>,
+    }
+    impl Drop for WorkerExit {
+        fn drop(&mut self) {
+            // Release publishes the exit before the wake makes it visible.
+            self.exited.store(true, Ordering::Release);
+            let _ = self.wake.signal();
+        }
+    }
     let (accepted, sockets) =
         std::sync::mpsc::sync_channel::<(TcpStream, ConnectionPermit)>(limits.max_connections);
     let sockets = Arc::new(Mutex::new(sockets));
@@ -49,8 +64,8 @@ pub(super) fn serve_listener(
     // only to the admitted peak, never beyond max_connections. Do not join
     // individual sessions here: is_finished does not mean OS thread exit
     // has finished, including io_uring's kernel-task cleanup.
-    while !shutdown.load(Ordering::Acquire) {
-        if threads.iter().any(thread::JoinHandle::is_finished) {
+    while !shutdown.is_stopped() {
+        if worker_exited.load(Ordering::Acquire) {
             accept_error = Some(io::Error::other("session worker exited unexpectedly"));
             break;
         }
@@ -64,13 +79,18 @@ pub(super) fn serve_listener(
                 if active >= threads.len() {
                     let handler = handler.clone();
                     let server = server.clone();
+                    let sessions = Arc::clone(&sessions);
                     let shutdown = shutdown.clone();
-                    let shutdown_wake = Arc::clone(&shutdown_wake);
                     let sockets = sockets.clone();
                     let transport = transport.clone();
+                    let exit = WorkerExit {
+                        exited: Arc::clone(&worker_exited),
+                        wake: Arc::clone(&worker_exit),
+                    };
                     match thread::Builder::new()
                         .name("wal-mtls-session".into())
                         .spawn(move || {
+                            let _exit = exit;
                             // The listener closes this bounded channel at
                             // shutdown. A worker retains one session owner
                             // at a time and is reused across disconnects.
@@ -79,17 +99,18 @@ pub(super) fn serve_listener(
                                 let Ok((socket, _permit)) = work else {
                                     break;
                                 };
-                                if shutdown.load(Ordering::Acquire) {
+                                if shutdown.is_stopped() {
                                     continue;
                                 }
+                                let session_id = sessions.fetch_add(1, Ordering::Relaxed);
                                 let result =
                                     accept_session(socket, server.clone(), limits, &transport)
                                         .and_then(|(session, verifier)| {
                                             handler(
+                                                session_id,
                                                 session,
                                                 verifier.as_deref(),
                                                 &shutdown,
-                                                &shutdown_wake,
                                             )
                                         });
                                 if let Err(error) = result {
@@ -115,9 +136,12 @@ pub(super) fn serve_listener(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                // Connection setup is outside steady-state progress. Do
-                // not spend another CPU polling an idle listener.
-                thread::sleep(Duration::from_millis(5));
+                if let Err(error) =
+                    wait_for_connection(&listener, &shutdown, &worker_exit, &worker_exited)
+                {
+                    accept_error = Some(error);
+                    break;
+                }
             }
             Err(error) => {
                 accept_error = Some(error);
@@ -125,8 +149,7 @@ pub(super) fn serve_listener(
             }
         }
     }
-    shutdown.store(true, Ordering::Release);
-    let _ = shutdown_wake.signal();
+    shutdown.stop();
     drop(accepted);
     drop(sockets);
     for handle in threads {
@@ -140,11 +163,30 @@ pub(super) fn serve_listener(
     }
 }
 
+/// Wait for a connection, shutdown, or a worker exit. Arm the descriptors,
+/// then check both flags, then wait: a stop or exit after the check signals
+/// its armed fd, and one before it is seen by the check.
+fn wait_for_connection(
+    listener: &TcpListener,
+    shutdown: &ServeShutdown,
+    worker_exit: &WakeFd,
+    worker_exited: &AtomicBool,
+) -> io::Result<()> {
+    let mut set = progress_wait::WaitSet::new_until(None);
+    set.listener(listener)?;
+    set.stop(shutdown.wake())?;
+    set.wake_fd(worker_exit.raw())?;
+    if shutdown.is_stopped() || worker_exited.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let _ = set.wait()?;
+    Ok(())
+}
+
 type Verifier = Arc<dyn rustls::server::danger::ClientCertVerifier>;
 
-/// Transport handshake of one accepted socket: mode preface for trusted
-/// transports, otherwise the TLS handshake with client authentication, then
-/// the fabric bootstrap where selected.
+/// Transport handshake of one accepted socket: mode preface for the trusted
+/// transport, otherwise the TLS handshake with client authentication.
 fn accept_session(
     socket: TcpStream,
     config: ServerTlsConfig,
@@ -154,17 +196,7 @@ fn accept_session(
     let mut io = DeadlineIo::new(socket, limits.io_timeout)?;
     if transport.is_native() {
         read_transport_mode(&mut io, transport)?;
-        if !transport.is_fabric() {
-            return Ok((reactor::Session::new_plain(io)?, None));
-        }
-        #[cfg(feature = "experimental-fabric")]
-        {
-            let endpoint = fabric::bootstrap_idle_parking(&mut io, transport)?;
-            io.fabric = Some(endpoint);
-            return Ok((reactor::Session::new_native(io)?, None));
-        }
-        #[cfg(not(feature = "experimental-fabric"))]
-        return Err(TcpError::new("trusted OFI transport was not compiled"));
+        return Ok((reactor::Session::new_plain(io)?, None));
     }
     let server_config = config
         .config
@@ -181,17 +213,6 @@ fn accept_session(
         return Err(TcpError::new("unsupported authenticated protocol"));
     }
     let stream = StreamOwned::new(conn, io);
-    #[cfg(feature = "experimental-fabric")]
-    let mut stream = stream;
-    if transport.is_fabric() {
-        #[cfg(feature = "experimental-fabric")]
-        {
-            let endpoint = fabric::bootstrap_idle_parking(&mut stream, transport)?;
-            stream.sock.fabric = Some(endpoint);
-        }
-        #[cfg(not(feature = "experimental-fabric"))]
-        return Err(TcpError::new("OFI transport was not compiled"));
-    }
     Ok((
         reactor::Session::new(stream.conn.into(), stream.sock)?,
         Some(verifier),
@@ -203,7 +224,6 @@ pub(super) struct ClientSession {
     pub(super) session: reactor::Session,
     pub(super) connect_ns: u64,
     pub(super) tls_ns: u64,
-    pub(super) fabric_ns: Option<u64>,
 }
 
 /// Connect and run the transport handshake of `tls.transport` against one
@@ -213,11 +233,7 @@ pub(super) fn open_client_session(
     tls: &TlsFiles,
     client_config: ClientTlsConfig,
     deadline: Instant,
-    progress: bool,
 ) -> Result<ClientSession, TcpError> {
-    #[cfg(not(feature = "experimental-fabric"))]
-    let _ = progress;
-    tls.transport.validate()?;
     let address: SocketAddr = endpoint.parse().map_err(|_| {
         TcpError::new("endpoint must be numeric IP:port; set TLS server_name separately")
     })?;
@@ -233,29 +249,9 @@ pub(super) fn open_client_session(
     let connect_ns = elapsed_ns(began);
     let mut io = DeadlineIo::new_until(socket, deadline)?;
     let setup_started = Instant::now();
-    if tls.transport.is_native() {
+    let (session, tls_ns) = if tls.transport.is_native() {
         write_transport_mode(&mut io, &tls.transport)?;
-    }
-    let (session, tls_ns, fabric_ns) = if tls.transport.is_native() {
-        if !tls.transport.is_fabric() {
-            (reactor::Session::new_plain(io)?, 0, None)
-        } else {
-            #[cfg(feature = "experimental-fabric")]
-            {
-                let endpoint = if progress {
-                    fabric::bootstrap_progress(&mut io, &tls.transport)?
-                } else {
-                    fabric::bootstrap(&mut io, &tls.transport)?
-                };
-                io.fabric = Some(endpoint);
-                let fabric_ns = Some(elapsed_ns(setup_started));
-                (reactor::Session::new_native(io)?, 0, fabric_ns)
-            }
-            #[cfg(not(feature = "experimental-fabric"))]
-            {
-                return Err(TcpError::new("trusted OFI transport was not compiled"));
-            }
-        }
+        (reactor::Session::new_plain(io)?, 0)
     } else {
         let name = ServerName::try_from(tls.server_name.clone()).map_err(TcpError::component)?;
         let client_tls_config = client_config
@@ -274,32 +270,14 @@ pub(super) fn open_client_session(
             ));
         }
         let stream = StreamOwned::new(conn, io);
-        #[cfg(feature = "experimental-fabric")]
-        let mut stream = stream;
-        #[cfg(feature = "experimental-fabric")]
-        let fabric_ns = if tls.transport.is_fabric() {
-            let began = Instant::now();
-            stream.sock.fabric = Some(if progress {
-                fabric::bootstrap_progress(&mut stream, &tls.transport)?
-            } else {
-                fabric::bootstrap(&mut stream, &tls.transport)?
-            });
-            Some(elapsed_ns(began))
-        } else {
-            None
-        };
-        #[cfg(not(feature = "experimental-fabric"))]
-        let fabric_ns = None;
         (
             reactor::Session::new(stream.conn.into(), stream.sock)?,
             tls_ns,
-            fabric_ns,
         )
     };
     Ok(ClientSession {
         session,
         connect_ns,
         tls_ns,
-        fabric_ns,
     })
 }

@@ -1,0 +1,90 @@
+use super::*;
+
+#[test]
+fn queue_cost_extrapolates_across_io_queues_and_queue_size() {
+    for io in 1..=16u32 {
+        for queue_size in [16u32, 32, 64, 128] {
+            let geometry = LiveQueueGeometry {
+                io_queues: io,
+                queue_size,
+            };
+            let queues = u64::from(io + 1);
+            assert_eq!(
+                controller_resources(geometry),
+                (queues * u64::from(queue_size), queues),
+                "geometry {io}/{queue_size}"
+            );
+        }
+    }
+}
+
+#[test]
+fn archive_budget_accepts_the_worked_example_and_refuses_overflow() {
+    // irdma on the z4m hosts.
+    let budget = ArchiveBudget {
+        max_mr: 16383,
+        max_qp: 2044,
+        reserve_mr: 0,
+        reserve_qp: 1,
+    };
+    let write = LiveQueueGeometry {
+        io_queues: 4,
+        queue_size: 128,
+    };
+    let archive = LiveQueueGeometry {
+        io_queues: 1,
+        queue_size: 128,
+    };
+    // Five owners are validated per owner: one current shard, one extra
+    // current reserve, one archive shard and the reconnect reserve.
+    budget
+        .validate_archive(1, write, 1, archive)
+        .expect("the worked example fits the irdma0 budget");
+    let tight = ArchiveBudget {
+        max_mr: 1000,
+        max_qp: 10,
+        reserve_mr: 0,
+        reserve_qp: 1,
+    };
+    let error = tight
+        .validate_archive(1, write, 1, archive)
+        .expect_err("a tight budget must refuse the archive");
+    assert_eq!(error.geometry, archive);
+    assert_eq!(
+        error.max_qp, 9,
+        "the QP reserve is subtracted from the limit"
+    );
+    assert!(
+        error.to_string().contains("controller budget exhausted"),
+        "{error}"
+    );
+}
+
+#[test]
+fn archive_budget_refuses_a_third_current_shard_before_archive_creation() {
+    let write = LiveQueueGeometry {
+        io_queues: 4,
+        queue_size: 128,
+    };
+    let archive = LiveQueueGeometry {
+        io_queues: 1,
+        queue_size: 128,
+    };
+    // Two current shards plus the extra reserve, one archive shard and the
+    // reconnect reserve fit a 3000-MR budget; three current shards plus the
+    // extra reserve exceed it.
+    let tight = ArchiveBudget {
+        max_mr: 3000,
+        max_qp: 100,
+        reserve_mr: 0,
+        reserve_qp: 1,
+    };
+    tight
+        .validate_archive(2, write, 1, archive)
+        .expect("two current shards fit");
+    let error = tight
+        .validate_archive(3, write, 1, archive)
+        .expect_err("three current shards must be refused");
+    assert_eq!(error.max_mr, 3000);
+    assert!(error.used_mr > error.max_mr, "{error}");
+}

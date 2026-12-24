@@ -21,6 +21,33 @@ from test_manual_campaign import CONFIG, QUOTAS
 
 
 class AdmissionRefusalTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # These cases exercise admission of a reviewed spec whose selection the
+        # launch gate now refuses on its own.
+        launchable = mock.patch.object(workflow_input.cloud_campaign, 'require_launchable')
+        launchable.start()
+        self.addCleanup(launchable.stop)
+        # The paid-step gate has its own tests; these cases exercise admission.
+        credentials = mock.patch.object(
+            manual_campaign.gcp_api, 'require_paid_credentials',
+            return_value={'schema_version': 1, 'step': 'campaign', 'issued_epoch': 0})
+        credentials.start()
+        self.addCleanup(credentials.stop)
+        budget = mock.patch.object(
+            manual_campaign.gcp_budget, 'load',
+            return_value={'campaign': {'cap_usd': 500.0, 'spent_usd': 0.0, 'hosts': 3,
+                                       'nanodollars_per_host_hour': 3287109973,
+                                       'ceiling_numer': 14500, 'ceiling_denom': 11834}})
+        budget.start()
+        self.addCleanup(budget.stop)
+
+    def test_48_machine_passes_the_infrastructure_admission(self):
+        gcp_manual_preflight._admit_infrastructure_config(
+            dict(CONFIG, machine_type='z4m-highmem-48'))
+        with self.assertRaisesRegex(ValueError, 'unreviewed infrastructure'):
+            gcp_manual_preflight._admit_infrastructure_config(
+                dict(CONFIG, machine_type='n1-standard-1'))
+
     async def test_manual_admission_failures_are_terminal_and_recover_without_compute(self):
         image = 'projects/mysten-research/global/images/base-image'
         spec = dict(manual_campaign.REVIEWED_SPECS['nvmeof_f7_highmem32'], reservation_hours=3)

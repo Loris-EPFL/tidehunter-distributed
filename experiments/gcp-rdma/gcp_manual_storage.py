@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.request
 
+import gcp_api
 from gcp_api import GoogleApi, ObjectStore
 
 ACCOUNT = 'bench-guest@mysten-research.iam.gserviceaccount.com'
@@ -24,6 +25,11 @@ TRANSPORT = 'json-rest-with-SDK-delegation'
 MAX_JSON_BYTES = 16 * 1024 * 1024
 TOKEN_ATTEMPTS = 3
 TOKEN_CACHE_SECONDS = 60
+# A cold `gcloud auth print-access-token --impersonate-service-account` waits on
+# the SDK cache and the network. 30 s expired three attempts in a row after a
+# passed pair (26 November 2026), so the run aborted before it minted its own
+# receipt. One attempt may use 120 s; only the absolute deadline ends the wait.
+TOKEN_SOCKET_SECONDS = 120
 SOCKET_SECONDS = 10
 # An upload streams its body in 1 MiB chunks; one socket write sends one chunk.
 # With 10 s a chunk needs about 105 KiB/s, and a slower uplink fails the launch
@@ -85,7 +91,8 @@ class DelegatedArtifacts(ObjectStore):
     of token validity; HTTP authorization failures are not retried here.
     """
 
-    def __init__(self, bucket=BUCKET, *, deadline, executable='gcloud', opener=None):
+    def __init__(self, bucket=BUCKET, *, deadline, executable='gcloud', opener=None,
+                 guest=False):
         if bucket != BUCKET or type(deadline) not in (int, float) or not math.isfinite(deadline):
             raise ValueError('exact reviewed bucket and finite absolute deadline required')
         self.deadline = deadline
@@ -94,16 +101,27 @@ class DelegatedArtifacts(ObjectStore):
         self._token_lock = threading.Lock()
         self._cached_token = None
         self._token_cache_until = 0.0
-        api = GoogleApi(PROJECT, token_provider=self._token, opener=self._bounded_open)
+        # The free rehearsal serves a local store for every client, so no
+        # identity is delegated. A real coordinator copy already runs as the
+        # guest identity and takes the metadata token directly.
+        if gcp_api.rehearsal_endpoint() is not None:
+            provider = lambda: 'rehearsal'
+        else:
+            provider = gcp_api.metadata_token if guest else self._token
+        api = GoogleApi(PROJECT, token_provider=provider, opener=self._bounded_open)
         super().__init__(api, bucket)
 
     def _remaining(self):
         remaining = self.deadline - time.time()
         if remaining <= 0:
-            raise TimeoutError('artifact transfer deadline expired')
+            raise gcp_api.DeadlineExpired('artifact transfer deadline expired')
         return remaining
 
     def _token(self):
+        # The free fleet rehearsal serves a local store and has no cloud
+        # identity, so there is nothing to delegate.
+        if gcp_api.rehearsal_endpoint() is not None:
+            return 'rehearsal'
         # Check the current mutable deadline even when a cached token is available.
         while True:
             remaining = self._remaining()
@@ -138,7 +156,7 @@ class DelegatedArtifacts(ObjectStore):
                                        start_new_session=True)
             timed_out = False
             try:
-                timeout = min(30, self._remaining())
+                timeout = min(TOKEN_SOCKET_SECONDS, self._remaining())
                 stdout, _ = process.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True

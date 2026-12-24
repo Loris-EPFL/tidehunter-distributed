@@ -93,3 +93,35 @@ fn native_foreground_profile_excludes_maintenance_and_stops_at_limit() {
     );
     db.wait_for_background_threads_to_finish().unwrap();
 }
+
+/// A disarmed sample records nothing: no clock, no call count and no error
+/// count. This is what stops the read profile from timing every read after its
+/// sample limit.
+#[test]
+fn a_disarmed_sample_records_nothing() {
+    let stage = Stage::default();
+    assert_eq!(stage.run_sampled(false, || Ok::<_, ()>(1)), Ok(1));
+    assert_eq!(
+        stage.calls.load(Ordering::Relaxed),
+        0,
+        "a disarmed sample records no call"
+    );
+    assert_eq!(stage.errors.load(Ordering::Relaxed), 0);
+    assert_eq!(stage.ns.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        stage.run_sampled(false, || Err::<(), _>("rejected")),
+        Err("rejected")
+    );
+    assert_eq!(
+        stage.calls.load(Ordering::Relaxed),
+        0,
+        "a disarmed sample records no failed call either"
+    );
+    stage.run_sampled(true, || Ok::<_, ()>(2)).unwrap();
+    assert_eq!(
+        stage.calls.load(Ordering::Relaxed),
+        1,
+        "an armed sample records the call"
+    );
+    assert_eq!(stage.errors.load(Ordering::Relaxed), 0);
+}

@@ -45,9 +45,6 @@ impl WorkProfile {
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct SocketProfile {
-    /// Local TX completion drain, separate from queue submission. No durability implication.
-    pub fabric_drain_ns: u64,
-    pub fabric_drains: u64,
     pub read_ns: u64,
     pub write_ns: u64,
     pub timeout_setup_ns: u64,
@@ -60,8 +57,6 @@ pub struct SocketProfile {
 
 impl SocketProfile {
     pub(crate) fn add(&mut self, other: Self) {
-        self.fabric_drain_ns += other.fabric_drain_ns;
-        self.fabric_drains += other.fabric_drains;
         self.read_ns += other.read_ns;
         self.write_ns += other.write_ns;
         self.timeout_setup_ns += other.timeout_setup_ns;
@@ -132,24 +127,12 @@ pub struct ConnectionProfile {
     pub read_response_recheck_samples: u64,
     /// Rechecks rejecting unhealthy, recovering or superseded authority.
     pub read_response_recheck_errors: u64,
-    pub append_inventory_wait_ns: u64,
-    /// Actual inventory-guard residence during append admission; excludes
-    /// off-lock preparation and persistence.
-    pub append_inventory_residence_ns: u64,
-    pub append_decode_ns: u64,
-    pub append_group_build_ns: u64,
-    pub append_wal_ns: u64,
-    pub append_persist_ns: u64,
     pub storage_write: crate::distributed::storage::StorageWriteProfile,
     /// Per-request control/pool, flusher and barrier queue waits, summed once.
     pub control_queue_ns: u64,
     /// Components of control_queue_ns, measured separately for append requests.
     pub session_admission_wait_ns: u64,
     pub appender_queue_ns: u64,
-    pub flusher_queue_ns: u64,
-    pub append_barrier_wait_ns: u64,
-    /// One append's already-ready queue prefix; aggregation discards this snapshot.
-    pub ready_append_prefix: Option<super::super::write_timeline::ReadyAppendPrefix>,
     pub control_queue_samples: u64,
     /// Appender and persistence service, nested in handler_ns; excludes queue waits.
     pub control_execution_ns: u64,
@@ -174,19 +157,10 @@ impl ConnectionProfile {
         self.read_response_recheck_ns += other.read_response_recheck_ns;
         self.read_response_recheck_samples += other.read_response_recheck_samples;
         self.read_response_recheck_errors += other.read_response_recheck_errors;
-        self.append_inventory_wait_ns += other.append_inventory_wait_ns;
-        self.append_inventory_residence_ns += other.append_inventory_residence_ns;
-        self.append_decode_ns += other.append_decode_ns;
-        self.append_group_build_ns += other.append_group_build_ns;
-        self.append_wal_ns += other.append_wal_ns;
-        self.append_persist_ns += other.append_persist_ns;
         self.storage_write.add(other.storage_write);
         self.control_queue_ns += other.control_queue_ns;
         self.session_admission_wait_ns += other.session_admission_wait_ns;
         self.appender_queue_ns += other.appender_queue_ns;
-        self.flusher_queue_ns += other.flusher_queue_ns;
-        self.append_barrier_wait_ns += other.append_barrier_wait_ns;
-        self.ready_append_prefix = None;
         self.control_queue_samples += other.control_queue_samples;
         self.control_execution_ns += other.control_execution_ns;
         self.control_execution_samples += other.control_execution_samples;

@@ -61,14 +61,13 @@ fn worker_panic_fails_closed(role: BackgroundThread) {
         shape(),
         config.clone(),
         Metrics::new(),
-        false,
         health,
     )
     .unwrap();
     let ks = db.single_ks();
     db.insert(ks, vec![0; 4], vec![7]).unwrap();
     db.wal_writer.wal_tracker_barrier();
-    db.wal.fsync().unwrap();
+    db.wal.fsync_from(0).unwrap();
     let mut batch = db.write_batch();
     batch.write(ks, vec![1; 4], vec![8]);
     db.check_background_health().unwrap();
@@ -255,13 +254,12 @@ fn wal_tracker_panic_fails_closed_without_affecting_another_database() {
         shape(),
         config.clone(),
         Metrics::new(),
-        false,
         health,
     )
     .unwrap();
     let ks = db.single_ks();
     db.insert(ks, vec![0; 4], vec![7]).unwrap();
-    db.wal.fsync().unwrap();
+    db.wal.fsync_from(0).unwrap();
     panic_now.send(()).unwrap();
     failure_recorded
         .recv_timeout(Duration::from_secs(20))
@@ -313,14 +311,13 @@ fn mid_flush_panic_preserves_wal_and_rejects_next_write() {
         shape(),
         config.clone(),
         Metrics::new(),
-        false,
         health,
     )
     .unwrap();
     let ks = db.single_ks();
     db.insert(ks, vec![0; 4], vec![7]).unwrap();
     db.wal_writer.wal_tracker_barrier();
-    db.wal.fsync().unwrap();
+    db.wal.fsync_from(0).unwrap();
     db.large_table.fp.0.write().fp_flush_before_completion =
         FailPoint::from_fn(|| panic!("injected mid-flush failure"));
     let layout = db.config.wal_layout(WalKind::Index);
@@ -372,7 +369,7 @@ fn admitted_flush_wait_returns_background_failure(mutation: FlushWaitMutation) {
     let ks = initial.ks("health");
     initial.insert(ks, vec![0; 4], vec![7]).unwrap();
     initial.wal_writer.wal_tracker_barrier();
-    initial.wal.fsync().unwrap();
+    initial.wal.fsync_from(0).unwrap();
     initial.wait_for_background_threads_to_finish();
 
     // Replay leaves this retained keyspace dirty, so a real flush can overlap
@@ -388,7 +385,6 @@ fn admitted_flush_wait_returns_background_failure(mutation: FlushWaitMutation) {
         make_shape(false),
         config.clone(),
         Metrics::new(),
-        false,
         health,
     )
     .unwrap();

@@ -36,7 +36,7 @@ KERNEL_PORT_STATE = Path("/run/tidehunter-kernel-live-ports")
 IPV4_PORT_SYSCTLS = Path("/proc/sys/net/ipv4")
 KERNEL_SERVICE_PORTS = range(20000, 65535, 2)
 # The client connects with this geometry; the proof must record exactly its queue and submission counts.
-KERNEL_QUEUE_GEOMETRY = {"io_queues": 1, "queue_size": 32, "poll_queues": 0}
+KERNEL_QUEUE_GEOMETRY = {"io_queues": 1, "queue_size": 32}
 # Bound every diagnostic listing; evidence must not grow with host state.
 DIAGNOSTIC_ENTRIES = 256
 
@@ -454,7 +454,7 @@ class LiveSpdkDaemon:
 
 def qualify_kernel_live(fixture, binary, *, transport="rdma",
                         deadline_seconds=600, library_path=None):
-    """Run both real single-owner durability tiers in a root-owned private fixture.
+    """Run the real single-owner qualification in a root-owned private fixture.
 
     Output and temporary WALs are under the owned fixture; WALs are
     removed only after admitted shutdown.
@@ -549,17 +549,31 @@ def _kernel_live_ports(address, *, commissioning_address, control_address, state
     raise TargetError(f"no free adjacent non-ephemeral kernel NVMe services ({busy} bind conflicts)")
 
 
-def _admit_kernel_geometry(record, lifecycles, geometry):
+def kernel_keep_alive_tmo(io_timeout_ms):
+    """The keep-alive the engine requests for this resume budget.
+
+    Mirrors `live_connect::keep_alive_tmo`: the largest whole second below
+    `2 x io_timeout_ms`, clamped to the kernel range 1..=5. The target's
+    keep-alive expiry must fit inside the resume budget of two I/O deadlines.
+    """
+    if type(io_timeout_ms) is not int or io_timeout_ms <= 0:
+        raise TargetError("kernel io_timeout_ms must be a positive integer")
+    return max(1, min(5, io_timeout_ms // 500))
+
+
+def _admit_kernel_geometry(record, lifecycles, geometry, io_timeout_ms):
     """Admit the controllers the client itself recorded, per database lifecycle.
 
     Each lifecycle is (step, routes, effective owner). A route must name the owner and carry exactly
-    one controller record of the configured geometry. One controller serves several routes, so routes
-    may repeat a (sysfs_device, sysfs_inode) pair, but all routes of one pair must agree on controller
-    instance, subsystem, host and geometry. The kernel reuses instance numbers: the same name under
-    another pair is a new controller and is admitted.
+    one controller record of the configured geometry and keep-alive. One controller serves several
+    routes, so routes may repeat a (sysfs_device, sysfs_inode) pair, but all routes of one pair must
+    agree on controller instance, subsystem, host, geometry and keep-alive. The kernel reuses
+    instance numbers: the same name under another pair is a new controller and is admitted.
     """
-    queue_count = geometry["io_queues"] + geometry["poll_queues"] + 1
+    queue_count = geometry["io_queues"] + 1
     sqsize = geometry["queue_size"] - 1
+    keep_alive_tmo = kernel_keep_alive_tmo(io_timeout_ms)
+    controller_keys = {"queue_count", "sqsize", "sysfs_device", "sysfs_inode", "keep_alive_tmo"}
     import cloud_campaign as campaign
 
     admitted = []
@@ -575,10 +589,15 @@ def _admit_kernel_geometry(record, lifecycles, geometry):
             controller = identity.get("controller")
             instance = identity.get("controller_instance")
             if (not isinstance(controller, dict)
-                    or set(controller) != {"queue_count", "sqsize", "sysfs_device", "sysfs_inode"}
+                    or set(controller) != controller_keys
                     or any(type(value) is not int for value in controller.values())
                     or type(instance) is not int or instance < 0):
                 raise TargetError(f"live controller geometry not proven: controller record missing at {step}")
+            if controller["keep_alive_tmo"] != keep_alive_tmo:
+                raise TargetError(
+                    f"live controller geometry not proven: {step} controller nvme{instance} has "
+                    f"keep_alive_tmo={controller['keep_alive_tmo']}; the engine derives "
+                    f"{keep_alive_tmo} for io_timeout_ms={io_timeout_ms}")
             if (controller["queue_count"], controller["sqsize"]) != (queue_count, sqsize):
                 raise TargetError(f"live controller geometry not proven: {step} controller nvme{instance} has "
                                   f"queue_count={controller['queue_count']}, sqsize={controller['sqsize']}; "
@@ -586,18 +605,13 @@ def _admit_kernel_geometry(record, lifecycles, geometry):
             # The sysfs device is shared by every sysfs entry: only the pair names one directory.
             pair = (controller["sysfs_device"], controller["sysfs_inode"])
             facts = (instance, identity["nqn"], route["host_nqn"], tuple(route["host_id"]),
-                     controller["queue_count"], controller["sqsize"])
+                     controller["queue_count"], controller["sqsize"], controller["keep_alive_tmo"])
             if pairs.setdefault(pair, facts) != facts:
                 raise TargetError(f"live controller geometry not proven: {step} controller nvme{instance} "
                                   "has routes that disagree on instance, subsystem, host or geometry")
             admitted.append({"step": step, "controller": f"nvme{instance}", "nqn": identity["nqn"],
                              "host_nqn": route["host_nqn"], "host_id": route["host_id"], **controller})
     record["controller_records"] = admitted
-
-
-def _admit_kernel_durability(remote, tier):
-    if (remote.get("live_nvme") or {}).get("leased_durability") != tier:
-        raise TargetError("prepared kernel qualification durability differs from the requested tier")
 
 
 def _kernel_public_identity(host_nqn, subsystem):
@@ -706,12 +720,12 @@ def _admit_kernel_reuse(proof, remote, address, service, transport, endpoint):
     return reuse, lifecycles
 
 
-def _kernel_live_prepare_input(guest, control_endpoint, transport, addr, service, port_id, tier,
+def _kernel_live_prepare_input(guest, control_endpoint, transport, addr, service, port_id,
                                owner_wal_file_bytes=None):
     prep = {"guest_root": str(guest), "addresses": [control_endpoint],
-        "transport": {"kind": "tcp"}, "durability_tier": tier,
+        "transport": {"kind": "tcp"},
         "owner_wal_geometry": "research",
-        "max_batches_per_partition": 16384, "max_admitted_batches": 16384,
+        "max_batches_per_partition": 16384,
         "coordinator_cache_bytes": 4 * 1024**2,
         "owner_wal_member_read": "async", "polling": "adaptive",
         # One host slot: drop -> reprovision must reuse it.
@@ -725,7 +739,7 @@ def _kernel_live_prepare_input(guest, control_endpoint, transport, addr, service
 
 
 def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
-                        owner_wal_file_bytes=None):
+                        owner_wal_file_bytes=None, controller_loss=False):
     import hashlib
     import shutil
     import signal
@@ -755,7 +769,7 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
     out.mkdir(mode=0o700)
     overall = {"scope": "single owner kernel live NVMe-oF qualification, not performance",
                "root": str(root), "transport": transport, "binary_sha256": binary_sha256,
-               "tiers": {}, "complete": False}
+               "complete": False}
 
     def run(argv, timeout, log=None):
         argv = list(map(str, argv))
@@ -775,10 +789,10 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
         return result.stdout
 
 
-    def tier_run(tier):
-        directory = root / tier
+    def owner_run():
+        directory = root / "native"
         directory.mkdir(mode=0o700)
-        evidence = out / tier
+        evidence = out / "native"
         evidence.mkdir(mode=0o700)
         guest, prepared = directory / "guest", directory / "prepared"
         node = guest / "node-0"
@@ -789,9 +803,9 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
             addr, commissioning_address=control_address, control_address=control_address,
             state=KERNEL_PORT_STATE, evidence=evidence, deadline=deadline)
         port_id = service
-        unit = "tidehunter-local-kernel-" + token + "-" + tier
-        description = "Tidehunter local kernel " + token + " " + tier
-        record = {"tier": tier, "unit": unit, "cleanup_complete": False, "errors": [],
+        unit = "tidehunter-local-kernel-" + token
+        description = "Tidehunter local kernel " + token
+        record = {"unit": unit, "cleanup_complete": False, "errors": [],
                   "port_claim": str(claim), "public_service": service, "commissioning_service": commissioning}
         attempted = captured = False
         client = None
@@ -825,7 +839,7 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
 
         try:
             prep = _kernel_live_prepare_input(
-                guest, f"{control_address}:{control}", transport, addr, service, port_id, tier,
+                guest, f"{control_address}:{control}", transport, addr, service, port_id,
                 owner_wal_file_bytes)
             prep_path = evidence / "prepare.json"
             prep_path.write_text(json.dumps(prep))
@@ -839,7 +853,6 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
                 raise TargetError("prepared qualification WAL member size differs from request")
             host = launch["host"]
             target = host["live_target_pool"]
-            _admit_kernel_durability(remote, tier)
             if (launch["listen"] != f"{control_address}:{control}" or target["address"] != addr
                     or target["transport"] != transport or host["max_databases"] != 1
                     or target["public_port_base"] != port_id
@@ -903,7 +916,7 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
                 raise TargetError("owner readiness mismatch")
             receipt = cloud_campaign.read_owner_receipt(launch)
             boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-            if (receipt["durability"] != launch["durability"] or receipt["durability"]["tier"] != tier
+            if (receipt["durability"] != launch["durability"]
                     or receipt["pid"] != record["owner_identity"]["process_id"]
                     or receipt["boot_id"] != boot_id):
                 raise TargetError("owner durability receipt mismatch")
@@ -911,7 +924,8 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
             input_path = directory / "qualification.json"
             input_path.write_text(json.dumps({"remote_config": remote, "coordinator_path": str(directory / "database"),
                 "namespace": list(uuid.uuid4().bytes), "expected_route": transport,
-                "durability_tier": tier, "value_bytes": 1024}))
+                "value_bytes": 1024,
+                "controller_loss": controller_loss}))
             budget = remaining(seconds) - 75
             if budget <= 0:
                 raise TimeoutError("insufficient cleanup reserve")
@@ -944,13 +958,13 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
                         "abrupt_tail_recovery", "fence_write_protect", "target_reuse")
             if (proof.get("kind") != "live_nvmeof_qualification" or proof.get("schema_version") != 2
                     or proof.get("expected_route") != transport
-                    or proof.get("durability_tier") != receipt["durability"]["tier"]
                     or any(checks.get(k) is not True for k in required)):
                 raise TargetError("kernel qualification proof incomplete")
             reuse, lifecycles = _admit_kernel_reuse(proof, remote, addr, service, transport, launch["listen"])
             reprovisioned_database = reuse["database"]
             record["target_reuse"] = {key: reuse[key] for key in ("dropped_database", "database")}
-            _admit_kernel_geometry(record, lifecycles, KERNEL_QUEUE_GEOMETRY)
+            _admit_kernel_geometry(record, lifecycles, KERNEL_QUEUE_GEOMETRY,
+                                   remote["live_nvme"]["io_timeout_ms"])
             record["qualification_sha256"] = hashlib.sha256(
                 (evidence / "native/qualification.json").read_bytes()).hexdigest()
             record["qualified"] = True
@@ -1029,15 +1043,10 @@ def _kernel_live_worker(output, binary, transport, seconds, deadline_epoch, *,
         return record
 
     try:
-        for tier in ("native", "synchronous"):
-            record = tier_run(tier)
-            overall["tiers"][tier] = record
-            if not record["cleanup_complete"]:
-                break
-        overall["complete"] = len(overall["tiers"]) == 2 and all(
-            r.get("qualified") and r["cleanup_complete"] for r in overall["tiers"].values())
+        overall["run"] = record = owner_run()
+        overall["complete"] = bool(record.get("qualified") and record["cleanup_complete"])
     finally:
-        if overall["tiers"] and all(r["cleanup_complete"] for r in overall["tiers"].values()):
+        if "run" in overall and overall["run"]["cleanup_complete"]:
             stat = root.lstat()
             if (stat.st_dev, stat.st_ino) != root_id or root.is_symlink():
                 raise TargetError("root fixture identity changed; retained")

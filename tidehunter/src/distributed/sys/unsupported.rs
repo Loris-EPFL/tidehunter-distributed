@@ -25,17 +25,22 @@ pub(crate) fn direct_io_flag() -> io::Result<libc::c_int> {
     Err(unsupported())
 }
 
-/// No CPU can be pinned.
-pub(crate) fn affinity_cpu_limit() -> usize {
-    0
-}
-
 pub(crate) fn eventfd() -> io::Result<OwnedFd> {
     Err(unsupported())
 }
 
-pub(crate) fn set_thread_affinity(_cpu: usize) -> io::Result<()> {
+pub(crate) fn consume_eventfd(_fd: RawFd) -> io::Result<()> {
     Err(unsupported())
+}
+
+/// No eventfd exists on this target.
+pub(crate) fn signal_eventfd(_fd: RawFd) -> io::Result<()> {
+    Err(unsupported())
+}
+
+/// No kernel io_uring exists here, so no timed wait is supported.
+pub(crate) fn timed_wait_supported() -> bool {
+    false
 }
 
 /// Empty: never equal to a sysfs `major:minor` value.
@@ -51,8 +56,30 @@ pub(crate) fn allocate(_file: &File, _len: u64) -> io::Result<()> {
 pub(crate) enum Ring {}
 
 impl Ring {
-    pub(crate) fn new(_entries: u32, _polled: bool) -> io::Result<Self> {
+    pub(crate) fn new(_entries: u32) -> io::Result<Self> {
         Err(unsupported())
+    }
+
+    pub(crate) fn register_files_sparse(&self, _nr: u32) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "io_uring unsupported",
+        ))
+    }
+
+    pub(crate) fn register_files_update(
+        &self,
+        _offset: u32,
+        _files: &[RawFd],
+    ) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "io_uring unsupported",
+        ))
+    }
+
+    pub(crate) fn register_files(&self, _files: &[RawFd]) -> io::Result<()> {
+        match *self {}
     }
 
     pub(crate) fn register_eventfd(&self, _fd: RawFd) -> io::Result<()> {
@@ -81,7 +108,20 @@ impl Ring {
         match *self {}
     }
 
-    pub(crate) fn submit(&mut self, _reap: bool) -> io::Result<usize> {
+    #[cfg(test)]
+    pub(crate) fn submit_first(&mut self, _count: u32) -> io::Result<usize> {
+        match *self {}
+    }
+
+    pub(crate) fn submit_and_wait_n_timeout(
+        &mut self,
+        _wait_nr: u32,
+        _timeout: Duration,
+    ) -> io::Result<usize> {
+        match *self {}
+    }
+
+    pub(crate) fn submit(&mut self) -> io::Result<usize> {
         match *self {}
     }
 

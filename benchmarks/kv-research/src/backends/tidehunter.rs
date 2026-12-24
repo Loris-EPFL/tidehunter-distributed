@@ -5,9 +5,12 @@ mod open_record;
 mod options;
 use open_record::{OpenKind, OpenRecord};
 // Only the Linux test-utils fixture names the geometry outside this module.
+use options::parse_options;
 #[cfg(all(feature = "test-utils", target_os = "linux"))]
 pub(crate) use options::{FixtureIndexGeometry, LocalGeometry};
-use options::{Options, parse_options};
+// The replay and test siblings name the parsed option document.
+#[cfg_attr(not(test), allow(unused_imports))]
+use options::Options;
 pub mod replay;
 #[allow(clippy::too_many_lines)]
 // Its TLS setup is inherited and outside timed calls; do not restyle the shared engine helper.
@@ -29,27 +32,34 @@ pub fn maybe_run_leased_fixture_owner() -> BackendResult<bool> {
 }
 
 use crate::backend::{BackendInfo, BackendResult, BatchAtomicity, KvBackend, native_error};
+use crate::config::DurabilityTier;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 // Only the Linux live-route boundary snapshot waits with a timeout.
 use std::time::Duration;
-use tidehunter::distributed::durability::{DurabilityConfig, DurabilityTier};
+use tidehunter::distributed::durability::DurabilityConfig;
 use tidehunter::distributed::nvmeof::NvmeofTransport;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::storage::{
     LocalInventoryConfig, NATIVE_FRAGMENT_BYTES, NATIVE_WAL_FILE_BYTES,
 };
 use tidehunter::distributed::sui;
-use tidehunter::distributed::tcp::{FabricSecurity, LiveTargetPool, PollingPolicy, Transport};
-use tidehunter::key_shape::{KeyShape, KeyType};
+use tidehunter::distributed::tcp::{LiveTargetPool, PollingPolicy, Transport};
+use tidehunter::key_shape::{KeyShape, KeySpaceConfig, KeyType};
 use tidehunter::minibytes::Bytes;
 
 // A 32-member batch of 64 KiB values must remain one native atomic batch.
 const RESEARCH_BATCH_BYTES: usize = 3 * 1024 * 1024;
 pub(super) const RESEARCH_FRAGMENT_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const RESEARCH_WAL_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+/// The paper's owner WAL geometry (1 GiB fragments, ten fragments per file).
+/// Leased live extents must be smaller than 1 GiB, so the fragment is the
+/// largest 4 KiB-aligned value below it, as the Sui runs use. The file stays
+/// ten fragments so the fragment/file ratio is the paper's.
+pub(super) const PAPER_FRAGMENT_BYTES: u64 = 1024 * 1024 * 1024 - 4096;
+pub(super) const PAPER_WAL_FILE_BYTES: u64 = 10 * PAPER_FRAGMENT_BYTES;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,16 +68,22 @@ pub(super) enum OwnerWalGeometry {
     NativeDefault,
     Research,
     SuiHarness,
+    Paper,
 }
 
 impl OwnerWalGeometry {
     fn from_layout(fragment_bytes: u64, wal_file_bytes: u64) -> Option<Self> {
-        [Self::NativeDefault, Self::Research, Self::SuiHarness]
-            .into_iter()
-            .find(|geometry| {
-                geometry.fragment_bytes() == fragment_bytes
-                    && geometry.wal_file_bytes() == wal_file_bytes
-            })
+        [
+            Self::NativeDefault,
+            Self::Research,
+            Self::SuiHarness,
+            Self::Paper,
+        ]
+        .into_iter()
+        .find(|geometry| {
+            geometry.fragment_bytes() == fragment_bytes
+                && geometry.wal_file_bytes() == wal_file_bytes
+        })
     }
 
     const fn fragment_bytes(self) -> u64 {
@@ -75,6 +91,7 @@ impl OwnerWalGeometry {
             Self::NativeDefault => NATIVE_FRAGMENT_BYTES,
             Self::Research => RESEARCH_FRAGMENT_BYTES as u64,
             Self::SuiHarness => 16 * 1024 * 1024,
+            Self::Paper => PAPER_FRAGMENT_BYTES,
         }
     }
 
@@ -83,12 +100,68 @@ impl OwnerWalGeometry {
             Self::NativeDefault => NATIVE_WAL_FILE_BYTES,
             Self::Research => RESEARCH_WAL_FILE_BYTES,
             Self::SuiHarness => 256 * 1024 * 1024,
+            Self::Paper => PAPER_WAL_FILE_BYTES,
         }
     }
 }
 
 pub fn maybe_run_storage_node() -> BackendResult<bool> {
     tcp_cluster::maybe_run_storage_node().map_err(|error| error.to_string().into())
+}
+
+fn reject_removed_inline_reads<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "live_nvmeof.inline_reads was removed: every read runs directly on the calling thread's private ring; remove the key",
+    ))
+}
+
+fn reject_removed_leased_sync<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <serde::de::IgnoredAny as Deserialize>::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "live_nvmeof.leased_sync was removed from the main line; the only durability is native. Remove the key.",
+    ))
+}
+
+fn reject_removed_leased_flush<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <serde::de::IgnoredAny as Deserialize>::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(
+        "live_nvmeof.leased_flush_min_frame_bytes was removed from the main line; the only durability is native. Remove the key.",
+    ))
+}
+
+fn accept_only_native_leased_durability<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match String::deserialize(deserializer) {
+        Ok(tier) if tier == "native" => Ok(()),
+        _ => Err(serde::de::Error::custom(
+            "live_nvmeof.leased_durability was removed from the main line; the only durability is native. Remove the key.",
+        )),
+    }
+}
+
+fn deserialize_native_tier<'de, D>(deserializer: D) -> Result<DurabilityTier, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let tier = String::deserialize(deserializer)?;
+    match tier.as_str() {
+        "native" => Ok(DurabilityTier::Native),
+        other => Err(serde::de::Error::custom(format!(
+            "prepared case durability_tier '{other}' was removed from the main line; the only durability is native. Remove the key."
+        ))),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,23 +177,41 @@ struct ExternalLiveNvmeof {
     max_inflight_requests: usize,
     #[serde(default)]
     leased_write_window: Option<usize>,
-    #[serde(default)]
-    leased_sync: tidehunter::distributed::tcp::LeasedSync,
-    #[serde(
-        default = "tidehunter::distributed::tcp::LiveClientConfig::default_leased_flush_min_frame_bytes"
-    )]
-    leased_flush_min_frame_bytes: usize,
     max_inflight_bytes: usize,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
-    #[serde(default = "default_resident_first")]
-    inline_reads: bool,
     #[serde(default)]
     queue_geometry: tidehunter::distributed::tcp::LiveQueueGeometry,
-    #[serde(default = "default_resident_first")]
-    lease_ahead: bool,
     #[serde(default)]
-    polled_writes: bool,
+    archive_io_queues: Option<u32>,
+    #[serde(default)]
+    archive_queue_size: Option<u32>,
+    #[serde(default)]
+    archive_read_io_cap: Option<u32>,
+    #[serde(
+        default,
+        rename = "inline_reads",
+        deserialize_with = "reject_removed_inline_reads"
+    )]
+    _inline_reads: (),
+    #[serde(
+        default,
+        rename = "leased_sync",
+        deserialize_with = "reject_removed_leased_sync"
+    )]
+    _leased_sync: (),
+    #[serde(
+        default,
+        rename = "leased_flush_min_frame_bytes",
+        deserialize_with = "reject_removed_leased_flush"
+    )]
+    _leased_flush_min_frame_bytes: (),
+    #[serde(
+        default,
+        rename = "leased_durability",
+        deserialize_with = "accept_only_native_leased_durability"
+    )]
+    _leased_durability: (),
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,27 +235,56 @@ struct ExternalPreparationInput {
     owner_wal_geometry: OwnerWalGeometry,
     #[serde(default)]
     owner_wal_file_bytes: Option<u64>,
-    max_admitted_batches: usize,
     coordinator_cache_bytes: usize,
-    #[serde(default = "default_coordinator_read_memory_allowance_bytes")]
-    coordinator_read_memory_allowance_bytes: usize,
+    /// Absent resolves to the worst-case live read lane charge for this owner
+    /// count, so a prepared document opens on any coordinator host.
     #[serde(default)]
-    read_lanes: Option<usize>,
+    coordinator_read_memory_allowance_bytes: Option<usize>,
     #[serde(default)]
-    pin_read_lanes: bool,
+    read_grants_per_owner: Option<usize>,
     owner_wal_member_read: tidehunter::distributed::storage::WalMemberReadPolicy,
-    /// Tier written into every owner launch file; absent means the native tier.
-    #[serde(default)]
-    durability_tier: DurabilityTier,
+    /// Prepared acknowledgement contract; absent or `native` only.
+    #[serde(
+        default,
+        rename = "durability_tier",
+        deserialize_with = "deserialize_native_tier"
+    )]
+    _durability_tier: DurabilityTier,
     polling: PollingPolicy,
+    /// Arm the PM QoS zero-latency request on the coordinator and every owner.
+    #[serde(default)]
+    cpu_dma_latency: bool,
 }
 
-fn default_resident_first() -> bool {
-    true
-}
+/// Engine direct-read constants: one private ring per pending read, one
+/// owner-wide grant table and one owner-wide pin table.
+const LIVE_READ_GRANT_METADATA_BYTES: usize = 8192 + 256;
+const LIVE_READ_PIN_METADATA_BYTES: usize = 128;
+const OWNER_LIVE_PIN_CAPACITY: usize = 16 * 1024 - 64;
+const DEFAULT_PENDING_READS: usize = 256;
+const READ_RING_RETAIN_BYTES: usize = 64 * 1024;
+const READ_PENDING_BYTES: usize = 64 * 1024 * 1024;
+const MIN_COORDINATOR_READ_ALLOWANCE_BYTES: usize = 512 * 1024 * 1024;
 
-fn default_coordinator_read_memory_allowance_bytes() -> usize {
-    512 * 1024 * 1024
+/// Worst-case coordinator read memory of the prepared live configuration: one
+/// ring per pending read, the full grant and pin tables of every owner, the
+/// cache and the pending window. An explicit smaller input value fails the
+/// admission below instead of being raised silently.
+fn coordinator_read_allowance(input: &ExternalPreparationInput) -> usize {
+    let owners = input.addresses.len();
+    let grants = input.read_grants_per_owner.unwrap_or(
+        tidehunter::distributed::remote_db::RemoteDatabaseConfig::DEFAULT_MAX_READ_GRANTS_PER_OWNER,
+    );
+    let ring_bytes = 32 * 1024 + 2 * READ_RING_RETAIN_BYTES;
+    let owner_bytes = grants
+        .saturating_mul(LIVE_READ_GRANT_METADATA_BYTES)
+        .saturating_add(OWNER_LIVE_PIN_CAPACITY.saturating_mul(LIVE_READ_PIN_METADATA_BYTES));
+    DEFAULT_PENDING_READS
+        .saturating_mul(ring_bytes)
+        .saturating_add(owners.saturating_mul(owner_bytes))
+        .saturating_add(input.coordinator_cache_bytes)
+        .saturating_add(READ_PENDING_BYTES)
+        .max(MIN_COORDINATOR_READ_ALLOWANCE_BYTES)
 }
 
 fn default_owner_max_databases() -> usize {
@@ -175,21 +295,6 @@ fn backend_name(transport: &Transport) -> &'static str {
     match transport {
         Transport::Tcp => "tidehunter_tcp",
         Transport::TcpTrusted => "tidehunter_tcp_trusted",
-        Transport::Ofi { fabric, security } => match (&fabric.backend, security) {
-            (tidehunter::distributed::tcp::FabricBackend::Verbs, FabricSecurity::MutualTls) => {
-                "tidehunter_verbs"
-            }
-            (tidehunter::distributed::tcp::FabricBackend::Verbs, FabricSecurity::Trusted) => {
-                "tidehunter_verbs_native"
-            }
-            (
-                tidehunter::distributed::tcp::FabricBackend::SoftwareTcp,
-                FabricSecurity::MutualTls,
-            ) => "tidehunter_software_tcp",
-            (tidehunter::distributed::tcp::FabricBackend::SoftwareTcp, FabricSecurity::Trusted) => {
-                "tidehunter_software_tcp_native"
-            }
-        },
     }
 }
 fn select_owner_transports(
@@ -200,28 +305,13 @@ fn select_owner_transports(
     let transports = match owner_transports {
         Some(transports) if transports.len() == owner_count => transports,
         Some(_) => return Err("owner_transports must contain one transport per owner".into()),
-        None => {
-            if matches!(
-                coordinator,
-                Transport::Ofi { fabric, .. } if fabric.source_address.is_some()
-            ) {
-                return Err(
-                    "owner_transports is required when coordinator transport binds a source address"
-                        .into(),
-                );
-            }
-            vec![coordinator.clone(); owner_count]
-        }
+        None => vec![coordinator.clone(); owner_count],
     };
     for (partition, transport) in transports.iter().enumerate() {
-        transport
-            .validate()
-            .map_err(|error| format!("owner transport {partition} unavailable: {error}"))?;
-        if !coordinator.same_protocol(transport) {
-            return Err(format!(
-                "owner transport {partition} must match coordinator provider/security"
-            )
-            .into());
+        if transport != coordinator {
+            return Err(
+                format!("owner transport {partition} must match coordinator security").into(),
+            );
         }
     }
     Ok(transports)
@@ -282,19 +372,20 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
             max_encoded_bytes: RESEARCH_BATCH_BYTES,
         });
     batch_limits.validate()?;
+    let coordinator_allowance = input
+        .coordinator_read_memory_allowance_bytes
+        .unwrap_or_else(|| coordinator_read_allowance(&input));
     if !input.guest_root.is_absolute()
         || !matches!(input.addresses.len(), 1 | 2 | 4 | 5 | 16)
         || input.max_batches_per_partition == 0
         || input.max_batches_per_partition > 1_000_000
-        || input.max_admitted_batches == 0
-        || input.max_admitted_batches > 1_000_000
         || input
-            .read_lanes
-            .is_some_and(|lanes| !(1..=1024).contains(&lanes))
+            .read_grants_per_owner
+            .is_some_and(|grants| !(1..=256).contains(&grants))
         || input
             .coordinator_cache_bytes
-            .checked_add(64 * 1024 * 1024)
-            .is_none_or(|bytes| bytes > input.coordinator_read_memory_allowance_bytes)
+            .checked_add(READ_PENDING_BYTES)
+            .is_none_or(|bytes| bytes > coordinator_allowance)
     {
         return Err("external case requires one, two, four, five or sixteen owners, absolute guest_root, supported positive limits, and budgets including the 64MiB in-flight allowance".into());
     }
@@ -306,10 +397,20 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     }) {
         return Err("invalid owner WAL file size override".into());
     }
+
     let live = &input.live_nvmeof;
     live.queue_geometry.validate()?;
-    if live.queue_geometry.poll_queues > 0 && !live.inline_reads {
-        return Err("polled live reads require inline reads".into());
+    if live
+        .archive_io_queues
+        .is_some_and(|queues| !(1..=16).contains(&queues))
+        || live
+            .archive_queue_size
+            .is_some_and(|size| !(2..=128).contains(&size))
+        || live
+            .archive_read_io_cap
+            .is_some_and(|cap| !(1..=16).contains(&cap))
+    {
+        return Err("invalid archive queue geometry".into());
     }
     if live.addresses.len() != input.addresses.len()
         || live
@@ -337,10 +438,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     if addresses.iter().collect::<HashSet<_>>().len() != addresses.len() {
         return Err("external case addresses must be unique".into());
     }
-    input
-        .transport
-        .validate()
-        .map_err(|error| format!("external case transport unavailable: {error}"))?;
     let owner_transports =
         select_owner_transports(&input.transport, input.owner_transports, addresses.len())?;
     let storage = LocalInventoryConfig {
@@ -397,8 +494,6 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     }).collect();
     let (host_id, host_nqn) = &live_identities[0];
     let live_client = tidehunter::distributed::tcp::LiveClientConfig {
-        lease_ahead: live.lease_ahead,
-        polled_writes: live.polled_writes,
         host_nqn: host_nqn.clone(),
         host_id: *host_id,
         owner_identities: live_identities
@@ -416,14 +511,13 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
             .collect(),
         max_inflight_requests: live.max_inflight_requests,
         leased_write_window: live.leased_write_window,
-        leased_sync: live.leased_sync,
-        leased_flush_min_frame_bytes: live.leased_flush_min_frame_bytes,
         max_inflight_bytes: live.max_inflight_bytes,
         connect_timeout_ms: live.connect_timeout_ms,
         io_timeout_ms: live.io_timeout_ms,
-        leased_durability: input.durability_tier,
-        inline_reads: live.inline_reads,
         queue_geometry: live.queue_geometry,
+        archive_io_queues: live.archive_io_queues,
+        archive_queue_size: live.archive_queue_size,
+        archive_read_io_cap: live.archive_read_io_cap,
     };
     tcp_cluster::prepare_external_case(
         &prepared,
@@ -431,13 +525,11 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         &addresses,
         &shape,
         storage,
-        input.max_admitted_batches,
         input.transport.clone(),
         &owner_transports,
-        input.read_lanes,
         input.owner_wal_member_read,
         input.polling,
-        DurabilityConfig::with_tier(input.durability_tier),
+        DurabilityConfig::default(),
         live_client,
     )
     .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -445,10 +537,12 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
     let remote_path = prepared.join("remote.yaml");
     let mut remote: tidehunter::distributed::remote_db::RemoteDatabaseConfig =
         serde_yaml::from_slice(&fs::read(&remote_path)?)?;
-    remote.pin_read_lanes = input.pin_read_lanes;
-    remote.read_lanes = input.read_lanes;
+    if let Some(grants) = input.read_grants_per_owner {
+        remote.read_grants_per_owner = grants;
+    }
     remote.read_cache_bytes = input.coordinator_cache_bytes;
-    remote.read_memory_allowance_bytes = input.coordinator_read_memory_allowance_bytes;
+    remote.read_memory_allowance_bytes = coordinator_allowance;
+    remote.cpu_dma_latency = input.cpu_dma_latency;
     if remote
         .read_cache_bytes
         .checked_add(remote.max_pending_read_bytes)
@@ -473,6 +567,7 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
         launch["host"]["max_databases"] = serde_yaml::to_value(live.max_databases)?;
         launch["host"]["live_target_pool"] =
             serde_yaml::to_value(owner_target_pool(live, partition)?)?;
+        launch["cpu_dma_latency"] = serde_yaml::to_value(input.cpu_dma_latency)?;
         fs::write(&launch_path, serde_yaml::to_string(&launch)?)?;
     }
     fs::rename(&prepared, output)?;
@@ -491,25 +586,14 @@ pub fn prepare_external_case_file(input: &Path, output: &Path) -> BackendResult<
 }
 // Checkpoint phase sums are charged on completion, including work begun before
 // the measurement boundary. They are not per-request latency or network clocks.
-const COORDINATOR_INTERVAL_COUNTERS: [&str; 18] = [
+const COORDINATOR_INTERVAL_COUNTERS: [&str; 7] = [
     "write_storage_wait_ns",
-    "write_publication_ns",
-    "write_dispatch_ns",
-    "write_preparation_admission_ns",
     "write_authority_prepare_ns",
     "write_authority_admit_ns",
     "write_authority_windows",
     "write_authority_batches",
-    "write_checkpoint_ns",
-    "write_checkpoint_count",
-    "write_background_checkpoint_ns",
-    "write_background_checkpoint_suffix_batches",
-    "write_durable_receipt_publication_blocked_ns",
-    "write_durable_receipt_publication_blocked_batches",
     "write_append_requests",
     "write_concurrent_admitted",
-    "write_out_of_prefix_published_batches",
-    "write_dependency_wait_batches",
 ];
 
 fn coordinator_counter_snapshot(db: &sui::Db) -> BTreeMap<&'static str, u64> {
@@ -568,10 +652,11 @@ pub struct TidehunterBackend {
     owner_sample_gate: OwnerSampleGate,
     db: Option<std::sync::Arc<sui::Db>>,
     keyspace: tidehunter::key_shape::KeySpace,
+    /// The filtered marker keyspace, present only when the options declare it.
+    relocation_marker: Option<tidehunter::key_shape::KeySpace>,
     endpoints: Vec<(u32, String)>,
     owners: usize,
     backend_name: &'static str,
-    durability_tier: DurabilityTier,
     evidence_path: PathBuf,
     effective_configuration: serde_json::Value,
     read_evidence_written: bool,
@@ -599,7 +684,6 @@ fn confirm_owner_receipts(
     receipts: &[tcp_cluster::OwnerReceipt],
     partitions: &[u32],
     endpoints: &[(u32, String)],
-    tier: DurabilityTier,
 ) -> Result<(), String> {
     if receipts.len() != partitions.len() {
         return Err(format!(
@@ -621,16 +705,145 @@ fn confirm_owner_receipts(
             .iter()
             .find(|(candidate, _)| candidate == partition)
             .map(|(_, address)| address);
-        if address != Some(&receipt.address)
-            || receipt.launch_nonce.is_empty()
-            || receipt.durability.tier != tier
-        {
+        if address != Some(&receipt.address) || receipt.launch_nonce.is_empty() {
             return Err(format!(
-                "owner receipt for partition {partition} does not match its endpoint or tier {tier}"
+                "owner receipt for partition {partition} does not match its endpoint"
             ));
         }
     }
     Ok(())
+}
+
+/// Name of the marker keyspace in the declared shape.
+const RELOCATION_MARKER_KEYSPACE: &str = "relocation_marker";
+
+/// The marker keyspace of `shape`, only when the options declare it.
+///
+/// Resolved by name, never by position: the replay backend builds
+/// multi-keyspace shapes from trace tables, so the second declared keyspace is
+/// not this one. The distributed route reopens a coordinator only with the exact
+/// recorded shape YAML (`authority configuration differs from the recorded
+/// authority`), so there is no registry reconciliation to lean on and a shape
+/// that lacks the declared name yields no marker keyspace at all.
+fn marker_keyspace(shape: &KeyShape, declared: bool) -> Option<tidehunter::key_shape::KeySpace> {
+    if !declared {
+        return None;
+    }
+    shape
+        .iter_ks()
+        .find(|descriptor| descriptor.name() == RELOCATION_MARKER_KEYSPACE)
+        .map(|descriptor| descriptor.id())
+}
+
+fn synthetic_shape(value_cache_size: usize, relocation_marker: bool) -> KeyShape {
+    let mut builder = tidehunter::key_shape::KeyShapeBuilder::new();
+    builder.add_key_space_config(
+        "root",
+        32,
+        16,
+        KeyType::uniform(64),
+        KeySpaceConfig::default().with_value_cache_size(value_cache_size),
+    );
+    if relocation_marker {
+        // The marker keyspace holds one entry and never a dataset key. Its
+        // filter stops the pass at that record, which is the deterministic
+        // terminal of a filterless dataset (`dead_wal_files_tests` uses the
+        // same construction for both tiers).
+        builder.add_key_space_config(
+            RELOCATION_MARKER_KEYSPACE,
+            32,
+            1,
+            KeyType::uniform(64),
+            KeySpaceConfig::default()
+                .with_relocation_filter(|_: &[u8], _: &[u8]| tidehunter::Decision::StopRelocation),
+        );
+    }
+    builder.build()
+}
+
+/// Expose one private registry's families through the caller's registry.
+///
+/// Every forwarder claims the same descriptor, so a caller registry holds at
+/// most one: two would append duplicate unlabeled engine series into one
+/// gathered family. A later successful open unregisters the previous forwarder
+/// so the latest open's values are the exported ones.
+struct ForwardedRegistry {
+    private: prometheus::Registry,
+    desc: prometheus::core::Desc,
+}
+
+impl ForwardedRegistry {
+    const NAME: &'static str = "tidehunter_engine_forward";
+
+    fn new(private: prometheus::Registry) -> Option<Self> {
+        let desc = prometheus::core::Desc::new(
+            Self::NAME.to_owned(),
+            "forwarded engine metric family".to_owned(),
+            Vec::new(),
+            std::collections::HashMap::new(),
+        )
+        .ok()?;
+        Some(Self { private, desc })
+    }
+
+    /// A descriptor-only stand-in used to unregister the previous forwarder.
+    fn placeholder() -> Option<Self> {
+        Self::new(prometheus::Registry::new())
+    }
+}
+
+impl prometheus::core::Collector for ForwardedRegistry {
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        vec![&self.desc]
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        self.private.gather()
+    }
+}
+
+/// Engine metrics for one remote open, isolated from every other open.
+///
+/// The engine's `register_*` macros unwrap, so a second open on one registry
+/// (a retry after a failed open) or a name the caller already registered would
+/// panic. A fresh child registry keeps those writes private.
+fn isolated_engine_metrics(
+    enabled: bool,
+) -> (
+    std::sync::Arc<tidehunter::metrics::Metrics>,
+    prometheus::Registry,
+) {
+    let private = prometheus::Registry::new();
+    let metrics = tidehunter::metrics::Metrics::new_in_enabled(&private, enabled);
+    (metrics, private)
+}
+
+/// Expose the private families on the caller's registry after the open succeeded.
+///
+/// Attach only on success, so a failed open leaves no forwarder and the retry
+/// can register. A later successful open replaces the previous forwarder: one
+/// engine family set per registry keeps every series unique and exports the
+/// latest open.
+fn forward_engine_registry(
+    registry: &prometheus::Registry,
+    private: &prometheus::Registry,
+) -> bool {
+    let Some(collector) = ForwardedRegistry::new(private.clone()) else {
+        return false;
+    };
+    if let Some(previous) = ForwardedRegistry::placeholder() {
+        let _ = registry.unregister(Box::new(previous));
+    }
+    registry.register(Box::new(collector)).is_ok()
+}
+
+/// Apply the benchmark's coordinator read-cache override to the prepared document.
+/// Every other read knob belongs to the prepared document; this row has a
+/// top-level option so a campaign can change the budget without a re-prepare.
+fn apply_read_cache_override(remote_config: &mut RemoteDatabaseConfig, cache_bytes: Option<usize>) {
+    if let Some(cache_bytes) = cache_bytes {
+        remote_config.read_cache_bytes = cache_bytes;
+    }
 }
 
 // Shared async factory interface; the existing owner harness opens synchronously.
@@ -640,12 +853,32 @@ async fn open_for(
     value: &serde_json::Value,
     registry: &prometheus::Registry,
 ) -> BackendResult<TidehunterBackend> {
+    let options = parse_options(value)?;
     open_with_shape(
         value,
         registry,
-        KeyShape::new_single(32, 16, KeyType::uniform(64)),
+        synthetic_shape(options.value_cache_size, options.relocation_marker),
     )
     .await
+}
+
+/// Opens the prepared distributed case with the caller's key shape and the
+/// index rows of the caller's native `Config`
+/// (`RemoteDatabaseConfig::with_native_index`).
+///
+/// The paper stress client measures the distributed database with its own
+/// native-sized keyspace (key length, mutex count, cells per mutex) and its
+/// own `db_parameters`; the research route's synthetic shape and default index
+/// rows would make the two sides incomparable. Everything else, including the
+/// owner receipts, the durability tier and the prepared `remote.json`, is the
+/// reviewed open path.
+pub async fn open_with_native_index(
+    value: &serde_json::Value,
+    registry: &prometheus::Registry,
+    shape: KeyShape,
+    native_index: &tidehunter::config::Config,
+) -> BackendResult<TidehunterBackend> {
+    open_with_shape_and_index(value, registry, shape, Some(native_index.clone())).await
 }
 
 #[allow(clippy::unused_async)]
@@ -654,6 +887,17 @@ async fn open_with_shape(
     value: &serde_json::Value,
     registry: &prometheus::Registry,
     shape: KeyShape,
+) -> BackendResult<TidehunterBackend> {
+    open_with_shape_and_index(value, registry, shape, None).await
+}
+
+#[allow(clippy::unused_async)]
+#[allow(clippy::too_many_lines)]
+async fn open_with_shape_and_index(
+    value: &serde_json::Value,
+    registry: &prometheus::Registry,
+    shape: KeyShape,
+    index_override: Option<tidehunter::config::Config>,
 ) -> BackendResult<TidehunterBackend> {
     let options = parse_options(value)?;
     let transport = options.transport;
@@ -673,11 +917,9 @@ async fn open_with_shape(
                 &options.path,
                 &evidence_path,
                 options.owners,
-                options.durability_tier,
                 options.max_batches_per_partition,
                 options.batch_limits,
                 LocalFixtureTuning {
-                    durable_cut: options.durable_cut,
                     geometry: options.local_geometry,
                     index: options.index,
                 },
@@ -693,7 +935,10 @@ async fn open_with_shape(
             )
         }
     };
-    if !remote_config.tls.transport.same_protocol(&transport) {
+    if let Some(native) = index_override {
+        remote_config = remote_config.with_native_index(&native);
+    }
+    if remote_config.tls.transport != transport {
         return Err(format!(
             "{} requires transport {}",
             backend_name(&transport),
@@ -718,12 +963,11 @@ async fn open_with_shape(
             &owner_receipts,
             &remote_config.storage.partitions,
             &receipt_endpoints,
-            options.durability_tier,
         )?;
     }
     let durability_receipt = serde_json::json!({
         "requested_tier": options.durability_tier.as_str(),
-        "receipt_durability": options.durability_tier.receipt_durability().as_str(),
+        "receipt_durability": "appended",
         "comparison_cohort": options.durability_tier.comparison_cohort(),
         "source": if local {
             "ordinary-file fixture; provisioned tier verified by the engine"
@@ -738,6 +982,7 @@ async fn open_with_shape(
     if let Some(occupancy) = options.owner_append_occupancy {
         remote_config.owner_append_occupancy = occupancy;
     }
+    apply_read_cache_override(&mut remote_config, options.coordinator_read_cache_bytes);
     // Top-level diagnostics are armed only after warm-up; never consume samples
     // in startup qualification, preload or warm-up via open-time configuration.
     remote_config.write_profile_limit = 0;
@@ -758,12 +1003,18 @@ async fn open_with_shape(
     }
     let coordinator_path = options.path.join("coordinator");
     let selected_backend = "tidehunter_live_nvmeof";
+    let keyspace = shape
+        .iter_ks()
+        .next()
+        .ok_or("empty distributed key shape")?
+        .id();
+    let relocation_marker = marker_keyspace(&shape, options.relocation_marker);
     let mut effective_configuration = serde_json::json!({
         "backend": selected_backend,
         "live_queue_geometry": remote_config.live_nvme.queue_geometry,
         "transport": transport.label(),
         "transport_security": transport.security_label(),
-        // Full serialized selector, so every transport knob (provider, domain, slots) is receipted.
+        // Full serialized selector, so the receipt holds the exact selection.
         "transport_config": serde_json::to_value(&transport)?,
         "owner_count": options.owners,
         "replication_factor": 1,
@@ -771,6 +1022,8 @@ async fn open_with_shape(
         "retained_history_capacity_batches_per_partition": effective_max_batches,
         "batch_atomicity_scope": "crash_recovery_only; no serializable visibility/isolation claim",
         "key_count": options.key_count,
+        "value_cache_entries_per_keyspace": options.value_cache_size,
+        "relocation_marker_keyspace": relocation_marker.is_some(),
         "key_bytes": 32,
         "keyshape_mutexes": 16,
         "keyshape_cells_per_mutex": 64,
@@ -814,34 +1067,43 @@ async fn open_with_shape(
         },
         "client": {
             "timeout_ms": remote_config.timeout.as_millis(),
-            "max_admitted_batches": remote_config.max_admitted_batches,
             "max_pending_batches": remote_config.max_pending_batches,
             "max_pending_bytes": remote_config.max_pending_bytes,
             "owner_append_occupancy": remote_config.owner_append_occupancy,
-            "pipelined_writes": remote_config.pipelined_writes,
             "leased_submit_redrain": remote_config.leased_submit_redrain,
+            "target_inflight": remote_config.target_inflight,
+            "max_wait_us": remote_config.max_wait_us,
+            "leased_min_batches_per_frame": remote_config.leased_min_batches_per_frame,
             "read_cache_bytes": remote_config.read_cache_bytes,
             "read_memory_allowance_bytes": remote_config.read_memory_allowance_bytes,
-            "read_lanes": remote_config.effective_read_lanes(),
-            "pin_read_lanes": remote_config.pin_read_lanes,
+            "read_grants_per_owner": remote_config.read_grants_per_owner,
             "max_pending_reads": remote_config.max_pending_reads,
             "max_pending_read_bytes": remote_config.max_pending_read_bytes,
             "write_profile_limit": remote_config.write_profile_limit
         },
         "coordinator_path": coordinator_path
     });
+    // The lifecycle bound is the longest a put may stay inside the engine, so
+    // it must cover the outcome deadline: two live frame timeouts plus the
+    // margin can exceed the 34.5 s lifecycle floor.
     effective_configuration["client"]["lifecycle_timeout_ms"] = serde_json::json!(
         remote_config
-            .timeout
+            .effective_outcome_timeout()
             .max(tidehunter::distributed::tcp::LIFECYCLE_TIMEOUT)
             .as_millis()
     );
+    // Recorded outside the configuration macro: its expansion already sits
+    // at serde_json's recursion limit, and one more key inside it exceeds
+    // the limit. The index assignment mirrors the lifecycle timeout above.
+    effective_configuration["client"]["leased_seal_mode"] =
+        serde_json::json!(remote_config.leased_seal_mode.as_str());
+    // The caller outcome deadline the engine fixed at open: one live frame
+    // timeout plus a margin when that is longer than the configured timeout.
+    effective_configuration["client"]["outcome_timeout_ms"] =
+        serde_json::json!(remote_config.effective_outcome_timeout().as_millis());
     let live = &remote_config.live_nvme;
     effective_configuration["live_leased_write_window"] =
         serde_json::json!(live.leased_write_window);
-    effective_configuration["live_leased_sync"] = serde_json::json!(live.leased_sync);
-    effective_configuration["live_leased_flush_min_frame_bytes"] =
-        serde_json::json!(live.leased_flush_min_frame_bytes);
     let occupancy = if live.leased_write_window.is_none() {
         RemoteDatabaseConfig::MAX_OWNER_APPEND_OCCUPANCY
     } else {
@@ -849,69 +1111,53 @@ async fn open_with_shape(
     };
     effective_configuration["live_leased_write_window_bound"] =
         serde_json::json!(live.max_inflight_requests.min(occupancy));
-    effective_configuration["live_lease_ahead"] = serde_json::json!(live.lease_ahead);
-    effective_configuration["live_polled_writes"] = serde_json::json!(live.polled_writes);
     let live_write_evidence = serde_json::json!({
-        "leased_durability": live.leased_durability,
-        "inline_reads": live.inline_reads,
-        "acknowledgement_contract": tidehunter::distributed::tcp::LiveClientConfig::acknowledgement(options.durability_tier),
+        "acknowledgement_contract": tidehunter::distributed::tcp::LiveClientConfig::acknowledgement(),
         "recovery_outcome": "an operation with a lost acknowledgement can be present after recovery: unknown outcome, not exactly-once",
     });
     fs::create_dir_all(&coordinator_path)?;
-    let keyspace = shape
-        .iter_ks()
-        .next()
-        .ok_or("empty distributed key shape")?
-        .id();
     let open_kind = if fs::read_dir(&coordinator_path)?.next().is_some() {
         OpenKind::Reopen
     } else {
         OpenKind::Create
     };
     let open_start_ns = tidehunter::distributed::remote_db::diagnostics_clock_ns();
-    let db = if local {
+    let metrics_enabled = remote_config.index.metrics_enabled;
+    let (db, isolated_registry) = if local {
         #[cfg(all(feature = "test-utils", target_os = "linux"))]
         {
-            crate::leased_fixture::open_coordinator(&coordinator_path, shape, remote_config)?
+            let (metrics, private) = isolated_engine_metrics(metrics_enabled);
+            (
+                crate::leased_fixture::open_coordinator_with_metrics(
+                    &coordinator_path,
+                    shape,
+                    remote_config,
+                    metrics,
+                )?,
+                Some(private),
+            )
         }
         #[cfg(not(all(feature = "test-utils", target_os = "linux")))]
         return Err("ordinary-file leased fixture is not compiled".into());
     } else {
-        sui::Db::open_remote(&coordinator_path, shape, remote_config).map_err(native_error)?
+        // The engine's registration macros unwrap, so they never see the
+        // caller's registry: a retry after a failed open, or a family name the
+        // caller already registered, would panic. A fresh child registry keeps
+        // those writes private; it is forwarded only once this open succeeds.
+        let (metrics, private) = isolated_engine_metrics(metrics_enabled);
+        (
+            sui::Db::open_remote_with_metrics(&coordinator_path, shape, remote_config, metrics)
+                .map_err(native_error)?,
+            Some(private),
+        )
     };
     let open_record = OpenRecord::new(open_kind, open_start_ns, &db);
     if db.live_nvmeof_stats().is_some() {
-        db.register_nvmeof_metrics(registry).map_err(native_error)?;
+        let engine = isolated_registry.as_ref().unwrap_or(registry);
+        db.register_nvmeof_metrics(engine).map_err(native_error)?;
     }
-    #[cfg(feature = "fabric")]
-    {
-        effective_configuration["fabric_provider_evidence"] =
-            match db.fabric_provider_evidence() {
-                Some(rows) => serde_json::Value::Array(
-                    rows.into_iter()
-                        .map(|evidence| {
-                            serde_json::json!({
-                                "partition": evidence.partition,
-                                "scope": "owner-monitor connection; not all lanes",
-                                "provider": evidence.provider,
-                                "open_profile": evidence.open_profile.map(|open| serde_json::json!({
-                                    "requested_tx": (open.requested_tx != 0).then_some(open.requested_tx),
-                                    "requested_rx": (open.requested_rx != 0).then_some(open.requested_rx),
-                                    "selected_tx": open.selected_tx,
-                                    "selected_rx": open.selected_rx,
-                                    "mtu": (open.mtu != 0).then_some(open.mtu),
-                                    "provider_version": (open.provider_version != 0).then_some(open.provider_version),
-                                })),
-                                "hardware_qp_send_wqes": null,
-                                "hardware_qp_receive_wqes": null,
-                                "hardware_cq_capacity": null,
-                                "hardware_geometry_observation": "not exposed by OFI endpoint setup",
-                            })
-                        })
-                        .collect(),
-                ),
-                None => serde_json::Value::Null,
-            };
+    if let Some(private) = isolated_registry.as_ref().filter(|_| metrics_enabled) {
+        forward_engine_registry(registry, private);
     }
     let database = db
         .remote_database_id()
@@ -932,17 +1178,16 @@ async fn open_with_shape(
     });
     effective_configuration["durability_tier"] =
         serde_json::json!(options.durability_tier.as_str());
-    effective_configuration["durable_cut"] = serde_json::to_value(options.durable_cut)?;
     effective_configuration["durability"] = durability_receipt;
     effective_configuration["live_write"] = live_write_evidence.clone();
     effective_configuration["durability"]["live_write"] = live_write_evidence;
     Ok(TidehunterBackend {
         db: Some(db),
         keyspace,
+        relocation_marker,
         endpoints,
         owners: options.owners,
         backend_name: selected_backend,
-        durability_tier: options.durability_tier,
         evidence_path,
         effective_configuration,
         read_evidence_written: false,
@@ -958,7 +1203,6 @@ async fn open_with_shape(
 /// Coordinator and owner WAL tuning of the local ordinary-file fixture.
 #[cfg(all(feature = "test-utils", target_os = "linux"))]
 struct LocalFixtureTuning {
-    durable_cut: Option<tidehunter::distributed::durability::DurableCutConfig>,
     geometry: Option<LocalGeometry>,
     index: Option<FixtureIndexGeometry>,
 }
@@ -968,7 +1212,6 @@ fn open_local_fixture(
     path: &Path,
     evidence: &Path,
     owner_count: usize,
-    tier: DurabilityTier,
     max_batches: usize,
     batch_limits: Option<tidehunter::distributed::codec::BatchLimits>,
     tuning: LocalFixtureTuning,
@@ -991,11 +1234,7 @@ fn open_local_fixture(
         Some(_) => return Err("local leased fixture owner count changed on reopen".into()),
         None => fresh_owners(u32::try_from(owner_count)?)?,
     };
-    let LocalFixtureTuning {
-        durable_cut,
-        geometry,
-        index,
-    } = tuning;
+    let LocalFixtureTuning { geometry, index } = tuning;
     let geometry = geometry.unwrap_or(LocalGeometry {
         fragment_bytes: NATIVE_FRAGMENT_BYTES,
         wal_file_bytes: NATIVE_WAL_FILE_BYTES,
@@ -1003,11 +1242,10 @@ fn open_local_fixture(
     let mut spec = BenchmarkGeometry {
         fragment_bytes: geometry.fragment_bytes,
         wal_file_bytes: geometry.wal_file_bytes,
-        max_admitted_batches: max_batches,
-        durable_cut,
+        max_batches_per_partition: max_batches,
         index,
     }
-    .spec(root, tier, addresses);
+    .spec(root, addresses);
     if let Some(limits) = batch_limits {
         spec.batch_limits = limits;
     }
@@ -1106,16 +1344,12 @@ impl TidehunterBackend {
             name: self.backend_name.to_owned(),
             server_version: "Tidehunter 0.1.0".to_owned(),
             client_version: env!("CARGO_PKG_VERSION").to_owned(),
-            acknowledgement: match self.durability_tier {
-                DurabilityTier::Native => "RF1 complete batch and all earlier batches appended to the configured owner Value-WAL (page cache); background fsync, explicit flush; no replication".to_owned(),
-                DurabilityTier::Synchronous => "RF1 complete Value-WAL batch persisted (covering fsync complete) on the configured owner; no replication".to_owned(),
-            },
+            acknowledgement: "RF1 complete batch and all earlier batches appended to the configured owner Value-WAL (page cache); background fsync, explicit flush; no replication".to_owned(),
             consistency: "single coordinator native index (LargeTable over the index WAL) with complete-batch owner allocation; RF1; no replication, serializable multi-key transaction, or failover".to_owned(),
             replication_factor: 1,
             measurement_boundary: format!(
-                "coordinator API on a dedicated benchmark worker through {} owner processing and the {} durability tier",
-                self.backend_name.strip_prefix("tidehunter_").unwrap_or("transport"),
-                self.durability_tier
+                "coordinator API on the phase dispatch thread with one call in flight, or on a dedicated benchmark worker when the shard admits more than one, through {} owner processing and the native durability tier",
+                self.backend_name.strip_prefix("tidehunter_").unwrap_or("transport")
             ),
             get_many_strategy: "distributed ordered grouped reads; one result per caller key".to_owned(),
             batch_atomicity: BatchAtomicity::CrashRecovery,
@@ -1125,9 +1359,32 @@ impl TidehunterBackend {
     }
 }
 
+/// Coordinator counters captured at a read-measurement boundary.
+///
+/// `crate::runner::MEASUREMENT_COORDINATOR_COUNTERS` is the source of truth: the
+/// boundary delta rejects the whole coordinator group when one exported name is
+/// absent, so the capture must be a superset of that list. `read_observation`
+/// also records a few counters that the delta does not export.
+fn captures_boundary_counter(name: &str) -> bool {
+    name == "read_singleflight_metadata_bytes"
+        || crate::runner::MEASUREMENT_COORDINATOR_COUNTERS.contains(&name)
+}
+
 impl KvBackend for TidehunterBackend {
     fn info(&self) -> BackendInfo {
         self.info()
+    }
+
+    // Every adapter call below completes inside the calling thread: the engine
+    // API is synchronous (`Db::get`, `Db::insert`, `commit`) and blocks for its
+    // io_uring flight, so the runner can issue it on the dispatch thread with
+    // one call in flight instead of waking a worker for the same wait.
+    fn dispatches_on_caller(&self) -> bool {
+        true
+    }
+
+    fn supports_read_profile(&self) -> bool {
+        true
     }
 
     #[cfg(all(target_os = "linux", feature = "test-utils"))]
@@ -1143,6 +1400,11 @@ impl KvBackend for TidehunterBackend {
 
     fn set_measurement_window(&self, open: bool) {
         self.owner_sample_gate.set_measuring(open);
+    }
+
+    fn start_relocation(&self) -> BackendResult<()> {
+        let db = self.db.as_ref().ok_or("backend is shutting down")?;
+        db.start_relocation().map_err(native_error)
     }
 
     fn read_observation(&self) -> BackendResult<serde_json::Value> {
@@ -1163,20 +1425,7 @@ impl KvBackend for TidehunterBackend {
             .and_then(serde_json::Value::as_object_mut)
         {
             db.visit_timing_metrics(|name, value| {
-                if matches!(
-                    name,
-                    "read_profile_live_inline"
-                        | "write_authority_prepare_ns"
-                        | "write_authority_admit_ns"
-                        | "write_authority_windows"
-                        | "write_authority_batches"
-                        | "read_profile_live_inline_fallback_drain"
-                        | "read_profile_live_inline_fallback_busy"
-                        | "read_profile_live_inline_fallback_grant"
-                        | "read_profile_live_inline_fallback_credit"
-                        | "read_profile_live_inline_fallback_paused"
-                        | "read_profile_live_inline_fallback_coalesced"
-                ) {
+                if captures_boundary_counter(name) {
                     coordinator.insert(name.to_owned(), serde_json::json!(value));
                 }
             });
@@ -1191,15 +1440,7 @@ impl KvBackend for TidehunterBackend {
                 "persistence_barriers": stats.persistence_barriers,
                 "wal_file_syncs": stats.wal_file_syncs,
                 "namespace_syncs": stats.namespace_syncs,
-                "inventory_witnesses": stats.inventory_witnesses,
-                "live_frontier_requests": stats.live_frontier_requests,
-                "live_frontier_installs": stats.live_frontier_installs,
-                "live_frontier_bytes": stats.live_frontier_bytes,
-                "live_frontier_deferred": stats.live_frontier_deferred,
-                "read_persist_requests": stats.read_persist_requests,
-                "cold_grant_syncs": stats.cold_grant_syncs,
-                "live_frontier_file_syncs": stats.live_frontier_file_syncs,
-                "live_frontier_namespace_syncs": stats.live_frontier_namespace_syncs,
+                "deferred_retirements": stats.deferred_retirements,
                 "scope": "summed over owners; latest epoch handle; cumulative",
             }),
             Ok(None) => serde_json::json!({"available": false, "reason": "native backend"}),
@@ -1233,9 +1474,12 @@ impl KvBackend for TidehunterBackend {
             .as_ref()
             .ok_or_else(|| std::io::Error::other("backend is shutting down"))?;
         let mut counters = BTreeMap::new();
+        let mut clocks = BTreeMap::new();
         db.visit_timing_metrics(|name, value| {
             if name.starts_with("read_profile_") {
                 counters.insert(name.to_owned(), value);
+            } else if name.starts_with("scalar_read_") || name.starts_with("bulk_read_") {
+                clocks.insert(name, value);
             }
         });
         let mut partition_counters: BTreeMap<u32, BTreeMap<String, u64>> = BTreeMap::new();
@@ -1251,192 +1495,43 @@ impl KvBackend for TidehunterBackend {
         let get = |name: &str| counters.get(name).copied().unwrap_or(0);
         let selected = get("read_profile_selected");
         let completed = get("read_profile_completed");
-        let owner_responses = get("read_profile_server_response_recheck_samples");
-        let nvme_completed = get("read_profile_nvme_completed");
         let coverage_reason = if selected == 0 {
             "no read flights selected (reads may have resolved locally or workload contained no reads)"
-        } else if owner_responses == 0 && nvme_completed > 0 {
-            "selected NVMe flights bypass owner record-read RPCs; owner timing is not applicable"
-        } else if owner_responses == 0 {
-            "no selected owner responses supplied timing"
         } else {
-            "owner timing covers selected successful responses and error responses with retained profiles; other failures have no owner timing"
+            "the engine records no transport or owner stage clocks"
         };
-        let errors = get("read_profile_errors");
-        let finalization_error = if selected != completed || errors != 0 {
-            Some(format!(
-                "incomplete read profile: {completed}/{selected} selected requests completed; {errors} selected requests failed or lacked a profile"
-            ))
-        } else {
-            None
-        };
-        let make_stages = |counters: &BTreeMap<String, u64>,
-                           owner_only: bool,
-                           coverage_reason: &str| {
-            let get = |name: &str| counters.get(name).copied().unwrap_or(0);
-            let owner_responses = get("read_profile_server_response_recheck_samples");
-            let mut stages = serde_json::Map::new();
-            for (name, sum, count, max) in [
-                (
-                    "nvme_flight",
-                    "read_profile_nvme_flight_ns",
-                    "read_profile_nvme_flight_count",
-                    Some("read_profile_nvme_flight_max_ns"),
-                ),
-                (
-                    "server_planning",
-                    "read_profile_server_planning_ns",
-                    "read_profile_server_planning_count",
-                    Some("read_profile_server_planning_max_ns"),
-                ),
-                (
-                    "server_executor_residence",
-                    "read_profile_server_executor_residence_ns",
-                    "read_profile_server_executor_residence_count",
-                    Some("read_profile_server_executor_residence_max_ns"),
-                ),
-                (
-                    "server_nowait",
-                    "read_profile_server_nowait_ns",
-                    "read_profile_server_nowait_count",
-                    Some("read_profile_server_nowait_max_ns"),
-                ),
-                (
-                    "server_async",
-                    "read_profile_server_async_ns",
-                    "read_profile_server_async_count",
-                    Some("read_profile_server_async_max_ns"),
-                ),
-                (
-                    "server_response_ready",
-                    "read_profile_server_response_ready_ns",
-                    "read_profile_server_response_ready_count",
-                    Some("read_profile_server_response_ready_max_ns"),
-                ),
-                (
-                    "actor_queue",
-                    "read_profile_actor_queue_ns",
-                    "read_profile_actor_timed_success_count",
-                    None,
-                ),
-                (
-                    "actor_service",
-                    "read_profile_actor_service_ns",
-                    "read_profile_actor_timed_success_count",
-                    None,
-                ),
-                (
-                    "inline",
-                    "read_profile_inline_ns",
-                    "read_profile_inline_completed",
-                    None,
-                ),
-                (
-                    "request_encode",
-                    "read_profile_request_encode_ns",
-                    "read_profile_request_encode_count",
-                    None,
-                ),
-                (
-                    "exchange",
-                    "read_profile_exchange_ns",
-                    "read_profile_exchange_count",
-                    None,
-                ),
-                (
-                    "response_decode",
-                    "read_profile_response_decode_ns",
-                    "read_profile_response_decode_count",
-                    None,
-                ),
-                (
-                    "record_verify",
-                    "read_profile_record_verify_ns",
-                    "read_profile_record_verify_count",
-                    None,
-                ),
-                (
-                    "server_handler",
-                    "read_profile_server_handler_ns",
-                    "read_profile_server_response_recheck_samples",
-                    None,
-                ),
-                (
-                    "server_authority_lookup",
-                    "read_profile_server_authority_lookup_ns",
-                    "read_profile_server_response_recheck_samples",
-                    None,
-                ),
-                (
-                    "server_response_recheck_wait",
-                    "read_profile_server_response_recheck_wait_ns",
-                    "read_profile_server_response_recheck_samples",
-                    None,
-                ),
-                (
-                    "server_response_recheck",
-                    "read_profile_server_response_recheck_ns",
-                    "read_profile_server_response_recheck_samples",
-                    None,
-                ),
-                (
-                    "server_record_read",
-                    "read_profile_server_record_read_ns",
-                    "read_profile_server_response_recheck_samples",
-                    None,
-                ),
-                (
-                    "transport_output_queue",
-                    "read_profile_transport_output_queue_ns",
-                    "read_profile_transport_output_queue_samples",
-                    None,
-                ),
-                (
-                    "transport_output_submit",
-                    "read_profile_transport_output_submit_ns",
-                    "read_profile_transport_output_submit_samples",
-                    None,
-                ),
-                (
-                    "transport_output_retire",
-                    "read_profile_transport_output_retire_ns",
-                    "read_profile_transport_output_retire_samples",
-                    None,
-                ),
-                (
-                    "transport_cq_call",
-                    "read_profile_transport_cq_call_ns",
-                    "read_profile_transport_cq_timed_calls",
-                    None,
-                ),
-            ] {
-                if owner_only && !name.starts_with("server_") && !name.starts_with("client_") {
-                    continue;
-                }
-                let n = get(count);
-                let available = n > 0 && counters.contains_key(sum);
-                stages.insert(name.to_owned(), serde_json::json!({
-                "available": available,
-                "sum_ns": if available { Some(get(sum)) } else { None },
-                "count": n,
-                "max_ns": if available { max.and_then(|key| counters.get(key).copied()) } else { None },
-                "unavailable_reason": if available { None } else { Some(if owner_responses == 0 { coverage_reason } else { "no observations for this stage" }) }
-            }));
-            }
-            stages
-        };
-        let stages = make_stages(&counters, false, coverage_reason);
+        let finalization_error = (selected != completed).then(|| {
+            format!("incomplete read profile: {completed}/{selected} selected reads returned their values")
+        });
+        let stages: serde_json::Map<String, serde_json::Value> = ["scalar_read", "bulk_read"]
+            .into_iter()
+            .map(|name| {
+                let clock = |suffix: &str| {
+                    let key = format!("{name}_{suffix}");
+                    clocks.get(key.as_str()).copied().unwrap_or(0)
+                };
+                let calls = clock("calls");
+                let available = selected > 0 && calls > 0;
+                let stage = serde_json::json!({
+                    "available": available,
+                    "sum_ns": available.then(|| clock("ns")),
+                    "count": if available { calls } else { 0 },
+                    "max_ns": null,
+                    "unavailable_reason": (!available).then_some(if selected == 0 {
+                        coverage_reason
+                    } else {
+                        "no observations for this stage"
+                    }),
+                });
+                (name.to_owned(), stage)
+            })
+            .collect();
         let owners: BTreeMap<String, serde_json::Value> = partition_counters
             .into_iter()
             .map(|(partition, counters)| {
-                let stages = make_stages(
-                    &counters,
-                    true,
-                    "no profiled owner responses for this partition",
-                );
                 (
                     partition.to_string(),
-                    serde_json::json!({"stages": stages, "counters": counters}),
+                    serde_json::json!({"stages": {}, "counters": counters}),
                 )
             })
             .collect();
@@ -1449,17 +1544,16 @@ impl KvBackend for TidehunterBackend {
                 "granularity": "API calls contain owner dispatch attempts and logical member indices; SQE tokens are scoped to the child/queue, slots can be reused; coalesced work is explicitly marked",
                 "membership_scope": "members and coalesced_members are logical API indices; coalesced_members identifies members joining pre-existing flights only. Within-attempt duplicates may share one physical reference, so neither membership count nor their difference is a physical I/O count. For live I/O, observed completions are unique paired nonzero (io_queue_id, io_token) events; sealed NVMe events describe logical requests, not SQEs.",
                 "limitations": "best effort; contention and bounded-cap drops are explicit; client elapsed time is not wire or media latency"},
-            "selection_policy": "first N newly admitted remote physical flights (scalar caller-owned, grouped caller-owned or actor); includes failures, excludes coordinator cache hits, index misses and coalesced followers",
-            "grouped_inline_scope": "admission origin, not exclusive caller execution: flights can be handed to the actor after cancellation or the bounded empty-progress burst; inline_ns measures submission to completion and can include actor takeover",
+            "selection_policy": "the first N reads from the owners to return, failed reads and relocation copy reads included; coordinator cache hits, index misses and reads of a retired member take no sample",
             "selected_operations": selected,
             "completed_operations": completed,
-            "coverage": {"selected_remote_requests": selected, "completed_remote_requests": completed, "nvme_completed": nvme_completed, "profiled_owner_responses": owner_responses, "reason": coverage_reason},
+            "coverage": {"selected_remote_requests": selected, "completed_remote_requests": completed, "profiled_owner_responses": 0, "reason": coverage_reason},
             "stages": stages,
             "owners": owners,
             "counters": counters,
-            "clock_scope": "local monotonic elapsed clocks in coordinator, transport and owner; grouped_inline_completed classifies grouped caller admission origin, not executing thread, because progress can be handed to the actor; inline_ns includes elapsed time until completion, not CPU time; actor queue/service are elapsed spans, not CPU time; nvme_flight runs from flight admission to terminal completion and verification, including queueing, not pure network or device time; async starts during SQE preparation before kernel acceptance and ends at CQE observation, including submission retry and progress, not physical device latency; transport CQ call is local provider-call wall time, not wire latency",
-            "overlap_semantics": "API-resolution and remote-flight prefixes are independently selected; stage scopes overlap and may be nested; sums and percentiles are not additive; host timestamps are not subtracted; global and partition snapshots are sequential rather than globally atomic",
-            "unsupported_stages": ["physical_device_io", "wire_latency", "per_stage_percentiles", "per_response_owner_response_codec", "per_response_owner_response_output"],
+            "clock_scope": "scalar_read and bulk_read are coordinator elapsed time of one adapter read call, index resolution, cache and owner reads included, for calls that start while the profile still selects reads",
+            "overlap_semantics": "stage calls include reads answered by the coordinator, so their counts differ from selected_operations; global and partition snapshots are sequential rather than globally atomic",
+            "unsupported_stages": ["transport_stages", "owner_stages", "physical_device_io", "wire_latency", "per_stage_percentiles"],
             "finalization_error": finalization_error
         }))
     }
@@ -1729,6 +1823,18 @@ impl KvBackend for TidehunterBackend {
         Ok(())
     }
 
+    async fn write_relocation_marker(&self, key: Bytes, value: Bytes) -> BackendResult<bool> {
+        let Some(keyspace) = self.relocation_marker else {
+            return Ok(false);
+        };
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("backend is shutting down"))?;
+        db.insert(keyspace, key, value).map_err(native_error)?;
+        Ok(true)
+    }
+
     async fn delete(&self, key: Bytes) -> BackendResult<()> {
         let db = self
             .db
@@ -1781,7 +1887,21 @@ impl KvBackend for TidehunterBackend {
 }
 
 impl TidehunterBackend {
-    fn close(&mut self) -> BackendResult<()> {
+    /// The distributed database this backend opened, while it is live.
+    pub fn distributed_database(&self) -> Option<&std::sync::Arc<sui::Db>> {
+        self.db.as_ref()
+    }
+
+    /// The configuration rows the open resolved and reported as evidence.
+    pub fn effective_configuration(&self) -> &serde_json::Value {
+        &self.effective_configuration
+    }
+
+    /// Graceful close: write the read evidence, drain the coordinator and
+    /// stop the leased fixture owners. Public so a paper stress client can
+    /// close at a known point and surface a failed close; `Drop` calls the
+    /// same close and records its errors in the evidence directory.
+    pub fn close(&mut self) -> BackendResult<()> {
         let mut errors = Vec::new();
         if let Err(error) = self.write_read_evidence() {
             errors.push(format!("read evidence export failed: {error}"));
@@ -1837,791 +1957,8 @@ mod replay_preparation_tests;
 mod option_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "tidehunter/metrics_tests.rs"]
+mod metrics_tests;
 
-    /// A refused preparation must fail for its own reason: a deleted key left in
-    /// a test document would make `deny_unknown_fields` refuse it instead.
-    fn refusal(input: &Path, output: &Path) -> String {
-        let error = prepare_external_case_file(input, output)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            !error.contains("unknown field"),
-            "refused for a stale key, not for its reason: {error}"
-        );
-        error
-    }
-
-    /// Owner storage samples run only at drained boundaries: inside the
-    /// measurement window the gate refuses without calling the owner.
-    #[test]
-    fn owner_sample_never_runs_inside_the_measurement_window() {
-        let gate = OwnerSampleGate::default();
-        assert_eq!(gate.sample(|| 1), Ok(1));
-        gate.set_measuring(true);
-        let mut called = false;
-        assert!(gate.sample(|| called = true).is_err());
-        assert!(!called);
-        gate.set_measuring(false);
-        assert_eq!(gate.sample(|| 2), Ok(2));
-    }
-
-    #[test]
-    fn largest_research_batch_fits_native_group_and_fragment() {
-        use tidehunter::distributed::{
-            codec::{BatchLimits, CompleteBatch, Mutation},
-            group::{CompleteGroup, GroupLimits},
-            types::{BatchId, BatchVersion},
-        };
-        let shape = KeyShape::new_single(32, 16, KeyType::uniform(64));
-        let keyspace = shape.iter_ks().next().unwrap().id();
-        let batch_limits = BatchLimits {
-            max_operations: 32,
-            max_encoded_bytes: RESEARCH_BATCH_BYTES,
-        };
-        let group_limits = GroupLimits {
-            max_batches: 32,
-            max_encoded_bytes: RESEARCH_FRAGMENT_BYTES - 8,
-        };
-        let mutations = (0..32)
-            .map(|id| Mutation::Put {
-                keyspace,
-                key: crate::workload::key_bytes(&[1; 16], 5, id),
-                value: crate::workload::value_bytes(&[1; 16], 5, id, 65_536, 1.0),
-            })
-            .collect();
-        let batch = CompleteBatch::new(
-            &shape,
-            BatchId {
-                database: [1; 16],
-                operation: [2; 16],
-            },
-            BatchVersion {
-                epoch: 1,
-                sequence: 1,
-            },
-            mutations,
-            batch_limits,
-        )
-        .unwrap();
-        assert!(batch.encoded().len() > 2 * 1024 * 1024);
-        CompleteGroup::new(&shape, vec![batch], batch_limits, group_limits).unwrap();
-        assert_eq!((1024 * 1024 * 1024) % RESEARCH_FRAGMENT_BYTES, 0);
-    }
-
-    #[test]
-    fn external_live_options_default_inline_and_reject_unknown_fields() {
-        let mut input = serde_json::json!({
-            "addresses": ["10.1.0.1"], "transport": "rdma", "service": 4420, "port_id": 4420,
-            "max_inflight_requests": 8, "max_inflight_bytes": 8388608,
-            "connect_timeout_ms": 10000, "io_timeout_ms": 10000
-        });
-        let parsed: ExternalLiveNvmeof = serde_json::from_value(input.clone()).unwrap();
-        assert!(parsed.inline_reads);
-        assert_eq!(parsed.max_databases, 1);
-        assert_eq!(
-            parsed.leased_sync,
-            tidehunter::distributed::tcp::LeasedSync::GroupFlush
-        );
-        assert_eq!(parsed.leased_flush_min_frame_bytes, 65536);
-        let mut removed = input.clone();
-        removed["export_mode"] = serde_json::json!("per_owner");
-        assert!(serde_json::from_value::<ExternalLiveNvmeof>(removed).is_err());
-        assert_eq!(
-            serde_json::to_value(parsed.queue_geometry).unwrap(),
-            serde_json::json!({"io_queues": 4, "queue_size": 128, "poll_queues": 0})
-        );
-        input["leased_flush_min_frame_bytes"] = serde_json::json!(0);
-        assert_eq!(
-            serde_json::from_value::<ExternalLiveNvmeof>(input.clone())
-                .unwrap()
-                .leased_flush_min_frame_bytes,
-            0
-        );
-        input["inline_reads"] = serde_json::json!(false);
-        assert!(
-            !serde_json::from_value::<ExternalLiveNvmeof>(input.clone())
-                .unwrap()
-                .inline_reads
-        );
-        input["leased_durability"] = serde_json::json!("native");
-        assert!(serde_json::from_value::<ExternalLiveNvmeof>(input).is_err());
-    }
-
-    #[test]
-    fn owner_wal_geometry_requires_both_layout_dimensions() {
-        for (fragment_bytes, wal_file_bytes, expected) in [
-            (
-                134217728,
-                10737418240,
-                Some(OwnerWalGeometry::NativeDefault),
-            ),
-            (4194304, 1073741824, Some(OwnerWalGeometry::Research)),
-            (16777216, 268435456, Some(OwnerWalGeometry::SuiHarness)),
-            (4194304, 10737418240, None),
-        ] {
-            assert_eq!(
-                OwnerWalGeometry::from_layout(fragment_bytes, wal_file_bytes),
-                expected
-            );
-        }
-        assert_eq!(
-            serde_json::to_value(OwnerWalGeometry::from_layout(
-                NATIVE_FRAGMENT_BYTES,
-                RESEARCH_WAL_FILE_BYTES,
-            ))
-            .unwrap(),
-            serde_json::Value::Null
-        );
-        assert_eq!(OwnerWalGeometry::from_layout(4096, 8192), None);
-    }
-
-    #[test]
-    fn external_preparation_launches_leased_owners_and_rejects_removed_keys() {
-        let guard = tempfile::TempDir::with_prefix("kv-history-").expect("test tree");
-        let root = guard.path().to_path_buf();
-        let input = root.join("input.json");
-        let config = serde_json::json!({
-            "guest_root": root.join("guest"), "addresses": ["127.0.0.1:44000"],
-            "transport": {"kind": "tcp"}, "max_batches_per_partition": 16384,
-            "max_admitted_batches": 16384,
-            "coordinator_cache_bytes": 0,
-            "owner_wal_member_read": "async", "polling": "adaptive",
-            "live_nvmeof": test_live_nvmeof(1)
-        });
-        fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
-        let output = root.join("default");
-        prepare_external_case_file(&input, &output).unwrap();
-        let launch: serde_yaml::Value =
-            serde_yaml::from_slice(&fs::read(output.join("node-0/launch.yaml")).unwrap()).unwrap();
-        assert!(launch.get("history_persistence").is_none());
-        assert!(launch.get("drop_first_append_response").is_none());
-        assert!(launch.get("node").is_none());
-        assert!(launch["host"]["live_target_pool"].is_mapping());
-        assert_eq!(launch["host"]["max_databases"].as_u64(), Some(1));
-        assert!(!output.join("external_owner_read_config.json").exists());
-        let remote: serde_json::Value =
-            serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
-        assert!(remote["live_nvme"].is_object());
-        assert!(remote["storage"].get("database").is_none());
-        // Removed inputs (history, owner-RPC reads) are rejected; live_nvmeof is required.
-        for (index, key) in [
-            "history_persistence",
-            "max_index_bytes",
-            "owner_read_workers",
-            "owner_read_resident_first",
-            "owner_read_memory_allowance_bytes",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut removed = config.clone();
-            removed[key] = serde_json::json!(1);
-            fs::write(&input, serde_json::to_vec(&removed).unwrap()).unwrap();
-            let rejected = root.join(format!("rejected-{index}"));
-            assert!(prepare_external_case_file(&input, &rejected).is_err());
-            assert!(!rejected.exists());
-        }
-        let mut no_live = config;
-        no_live.as_object_mut().unwrap().remove("live_nvmeof");
-        fs::write(&input, serde_json::to_vec(&no_live).unwrap()).unwrap();
-        let rejected = root.join("rejected-no-live");
-        refusal(&input, &rejected);
-        assert!(!rejected.exists());
-    }
-
-    #[test]
-    fn backends_require_external_remote_config() {
-        let error = validate_options(&serde_json::json!({
-            "transport": {"kind": "tcp"}, "path": "/unused"
-        }))
-        .unwrap_err();
-        assert!(error.to_string().contains("require external_remote_config"));
-    }
-
-    #[test]
-    fn external_preparation_selects_owner_wal_geometry() {
-        let guard = tempfile::TempDir::with_prefix("kv-external-wal-geometry-").expect("test tree");
-        let root = guard.path().to_path_buf();
-        let input = root.join("input.json");
-        let mut config = serde_json::json!({
-            "guest_root": root.join("guest"),
-            "addresses": ["127.0.0.1:44000", "127.0.0.1:44001"],
-            "transport": {"kind": "tcp"},
-            "max_batches_per_partition": 16384, "max_admitted_batches": 16384,
-            "coordinator_cache_bytes": 0,
-            "owner_wal_member_read": "async",
-            "polling": "adaptive",
-            "live_nvmeof": test_live_nvmeof(2)
-        });
-        for (geometry, override_bytes, fragment_bytes, wal_file_bytes) in [
-            (None, None, 134217728_u64, 10737418240_u64),
-            (
-                Some("native_default"),
-                Some(268435456_u64),
-                134217728,
-                268435456,
-            ),
-            (Some("research"), None, 4194304, 1073741824),
-            (Some("sui_harness"), None, 16777216, 268435456),
-        ] {
-            if let Some(geometry) = geometry {
-                config["owner_wal_geometry"] = serde_json::json!(geometry);
-            }
-            config["owner_wal_file_bytes"] = serde_json::json!(override_bytes);
-            fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
-            let output = root.join(format!(
-                "{}-{wal_file_bytes}",
-                geometry.unwrap_or("native_default")
-            ));
-            prepare_external_case_file(&input, &output).unwrap();
-            let remote: RemoteDatabaseConfig =
-                serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
-            assert_eq!(remote.storage.fragment_bytes, fragment_bytes);
-            assert_eq!(remote.storage.wal_file_bytes, wal_file_bytes);
-            if geometry == Some("research") {
-                assert_eq!(
-                    OwnerWalGeometry::from_layout(
-                        remote.storage.fragment_bytes,
-                        remote.storage.wal_file_bytes,
-                    ),
-                    Some(OwnerWalGeometry::Research)
-                );
-            }
-            for partition in 0..2 {
-                let launch: serde_yaml::Value = serde_yaml::from_slice(
-                    &fs::read(output.join(format!("node-{partition}/launch.yaml"))).unwrap(),
-                )
-                .unwrap();
-                assert!(launch.get("node").is_none());
-                assert_eq!(launch["partition"].as_u64(), Some(partition));
-                for (field, name) in [
-                    ("ca", "ca.der".to_owned()),
-                    ("cert", format!("tidehunter-node-{partition}.der")),
-                    ("key", format!("tidehunter-node-{partition}.pk8")),
-                ] {
-                    assert_eq!(
-                        launch["tls"][field].as_str(),
-                        root.join(format!("guest/node-{partition}/tls/{name}"))
-                            .to_str()
-                    );
-                    assert!(
-                        output
-                            .join(format!("node-{partition}/tls/{name}"))
-                            .is_file()
-                    );
-                    if field != "ca" {
-                        assert!(!output.join("tls").join(&name).exists());
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn external_preparation_rejects_invalid_owner_file_sizes() {
-        let guard = tempfile::TempDir::with_prefix("kv-invalid-wal-").expect("test tree");
-        let root = guard.path().to_path_buf();
-        let input = root.join("input.json");
-        let mut config = controller_live_preparation_input();
-        config["transport"] = serde_json::json!({"kind": "tcp"});
-        config.as_object_mut().unwrap().remove("owner_transports");
-        for bytes in [0, 134217728, 268435457, 10871635968_u64] {
-            config["owner_wal_file_bytes"] = serde_json::json!(bytes);
-            fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
-            refusal(&input, &root.join("output"));
-            assert!(!root.join("output").exists());
-        }
-    }
-
-    // Run-12 G18W-r0-219b8b655801a7844229 input with current write settings.
-    fn controller_live_preparation_input() -> serde_json::Value {
-        serde_json::json!({
-            "addresses": ["10.128.15.228:9400"],
-            "coordinator_cache_bytes": 0, "durability_tier": "native",
-            "guest_root": "/mnt/tidehunter-kv-comparison/bench-b2eec4ef24bc4f90/cells/G18W-r0-219b8b655801a7844229",
-            "live_nvmeof": {
-                "addresses": ["10.20.15.197"],
-                "connect_timeout_ms": 30000,
-                "inline_reads": true, "io_timeout_ms": 30000,
-                "max_inflight_bytes": 16777216, "max_inflight_requests": 32,
-                "port_id": 1000,
-                "queue_geometry": {"io_queues": 1, "poll_queues": 0, "queue_size": 32},
-                "service": 4420, "transport": "rdma",
-                "lease_ahead": true, "polled_writes": false
-            },
-            "max_admitted_batches": 1000000, "max_batches_per_partition": 16384,
-            "owner_transports": [{
-                "fabric": {"backend": "verbs", "source_address": "10.20.15.197"},
-                "kind": "ofi", "security": "trusted"
-            }],
-            "owner_wal_geometry": "native_default", "owner_wal_member_read": "async",
-            "polling": "adaptive",
-            "transport": {
-                "fabric": {"backend": "verbs", "source_address": "10.20.15.196"},
-                "kind": "ofi", "security": "trusted"
-            }
-        })
-    }
-
-    #[test]
-    fn external_live_input_accepts_explicit_write_settings() {
-        let mut value = controller_live_preparation_input();
-        value["live_nvmeof"]["lease_ahead"] = serde_json::json!(false);
-        value["live_nvmeof"]["polled_writes"] = serde_json::json!(true);
-        value["live_nvmeof"]["leased_write_window"] = serde_json::json!(8);
-        value["live_nvmeof"]["leased_sync"] = serde_json::json!("per_frame_fua");
-        value["live_nvmeof"]["leased_flush_min_frame_bytes"] = serde_json::json!(8192);
-        let input: ExternalPreparationInput = serde_json::from_value(value).unwrap();
-        let live = input.live_nvmeof;
-        assert!(!live.lease_ahead);
-        assert!(live.polled_writes);
-        assert_eq!(live.leased_write_window, Some(8));
-        assert_eq!(
-            live.leased_sync,
-            tidehunter::distributed::tcp::LeasedSync::PerFrameFua
-        );
-        assert_eq!(live.leased_flush_min_frame_bytes, 8192);
-    }
-
-    #[test]
-    fn external_live_input_defaults_write_settings_when_absent() {
-        let mut value = controller_live_preparation_input();
-        let live = value["live_nvmeof"].as_object_mut().unwrap();
-        live.remove("lease_ahead");
-        live.remove("polled_writes");
-        let input: ExternalPreparationInput = serde_json::from_value(value).unwrap();
-        let live = input.live_nvmeof;
-        assert!(live.lease_ahead);
-        assert!(!live.polled_writes);
-        assert_eq!(live.leased_write_window, None);
-        assert_eq!(
-            live.leased_sync,
-            tidehunter::distributed::tcp::LeasedSync::GroupFlush
-        );
-        assert_eq!(live.leased_flush_min_frame_bytes, 65536);
-    }
-
-    #[cfg(feature = "fabric")]
-    #[test]
-    fn controller_live_input_preserves_write_settings_and_owner_documents() {
-        let guard =
-            tempfile::TempDir::with_prefix("kv-controller-live-settings-").expect("test tree");
-        let root = guard.path().to_path_buf();
-        let input = root.join("input.json");
-        for (name, ahead, polled) in [("controller", true, false), ("polled", false, true)] {
-            let mut value = controller_live_preparation_input();
-            value["live_nvmeof"]["lease_ahead"] = serde_json::json!(ahead);
-            value["live_nvmeof"]["polled_writes"] = serde_json::json!(polled);
-            value["live_nvmeof"]["leased_flush_min_frame_bytes"] = serde_json::json!(8192);
-            value["live_nvmeof"]["queue_geometry"]["poll_queues"] =
-                serde_json::json!(u8::from(polled));
-            fs::write(&input, serde_json::to_vec(&value).unwrap()).unwrap();
-            let output = root.join(name);
-            prepare_external_case_file(&input, &output).unwrap();
-            let remote: serde_json::Value =
-                serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
-            assert!(remote.get("history_persistence").is_none());
-            assert_eq!(remote["live_nvme"]["lease_ahead"], ahead);
-            assert_eq!(remote["live_nvme"]["polled_writes"], polled);
-            assert_eq!(remote["live_nvme"]["leased_flush_min_frame_bytes"], 8192);
-            assert_eq!(
-                remote["live_nvme"]["queue_geometry"],
-                value["live_nvmeof"]["queue_geometry"]
-            );
-            let launch: serde_yaml::Value =
-                serde_yaml::from_slice(&fs::read(output.join("node-0/launch.yaml")).unwrap())
-                    .unwrap();
-            assert!(launch.get("history_persistence").is_none());
-            assert!(launch.get("node").is_none());
-            let pool = &launch["host"]["live_target_pool"];
-            assert!(pool.is_mapping());
-            assert!(pool.get("export_mode").is_none());
-            assert!(pool.get("host_nqn").is_none());
-            assert_eq!(remote["storage"]["fragment_bytes"], 134217728);
-        }
-    }
-
-    #[test]
-    fn external_coordinator_cache_requires_explicit_adequate_allowance() {
-        let guard = tempfile::TempDir::with_prefix("kv-external-cache-budget-").expect("test tree");
-        let root = guard.path().to_path_buf();
-        let input = root.join("input.json");
-        let mut config = serde_json::json!({
-            "guest_root": root.join("guest"),
-            "addresses": (0..5).map(|i| format!("127.0.0.1:{}", 44000 + i)).collect::<Vec<_>>(),
-            "transport": {"kind": "tcp"},
-            "owner_wal_geometry": "research",
-            "max_batches_per_partition": 16384, "max_admitted_batches": 16384,
-            "coordinator_cache_bytes": 1024_u64 * 1024 * 1024,
-            "owner_wal_member_read": "async",
-            "polling": "adaptive",
-            "live_nvmeof": test_live_nvmeof(5)
-        });
-        let write_input = |value: &serde_json::Value| {
-            fs::write(&input, serde_json::to_vec(value).unwrap()).unwrap();
-        };
-        let default_input: ExternalPreparationInput =
-            serde_json::from_value(config.clone()).unwrap();
-        assert_eq!(
-            default_input.coordinator_read_memory_allowance_bytes,
-            512 * 1024 * 1024
-        );
-        write_input(&config);
-        refusal(&input, &root.join("default-large"));
-        config["coordinator_read_memory_allowance_bytes"] =
-            serde_json::json!(1024_u64 * 1024 * 1024);
-        write_input(&config);
-        refusal(&input, &root.join("insufficient"));
-        config["coordinator_cache_bytes"] = serde_json::json!(usize::MAX);
-        config["coordinator_read_memory_allowance_bytes"] = serde_json::json!(usize::MAX);
-        write_input(&config);
-        refusal(&input, &root.join("overflow"));
-        config["coordinator_cache_bytes"] = serde_json::json!(1024_u64 * 1024 * 1024);
-        let allowance = 1024_u64 * 1024 * 1024 + 64 * 1024 * 1024;
-        config["coordinator_read_memory_allowance_bytes"] = serde_json::json!(allowance);
-        write_input(&config);
-        let output = root.join("explicit");
-        prepare_external_case_file(&input, &output).unwrap();
-        let remote: serde_json::Value =
-            serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
-        assert_eq!(remote["read_cache_bytes"], 1024_u64 * 1024 * 1024);
-        assert_eq!(remote["read_memory_allowance_bytes"], allowance);
-        {
-            config["live_nvmeof"] = serde_json::json!({
-                "addresses": ["10.1.0.1", "10.1.0.2", "10.1.0.3", "10.1.0.4", "10.1.0.5"],
-                "transport": "rdma", "service": 4420, "port_id": 4420,
-                "max_inflight_requests": 8, "max_inflight_bytes": 8388608,
-                "connect_timeout_ms": 10000, "io_timeout_ms": 10000
-            });
-            write_input(&config);
-            let output = root.join("live");
-            prepare_external_case_file(&input, &output).unwrap();
-            let remote: serde_json::Value =
-                serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap()).unwrap();
-            assert_eq!(remote["live_nvme"]["leased_durability"], "native");
-            assert_eq!(remote["pin_read_lanes"], false);
-            assert!(remote.get("read_lanes").is_none());
-            assert_eq!(remote["live_nvme"]["inline_reads"], true);
-            assert_eq!(remote["live_nvme"]["lease_ahead"], true);
-            assert_eq!(remote["live_nvme"]["polled_writes"], false);
-            assert_eq!(remote["live_nvme"]["leased_sync"], "group_flush");
-            assert_eq!(remote["live_nvme"]["leased_flush_min_frame_bytes"], 65536);
-            assert_eq!(
-                remote["live_nvme"]["queue_geometry"],
-                serde_json::json!({"io_queues": 4, "queue_size": 128, "poll_queues": 0})
-            );
-            let host_nqn = remote["live_nvme"]["host_nqn"].as_str().unwrap();
-            assert!(host_nqn.starts_with("nqn.2014-08.org.nvmexpress:uuid:"));
-            for partition in 0..5 {
-                let launch: serde_yaml::Value = serde_yaml::from_slice(
-                    &fs::read(output.join(format!("node-{partition}/launch.yaml"))).unwrap(),
-                )
-                .unwrap();
-                let owner: tidehunter::distributed::tcp::OwnerHostConfig =
-                    serde_yaml::from_value(launch["host"].clone()).unwrap();
-                assert_eq!(owner.max_databases, 1);
-                let target = &launch["host"]["live_target_pool"];
-                assert_eq!(
-                    target["address"].as_str().unwrap(),
-                    format!("10.1.0.{}", partition + 1)
-                );
-                assert_eq!(target["transport"].as_str().unwrap(), "rdma");
-                assert!(target.get("host_nqn").is_none());
-                assert_eq!(
-                    target["commissioning_service_base"].as_u64(),
-                    Some(4421 + 2 * partition)
-                );
-            }
-            for count in [1, 2, 4, 16] {
-                config["addresses"] = serde_json::json!(
-                    (0..count)
-                        .map(|owner| format!("10.1.0.1:{}", 9400 + owner))
-                        .collect::<Vec<_>>()
-                );
-                config["live_nvmeof"]["addresses"] = serde_json::json!(vec!["10.1.0.1"; count]);
-                write_input(&config);
-                let colocated = root.join(format!("colocated-{count}"));
-                prepare_external_case_file(&input, &colocated).unwrap();
-                let remote: serde_json::Value =
-                    serde_json::from_slice(&fs::read(colocated.join("remote.json")).unwrap())
-                        .unwrap();
-                let identities = remote["live_nvme"]["owner_identities"].as_object().unwrap();
-                assert_eq!(identities.len(), count);
-                let mut nqns = HashSet::new();
-                for owner in 0..count {
-                    let launch: serde_yaml::Value = serde_yaml::from_slice(
-                        &fs::read(colocated.join(format!("node-{owner}/launch.yaml"))).unwrap(),
-                    )
-                    .unwrap();
-                    let target = &launch["host"]["live_target_pool"];
-                    let identity = &identities[&owner.to_string()];
-                    assert!(nqns.insert(identity["host_nqn"].as_str().unwrap()));
-                    assert_eq!(
-                        target["public_service_base"].as_u64(),
-                        Some(4420 + 2 * owner as u64)
-                    );
-                    assert_eq!(
-                        target["public_port_base"].as_u64(),
-                        Some(4420 + 2 * owner as u64)
-                    );
-                    assert_eq!(
-                        launch["host"]["root"].as_str().unwrap(),
-                        root.join(format!("guest/node-{owner}/storage"))
-                            .to_str()
-                            .unwrap()
-                    );
-                }
-            }
-            config["addresses"] = serde_json::json!(
-                (1..=5)
-                    .map(|owner| format!("10.1.0.{owner}:9400"))
-                    .collect::<Vec<_>>()
-            );
-            config["live_nvmeof"]["addresses"] =
-                serde_json::json!(["10.1.0.1", "10.1.0.2", "10.1.0.3", "10.1.0.4", "10.1.0.5"]);
-            config["live_nvmeof"]["queue_geometry"] =
-                serde_json::json!({"io_queues": 4, "queue_size": 32, "poll_queues": 0});
-            config["pin_read_lanes"] = serde_json::json!(true);
-            config["read_lanes"] = serde_json::json!(4);
-            for tier in ["native", "synchronous"] {
-                for inline_reads in [true, false] {
-                    config["live_nvmeof"]["inline_reads"] = serde_json::json!(inline_reads);
-                    config["durability_tier"] = serde_json::json!(tier);
-                    write_input(&config);
-                    let output = root.join(format!("live-{tier}-{inline_reads}"));
-                    prepare_external_case_file(&input, &output).unwrap();
-                    let remote: serde_json::Value =
-                        serde_json::from_slice(&fs::read(output.join("remote.json")).unwrap())
-                            .unwrap();
-                    assert_eq!(remote["live_nvme"]["leased_durability"], tier);
-                    assert_eq!(remote["pin_read_lanes"], true);
-                    assert_eq!(remote["read_lanes"], 4);
-                    assert_eq!(remote["live_nvme"]["inline_reads"], inline_reads);
-                    assert_eq!(
-                        remote["live_nvme"]["queue_geometry"],
-                        config["live_nvmeof"]["queue_geometry"]
-                    );
-                    let client: tidehunter::distributed::tcp::LiveClientConfig =
-                        serde_json::from_value(remote["live_nvme"].clone()).unwrap();
-                    assert_eq!(client.queue_geometry.io_queues, 4);
-                    assert_eq!(client.queue_geometry.queue_size, 32);
-                    assert_eq!(client.queue_geometry.poll_queues, 0);
-                }
-            }
-            config["addresses"][1] = config["addresses"][0].clone();
-            write_input(&config);
-            let invalid = root.join("live-duplicate");
-            refusal(&input, &invalid);
-            assert!(!invalid.exists());
-            config["addresses"] = serde_json::json!(["127.0.0.1:44000"]);
-            config["live_nvmeof"]["addresses"] = serde_json::json!(["10.1.0.1"]);
-            config["live_nvmeof"]["max_inflight_bytes"] = serde_json::json!(32 * 1024);
-            write_input(&config);
-            let undersized = root.join("live-undersized");
-            refusal(&input, &undersized);
-            assert!(!undersized.exists());
-            let required =
-                (2 * (RESEARCH_BATCH_BYTES + 8) + 3 * 4095).max(RESEARCH_FRAGMENT_BYTES + 4095);
-            config["live_nvmeof"]["max_inflight_bytes"] = serde_json::json!(required - 1);
-            write_input(&config);
-            let below_boundary = root.join("live-below-boundary");
-            refusal(&input, &below_boundary);
-            assert!(!below_boundary.exists());
-            config["live_nvmeof"]["max_inflight_bytes"] = serde_json::json!(required);
-            write_input(&config);
-            let one = root.join("one-owner");
-            prepare_external_case_file(&input, &one).unwrap();
-            let remote: tidehunter::distributed::remote_db::RemoteDatabaseConfig =
-                serde_json::from_slice(&fs::read(one.join("remote.json")).unwrap()).unwrap();
-            assert_eq!(remote.endpoints.len(), 1);
-            assert!(remote.validate().is_ok());
-            assert_eq!(
-                remote.storage.batch_limits.max_encoded_bytes,
-                RESEARCH_BATCH_BYTES
-            );
-            assert!(one.join("node-0/launch.yaml").exists());
-            assert!(!one.join("node-1").exists());
-        }
-    }
-
-    #[test]
-    fn rejects_authority_limit_above_engine_bound_before_emitting_launch_files() {
-        let guard = tempfile::TempDir::with_prefix("kv-external-limit-").expect("test tree");
-        let root = guard.path().to_path_buf();
-        let input = root.join("input.json");
-        let output = root.join("prepared");
-        let config = serde_json::json!({
-            "guest_root": root.join("guest"),
-            "addresses": (0..5).map(|i| format!("127.0.0.1:{}", 44000 + i)).collect::<Vec<_>>(),
-            "transport": {"kind":"tcp"},
-            "max_batches_per_partition": 16384,
-            "max_admitted_batches": 1_048_576,
-            "coordinator_cache_bytes": 0,
-            "owner_wal_member_read": "async",
-            "polling": "adaptive",
-            "live_nvmeof": test_live_nvmeof(5)
-        });
-        fs::write(&input, serde_json::to_vec(&config).unwrap()).unwrap();
-        let result = prepare_external_case_file(&input, &output);
-        let output_exists = output.exists();
-        assert!(result.is_err());
-        assert!(!output_exists);
-    }
-
-    fn receipt(partition: u32, address: &str, tier: DurabilityTier) -> tcp_cluster::OwnerReceipt {
-        tcp_cluster::OwnerReceipt {
-            partition,
-            address: address.to_owned(),
-            launch_nonce: "n".to_owned(),
-            pid: 1,
-            boot_id: "b".to_owned(),
-            started_unix_ns: 1,
-            durability: tcp_cluster::ReceiptDurability {
-                tier,
-                max_unsynced_age_ms: None,
-                max_pending_completions: 8,
-            },
-        }
-    }
-
-    #[test]
-    fn one_owner_receipt_cannot_confirm_several_partitions_or_foreign_identities() {
-        let endpoints = vec![
-            (0, "10.0.0.1:9400".to_owned()),
-            (1, "10.0.0.2:9400".to_owned()),
-        ];
-        let good = [
-            receipt(0, "10.0.0.1:9400", DurabilityTier::Synchronous),
-            receipt(1, "10.0.0.2:9400", DurabilityTier::Synchronous),
-        ];
-        let confirm = |receipts: &[tcp_cluster::OwnerReceipt], tier| {
-            confirm_owner_receipts(receipts, &[0, 1], &endpoints, tier)
-        };
-        assert!(confirm(&good, DurabilityTier::Synchronous).is_ok());
-        // The same receipt listed for both partitions.
-        let copied = [good[0].clone(), good[0].clone()];
-        assert!(confirm(&copied, DurabilityTier::Synchronous).is_err());
-        // A receipt from another endpoint or another tier.
-        let foreign = [
-            good[0].clone(),
-            receipt(1, "10.0.0.9:9400", DurabilityTier::Synchronous),
-        ];
-        assert!(confirm(&foreign, DurabilityTier::Synchronous).is_err());
-        assert!(confirm(&good, DurabilityTier::Native).is_err());
-        // A missing receipt, and a receipt with no launch nonce.
-        assert!(confirm(&good[..1], DurabilityTier::Synchronous).is_err());
-        let mut unlaunched = good;
-        unlaunched[1].launch_nonce.clear();
-        assert!(confirm(&unlaunched, DurabilityTier::Synchronous).is_err());
-    }
-
-    #[test]
-    fn owner_transport_selection_never_reuses_a_bound_coordinator_source() {
-        let coordinator = Transport::Ofi {
-            fabric: tidehunter::distributed::tcp::FabricConfig {
-                backend: tidehunter::distributed::tcp::FabricBackend::Verbs,
-                domain: Some("mlx5_0".into()),
-                source_address: Some(std::net::IpAddr::from([10, 0, 0, 1])),
-                slots: None,
-            },
-            security: FabricSecurity::Trusted,
-        };
-        assert!(select_owner_transports(&coordinator, None, 2).is_err());
-        assert!(select_owner_transports(&Transport::Tcp, Some(vec![Transport::Tcp]), 2).is_err());
-
-        let tcp = select_owner_transports(&Transport::Tcp, None, 2).unwrap();
-        assert_eq!(tcp, [Transport::Tcp, Transport::Tcp]);
-    }
-
-    #[cfg(feature = "fabric")]
-    #[test]
-    fn owner_transport_selection_preserves_host_local_bindings() {
-        use tidehunter::distributed::tcp::{FabricBackend, FabricConfig};
-
-        let coordinator = Transport::Ofi {
-            fabric: FabricConfig {
-                backend: FabricBackend::Verbs,
-                domain: Some("coordinator0".into()),
-                source_address: Some(std::net::IpAddr::from([10, 0, 0, 1])),
-                slots: None,
-            },
-            security: FabricSecurity::Trusted,
-        };
-        let owner_transports = vec![
-            Transport::Ofi {
-                fabric: FabricConfig {
-                    backend: FabricBackend::Verbs,
-                    domain: Some("owner0".into()),
-                    source_address: Some(std::net::IpAddr::from([10, 1, 0, 1])),
-                    slots: None,
-                },
-                security: FabricSecurity::Trusted,
-            },
-            Transport::Ofi {
-                fabric: FabricConfig {
-                    backend: FabricBackend::Verbs,
-                    domain: Some("owner1".into()),
-                    source_address: Some(std::net::IpAddr::from([10, 2, 0, 1])),
-                    slots: None,
-                },
-                security: FabricSecurity::Trusted,
-            },
-        ];
-        let selected =
-            select_owner_transports(&coordinator, Some(owner_transports.clone()), 2).unwrap();
-        assert_eq!(selected, owner_transports);
-    }
-
-    #[test]
-    fn coordinator_interval_requires_monotone_complete_boundary_snapshots() {
-        let baseline = COORDINATOR_INTERVAL_COUNTERS
-            .into_iter()
-            .map(|key| (key, 10))
-            .collect::<BTreeMap<_, _>>();
-        let end = COORDINATOR_INTERVAL_COUNTERS
-            .into_iter()
-            .map(|key| (key, 15))
-            .collect::<BTreeMap<_, _>>();
-        let delta = coordinator_interval_delta(&baseline, &end).unwrap();
-        assert_eq!(delta.len(), COORDINATOR_INTERVAL_COUNTERS.len());
-        assert!(delta.values().all(|value| *value == 5));
-        for name in [
-            "write_authority_prepare_ns",
-            "write_authority_admit_ns",
-            "write_authority_windows",
-            "write_authority_batches",
-        ] {
-            assert_eq!(delta[name], 5);
-        }
-
-        let mut missing = end.clone();
-        missing.remove(COORDINATOR_INTERVAL_COUNTERS[0]);
-        assert!(coordinator_interval_delta(&baseline, &missing).is_err());
-
-        let mut reset = end;
-        reset.insert(COORDINATOR_INTERVAL_COUNTERS[0], 9);
-        assert!(coordinator_interval_delta(&baseline, &reset).is_err());
-    }
-
-    #[cfg(not(feature = "fabric"))]
-    #[test]
-    fn rejects_selected_ofi_before_services_when_feature_is_disabled() {
-        // parse_options rejects a missing external_remote_config (and, without
-        // nvmeof, the whole backend) before it reaches the transport, so check
-        // the transport guard it then applies directly.
-        let transport: Transport = serde_json::from_value(serde_json::json!({
-            "kind": "ofi",
-            "fabric": {"backend": "verbs", "domain": "mlx5_0"},
-            "security": "mutual-tls"
-        }))
-        .unwrap();
-        let error = transport.validate().unwrap_err().to_string();
-        assert!(
-            error.contains("OFI transport requires experimental-fabric"),
-            "{error}"
-        );
-        assert!(Transport::Tcp.validate().is_ok());
-    }
-}
+#[cfg(test)]
+mod tests;

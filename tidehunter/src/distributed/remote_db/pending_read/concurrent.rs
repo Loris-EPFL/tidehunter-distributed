@@ -13,8 +13,10 @@
 use super::*;
 
 impl ConcurrentRemoteDatabase {
-    /// Arm the finite read-profile sample. Called once before serving.
+    /// Arm the finite read-profile sample and the lock evidence; zero disarms
+    /// both.
     pub fn set_read_profile_limit(&self, limit: u64) {
+        crate::lock_metrics::arm(crate::lock_metrics::EvidenceSource::ReadProfile, limit != 0);
         self.reads
             .state
             .diagnostics
@@ -25,12 +27,26 @@ impl ConcurrentRemoteDatabase {
             .diagnostics
             .remaining
             .store(limit, Ordering::Relaxed);
+        self.reads
+            .state
+            .diagnostics
+            .completed
+            .store(0, Ordering::Relaxed);
         self.reads.state.trace.arm(limit);
     }
 
     /// True while a finite read-profile sample is armed.
     pub(crate) fn read_profile_enabled(&self) -> bool {
         self.reads.state.diagnostics.limit.load(Ordering::Relaxed) != 0
+    }
+
+    /// True while the finite read-profile sample still selects reads.
+    ///
+    /// The per-read stage timers use this gate, so they disarm at the sample
+    /// limit instead of timing every later read. `read_profile_enabled` stays
+    /// the export's "a sample was requested" flag.
+    pub(crate) fn read_profile_timing(&self) -> bool {
+        self.reads.state.diagnostics.timing()
     }
 
     /// Cumulative first-N sampled counters; never per-request means.

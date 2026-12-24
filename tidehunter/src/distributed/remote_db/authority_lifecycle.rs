@@ -25,15 +25,20 @@ pub(crate) use namespace::{NamespaceGuard, NamespaceMode};
 use super::coordinator_io::CoordinatorIoCategory;
 use super::fencing_generations::{AUTHORITY_FORMAT, read_authority_manifest};
 use super::{AuthorityManifest, MANIFEST, RemoteDatabaseConfig, RemoteEndpoint, persist_manifest};
+use crate::distributed::shape_compat;
 use crate::distributed::storage::{LocalDbError, LocalInventoryConfig, read_metadata};
+use crate::distributed::tcp::host::catalog::{
+    PersistedDatabaseLiveTarget, PersistedTier, synchronous_tier_removed,
+};
 use crate::distributed::tcp::{
     DatabaseLiveTarget, DatabaseProvisionSpec, HostClient, LiveInitiatorIdentity, TlsFiles,
     host_identity,
 };
+use crate::key_shape::{KeyShape, KeySpace};
 use crate::lock::DbLock;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -59,12 +64,74 @@ pub enum AuthorityLifecycle {
 /// the routing configuration: credential references (never key bytes), the
 /// lifecycle timeout, each owner's trust principal and the exact live target
 /// sent in its provision.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct OwnerControlConfig {
     pub tls: TlsFiles,
     pub timeout: Duration,
     pub principals: BTreeMap<u32, [u8; 32]>,
     pub live_targets: BTreeMap<u32, DatabaseLiveTarget>,
+    pub(crate) legacy_tiers: BTreeMap<u32, PersistedTier>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedOwnerControlConfig {
+    tls: TlsFiles,
+    timeout: Duration,
+    principals: BTreeMap<u32, [u8; 32]>,
+    live_targets: BTreeMap<u32, PersistedDatabaseLiveTarget>,
+}
+
+impl Serialize for OwnerControlConfig {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        PersistedOwnerControlConfig {
+            tls: self.tls.clone(),
+            timeout: self.timeout,
+            principals: self.principals.clone(),
+            live_targets: self
+                .live_targets
+                .iter()
+                .map(|(partition, target)| {
+                    (
+                        *partition,
+                        PersistedDatabaseLiveTarget {
+                            initiator_nqn: target.initiator_nqn.clone(),
+                            initiator_id: target.initiator_id,
+                            durability_tier: self.legacy_tiers.get(partition).copied(),
+                        },
+                    )
+                })
+                .collect(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for OwnerControlConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = PersistedOwnerControlConfig::deserialize(deserializer)?;
+        let mut live_targets = BTreeMap::new();
+        let mut legacy_tiers = BTreeMap::new();
+        for (partition, target) in raw.live_targets {
+            let (runtime, tier) = target.into_runtime();
+            live_targets.insert(partition, runtime);
+            if let Some(tier) = tier {
+                legacy_tiers.insert(partition, tier);
+            }
+        }
+        Ok(Self {
+            tls: raw.tls,
+            timeout: raw.timeout,
+            principals: raw.principals,
+            live_targets,
+            legacy_tiers,
+        })
+    }
 }
 
 /// Only the lifecycle of any authority manifest, for ancestor checks and
@@ -179,10 +246,11 @@ pub(super) struct OpenedAuthority {
     pub(super) path: PathBuf,
     pub(super) manifest: AuthorityManifest,
     pub(super) namespace: NamespaceGuard,
+    pub(super) shape: KeyShape,
+    pub(super) exposed: HashMap<String, KeySpace>,
 }
 
-/// Configured initiator and requested tier of every partition, exactly as
-/// sent in its provision.
+/// Configured initiator of every partition, exactly as sent in its provision.
 fn live_targets(config: &RemoteDatabaseConfig) -> BTreeMap<u32, DatabaseLiveTarget> {
     config
         .endpoints
@@ -197,7 +265,6 @@ fn live_targets(config: &RemoteDatabaseConfig) -> BTreeMap<u32, DatabaseLiveTarg
             let target = DatabaseLiveTarget {
                 initiator_nqn,
                 initiator_id,
-                durability_tier: live.leased_durability,
             };
             (endpoint.partition, target)
         })
@@ -287,6 +354,19 @@ fn resolve_identity(
 
 /// Send the exact provision of every partition, in endpoint order. Owners
 /// acknowledge an identical retry; a timeout keeps the manifest and retries.
+fn reject_legacy_synchronous(manifest: &AuthorityManifest) -> Result<(), LocalDbError> {
+    if manifest.owner_control.as_ref().is_some_and(|control| {
+        control
+            .legacy_tiers
+            .values()
+            .any(|tier| *tier == PersistedTier::Synchronous)
+    }) {
+        let error = synchronous_tier_removed(&manifest.storage.database);
+        return Err(LocalDbError::with_kind(error.kind(), error.to_string()));
+    }
+    Ok(())
+}
+
 fn provision_owners(
     config: &RemoteDatabaseConfig,
     manifest: &AuthorityManifest,
@@ -297,6 +377,14 @@ fn provision_owners(
         .as_ref()
         .ok_or_else(|| invalid_data("provisioning authority has no owner control data"))?;
     for (index, endpoint) in manifest.endpoints.iter().enumerate() {
+        if control
+            .legacy_tiers
+            .get(&endpoint.partition)
+            .is_some_and(|tier| *tier == PersistedTier::Synchronous)
+        {
+            let error = synchronous_tier_removed(&manifest.storage.database);
+            return Err(LocalDbError::with_kind(error.kind(), error.to_string()));
+        }
         let live_target = control
             .live_targets
             .get(&endpoint.partition)
@@ -345,9 +433,10 @@ fn acquire_authority_lock(
 pub(super) fn open_authority(
     path: &Path,
     config: &mut RemoteDatabaseConfig,
-    shape_yaml: &str,
-    new_manifest: impl FnOnce(&RemoteDatabaseConfig) -> AuthorityManifest,
+    declared_shape: &KeyShape,
+    new_manifest: impl FnOnce(&RemoteDatabaseConfig, &str) -> AuthorityManifest,
 ) -> Result<OpenedAuthority, LocalDbError> {
+    let declared = declared_shape.clone();
     let namespace = NamespaceGuard::acquire(path, NamespaceMode::Open)?;
     step(AuthorityStep::OpenAfterNamespace)?;
     let lock = acquire_authority_lock(namespace.target(), &config.index)?;
@@ -375,18 +464,49 @@ pub(super) fn open_authority(
                 format!("database at {} was dropped", path.display()),
             ));
         }
+        reject_legacy_synchronous(&manifest)?;
         resolve_identity(config, manifest.storage.database)?;
+        if manifest.storage != config.storage
+            || manifest.endpoints != config.endpoints
+            || manifest
+                .live_nvme_identity
+                .as_ref()
+                .map(|(host_nqn, host_id)| (host_nqn.as_str(), *host_id))
+                != Some((config.live_nvme.host_nqn.as_str(), config.live_nvme.host_id))
+            || config.live_nvme.owner_identities != manifest.live_nvme_owner_identities
+        {
+            return Err(invalid_input(
+                "authority configuration differs from the recorded authority",
+            ));
+        }
+        let registry = shape_compat::parse_shape(&manifest.shape_yaml, "authority manifest shape")
+            .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
+        let reconciled =
+            shape_compat::reconcile(declared.clone(), Some(&registry)).map_err(|error| {
+                LocalDbError::with_kind(error.kind(), format!("schema reconciliation: {error}"))
+            })?;
+        let canonical_yaml = reconciled
+            .shape
+            .to_yaml()
+            .map_err(LocalDbError::component)?;
         let mut manifest = manifest;
-        if lifecycle == AuthorityLifecycle::Provisioning {
-            if manifest.storage != config.storage
-                || manifest.endpoints != config.endpoints
-                || manifest.shape_yaml != shape_yaml
-            {
-                return Err(invalid_input(
-                    "authority configuration differs from the provisioning record",
-                ));
+        let mut provisioning = lifecycle == AuthorityLifecycle::Provisioning;
+        if reconciled.appended {
+            // The extended manifest and the incomplete provisioning marker are
+            // one durable write before any owner sees the new shape.
+            manifest.shape_yaml = canonical_yaml.clone();
+            manifest.lifecycle = Some(AuthorityLifecycle::Provisioning);
+            persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
+            step(AuthorityStep::ProvisionAfterManifest)?;
+            provisioning = true;
+        }
+        if provisioning {
+            if manifest.shape_yaml != canonical_yaml {
+                manifest.shape_yaml = canonical_yaml.clone();
+                persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
+                step(AuthorityStep::ProvisionAfterManifest)?;
             }
-            provision_owners(config, &manifest, shape_yaml)?;
+            provision_owners(config, &manifest, &canonical_yaml)?;
             manifest.lifecycle = Some(AuthorityLifecycle::Ready);
             persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
             step(AuthorityStep::ProvisionAfterReady)?;
@@ -396,6 +516,8 @@ pub(super) fn open_authority(
             path,
             manifest,
             namespace,
+            shape: reconciled.shape,
+            exposed: reconciled.exposed,
         });
     }
     // A new database. Only the lock, a pending manifest and nested
@@ -417,12 +539,20 @@ pub(super) fn open_authority(
             "storage.database is provisioned and must not appear in remote configuration",
         ));
     }
+    let reconciled = shape_compat::reconcile(declared, None).map_err(|error| {
+        LocalDbError::with_kind(error.kind(), format!("schema validation: {error}"))
+    })?;
+    let canonical_yaml = reconciled
+        .shape
+        .to_yaml()
+        .map_err(LocalDbError::component)?;
     let tls = resolved_tls(&config.tls)?;
     let mut control = OwnerControlConfig {
         tls,
         timeout: config.timeout,
         principals: BTreeMap::new(),
         live_targets: live_targets(config),
+        legacy_tiers: BTreeMap::new(),
     };
     // Preflight: authenticated host status of every owner before any state.
     for endpoint in &config.endpoints {
@@ -431,13 +561,13 @@ pub(super) fn open_authority(
     }
     step(AuthorityStep::ProvisionAfterPreflight)?;
     config.storage.database = random_database()?;
-    let mut manifest = new_manifest(config);
+    let mut manifest = new_manifest(config, &canonical_yaml);
     manifest.format = AUTHORITY_FORMAT;
     manifest.lifecycle = Some(AuthorityLifecycle::Provisioning);
     manifest.owner_control = Some(control);
     persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
     step(AuthorityStep::ProvisionAfterManifest)?;
-    provision_owners(config, &manifest, shape_yaml)?;
+    provision_owners(config, &manifest, &canonical_yaml)?;
     manifest.lifecycle = Some(AuthorityLifecycle::Ready);
     persist_manifest(&path, &manifest, CoordinatorIoCategory::Open)?;
     step(AuthorityStep::ProvisionAfterReady)?;
@@ -446,6 +576,8 @@ pub(super) fn open_authority(
         path,
         manifest,
         namespace,
+        shape: reconciled.shape,
+        exposed: reconciled.exposed,
     })
 }
 
@@ -560,9 +692,8 @@ pub(crate) fn provision_for_test(
     config: &mut RemoteDatabaseConfig,
 ) -> Result<(), LocalDbError> {
     config.validate()?;
-    let shape_yaml = shape.to_yaml().map_err(LocalDbError::component)?;
-    open_authority(path, config, &shape_yaml, |config| {
-        super::new_authority_manifest(config, &shape_yaml)
+    open_authority(path, config, shape, |config, shape_yaml| {
+        super::new_authority_manifest(config, shape_yaml)
     })
     .map(drop)
 }
@@ -574,3 +705,7 @@ mod tests;
 #[cfg(test)]
 #[path = "authority_lifecycle/e2e_tests.rs"]
 mod e2e_tests;
+
+#[cfg(test)]
+#[path = "authority_lifecycle/schema_tests.rs"]
+mod schema_tests;

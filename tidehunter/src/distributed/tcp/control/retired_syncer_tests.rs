@@ -1,17 +1,10 @@
 //! The syncer retirement transition: its final drain adopts the frames that
 //! external writers left below the extent end after the frontier stopped.
 use super::super::tests::batch;
-use super::tests::live_fencing::{extent_exchange, open_live, shutdown};
+use super::tests::live_fencing::{extent_exchange, live_frame, open_live, shutdown};
 use super::*;
-use crate::distributed::durability::DurabilityTier;
-use crate::distributed::group::CompleteGroup;
-use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
 use std::fs;
 use std::os::unix::fs::FileExt;
-
-fn append_shape(node: &StorageNode) -> crate::key_shape::KeyShape {
-    crate::key_shape::KeyShape::from_yaml(&node.inventory.lock().config.shape_yaml).unwrap()
-}
 
 /// A retirement stops the real syncer and drains once more. That drain adopts a
 /// frame that an external writer left below the extent end after the frontier
@@ -22,10 +15,8 @@ fn append_shape(node: &StorageNode) -> crate::key_shape::KeyShape {
 fn retiring_the_syncer_adopts_a_written_frame_before_the_seal_and_fence() {
     for seal in [false, true] {
         let temp = tempdir::TempDir::new("live-retired-syncer-adoption").unwrap();
-        let (config, node) = open_live(temp.path(), DurabilityTier::Native);
-        let Response::LiveLeased(granted) =
-            extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-        else {
+        let (config, node) = open_live(temp.path());
+        let Response::LiveLeased(granted) = extent_exchange(&node, Request::lease(1)) else {
             panic!("expected the sole extent")
         };
         let start = granted.extent.start;
@@ -34,28 +25,17 @@ fn retiring_the_syncer_adopts_a_written_frame_before_the_seal_and_fence() {
             .write(true)
             .open(&segment.path)
             .unwrap();
-        let frame = |sequence: u64| {
-            let group = CompleteGroup::new_live(
-                &append_shape(&node),
-                vec![batch(&config, 1, sequence)],
-                config.partition.batch_limits,
-                config.partition.group_limits,
-            )
-            .unwrap();
-            LiveGroupDescriptor::from_group(&group).unwrap().1
-        };
         // Publish the first frame through adoption control: the frontier
         // appends it and the extent adoption cursor moves past it.
-        let first = frame(0);
+        let first = live_frame(&node, &config, batch(&config, 1, 0), start);
         file.write_all_at(&first, start % segment.bytes).unwrap();
         let Response::LiveAdopted(adopted) = extent_exchange(
             &node,
             Request::AdoptLiveExtent {
                 epoch: 1,
                 token: granted.extent.token,
-                through: first.len() as u64,
+                through: start + first.len() as u64,
                 close: false,
-                lease_next: false,
             },
         ) else {
             panic!("expected the first frame to be adopted")
@@ -80,7 +60,12 @@ fn retiring_the_syncer_adopts_a_written_frame_before_the_seal_and_fence() {
             "premise: only the first frame is appended"
         );
         // The second frame is written, never adopted: only the drain sees it.
-        let second = frame(1);
+        let second = live_frame(
+            &node,
+            &config,
+            batch(&config, 1, 1),
+            start + first.len() as u64,
+        );
         file.write_all_at(&second, (start + first.len() as u64) % segment.bytes)
             .unwrap();
         drop(file);
@@ -112,7 +97,14 @@ fn retiring_the_syncer_adopts_a_written_frame_before_the_seal_and_fence() {
             let sealed = node.inventory.lock().sealed_log_for_test(1);
             values(&sealed);
         } else {
-            let Response::Status(_) = extent_exchange(&node, Request::Fence { epoch: 2 }) else {
+            let Response::Status(_) = extent_exchange(
+                &node,
+                Request::Fence {
+                    epoch: 2,
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
+                },
+            ) else {
                 panic!("expected a higher-epoch fence")
             };
             // The fence reopens the retired stream from disk.

@@ -20,12 +20,14 @@ POOL_PREP = {"addresses": ["10.1.0.1", "10.1.0.2"], "service": 4420, "port_id": 
 
 def host_launch():
     return {"ready_file": "/run/ready", "launch_nonce": "nonce", "listen": "10.0.0.1:9400",
-            "durability": {"tier": "native"}, "partition": 1, "host": {"root": "/data/storage"}}
+            "durability": {"max_pending_completions": 8},
+            "partition": 1, "host": {"root": "/data/storage"}}
 
 
 def host_receipt(**changes):
     return {"partition": 1, "address": "10.0.0.1:9400", "launch_nonce": "nonce", "pid": 7,
-            "boot_id": "boot", "started_unix_ns": 5, "durability": {"tier": "native"}} | changes
+            "boot_id": "boot", "started_unix_ns": 5,
+            "durability": {"max_pending_completions": 8}} | changes
 
 
 class OwnerHostReceiptTests(unittest.TestCase):
@@ -152,11 +154,13 @@ class OwnerHostLaunchTests(unittest.TestCase):
     def test_validate_launch_admits_only_the_exact_host_slot(self):
         config = {"spec": {}, "fleet": {"data_root": "/data", "nodes": [{}, {}]}}
         node = Path("/data/cells/case/node-1")
-        transport = cloud_campaign.CONTROL_TRANSPORTS[cloud_campaign.OFI_CONTROL]
+        transport = cloud_campaign.CONTROL_TRANSPORT
+        tls = {"transport": transport, "ca": str(node / "tls/ca.der"),
+               "cert": str(node / "tls/tidehunter-node-1.der"), "key": str(node / "tls/tidehunter-node-1.pk8")}
         with patch.object(controller, "live_nvme_preparation", return_value=POOL_PREP):
             pool = controller.live_target_pool_for_owner(config, "case", 1, "rdma")
         launch = {"ready_file": str(node / "ready"), "stop_file": str(node / "stop"), "partition": 1,
-                  "listen": "10.0.0.2:9400", "tls": {"transport": transport, "ca": "", "cert": "", "key": ""},
+                  "listen": "10.0.0.2:9400", "tls": tls,
                   "host": {"root": str(node / "storage"), "wal_prewrite": False, "max_databases": 1,
                            "live_target_pool": pool}}
         with patch.object(controller, "guarded", side_effect=lambda path, *_a, **_k: Path(path)), \

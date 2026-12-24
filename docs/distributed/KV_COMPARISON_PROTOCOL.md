@@ -1,36 +1,17 @@
 # Distributed KV comparison protocol
 
-This protocol separates comparative research from engine optimization. Local execution establishes API, lifecycle, accounting and artifact behavior. It does not establish independent-NVMe, verbs-hardware, scaling or high-availability performance. No cloud credentials or paid campaign are required by the local comparison workflow.
+This protocol separates comparative research from engine optimization. Local execution establishes API, lifecycle, accounting and artifact behavior. It does not establish independent-NVMe, RDMA-hardware, scaling or high-availability performance. No cloud credentials or paid campaign are required by the local comparison workflow.
 
 ## Transport configuration and evidence
 
 The distributed transport is not a separate storage protocol: coordinator
 index, owner WAL, read grants, existing locks, and durable append receipts
-remain unchanged. The engine `Transport` defaults to TCP; an explicit OFI
-configuration selects one `FabricBackend` (`verbs` or `software-tcp`) and
-`FabricSecurity` (`mutual-tls` or `trusted`). Canonical
-example:
+remain unchanged. Data moves over standard Linux NVMe-oF (TCP or RDMA); control
+sessions run over TCP. A protocol mismatch or an unmet required device-read
+capability fails; the data transport never silently downgrades to TCP.
 
-```json
-{"kind":"ofi","fabric":{"backend":"verbs","domain":"mlx5_0","source_address":"10.1.0.2"},"security":"trusted"}
-```
-
-`domain` and `source_address` are optional host-local selectors. Supply each
-host's own selectors as needed; peers must select the same backend and
-security, while selectors need not be identical. Source-IP constraints depend
-on the provider: verbs accepts IPv4 only because pinned RxM lists `FI_SOCKADDR` and
-`FI_SOCKADDR_IN`, even where core verbs supports IPv6; software-tcp accepts
-IPv4/IPv6 when `fi_getinfo` returns a matching sockaddr. With no selector,
-each provider uses its default. Metadata reports a selected address only when
-it is a parseable IPv4/IPv6 sockaddr. An explicit source is checked against
-the selected OFI address, not echoed from config. Unsupported bindings,
-protocol mismatch, or unmet required device-read capability fail; transport
-never silently downgrades to TCP.
-
-IB, RoCE and Falcon use verbs/RxM when supported by the selected host's
-provider. A provider name or
-requested setting is not hardware proof. Retain actual provider/setup metadata
-and capability provenance. For verbs, native-read proof requires
+A transport name or requested setting is not hardware proof. Retain actual
+device/setup metadata and capability provenance. Native-read proof requires
 NIC/device metadata matched to canonical sysfs PCI BDF; software `rxe`,
 `rdma_rxe`, and `siw` devices are excluded. Do not claim hardware qualification
 or performance without parent-reviewed hardware evidence. Transport does not
@@ -68,31 +49,29 @@ runtime setting, not part of the authority manifest. Effective configuration
 reports it as `client.leased_submit_redrain`. Unknown keys inside
 `external_remote_config` are ignored, so check that value for every case.
 
+The leased owner also seals adaptively (S6). `leased_min_batches_per_frame`
+(absent means 2.0, zero disables it) sets `K_target = ceil(unresolved / p_min)`
+per owner, so a frame carries at least `p_min` batches in steady state;
+`target_inflight` (absent means the transport flight window) caps `K_target`;
+and `max_wait_us` (absent or zero) never adds a deadline. The seal decision
+reads no timer unless `max_wait_us` is non-zero, and without the coalescing
+bound the worker keeps the old window behavior.
+`write_amplification_bytes_per_put = frame_bytes / batches_per_frame`, and a
+campaign that changes `p_min` must state it, because it trades frame rate for
+WAL bytes. Effective configuration reports the three values as `client.*`.
 
 ### Security parity and the trusted TCP mode
 
 Standard `{"kind":"tcp"}` always uses mutual TLS. `{"kind":"tcp-trusted"}` is an
-explicit opt-in plain-TCP mode with the trust model of `"security":"trusted"`
-OFI: no encryption and no cryptographic peer authentication, empty TLS
-credential paths required, isolated network only. It is never a default or a
+explicit opt-in plain-TCP mode: no encryption and no cryptographic peer
+authentication, empty TLS credential paths required, isolated network only. It is never a default or a
 fallback; an mTLS peer and a trusted peer cannot connect to each other. WAL
 integrity, fencing and durability checks are unchanged. Receipts record
 `Transport::label()` and `Transport::security_label()` (`mutual_tls` or
 `trusted_network_no_tls`).
 
-Compare like with like:
-
-| Security class | TCP | OFI (verbs) |
-| --- | --- | --- |
-| `mutual_tls` | `{"kind":"tcp"}` | `{"kind":"ofi","fabric":{"backend":"verbs"},"security":"mutual-tls"}` |
-| `trusted_network_no_tls` | `{"kind":"tcp-trusted"}` | `{"kind":"ofi","fabric":{"backend":"verbs"},"security":"trusted"}` |
-
-OFI with mutual TLS already exists and is the comparison partner for standard
-TCP. An unencrypted verbs cell against a TLS TCP cell mixes TLS cost with
-transport cost and must not be reported as a network effect.
-
-`fabric.slots` (optional, `1..=64`, default 4) sets the per-endpoint TX and RX
-slot count of the OFI message transport. Record it with the run.
+Compare like with like: a cell without TLS against a TLS cell mixes TLS cost
+with transport cost and must not be reported as a network effect.
 
 ## Research questions
 
@@ -107,6 +86,8 @@ A result need not favor this implementation. Do not omit regressions, rejected a
 ## Comparison tiers and acknowledgment
 
 The primary portable contract is an opaque binary key/value API: complete point GET, blind full-value PUT, DELETE, explicit missing GET and ordered GET-many. A batch call is not a transaction. Crash-recovery atomicity, concurrent visibility and serializable isolation are separate properties. Only request an atomic write-batch profile when the backend declares the required mechanism; do not replace it with non-atomic client requests.
+
+Distributed Tidehunter's live visibility is the native single-host contract: a write is readable once its own batch is inserted (no cross-owner prefix wait). Recovery is the native contract and replays every CRC-valid owner WAL frame. The main line has no visibility, recovery or durability-tier option.
 
 Native Tidehunter ordinary writes return after mapped WAL/index work, not an fsync. Its explicit Value-WAL synchronization mode is a separate result. Current distributed Tidehunter uses an authoritative coordinator index and RF1 native-WAL owners; a complete batch is placed on one owner. Value-WAL file/directory synchronization is not proof of replicated HA, full coordinator/index transaction recovery or serializable cross-key transactions.
 

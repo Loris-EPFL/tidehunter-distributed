@@ -3,14 +3,14 @@
 //!
 //! The authority manifest allocates generations from `next_generation` and
 //! keeps only generations whose streams may still be needed: the last served
-//! one, every older one still referenced, and aborted reservations until their
-//! zero-data proof trims them. Durable order of one open:
+//! one and every older one still referenced. Durable order of one open:
 //!
-//! 1. one manifest replacement turns a previous `Reserved` into `Aborted`,
+//! 1. one manifest replacement drops a previous `Reserved` (it never served),
 //!    appends `Reserved(g)` and advances `next_generation`; only then is any
 //!    owner fenced to `g`;
-//! 2. after every fence, a frozen page sweep of every owner ledger, checkpoint
-//!    load and replay of the retained union;
+//! 2. after every fence, a frozen page sweep of every owner ledger; each owner
+//!    trims the empty generations the authority no longer names (those of
+//!    opens that failed); checkpoint load and replay of the retained union;
 //! 3. the open-time durable-cut record, then `Served(g)`;
 //! 4. offline trim of each eligible older generation `s`, one at a time:
 //!    the coordinator proves the durable control region covers every stream of
@@ -33,19 +33,20 @@ use crate::distributed::tcp::{
 
 /// L2 requires a provisioned identity and owner lifecycle metadata.
 ///
-/// Format 10 is the native-index hybrid (I9). The archive branch wrote formats
-/// 6 to 9 with the Exact index; each of them can name a checkpoint that this
-/// engine cannot read. The open refuses every such manifest before any fence.
-/// An older binary refuses a format-10 manifest by its own ceiling. Raising the
-/// constant is the only gate: a database must never open with its Exact
+/// Format 11 is the native-index hybrid (I9) with log frames; format 10 wrote
+/// persistence groups. The archive branch wrote formats 6 to 9 with the Exact
+/// index; each of them can name a checkpoint that this engine cannot read. The
+/// open refuses every earlier manifest before any fence. An older binary refuses
+/// a format-11 manifest by its own ceiling. Raising the constant is the only
+/// gate: a database must never open with its Exact
 /// checkpoint ignored. A database that the archive branch created stays on that
 /// branch (`archive/multi-design`).
-pub(super) const AUTHORITY_FORMAT: u32 = 10;
+pub(super) const AUTHORITY_FORMAT: u32 = 11;
 
 /// The authority manifest formats of the Exact-index engine (`archive/multi-design`):
 /// 6 (unlimited fencing generations), 7 (`DropCells`), 8 (asynchronous
 /// relocation), 9 (multi-database owner host). Format 5 is the removed per-cell
-/// mode (`PER_CELL_MANIFEST_FORMAT`). Formats below 5 and above 10 get the
+/// mode (`PER_CELL_MANIFEST_FORMAT`). Formats below 5 and above 11 get the
 /// generic refusal.
 const EXACT_ERA_FORMATS: std::ops::RangeInclusive<u32> = 6..=9;
 
@@ -56,7 +57,8 @@ pub(super) enum GenerationState {
     Reserved,
     /// May have served: a handle could have been returned. Not "writable now".
     Served,
-    /// A reservation replaced by a later one; it never served.
+    /// A reservation that never served, folded by an earlier build; the next
+    /// reservation drops it.
     Aborted,
 }
 
@@ -79,7 +81,8 @@ struct FormatProbe {
 /// Exact-era format is named as a removed mode: its checkpoint is not an index
 /// this engine can read.
 pub(super) fn read_authority_manifest(path: &Path) -> Result<AuthorityManifest, LocalDbError> {
-    let probe: FormatProbe = read_metadata(path).map_err(LocalDbError::component)?;
+    let payload = read_metadata_payload(path).map_err(LocalDbError::component)?;
+    let probe: FormatProbe = decode_metadata(&payload).map_err(LocalDbError::component)?;
     probe.mode.reject_legacy_mode(probe.format)?;
     if probe.format != AUTHORITY_FORMAT {
         if EXACT_ERA_FORMATS.contains(&probe.format) {
@@ -94,7 +97,7 @@ pub(super) fn read_authority_manifest(path: &Path) -> Result<AuthorityManifest, 
             probe.format
         )));
     }
-    read_metadata(path).map_err(LocalDbError::component)
+    decode_metadata(&payload).map_err(LocalDbError::component)
 }
 
 /// Manifest invariants: nonzero strictly ascending generations below
@@ -137,9 +140,9 @@ pub(super) fn validate(manifest: &AuthorityManifest) -> Result<(), LocalDbError>
     Ok(())
 }
 
-/// Allocate the next generation. One durable replacement (by the caller) holds
-/// the folded `Aborted` predecessor, `Reserved(g)` and the advanced counter, so
-/// no durable manifest can hold two reservations. Overflow mutates nothing.
+/// Allocate the next generation. One durable replacement (by the caller) drops
+/// every reservation that never served and holds `Reserved(g)` and the advanced
+/// counter, so failed opens leave nothing behind here. Overflow mutates nothing.
 pub(super) fn reserve(
     manifest: &mut AuthorityManifest,
     database: [u8; 16],
@@ -151,11 +154,15 @@ pub(super) fn reserve(
             hex(&database)
         ))
     })?;
-    for entry in &mut manifest.generations {
-        if entry.state == GenerationState::Reserved {
-            entry.state = GenerationState::Aborted;
-        }
+    if generation > u64::from(u32::MAX) {
+        return Err(LocalDbError::new(format!(
+            "fencing generation {generation} exceeds the u32 position cap for database {}",
+            hex(&database)
+        )));
     }
+    manifest
+        .generations
+        .retain(|entry| entry.state == GenerationState::Served);
     manifest.generations.push(AuthorityGeneration {
         generation,
         state: GenerationState::Reserved,
@@ -181,14 +188,14 @@ pub(super) fn mark_served(
     }
 }
 
-/// Retained generations below `current`, ascending, with `true` for an aborted
-/// reservation (whose stream must hold no accepted data).
-pub(super) fn retained_below(manifest: &AuthorityManifest, current: u64) -> Vec<(u64, bool)> {
+/// Generations below `current` that may have served, ascending: the retained
+/// ones. A reservation that never served gets no recovery entry.
+pub(super) fn served_below(manifest: &AuthorityManifest, current: u64) -> Vec<u64> {
     manifest
         .generations
         .iter()
-        .filter(|entry| entry.generation < current && entry.state != GenerationState::Reserved)
-        .map(|entry| (entry.generation, entry.state == GenerationState::Aborted))
+        .filter(|entry| entry.generation < current && entry.state == GenerationState::Served)
+        .map(|entry| entry.generation)
         .collect()
 }
 
@@ -212,17 +219,19 @@ pub(super) fn check_owner_status(
     Ok(())
 }
 
-/// Validate one owner's complete fenced ledger against the authority and
-/// return the owner history used for checkpoint load and replay: retained
-/// authority generations below `current` that the owner holds. A generation
-/// named by authority `trim_pending` is the only allowed unknown entry, and it
-/// never enters the history (no default WAL position is planned for it).
+/// Validate one owner's complete fenced ledger against the authority. Returns
+/// the owner history used for checkpoint load and replay (the served
+/// generations below `current`) and the unused generations the owner must
+/// trim: ones the authority does not name, which hold no accepted data (failed
+/// opens). Data in a generation the authority does not name fails the open. A
+/// generation named by authority `trim_pending` is in neither list: the
+/// pending trim removes it.
 pub(super) fn owner_history(
     partition: u32,
     entries: &[InventoryGeneration],
     manifest: &AuthorityManifest,
     current: u64,
-) -> Result<Vec<u64>, LocalDbError> {
+) -> Result<(Vec<u64>, Vec<u64>), LocalDbError> {
     let Some((last, older)) = entries.split_last() else {
         return Err(disagrees(partition, "the fenced generation is absent"));
     };
@@ -233,6 +242,7 @@ pub(super) fn owner_history(
         ));
     }
     let mut history = Vec::with_capacity(older.len());
+    let mut unused = Vec::new();
     for entry in older {
         if !matches!(
             entry.state,
@@ -244,15 +254,22 @@ pub(super) fn owner_history(
             ));
         }
         let retained = manifest.generations.iter().any(|authority| {
-            authority.generation == entry.generation && authority.state != GenerationState::Reserved
+            authority.generation == entry.generation && authority.state == GenerationState::Served
         });
         if retained {
             history.push(entry.generation);
         } else if manifest.trim_pending != Some(entry.generation) {
-            return Err(disagrees(
-                partition,
-                format_args!("unknown generation {}", entry.generation),
-            ));
+            if entry.durable_end > 0 {
+                return Err(LocalDbError::with_kind(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "owner {partition} fencing inventory disagrees: unknown generation {} \
+                         holds accepted WAL data",
+                        entry.generation
+                    ),
+                ));
+            }
+            unused.push(entry.generation);
         }
     }
     for served in manifest
@@ -267,13 +284,18 @@ pub(super) fn owner_history(
             ));
         }
     }
-    Ok(history)
+    Ok((history, unused))
 }
 
 /// Test-only coordinator crash points inside the trim transaction.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TrimCrash {
+    /// The archive retirement helper returned; the trim intent is not committed.
+    AfterArchiveRetire,
+    /// The archive retirement request was accepted; the coordinator has not
+    /// acknowledged it yet.
+    AfterArchiveRetireRequest,
     /// Every owner reported readiness; nothing was committed.
     BeforeCommit,
     /// The manifest excludes the generation and names it in `trim_pending`.
@@ -291,7 +313,10 @@ pub(super) fn maintain(
     record: &mut Option<CutRecord>,
     #[cfg(test)] crash: Option<TrimCrash>,
 ) -> Result<(), LocalDbError> {
-    let pending = core.publisher.lock().manifest.trim_pending;
+    let pending = core
+        .publisher
+        .request(|reply| super::write_core::publisher_actor::ControlMsg::Manifest { reply })?
+        .trim_pending;
     if let Some(generation) = pending {
         finish_trim(
             core,
@@ -301,19 +326,32 @@ pub(super) fn maintain(
             crash,
         )?;
     }
-    let candidates: Vec<u64> = {
-        let publisher = core.publisher.lock();
-        retained_below(&publisher.manifest, core.epoch)
-            .into_iter()
-            .map(|(generation, _)| generation)
-            .collect()
+    let candidates = {
+        let manifest = core
+            .publisher
+            .request(|reply| super::write_core::publisher_actor::ControlMsg::Manifest { reply })?;
+        served_below(&manifest, core.epoch)
     };
     for generation in candidates {
-        if !coordinator_eligible(core, record.as_ref(), generation) {
+        if !coordinator_eligible(core, generation) {
             continue;
         }
         if !owners_ready(core, generation)? {
             continue;
+        }
+        // An archived generation retires through the archive retirement
+        // protocol before the trim intent is committed: the owner revokes the
+        // archive namespace, unlinks the file and clears the cleanup root.
+        // The helper is idempotent, so a crash-cut retry repeats it safely.
+        super::archive_retirement::retire_archived_generation(
+            core,
+            generation,
+            #[cfg(test)]
+            crash,
+        )?;
+        #[cfg(test)]
+        if crash == Some(TrimCrash::AfterArchiveRetire) {
+            return Err(injected(core, "after archive retire"));
         }
         #[cfg(test)]
         if crash == Some(TrimCrash::BeforeCommit) {
@@ -332,14 +370,14 @@ pub(super) fn maintain(
 }
 
 /// Coordinator-side proof that no durable or selectable state needs bytes,
-/// positions or proofs of `generation`: the Version B cut does not name it,
-/// the durable control region covers every one of its streams (per stream
-/// `replay_from`, the native watermark term), no relocation callback start
-/// leaves a suffix to scan, and no incomplete replay position remains. The
-/// owner proves its own side (no unretired file, no pin) in
+/// positions or proofs of `generation`: the serving generation cannot be
+/// trimmed, the durable control region covers every one of its streams (per
+/// stream `replay_from`, the native watermark term), no relocation callback
+/// start leaves a suffix to scan, and no incomplete replay position remains.
+/// The owner proves its own side (no unretired file, no pin) in
 /// `check_trim_generation`.
-fn coordinator_eligible(core: &WriteCore, record: Option<&CutRecord>, generation: u64) -> bool {
-    if record.is_some_and(|record| record.live_generation() == Some(generation)) {
+fn coordinator_eligible(core: &WriteCore, generation: u64) -> bool {
+    if generation == core.epoch {
         return false;
     }
     let fronts = core.table.stored_fronts();
@@ -349,11 +387,13 @@ fn coordinator_eligible(core: &WriteCore, record: Option<&CutRecord>, generation
         .iter()
         .map(|endpoint| endpoint.partition)
         .collect();
-    let mut publisher = core.publisher.lock();
-    let state = publisher.checkpoint_state();
+    let Ok(state) = core.capture_publisher() else {
+        // No proof of no live position: never trim on an unavailable view.
+        return false;
+    };
     generation_unused(
-        state.positions,
-        state.callback_starts,
+        &state.positions,
+        &state.callback_starts,
         &fronts,
         generation,
         &partitions,
@@ -401,15 +441,52 @@ pub(super) fn generation_unused(
         })
 }
 
+/// Trims from each owner the generations [`owner_history`] found unused. Only
+/// after the whole open is validated: an open that fails must not change an
+/// owner, because another authority may name them. A failed trim leaves the
+/// generation for the next open.
+pub(super) fn trim_unused(core: &WriteCore, unused: &[Vec<u64>]) {
+    let authority = core.epoch;
+    let mut stopped = vec![false; unused.len()];
+    // One generation per owner at a time, the owners side by side.
+    for round in 0..unused.iter().map(Vec::len).max().unwrap_or(0) {
+        let trims: Vec<_> = unused
+            .iter()
+            .enumerate()
+            .filter(|(node, _)| !stopped[*node])
+            .filter_map(|(node, generations)| {
+                let generation = *generations.get(round)?;
+                let trim = core.start_owner_control(node, move |client| {
+                    client.trim_generation(authority, generation)
+                });
+                Some((node, generation, trim))
+            })
+            .collect();
+        for (node, generation, trim) in trims {
+            if let Err(error) = trim.and_then(super::receive) {
+                eprintln!(
+                    "owner {} keeps unused generation {generation}: {error}",
+                    core.config.endpoints[node].partition
+                );
+                stopped[node] = true;
+            }
+        }
+    }
+}
+
 /// Every owner must accept the candidate; `Blocked` defers it. An unreachable
 /// RF1 owner is an error, never absence.
 fn owners_ready(core: &WriteCore, generation: u64) -> Result<bool, LocalDbError> {
     let authority = core.epoch;
-    for node in 0..core.config.endpoints.len() {
-        let readiness = core.control_owner(node, move |client| {
-            client.check_trim_generation(authority, generation)
-        })?;
-        if readiness == TrimReadiness::Blocked {
+    let asked = (0..core.config.endpoints.len())
+        .map(|node| {
+            core.start_owner_control(node, move |client| {
+                client.check_trim_generation(authority, generation)
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for readiness in asked {
+        if super::receive(readiness)? == TrimReadiness::Blocked {
             return Ok(false);
         }
     }
@@ -421,27 +498,11 @@ fn owners_ready(core: &WriteCore, generation: u64) -> Result<bool, LocalDbError>
 /// a generation any more: the stored index carries addresses, and the
 /// eligibility proof already showed the control region covers the stream.
 fn commit_trim(core: &Arc<WriteCore>, generation: u64) -> Result<(), LocalDbError> {
-    let manifest = {
-        let mut publisher = core.publisher.lock();
-        let state = publisher.checkpoint_state();
-        // Replay planning and the watermark drop the stream now; a crash
-        // before the owners trim repeats `finish_trim` from `trim_pending`.
-        for streams in state.retained_epochs.iter_mut() {
-            streams.retain(|stream| *stream != generation);
-        }
-        state
-            .positions
-            .retain(|(_, stream), _| *stream != generation);
-        state
-            .callback_starts
-            .retain(|(_, stream), _| *stream != generation);
-        state
-            .manifest
-            .generations
-            .retain(|entry| entry.generation != generation);
-        state.manifest.trim_pending = Some(generation);
-        state.manifest.clone()
-    };
+    // Replay planning and the watermark drop the stream on the actor; a crash
+    // before the owners trim repeats `finish_trim` from `trim_pending`.
+    let manifest = core.publisher.request(|reply| {
+        super::write_core::publisher_actor::ControlMsg::TrimCommit { generation, reply }
+    })??;
     persist_manifest(&core.path, &manifest, CoordinatorIoCategory::Open).map(|_| ())
 }
 
@@ -459,17 +520,32 @@ fn finish_trim(
         return Err(injected(core, "after trim commit"));
     }
     let authority = core.epoch;
-    for node in 0..core.config.endpoints.len() {
-        core.control_owner(node, move |client| {
-            client.trim_generation(authority, generation)
-        })?;
-        #[cfg(test)]
-        if crash == Some(TrimCrash::AfterOwnerAcks(node + 1)) {
-            return Err(injected(core, "after owner trim acknowledgements"));
-        }
+    let owners = core.config.endpoints.len();
+    // The injected crash after `acks` owners asks no owner beyond them.
+    #[cfg(test)]
+    let owners = match crash {
+        Some(TrimCrash::AfterOwnerAcks(acks)) => owners.min(acks),
+        _ => owners,
+    };
+    // Every owner gets its request before the first reply is awaited, and
+    // every reply is awaited before an error returns.
+    let trims = (0..owners)
+        .map(|node| {
+            core.start_owner_control(node, move |client| {
+                client.trim_generation(authority, generation)
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    trims
+        .into_iter()
+        .map(|trim| super::receive(trim).map(drop))
+        .fold(Ok(()), Result::and)?;
+    #[cfg(test)]
+    if matches!(crash, Some(TrimCrash::AfterOwnerAcks(_))) {
+        return Err(injected(core, "after owner trim acknowledgements"));
     }
     if let Some(record) = record.as_mut()
-        && record.forget_retired_generation(generation)?
+        && record.forget_retired_generation(generation)
     {
         durable_cut::persist_open_record(&core.path, record)?;
     }
@@ -477,14 +553,9 @@ fn finish_trim(
     if crash == Some(TrimCrash::BeforeClear) {
         return Err(injected(core, "before trim intent clear"));
     }
-    let manifest = {
-        let mut publisher = core.publisher.lock();
-        if publisher.manifest.trim_pending != Some(generation) {
-            return Err(LocalDbError::new("authority trim intent changed"));
-        }
-        publisher.manifest.trim_pending = None;
-        publisher.manifest.clone()
-    };
+    let manifest = core.publisher.request(|reply| {
+        super::write_core::publisher_actor::ControlMsg::ClearTrimIntent { generation, reply }
+    })??;
     persist_manifest(&core.path, &manifest, CoordinatorIoCategory::Open).map(|_| ())
 }
 
@@ -492,7 +563,7 @@ fn finish_trim(
 /// rename, and the graceful shutdown checkpoint is suppressed so the next open
 /// sees exactly the durable state at this boundary.
 #[cfg(test)]
-fn injected(core: &WriteCore, point: &str) -> LocalDbError {
+pub(super) fn injected(core: &WriteCore, point: &str) -> LocalDbError {
     core.test_hooks.lock().skip_shutdown_checkpoint = true;
     LocalDbError::new(format!("injected coordinator crash {point}"))
 }

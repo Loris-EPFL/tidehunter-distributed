@@ -361,3 +361,120 @@ fn fixture_tree_is_removed_when_a_test_panics() {
         seen.display()
     );
 }
+
+#[test]
+fn value_cache_budget_is_split_across_the_keyspace_cells() {
+    // TideHunter bounds each of the 1024 cell LRUs separately; the keyspace
+    // total must stay within the stated budget plus rounding.
+    for (budget, per_cell) in [(0, 0), (1_000, 1), (1_000_000, 977)] {
+        let shape = keyspace_shape(budget);
+        let document = serde_json::to_value(&shape).expect("keyspace shape serializes");
+        assert_eq!(
+            document["key_spaces"][0]["inner"]["config"]["value_cache_size"],
+            serde_json::json!(per_cell)
+        );
+    }
+}
+
+#[tokio::test]
+async fn value_cache_option_is_admitted_recorded_and_bounded() {
+    let guard =
+        tempfile::TempDir::with_prefix("kv-research-native-value-cache-").expect("test tree");
+    let backend = open(
+        &serde_json::json!({"path": guard.path(), "value_cache_size": 1_000}),
+        &prometheus::Registry::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        backend.info().configuration["value_cache_entries_per_keyspace"],
+        serde_json::json!(1_000)
+    );
+    backend.shutdown().await.unwrap();
+    let error = open(
+        &serde_json::json!({"path": guard.path().join("bounded"), "value_cache_size": 1_000_001}),
+        &prometheus::Registry::new(),
+    )
+    .await
+    .err()
+    .expect("an oversized value cache must be rejected");
+    assert!(error.to_string().contains("value_cache_size"), "{error}");
+}
+
+/// Cap for background WAL mapping to settle before the residency sample.
+#[cfg(all(target_os = "linux", feature = "test-utils"))]
+const RESIDENCY_SETTLE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Background WAL mapping can extend registered files after a write. Wait for
+/// two consecutive samples to agree, so the non-destructive assertion does not
+/// race the mapper.
+#[cfg(all(target_os = "linux", feature = "test-utils"))]
+async fn stable_read_observation(
+    backend: &NativeBackend,
+) -> (serde_json::Value, serde_json::Value) {
+    let deadline = std::time::Instant::now() + RESIDENCY_SETTLE_DEADLINE;
+    loop {
+        let first = backend.read_observation().unwrap();
+        let second = backend.read_observation().unwrap();
+        if first["file_bytes"] == second["file_bytes"] && first["wal_files"] == second["wal_files"]
+        {
+            return (first, second);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "native WAL inventory did not settle: {first} then {second}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "test-utils"))]
+#[tokio::test]
+async fn read_observation_reports_the_page_cache_residency_of_the_open_wal() {
+    let guard = tempfile::TempDir::with_prefix("kv-research-native-residency-").expect("test tree");
+    let root = guard.path().to_path_buf();
+    let backend = open(
+        &serde_json::json!({"path": root, "durability": "page_cache",
+                            "native_wal_geometry": "small"}),
+        &prometheus::Registry::new(),
+    )
+    .await
+    .unwrap();
+    const KEY: [u8; 32] = [9; 32];
+    backend
+        .put(
+            Bytes::from_static(&KEY),
+            Bytes::from_static(b"resident value"),
+        )
+        .await
+        .unwrap();
+    let (observation, again) = stable_read_observation(&backend).await;
+    assert_eq!(observation["available"], true);
+    assert_eq!(observation["backend"], "native");
+    let files = observation["wal_files"].as_u64().unwrap();
+    let bytes = observation["file_bytes"].as_u64().unwrap();
+    let resident = observation["resident_bytes"].as_u64().unwrap();
+    assert!(
+        files >= 1,
+        "an open native database has a registered Value WAL"
+    );
+    assert!(bytes > 0, "the WAL file has a length");
+    assert!(resident <= bytes, "residency is a whole-file bound");
+    assert!(
+        resident > 0,
+        "a value written through the mapping is resident at the boundary"
+    );
+    let fraction = observation["resident_fraction"].as_f64().unwrap();
+    assert!(
+        (0.0..=1.0).contains(&fraction),
+        "invalid residency fraction"
+    );
+    let shard = &observation["shards"][0];
+    assert_eq!(shard["registered_files"], files);
+    assert_eq!(shard["resident_bytes"], resident);
+    assert!(observation["process"]["read_bytes"].as_u64().is_some());
+    // Observation is non-destructive: a second sample sees the same file bytes.
+    assert_eq!(again["file_bytes"], observation["file_bytes"]);
+    assert_eq!(again["wal_files"], observation["wal_files"]);
+    backend.shutdown().await.unwrap();
+}

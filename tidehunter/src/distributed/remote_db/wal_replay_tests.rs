@@ -1,6 +1,7 @@
-//! WAL-position checkpoint and retry-window regressions over real owner files.
+//! WAL-position checkpoint regressions over real owner files.
 use super::pipeline_tests::Fixture;
 use super::tests::{checkpoint_put, fail_stop_without_checkpoint};
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use std::fs;
 
@@ -23,89 +24,6 @@ fn removed_mode_keys_fail_config_parse() {
 }
 
 #[test]
-fn wal_replay_retry_older_than_window_is_written_again_and_newest_wins() {
-    // A retry window of `WAL_REPLAY_WINDOW_BATCHES` (4096) batches must be
-    // exceeded, so this test writes just over 5000 batches. Give the owner room
-    // for them: with the default 4 KiB fragment and 8 KiB WAL file every second
-    // write rolls a file, so the run creates about 2500 WAL files. Each export
-    // of a file verifies every registered object and rewrites and syncs the
-    // whole live-target registry, in the write phase and again in replay, so
-    // the write rate falls as the files accumulate and the run takes minutes.
-    // A replay page can then pass the lifecycle deadline under disk
-    // contention. The retry premise does not depend on the geometry.
-    let fixture = Fixture::new_with_config(
-        8192,
-        KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1)),
-        2,
-        |config| {
-            config.storage.fragment_bytes = 64 * 1024;
-            config.storage.wal_file_bytes = 1024 * 1024;
-        },
-    );
-    let mut db = fixture.open();
-    let operation = fixture.operation(0, 0);
-    let original = db
-        .write_batch(operation, vec![checkpoint_put(1, 1)])
-        .unwrap();
-    for n in 1..5000 {
-        db.write_batch(fixture.operation(0, n), vec![checkpoint_put(1, 2)])
-            .unwrap();
-    }
-    db.flush_index().unwrap();
-    assert!(!db.core.path.join("receipt-history-v2").exists());
-    assert_eq!(
-        db.core.publisher.lock().recent.len(),
-        WAL_REPLAY_WINDOW_BATCHES
-    );
-    // `original` left the window above, so this retry is written again and its
-    // newer version wins the read.
-    let newest = db
-        .write_batch(operation, vec![checkpoint_put(1, 1)])
-        .unwrap();
-    assert!(newest > original);
-    assert_eq!(
-        db.get(KeySpace(0), &1u32.to_be_bytes())
-            .unwrap()
-            .unwrap()
-            .as_ref(),
-        &[1; 32]
-    );
-    fail_stop_without_checkpoint(db);
-    let mut reopened = fixture.open();
-    // OWNER-ACCEPTED WEAKENING (`remote_db.rs` builds the publisher with an
-    // empty `recent: ReceiptWindow::new()`, and the window fills only at
-    // publication): the retry window is empty after every open, so a retry after
-    // the reopen is a new write at the new epoch and does not answer with
-    // `newest`. The put is idempotent, so the value is unchanged. The same
-    // decision and shape appear in
-    // `durable_cut_tests::extend_keeps_the_surviving_run_after_a_coordinator_crash`.
-    let retried = reopened
-        .write_batch(operation, vec![checkpoint_put(1, 1)])
-        .unwrap();
-    assert!(
-        retried > newest,
-        "a retry after reopen is a new write: {retried:?} must follow {newest:?}"
-    );
-    assert_eq!(
-        retried,
-        BatchVersion {
-            epoch: reopened.epoch(),
-            sequence: 0
-        },
-        "the retry is re-applied as the first batch of the new epoch"
-    );
-    assert_eq!(
-        reopened
-            .get(KeySpace(0), &1u32.to_be_bytes())
-            .unwrap()
-            .unwrap()
-            .as_ref(),
-        &[1; 32]
-    );
-    assert!(!reopened.core.path.join("receipt-history-v2").exists());
-}
-
-#[test]
 fn wal_replay_checkpointed_dataset_owner_restart_reads_all_keys() {
     // Leased extents hold many frames only with room: at the default 4 KiB
     // fragment and 8 KiB file every write would lease a fresh extent and every
@@ -118,21 +36,15 @@ fn wal_replay_checkpointed_dataset_owner_restart_reads_all_keys() {
             config.storage.fragment_bytes = 64 * 1024;
             config.storage.wal_file_bytes = 1024 * 1024;
         },
-    )
-    .synchronous();
+    );
     fixture.config.read_cache_bytes = 0;
     let db = fixture.open();
     let epoch = db.epoch();
     for id in 0..5000u32 {
-        db.write_batch(
-            fixture.operation(0, u64::from(id)),
-            vec![checkpoint_put(id, id as u8)],
-        )
-        .unwrap();
+        on_owner(0, || db.write_batch(vec![checkpoint_put(id, id as u8)])).unwrap();
         if id == 2499 {
             db.flush_index().unwrap();
-            // The position proof persists the owner root at this fragment.
-            // Thus the restart window no longer starts at WAL offset zero: the
+            // The restart window no longer starts at WAL offset zero: the
             // stored region row of this stream is the owner's tail, a byte start
             // above zero.
             let fronts = db.core.table.stored_fronts();
@@ -169,10 +81,12 @@ fn wal_replay_checkpointed_dataset_owner_restart_reads_all_keys() {
 fn wal_replay_reopen_fails_when_owner_wal_ends_below_checkpoint_position() {
     let mut fixture = Fixture::new();
     let db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     db.flush_index().unwrap();
-    let position = db.core.publisher.lock().positions[&(0, 1)].clone();
+    let position = db
+        .core
+        .with_publisher(|state| state.positions[&(0, 1)].clone())
+        .unwrap();
     assert!(position.durable_end > 0);
     fail_stop_without_checkpoint(db);
     fixture.stop_owners();
@@ -185,9 +99,9 @@ fn wal_replay_reopen_fails_when_owner_wal_ends_below_checkpoint_position() {
         .unwrap()
         .set_len(0)
         .unwrap();
-    // The owner must fail before serving: the leased target binding detects
-    // the truncated backing file before the WAL scan reaches its end.
-    let error = fixture.restart_owners().err().unwrap();
+    // The fence refuses the lost bytes before it seals the stream.
+    fixture.restart_owners().unwrap();
+    let error = fixture.try_open_with(fixture.config.clone()).err().unwrap();
     assert!(
         error
             .to_string()
@@ -200,10 +114,12 @@ fn wal_replay_reopen_fails_when_owner_wal_ends_below_checkpoint_position() {
 fn wal_replay_reopen_fails_when_owner_wal_is_short_below_its_durable_end() {
     let mut fixture = Fixture::new();
     let db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     db.flush_index().unwrap();
-    let position = db.core.publisher.lock().positions[&(0, 1)].clone();
+    let position = db
+        .core
+        .with_publisher(|state| state.positions[&(0, 1)].clone())
+        .unwrap();
     let end = position.durable_end;
     assert!(end > 1, "the durable end must cover the batch");
     fail_stop_without_checkpoint(db);
@@ -217,9 +133,9 @@ fn wal_replay_reopen_fails_when_owner_wal_is_short_below_its_durable_end() {
         .unwrap()
         .set_len(end - 1)
         .unwrap();
-    // A nonzero truncation below the durable root must name the same cause
-    // before the scan reads a frame the root says exists.
-    let error = fixture.restart_owners().err().unwrap();
+    // A truncation below the synced end loses synced data.
+    fixture.restart_owners().unwrap();
+    let error = fixture.try_open_with(fixture.config.clone()).err().unwrap();
     assert!(
         error
             .to_string()
@@ -228,14 +144,100 @@ fn wal_replay_reopen_fails_when_owner_wal_is_short_below_its_durable_end() {
     );
 }
 
+/// Makes `to` the files of `from`: a file keeps the inode of its namesake in
+/// `to`, and what `from` lacks is removed.
+fn mirror(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(to).unwrap().map(Result::unwrap) {
+        if fs::symlink_metadata(from.join(entry.file_name())).is_err() {
+            if entry.file_type().unwrap().is_dir() {
+                fs::remove_dir_all(entry.path()).unwrap();
+            } else {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    }
+    for entry in fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            mirror(&source, &target);
+        } else if kind.is_symlink() {
+            let _ = fs::remove_file(&target);
+            std::os::unix::fs::symlink(fs::read_link(&source).unwrap(), &target).unwrap();
+        } else {
+            super::crash_image::copy_file(&source, &target);
+        }
+    }
+}
+
+#[test]
+fn wal_replay_reopen_fails_when_owner_log_ends_below_the_stored_front() {
+    // The stored front moves in coarse steps: with these sizes and this many
+    // batches it passes the older end, as in
+    // `wal_replay_checkpointed_dataset_owner_restart_reads_all_keys`.
+    let mut fixture = Fixture::new_with_config(
+        8192,
+        KeyShape::new_single(4, 1, crate::key_shape::KeyType::uniform(1)),
+        2,
+        |config| {
+            config.storage.fragment_bytes = 64 * 1024;
+            config.storage.wal_file_bytes = 1024 * 1024;
+        },
+    );
+    let db = fixture.open();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
+    // A store names no front above the owner's proven durable end, so each
+    // flush follows a certification of the writes before it.
+    db.core.flush_durable().unwrap();
+    db.flush_index().unwrap();
+    let older_end = db
+        .core
+        .with_publisher(|state| state.positions[&(0, 1)].durable_end)
+        .unwrap();
+    let root = fixture.owner_database_root(0).to_path_buf();
+    let older = tempdir::TempDir::new("older-owner-root").unwrap();
+    mirror(&root, older.path());
+    for id in 2..2500u32 {
+        on_owner(0, || db.write_batch(vec![checkpoint_put(id, 8)])).unwrap();
+    }
+    db.core.flush_durable().unwrap();
+    db.flush_index().unwrap();
+    let front = db
+        .core
+        .table
+        .stored_fronts()
+        .iter()
+        .find(|front| front.partition == 0 && front.generation == 1)
+        .map(|front| front.replay_from)
+        .unwrap();
+    assert!(front > older_end, "front {front}, older end {older_end}");
+    fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    // The owner comes back without the later batches, which the stored front
+    // covers.
+    mirror(older.path(), &root);
+    fixture.restart_owners().unwrap();
+    // The fence scan starts at the stored front, past the stream's end.
+    let error = fixture.try_open_with(fixture.config.clone()).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("replay position is not a frame boundary"),
+        "{error}"
+    );
+}
+
 #[test]
 fn empty_unallocated_successor_wal_file_reopens() {
     let mut fixture = Fixture::new();
     let db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     db.flush_index().unwrap();
-    let position = db.core.publisher.lock().positions[&(0, 1)].clone();
+    let position = db
+        .core
+        .with_publisher(|state| state.positions[&(0, 1)].clone())
+        .unwrap();
     assert!(position.durable_end > 0);
     fail_stop_without_checkpoint(db);
     fixture.stop_owners();
@@ -269,9 +271,9 @@ fn empty_unallocated_successor_wal_file_reopens() {
 
 /// The scan half of the test above: the WAL file keeps its identity, size
 /// and allocation (so the leased target binding accepts it), but its frames
-/// below the persisted position root are gone, as after dropped pages on a
-/// preallocated file. The owner scan finds no frame where the root says one
-/// ends and fails before it serves; there is no serving coordinator.
+/// below the stored front are gone, as after dropped pages on a preallocated
+/// file. The fence scan finds no frame where the coordinator saw one end, so
+/// the open fails and no SEAL cuts the stream.
 #[test]
 fn wal_replay_reopen_fails_when_owner_wal_content_ends_below_checkpoint_position() {
     let mut fixture = Fixture::new();
@@ -280,15 +282,17 @@ fn wal_replay_reopen_fails_when_owner_wal_content_ends_below_checkpoint_position
     // every dirty cell at the checkpoint.
     fixture.config.index.snapshot_unload_threshold = 0;
     let db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).unwrap();
     // A native-tier checkpoint never forces an owner sync and `flush_index`
     // stores at `min(durable, applied, held)`. Make the batch durable first:
-    // the checkpoint then stores the position root that the zero-filled WAL is
-    // checked against.
+    // the checkpoint then stores a position above the batch that the
+    // zero-filled WAL is checked against.
     db.core.flush_durable().unwrap();
     db.flush_index().unwrap();
-    let position = db.core.publisher.lock().positions[&(0, 1)].clone();
+    let position = db
+        .core
+        .with_publisher(|state| state.positions[&(0, 1)].clone())
+        .unwrap();
     assert!(position.durable_end > 0);
     fail_stop_without_checkpoint(db);
     fixture.stop_owners();
@@ -303,7 +307,8 @@ fn wal_replay_reopen_fails_when_owner_wal_content_ends_below_checkpoint_position
     let len = file.metadata().unwrap().len();
     std::os::unix::fs::FileExt::write_all_at(&file, &vec![0; len as usize], 0).unwrap();
     drop(file);
-    let error = fixture.restart_owners().err().unwrap();
+    fixture.restart_owners().unwrap();
+    let error = fixture.try_open_with(fixture.config.clone()).err().unwrap();
     assert!(
         error
             .to_string()
@@ -313,34 +318,28 @@ fn wal_replay_reopen_fails_when_owner_wal_content_ends_below_checkpoint_position
 }
 
 #[test]
-fn wal_replay_pending_budget_requires_one_whole_group_per_owner() {
-    let fixture = Fixture::new();
-    let mut config = fixture.config.clone();
-    config.max_pending_bytes =
-        config.storage.group_limits.max_encoded_bytes * config.endpoints.len() - 1;
-    assert!(
-        config
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("pending byte budget is below one replay group per owner")
-    );
-    config.max_pending_bytes = 64 * 1024 * 1024;
-    config.storage.group_limits.max_encoded_bytes = 4 * 1024 * 1024;
-    // KV preparation: five groups of at most 4 MiB fit in 64 MiB.
-    assert_eq!(
-        config.endpoints.len() * config.storage.group_limits.max_encoded_bytes,
-        20 * 1024 * 1024
-    );
-    assert!(config.recovery_page_limit().is_ok());
-    // Sui deployment uses five 12 MiB groups and a 128 MiB pending budget.
-    config.max_pending_bytes = 128 * 1024 * 1024;
-    config.storage.group_limits.max_encoded_bytes = 12 * 1024 * 1024;
-    assert_eq!(
-        config.endpoints.len() * config.storage.group_limits.max_encoded_bytes,
-        60 * 1024 * 1024
-    );
-    assert!(config.recovery_page_limit().is_ok());
+fn wal_replay_reopens_with_a_pending_budget_below_one_group_per_owner() {
+    let mut fixture = Fixture::new();
+    let db = fixture.open();
+    for id in 0..16u32 {
+        db.write_batch(vec![checkpoint_put(id, id as u8)])
+            .expect("write");
+    }
+    db.shutdown().expect("shutdown");
+    drop(db);
+    fixture.config.max_pending_bytes =
+        fixture.config.storage.group_limits.max_encoded_bytes * fixture.config.endpoints.len() - 1;
+    let mut reopened = fixture.open();
+    for id in 0..16u32 {
+        assert_eq!(
+            reopened
+                .get(KeySpace(0), &id.to_be_bytes())
+                .expect("read")
+                .as_deref(),
+            Some([id as u8; 32].as_slice())
+        );
+    }
+    reopened.shutdown().expect("shutdown");
 }
 
 #[test]
@@ -351,8 +350,7 @@ fn wal_replay_second_crash_repeats_suffix_before_committing_completion() {
     // every dirty cell at the checkpoint.
     fixture.config.index.snapshot_unload_threshold = 0;
     let db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 1)])
-        .unwrap();
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 1)])).unwrap();
     // A native-tier checkpoint never forces an owner sync (A25; see
     // `tests::native_checkpoint_commits_no_image_while_an_owner_sync_is_stalled`)
     // and `flush_index` stores at `min(durable, applied, held)`. This fixture is
@@ -362,8 +360,7 @@ fn wal_replay_second_crash_repeats_suffix_before_committing_completion() {
     db.core.flush_durable().unwrap();
     db.flush_index().unwrap();
     for n in 2..5 {
-        db.write_batch(fixture.operation(0, n), vec![checkpoint_put(1, n as u8)])
-            .unwrap();
+        on_owner(0, || db.write_batch(vec![checkpoint_put(1, n as u8)])).unwrap();
     }
     fail_stop_without_checkpoint(db);
     let error = RemoteDatabase::open_inner_local_fixture(
@@ -392,16 +389,81 @@ fn wal_replay_second_crash_repeats_suffix_before_committing_completion() {
 }
 
 #[test]
-fn wal_replay_durable_owner_loss_above_the_checkpoint_fails_closed() {
-    // A checkpoint that covers a batch must not make recovery read a shorter
-    // WAL when the owner also made a later frame durable: the lost frame is
-    // acknowledged data, so the owner refuses the open instead of truncating
-    // the stream. (The tolerated case, a loss beyond the durable end, needs the
-    // owner not to name the frame; this test makes the later frame durable with
-    // the explicit `flush_durable` barrier below, so the owner names it and the
-    // tolerated case is unreachable here.
-    // `wal_replay_reopen_fails_when_owner_wal_ends_below_checkpoint_position`
-    // covers the refusal of a truncated stream.)
+fn wal_replay_reopen_fails_when_a_record_below_the_stored_synced_end_is_damaged() {
+    // The damaged frame starts above the stored replay front, so only the
+    // region's synced end, sent with the fence, tells the restarted owner that
+    // the stream reached past it. Without that end the scan would cut there and
+    // the open would lose an acknowledged durable batch.
+    use std::os::unix::fs::FileExt;
+    let mut fixture = Fixture::new();
+    fixture.config.index.snapshot_unload_threshold = 0;
+    let db = fixture.open();
+    let first = on_owner(0, || db.write_batch(vec![checkpoint_put(1, 1)])).unwrap();
+    db.core.flush_durable().unwrap();
+    // Hold the index below the second batch: the store then names a front that
+    // replay still needs, while the owner's durable end passes it.
+    let mut above_first = first;
+    above_first.sequence += 1;
+    let latch = db.core.table.pin_cut(above_first);
+    for value in [2, 3] {
+        on_owner(0, || db.write_batch(vec![checkpoint_put(1, value)])).unwrap();
+        db.core.flush_durable().unwrap();
+    }
+    db.flush_index().unwrap();
+    let front = *db
+        .core
+        .table
+        .stored_fronts()
+        .iter()
+        .find(|front| front.partition == 0 && front.generation == 1)
+        .unwrap();
+    let last_start = {
+        let log = fixture.nodes[0].log_for_test(1);
+        let end = log.appended_frontier();
+        let max_frame = fixture.config.storage.group_limits.max_encoded_bytes as u64 + 4096;
+        (0..=max_frame.div_ceil(8))
+            .map(|step| (end & !7).saturating_sub(step * 8))
+            .find(|&offset| {
+                log.decode_group_at(offset)
+                    .is_ok_and(|decoded| decoded.frame_end == end)
+            })
+            .unwrap()
+    };
+    assert!(
+        front.replay_from < last_start && last_start < front.synced_end,
+        "premise: the last frame at {last_start} is between {front:?}"
+    );
+    drop(latch);
+    fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    // Damage the last frame's payload; its header stays valid.
+    let wal_file_bytes = fixture.config.storage.wal_file_bytes;
+    let offset = last_start + 16;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(fixture.owner_database_root(0).join(format!(
+            "epoch_0000000000000001/wal_{:016x}",
+            offset / wal_file_bytes
+        )))
+        .unwrap()
+        .write_all_at(&[0xa5; 8], offset % wal_file_bytes)
+        .unwrap();
+    fixture.restart_owners().unwrap();
+    let error = fixture.try_open_with(fixture.config.clone()).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("replay position is not a frame boundary"),
+        "{error}"
+    );
+}
+
+#[test]
+fn wal_replay_durable_owner_loss_above_the_stored_front_recovers_the_prefix() {
+    // A frame made durable after the last stored front and then damaged ends
+    // the stream there, as a bad record ends single-node replay. A loss below
+    // the front fails the open
+    // (`wal_replay_reopen_fails_when_owner_wal_content_ends_below_checkpoint_position`).
     //
     // The checkpoint covers batch 1 only when the cell's blob holds it, and the
     // cell flushes only when it is stale by the threshold.
@@ -409,9 +471,7 @@ fn wal_replay_durable_owner_loss_above_the_checkpoint_fails_closed() {
     let mut fixture = Fixture::new();
     fixture.config.index.snapshot_unload_threshold = 0;
     let db = fixture.open();
-    let first = db
-        .write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 1)])
-        .unwrap();
+    let first = on_owner(0, || db.write_batch(vec![checkpoint_put(1, 1)])).unwrap();
     // A native-tier checkpoint never forces an owner sync (A25; see
     // `tests::native_checkpoint_commits_no_image_while_an_owner_sync_is_stalled`)
     // and `flush_index` stores at `min(durable, applied, held)`. Make the batch
@@ -423,30 +483,42 @@ fn wal_replay_durable_owner_loss_above_the_checkpoint_fails_closed() {
         stored.sequence > first.sequence,
         "the stored cut {stored:?} must be above the checkpointed batch {first:?}"
     );
-    let frame_end = fixture.nodes[0].log_for_test(1).appended_frontier();
-    db.write_batch(fixture.operation(0, 2), vec![checkpoint_put(1, 2)])
-        .unwrap();
-    // Make the later frame durable too, so losing its bytes is a durable loss.
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 2)])).unwrap();
+    // Make the later frame durable too.
     db.core.flush_durable().unwrap();
+    // Target the second frame's real start, not the first frame's end: under
+    // packing the next frame starts at the next page boundary after a skip
+    // marker, while frame_end sits in the zero padding.
+    let second_start = {
+        let log = fixture.nodes[0].log_for_test(1);
+        let second_end = log.appended_frontier();
+        let max_frame = fixture.config.storage.group_limits.max_encoded_bytes as u64 + 4096;
+        let aligned = second_end & !7;
+        (0..=max_frame.div_ceil(8))
+            .map(|step| aligned.saturating_sub(step * 8))
+            .find(|&offset| {
+                log.decode_group_at(offset)
+                    .is_ok_and(|decoded| decoded.frame_end == second_end)
+            })
+            .unwrap_or_else(|| panic!("the durable frame ending at {second_end} has no header"))
+    };
     fail_stop_without_checkpoint(db);
     fixture.stop_owners();
     // Lost page-cache bytes leave an allocated frame whose header is zero.
-    let path = fixture
-        .owner_database_root(0)
-        .join("epoch_0000000000000001/wal_0000000000000000");
+    let wal_file_bytes = fixture.config.storage.wal_file_bytes;
+    let path = fixture.owner_database_root(0).join(format!(
+        "epoch_0000000000000001/wal_{:016x}",
+        second_start / wal_file_bytes
+    ));
     let file = fs::OpenOptions::new().write(true).open(path).unwrap();
-    file.write_all_at(&[0; 8], frame_end).unwrap();
+    file.write_all_at(&[0; 8], second_start % wal_file_bytes)
+        .unwrap();
     file.sync_all().unwrap();
     drop(file);
-    let error = fixture
-        .restart_owners()
-        .expect_err("a lost durable frame must refuse the owner open");
-    assert!(
-        error
-            .to_string()
-            .contains("replay position is not a frame boundary"),
-        "unexpected owner open error: {error}"
-    );
+    fixture.restart_owners().unwrap();
+    let mut reopened = fixture.open();
+    let value = reopened.get(KeySpace(0), &1u32.to_be_bytes()).unwrap();
+    assert_eq!(value.unwrap().as_ref(), &[1; 32]);
 }
 
 #[test]
@@ -466,10 +538,9 @@ fn a_corrupted_durable_value_is_refused_and_counted() {
         },
     );
     let mut db = fixture.open();
-    db.write_batch(
-        fixture.operation(0, 0),
-        vec![checkpoint_put(7, 0xAB), checkpoint_put(8, 0xCD)],
-    )
+    on_owner(0, || {
+        db.write_batch(vec![checkpoint_put(7, 0xAB), checkpoint_put(8, 0xCD)])
+    })
     .unwrap();
     db.core.flush_durable().unwrap();
     // Key 7's value is `[0xAB; 32]`; flip one of its durable bytes in the
@@ -506,7 +577,7 @@ fn a_corrupted_durable_value_is_refused_and_counted() {
         .get(KeySpace(0), &7u32.to_be_bytes())
         .expect_err("a corrupted durable value must be refused");
     assert!(
-        error.to_string().contains("member payload CRC mismatch"),
+        error.to_string().contains("member record CRC mismatch"),
         "unexpected error: {error}"
     );
     assert_eq!(

@@ -8,7 +8,6 @@
 
 use super::super::TcpError;
 use super::identity;
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::nvmeof::{LiveTargetConfig, NvmeofTransport};
 use crate::distributed::storage::{
     PartitionConfig, StorageError, encode_metadata, install_metadata, read_metadata,
@@ -116,14 +115,62 @@ impl LiveTargetPool {
     }
 }
 
-/// Configured initiator and requested tier of one database partition. The
-/// owner derives the effective initiator from these and the database ID.
+/// Configured initiator of one database partition. The owner derives the
+/// effective initiator from these and the database ID.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatabaseLiveTarget {
     pub initiator_nqn: String,
     pub initiator_id: [u8; 16],
-    pub durability_tier: DurabilityTier,
+}
+
+/// Persisted durability tier accepted only for old catalogue compatibility.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PersistedTier {
+    Native,
+    Synchronous,
+}
+
+/// Old persisted live-target shape. `durability_tier` is omitted when writing
+/// a new target and parsed only to refuse a synchronous entry per database.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersistedDatabaseLiveTarget {
+    pub initiator_nqn: String,
+    pub initiator_id: [u8; 16],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durability_tier: Option<PersistedTier>,
+}
+
+impl From<&DatabaseLiveTarget> for PersistedDatabaseLiveTarget {
+    fn from(target: &DatabaseLiveTarget) -> Self {
+        Self {
+            initiator_nqn: target.initiator_nqn.clone(),
+            initiator_id: target.initiator_id,
+            durability_tier: None,
+        }
+    }
+}
+
+impl PersistedDatabaseLiveTarget {
+    pub(crate) fn into_runtime(self) -> (DatabaseLiveTarget, Option<PersistedTier>) {
+        (
+            DatabaseLiveTarget {
+                initiator_nqn: self.initiator_nqn,
+                initiator_id: self.initiator_id,
+            },
+            self.durability_tier
+                .filter(|tier| *tier != PersistedTier::Native),
+        )
+    }
+}
+
+pub(crate) fn synchronous_tier_removed(database: &[u8; 16]) -> TcpError {
+    TcpError::new(format!(
+        "owner host catalogue entry {} has durability_tier=synchronous; the synchronous tier was removed from the main line. Other databases on this host continue. Open this database on feat/nvmeof-extras, flush it, export it, and reload it under the native tier, or create a new database. The frame format is native-compatible.",
+        identity::database_hex(database)
+    ))
 }
 
 impl DatabaseLiveTarget {
@@ -177,12 +224,77 @@ pub enum HostState {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PersistedDatabaseProvisionSpec {
+    pub partition: PartitionConfig,
+    pub shape_yaml: String,
+    pub live_target: PersistedDatabaseLiveTarget,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedHostEntry {
+    pub database: [u8; 16],
+    pub principal: [u8; 32],
+    pub slot: u32,
+    pub spec: PersistedDatabaseProvisionSpec,
+    pub state: HostState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "PersistedHostEntry", into = "PersistedHostEntry")]
 pub struct HostEntry {
     pub database: [u8; 16],
     pub principal: [u8; 32],
     pub slot: u32,
     pub spec: DatabaseProvisionSpec,
     pub state: HostState,
+    pub(crate) legacy_tier: Option<PersistedTier>,
+}
+
+impl HostEntry {
+    pub(crate) fn legacy_synchronous(&self) -> bool {
+        self.legacy_tier == Some(PersistedTier::Synchronous)
+    }
+}
+
+impl TryFrom<PersistedHostEntry> for HostEntry {
+    type Error = String;
+
+    fn try_from(value: PersistedHostEntry) -> Result<Self, Self::Error> {
+        let (live_target, legacy_tier) = value.spec.live_target.into_runtime();
+        Ok(Self {
+            database: value.database,
+            principal: value.principal,
+            slot: value.slot,
+            spec: DatabaseProvisionSpec {
+                partition: value.spec.partition,
+                shape_yaml: value.spec.shape_yaml,
+                live_target,
+            },
+            state: value.state,
+            legacy_tier,
+        })
+    }
+}
+
+impl From<HostEntry> for PersistedHostEntry {
+    fn from(value: HostEntry) -> Self {
+        Self {
+            database: value.database,
+            principal: value.principal,
+            slot: value.slot,
+            spec: PersistedDatabaseProvisionSpec {
+                partition: value.spec.partition,
+                shape_yaml: value.spec.shape_yaml,
+                live_target: PersistedDatabaseLiveTarget {
+                    initiator_nqn: value.spec.live_target.initiator_nqn,
+                    initiator_id: value.spec.live_target.initiator_id,
+                    durability_tier: value.legacy_tier,
+                },
+            },
+            state: value.state,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

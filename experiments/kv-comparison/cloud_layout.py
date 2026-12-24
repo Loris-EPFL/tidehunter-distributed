@@ -49,10 +49,15 @@ def validate_fleet(fleet):
     if root.parent not in allowed or root.name != fleet["run_id"] or str(root) != fleet["data_root"]:
         raise ValueError("data_root must be canonical /mnt/tidehunter-kv-comparison/<run_id> (or /tmp for qualification)")
     nodes = fleet.get("nodes", [])
-    if (not isinstance(nodes, list) or len(nodes) not in OWNER_HOST_COUNTS
+    native_twin = fleet.get("native_twin", False)
+    if type(native_twin) is not bool:
+        raise ValueError("native_twin must be a boolean")
+    if (not isinstance(nodes, list) or len(nodes) not in ((0,) if native_twin else OWNER_HOST_COUNTS)
             or any(not isinstance(x, dict) or type(x.get("index")) is not int for x in nodes)
             or [x["index"] for x in nodes] != list(range(len(nodes)))):
-        raise ValueError("one or five ordered owner node indices starting at 0 required")
+        raise ValueError("zero, one or five ordered owner node indices starting at 0 required")
+    if native_twin and (fleet.get("provider") != "gcp" or nodes):
+        raise ValueError("native twin requires the one-host GCP layout without owner nodes")
     hosts = [fleet.get("coordinator", {})] + nodes
     addresses, instances = set(), set()
     for host in hosts:

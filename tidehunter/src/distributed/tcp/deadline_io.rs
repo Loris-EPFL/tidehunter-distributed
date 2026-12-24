@@ -17,8 +17,6 @@ use std::time::{Duration, Instant};
 /// Absolute deadline checked for every underlying TLS socket operation, so a
 /// trickling peer cannot renew the timeout for each byte of one frame.
 pub(super) struct DeadlineIo {
-    #[cfg(feature = "experimental-fabric")]
-    pub(super) fabric: Option<tidehunter_fabric::Endpoint>,
     pub(super) socket: TcpStream,
     /// The absolute deadline of the blocking phase that owns this adapter.
     pub(super) deadline: Instant,
@@ -38,8 +36,6 @@ impl DeadlineIo {
         socket.set_nodelay(true)?;
         Ok(Self {
             socket,
-            #[cfg(feature = "experimental-fabric")]
-            fabric: None,
             deadline,
             read_timeout: None,
             write_timeout: None,
@@ -66,12 +62,6 @@ impl DeadlineIo {
         // stage; report it instead of blocking without a bound.
         if remaining < Duration::from_micros(1) {
             return Err(Self::expired());
-        }
-        #[cfg(feature = "experimental-fabric")]
-        if self.fabric.is_some() {
-            return Err(io::Error::other(
-                "blocking I/O forbidden after fabric switch",
-            ));
         }
         // Never round a timeout upwards: keep the absolute deadline and use
         // sub-millisecond precision for its final fraction. Reusing the same

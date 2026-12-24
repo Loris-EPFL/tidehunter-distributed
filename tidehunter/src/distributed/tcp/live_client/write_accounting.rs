@@ -18,26 +18,39 @@ pub(crate) struct LiveGroupBudget {
 }
 
 impl LiveGroupBudget {
-    /// Size of an empty group: header only.
-    pub(crate) const EMPTY_PAYLOAD: usize = crate::distributed::group::GROUP_HEADER_LEN;
+    /// Frame body bytes of an empty group.
+    pub(crate) const EMPTY_PAYLOAD: usize = 0;
+
+    /// Batches one frame admits. A frame that already carries this many
+    /// cannot grow, so the next member would not fit.
+    pub(crate) const fn max_batches(&self) -> usize {
+        self.max_batches
+    }
 
     /// Counters of a group after adding `extra`, or `None` if it would exceed the
     /// owner's reservation limits (batch count, payload, aligned frame size).
-    pub(crate) fn extend(
+    /// Batches share a frame up to one page write, so a group limit raised for
+    /// large values does not make small ones wait for a large frame; a larger
+    /// batch goes alone.
+    pub(crate) fn extend<B: std::borrow::Borrow<CompleteBatch>>(
         &self,
         count: usize,
         payload: usize,
-        extra: &[CompleteBatch],
+        extra: &[B],
     ) -> Option<(usize, usize)> {
         use crate::distributed::group::CompleteGroup;
         let count = count.checked_add(extra.len())?;
+        let alone = payload == Self::EMPTY_PAYLOAD;
         let mut payload = payload;
-        for batch in extra {
+        for batch in extra.iter().map(std::borrow::Borrow::borrow) {
             payload = payload
                 .checked_add(CompleteGroup::encoded_member_len(batch.encoded().len()).ok()?)?;
         }
         let frame = payload.checked_add(8 + 4095)? & !4095;
-        (count <= self.max_batches && payload <= self.max_payload && frame <= self.max_frame)
+        (count <= self.max_batches
+            && payload <= self.max_payload
+            && (alone || payload <= LiveClientConfig::MAX_PAGE_WRITE_BYTES)
+            && frame <= self.max_frame)
             .then_some((count, payload))
     }
 }
@@ -47,7 +60,7 @@ impl Client {
         LiveGroupBudget {
             max_batches: self.expected.group_limits.max_batches as usize,
             max_payload: self.expected.group_limits.max_encoded_bytes,
-            max_frame: (self.expected.fragment_bytes as usize).min(64 * 1024 * 1024),
+            max_frame: self.expected.fragment_bytes as usize,
         }
     }
 
@@ -89,13 +102,14 @@ impl Client {
     }
 }
 
+#[cfg(test)]
 pub(super) fn record_write_io(
     counters: &crate::distributed::nvmeof::live_metrics::LiveNvmeCounters,
     before: &crate::distributed::nvmeof::live_io::LiveIoStats,
     after: &crate::distributed::nvmeof::live_io::LiveIoStats,
 ) {
-    use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
-    let ns = |n: u128| n.min(u64::MAX as u128) as u64;
+    use crate::distributed::nvmeof::live_io::WriteStats;
+    let (before, after) = (WriteStats::from(before), WriteStats::from(after));
     counters.record_write(
         after
             .completed_write_ops
@@ -104,6 +118,20 @@ pub(super) fn record_write_io(
             .completed_write_bytes
             .saturating_sub(before.completed_write_bytes),
     );
+    record_write_timing(counters, &before, &after);
+}
+
+/// Publish the submit and completion timing stages of one harvested pass.
+///
+/// Callers publish error-pass counts without timing: a failed leased write
+/// must not add queue, submit or completion latency samples.
+pub(super) fn record_write_timing(
+    counters: &crate::distributed::nvmeof::live_metrics::LiveNvmeCounters,
+    before: &crate::distributed::nvmeof::live_io::WriteStats,
+    after: &crate::distributed::nvmeof::live_io::WriteStats,
+) {
+    use crate::distributed::nvmeof::live_metrics::LiveTimingStage;
+    let ns = |n: u128| n.min(u64::MAX as u128) as u64;
     counters.record_write_submit_calls(after.submit_calls.saturating_sub(before.submit_calls));
     let submissions = after.submissions.saturating_sub(before.submissions);
     if submissions != 0 {

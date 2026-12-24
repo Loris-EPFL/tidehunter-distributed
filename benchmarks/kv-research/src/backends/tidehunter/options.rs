@@ -1,10 +1,10 @@
 //! Option document of this backend and its admission.
 use super::backend_name;
 use crate::backend::BackendResult;
+use crate::config::DurabilityTier;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use tidehunter::distributed::durability::DurabilityTier;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::tcp::Transport;
 
@@ -37,10 +37,6 @@ pub(super) struct Options {
     /// Owner acknowledgement tier. Applied inside each owner process and confirmed back by it.
     #[serde(default)]
     pub(super) durability_tier: DurabilityTier,
-    /// Local ordinary-file fixture only: coordinator durable-cut tuning.
-    /// External configurations must carry their own `durable_cut`.
-    #[serde(default)]
-    pub(super) durable_cut: Option<tidehunter::distributed::durability::DurableCutConfig>,
     /// Local ordinary-file fixture only: owner WAL geometry (default: native).
     #[serde(default)]
     pub(super) local_geometry: Option<LocalGeometry>,
@@ -48,6 +44,16 @@ pub(super) struct Options {
     /// partition order, copied to the coordinator host. Required there; a missing file fails open.
     #[serde(default)]
     pub(super) external_owner_durability_receipts: Vec<PathBuf>,
+    /// Per-keyspace value-cache entries; zero disables the cache (the default).
+    #[serde(default)]
+    pub(super) value_cache_size: usize,
+    /// Declare the second, filtered relocation-marker keyspace. Every run of a
+    /// relocation cell sets it: the coordinator rejects a reopen whose shape
+    /// changed (`authority configuration differs from the recorded authority`),
+    /// so the verify run must declare the same shape. Only a run with a
+    /// relocation phase writes a marker into it.
+    #[serde(default)]
+    pub(super) relocation_marker: bool,
 }
 
 /// Local ordinary-file fixture owner WAL geometry. The fixture's default is the
@@ -125,6 +131,12 @@ pub(super) fn parse_options(value: &serde_json::Value) -> BackendResult<Options>
             .into());
         }
     }
+    if options.value_cache_size > 1_000_000 {
+        return Err(format!(
+            "{name} value_cache_size must not exceed 1000000 entries per keyspace"
+        )
+        .into());
+    }
     if let Some(limits) = options.batch_limits {
         limits.validate()?;
     }
@@ -150,19 +162,11 @@ pub(super) fn parse_options(value: &serde_json::Value) -> BackendResult<Options>
         return Err("key_count and max_batches_per_partition must be positive".into());
     }
     usize::try_from(options.key_count).map_err(|_| "key_count exceeds platform limit")?;
-    options
-        .transport
-        .validate()
-        .map_err(|error| format!("{name} transport unavailable: {error}"))?;
     let Some(config) = options.external_remote_config.as_ref() else {
         if cfg!(all(feature = "test-utils", target_os = "linux"))
             && options.transport == Transport::TcpTrusted
             && options.external_owner_durability_receipts.is_empty()
         {
-            if let Some(cut) = &options.durable_cut {
-                cut.validate()
-                    .map_err(|error| format!("{name} durable_cut: {error}"))?;
-            }
             if let Some(geometry) = options.local_geometry {
                 geometry
                     .validate()
@@ -175,16 +179,10 @@ pub(super) fn parse_options(value: &serde_json::Value) -> BackendResult<Options>
         )
         .into());
     };
-    if options.durable_cut.is_some() {
-        return Err(format!(
-            "{name} durable_cut is a local-fixture option; set durable_cut inside external_remote_config"
-        )
-        .into());
-    }
     if options.local_geometry.is_some() {
         return Err(format!("{name} local_geometry is a local-fixture option").into());
     }
-    if !options.transport.same_protocol(&config.tls.transport) {
+    if options.transport != config.tls.transport {
         return Err(format!(
             "{name} requires external_remote_config.tls.transport={}",
             options.transport.label()

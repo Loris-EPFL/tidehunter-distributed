@@ -1,7 +1,8 @@
 use super::*;
+use crate::distributed::test_bounds::PROGRESS_CAP;
+use parking_lot::Mutex;
 use std::sync::Barrier;
 use std::thread;
-use std::time::Duration;
 
 struct Credits {
     available: Mutex<usize>,
@@ -18,7 +19,7 @@ impl Credits {
 
     fn reserve(&self) -> Reservation<'_> {
         let mut available = self.available.lock();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PROGRESS_CAP;
         while *available == 0 {
             assert!(
                 !self
@@ -46,12 +47,9 @@ struct Reservation<'a> {
     claimed: bool,
 }
 impl Reservation<'_> {
-    fn allocate(mut self, sequencer: &Sequencer, operation: u64) -> u64 {
+    fn allocate(mut self, sequencer: &Sequencer) -> u64 {
         self.claimed = true;
-        sequencer.allocate(BatchId {
-            database: [1; 16],
-            operation: u128::from(operation).to_le_bytes(),
-        })
+        sequencer.allocate([1; 16], 1, WriteGrant::default())
     }
 }
 impl Drop for Reservation<'_> {
@@ -109,13 +107,7 @@ fn prefix_stress_from(start: u64) {
                 for iteration in 0..ROUNDS {
                     round.wait();
                     let sequence = start + iteration * 2 + worker;
-                    if sequence.is_multiple_of(7) {
-                        sequencer
-                            .transition(sequence, Resolution::Allocated, Resolution::Aborted)
-                            .unwrap();
-                    } else {
-                        publish(sequencer, sequence);
-                    }
+                    publish(sequencer, sequence);
                     outcome(sequencer, sequence);
                     credits.release(sequencer.complete_resolve(sequence));
                     round.wait();
@@ -124,9 +116,7 @@ fn prefix_stress_from(start: u64) {
         }
         for iteration in 0..ROUNDS {
             for worker in 0..2 {
-                let sequence = credits
-                    .reserve()
-                    .allocate(&sequencer, iteration * 2 + worker);
+                let sequence = credits.reserve().allocate(&sequencer);
                 assert_eq!(sequence, start + iteration * 2 + worker);
                 credits.release(sequencer.complete_release(sequence));
             }
@@ -137,6 +127,26 @@ fn prefix_stress_from(start: u64) {
         }
     });
     assert_eq!(sequencer.reuse_next(), sequencer.next());
+}
+
+/// A caller is preempted between the two loads while others draw and retire
+/// past what it read first; loading `next` first underflowed here.
+#[test]
+fn retained_count_with_retirement_between_its_loads() {
+    let sequencer = Sequencer::new(4);
+    let retained = sequencer.retained_with(|| {
+        for expected in 0..2 {
+            let sequence = sequencer.allocate([0; 16], 1, WriteGrant::default());
+            assert_eq!(sequence, expected);
+            publish(&sequencer, sequence);
+            outcome(&sequencer, sequence);
+            sequencer.complete_resolve(sequence);
+            sequencer.complete_release(sequence);
+        }
+    });
+    assert_eq!(sequencer.reuse_next(), 2);
+    assert_eq!(retained, 2);
+    assert_eq!(sequencer.retained(), 0);
 }
 
 #[test]
@@ -152,15 +162,15 @@ fn concurrent_prefix_completion_from(start: u64) {
     let held = credits.reserve();
     thread::scope(|scope| {
         let producer = scope.spawn(|| {
-            for operation in 0..10_000 {
-                let sequence = credits.reserve().allocate(&sequencer, operation);
+            for _ in 0..10_000 {
+                let sequence = credits.reserve().allocate(&sequencer);
                 publish(&sequencer, sequence);
                 outcome(&sequencer, sequence);
                 credits.release(sequencer.complete_resolve(sequence));
                 credits.release(sequencer.complete_release(sequence));
             }
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PROGRESS_CAP;
         // Relaxed is deliberately not a metadata handoff. AcqRel allocation
         // must relay retirement to a caller holding an old admission grant.
         for attempt in 0..10_000_000 {
@@ -170,7 +180,7 @@ fn concurrent_prefix_completion_from(start: u64) {
             assert!(attempt + 1 < 10_000_000 && Instant::now() < deadline);
             thread::yield_now();
         }
-        let sequence = held.allocate(&sequencer, u64::MAX);
+        let sequence = held.allocate(&sequencer);
         assert!(sequence >= start + 2000);
         publish(&sequencer, sequence);
         outcome(&sequencer, sequence);
@@ -193,20 +203,18 @@ fn concurrent_slot_reuse_from(start: u64) {
     let sequencer = Sequencer::with_next(64, start);
     let credits = Credits::new(64);
     thread::scope(|scope| {
-        for worker in 0..8 {
+        for _ in 0..8 {
             let sequencer = &sequencer;
             let credits = &credits;
             scope.spawn(move || {
-                for operation in 0..4000 {
-                    let sequence = credits
-                        .reserve()
-                        .allocate(sequencer, operation * 8 + worker);
+                for _ in 0..4000 {
+                    let sequence = credits.reserve().allocate(sequencer);
                     publish(sequencer, sequence);
                     outcome(sequencer, sequence);
                     credits.release(sequencer.complete_resolve(sequence));
                     assert_eq!(
                         sequencer
-                            .wait(version(sequence), Instant::now() + Duration::from_secs(5))
+                            .wait(version(sequence), Instant::now() + PROGRESS_CAP)
                             .unwrap(),
                         version(sequence)
                     );
@@ -231,15 +239,13 @@ fn released_early_slots_wait_for_outcomes_from(start: u64) {
     let credits = Credits::new(2);
     let before_outcome = Barrier::new(2);
     thread::scope(|scope| {
-        for worker in 0..2 {
+        for _ in 0..2 {
             let sequencer = &sequencer;
             let credits = &credits;
             let before_outcome = &before_outcome;
             scope.spawn(move || {
-                for iteration in 0..4000 {
-                    let sequence = credits
-                        .reserve()
-                        .allocate(sequencer, iteration * 2 + worker);
+                for _ in 0..4000 {
+                    let sequence = credits.reserve().allocate(sequencer);
                     let timed_out = sequencer
                         .wait(version(sequence), Instant::now())
                         .unwrap_err();
@@ -271,7 +277,7 @@ fn credit_cancellation_and_unknown_never_reclaim() {
     let credits = Credits::new(1);
     drop(credits.reserve());
     assert_eq!(*credits.available.lock(), 1);
-    let sequence = credits.reserve().allocate(&sequencer, 1);
+    let sequence = credits.reserve().allocate(&sequencer);
     assert!(!sequencer.resolved(sequence));
     sequencer
         .transition(sequence, Resolution::Allocated, Resolution::Unknown)
@@ -302,7 +308,7 @@ fn empty_slot_is_not_an_allocated_zero_generation() {
             .is_err()
     );
     let credits = Credits::new(1);
-    assert_eq!(credits.reserve().allocate(&sequencer, 0), 0);
+    assert_eq!(credits.reserve().allocate(&sequencer), 0);
     assert_eq!(sequencer.generation(0), Some(0));
     assert_eq!(sequencer.resolution(0), Some(Resolution::Allocated));
     assert_eq!(sequencer.slot(0).state.load(Ordering::Acquire), 1);
@@ -312,4 +318,136 @@ fn empty_slot_is_not_an_allocated_zero_generation() {
     credits.release(sequencer.complete_release(0));
     assert_eq!(sequencer.reuse_next(), 1);
     assert_eq!(*credits.available.lock(), 1);
+}
+
+#[test]
+fn an_allocation_derives_the_batch_id_from_its_version() {
+    let sequencer = Sequencer::with_next(2, 7);
+    let sequence = sequencer.allocate([9; 16], 3, WriteGrant::default());
+    let id = sequencer.slot(sequence).data.lock().id;
+    assert_eq!(
+        id,
+        BatchId::of_version([9; 16], BatchVersion { epoch: 3, sequence })
+    );
+    assert_eq!(id.database, [9; 16]);
+    assert_eq!(&id.operation[..8], &3u64.to_le_bytes(), "{id:?}");
+    assert_eq!(&id.operation[8..], &7u64.to_le_bytes(), "{id:?}");
+}
+
+#[test]
+fn claim_has_one_winner_and_a_loser_does_nothing() {
+    let sequencer = Sequencer::new(2);
+    let seq = sequencer.allocate([1; 16], 1, WriteGrant::default());
+    assert_eq!(seq, 0, "the first allocation is sequence 0");
+    sequencer
+        .transition(seq, Resolution::Allocated, Resolution::Ready)
+        .unwrap();
+    sequencer
+        .transition(seq, Resolution::Ready, Resolution::Durable)
+        .unwrap();
+    assert_eq!(
+        sequencer.resolution(seq),
+        Some(Resolution::Durable),
+        "the generation is durable before the claim"
+    );
+    // (4) The first claim wins: Durable -> Inserting.
+    assert!(
+        sequencer.claim(seq).unwrap(),
+        "the first claim of a durable generation must win"
+    );
+    assert_eq!(
+        sequencer.resolution(seq),
+        Some(Resolution::Inserting),
+        "a won claim leaves the generation Inserting"
+    );
+    // A second claim loses quietly: the generation is Inserting, not Durable.
+    assert!(
+        !sequencer.claim(seq).unwrap(),
+        "a second claim must lose, not error, so a double-pushed dependent does nothing"
+    );
+    assert_eq!(
+        sequencer.resolution(seq),
+        Some(Resolution::Inserting),
+        "a lost claim must not change the resolution"
+    );
+    // The winner publishes: Inserting -> Published.
+    sequencer
+        .transition(seq, Resolution::Inserting, Resolution::Published)
+        .unwrap();
+    assert_eq!(
+        sequencer.resolution(seq),
+        Some(Resolution::Published),
+        "the winner releases Inserting to Published"
+    );
+}
+
+#[test]
+fn claim_loses_quietly_on_a_non_durable_generation() {
+    let sequencer = Sequencer::new(2);
+    let seq = sequencer.allocate([3; 16], 1, WriteGrant::default());
+    // Allocated, not Durable: the claim loses and changes nothing.
+    assert!(
+        !sequencer.claim(seq).unwrap(),
+        "claim on a non-durable generation must lose, not error"
+    );
+    assert_eq!(
+        sequencer.resolution(seq),
+        Some(Resolution::Allocated),
+        "a lost claim must not change an allocated generation"
+    );
+}
+
+/// The opt-in acknowledgement spin takes an outcome already installed, and the
+/// hit is counted. A hit still reads the outcome under the slot guard.
+#[test]
+fn wait_spinning_takes_an_outcome_installed_before_the_spin() {
+    let sequencer = Sequencer::new(4);
+    let version = BatchVersion {
+        epoch: 1,
+        sequence: sequencer.allocate([3; 16], 1, WriteGrant::default()),
+    };
+    let counters = crate::distributed::nvmeof::live_metrics::LiveNvmeCounters::default();
+    {
+        let slot = sequencer.slot(version.sequence);
+        let mut data = slot.data.lock();
+        data.outcome = Some(Ok(version));
+        slot.mark_outcome_installed();
+    }
+    let got = sequencer
+        .wait_spinning(
+            version,
+            Instant::now() + PROGRESS_CAP,
+            std::time::Duration::from_micros(200),
+            Some(&counters),
+        )
+        .expect("the installed outcome answers");
+    assert_eq!(got, version);
+    assert_eq!(
+        counters.counts().leased_ack_spin_hits,
+        1,
+        "the spin took the installed outcome"
+    );
+    assert_eq!(counters.counts().leased_ack_spin_skips, 0);
+}
+
+/// A caller that spins and finds nothing counts a skip and falls through to the
+/// ordinary park; an expired deadline makes that fall-through immediate.
+#[test]
+fn wait_spinning_without_an_outcome_counts_a_skip() {
+    let sequencer = Sequencer::new(4);
+    let version = BatchVersion {
+        epoch: 1,
+        sequence: sequencer.allocate([3; 16], 1, WriteGrant::default()),
+    };
+    let counters = crate::distributed::nvmeof::live_metrics::LiveNvmeCounters::default();
+    sequencer
+        .wait_spinning(
+            version,
+            Instant::now(),
+            std::time::Duration::from_micros(200),
+            Some(&counters),
+        )
+        .expect_err("no outcome is installed");
+    assert_eq!(counters.counts().leased_ack_spin_skips, 1);
+    assert_eq!(counters.counts().leased_ack_spin_hits, 0);
 }

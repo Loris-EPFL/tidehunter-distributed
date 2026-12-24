@@ -36,19 +36,8 @@ fn trusted_tcp_is_explicit_recorded_and_never_a_default() {
         json!({"kind": "tcp-trusted"})
     );
     assert_eq!(selected.label(), "tcp-trusted");
-    assert!(selected.is_native() && !selected.is_fabric());
+    assert!(selected.is_native());
     assert_eq!(selected.security_label(), "trusted_network_no_tls");
-
-    // Like-for-like partners carry the same security class.
-    assert_eq!(
-        Transport::ofi(FabricBackend::Verbs, FabricSecurity::MutualTls).security_label(),
-        Transport::Tcp.security_label()
-    );
-    assert_eq!(
-        Transport::ofi(FabricBackend::Verbs, FabricSecurity::Trusted).security_label(),
-        Transport::TcpTrusted.security_label()
-    );
-    assert!(!Transport::Tcp.same_protocol(&Transport::TcpTrusted));
 }
 
 #[test]
@@ -74,7 +63,7 @@ fn trusted_tcp_requires_empty_credentials_and_mtls_never_degrades() {
 struct Server {
     config: NodeConfig,
     endpoint: String,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<ServeShutdown>,
     worker: Option<thread::JoinHandle<()>>,
     _temp: tempdir::TempDir,
 }
@@ -85,7 +74,7 @@ impl Server {
         let node = StorageNode::open(config.clone(), metrics()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(ServeShutdown::new().unwrap());
         let (server, stop) = (node, shutdown.clone());
         let limits = TcpLimits {
             io_timeout: Duration::from_secs(3),
@@ -114,9 +103,13 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown.stop();
         if let Some(worker) = self.worker.take() {
-            worker.join().unwrap();
+            let result = worker.join();
+            assert!(
+                std::thread::panicking() || result.is_ok(),
+                "server worker panicked"
+            );
         }
     }
 }
@@ -128,7 +121,10 @@ fn trusted_tcp_serves_status_and_is_not_interchangeable_with_mtls() {
         tempdir::TempDir::new("trusted-tcp").unwrap(),
     );
     let mut client = trusted.connect(&trusted_files()).unwrap();
-    assert_eq!(client.fence_to(1).unwrap().active_epoch, Some(1));
+    assert_eq!(
+        client.fence_to(1, Vec::new()).unwrap().active_epoch,
+        Some(1)
+    );
     assert!(client.status().is_ok());
 
     // An mTLS client cannot talk to a trusted server: its TLS hello is not the

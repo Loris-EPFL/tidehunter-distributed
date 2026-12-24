@@ -10,27 +10,24 @@
 //! * the **stale-cell threshold** and the **root trigger** are value-byte
 //!   distances (`snapshot_unload_threshold`, `snapshot_written_bytes`) exactly
 //!   as native, taken from the monotone published-byte counter (I2b);
-//! * the **value WAL fsync** becomes a release-mode proof that the region head
-//!   is at or below the persisted Version B durable cut. Native syncs because
-//!   its `last_processed` is an in-process frontier with no durable record; the
-//!   hybrid has one, and it is fsynced before this region, so every position
-//!   the stored region names is already owner-synced or aborted. A head above
-//!   the cut is a Version B defect: the pass stores nothing and reports
-//!   `Invalid`, which is the fail-closed behaviour native's `expect` provides.
+//! * the **value WAL fsync** becomes the durability gate: the store waits until
+//!   every version allocated before it is synced on its owner, so every
+//!   position the region and its blobs name is owner-synced.
 //!
 //! Ordering that must not be rearranged:
 //!
-//! 1. a cut latch is pinned across both passes, so promotion cannot walk past
-//!    the head this pass will prove (native's flush frontier cannot pass
-//!    `last_processed` for the same reason);
+//! 1. the pass pins no cut, as native: flushes requested while it runs read the
+//!    live frontier, so the dirty overlay keeps native's bound. A captured cell
+//!    frontier and its blob may therefore lie above the head; the store is
+//!    gated on the highest of them, and records it as `stored_head`;
 //! 2. both passes run unconditionally, so a stalled cut still force-flushes
 //!    stale cells, relocates and collects garbage exactly as native does;
 //! 3. the cut the region names is native's `replay_from` — the minimum
 //!    `last_processed` over the snapshot's non-empty cells, capped at the head —
 //!    not the head itself: a dirty cell that was not flushed is replayed from
-//!    its own frontier instead of being lost. The cut is proved durable and the
-//!    owner views are drained at it **after** the snapshot, because the
-//!    per-cell frontiers the snapshot captured are what the region will name;
+//!    its own frontier instead of being lost. The owners are synced and their
+//!    views drained at it **after** the snapshot, because the per-cell
+//!    frontiers the snapshot captured are what the region will name;
 //! 4. only the region store and the unlink are conditional on the cut having
 //!    advanced. Without a new region on disk, deleting a file the previous
 //!    region names would break recovery.
@@ -51,6 +48,7 @@ use crate::metrics::TimerExt;
 use crate::wal::position::WalFileId;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Weak;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -80,6 +78,23 @@ impl SnapshotConfig {
     }
 }
 
+/// Whether one cadence check runs a snapshot pass.
+///
+/// Native `relocation/mod.rs:78-93` and `db.rs:801-824`: while a WAL-based
+/// relocation run is active, the byte trigger is off because the run's own
+/// copies advance the WAL position and would otherwise store a region every
+/// `snapshot_written_bytes`; only the timed hourly root runs meanwhile. The
+/// flag only selects the cadence.
+pub(crate) fn snapshot_pass_due(
+    timed: bool,
+    relocating: bool,
+    current: u64,
+    stored: u64,
+    snapshot_written_bytes: u64,
+) -> bool {
+    timed || (!relocating && snapshot_due(current, stored, snapshot_written_bytes))
+}
+
 /// Runs the pass until the database is dropped or a pass fails.
 ///
 /// A failed pass is fail-stop: the exact cause becomes the engine's first
@@ -90,12 +105,21 @@ pub(crate) fn spawn_snapshot_thread(
     db: Weak<RemoteDatabase>,
     config: SnapshotConfig,
 ) -> std::io::Result<JoinHandle<()>> {
-    // Native initialises the distance at the position current when the thread
-    // starts, so the first root after a restart comes a full window later.
-    let mut stored = db.upgrade().map_or(0, |db| db.index_value_bytes());
+    // Native initialises the distance at the WAL position current when the
+    // thread starts, so the first root after a restart comes a full window
+    // later. Owner stream tails are the hybrid analogue and use the same bytes
+    // as the stored rows' `replay_from`. This initial seed is the current
+    // stream-tail sum, matching native's start position, not the stored
+    // region's `replay_from`; every completed pass resets it to that pass's
+    // `replay_from`.
+    let mut stored = db.upgrade().map_or(0, |db| db.owner_stream_tail_bytes());
     thread::Builder::new()
         .name("hybrid-snapshot".to_owned())
         .spawn(move || {
+            // Files an earlier run left below its adopted starts.
+            if let Some(db) = db.upgrade() {
+                db.retire_left_files();
+            }
             let mut last_root = Instant::now();
             loop {
                 for _ in 0..config.polls_per_check {
@@ -107,22 +131,35 @@ pub(crate) fn spawn_snapshot_thread(
                 let Some(db) = db.upgrade() else {
                     return;
                 };
-                let current = db.index_value_bytes();
+                // Native's gc takes what a run left on a later call. An idle
+                // database stores no region, so every check retries it.
+                db.retire_left_files();
+                let current = db.owner_stream_tail_bytes();
                 let timed = last_root.elapsed() >= config.interval;
-                if !timed && !snapshot_due(current, stored, config.written_bytes) {
+                // Native keeps the timed root on under relocation and turns
+                // off the byte trigger while the pass's own copies advance the
+                // tails (`relocation/mod.rs:78-93`, `db.rs:801-824`).
+                if !snapshot_pass_due(
+                    timed,
+                    db.relocation_running(),
+                    current,
+                    stored,
+                    config.written_bytes,
+                ) {
                     continue;
                 }
-                // The distance is measured from the pass start, as native measures
-                // it from the position captured when the thread started. A pass that
-                // found nothing new to store leaves the distance alone, so it runs
-                // again at the next poll instead of losing a whole window.
-                let pass_start = current;
+                // Native sets its position to the `replay_from` that
+                // `rebuild_control_region` returns after every pass
+                // (`db.rs:819-824`), which is where value-WAL replay resumes,
+                // not the pass start: a lagging cell holds that baseline back
+                // so the replay tail stays within `snapshot_written_bytes`. A
+                // pass that stores nothing returns the stored region's
+                // `replay_from` unchanged. If a lagging cell keeps
+                // `replay_from` behind the tail, native repeats the pass at its
+                // next 60-second cadence check (never per one-second liveness
+                // poll); this loop matches that cadence.
                 match db.snapshot_index() {
-                    Ok(pass) => {
-                        if pass.stored {
-                            stored = pass_start;
-                        }
-                    }
+                    Ok(pass) => stored = pass.replay_from,
                     Err(error) => {
                         db.record_snapshot_failure(&error);
                         return;
@@ -155,56 +192,43 @@ pub(crate) struct StoredSnapshot {
     /// assert its scan cut is covered instead of trusting the caller's bound
     /// (Amendment 24).
     pub(crate) promotion_cut: BatchVersion,
+    /// Summed `replay_from` of the serving owner rows in the stored region: the
+    /// native value-WAL `replay_from` position the cadence baseline uses. A
+    /// serving stream with no stored row for its current generation contributes
+    /// 0, because a new generation replays from its start.
+    pub(crate) replay_from: u64,
 }
-
-/// The snapshot's frontier fell below the stored region cut during a forced
-/// store. Storing at the stored cut would name a region whose dirty cells are
-/// older than its cut, so the pass fails with this typed cause instead of a
-/// message built at the call site. A defensive fail-closed invariant: the
-/// forced pass flushes every dirty cell before the snapshot, so it is not
-/// expected to fire when the promotion cut is at or above `stored`. A cadence
-/// pass in the same state stores nothing and
-/// counts a deferral (`snapshot_latch_deferrals`).
-#[derive(Debug)]
-struct CutBelowStored {
-    cut: BatchVersion,
-    stored: BatchVersion,
-}
-
-impl std::fmt::Display for CutBelowStored {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "snapshot cut {:?} is below the stored region cut {:?}: a reader latch is \
-             pinned below the stored head",
-            self.cut, self.stored
-        )
-    }
-}
-
-impl std::error::Error for CutBelowStored {}
 
 /// One native snapshot pass over the hybrid index.
 ///
 /// `older` lists every retained older generation of every owner (see
 /// [`OlderStream`]); the stored region names each of them, so a generation
 /// that is no longer serving keeps the replay floor retirement and trim need.
+/// `durable_ends` holds, per owner partition, the proven durable byte end of
+/// its serving stream; the pass reads it when it takes the fronts.
+///
+/// `durable` is the store's durability gate, native's value WAL sync before the
+/// region. A pass that will store calls it after pass 2 captured every cell,
+/// with the exclusive version the region names through (its head, the drop
+/// floor, the captured cell frontiers and the relocation copies), which is
+/// fixed by then: writes that arrive later do not move it. `Ok(true)` once the
+/// owners synced it, `Ok(false)` when the pass must store nothing. No region
+/// lock is held while it runs.
 pub(crate) fn rebuild_control_region(
     table: &HybridTable,
     force_store: bool,
     promotion_cut: Option<BatchVersion>,
     older: &[OlderStream],
+    durable_ends: &[(u32, &AtomicU64)],
+    durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
 ) -> Result<StoredSnapshot, LocalDbError> {
     // One pass at a time (see `TableInner::pass`): the stored cut and the head
     // below are read under it, so no other pass can store between this pass
     // choosing its head and storing it.
     let _single_flight = table.pass_lock().lock();
     let stored = table.stored_cut();
-    // The head this pass stores at. It is `min(durable, applied, lowest held
-    // latch)` raised to the stored head, so it never moves back and never
-    // exceeds the durable cut. Pinning the clamp at exactly this value keeps the
-    // two cuts from being compared: every cell frontier the snapshot captures is
-    // at or below the pin, whatever `last_processed()` reports before or after.
+    // The head this pass stores at. It is `min(applied, lowest held latch)`
+    // raised to the stored head, so it never moves back.
     let head = table.stored_target();
     #[cfg(test)]
     table.run_pass_pause();
@@ -217,18 +241,25 @@ pub(crate) fn rebuild_control_region(
         ));
     }
     // A frontier above the head would flush cells past the cut the region stores,
-    // so the stored region would name positions its own head excludes. Fail
-    // closed on the caller's precondition before doing any work.
-    if flush_frontier > head {
+    // so the stored region would name positions its own head excludes. Above the
+    // published floor it is a caller defect and is refused. At or below it, only a
+    // checkpoint latch visible during the head read can hold the head back:
+    // defer the forced store instead of failing the relocation pass. The
+    // previous region and files remain authoritative.
+    if flush_frontier > head && flush_frontier > table.current() {
         return Err(LocalDbError::new(
             "forced promotion cut above the stored target",
         ));
     }
-    // Pin the clamp across both passes. Without it the frontier advances while
-    // the pass runs, and the region would name flushed cells above the head this
-    // pass proves durable. The pin is released when it drops at the end.
-    let latch = table.pin_cut(head);
-
+    if flush_frontier > head {
+        return Ok(StoredSnapshot {
+            cut: stored,
+            stored: false,
+            forced: false,
+            promotion_cut: flush_frontier,
+            replay_from: stored_serving_replay_from(table),
+        });
+    }
     let large_table = table.large_table();
     let loader = table.loader();
     let index_wal = loader.index_wal();
@@ -257,6 +288,10 @@ pub(crate) fn rebuild_control_region(
     if let Some(error) = injected(SnapshotBoundary::AfterFlush) {
         return Err(error);
     }
+    // A re-point is in no WAL: a forced store covers it only once a flush wrote
+    // it. Read after pass 1 and before pass 2 captures the levels, which only
+    // move forward.
+    let unwritten_repoint = force_store && large_table.has_unflushed_repoint();
 
     let relocate_files = RelocateFiles::from_accumulator(
         alive_bytes,
@@ -266,14 +301,31 @@ pub(crate) fn rebuild_control_region(
     );
 
     // Pass 2: force-relocate low-occupancy files, wait for them, snapshot.
-    let mut region = table.region().lock();
+    let region = table.region().lock();
     let _timer = table
         .metrics()
         .rebuild_control_region_time_mcs
         .clone()
         .mcs_timer();
-    let _snapshot_timer = table.metrics().snapshot_lock_time_mcs.clone().mcs_timer();
+    let snapshot_timer = table.metrics().snapshot_lock_time_mcs.clone().mcs_timer();
     let snapshot = large_table.relocate_and_snapshot(loader, &relocate_files);
+    // Read the DropCells floor after the snapshot captured every cell under its
+    // row lock. A clear the capture saw released that row lock after raising
+    // the floor (Release), so this Acquire read cannot miss it. Never lower
+    // the stored head of the previous region.
+    let stored_head = head.max(table.drop_cells_floor()).max(region.stored_head());
+    // The blob floor: the highest version a blob the region names can hold. A
+    // flush writes only entries below the frontier it commits with its blob
+    // root, under one row lock, so the captured frontiers bound every captured
+    // blob; a head chosen before the passes does not (a flush may run past it).
+    // A relocation re-point puts copies above its cell's frontier, so their
+    // floor is read too, after the capture: a re-point the capture saw raised it
+    // before. A published frontier never covers a frame still in flight.
+    let named_through = snapshot
+        .data
+        .iter_cells()
+        .map(|cell| cell.last_processed)
+        .fold(stored_head.max(table.relocation_floor()), Ord::max);
 
     // Sparse GC: a file is reclaimable iff no position in the snapshot names it
     // and it sits below both safety bounds — a file written during this pass
@@ -305,7 +357,12 @@ pub(crate) fn rebuild_control_region(
     // asynchronous, so persist those files before the region can become
     // durable; the processed frontier was captured before these syncs, so every
     // write below it has finished.
-    let index_complete_below = layout.locate_file(index_writer.last_processed().as_u64());
+    // The unlatched frontier is safe here without `wait_processed_through`:
+    // tracker.rs guarantees every position below it is already applied to the
+    // index, so no write below it is unfinished. `sync_files_through` records
+    // that completeness in `synced_below`, so later calls skip those files;
+    // this is a stronger completion bound than the latch, not a wider scan.
+    let index_complete_below = layout.locate_file(index_writer.unlatched_last_processed().as_u64());
     if let Some(max_live_file) = max_live_file {
         index_wal.sync_files_through(max_live_file, index_complete_below)?;
     }
@@ -322,48 +379,30 @@ pub(crate) fn rebuild_control_region(
     // the owner drain, and so the stored fronts) at the cell's own frontier makes
     // recovery replay it, with no extra flush: the byte-distance windows above
     // stay exactly native's, and a cell that stays dirty only holds the cut back
-    // until the next stale-cell flush, as in native. The pin keeps every cell
-    // frontier at or below `head`, so the cap is a guard rather than a rule.
+    // until the next stale-cell flush, as in native. A cell flushed while the
+    // pass ran has a frontier above `head`; the cap keeps the cut at the head.
     let cut = head.min(snapshot.replay_from);
     // The no-op decision gates only the durable proof, the drain, the store and
     // the unlink: both passes above always run, so a stalled cut still
     // force-flushes, relocates and collects garbage exactly as native does.
     //
-    // `cut < stored` cannot come from `stored_target()` (monotone) or from the
-    // pin above, and a reader latch below `stored` no longer lowers a CLEAN
-    // cell: native `ks_snapshot` assigns the loader's `last_processed()` only
-    // when it is not below the cell's own frontier (`large_table.rs`,
-    // `loader_last_processed >= entry.last_processed`). What remains reachable
-    // in a cadence pass is a DIRTY cell whose own frontier is below `stored`
-    // (a re-pointed cell keeps its older frontier until its flush); the pass
-    // then stores nothing and the table counts the deferral.
-    //
-    // The two modes answer it differently on purpose. A cadence pass stores
-    // nothing: the previous region and its fronts stay valid and
-    // byte-identical, the same safe no-op as an unmoved cut, and an error
-    // would fail-stop the database over a frontier that lost no data. A forced
-    // store must store something and storing at `stored` would name a region
-    // whose dirty cells are older than its cut, so it keeps the check as a
-    // fail-closed invariant. What backs it (checked): (i) a forced pass flushes
-    // with threshold `value_bytes()` (pass 1 above) and a cell's `flushed_at`
-    // never exceeds the counter (seeded at open, `table.rs` `seed_cell_bytes`),
-    // so the cadence filter skips no dirty cell; (ii) a flush completion
-    // stores `max(old, request cut)` (`large_table.rs` `commit_flushed_cut`,
-    // `position.rs` `committed_cut`), so a flushed cell's frontier is at or
-    // above the flush frontier; (iii) `mark_dirty` (`large_table.rs`) anchors
-    // only an Empty cell, at `min(first batch, applied)`, so an insert into a
-    // non-Empty cell during pass 1 lowers no frontier; (iv) a failed flush is a
-    // fatal background-health error and the pass returns before the region
-    // store, never a silent skip. The remaining clause, flush frontier at or
-    // above `stored`, is not a theorem: the flush frontier is the loader's
-    // `last_processed()` at capture, below `stored` only while a latch below
-    // `stored` is held. The latch analysis closes it: the checkpoint and
-    // snapshot pins are never below `stored`, the NONE window defers through
-    // `q > promotion_cut`, and relocation latches are dropped before
-    // `snapshot_for_relocation`. The error is defensive and not expected to
-    // fire when the promotion cut is at or above `stored`.
-    if cut < stored && force_store {
-        return Err(LocalDbError::component(CutBelowStored { cut, stored }));
+    // A forced store covers a relocation: every re-point must be in a blob,
+    // and its cut must not move back. A checkpoint pin that latched NONE during
+    // the pass can keep a re-point out of its flush. No region is stored then,
+    // the previous one stays authoritative, and the next trigger retries. A
+    // cell written during the pass only holds the cut back; the pass that
+    // retires on this store checks that its scan cut is covered.
+    if force_store && (unwritten_repoint || cut < stored) {
+        return Ok(StoredSnapshot {
+            cut: stored,
+            stored: false,
+            forced: false,
+            promotion_cut: cut,
+            replay_from: matched_serving_replay_from(
+                region.stream_fronts(),
+                &table.stream_fronts(),
+            ),
+        });
     }
     if !force_store && cut <= stored {
         if cut < stored {
@@ -380,12 +419,15 @@ pub(crate) fn rebuild_control_region(
             table.record_snapshot_latch_deferral();
         }
         // Nothing the region could add: keep the previous region and its
-        // per-stream fronts byte-identical.
+        // per-stream fronts byte-identical. Its serving rows still name the
+        // current cadence baseline for the streams that are serving now.
+        let serving = table.stream_fronts();
         return Ok(StoredSnapshot {
             cut: stored,
             stored: false,
             forced: false,
             promotion_cut: stored,
+            replay_from: matched_serving_replay_from(region.stream_fronts(), &serving),
         });
     }
     // A forced pass whose cut did move is an ordinary store: the re-pointed
@@ -394,13 +436,28 @@ pub(crate) fn rebuild_control_region(
     // What the caller sees as the promotion frontier: the cut on the ordinary
     // path, the relocation clamp on a same-cut forced store.
     let stored_promotion = if forced_same_cut { flush_frontier } else { cut };
-    // Native fsyncs the value WAL here; the persisted durable cut is the proof.
-    // The blobs this pass wrote were flushed at `flush_frontier` (the head on
-    // the ordinary path, the relocation clamp on the forced one), which can be
-    // above `cut`, so that is the frontier proved, not the cut. A frontier above
-    // the durable cut is a Version B defect and must fail closed, before the
-    // store, so no region ever names an unproven position.
-    loader.ensure_durable_target(flush_frontier)?;
+    // Native syncs the value WAL here. The blobs hold entries below their cells'
+    // captured frontiers, which may pass the head, and re-points to relocation
+    // copies; `named_through` covers both. Only
+    // this pass holder drains the streams or writes the region, and the
+    // captured data does not change, so the region lock is free while the
+    // owners sync.
+    drop(snapshot_timer);
+    drop(region);
+    if !durable(named_through)? {
+        let region = table.region().lock();
+        return Ok(StoredSnapshot {
+            cut: stored,
+            stored: false,
+            forced: false,
+            promotion_cut: if force_store { flush_frontier } else { stored },
+            replay_from: matched_serving_replay_from(
+                region.stream_fronts(),
+                &table.stream_fronts(),
+            ),
+        });
+    }
+    let mut region = table.region().lock();
     #[cfg(test)]
     if let Some(error) = injected(SnapshotBoundary::AfterDurableTarget) {
         return Err(error);
@@ -425,48 +482,118 @@ pub(crate) fn rebuild_control_region(
     // set), never from the previous region, so a trimmed generation drops out
     // at the next store. The cut is this store's own, computed above and
     // already drained to, so the rows and the cut are one claim.
-    let streams = region_rows(table, &region, cut, older);
+    let serving = bounded_fronts(table.stream_fronts(), durable_ends);
+    let replay_from = serving_replay_from(&serving);
+    let streams = region_rows(table, &region, cut, serving, older);
+    // Record the live byte counter with the exclusive published floor. Read
+    // the floor first, then the counter: every batch below the floor was
+    // published before the floor read and is therefore in the counter, so
+    // replaying only batches at or above the floor can never undercount. If
+    // the thread is descheduled between the loads, batches published in that
+    // window are in the counter and at or above the floor, so replay counts
+    // them again; that only makes one index save come earlier. It never
+    // undercounts or loses a byte, and the counter is pacing only.
+    let published_floor = table.current();
+    let byte_counter = table.value_bytes();
     let next_region = HybridControlRegion::new(
         snapshot.data,
         cut,
         table.shape(),
         streams,
-        table.cell_bytes(),
+        snapshot.flushed_at,
+        table.locations().stored(),
+        byte_counter,
+        published_floor,
+        // Through every captured frontier, not only the head: the blobs this
+        // region names may hold writes up to it, and the open refuses a
+        // recovered end below it.
+        named_through,
     );
     // Fail closed: a region over the stream or cell bound is never written
     // (and never truncated), so the previous region stays authoritative.
     next_region.validate_bounds(MAX_REGION_STREAMS, max_region_cells(table.shape()))?;
     region.store(next_region)?;
     index_writer.delete_files(to_delete)?;
-    drop(latch);
     Ok(StoredSnapshot {
         cut,
         stored: true,
         forced: forced_same_cut,
         promotion_cut: stored_promotion,
+        replay_from,
     })
+}
+
+/// The serving fronts a store may name. Native syncs the value WAL before it
+/// stores the region, so no stored position names a byte a power loss can
+/// take. A stream front can name an appended but unsynced batch, so replay
+/// starts no later than the owner's proven durable end, which the row records
+/// as `synced_end`. Replay then reads more, never less.
+fn bounded_fronts(
+    mut fronts: Vec<StreamFront>,
+    durable_ends: &[(u32, &AtomicU64)],
+) -> Vec<StreamFront> {
+    for front in &mut fronts {
+        if let Some((_, end)) = durable_ends
+            .iter()
+            .find(|(partition, _)| *partition == front.partition)
+        {
+            // Acquire pairs with the poller's Release store.
+            front.synced_end = end.load(Ordering::Acquire);
+            front.replay_from = front.replay_from.min(front.synced_end);
+        }
+    }
+    fronts
+}
+
+/// Sum of `replay_from` over the serving rows of a store.
+fn serving_replay_from(serving: &[StreamFront]) -> u64 {
+    serving
+        .iter()
+        .fold(0u64, |sum, row| sum.saturating_add(row.replay_from))
+}
+
+/// Sum of `replay_from` for the current serving streams in the stored region.
+/// Rows of an older generation do not match the current serving identities and
+/// contribute 0: a new generation's replay starts at its own start.
+fn matched_serving_replay_from(stored: &[StreamFront], serving: &[StreamFront]) -> u64 {
+    serving.iter().fold(0u64, |sum, front| {
+        let replay_from = stored
+            .iter()
+            .find(|row| row.partition == front.partition && row.generation == front.generation)
+            .map_or(0, |row| row.replay_from);
+        sum.saturating_add(replay_from)
+    })
+}
+
+/// The stored region's serving `replay_from` sum for a pass that did not
+/// store, shared with the relocation early return.
+pub(crate) fn stored_serving_replay_from(table: &HybridTable) -> u64 {
+    let serving = table.stream_fronts();
+    let stored = table.region().lock();
+    matched_serving_replay_from(stored.stream_fronts(), &serving)
 }
 
 /// The replay table a store at `cut` writes: the serving rows, then one row per
 /// older stream (`older_replay_from`). An older stream whose end the
-/// coordinator does not know is carried, counted, and never dropped.
+/// coordinator does not know is carried, counted, and never dropped. An older
+/// row's `synced_end` is the stream's durable end, never below the stored one.
 fn region_rows(
     table: &HybridTable,
     stored: &super::region::HybridRegionStore,
     cut: BatchVersion,
+    serving: Vec<StreamFront>,
     older: &[OlderStream],
 ) -> Vec<StreamFront> {
-    let mut rows = table.stream_fronts();
-    let previous: BTreeMap<(u32, u64), u64> = stored
+    let mut rows = serving;
+    let previous: BTreeMap<(u32, u64), StreamFront> = stored
         .stream_fronts()
         .iter()
-        .map(|front| ((front.partition, front.generation), front.replay_from))
+        .map(|front| ((front.partition, front.generation), *front))
         .collect();
     for stream in older {
-        let carried = previous
+        let (carried, synced) = previous
             .get(&(stream.partition, stream.generation))
-            .copied()
-            .unwrap_or(0);
+            .map_or((0, 0), |front| (front.replay_from, front.synced_end));
         let (replay_from, end_unknown) = older_replay_from(carried, cut, stream);
         if end_unknown {
             table.record_older_row_without_end();
@@ -475,6 +602,7 @@ fn region_rows(
             partition: stream.partition,
             generation: stream.generation,
             replay_from,
+            synced_end: stream.durable_end.map_or(synced, |end| end.max(synced)),
         });
     }
     rows
@@ -492,7 +620,7 @@ fn region_rows(
 pub(crate) enum SnapshotBoundary {
     /// Pass-1 flushes completed; nothing stored.
     AfterFlush,
-    /// The region head is at or below the durable cut; nothing stored.
+    /// The owners synced every version the store names; nothing stored.
     AfterDurableTarget,
     /// Owner allocation views drained to the head; nothing stored.
     AfterDrain,

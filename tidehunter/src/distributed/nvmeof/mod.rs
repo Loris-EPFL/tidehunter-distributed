@@ -11,11 +11,50 @@ pub(crate) mod live_prometheus;
 /// payloads carry them (see `tcp::live_wire`).
 pub mod live_storage;
 pub mod live_target;
+pub(crate) mod target_accounting;
 
 #[cfg(test)]
 #[path = "kernel_write_protect_tests.rs"]
 mod kernel_write_protect_tests;
 use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Cap on the current-generation WAL files of one owner that are not yet
+/// retired: sixteen current shards of
+/// [`live_storage::FILES_PER_SUBSYSTEM`] files. The WAL root lists every
+/// sealed one. Retirement makes room; file indexes and export names are never
+/// used again, so sparse retirement can spread the files over more subsystems
+/// than the read grants sized from this cap. A read of another subsystem then
+/// retires the least recently used idle grant, whose files attach again on
+/// their next read without a reconnect while the pool keeps the controller.
+pub const MAX_UNRETIRED_FILES_PER_OWNER: u64 = 16 * live_storage::FILES_PER_SUBSYSTEM;
+
+/// Typed refusal when a new current-generation file would exceed the per-owner
+/// cap. Returned before any WAL file is preallocated, witnessed, or exported.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CurrentFileCapExhausted {
+    pub database: [u8; 16],
+    pub partition: u32,
+    /// Files of the current generation that are not retired.
+    pub current_files: u64,
+    pub cap: u64,
+}
+
+impl fmt::Display for CurrentFileCapExhausted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "current file cap exhausted: owner db-{}-p{:08x} has {} unretired current WAL files, \
+             cap {}; relocation frees files",
+            crate::distributed::tcp::host_identity::database_hex(&self.database),
+            self.partition,
+            self.current_files,
+            self.cap,
+        )
+    }
+}
+
+impl std::error::Error for CurrentFileCapExhausted {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,7 +69,6 @@ pub enum NvmeofTransport {
 pub struct LiveQueueGeometry {
     pub io_queues: u32,
     pub queue_size: u32,
-    pub poll_queues: u32,
 }
 
 impl Default for LiveQueueGeometry {
@@ -38,17 +76,13 @@ impl Default for LiveQueueGeometry {
         Self {
             io_queues: 4,
             queue_size: 128,
-            poll_queues: 0,
         }
     }
 }
 
 impl LiveQueueGeometry {
     pub fn validate(self) -> Result<(), &'static str> {
-        if !(1..=16).contains(&self.io_queues)
-            || !(16..=128).contains(&self.queue_size)
-            || self.poll_queues > 4
-        {
+        if !(1..=16).contains(&self.io_queues) || !(2..=128).contains(&self.queue_size) {
             return Err("invalid live queue geometry");
         }
         Ok(())
@@ -74,7 +108,6 @@ pub struct LiveTargetStats {
     pub fixture_only: bool,
     pub namespaces_exposed: u64,
     pub disable_drain_successes: u64,
-    pub readonly_commission_successes: u64,
     pub errors: u64,
     pub owned_namespace_count: u64,
     pub fence_count: u64,

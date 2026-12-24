@@ -7,6 +7,18 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
+/// Whether the kernel reports `IORING_FEAT_EXT_ARG`.
+///
+/// This is a kernel property, not a ring option, so one probe serves every
+/// ring, and it records what the kernel reports instead of a version test.
+static TIMED_WAIT_SUPPORTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    IoUring::new(2).is_ok_and(|ring| ring.params().is_feature_ext_arg())
+});
+
+pub(crate) fn timed_wait_supported() -> bool {
+    *TIMED_WAIT_SUPPORTED
+}
+
 /// `None`: Linux runs the leased live NVMe-oF route.
 pub(crate) fn route_unavailable() -> Option<String> {
     None
@@ -15,11 +27,6 @@ pub(crate) fn route_unavailable() -> Option<String> {
 /// The `O_DIRECT` open flag.
 pub(crate) fn direct_io_flag() -> io::Result<libc::c_int> {
     Ok(libc::O_DIRECT)
-}
-
-/// Largest CPU index plus one that [`set_thread_affinity`] accepts.
-pub(crate) fn affinity_cpu_limit() -> usize {
-    libc::CPU_SETSIZE as usize
 }
 
 /// A new nonblocking, close-on-exec eventfd with counter 0.
@@ -33,31 +40,50 @@ pub(crate) fn eventfd() -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Pin only the calling thread to `cpu`, which must be below
-/// [`affinity_cpu_limit`]. Failure leaves its existing affinity unchanged.
-pub(crate) fn set_thread_affinity(cpu: usize) -> io::Result<()> {
-    if cpu >= affinity_cpu_limit() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "CPU outside affinity mask",
-        ));
-    }
-    // SAFETY: `cpu_set_t` is a plain integer bitset, so the all-zero value is
-    // valid and initialized; it is the empty CPU set, so no `CPU_ZERO` is
-    // needed.
-    let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    // SAFETY: cpu is inside cpu_set_t's bounds (checked above), so `CPU_SET`
-    // only flips one bit in the initialized mask.
-    unsafe {
-        libc::CPU_SET(cpu, &mut mask);
-    }
-    // SAFETY: the mask is initialized and lives for the whole syscall; pid 0
-    // changes only the calling thread's affinity.
-    let result = unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&mask), &mask) };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
+/// Drain one readable eventfd counter without blocking. A missing signal
+/// (`WouldBlock`) is not an error; the caller has already observed readiness
+/// or is clearing a stale wake.
+pub(crate) fn consume_eventfd(fd: RawFd) -> io::Result<()> {
+    let mut value = 0u64;
+    // SAFETY: value is writable for eight bytes and fd is the caller's open
+    // eventfd, kept open for the duration of this call.
+    let read = unsafe { libc::read(fd, (&mut value as *mut u64).cast(), 8) };
+    if read < 0 {
+        let error = io::Error::last_os_error();
+        if matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ) {
+            return Ok(());
+        }
+        return Err(error);
     }
     Ok(())
+}
+
+/// Add one to an eventfd's counter. `Interrupted` retries; a full counter
+/// (`WouldBlock`) already reads as ready and is success; a short write is an
+/// error so no caller treats a lost notification as delivered.
+pub(crate) fn signal_eventfd(fd: RawFd) -> io::Result<()> {
+    let one = 1u64;
+    for _ in 0..64 {
+        // SAFETY: fd is a live eventfd owned by the caller, and `one` is eight
+        // readable bytes.
+        let written = unsafe { libc::write(fd, (&raw const one).cast(), 8) };
+        if written == 8 {
+            return Ok(());
+        }
+        if written < 0 {
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return Ok(()),
+                _ => return Err(error),
+            }
+        }
+        return Err(io::Error::other("short eventfd write"));
+    }
+    Err(io::ErrorKind::Interrupted.into())
 }
 
 /// The `major:minor` form sysfs uses for a device number.
@@ -77,31 +103,56 @@ pub(crate) fn allocate(file: &File, len: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Mark an entry as naming a registered file index instead of a descriptor.
+fn with_fixed_file(entry: io_uring::squeue::Entry, fixed_file: bool) -> io_uring::squeue::Entry {
+    if fixed_file {
+        entry.flags(io_uring::squeue::Flags::FIXED_FILE)
+    } else {
+        entry
+    }
+}
+
 /// One io_uring owned by a single queue thread, without SQPOLL.
-pub(crate) struct Ring(IoUring);
+pub(crate) struct Ring {
+    ring: IoUring,
+}
 
 impl Ring {
-    /// `polled` requests IOPOLL; the ring never falls back to interrupt mode.
-    pub(crate) fn new(entries: u32, polled: bool) -> io::Result<Self> {
-        let mut builder = IoUring::builder();
-        builder.dontfork();
-        if polled {
-            builder.setup_iopoll();
-        }
-        builder.build(entries).map(Self)
+    pub(crate) fn new(entries: u32) -> io::Result<Self> {
+        let ring = IoUring::builder().dontfork().build(entries)?;
+        Ok(Self { ring })
+    }
+
+    /// Register `files` for `IOSQE_FIXED_FILE` submissions.
+    pub(crate) fn register_files(&self, files: &[RawFd]) -> io::Result<()> {
+        self.ring.submitter().register_files(files)
+    }
+
+    /// Register an empty sparse fixed-file table of `nr` slots once. The
+    /// caller fills and clears individual slots with
+    /// `register_files_update` while the ring stays active.
+    pub(crate) fn register_files_sparse(&self, nr: u32) -> io::Result<()> {
+        self.ring.submitter().register_files_sparse(nr)
+    }
+
+    /// Replace fixed-file slots starting at `offset`. A `-1` entry clears the
+    /// slot; the kernel keeps an old file referenced until requests already
+    /// using it complete.
+    pub(crate) fn register_files_update(&self, offset: u32, files: &[RawFd]) -> io::Result<usize> {
+        self.ring.submitter().register_files_update(offset, files)
     }
 
     pub(crate) fn register_eventfd(&self, fd: RawFd) -> io::Result<()> {
-        self.0.submitter().register_eventfd(fd)
+        self.ring.submitter().register_eventfd(fd)
     }
 
     /// Descriptor that polls readable while the completion queue holds an entry.
     pub(crate) fn as_raw_fd(&self) -> RawFd {
-        self.0.as_raw_fd()
+        self.ring.as_raw_fd()
     }
 
     pub(crate) fn completion_ready(&mut self) -> bool {
-        !self.0.completion().is_empty()
+        !self.ring.completion().is_empty()
     }
 
     /// Queue every entry, or none (`false`: the submission queue is full).
@@ -119,22 +170,35 @@ impl Ring {
                         buf,
                         len,
                         offset,
-                    } => opcode::Read::new(types::Fd(fd), buf, len)
-                        .offset(offset)
-                        .build(),
+                        fixed_file,
+                    } => with_fixed_file(
+                        opcode::Read::new(types::Fd(fd), buf, len)
+                            .offset(offset)
+                            .build(),
+                        fixed_file,
+                    ),
                     Sqe::Write {
                         fd,
                         buf,
                         len,
                         offset,
-                        data_sync,
-                    } => opcode::Write::new(types::Fd(fd), buf, len)
-                        .offset(offset)
-                        .rw_flags(if data_sync { libc::RWF_DSYNC } else { 0 })
-                        .build(),
-                    Sqe::DataSync { fd } => opcode::Fsync::new(types::Fd(fd))
-                        .flags(types::FsyncFlags::DATASYNC)
-                        .build(),
+                        fixed_file,
+                    } => with_fixed_file(
+                        opcode::Write::new(types::Fd(fd), buf, len)
+                            .offset(offset)
+                            .build(),
+                        fixed_file,
+                    ),
+                    Sqe::DataSync { fd, fixed_file } => with_fixed_file(
+                        opcode::Fsync::new(types::Fd(fd))
+                            .flags(types::FsyncFlags::DATASYNC)
+                            .build(),
+                        fixed_file,
+                    ),
+                    Sqe::PollAdd { fd } => {
+                        opcode::PollAdd::new(types::Fd(fd), libc::POLLIN as u32).build()
+                    }
+                    Sqe::PollRemove { target } => opcode::PollRemove::new(target).build(),
                 }
                 .user_data(user_data)
             })
@@ -142,35 +206,59 @@ impl Ring {
         // SAFETY: the caller keeps every named buffer and descriptor valid until
         // its completion. No SQPOLL observes SQEs before submit.
         // push_multiple is all-or-nothing.
-        unsafe { self.0.submission().push_multiple(&entries) }.is_ok()
+        unsafe { self.ring.submission().push_multiple(&entries) }.is_ok()
     }
 
     /// Entries queued but not yet consumed by the kernel.
     pub(crate) fn queued(&mut self) -> usize {
-        self.0.submission().len()
+        self.ring.submission().len()
     }
 
     /// Submit queued entries and wait up to `timeout` for one completion.
     pub(crate) fn submit_and_wait_timeout(&mut self, timeout: Duration) -> io::Result<usize> {
         let timespec = types::Timespec::from(timeout);
-        self.0
+        self.ring
             .submitter()
             .submit_with_args(1, &types::SubmitArgs::new().timespec(&timespec))
     }
 
-    /// Submit queued entries; `reap` also enters the kernel with nothing
-    /// queued, as an IOPOLL ring must to make progress.
-    pub(crate) fn submit(&mut self, reap: bool) -> io::Result<usize> {
-        if reap {
-            self.0.submit_and_wait(0)
-        } else {
-            self.0.submit()
+    /// Submit queued entries and wait for `wait_nr` completions with a
+    /// timeout. Shared read rings use `wait_nr = 1`; a private ring submits
+    /// every SQE of one read call and waits for all of them in one enter.
+    pub(crate) fn submit_and_wait_n_timeout(
+        &mut self,
+        wait_nr: u32,
+        timeout: Duration,
+    ) -> io::Result<usize> {
+        let timespec = types::Timespec::from(timeout);
+        self.ring.submitter().submit_with_args(
+            wait_nr as usize,
+            &types::SubmitArgs::new().timespec(&timespec),
+        )
+    }
+
+    /// Enter once for the first `count` queued entries only, as a kernel that
+    /// takes part of a submission does.
+    #[cfg(test)]
+    pub(crate) fn submit_first(&mut self, count: u32) -> io::Result<usize> {
+        // SAFETY: the entries were queued by `push`, which published them and
+        // whose caller keeps their buffers and descriptors valid until
+        // completion; no argument pointer is passed.
+        unsafe {
+            self.ring
+                .submitter()
+                .enter::<libc::sigset_t>(count, 0, 0, None)
         }
+    }
+
+    /// Submit queued entries.
+    pub(crate) fn submit(&mut self) -> io::Result<usize> {
+        self.ring.submit()
     }
 
     /// The next completion as `(user_data, result)`.
     pub(crate) fn next_completion(&mut self) -> Option<(u64, i32)> {
-        self.0
+        self.ring
             .completion()
             .next()
             .map(|cqe| (cqe.user_data(), cqe.result()))

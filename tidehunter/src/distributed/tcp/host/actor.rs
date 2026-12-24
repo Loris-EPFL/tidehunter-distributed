@@ -16,9 +16,9 @@
 use super::catalog::{self, DatabaseProvisionSpec, DropPhase, HostCatalog, HostEntry, HostState};
 use super::tombstone::{self, DroppedDb};
 use super::{HostCore, HostStep, identity};
-use crate::distributed::durability::DurabilityTier;
-use crate::distributed::storage::PartitionLog;
-use crate::distributed::tcp::{LIFECYCLE_TIMEOUT, StorageNode, TcpError, TcpLimits};
+use crate::distributed::shape_compat;
+
+use crate::distributed::tcp::{LIFECYCLE_TIMEOUT, StorageNode, TcpError, WakeFd};
 use crate::key_shape::KeyShape;
 use crate::lock::DbLock;
 use parking_lot::Mutex;
@@ -36,12 +36,11 @@ pub(crate) struct ProvisionRequest {
     pub spec: DatabaseProvisionSpec,
 }
 
-/// Success of a provision: the echoed identity and the database's tier.
+/// Success of a provision: the echoed database identity and partition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ProvisionAck {
     pub database: [u8; 16],
     pub partition: u32,
-    pub durability_tier: DurabilityTier,
 }
 
 pub(crate) struct DropRequest {
@@ -56,21 +55,62 @@ pub(crate) struct DropAck {
     pub generation: u64,
 }
 
-type Reply<T> = SyncSender<Result<T, TcpError>>;
+/// The session side of one actor reply: the channel and its completion wake.
+pub(crate) struct Reply<T> {
+    receiver: Receiver<Result<T, TcpError>>,
+    wake: Arc<WakeFd>,
+}
+
+impl<T> Reply<T> {
+    pub(crate) fn try_recv(&self) -> Result<Result<T, TcpError>, mpsc::TryRecvError> {
+        self.receiver.try_recv()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recv(self) -> Result<Result<T, TcpError>, mpsc::RecvError> {
+        self.receiver.recv()
+    }
+
+    pub(crate) fn wake(&self) -> &WakeFd {
+        &self.wake
+    }
+}
+
+/// The actor side of one reply. Drop runs after a reply or when the job is
+/// discarded or unwinds: it closes the channel before waking the waiter, so
+/// the waiter sees the value or the disconnect.
+pub(crate) struct ReplySender<T> {
+    sender: Option<SyncSender<Result<T, TcpError>>>,
+    wake: Arc<WakeFd>,
+}
+
+impl<T> ReplySender<T> {
+    fn send(mut self, value: Result<T, TcpError>) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(value);
+        }
+    }
+}
+
+impl<T> Drop for ReplySender<T> {
+    fn drop(&mut self) {
+        self.sender.take();
+        let _ = self.wake.signal();
+    }
+}
 
 enum Job {
     Provision {
         // Boxed: a provision request is far larger than a drop, and the
         // bounded queue stores every slot at the largest variant's size.
         request: Box<ProvisionRequest>,
-        limits: TcpLimits,
         principal: [u8; 32],
-        reply: Reply<ProvisionAck>,
+        reply: ReplySender<ProvisionAck>,
     },
     Drop {
         request: DropRequest,
         principal: [u8; 32],
-        reply: Reply<DropAck>,
+        reply: ReplySender<DropAck>,
     },
 }
 
@@ -108,15 +148,17 @@ impl ActorHandle {
         })
     }
 
-    fn submit<T>(
-        &self,
-        make: impl FnOnce(Reply<T>) -> Job,
-    ) -> Result<Receiver<Result<T, TcpError>>, TcpError> {
-        let (reply, receiver) = mpsc::sync_channel(1);
+    fn submit<T>(&self, make: impl FnOnce(ReplySender<T>) -> Job) -> Result<Reply<T>, TcpError> {
+        let wake = Arc::new(WakeFd::for_progress("host lifecycle reply")?);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let reply = ReplySender {
+            sender: Some(sender),
+            wake: Arc::clone(&wake),
+        };
         let sender = self.sender.lock().clone();
         let sender = sender.ok_or_else(|| TcpError::new("owner lifecycle actor stopped"))?;
         match sender.try_send(make(reply)) {
-            Ok(()) => Ok(receiver),
+            Ok(()) => Ok(Reply { receiver, wake }),
             Err(TrySendError::Full(_)) => Err(TcpError::with_kind(
                 io::ErrorKind::WouldBlock,
                 "owner lifecycle queue full",
@@ -130,12 +172,10 @@ impl ActorHandle {
     pub(crate) fn submit_provision(
         &self,
         request: ProvisionRequest,
-        limits: TcpLimits,
         principal: [u8; 32],
-    ) -> Result<Receiver<Result<ProvisionAck, TcpError>>, TcpError> {
+    ) -> Result<Reply<ProvisionAck>, TcpError> {
         self.submit(|reply| Job::Provision {
             request: Box::new(request),
-            limits,
             principal,
             reply,
         })
@@ -145,7 +185,7 @@ impl ActorHandle {
         &self,
         request: DropRequest,
         principal: [u8; 32],
-    ) -> Result<Receiver<Result<DropAck, TcpError>>, TcpError> {
+    ) -> Result<Reply<DropAck>, TcpError> {
         self.submit(|reply| Job::Drop {
             request,
             principal,
@@ -177,18 +217,17 @@ impl Actor {
             match job {
                 Job::Provision {
                     request,
-                    limits,
                     principal,
                     reply,
                 } => {
-                    let _ = reply.try_send(self.provision(*request, limits, principal));
+                    reply.send(self.provision(*request, principal));
                 }
                 Job::Drop {
                     request,
                     principal,
                     reply,
                 } => {
-                    let _ = reply.try_send(self.drop_database(request, principal));
+                    reply.send(self.drop_database(request, principal));
                 }
             }
         }
@@ -234,7 +273,7 @@ impl Actor {
         self.persist(next)
     }
 
-    fn validate_spec(&self, request: &ProvisionRequest, limits: TcpLimits) -> Result<(), TcpError> {
+    fn validate_spec(&self, request: &ProvisionRequest) -> Result<(), TcpError> {
         let hex = identity::database_hex(&request.database);
         let partition = &request.spec.partition;
         if request.database == [0; 16] {
@@ -251,25 +290,20 @@ impl Actor {
                 "ProvisionDatabase {hex}: partition must bind this database at template generation 1"
             )));
         }
-        KeyShape::from_yaml(&request.spec.shape_yaml)
+        let shape = KeyShape::from_yaml(&request.spec.shape_yaml)
+            .map_err(|error| invalid_input(format!("ProvisionDatabase {hex}: shape: {error}")))?;
+        shape_compat::validate_shape(&shape)
             .map_err(|error| invalid_input(format!("ProvisionDatabase {hex}: shape: {error}")))?;
         request.spec.live_target.validate()?;
-        // Fits the actual host transport, not a dedicated node.
-        if partition.group_limits.max_encoded_bytes > limits.max_frame_bytes.saturating_sub(512) {
-            return Err(invalid_input(format!(
-                "ProvisionDatabase {hex}: complete groups exceed the host frame bound"
-            )));
-        }
         Ok(())
     }
 
     fn provision(
         &mut self,
         request: ProvisionRequest,
-        limits: TcpLimits,
         principal: [u8; 32],
     ) -> Result<ProvisionAck, TcpError> {
-        self.validate_spec(&request, limits)?;
+        self.validate_spec(&request)?;
         let hex = identity::database_hex(&request.database);
         if tombstone::load(&self.core.root, &request.database)?.is_some() {
             return Err(invalid_input(format!(
@@ -278,23 +312,83 @@ impl Actor {
         }
         let entry = match self.catalog.entry(&request.database).cloned() {
             Some(entry) => {
+                if entry.legacy_synchronous() {
+                    return Err(catalog::synchronous_tier_removed(&entry.database));
+                }
                 if entry.principal != principal {
                     return Err(TcpError::with_kind(
                         io::ErrorKind::PermissionDenied,
                         format!("ProvisionDatabase {hex}: principal differs"),
                     ));
                 }
-                if entry.spec != request.spec {
+                if matches!(entry.state, HostState::Dropping { .. }) {
+                    return Err(invalid_input(format!("database {hex} is dropping")));
+                }
+                let stored_shape =
+                    KeyShape::from_yaml(&entry.spec.shape_yaml).map_err(|error| {
+                        corrupt(format!("ProvisionDatabase {hex}: stored shape: {error}"))
+                    })?;
+                let requested_shape =
+                    KeyShape::from_yaml(&request.spec.shape_yaml).map_err(|error| {
+                        invalid_input(format!("ProvisionDatabase {hex}: shape: {error}"))
+                    })?;
+                if entry.spec.partition != request.spec.partition
+                    || entry.spec.live_target != request.spec.live_target
+                {
                     return Err(invalid_input(format!(
                         "ProvisionDatabase {hex}: provision spec differs"
                     )));
                 }
+                let changed = shape_compat::prefix_extension(&stored_shape, &requested_shape)
+                    .map_err(|error| {
+                        invalid_input(format!(
+                            "ProvisionDatabase {hex}: provision spec differs: {error}"
+                        ))
+                    })?;
+                if changed {
+                    let mut next = self.catalog.clone();
+                    next.entry_mut(&request.database)
+                        .ok_or_else(|| {
+                            corrupt(format!("ProvisionDatabase {hex}: catalogue entry vanished"))
+                        })?
+                        .spec = request.spec.clone();
+                    self.persist(next)?;
+                }
+                let entry = if changed {
+                    self.catalog
+                        .entry(&request.database)
+                        .cloned()
+                        .ok_or_else(|| {
+                            corrupt(format!("ProvisionDatabase {hex}: catalogue entry vanished"))
+                        })?
+                } else {
+                    entry
+                };
                 match entry.state {
-                    HostState::Ready => return self.ack(&entry),
+                    HostState::Ready => {
+                        let Some(node) = self.core.route(&request.database) else {
+                            let node = self.core.open_database(&entry)?;
+                            let (limits, _) = self.core.serving()?;
+                            node.validate_limits(limits)?;
+                            self.core.routes.write().insert(request.database, node);
+                            return self.ack(&entry);
+                        };
+                        let route_matches = node.status().ok().is_some_and(|status| {
+                            shape_compat::parse_shape(&status.shape_yaml, "owner shape")
+                                .ok()
+                                .is_some_and(|shape| {
+                                    shape_compat::same_compatible(&shape, &requested_shape).is_ok()
+                                })
+                        });
+                        if !route_matches {
+                            node.adopt_shape(requested_shape)?;
+                        }
+                        return self.ack(&entry);
+                    }
                     HostState::Dropping { .. } => {
                         return Err(invalid_input(format!("database {hex} is dropping")));
                     }
-                    // Retry the same reservation, never a second slot.
+                    // Retry the same reservation with the persisted spec.
                     HostState::Preparing => entry,
                 }
             }
@@ -312,6 +406,7 @@ impl Actor {
                     slot,
                     spec: request.spec,
                     state: HostState::Preparing,
+                    legacy_tier: None,
                 };
                 let mut next = self.catalog.clone();
                 next.insert(entry.clone());
@@ -347,10 +442,10 @@ impl Actor {
                 identity::database_hex(&entry.database)
             ))
         })?;
+        let _ = node;
         Ok(ProvisionAck {
             database: entry.database,
             partition: entry.spec.partition.partition,
-            durability_tier: node.durability().tier,
         })
     }
 
@@ -373,6 +468,8 @@ impl Actor {
             database: request.database,
             generation: request.generation,
         };
+        // Dropping a legacy synchronous database is allowed: it removes the
+        // refused entry, its old live target and its files.
         let Some(entry) = self.catalog.entry(&request.database).cloned() else {
             if let Some(dropped) = tombstone::load(&self.core.root, &request.database)? {
                 if dropped.principal != request.authority {
@@ -481,34 +578,37 @@ impl Actor {
         if let Some(node) = removed {
             self.closing.insert(*database, node);
         }
-        let Some(mut node) = self.closing.remove(database) else {
+        let Some(node) = self.closing.remove(database) else {
             return Ok(());
         };
         let deadline = Instant::now() + LIFECYCLE_TIMEOUT;
-        loop {
-            match Arc::try_unwrap(node) {
-                Ok(node) => {
-                    return if self.core.r1_events.is_some() {
-                        node.finish_r1_events()
-                    } else {
-                        Ok(())
-                    };
+        if !self.core.wait_sessions(database, deadline) {
+            self.closing.insert(*database, node);
+            return Err(TcpError::with_kind(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "DropDatabase {}: sessions did not release the database",
+                    identity::database_hex(database)
+                ),
+            ));
+        }
+        match Arc::try_unwrap(node) {
+            Ok(node) => {
+                if self.core.r1_events.is_some() {
+                    node.finish_r1_events()
+                } else {
+                    Ok(())
                 }
-                Err(shared) if Instant::now() >= deadline => {
-                    self.closing.insert(*database, shared);
-                    return Err(TcpError::with_kind(
-                        io::ErrorKind::TimedOut,
-                        format!(
-                            "DropDatabase {}: sessions did not release the database",
-                            identity::database_hex(database)
-                        ),
-                    ));
-                }
-                Err(shared) => {
-                    node = shared;
-                    // Sessions observe the close within one sweep.
-                    thread::sleep(Duration::from_millis(5));
-                }
+            }
+            Err(shared) => {
+                self.closing.insert(*database, shared);
+                Err(TcpError::with_kind(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "DropDatabase {}: sessions did not release the database",
+                        identity::database_hex(database)
+                    ),
+                ))
             }
         }
     }
@@ -565,6 +665,7 @@ impl Actor {
         let mut next = self.catalog.clone();
         next.remove(&entry.database);
         self.persist(next)?;
+        self.core.forget_legacy_synchronous(&entry.database);
         self.core.step(HostStep::DropAfterCatalogClear)?;
         Ok(DropAck {
             database: entry.database,
@@ -575,75 +676,6 @@ impl Actor {
     /// `TargetCleanup`: reconcile the journal and prove target absence. The
     /// marker and journal stay until the proof, so a crash resumes here.
     fn teardown_target(&self, entry: &HostEntry) -> Result<(), TcpError> {
-        let root = catalog::database_root(&self.core.root, &entry.database);
-        let hex = identity::database_hex(&entry.database);
-        if !fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.file_type().is_dir()) {
-            // The intent recorded TargetCleanup only for a present root.
-            return Err(corrupt(format!(
-                "database {hex} root vanished before target cleanup"
-            )));
-        }
-        let _lock = DbLock::acquire(&root, Duration::ZERO)?;
-        {
-            use crate::distributed::nvmeof::live_target::LiveTargetManager;
-            let fixture = self.core.fixture_configfs();
-            if let Some((config, identity)) =
-                crate::distributed::tcp::inventory::read_live_target_marker(&root)?
-            {
-                return LiveTargetManager::teardown(config, Some(identity), fixture).map_err(
-                    |error| {
-                        TcpError::with_kind(
-                            error.kind(),
-                            format!(
-                                "DropDatabase {hex} partition {} target cleanup in {}: {error}",
-                                entry.spec.partition.partition,
-                                root.display()
-                            ),
-                        )
-                    },
-                );
-            }
-            // No marker: a target identity written before the marker was
-            // installed (the first open died in between) still owns objects.
-            let state_dir = root.join(catalog::LIVE_TARGET_DIR);
-            if fs::symlink_metadata(state_dir.join(LiveTargetManager::identity_name())).is_ok() {
-                let config = self
-                    .core
-                    .database_config(entry)?
-                    .live_target
-                    .ok_or_else(|| {
-                        corrupt(format!(
-                            "database {hex} has a target journal but no live target"
-                        ))
-                    })?;
-                return LiveTargetManager::teardown(config, None, fixture).map_err(|error| {
-                    TcpError::with_kind(
-                        error.kind(),
-                        format!(
-                            "DropDatabase {hex} target cleanup in {}: {error}",
-                            root.display()
-                        ),
-                    )
-                });
-            }
-        }
-        // Neither marker nor journal: no target was ever commissioned, unless
-        // a live WAL exists, which would make the absence unexplained.
-        for child in fs::read_dir(&root)? {
-            let child = child?;
-            let is_epoch = child
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with("epoch_"));
-            if is_epoch
-                && child.file_type()?.is_dir()
-                && PartitionLog::is_live_path(&child.path()).map_err(TcpError::component)?
-            {
-                return Err(corrupt(format!(
-                    "database {hex}: live WAL target identity marker is missing"
-                )));
-            }
-        }
-        Ok(())
+        self.core.teardown_target(entry)
     }
 }

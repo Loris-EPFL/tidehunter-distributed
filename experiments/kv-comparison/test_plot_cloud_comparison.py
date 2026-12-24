@@ -130,23 +130,13 @@ class NativeWriteBoundaries(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "backend implementation contract changed"):
             dataset(items)
 
-    def test_one_backend_cannot_join_two_durability_tiers_and_the_tier_is_exported(self):
+    def test_removed_durability_tier_is_not_a_dataset_contract(self):
         items = [case("tidehunter_tcp", repeat) for repeat in (0, 1)]
         for item in items:
-            item["job"]["durability_tier"] = "synchronous"
+            item["job"]["durability_tier"] = "native"
         data = dataset(items)
-        self.assertEqual(data.durability_tiers, {"tidehunter_tcp": "synchronous"})
-        self.assertEqual(plots.evidence_appendix(data)[0]["durability_tier"], "synchronous")
-        # A second tier for the same backend, even at another size, is refused.
-        other = case("tidehunter_tcp", 2)
-        other["job"].update(durability_tier="native", value_size=256)
-        other["case_id"] = other["job"]["case_id"] = "tidehunter_tcp-read-concurrent-256-r2"
-        with self.assertRaisesRegex(ValueError, "durability tier changes within one dataset"):
-            dataset(items + [other])
-        # A pre-tier case does not silently join a tiered series either.
-        legacy = case("tidehunter_tcp", 2)
-        with self.assertRaisesRegex(ValueError, "implementation contract changed|durability tier changes"):
-            dataset(items + [legacy])
+        self.assertFalse(hasattr(data, "durability_tiers"))
+        self.assertNotIn("durability_tier", plots.evidence_appendix(data)[0])
 
 
 class ExternalAcknowledgementContracts(unittest.TestCase):
@@ -638,6 +628,60 @@ class DuplicateIdentityIntegrity(unittest.TestCase):
             dataset([valid])
 
 
+class TimedMeasurementIntegrity(unittest.TestCase):
+    """A duration-bound cell has no planned call count; its ceiling is not a target."""
+
+    @staticmethod
+    def timed(seconds=10.0, end="duration", ceiling=1_000_000, elapsed=None):
+        item = case()
+        metrics = item["metrics"]
+        successful = metrics["success_calls"]
+        observed = seconds if elapsed is None else elapsed
+        item["job"]["measurement_operations"] = ceiling
+        metrics.update(planned_measurement_calls=None, measurement_seconds=seconds,
+                       measurement_end=end, measurement_operation_ceiling=ceiling,
+                       elapsed_seconds=observed,
+                       success_calls_per_second=successful / observed,
+                       success_logical_keys_per_second=successful / observed,
+                       success_value_mib_per_second=successful * 64 / 1024**2 / observed)
+        return item
+
+    def test_completed_duration_bound_cell_is_accepted(self):
+        data = dataset([self.timed()])
+        self.assertEqual(len(data.cases), 1)
+
+    def test_timed_cell_that_ended_on_its_ceiling_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "wall-clock measurement evidence"):
+            dataset([self.timed(end="count")])
+        with self.assertRaisesRegex(ValueError, "wall-clock measurement evidence"):
+            dataset([self.timed(end=None)])
+
+    def test_timed_cell_shorter_than_its_bound_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "shorter than its wall-clock bound"):
+            dataset([self.timed(seconds=20.0, elapsed=10.0)])
+
+    def test_timed_offered_calls_cannot_exceed_the_job_ceiling(self):
+        item = self.timed()
+        item["metrics"]["measurement_operation_ceiling"] = 5
+        with self.assertRaisesRegex(ValueError, "job ceiling"):
+            dataset([item])
+
+
+class TierIndependentReads(unittest.TestCase):
+    def test_read_cell_joins_no_tier_and_is_labelled_independent(self):
+        read = case("tidehunter_nvme_rdma")
+        read["job"].update(durability_tier="native", read_tier_independent=True,
+                           mix={"read": 100, "put": 0, "delete": 0, "missing_read": 0,
+                                "get_many": 0, "put_batch": 0})
+        write = case("tidehunter_nvme_rdma")
+        write["case_id"] = write["job"]["case_id"] = "tidehunter_nvme_rdma-write-concurrent-r0"
+        write["job"].update(durability_tier="synchronous", cohort="primary_rf1",
+                            profile="write-concurrent", value_size=8192,
+                            mix={"read": 0, "put": 100, "delete": 0, "missing_read": 0,
+                                 "get_many": 0, "put_batch": 0})
+        data = dataset([read, write])
+        self.assertEqual(len(data.cases), 2)
+
 class NvmeTcpEvidenceReporting(unittest.TestCase):
     def test_live_route_is_distinct_from_sealed_and_evidence_preserved(self):
         live = case("tidehunter_nvme_tcp")
@@ -840,6 +884,25 @@ class NvmeTcpEvidenceReporting(unittest.TestCase):
         self.assertEqual({row["backend"] for row in control["panels"][0]["series"]}, {"native"})
         self.assertEqual({row["backend"] for row in diagnostic["panels"][0]["series"]}, {"tidehunter_nvme_tcp"})
         self.assertEqual(plots.evidence_appendix(data)[0]["job"]["sealed_dataset"]["instrumentation"], "none")
+
+
+class ContractModesInPlotData(unittest.TestCase):
+    def test_the_csv_header_omits_removed_contract_columns(self):
+        data = dataset([case()])
+        figure = {"name": "contract", "planned_repeats": 1,
+                  "aggregation": "median", "variation": "none",
+                  "panels": [{"id": "p", "series": [{"label": "native", "points": [{
+                      "metric": "api_ns",
+                      "observations": [{"value": 1}]}]}]}]}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            plots.export_data([figure], plots.coverage(data), output)
+            with (output / "plot-data.csv").open(newline="") as stream:
+                reader = csv.DictReader(stream)
+                self.assertNotIn("recovery", reader.fieldnames)
+                self.assertNotIn("durability_tier", reader.fieldnames)
+                rows = [row for row in reader if row["figure"] == "contract"]
+        self.assertTrue(rows, "the fixture must export the contract row")
 
 
 if __name__ == "__main__":

@@ -14,10 +14,6 @@ are sequential across owners, not globally atomic. Counter deltas and gauges
 are separate; unavailability and resets are explicit rather than zero-filled.
 Logical WAL reads do not prove physical NVMe I/O. See
 [measurement read evidence](../README.md#measurement-read-evidence).
-The Prometheus `write_out_of_prefix_published_batches` and
-`write_dependency_wait_batches` counts diagnose publication activity; they are
-not latency percentiles.
-
 When supplied, `requested_nvmeof_route` distinguishes the planned `live` and
 `sealed_read` populations on exported series. It is a request label, not proof
 that any I/O used that route. Measurement-boundary NVMe reader counters and
@@ -304,18 +300,16 @@ keys are:
 
 ```
 write_storage_wait_ns
-write_publication_ns
-write_dispatch_ns
-write_preparation_admission_ns
-write_checkpoint_ns
-write_checkpoint_count
-write_background_checkpoint_ns
-write_background_checkpoint_suffix_batches
-write_durable_receipt_publication_blocked_ns
-write_durable_receipt_publication_blocked_batches
+write_authority_prepare_ns
+write_authority_admit_ns
+write_authority_windows
+write_authority_batches
 write_append_requests
 write_concurrent_admitted
 ```
+
+Evidence of older engines also carries the publication, dispatch, checkpoint,
+blocked-receipt and out-of-prefix names; the exporter still accepts them.
 
 These values use the same stage-seconds/count families but
 `scope=measurement_boundary_cumulative_delta,component=coordinator_interval`.

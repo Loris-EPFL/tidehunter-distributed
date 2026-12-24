@@ -1,0 +1,182 @@
+//! Packed live frames: exact frame lengths and whole-page write granularity.
+//!
+//! The leased WAL layout rounds every frame up to `LIVE_BLOCK_SIZE` bytes, so a
+//! small frame permanently wastes the remainder of its last block. Packed mode
+//! lays frames out back to back with their exact 8-byte-aligned length and uses
+//! the block page only as the write unit. The page write reproduces every byte
+//! below its fill point identically, so a torn rewrite at logical-block
+//! granularity cannot lose an acknowledged byte (design `local://ParLeased.md`
+//! §15 and §16).
+//!
+//! Adoption and recovery parse frames by exact length and stop at the first
+//! shape-invalid frame ([`frame_len_is_valid`]). The caller applies frame
+//! acceptance and batch decode, which stop the same walk at the first integrity
+//! failure. Zero bytes are not a frame (`len == 0` fails the `>= 24` bound), so
+//! the unwritten tail of a page terminates the walk exactly as the block
+//! layout's zero padding did.
+//!
+//! This module holds no state: it is the shape rule and the page geometry the
+//! lease path shares ([`page_floor`]/[`page_ceil`]).
+
+#[cfg(test)]
+use std::io;
+
+#[cfg(test)]
+mod tests;
+
+/// One logical block of the exported namespace; the smallest write the kernel
+/// NVMe-oF namespace accepts.
+pub(crate) const PACKED_PAGE_BYTES: u64 = crate::distributed::group::LIVE_BLOCK_SIZE as u64;
+
+/// Smallest frame: its 8-byte header and one batch of one 2-byte entry, padded.
+pub(crate) const PACKED_MIN_FRAME_BYTES: u64 = 32;
+
+/// The lowest page boundary at or below `offset`.
+pub(crate) fn page_floor(offset: u64) -> u64 {
+    offset / PACKED_PAGE_BYTES * PACKED_PAGE_BYTES
+}
+
+/// The lowest page boundary at or above `offset`.
+pub(crate) fn page_ceil(offset: u64) -> u64 {
+    page_floor(offset.saturating_add(PACKED_PAGE_BYTES - 1))
+}
+
+/// Whether `len` bytes at `start` name a packed frame inside the granted
+/// window. `through` is the declared adopted frontier, `end` the extent end and
+/// `max_frame` the configured frame cap.
+pub(crate) fn frame_len_is_valid(
+    len: u64,
+    start: u64,
+    through: u64,
+    end: u64,
+    max_frame: u64,
+) -> bool {
+    // Frames start 8-aligned because every member and both headers are
+    // 8-aligned and the extent starts on a page boundary.
+    start.is_multiple_of(8)
+        && len >= PACKED_MIN_FRAME_BYTES
+        && len.is_multiple_of(8)
+        && len <= max_frame
+        && start
+            .checked_add(len)
+            .is_some_and(|frame_end| frame_end <= through && frame_end <= end)
+}
+
+/// If `cursor` sits in the zero padding of a live packed extent's last page,
+/// the block at the next page boundary carries the skip marker (design §15.4).
+/// Returns that boundary; `None` at a page boundary or when the header is not
+/// zero.
+///
+/// Only a live stream places its extent-tail marker at the page boundary: a
+/// block-layout live frame ends page-aligned (so this never triggers), and an
+/// ordinary stream's fragment marker sits exactly at its append end, where a
+/// zero header means a lost marker rather than page padding. Callers must
+/// therefore gate this on a live stream.
+pub(crate) fn packed_tail_skip(cursor: u64, header: &[u8]) -> Option<u64> {
+    (!cursor.is_multiple_of(PACKED_PAGE_BYTES) && header == [0u8; 8]).then(|| page_ceil(cursor))
+}
+
+/// One frame the scan accepted, as a physical offset and exact length.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PlacedFrame {
+    pub(crate) start: u64,
+    pub(crate) len: u32,
+}
+
+/// Why a packed scan stopped.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ScanStop {
+    /// The scan reached the declared frontier.
+    Frontier,
+    /// The next four bytes are zero: the unwritten tail of the last page.
+    Zero,
+    /// The next frame failed the shape rule.
+    Invalid,
+    /// The caller's frame cap for this scan was reached.
+    Limit,
+}
+
+/// The frames a packed scan accepted and the first byte it did not.
+#[cfg(test)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PackedScan {
+    pub(crate) frames: Vec<PlacedFrame>,
+    /// First byte after the last accepted frame.
+    pub(crate) accepted_end: u64,
+    pub(crate) stop: ScanStop,
+}
+
+#[cfg(test)]
+impl Default for ScanStop {
+    fn default() -> Self {
+        Self::Frontier
+    }
+}
+
+/// Parse packed frames from `start` while the shape rule accepts them and the
+/// declared frontier allows them. `read` must fill the requested slice at the
+/// requested absolute offset. Tests use it to name the frames a client wrote.
+#[cfg(test)]
+pub(crate) fn scan<R>(
+    mut read: R,
+    start: u64,
+    through: u64,
+    end: u64,
+    max_frame: u64,
+    max_frames: usize,
+) -> io::Result<PackedScan>
+where
+    R: FnMut(u64, &mut [u8]) -> io::Result<()>,
+{
+    let mut scan = PackedScan {
+        frames: Vec::new(),
+        accepted_end: start,
+        stop: ScanStop::Frontier,
+    };
+    let mut cursor = start;
+    let mut header = [0u8; 4];
+    loop {
+        if cursor >= through {
+            scan.stop = ScanStop::Frontier;
+            break;
+        }
+        if scan.frames.len() >= max_frames {
+            scan.stop = ScanStop::Limit;
+            break;
+        }
+        read(cursor, &mut header)?;
+        let payload = u32::from_be_bytes(header) as u64;
+        if payload == 0 {
+            scan.stop = ScanStop::Zero;
+            break;
+        }
+        let Some(len) = payload.checked_add(8) else {
+            scan.stop = ScanStop::Invalid;
+            break;
+        };
+        if !frame_len_is_valid(len, cursor, through, end, max_frame) {
+            scan.stop = ScanStop::Invalid;
+            break;
+        }
+        let frame_end = cursor + len;
+        scan.frames.push(PlacedFrame {
+            start: cursor,
+            // Shape validation proved `len` fits the 32-bit frame header.
+            len: len as u32,
+        });
+        cursor = frame_end;
+        scan.accepted_end = cursor;
+    }
+    Ok(scan)
+}
+
+/// Number of bytes one packed flush writes for `[start, end)`: whole pages from
+/// the page that holds `start` through the page that holds the last byte.
+pub(crate) fn flush_len(start: u64, end: u64) -> Option<u64> {
+    if end < start {
+        return None;
+    }
+    page_ceil(end).checked_sub(page_floor(start))
+}

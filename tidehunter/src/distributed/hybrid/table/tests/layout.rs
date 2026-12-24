@@ -22,7 +22,6 @@
 //! on its first row comparison.
 
 use super::{assert_rows, varied};
-use crate::distributed::durability::DurabilityTier;
 use crate::distributed::hybrid::config::HybridIndexConfig;
 use crate::distributed::hybrid::loader::CutSources;
 use crate::distributed::hybrid::position::VersionPosition;
@@ -55,8 +54,9 @@ fn table(
         dir.path(),
         Arc::new(builder.build()),
         &HybridIndexConfig::default(),
-        CutSources::new(1, DurabilityTier::Native),
+        CutSources::new(1),
         Metrics::new(),
+        &[0],
     )
     .expect("open table");
     (dir, table)
@@ -98,7 +98,6 @@ fn round_trip(
             10 + index as u64,
             1_000 * (index as u64 + 1),
             3 * index as u32 + 1,
-            crc32fast::hash(key),
         );
         let key = Bytes::copy_from_slice(key);
         if removed.contains(&index) {
@@ -142,10 +141,11 @@ fn round_trip(
             );
         } else {
             let found = found.unwrap_or_else(|| panic!("{name}: lazy lookup misses {key:?}"));
-            assert_eq!(found.batch, written.batch, "{name}: {key:?}");
-            assert_eq!(found.operation_index, written.operation_index);
-            assert_eq!(found.payload_crc, written.payload_crc);
-            assert_eq!(found.address, written.address);
+            assert_eq!(found.batch(), written.batch(), "{name}: {key:?}");
+            assert_eq!(found.operation_index(), written.operation_index());
+            assert_eq!(found.location_id(), written.location_id());
+            assert_eq!(found.offset(), written.offset());
+            assert_eq!(found.len(), written.len());
         }
     }
     assert!(

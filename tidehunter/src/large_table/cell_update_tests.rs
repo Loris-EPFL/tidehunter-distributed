@@ -17,6 +17,8 @@ use std::sync::mpsc;
 struct DiskLoader {
     on_disk: IndexTable,
     fail_load: AtomicBool,
+    /// Set: `load` reports on the sender and then waits for the test.
+    load_gate: Option<(mpsc::Sender<()>, parking_lot::Mutex<mpsc::Receiver<()>>)>,
     flushed: parking_lot::Mutex<Vec<IndexTable>>,
 }
 
@@ -28,6 +30,7 @@ impl DiskLoader {
         Self {
             on_disk,
             fail_load: AtomicBool::new(false),
+            load_gate: None,
             flushed: Default::default(),
         }
     }
@@ -38,6 +41,13 @@ impl Loader for DiskLoader {
     type Error = DbError;
 
     fn load(&self, _ks: &KeySpaceDesc, _position: WalPosition) -> DbResult<IndexTable> {
+        if let Some((loading, release)) = &self.load_gate {
+            loading.send(()).expect("the test waits for the load");
+            release
+                .lock()
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the test releases the load while it uses the row");
+        }
         if self.fail_load.load(Ordering::Relaxed) {
             return Err(DbError::CrCorrupted);
         }
@@ -105,7 +115,6 @@ impl Fixture {
             Metrics::new(),
             SharedLastProcessed::default(),
             &loader,
-            Arc::default(),
         );
         Self { table, loader }
     }
@@ -127,7 +136,7 @@ impl Fixture {
     fn frontier_and_cadence(&self) -> (LastProcessed, u64) {
         self.table
             .with_entry_for_test(self.context(), &self.cell(), |entry| {
-                (entry.last_processed, entry.flushed_at)
+                (entry.last_processed, entry.flushed_at())
             })
     }
 
@@ -156,7 +165,6 @@ fn empty_cell_is_absent_and_is_not_touched() {
         Metrics::new(),
         SharedLastProcessed::default(),
         &loader,
-        Arc::default(),
     );
     let context = table.ks_context(KeySpace::first());
     let cell = context.ks_config.cell_id(&key(1));
@@ -194,7 +202,11 @@ fn unloaded_cell_is_loaded_first_and_unchanged_stays_clean() {
         ),
         "the update sees the loaded L0 blob"
     );
-    assert_eq!(fixture.state(), "Loaded", "unchanged leaves the cell clean");
+    assert_eq!(
+        fixture.state(),
+        "Unloaded",
+        "unchanged leaves the cell unloaded"
+    );
     assert!(fixture.loader.flushed.lock().is_empty());
 }
 
@@ -265,6 +277,58 @@ fn loader_failure_maps_to_the_loader_error() {
         fixture.state(),
         "Unloaded",
         "a failed load leaves the cell as it was"
+    );
+    fixture
+        .table
+        .with_entry_for_test(fixture.context(), &fixture.cell(), |entry| {
+            assert_eq!(
+                entry.pending_last_processed, None,
+                "a failed load leaves no flush marker"
+            );
+        });
+}
+
+/// The blob is read without the row lock: a write to the cell goes through
+/// meanwhile, and the update sees the blob and that write.
+#[test]
+fn a_write_during_the_blob_read_reaches_the_update() {
+    let mut fixture = Fixture::reopened();
+    let (loading, started) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    fixture.loader.load_gate = Some((loading, parking_lot::Mutex::new(gate)));
+    let fixture = &fixture;
+    let seen = thread::scope(|scope| {
+        let updater = scope.spawn(move || {
+            fixture.update(|table| ((table.get(&key(1)), table.get(&key(2))), false))
+        });
+        started
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the update reads the blob");
+        fixture
+            .table
+            .insert(
+                fixture.context(),
+                key(1),
+                key(1),
+                WalPosition::test_value(99),
+                &Bytes::from_static(b"v"),
+                &fixture.loader,
+            )
+            .expect("the insert does not load");
+        release.send(()).expect("the load waits");
+        updater.join().expect("the updater does not panic")
+    });
+    assert_eq!(
+        seen.expect("load succeeds"),
+        Some((
+            Some(WalPosition::test_value(99)),
+            Some(WalPosition::test_value(20))
+        ))
+    );
+    assert_eq!(
+        fixture.state(),
+        "DirtyUnloaded",
+        "the unchanged cell holds only the write"
     );
 }
 
@@ -370,7 +434,6 @@ impl InFlight {
             Metrics::new(),
             SharedLastProcessed::default(),
             &loader,
-            Arc::default(),
         );
         let (notify, waiting) = mpsc::channel();
         let first_wait = AtomicBool::new(true);
@@ -480,7 +543,7 @@ fn repoint_during_an_in_flight_flush_waits_for_it_and_survives_its_completion() 
         Some(100),
         "the flush wrote the address it snapshotted"
     );
-    let GetResult::WalPosition(position, _) = flight
+    let GetResult::WalPosition(position) = flight
         .table
         .get(flight.context(), &key(1), &flight.loader)
         .expect("the loader cannot fail")
@@ -540,10 +603,10 @@ fn update_index_asserts_no_flush_is_pending() {
     flight
         .table
         .with_entry_for_test(flight.context(), &flight.cell(), |entry| {
-            entry.update_index(&flight.loader, |index, _levels| {
+            entry.update_index(None, |index, _levels| {
                 repoint_key(index, 777);
-                Ok(((), true))
+                Ok::<_, Infallible>(((), true))
             })
         })
-        .expect("the assertion fires before the loader is asked");
+        .expect("the assertion fires before the update runs");
 }

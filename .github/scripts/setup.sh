@@ -4,14 +4,9 @@ set -euo pipefail
 
 usage() {
     cat <<'HELP'
-Usage: bash .github/scripts/setup.sh core|fabric
+Usage: bash .github/scripts/setup.sh core
   core    Ubuntu build dependencies, project Rust + rustfmt/clippy, locked Cargo fetch.
-  fabric  core plus pinned libfabric 2.6.0 tcp/rxm in a user-owned prefix.
 
-TIDEHUNTER_LIBFABRIC_PREFIX overrides the install location (default:
-${XDG_CACHE_HOME:-$HOME/.cache}/tidehunter/libfabric-2.6.0).
-An existing compatible prefix is reused without replacing its providers.
-TIDEHUNTER_SETUP_JOBS sets build concurrency (default: 2, maximum: 32).
 TIDEHUNTER_SETUP_SKIP_APT=1 skips apt when dependencies are already installed.
 TIDEHUNTER_SETUP_SKIP_AWS_SDK=1 skips boto3 for provider-independent builds.
 TIDEHUNTER_SETUP_HARNESS_PLOTS=1 adds matplotlib for CI-only plotting suites.
@@ -22,17 +17,11 @@ HELP
 if [[ $# != 1 ]]; then usage >&2; exit 2; fi
 case "$1" in
     -h|--help) usage; exit 0 ;;
-    core|fabric) mode=$1 ;;
+    core) ;;
     *) usage >&2; exit 2 ;;
 esac
 root=$(realpath "$(dirname "${BASH_SOURCE[0]}")/../..")
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/tidehunter
-jobs=${TIDEHUNTER_SETUP_JOBS:-2}
-if [[ ! $jobs =~ ^([1-9]|[12][0-9]|3[0-2])$ ]]; then
-    echo 'TIDEHUNTER_SETUP_JOBS must be an integer from 1 to 32' >&2
-    exit 2
-fi
-
 if [[ ${TIDEHUNTER_SETUP_SKIP_APT:-0} != 1 ]]; then
     if ! command -v apt-get >/dev/null; then
         echo 'Install the listed Ubuntu dependencies, then set TIDEHUNTER_SETUP_SKIP_APT=1.' >&2
@@ -41,7 +30,7 @@ if [[ ${TIDEHUNTER_SETUP_SKIP_APT:-0} != 1 ]]; then
     privileged=()
     if [[ $(id -u) != 0 ]]; then privileged=(sudo -n); fi
     packages=(build-essential pkg-config libfontconfig1-dev libssl-dev
-        python3 python3-pip python3-yaml openssl ca-certificates curl bzip2)
+        python3 python3-pip python3-yaml openssl ca-certificates curl)
     if [[ ${TIDEHUNTER_SETUP_SKIP_AWS_SDK:-0} != 1 ]]; then packages+=(python3-boto3); fi
     if [[ ${TIDEHUNTER_SETUP_HARNESS_PLOTS:-0} == 1 ]]; then packages+=(python3-matplotlib); fi
     # Hosted runners also install tools outside apt; do not download duplicates.
@@ -64,7 +53,7 @@ if [[ ${TIDEHUNTER_SETUP_SKIP_APT:-0} != 1 ]]; then
         -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
         "${packages[@]}"
 fi
-for tool in python3 timeout curl make cc pkg-config; do
+for tool in python3 timeout curl cc pkg-config; do
     command -v "$tool" >/dev/null || { echo "Missing setup dependency: $tool" >&2; exit 1; }
 done
 # Keep installations user-local and never change the caller's default toolchain.
@@ -105,63 +94,4 @@ python3 -c 'import importlib,sys; [importlib.import_module(name) for name in sys
 toolchain=$(python3 -c 'import pathlib,sys,tomllib; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text())["toolchain"]["channel"])' "$root/rust-toolchain.toml")
 timeout 900 rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy
 (cd "$root" && timeout 900 cargo "+$toolchain" fetch --locked)
-
-if [[ $mode == core ]]; then
-    echo 'Core dependencies prepared. Run: python3 .github/scripts/checks.py native'
-    exit 0
-fi
-
-prefix=$(realpath -m "${TIDEHUNTER_LIBFABRIC_PREFIX:-$cache/libfabric-2.6.0}")
-# Never turn a root-run Cloud setup into a system library replacement.
-case "$prefix" in
-    /|/usr|/usr/*|/lib|/lib/*|/lib64|/lib64/*|/bin|/bin/*|/sbin|/sbin/*|/etc|/etc/*|/opt|/opt/*)
-        echo "Refusing system/shared libfabric prefix: $prefix" >&2; exit 1 ;;
-esac
-parent=$prefix
-while [[ ! -e $parent ]]; do parent=$(dirname "$parent"); done
-if [[ ! -O $parent || ! -w $parent ]]; then
-    echo "Prefix must be in a writable directory owned by the current user: $prefix" >&2
-    exit 1
-fi
-pcpath="$prefix/lib/pkgconfig:$prefix/lib64/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-existing=0
-if [[ -f $prefix/lib/pkgconfig/libfabric.pc || -f $prefix/lib64/pkgconfig/libfabric.pc ]]; then
-    existing=1
-    PKG_CONFIG_PATH="$pcpath" pkg-config --atleast-version=2.6.0 libfabric
-    echo "Reusing existing libfabric prefix, without changing providers: $prefix"
-elif [[ -e $prefix ]]; then
-    echo "Refusing to overwrite an existing incomplete prefix: $prefix" >&2
-    exit 1
-fi
-if [[ $existing == 0 ]]; then
-    # Official release checksum: https://github.com/ofiwg/libfabric/releases/tag/v2.6.0
-    # Release tag commit: 5de2d6a2df83595bcc38531cb91bf59495559495.
-    url=https://github.com/ofiwg/libfabric/releases/download/v2.6.0/libfabric-2.6.0.tar.bz2
-    sha512=4aa70dfad7d38c142c6758ce00a23fc0f2f919cb3a4acf9ea294c6bc1db182fc402e4e6578148b34a37b9bd0dad09045cf0284d118c6a5e47eea8b766c051c37
-    archive=$cache/libfabric-2.6.0.tar.bz2
-    if [[ ! -f $archive ]]; then
-        partial=$(mktemp "$cache/libfabric-download.XXXXXXXX")
-        trap 'rm -f "$partial"' EXIT
-        curl --fail --location --proto '=https' --tlsv1.2 --connect-timeout 30 --max-time 300 \
-            --retry 2 "$url" --output "$partial"
-        printf '%s  %s\n' "$sha512" "$partial" | sha512sum --check --status
-        mv "$partial" "$archive"
-        trap - EXIT
-    fi
-    printf '%s  %s\n' "$sha512" "$archive" | sha512sum --check --status
-    work=$(mktemp -d "$cache/libfabric-build.XXXXXXXX")
-    trap 'rm -rf "$work"' EXIT
-    tar -xjf "$archive" -C "$work"
-    (
-        cd "$work/libfabric-2.6.0"
-        timeout 300 ./configure --prefix="$prefix" --libdir="$prefix/lib" \
-            --enable-only --enable-tcp --enable-rxm --disable-static
-        timeout 900 make -j "$jobs"
-        timeout 300 make install
-    )
-    PKG_CONFIG_PATH="$pcpath" pkg-config --exact-version=2.6.0 libfabric
-    rm -rf "$work"
-    trap - EXIT
-fi
-printf 'Fabric dependencies prepared (software correctness only).\nRun: TIDEHUNTER_LIBFABRIC_PREFIX=%q python3 %q software-fabric\n' \
-    "$prefix" "$root/.github/scripts/checks.py"
+echo 'Core dependencies prepared. Run: python3 .github/scripts/checks.py native'

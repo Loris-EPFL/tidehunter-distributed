@@ -105,7 +105,7 @@ def qualify_trace_ring(trace_root=TRACE_ROOT):
         instance.rmdir()
 
 
-def resolve_device(wal_path, sys_block=SYS_BLOCK):
+def resolve_device(wal_path, sys_block=SYS_BLOCK, *, allow_stacked=False):
     path = Path(wal_path).resolve(strict=True)
     stat = path.stat()
     mount_dev = f'{os.major(stat.st_dev)}:{os.minor(stat.st_dev)}'
@@ -116,7 +116,7 @@ def resolve_device(wal_path, sys_block=SYS_BLOCK):
     if not (node / 'dev').is_file():
         raise ValueError('mount is not backed by a directly resolvable block device')
     partition_slaves = original / 'slaves'
-    if any((node / 'slaves').iterdir()) or (original != node and partition_slaves.exists() and any(partition_slaves.iterdir())):
+    if not allow_stacked and (any((node / 'slaves').iterdir()) or (original != node and partition_slaves.exists() and any(partition_slaves.iterdir()))):
         raise ValueError('stacked block devices are not supported')
     device = (node / 'dev').read_text().strip()
     if not re.fullmatch(r'\d+:\d+', device):
@@ -126,6 +126,58 @@ def resolve_device(wal_path, sys_block=SYS_BLOCK):
         raise ValueError('device identity outside kernel dev_t encoding')
     return {'mount_device': mount_dev, 'device': device, 'sysfs_path': str(node),
             'partition': original != node}
+
+
+def _whole_disk_leaves(node, active=None):
+    node = node.resolve(strict=True)
+    active = set() if active is None else active
+    if node in active:
+        raise ValueError('block device stack cycle')
+    active = active | {node}
+    if (node / 'partition').exists():
+        parent = node.parent.resolve(strict=True)
+        if not (parent / 'dev').is_file():
+            raise ValueError('partition has no parent whole disk')
+        if parent in active:
+            raise ValueError('block device stack cycle')
+        node = parent
+        active = active | {node}
+    slaves = node / 'slaves'
+    entries = sorted(slaves.iterdir()) if slaves.is_dir() else []
+    if entries:
+        leaves = set()
+        for entry in entries:
+            leaves |= _whole_disk_leaves(entry, active)
+        return leaves
+    if not (node / 'dev').is_file():
+        raise ValueError('stacked block device has no resolvable whole disk')
+    return {node}
+
+
+def resolve_queue_device(wal_path, sys_block=None):
+    """Resolve the whole-disk sysfs queue of the data root's backing device.
+
+    Partitions map to their parent disk and dm/md stacks are walked through
+    their slave links. More than one distinct leaf disk, a cycle, or a missing
+    queue attribute fails closed instead of guessing a queue.
+    """
+    selected = SYS_BLOCK if sys_block is None else sys_block
+    mapping = resolve_device(wal_path, selected, allow_stacked=True)
+    leaves = _whole_disk_leaves(Path(mapping['sysfs_path']))
+    if len(leaves) != 1:
+        raise ValueError('stacked block device has ambiguous whole disk')
+    disk = next(iter(leaves))
+    device = (disk / 'dev').read_text().strip()
+    if not re.fullmatch(r'\d+:\d+', device):
+        raise ValueError('invalid whole-disk device identity')
+    major, minor = map(int, device.split(':'))
+    if major >= 4096 or minor >= 1048576:
+        raise ValueError('whole-disk device identity outside kernel dev_t encoding')
+    queue = disk / 'queue' / 'read_ahead_kb'
+    if not queue.is_file():
+        raise ValueError('whole disk has no read_ahead_kb queue attribute')
+    return {'mount_device': mapping['mount_device'], 'device': device,
+            'sysfs_path': str(disk), 'queue_path': str(queue)}
 
 
 def parse_trace(text, device, *, truncated=False, lost=None):

@@ -18,6 +18,7 @@
 
 use super::fencing_generations::generation_unused;
 use super::pipeline_tests::{Fixture, newest_cut};
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::Decision;
 use crate::distributed::codec::BatchLimits;
@@ -41,15 +42,6 @@ pub(super) const VALUE: usize = 8 * KIB as usize;
 /// About 2.4 MiB of 8 KiB values: more than two whole 1 MiB files, so a pass
 /// has a complete file to reclaim.
 pub(super) const WRITES: u64 = 300;
-/// Quiet but reactive: the owner pollers sample their nudge flag every quarter
-/// lag, so the lag must be short against the wait's production bound
-/// (`8 x lag + timeout`, capped at 120 s) for the wait's own request to be
-/// served. The timer nudge (a lag after the first unsynced receipt) is not what
-/// the tests rely on: they assert on the wait's `targeted_syncs`.
-const QUIET_LAG_MS: u64 = 10_000;
-/// The longest durable-cut lag the configuration accepts (one hour): the
-/// coordinator never asks the owner for a sync on its own while a test runs.
-const IDLE_LAG_MS: u64 = 3_600_000;
 /// Bound of every coordinator and owner operation of the fixture. It only
 /// turns a stuck operation into a failure; no test relies on it expiring.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -106,10 +98,9 @@ pub(super) fn fixture_eager() -> Fixture {
         32,
         |config| {
             config.index.snapshot_unload_threshold = 0;
-            config.durable_cut = DurableCutConfig {
-                lag_ms: QUIET_LAG_MS,
-                ..DurableCutConfig::default()
-            };
+            // These fixtures expect budget-independent pass progress, as
+            // before the production default moved to native's 5%.
+            config.index.relocation_max_reclaim_pct = 100;
             config.storage.batch_limits = BatchLimits {
                 max_operations: 32,
                 max_encoded_bytes: 64 * KIB as usize,
@@ -263,13 +254,14 @@ pub(super) fn durable_end(db: &Db, generation: u64) -> u64 {
     let partition = partition(db);
     db.remote_for_test()
         .write_core()
-        .publisher
-        .lock()
-        .checkpoint_state()
-        .positions
-        .get(&(partition, generation))
-        .unwrap_or_else(|| panic!("no position for generation {generation}"))
-        .durable_end
+        .with_publisher(move |state| {
+            state
+                .positions
+                .get(&(partition, generation))
+                .unwrap_or_else(|| panic!("no position for generation {generation}"))
+                .durable_end
+        })
+        .unwrap()
 }
 
 /// The verdict trim asks for, from the same inputs `coordinator_eligible` uses.
@@ -282,15 +274,16 @@ fn unused(db: &Db, generation: u64) -> bool {
         .iter()
         .map(|endpoint| endpoint.partition)
         .collect();
-    let mut publisher = core.publisher.lock();
-    let state = publisher.checkpoint_state();
-    generation_unused(
-        state.positions,
-        state.callback_starts,
-        &fronts,
-        generation,
-        &partitions,
-    )
+    core.with_publisher(move |state| {
+        generation_unused(
+            &state.positions,
+            &state.callback_starts,
+            &fronts,
+            generation,
+            &partitions,
+        )
+    })
+    .unwrap()
 }
 
 /// Certifies the writes and stores one region; prints the rows, the cut and the
@@ -461,7 +454,7 @@ fn a_region_stored_by_a_later_generation_names_every_retained_generation() {
 
 /// Generation 1 writes the data set and closes, generation 2 opens and stores,
 /// then relocation passes run until every WAL file that holds a frame of
-/// generation 1 is gone and the generation is unused (at most four passes).
+/// generation 1 is gone and the generation is unused.
 /// The lookahead files after the end of the stream hold no frame: the owner
 /// keeps them, and the trim at the next open removes them. Returns the fixture
 /// with generation 2 closed.
@@ -520,8 +513,10 @@ pub(super) fn retire_generation_one() -> (Fixture, u64, u64) {
         "premise: generation 1 holds frame files {before:?}"
     );
     eprintln!("stream end {stream_end}, last frame file {last_frame_file}, frame files {before:?}");
-    let mut retired_after = None;
-    for number in 1..=4 {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut number = 0u32;
+    loop {
+        number += 1;
         let receipt = pass(&db);
         eprintln!(
             "pass {number}: {receipt:?} rows {:?} generation_unused {} files {:?}",
@@ -529,19 +524,19 @@ pub(super) fn retire_generation_one() -> (Fixture, u64, u64) {
             unused(&db, first),
             wal_files()
         );
-        assert!(!receipt.deferred, "pass {number}: {receipt:?}");
+        // A deferred pass is allowed: an owner file roll during the serving
+        // inventory page can defer it. The next pass retries.
         if frame_files().is_empty() && unused(&db, first) {
-            retired_after = Some(number);
             break;
         }
+        assert!(
+            Instant::now() < deadline,
+            "generation {first} kept frame files {:?} (unused {}) after {number} passes: the \
+             retirement never got its watermark (no row, or a row below its end)",
+            frame_files(),
+            unused(&db, first)
+        );
     }
-    assert!(
-        retired_after.is_some(),
-        "generation {first} kept frame files {:?} (unused {}) after four passes: the \
-         retirement never got its watermark (no row, or a row below its end)",
-        frame_files(),
-        unused(&db, first)
-    );
     // The covering row is the owner durable end EXACTLY (not rounded, not
     // below): `generation_unused` compares `replay_from >= durable_end`.
     let final_rows = stored_fronts(&db);
@@ -554,16 +549,106 @@ pub(super) fn retire_generation_one() -> (Fixture, u64, u64) {
     (fixture, first, second)
 }
 
+#[test]
+fn an_unstable_serving_page_defers_no_pass_without_a_serving_start() {
+    let fixture = fixture_eager();
+    let db = open(&fixture);
+    let first = epoch(&db);
+    fill(&db);
+    db.wait_for_background_threads_to_finish().unwrap();
+
+    let db = open(&fixture);
+    write_range(&db, WRITES..WRITES + EXTRA);
+    store(&db, "generation 2 store", &[first]);
+    db.remote_for_test()
+        .write_core()
+        .test_hooks
+        .lock()
+        .retirement_unstable_inventory = true;
+    let directory = fixture
+        .owner_database_root(0)
+        .join(format!("epoch_{first:016x}"));
+    let first_file = directory.join("wal_0000000000000000");
+    assert!(
+        first_file.exists(),
+        "premise: generation {first} holds {first_file:?}"
+    );
+    // No pass may count a left file for the serving stream, which has no
+    // adopted start.
+    for number in 1..=2 {
+        let receipt = pass(&db);
+        assert_eq!(
+            receipt.gate,
+            super::relocation::RelocationGate::DidWork,
+            "pass {number}: {receipt:?}"
+        );
+        assert!(!receipt.deferred, "pass {number}: {receipt:?}");
+        assert_eq!(receipt.files_left, 0, "pass {number}: {receipt:?}");
+    }
+    assert!(
+        !first_file.exists(),
+        "generation {first} file retired: {first_file:?}"
+    );
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+#[test]
+fn archived_file_retirement_crash_cut_and_owner_restart() {
+    let (mut fixture, first, second) = retire_generation_one();
+    let root = fixture.temp.path().join("authority");
+    // Open generation 3 with a crash after the archive retirement request was
+    // accepted and before the coordinator acknowledged it. Generation 1 is
+    // unused after relocation, so the trim retires its archived files.
+    let result = RemoteDatabase::open_inner_local_fixture(
+        &root,
+        &fixture.shape,
+        fixture.config.clone(),
+        Some(OpenInterruption::Trim(
+            super::fencing_generations::TrimCrash::AfterArchiveRetireRequest,
+        )),
+    );
+    let error = match result {
+        Ok(_) => panic!("expected the injected archive retirement crash"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .message()
+            .contains("injected coordinator crash after archive retire request"),
+        "expected the injected archive retirement crash, got {error}"
+    );
+    // The owner restarts between the retire request and the coordinator's ack:
+    // its restart cleanup clears the retired identity's durable root and
+    // unlinks the file.
+    fixture.stop_owners();
+    fixture.restart_owners().unwrap();
+    // The retry sees no archive state left for the retired file and completes
+    // the trim.
+    let db = Db::open_remote_local_fixture(&root, fixture.shape.clone(), fixture.config.clone())
+        .expect("reopen after owner restart");
+    assert_eq!(epoch(&db), 4, "the reopen is generation 4");
+    read_back(&db, "after owner restart", 0..WRITES + EXTRA);
+    let retained = retained_generations(&db);
+    assert_eq!(
+        retained,
+        vec![second, 4],
+        "generation {first} is trimmed and generation {second} stays retained"
+    );
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
 fn retained_generations(db: &Db) -> Vec<u64> {
     db.remote_for_test()
         .write_core()
-        .publisher
-        .lock()
-        .manifest
-        .generations
-        .iter()
-        .map(|entry| entry.generation)
-        .collect()
+        .with_publisher(|state| {
+            state
+                .manifest
+                .generations
+                .iter()
+                .map(|entry| entry.generation)
+                .collect()
+        })
+        .unwrap()
 }
 
 /// Prints every input of the trim decision for `generation`: coordinator
@@ -572,20 +657,20 @@ fn trim_inputs(db: &Db, fixture: &Fixture, generation: u64, label: &str) {
     let partition = partition(db);
     let verdict = unused(db, generation);
     let stored_row = row(&stored_fronts(db), generation);
+    let label_for_state = label.to_owned();
     let core = db.remote_for_test().write_core();
-    {
-        let mut publisher = core.publisher.lock();
-        let state = publisher.checkpoint_state();
+    core.with_publisher(move |state| {
         let position = state
             .positions
             .get(&(partition, generation))
             .map(|position| (position.complete, position.durable_end));
         let start = state.callback_starts.get(&(partition, generation)).copied();
         eprintln!(
-            "{label}: generation {generation}: (complete, durable_end) {position:?} adopted start \
-             {start:?} stored row {stored_row:?} unused {verdict}"
+            "{label_for_state}: generation {generation}: (complete, durable_end) {position:?} \
+             adopted start {start:?} stored row {stored_row:?} unused {verdict}"
         );
-    }
+    })
+    .unwrap();
     let directory = fixture
         .owner_database_root(0)
         .join(format!("epoch_{generation:016x}"));
@@ -756,7 +841,19 @@ fn a_crash_at_every_snapshot_boundary_never_leaves_an_older_row_above_its_end() 
         let fixture = fixture_eager();
         let db = open(&fixture);
         let first = epoch(&db);
-        fill(&db);
+        let ks = fill(&db);
+        // Generation 1 ends above its last stored row, so that a store of
+        // generation 2 has something to advance: a store, more writes, then a
+        // close without the shutdown store.
+        let core = db.remote_for_test().write_core();
+        core.flush_index().expect("store generation 1's row");
+        for sequence in 0..EXTRA {
+            let mut batch = db.write_batch();
+            batch.write(ks, key(sequence), vec![(sequence % 251) as u8; VALUE]);
+            batch.commit().expect("write above the row");
+        }
+        core.flush_durable().expect("certify");
+        core.test_hooks.lock().skip_shutdown_checkpoint = true;
         db.wait_for_background_threads_to_finish().unwrap();
 
         let db = open(&fixture);
@@ -864,12 +961,8 @@ fn a_sealed_stream_ending_mid_file_gets_its_callback_start_adopted() {
     let adopted = || {
         db.remote_for_test()
             .write_core()
-            .publisher
-            .lock()
-            .checkpoint_state()
-            .callback_starts
-            .get(&(partition, first))
-            .copied()
+            .with_publisher(move |state| state.callback_starts.get(&(partition, first)).copied())
+            .unwrap()
     };
     let expected = end.next_multiple_of(FILE);
     // A pass whose target is a budget cut (the per-owner percentage) rounds DOWN
@@ -967,16 +1060,23 @@ fn a_stale_relocation_update_does_not_replace_an_overwrite() {
         !old.same_physical(&current),
         "premise: the overwrite has a new position"
     );
-    assert_ne!(
-        old.address.segment_generation,
-        current.address.segment_generation
-    );
+    let old_location = *table
+        .locations()
+        .resolve(old.location_id())
+        .expect("the old position names a location");
+    let current_location = *table
+        .locations()
+        .resolve(current.location_id())
+        .expect("the current position names a location");
+    assert_ne!(old_location.generation, current_location.generation);
 
-    let stale_copy = old.moved_to(current.address);
+    let stale_copy = old
+        .moved_to(current.location_id(), current.offset(), current.len())
+        .expect("valid stale copy");
     let target = [(
-        old.address.partition,
-        old.address.segment_generation,
-        old.address.offset + 1,
+        old_location.partition,
+        old_location.generation,
+        old.offset() + 1,
     )];
     let updates = [(reduced, old, stale_copy)];
     table
@@ -995,9 +1095,9 @@ fn a_stale_relocation_update_does_not_replace_an_overwrite() {
     let both_targets = [
         target[0],
         (
-            current.address.partition,
-            current.address.segment_generation,
-            current.address.offset + 1,
+            current_location.partition,
+            current_location.generation,
+            current.offset() + 1,
         ),
     ];
     table
@@ -1222,7 +1322,6 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     use std::os::unix::fs::FileExt;
 
     let mut fixture = fixture_eager();
-    fixture.config.durable_cut.lag_ms = IDLE_LAG_MS;
     let db = fixture.open();
     let generation = db.epoch();
     let ks = KeySpace(0);
@@ -1237,14 +1336,10 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
         key: other.clone().into(),
         value: vec![55; 128].into(),
     };
-    let first = db
-        .write_batch(fixture.operation(0, 1), vec![put(0, 11)])
-        .unwrap();
+    let first = on_owner(0, || db.write_batch(vec![put(0, 11)])).unwrap();
     db.core.flush_durable().unwrap();
     let persisted = db.durable_cut_stats().persisted_next;
-    let second = db
-        .write_batch(fixture.operation(0, 2), vec![put(1, 22)])
-        .unwrap();
+    let second = on_owner(0, || db.write_batch(vec![put(1, 22)])).unwrap();
     // The second barrier puts key 1 below the durable cut, so key 1 is the last
     // kept prefix version and key 2 is the first suffix frame that no owner sync
     // covers.
@@ -1262,9 +1357,7 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     // persist can engage it.
     let (entered, resume) =
         log.pause_live(crate::distributed::storage::LivePausePoint::SyncerBeforePersist);
-    let third = db
-        .write_batch(fixture.operation(0, 3), vec![put(2, 33), put_other()])
-        .unwrap();
+    let third = on_owner(0, || db.write_batch(vec![put(2, 33), put_other()])).unwrap();
     // The frontier only learns of a page-cache frame when the live extent is
     // adopted, so adopt after the write: the owner sync below then has key 2 to
     // persist and reaches the armed hold. A sync requested before the adoption
@@ -1284,9 +1377,12 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     );
     // Appended while the syncer is parked: the failing persist covers it, so
     // key 3 stays a complete later frame in the same fragment that no sync holds.
-    let fourth = db
-        .write_batch(fixture.operation(0, 4), vec![put(3, 44)])
-        .unwrap();
+    let fourth = on_owner(0, || db.write_batch(vec![put(3, 44)])).unwrap();
+    // The parked pass adopted at its top, before this frame existed: adopt it
+    // now so the persist below has this frame to cover and cannot be an empty
+    // no-op. Adoption never persists, so the armed failure still belongs to
+    // the pass on release.
+    log.self_adopt_live_extent().unwrap();
     // Armed only now: the syncer is parked before its persist, so the first
     // appended persist after this point is the one it runs on release.
     log.fail_next_appended_persist();
@@ -1310,16 +1406,34 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
                 .get(ks, &key(n), newest_cut())
                 .unwrap()
                 .unwrap()
-                .address
+                .resolve_address(table.locations())
+                .expect("the indexed position resolves")
         })
         .collect();
-    let index = suffixes
+    let max_frame = fixture.config.storage.group_limits.max_encoded_bytes as u64 + 4096;
+    let member_frame = |member_offset: u64| -> (u64, u64) {
+        let aligned = member_offset & !7;
+        (0..=max_frame.div_ceil(8))
+            .map(|step| aligned.saturating_sub(step * 8))
+            .find_map(|offset| {
+                log.decode_group_at(offset).ok().and_then(|decoded| {
+                    (offset <= member_offset && member_offset < decoded.frame_end)
+                        .then_some((offset, decoded.frame_end))
+                })
+            })
+            .unwrap_or_else(|| panic!("member offset {member_offset} lies in no frame"))
+    };
+    let suffix_frames: Vec<_> = suffixes
         .iter()
-        .position(|address| frontier.synced() <= address.offset / 4096 * 4096)
+        .map(|address| member_frame(address.offset))
+        .collect();
+    let index = suffix_frames
+        .iter()
+        .position(|(start, _)| frontier.synced() <= *start)
         .unwrap_or_else(|| {
             panic!(
                 "premise: the owner synced every suffix frame (synced {}): \
-                 {suffixes:?}; the injected failure must leave one unsynced",
+                 {suffixes:?} {suffix_frames:?}; the injected failure must leave one unsynced",
                 frontier.synced()
             )
         });
@@ -1333,6 +1447,9 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     );
     let bad = suffixes[index];
     let later = suffixes[index + 1];
+    let (bad_frame, _) = suffix_frames[index];
+    let (later_frame, later_frame_end) = suffix_frames[index + 1];
+    let later_len = usize::try_from(later_frame_end - later_frame).expect("frame length fits");
     assert_eq!(bad.segment_generation, generation);
     assert_eq!(later.segment_generation, generation);
     assert_eq!(
@@ -1342,10 +1459,9 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     );
     assert_eq!(bad.offset / FILE, later.offset / FILE, "same WAL file");
     assert!(
-        frontier.synced() <= bad.offset / 4096 * 4096,
+        frontier.synced() <= bad_frame,
         "the frame with the invalid checksum is beyond the owner sync"
     );
-    let later_frame = later.offset / 4096 * 4096;
     assert!(
         log.decode_group_at(later_frame).is_ok(),
         "later frame is valid before crash"
@@ -1367,7 +1483,7 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
             bad.offset / FILE
         )))
         .unwrap();
-    let mut later_before = [0; 4096];
+    let mut later_before = vec![0u8; later_len];
     file.read_exact_at(&mut later_before, later_frame % FILE)
         .unwrap();
     let offset = bad.offset % FILE + u64::from(bad.len) - 1;
@@ -1375,7 +1491,7 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     file.read_exact_at(&mut byte, offset).unwrap();
     byte[0] ^= 1;
     file.write_all_at(&byte, offset).unwrap();
-    let mut later_after = [0; 4096];
+    let mut later_after = vec![0u8; later_len];
     file.read_exact_at(&mut later_after, later_frame % FILE)
         .unwrap();
     assert_eq!(
@@ -1384,13 +1500,10 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     );
     file.sync_all().unwrap();
     drop(file);
-    // The hour-long lag only kept the suffix unsynced before the crash. The
-    // reopened coordinator needs a reactive durable cut for its relocation passes.
-    fixture.config.durable_cut.lag_ms = QUIET_LAG_MS;
     fixture.restart_owners().unwrap();
-    // Checked before the coordinator opens: an owner scan that resumed behind
-    // the invalid frame would also break the coordinator's replay, and the
-    // adopted end is the observable that names the cause.
+    // The coordinator's fence scans and seals the crashed stream; the adopted
+    // end names the cause when a scan resumes behind the invalid frame.
+    let db = open(&fixture);
     {
         let sealed = fixture.nodes[0].sealed_log_for_test(generation);
         eprintln!(
@@ -1403,7 +1516,6 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
             "the owner scan stops at the invalid frame: the adopted end is the synced end"
         );
     }
-    let db = open(&fixture);
     assert_eq!(db.get(ks, &key(0)).unwrap().unwrap().as_ref(), &[11; 128]);
     // `index` is the position of the corrupted frame among keys 1..=3. Frames
     // below it were covered by the second barrier and must read back byte-exact;
@@ -1425,7 +1537,12 @@ fn a_torn_same_fragment_tail_cannot_resurrect_after_generation_trim() {
     // reclaim the file that holds the torn frame.
     stop_marker(&db);
     store(&db, "post-crash store", &[generation]);
-    for _ in 0..4 {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !unused(&db, generation) {
+        assert!(
+            Instant::now() < deadline,
+            "post-crash passes did not make older generation {generation} unused"
+        );
         pass(&db);
     }
     db.wait_for_background_threads_to_finish().unwrap();

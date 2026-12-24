@@ -1,9 +1,12 @@
 use super::super::{Command, LocalDbError};
 use super::owner_queue::OwnerQueue;
 use parking_lot::{Condvar, Mutex};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
+use tidehunter_sync_core::wake::check_park_check;
 
 pub(in crate::distributed::remote_db) struct OrderedCommand {
     pub before_owner_seq: u64,
@@ -20,24 +23,31 @@ struct CapacityState {
 struct Capacity {
     state: Mutex<CapacityState>,
     changed: Condvar,
+    /// Set once the channel is closed or its receiver is gone, for the READY
+    /// wake, which sends nothing and takes no lock.
+    stopped: AtomicBool,
+    /// Controls sent and not yet received, never fewer: the worker polls the
+    /// channel, under owner.order, only while it is not zero.
+    pending: AtomicUsize,
     #[cfg(test)]
     full_park: Mutex<Option<mpsc::SyncSender<()>>>,
 }
 
 /// One owner's worker receives this bounded control channel. Full controls wait
-/// without holding owner.order, up to the configured deadline; wake hints may
-/// coalesce on Full. Dropping the receiver wakes all senders as stopped.
+/// without holding owner.order, up to the configured deadline. Dropping the
+/// receiver wakes all senders as stopped.
 /// A successful send under owner.order is the control's linearization point.
 /// The capacity mutex is never held with owner.order or any write-core lock.
 /// Send lock order: owner.order → sender mutex, never the reverse. Neither is
-/// held while waiting for capacity or joining. READY data never takes this
-/// mutex; only its coalesced wake and cold controls use the sender.
+/// held while waiting for capacity or joining. A READY entry takes neither: the
+/// owner queue holds it, and its wake is `unpark_worker` and the eventfd.
 pub(in crate::distributed::remote_db) struct OwnerSender {
     sender: Mutex<Option<mpsc::SyncSender<OrderedCommand>>>,
     queue: Arc<OwnerQueue>,
     capacity: Arc<Capacity>,
     timeout: Duration,
     worker: OnceLock<Thread>,
+    wake: OnceLock<Weak<OwnedFd>>,
     #[cfg(test)]
     waiting: Mutex<Option<mpsc::SyncSender<()>>>,
 }
@@ -62,6 +72,7 @@ impl OwnerSender {
                 capacity: Arc::clone(&capacity),
                 timeout,
                 worker: OnceLock::new(),
+                wake: OnceLock::new(),
                 #[cfg(test)]
                 waiting: Mutex::new(None),
             },
@@ -73,16 +84,37 @@ impl OwnerSender {
         let _ = self.worker.set(worker);
     }
 
+    /// True when the worker takes no more work.
+    pub fn stopped(&self) -> bool {
+        self.capacity.stopped.load(Ordering::Acquire)
+    }
+
+    /// Wakes the worker's park, without a lock. A wake before the park is kept
+    /// as the thread's token, so it is not lost.
+    pub fn unpark_worker(&self) {
+        if let Some(worker) = self.worker.get() {
+            worker.unpark();
+        }
+    }
+
+    /// The owner worker's eventfd, signaled when this sender closes so a
+    /// worker parked in a readiness wait wakes without a timer.
+    pub fn set_worker_wake(&self, wake: Arc<OwnedFd>) {
+        let _ = self.wake.set(Arc::downgrade(&wake));
+    }
+
     pub fn close(&self) {
         let sender = self.sender.lock().take();
         drop(sender);
+        self.capacity.stopped.store(true, Ordering::Release);
         {
             let mut state = self.capacity.state.lock();
             state.closed = true;
             self.capacity.changed.notify_all();
         }
-        if let Some(worker) = self.worker.get() {
-            worker.unpark();
+        self.unpark_worker();
+        if let Some(wake) = self.wake.get().and_then(Weak::upgrade) {
+            let _ = super::super::signal_worker_wake(&wake);
         }
     }
 
@@ -97,23 +129,30 @@ impl OwnerSender {
             let Some(sender) = sender.as_ref() else {
                 return Err(mpsc::TrySendError::Disconnected(command));
             };
+            // Counted before the send and under owner.order, so an allocation
+            // after this control publishes the count with its own bound (see
+            // `OwnerReceiver::poll`). Relaxed: the lock orders it.
+            self.capacity.pending.fetch_add(1, Ordering::Relaxed);
             sender
                 .try_send(OrderedCommand {
                     before_owner_seq,
                     command,
                 })
-                .map_err(|error| match error {
-                    mpsc::TrySendError::Full(ordered) => mpsc::TrySendError::Full(ordered.command),
-                    mpsc::TrySendError::Disconnected(ordered) => {
-                        mpsc::TrySendError::Disconnected(ordered.command)
+                .map_err(|error| {
+                    self.capacity.pending.fetch_sub(1, Ordering::Relaxed);
+                    match error {
+                        mpsc::TrySendError::Full(ordered) => {
+                            mpsc::TrySendError::Full(ordered.command)
+                        }
+                        mpsc::TrySendError::Disconnected(ordered) => {
+                            mpsc::TrySendError::Disconnected(ordered.command)
+                        }
                     }
                 })
         });
-        // Full local control metadata stops channel receives. Consequently a
-        // READY hint can find the channel full; it must still wake this token.
-        if let Some(worker) = self.worker.get() {
-            worker.unpark();
-        }
+        // The worker parks between channel checks (`park_recv`), so every
+        // send unparks it, a refused one too.
+        self.unpark_worker();
         result
     }
 
@@ -164,42 +203,49 @@ impl Drop for OwnerSender {
 impl OwnerReceiver {
     /// The caller has completed the SeqCst owner-queue parking handshake.
     /// Local metadata is full, so stop receiving: the bounded channel fills and
-    /// control senders back off on Capacity.changed. READY independently wakes
-    /// the Thread token even when its QueueReady hint cannot enter that channel.
+    /// control senders back off on Capacity.changed. READY unparks this thread.
     /// Only for a worker with no adoption or flight progress pending.
     pub fn park_full(&self) {
         self.note_full_park();
         thread::park();
     }
 
-    /// `park_full` for a worker that must still drive a pending leased
-    /// adoption and its deadline: wake after `timeout` at the latest.
-    pub fn park_full_timeout(&self, timeout: Duration) {
-        self.note_full_park();
-        thread::park_timeout(timeout);
-    }
-
-    fn note_full_park(&self) {
+    /// Reports a wait with full local metadata to a test.
+    pub fn note_full_park(&self) {
         #[cfg(test)]
         if let Some(entered) = self.capacity.full_park.lock().take() {
             let _ = entered.try_send(());
         }
     }
 
+    /// Accounts for one received control.
     fn notify_capacity(&self) {
+        self.capacity.pending.fetch_sub(1, Ordering::Relaxed);
         let mut state = self.capacity.state.lock();
         state.generation = state.generation.wrapping_add(1);
         self.capacity.changed.notify_all();
     }
 
     /// Capture controls and the allocation bound in one owner-order section.
-    /// Notify capacity only after releasing owner.order.
+    /// Notify capacity only after releasing owner.order. With no control
+    /// pending it takes no lock: the bound alone is read.
     pub fn poll(
         &self,
         queue: &OwnerQueue,
         budget: usize,
         mut accept: impl FnMut(OrderedCommand),
     ) -> (u64, bool) {
+        // The bound first (Acquire): a control sent before an allocation
+        // below it was counted before that allocation released the bound, so
+        // the count read after it includes the control. A control that the
+        // count misses has a fence at or above the bound.
+        let below = queue.allocated_below();
+        if self.capacity.pending.load(Ordering::Relaxed) == 0
+            && !self.capacity.stopped.load(Ordering::Acquire)
+        {
+            // A full local queue takes nothing more, as the empty loop below.
+            return (if budget == 0 { queue.head() } else { below }, false);
+        }
         let mut received = 0;
         let mut disconnected = false;
         let bound = queue.capture_order(|next| {
@@ -226,20 +272,34 @@ impl OwnerReceiver {
         (bound, disconnected)
     }
 
-    pub fn recv(&self) -> Result<OrderedCommand, mpsc::RecvError> {
-        let result = self.receiver.recv();
+    /// Takes at most one queued control without waiting.
+    pub fn try_recv(&self) -> Result<OrderedCommand, mpsc::TryRecvError> {
+        let result = self.receiver.try_recv();
         if result.is_ok() {
             self.notify_capacity();
         }
         result
     }
 
-    /// Only the leased worker loop waits with a deadline on the control channel.
-    pub fn recv_timeout(
-        &self,
-        timeout: Duration,
-    ) -> Result<OrderedCommand, mpsc::RecvTimeoutError> {
-        let result = self.receiver.recv_timeout(timeout);
+    /// Waits for a control, a READY entry or close, then takes at most one
+    /// control; `Empty` after a READY wake. The caller has done the owner-queue
+    /// parking handshake. Every producer unparks this thread after its send or
+    /// entry. The channel is checked right before the park, so a control whose
+    /// token an earlier park consumed cannot be stranded.
+    pub fn park_recv(&self) -> Result<OrderedCommand, mpsc::TryRecvError> {
+        check_park_check(
+            || match self.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => None,
+                other => Some(other),
+            },
+            thread::park,
+        )
+        .unwrap_or(Err(mpsc::TryRecvError::Empty))
+    }
+
+    #[cfg(test)]
+    pub fn recv(&self) -> Result<OrderedCommand, mpsc::RecvError> {
+        let result = self.receiver.recv();
         if result.is_ok() {
             self.notify_capacity();
         }
@@ -249,6 +309,7 @@ impl OwnerReceiver {
 
 impl Drop for OwnerReceiver {
     fn drop(&mut self) {
+        self.capacity.stopped.store(true, Ordering::Release);
         // Under the guard `wait_until` checks `closed` under: a parking_lot
         // notify outside it can fall between the check and the park and be
         // dropped, which costs the sender one full wait before it sees the
@@ -260,166 +321,4 @@ impl Drop for OwnerReceiver {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::thread;
-
-    #[test]
-    fn full_control_wait_releases_order_and_recaptures_its_fence() {
-        let queue = Arc::new(OwnerQueue::new(4));
-        let (sender, receiver) =
-            OwnerSender::channel(1, Arc::clone(&queue), Duration::from_secs(5));
-        let sender = Arc::new(sender);
-        sender.send(Command::QueueReady).unwrap();
-        let (waiting, entered) = mpsc::sync_channel(1);
-        *sender.waiting.lock() = Some(waiting);
-        let (reply, pending) = mpsc::sync_channel(1);
-        let sending = Arc::clone(&sender);
-        let send = thread::spawn(move || sending.send(Command::Stats(reply)));
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
-        // Full admission has no effect and must not retain owner.order.
-        assert!(matches!(pending.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        let (earlier, _) = queue.reserve(|| 1);
-        assert_eq!(earlier, 1);
-        assert!(matches!(
-            receiver.recv().unwrap().command,
-            Command::QueueReady
-        ));
-        send.join().unwrap().unwrap();
-        let control = receiver.recv().unwrap();
-        assert_eq!(control.before_owner_seq, 2);
-        let (later, _) = queue.reserve(|| 2);
-        assert_eq!(later, control.before_owner_seq);
-        assert!(
-            queue
-                .take_ready_before(control.before_owner_seq, |_| true)
-                .is_none()
-        );
-        queue.abort(earlier);
-        assert!(
-            queue
-                .take_ready_before(control.before_owner_seq, |_| true)
-                .is_none()
-        );
-        assert_eq!(queue.head(), control.before_owner_seq);
-        let Command::Stats(reply) = control.command else {
-            panic!("expected ordered stats control");
-        };
-        drop(reply);
-        assert!(matches!(
-            pending.try_recv(),
-            Err(mpsc::TryRecvError::Disconnected)
-        ));
-    }
-
-    #[test]
-    fn expired_full_control_has_no_effect_and_receiver_drop_wakes_waiters() {
-        let queue = Arc::new(OwnerQueue::new(2));
-        let (sender, receiver) = OwnerSender::channel(1, queue, Duration::from_secs(5));
-        let sender = Arc::new(sender);
-        sender.send(Command::QueueReady).unwrap();
-        let (reply, pending) = mpsc::sync_channel(1);
-        assert!(
-            sender
-                .send_until(Command::Stats(reply), Instant::now())
-                .is_err()
-        );
-        assert!(matches!(
-            pending.try_recv(),
-            Err(mpsc::TryRecvError::Disconnected)
-        ));
-        let (waiting, entered) = mpsc::sync_channel(1);
-        *sender.waiting.lock() = Some(waiting);
-        let sending = Arc::clone(&sender);
-        let send = thread::spawn(move || sending.send(Command::QueueReady));
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
-        drop(receiver);
-        assert!(send.join().unwrap().is_err());
-    }
-
-    #[test]
-    fn explicit_close_wakes_full_sender_and_retains_only_admitted_commands() {
-        let queue = Arc::new(OwnerQueue::new(2));
-        let (sender, receiver) = OwnerSender::channel(1, queue, Duration::from_secs(5));
-        let sender = Arc::new(sender);
-        sender.send(Command::QueueReady).unwrap();
-        let (waiting, entered) = mpsc::sync_channel(1);
-        *sender.waiting.lock() = Some(waiting);
-        let sending = Arc::clone(&sender);
-        let (reply, pending) = mpsc::sync_channel(1);
-        let send = thread::spawn(move || sending.send(Command::Stats(reply)));
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
-        sender.close();
-        sender.close();
-        assert!(send.join().unwrap().is_err());
-        assert!(matches!(
-            pending.try_recv(),
-            Err(mpsc::TryRecvError::Disconnected)
-        ));
-        assert!(matches!(
-            receiver.recv().unwrap().command,
-            Command::QueueReady
-        ));
-        assert!(receiver.recv().is_err());
-        assert!(matches!(
-            sender.try_send(Command::QueueReady),
-            Err(mpsc::TrySendError::Disconnected(_))
-        ));
-    }
-
-    #[test]
-    fn control_handles_preserve_closed_and_deadline_admission_errors() {
-        use crate::distributed::remote_db::pipeline_tests::Fixture;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let fixture = Fixture::new();
-        let database = fixture.open();
-        let mut handle = database.core.clients[0].control_handle();
-        let queue = Arc::new(OwnerQueue::new(2));
-        let (sender, receiver) = OwnerSender::channel(1, queue, Duration::from_secs(5));
-        let sender = Arc::new(sender);
-        handle.sender = Arc::downgrade(&sender);
-        let invoked = Arc::new(AtomicBool::new(false));
-        let observed = invoked.clone();
-        let error = handle
-            .control_until(Instant::now(), move |_| {
-                observed.store(true, Ordering::Relaxed);
-                Ok(())
-            })
-            .unwrap_err();
-        assert_eq!(
-            error.message(),
-            "owner control deadline expired before admission"
-        );
-        sender.close();
-        assert_eq!(
-            handle.owner_timeline_arm(1).unwrap_err().message(),
-            "TCP worker stopped"
-        );
-        let observed = invoked.clone();
-        assert_eq!(
-            handle
-                .control(move |_| {
-                    observed.store(true, Ordering::Relaxed);
-                    Ok(())
-                })
-                .unwrap_err()
-                .message(),
-            "TCP worker stopped"
-        );
-        let observed = invoked.clone();
-        assert_eq!(
-            handle
-                .control_until(Instant::now() + Duration::from_secs(1), move |_| {
-                    observed.store(true, Ordering::Relaxed);
-                    Ok(())
-                })
-                .unwrap_err()
-                .message(),
-            "TCP worker stopped"
-        );
-        assert!(!invoked.load(Ordering::Relaxed));
-        assert!(receiver.recv().is_err());
-        database.shutdown().unwrap();
-    }
-}
+mod tests;

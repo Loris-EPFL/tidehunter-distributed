@@ -1,9 +1,10 @@
 use crate::backend::{BackendInfo, BackendResult, BatchAtomicity, KvBackend};
-use crate::config::{DurabilityTier, ExecutionMode, RunConfig};
+use crate::config::{DatasetConfig, DurabilityTier, ExecutionMode, OraclePresence, RunConfig};
 use crate::duration_ns;
 use crate::report::{InterferenceResult, Reporter, RunSummary, Sample, Stream, StreamCounts};
 use crate::workload::{
-    OperationKind, WorkItem, WorkloadGenerator, fresh_namespace, key_bytes, value_bytes,
+    OperationKind, ValueDigests, WorkItem, WorkloadGenerator, fresh_namespace, key_bytes,
+    value_bytes,
 };
 use blake2::{Blake2b512, Digest};
 use std::borrow::Cow;
@@ -69,6 +70,9 @@ pub async fn run<B: KvBackend>(
     reporter.snapshot()?;
 
     let backend = Arc::new(backend);
+    // One recorder per run: a process-wide one would mix concurrent runs, and
+    // the integration tests run their cases in parallel.
+    let thread_cpu = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
     let mut failed = false;
     let mut fatal_reason = None;
     match qualify_on_worker(
@@ -90,9 +94,14 @@ pub async fn run<B: KvBackend>(
     }
 
     let mut generators = client_generators(&config);
+    // The legacy rule accepts every absent read, so it disables the presence check while the
+    // caller still compares a returned value byte for byte. Validation requires a delete in the
+    // mix for that mode, so the default strict expression is unchanged.
+    let legacy_presence = config.workload.oracle_presence == OraclePresence::Legacy;
     // Presence checks need a baseline dataset; without one every key may legitimately be absent.
     let oracle = Arc::new(KeyOracle::new(
-        !config.qualification_only
+        !legacy_presence
+            && !config.qualification_only
             && (config.phases.preload || config.phases.verify_existing_dataset),
         config.dataset.keys,
         config.workload.mix.delete > 0
@@ -100,6 +109,14 @@ pub async fn run<B: KvBackend>(
             || config.workload.mix.put_batch > 0,
     )?);
     oracle.ensure_capacity(config.execution.concurrency)?;
+    // A run without preload has no write to record a fingerprint from. Fill the table once
+    // here, so every read compares one word and never regenerates a payload.
+    if !config.qualification_only
+        && !config.phases.preload
+        && (config.workload.mix.read > 0 || config.workload.mix.get_many > 0)
+    {
+        oracle.prepare_values(&namespace, config.seed, &config.dataset);
+    }
     if fatal_reason.is_none()
         && !config.qualification_only
         && (config.phases.preload || config.phases.verify_existing_dataset)
@@ -117,6 +134,7 @@ pub async fn run<B: KvBackend>(
             deadline,
             &oracle,
             &mut reporter,
+            &thread_cpu,
         )
         .await
         {
@@ -127,9 +145,34 @@ pub async fn run<B: KvBackend>(
             }
         }
     }
-    for (phase, count) in [
-        ("warmup", config.phases.warmup_operations),
-        ("aging", config.phases.aging_operations),
+    // The relocation marker: one entry in the backend's filtered marker keyspace,
+    // written after the preload so its record pins the pass's whole-file target
+    // at the preload boundary on every durability tier, with no dependence on
+    // the frozen scan cut. The audit dataset stays in the unfiltered keyspace.
+    let mut relocation_marker = false;
+    if fatal_reason.is_none() && !config.qualification_only && config.phases.relocation.requested()
+    {
+        let key = key_bytes(
+            &namespace,
+            config.seed,
+            crate::backend::RELOCATION_MARKER_KEY_ID,
+        );
+        let value = Bytes::copy_from_slice(crate::backend::RELOCATION_MARKER_VALUE);
+        match backend.write_relocation_marker(key, value).await {
+            Ok(written) => relocation_marker = written,
+            Err(error) => {
+                failed = true;
+                fatal_reason = Some(format!("relocation marker write failed: {error}"));
+            }
+        }
+    }
+    for (phase, count, seconds) in [
+        (
+            "warmup",
+            config.phases.warmup_operations,
+            config.phases.warmup_seconds,
+        ),
+        ("aging", config.phases.aging_operations, 0),
     ] {
         if config.qualification_only || fatal_reason.is_some() || count == 0 {
             continue;
@@ -142,10 +185,12 @@ pub async fn run<B: KvBackend>(
             &mut generators,
             phase,
             count,
+            seconds,
             started,
             deadline,
             &oracle,
             &mut reporter,
+            &thread_cpu,
         )
         .await
         {
@@ -155,9 +200,20 @@ pub async fn run<B: KvBackend>(
         reporter.snapshot()?;
     }
     let mut measurement_attempted = false;
+    // Client-shard pools per dispatch path in the measured window, from the
+    // thread CPU evidence; `null` when no measurement was attempted.
+    let mut dispatch_pools = serde_json::Value::Null;
+    // Why the measured phase stopped offering calls; `None` for interference,
+    // whose own drained-result accounting covers it.
+    let mut measurement_end: Option<&'static str> = None;
     let mut profile_arm_error = None;
     let mut read_profile_arm_error = None;
     let mut timeline_arm_error = None;
+    let mut measurement_drain_seconds: Option<f64> = None;
+    // Wall time the measurement phase kept offering calls; the raw row span is
+    // shorter because the first call starts after the epoch and the last
+    // completes after the bound.
+    let mut measurement_exposure_ns: Option<u64> = None;
     let mut timeline_armed = false;
     let mut read_profile_armed = false;
     let mut client_profile_armed = false;
@@ -165,6 +221,15 @@ pub async fn run<B: KvBackend>(
     let mut read_start = serde_json::Value::Null;
     let mut read_end = serde_json::Value::Null;
     let mut measurement_drained = false;
+    let mut relocation_requested = false;
+    let mut relocation_fuel: Option<crate::relocation_fuel::RelocationFuel> = None;
+    let mut relocation_requested_at: Option<Instant> = None;
+    // A stopped fuel stream is joined only after its current put returns: the
+    // campaign adapter's put body is synchronous (`db.insert` waits for
+    // publication) and abort cannot cancel it. The bound is the backend's own
+    // client lifecycle bound plus one margin, never a constant of this runner;
+    // the spec's request timeout is the documented fallback.
+    let fuel_join_bound = fuel_join_bound(&info, &config);
     if !config.qualification_only
         && fatal_reason.is_none()
         && config.phases.measurement_operations > 0
@@ -276,6 +341,9 @@ pub async fn run<B: KvBackend>(
             measurement_attempted = true;
             backend.set_measurement_window(true);
             reporter.set_phase("measurement");
+            // Client and worker threads are created and joined inside the
+            // phase, so the window opens before the first of them exists.
+            thread_cpu.open();
             let phase_result = if config.execution.mode == ExecutionMode::Interference {
                 let (result, phase_result) = run_interference_phase(
                     &backend,
@@ -286,6 +354,7 @@ pub async fn run<B: KvBackend>(
                     deadline,
                     &oracle,
                     &mut reporter,
+                    &thread_cpu,
                 )
                 .await;
                 if let Err(error) = std::fs::write(
@@ -297,22 +366,42 @@ pub async fn run<B: KvBackend>(
                     phase_result
                 }
             } else {
-                run_phase(
+                let result = run_phase(
                     &backend,
                     &config,
                     &namespace,
                     &mut generators,
                     "measurement",
                     config.phases.measurement_operations,
+                    config.phases.measurement_seconds,
                     started,
                     deadline,
                     &oracle,
                     &mut reporter,
+                    &thread_cpu,
                 )
-                .await
+                .await;
+                if let Ok(outcome) = &result {
+                    measurement_end = Some(outcome.end.as_str());
+                    measurement_drain_seconds = Some(outcome.drain_seconds);
+                    measurement_exposure_ns = Some(outcome.exposure_ns);
+                }
+                result.map(|_| ())
             };
             // Close before the end boundary, also when the phase failed.
             backend.set_measurement_window(false);
+            let thread_cpu_sample = thread_cpu.close();
+            dispatch_pools = thread_cpu_sample["dispatch"].clone();
+            if let Err(error) =
+                write_json_artifact(&output.join("thread-cpu.json"), &thread_cpu_sample)
+            {
+                failed = true;
+                let reason = format!("thread CPU evidence write failed: {error}");
+                fatal_reason = Some(fatal_reason.map_or_else(
+                    || reason.clone(),
+                    |previous| format!("{previous}; {reason}"),
+                ));
+            }
             measurement_drained = phase_result.is_ok();
             if let Err(error) = phase_result {
                 failed = true;
@@ -331,6 +420,41 @@ pub async fn run<B: KvBackend>(
                 }
             }
             reporter.snapshot()?;
+            if config.phases.relocation.requested() {
+                // The pass freezes its scan cut as soon as the worker picks the
+                // request up. A drained measurement leaves that cut at the
+                // published tip, so the stream starts first and stops when the
+                // completion gate is released or times out.
+                if let Some(fuel) = config.phases.relocation.fuel() {
+                    relocation_fuel = Some(
+                        crate::relocation_fuel::RelocationFuel::start(
+                            Arc::clone(&backend),
+                            crate::relocation_fuel::FuelRequest {
+                                namespace,
+                                seed: config.seed,
+                                keys: config.dataset.keys,
+                                value_size: config.dataset.value_size,
+                                entropy: config.dataset.entropy,
+                                plan: fuel,
+                                join_bound: fuel_join_bound,
+                            },
+                        )
+                        .await,
+                    );
+                }
+                relocation_requested_at = Some(Instant::now());
+                match backend.start_relocation() {
+                    Ok(()) => relocation_requested = true,
+                    Err(error) => {
+                        failed = true;
+                        let reason = format!("post-measurement relocation request failed: {error}");
+                        fatal_reason = Some(fatal_reason.map_or_else(
+                            || reason.clone(),
+                            |previous| format!("{previous}; {reason}"),
+                        ));
+                    }
+                }
+            }
         }
     }
     if config.diagnostics.valkey_profile_limit > 0 {
@@ -426,6 +550,21 @@ pub async fn run<B: KvBackend>(
         ));
         reporter.snapshot()?;
     }
+    // The fuel stream lives exactly as long as the completion gate: it keeps the
+    // pass's cut behind the tip and allocates past the file the pass retires.
+    // Its failed puts after an owner kill are counts, never this run's failure.
+    let relocation_fuel = match relocation_fuel {
+        Some(fuel) => {
+            // The gate return, not the join: a slow put must not stretch the
+            // request-to-release interval this record reports.
+            let released = Instant::now();
+            let request_to_release = relocation_requested_at.map_or(Duration::ZERO, |requested| {
+                released.saturating_duration_since(requested)
+            });
+            Some(fuel.finish(fuel_join_bound, request_to_release).await)
+        }
+        None => None,
+    };
     let mut write_wait_metrics_exported = false;
     if config.diagnostics.write_timeline_limit > 0 {
         let (timeline, mut error) = if timeline_armed {
@@ -527,6 +666,10 @@ pub async fn run<B: KvBackend>(
             }
         }
     }
+    // The artifact's schema requires a positive requested limit, and the
+    // campaign exporter enforces it, so it is published only for a requested
+    // profile. The cumulative counters reach every other cell through the
+    // coordinator deltas in measurement-read-evidence.json.
     if config.diagnostics.read_profile_limit > 0 {
         let profile_deadline = deadline + Duration::from_secs(config.limits.shutdown_grace_seconds);
         match export_read_diagnostics(
@@ -616,7 +759,11 @@ pub async fn run<B: KvBackend>(
 
     let finished_wall = unix_seconds();
     let totals = reporter.totals();
-    if totals.3 > 0 || totals.4 > 0 {
+    // A capacity-ladder step offers a rate above the store's service rate on
+    // purpose, so its timeout and rejection outcomes are its result, not a
+    // workload failure. Only error/wrong-value outcomes fail a ladder step;
+    // every other cell keeps the strict rule.
+    if totals.4 > 0 || (totals.3 > 0 && config.workload.capacity_step.is_none()) {
         failed = true;
         let detail = format!(
             "workload recorded {} timeout/unknown and {} error/wrong-value outcomes",
@@ -627,7 +774,33 @@ pub async fn run<B: KvBackend>(
             None => detail,
         });
     }
+    let capacity_step = config
+        .workload
+        .capacity_step
+        .map(|step| capacity_step_verdict(step, reporter.phase_totals("measurement")));
     let durability = durability_receipt(&config, &info);
+    let read_oracle_limitation = if legacy_presence {
+        "Read oracle: workload.oracle_presence=legacy accepts every absent read as success and compares only present values byte for byte. This is not a linearizability check."
+    } else {
+        "Read oracle: a missing value is accepted only when a delete of that key completed without a later clean put, or a delete or put of that key was in flight during the read; present values are always compared byte for byte. This is not a linearizability check."
+    };
+    // The legacy label must not claim the per-key overlap rule that it replaces.
+    let read_oracle_mode = if legacy_presence {
+        "legacy_any_absent"
+    } else if !config.qualification_only
+        && (config.phases.preload || config.phases.verify_existing_dataset)
+    {
+        if config.workload.mix.delete > 0
+            || config.workload.mix.put > 0
+            || config.workload.mix.put_batch > 0
+        {
+            "per_key_overlap_aware"
+        } else {
+            "strict_present_after_baseline"
+        }
+    } else {
+        "disabled_no_baseline_dataset"
+    };
     let summary = RunSummary {
         status: if failed { "failed".to_owned() } else { "completed".to_owned() },
         started_unix_seconds: started_wall,
@@ -635,7 +808,9 @@ pub async fn run<B: KvBackend>(
         durability,
         backend: info,
         execution: serde_json::json!({
-            "effective_client_shards": config.execution.effective_client_shards()
+            "effective_client_shards": config.execution.effective_client_shards(),
+            "caller_dispatch": config.execution.caller_dispatch,
+            "dispatch_pools": dispatch_pools,
         }),
         phase_counts: serde_json::json!({
             "offered": totals.0, "completed_terminal": totals.1, "succeeded": totals.6, "rejected": totals.2,
@@ -644,14 +819,17 @@ pub async fn run<B: KvBackend>(
             "outstanding_at_finalization": totals.0.saturating_sub(totals.1).saturating_sub(totals.2),
             "realized_mix": reporter.realized_mix(),
         }),
+        relocation_fuel,
+        oracle_presence: Some(config.workload.oracle_presence),
         distributions: reporter.distribution_summaries(),
+        steady_state: reporter.steady_state(),
         limitations: vec![
             "Finite local workload phases are not evidence of sustainable steady-state capacity.".to_owned(),
             "Owner physical-device independence is not inferred from configured topology; see backend topology evidence.".to_owned(),
             "Measured API latency ends when response bytes are materialized; byte verification is outside the API timer. The released_ns column and manifest worker_release aggregate carry the worker-release time that includes oracle cost.".to_owned(),
             "Batch latency is one complete backend API call; logical key counts are reported separately and no per-key latency is inferred.".to_owned(),
-            "Read oracle: a missing value is accepted only when a delete of that key completed without a later clean put, or a delete or put of that key was in flight during the read; present values are always compared byte for byte. This is not a linearizability check.".to_owned(),
-            "Synchronous adapters run on fixed dedicated workers; Tokio timeouts cannot preempt blocking calls, so overruns are retained and the process supervisor supplies the hard wall-clock bound.".to_owned(),
+            read_oracle_limitation.to_owned(),
+            "Blocking adapters run on fixed dedicated workers, or on a single-flight shard's own dispatch thread when the adapter completes a call on its caller; Tokio timeouts cannot preempt blocking calls, so overruns are retained and the process supervisor supplies the hard wall-clock bound.".to_owned(),
         ],
     };
     let mut manifest_extra = serde_json::json!({
@@ -663,20 +841,47 @@ pub async fn run<B: KvBackend>(
         "source_revision": config.source_revision.as_deref().or(option_env!("GIT_COMMIT")),
         "hardware": hardware_identity(),
         "timing": {"clock": "std::time::Instant monotonic", "timer_start": "backend API dispatch after bounded admission", "timer_end": "response materialized", "worker_release": "released_ns, after oracle verification; closed-loop cycle time is released_ns minus dispatched_ns"},
+        "capacity_qualification": {"rule": "an offered-rate step is sustained when its completed calls are at least 99 percent of its offered calls inside the fixed window, it records no rejected arrivals, and its API p99 is at most four times the c1 API p99 of the same arm, operation and durability tier; capacity is the highest sustained step", "fields": "offered_calls, unsuccessful_calls, populations[outcome=rejected].count, distributions.<phase>.<operation>.api.<outcome>.p99_upper_bound_ns and .mean_ns, distributions.<phase>.<operation>.scheduling.<outcome>.mean_ns and .p999_upper_bound_ns", "reference": "the c1 latency cell of the same arm, operation and durability tier", "late_arrivals": "scheduling_ns is dispatched minus scheduled arrival, so a store that falls behind shows in the scheduling distribution"},
+        "latency_qualification": {"rule": "a latency point qualifies only when its API p50 stays within 1.2x the same-arm c=1 pilot p50, throughput scales about linearly with concurrency, and scheduling time is about zero; a failing point is reported as waiting (saturated) and kept out of latency comparisons", "fields": "distributions.<phase>.<operation>.api.<outcome>.mean_ns and .p50_upper_bound_ns; distributions.<phase>.<operation>.scheduling.<outcome>.mean_ns", "pilot": "the c=1 cell of the same arm and durability tier"},
         "durability": summary.durability,
-        "read_oracle": {"mode": if !config.qualification_only && (config.phases.preload || config.phases.verify_existing_dataset) { if config.workload.mix.delete > 0 || config.workload.mix.put > 0 || config.workload.mix.put_batch > 0 { "per_key_overlap_aware" } else { "strict_present_after_baseline" } } else { "disabled_no_baseline_dataset" }},
+        "read_oracle": {"mode": read_oracle_mode},
+        // Dispatch topology the measured window used. The requested flag is a
+        // config value; the pool counts come from the thread CPU evidence.
+        "caller_dispatch": {
+            "requested": config.execution.caller_dispatch,
+            "pools": dispatch_pools,
+            "rule": "a closed-loop shard with one in-flight call issues it on its own dispatch thread only when execution.caller_dispatch is true and the adapter completes each call on its caller; every other shard and store uses the worker pool",
+        },
         "client_pool_final": client_pool_final,
         "request_timeout_ms": config.execution.request_timeout_ms,
         "data_policy": {"key_bytes": 32, "key_derivation": "BLAKE2(namespace,seed,logical_key_id), all bits hashed",
             "put_key_policy": config.workload.put_key_policy,
             "value_identity_header_bytes": 16, "value_entropy_fraction_of_remainder": config.dataset.entropy},
         "phase_semantics": {"preload": config.phases.preload, "warmup_operations": config.phases.warmup_operations,
+            "warmup_seconds": config.phases.warmup_seconds,
             "warmup_key_sweep": config.phases.warmup_key_sweep,
             "aging_operations": config.phases.aging_operations, "measurement_operations": config.phases.measurement_operations,
+            "measurement_seconds": config.phases.measurement_seconds,
+            "measurement_end": measurement_end,
+            "measurement_exposure_ns": measurement_exposure_ns,
+            "measurement_ended_by_duration": measurement_end == Some("duration"),
             "measurement_key_sweep": config.phases.measurement_key_sweep,
+            "relocation": config.phases.relocation,
+            "relocation_marker": relocation_marker,
+            "relocation_requested": relocation_requested,
             "sustainability_claim": false},
         "qualification_failure": fatal_reason,
     });
+    if let Some(step) = capacity_step {
+        manifest_extra["capacity_step"] = step;
+    }
+    if let Some(seconds) = measurement_drain_seconds {
+        manifest_extra["drain"] = serde_json::json!({
+            "phase": "measurement",
+            "seconds": seconds,
+            "bound": "a capacity step drains for at most its request timeout plus the shutdown grace; every other phase drains until its global deadline plus the shutdown grace",
+        });
+    }
     if config.interference.is_some() {
         manifest_extra["interference"] = serde_json::json!({
             "schema_version": 1, "path": "interference_result.json",
@@ -693,6 +898,32 @@ pub async fn run<B: KvBackend>(
         return Err(invalid(fatal_reason.as_deref().unwrap_or("run failed")));
     }
     Ok(())
+}
+
+/// Slack over the engine's client bound: scheduling, the stop check between
+/// puts, and the abort of the task itself.
+const FUEL_JOIN_MARGIN: Duration = Duration::from_secs(1);
+
+/// The join bound of the relocation fuel stream: at least the runner's shutdown
+/// grace, and at least one put already inside the backend plus a margin.
+///
+/// The engine reports its client lifecycle bound in `BackendInfo::configuration`
+/// (`client.lifecycle_timeout_ms`, the coordinator timeout raised to the
+/// lifecycle floor); a backend that reports none falls back to the spec's
+/// request timeout, which is the adapter's per-call ceiling.
+fn fuel_join_bound(info: &BackendInfo, config: &RunConfig) -> Duration {
+    let put = info
+        .configuration
+        .get("client")
+        .and_then(|client| client.get("lifecycle_timeout_ms"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|millis| *millis > 0)
+        .map_or_else(
+            || Duration::from_millis(config.execution.request_timeout_ms),
+            Duration::from_millis,
+        );
+    Duration::from_secs(config.limits.shutdown_grace_seconds)
+        .max(put.saturating_add(FUEL_JOIN_MARGIN))
 }
 
 /// Durability contract and matched comparison cohort, copied into summary and manifest.
@@ -734,7 +965,7 @@ fn durability_receipt(config: &RunConfig, info: &BackendInfo) -> serde_json::Val
     let (tier, cohort) = if info.name.starts_with("valkey") {
         (
             "appendfsync_always",
-            DurabilityTier::Synchronous.comparison_cohort(),
+            "value_wal_barrier_and_valkey_appendfsync_always",
         )
     } else {
         match info
@@ -745,11 +976,11 @@ fn durability_receipt(config: &RunConfig, info: &BackendInfo) -> serde_json::Val
             Some("page_cache") => ("page_cache", DurabilityTier::Native.comparison_cohort()),
             Some("value_wal_barrier") => (
                 "value_wal_barrier",
-                DurabilityTier::Synchronous.comparison_cohort(),
+                "value_wal_barrier_and_valkey_appendfsync_always",
             ),
             Some("value_wal_group_barrier") => (
                 "value_wal_group_barrier",
-                DurabilityTier::Synchronous.comparison_cohort(),
+                "value_wal_barrier_and_valkey_appendfsync_always",
             ),
             _ => ("unclassified", "none"),
         }
@@ -801,6 +1032,50 @@ fn nvmeof_counter_delta(
     counter_delta(start, end, fields)
 }
 
+/// Element-wise difference of the fixed-bucket histograms at two boundaries.
+fn nvmeof_histogram_delta(
+    start: &serde_json::Value,
+    end: &serde_json::Value,
+    fields: &[&str],
+) -> serde_json::Value {
+    let mut delta = serde_json::Map::new();
+    for field in fields {
+        let (Some(before), Some(after)) = (
+            counter_at(start, field).and_then(serde_json::Value::as_array),
+            counter_at(end, field).and_then(serde_json::Value::as_array),
+        ) else {
+            return serde_json::json!({"available": false, "error": format!("missing histogram {field}")});
+        };
+        if before.len() != after.len() {
+            return serde_json::json!({"available": false, "error": format!("histogram shape changed: {field}")});
+        }
+        let mut buckets = Vec::with_capacity(before.len());
+        for (prior, current) in before.iter().zip(after.iter()) {
+            let (Some(prior), Some(current)) = (prior.as_u64(), current.as_u64()) else {
+                return serde_json::json!({"available": false, "error": format!("invalid histogram bucket: {field}")});
+            };
+            let Some(value) = current.checked_sub(prior) else {
+                return serde_json::json!({"available": false, "error": format!("histogram decreased: {field}")});
+            };
+            buckets.push(value);
+        }
+        delta.insert(
+            (*field).to_owned(),
+            serde_json::Value::Array(buckets.into_iter().map(Into::into).collect()),
+        );
+    }
+    serde_json::json!({"available": true, "buckets": delta})
+}
+
+/// Live NVMe-oF fixed-bucket histograms whose measurement-window delta is
+/// exported element-wise. A bucket is an additive counter, so a window delta is
+/// the difference of the same bucket at both boundaries.
+const LIVE_NVMEOF_HISTOGRAM_FIELDS: &[&str] = &[
+    "leased_frame_member_buckets",
+    "leased_frame_batch_buckets",
+    "leased_frame_last_block_buckets",
+];
+
 /// Live NVMe-oF counters whose measurement-window delta is exported: every `sum`
 /// field of `LiveNvmeCounts` plus the two evidence-drop counters of `LiveNvmeStats`.
 /// The observer exporter admits exactly this set; both sides are pinned to
@@ -824,29 +1099,34 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "cq_samples",
     "control_ns",
     "control_samples",
-    "validation_ns",
-    "validation_samples",
-    "publication_ns",
-    "publication_samples",
     "namespace_setup_ns",
     "namespace_setup_samples",
-    "read_io_ns",
-    "read_io_samples",
+    // M2 inline stage: one inline read flight from its submission to its CQE
+    // harvest. It never shares the lane route's `read_io` population.
+    // Leased-write worker progress: a poll that found work instead of waiting,
+    // and a wait whose spin the expected-completion gate turned off.
+    "leased_worker_spin_hits",
+    "leased_worker_spin_skips",
+    "leased_inbox_spin_hits",
+    "leased_inbox_spin_skips",
+    "leased_ack_spin_hits",
+    "leased_ack_spin_skips",
+    "read_controller_resumes",
+    "read_eio_retries",
+    "read_eio_exhausted",
+    "write_eio_retries",
+    "write_eio_exhausted",
     "route_evidence_dropped",
     "fence_evidence_dropped",
-    "lane_inflight_samples",
-    "lane_inflight_request_sum",
-    "lane_inflight_op_sum",
-    "delivery_ns",
-    "delivery_samples",
     "controller_connect_ns",
     "controller_connect_samples",
     "controller_disconnect_ns",
     "controller_disconnect_samples",
-    "grant_hits",
     "grant_misses",
     "grant_evictions",
     "copy_bytes_avoided",
+    // Every io_uring enter on the read path: submit or wait.
+    "read_enters",
     "leased_frame_batches",
     "write_submit_calls",
     "owner_drains",
@@ -866,12 +1146,23 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "leased_eventfd_unavailable",
     "leased_worker_waits",
     "leased_worker_wait_timeouts",
-    "leased_flushes",
-    "leased_flush_ns",
-    "leased_flush_samples",
-    "leased_flush_covered_frames",
-    "read_lane_pin_failures",
+    // Poll slices one parked acknowledgement wait spent (one syscall each).
+    "leased_worker_wait_polls",
+    // Packed layout: bytes submitted in whole-page writes to the owner
+    // namespace and the page count they took (write amplification, distinct
+    // from `leased_bytes`' released file bytes). Neither is the owner
+    // block-device delta. Both are monotonic `fetch_add` counters.
+    "leased_page_bytes",
+    "leased_pages",
+    "leased_packed_overlapped_writes",
+    // Packed-page flush deferral and overlap-wait evidence (W2/W3).
+    "leased_packed_page_deferrals",
+    "leased_packed_page_deferral_ns",
+    "leased_packed_page_overlap_waits",
+    "leased_packed_page_overlap_wait_ns",
     "leased_bytes",
+    "leased_frame_encoded_bytes",
+    "leased_payload_bytes",
     "leased_skip_markers",
     "extents_leased",
     "adoption_async_exchanges",
@@ -881,13 +1172,25 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "adoption_settle_ns",
     "adoption_settle_samples",
     "adoption_history_full_settles",
-    "fua_writes",
     "leased_write_ns",
     "leased_write_samples",
+    // The five stages of one sampled leased put (caller admission, frame
+    // encode, WAL append submit, owner completion, caller acknowledgement).
+    // Sampled (armed with the write profile), so a zero sample count means
+    // unavailable, not zero.
+    "leased_put_admission_ns",
+    "leased_put_admission_samples",
+    "leased_put_encode_ns",
+    "leased_put_encode_samples",
+    "leased_put_submit_ns",
+    "leased_put_submit_samples",
+    "leased_put_completion_ns",
+    "leased_put_completion_samples",
+    "leased_put_ack_ns",
+    "leased_put_ack_samples",
     "extent_switch_ns",
     "extent_switch_samples",
     "lease_reserve_ns",
-    "lease_namespace_sync_ns",
     "lease_publish_ns",
     "lease_profile_samples",
     "adopt_owner_ns",
@@ -903,19 +1206,125 @@ const LIVE_NVMEOF_DELTA_FIELDS: &[&str] = &[
     "failed_write_ops",
     "short_write_ops",
     "short_write_bytes",
-    // W1 write resume: attempts past the decision checks, attempts that rewrote
-    // at least one frame, the frames they rewrote, and refused attempts. All are
-    // monotonic event counts (`fetch_add` in live_metrics.rs), not gauges.
+    // W1 write resume: attempts past the decision checks and refused attempts.
+    // Both are monotonic event counts (`fetch_add` in live_metrics.rs), not
+    // gauges.
     "resume_attempts",
-    "resume_rewrites",
-    "resume_frames",
     "resume_refused",
+    // Failed resume attempts by the step that failed (stall diagnostics).
+    "resume_failed_step_session",
+    "resume_failed_step_probe",
+    "resume_failed_step_declare",
+    "resume_failed_step_reopen",
+    "resume_failed_step_data",
+    "resume_failed_step_bound",
+    // Publication actor: hand-off to watermark lag, its busy time, its passes,
+    // and the leased frame shape (members per frame, window occupancy).
+    // Monotonic `fetch_add` counters in live_metrics.rs.
+    "publication_lag_ns",
+    "publication_lag_samples",
+    "actor_busy_ns",
+    "actor_busy_samples",
+    "actor_passes",
+    // The actor's parks and the inline fast path's installs.
+    "actor_parks",
+    "inline_installs",
+    "leased_seal_members",
+    "leased_seal_samples",
+    "leased_slots_in_flight",
+    "leased_slots_in_flight_samples",
+    "adoption_queue_wait_ns",
+    "adoption_queue_wait_samples",
+    "adoption_queue_deferrals",
+    "adoption_frontier_frames",
+    "adoption_frontier_samples",
+    "control_adoption_waits",
+    "control_adoption_wait_ns",
+    // Lock evidence of the armed profiles (lock_metrics.rs): acquisitions, contended
+    // acquisitions, their blocking wait and the sampled hold of every
+    // instrumented lock class. Monotonic `fetch_add` counters, so they are
+    // measurement deltas like the publisher split above.
+    "lock_index_row_acquisitions",
+    "lock_index_row_contended",
+    "lock_index_row_wait_ns",
+    "lock_index_row_hold_ns",
+    "lock_index_row_hold_samples",
+    "lock_sui_write_gate_acquisitions",
+    "lock_sui_write_gate_contended",
+    "lock_sui_write_gate_wait_ns",
+    "lock_sui_write_gate_hold_ns",
+    "lock_sui_write_gate_hold_samples",
+    "lock_admission_acquisitions",
+    "lock_admission_contended",
+    "lock_admission_wait_ns",
+    "lock_admission_hold_ns",
+    "lock_admission_hold_samples",
+    "lock_sequencer_slot_acquisitions",
+    "lock_sequencer_slot_contended",
+    "lock_sequencer_slot_wait_ns",
+    "lock_sequencer_slot_hold_ns",
+    "lock_sequencer_slot_hold_samples",
+    "lock_owner_queue_acquisitions",
+    "lock_owner_queue_contended",
+    "lock_owner_queue_wait_ns",
+    "lock_owner_queue_hold_ns",
+    "lock_owner_queue_hold_samples",
+    // Parallel publication tracker evidence: the per-publication cost on both
+    // the harvester and the tracker pass (one sample per published sequence),
+    // the tracker pass lag and bounded claim CAS losses.
+    "parallel_claim_contentions",
+    "parallel_publish_one_ns",
+    "parallel_publish_one_samples",
+    "parallel_tracker_lag",
+    "parallel_tracker_lag_samples",
 ];
 /// Lifetime maxima of `LiveNvmeCounts`: gauge peaks recorded at both boundaries, never deltas.
 const LIVE_NVMEOF_PEAK_FIELDS: &[&str] = &[
-    "lane_inflight_request_max",
-    "lane_inflight_op_max",
     "max_leased_in_flight",
+    "max_leased_seal_members",
+    "max_leased_slots_in_flight",
+    // Deepest per-slot dependent mailbox observed at a gate registration
+    // (parallel publication), peak.
+];
+/// Component groups this binary no longer samples. Readers admit a listed group
+/// as explicitly unavailable and still reject an absent group that is not listed,
+/// so an accidental omission stays a failure instead of becoming missing data.
+const RETIRED_MEASUREMENT_GROUPS: &[&str] = &["owner_executor"];
+
+/// Coordinator counters whose measurement-window delta is exported.
+///
+/// Every cumulative `read_profile_*` counter the engine publishes is listed, so
+/// the boundary delta reports them whether or not the finite read sample was
+/// armed. Only `read_profile_enabled`, `read_profile_limit` and the three
+/// `*_available` flags stay out: they are settings or gauges, so a delta would
+/// be zero by construction and would read as missing activity.
+pub(crate) const MEASUREMENT_COORDINATOR_COUNTERS: &[&str] = &[
+    "read_rpc_count",
+    "hits",
+    "misses",
+    "inserts",
+    "evictions",
+    "rejected_oversize",
+    "bypass_disabled",
+    "bypass_admission",
+    "bypass_eviction_limit",
+    "admitted_bytes",
+    "served_bytes",
+    // Direct read bookkeeping: admission, batched pages, owner prefetch and
+    // the counters the engine updates on every read path.
+    "read_profile_admission_parks",
+    "read_profile_admission_wakes",
+    "read_profile_batch_pages",
+    "read_profile_completed",
+    "write_authority_prepare_ns",
+    "write_authority_admit_ns",
+    "write_authority_windows",
+    "write_authority_batches",
+    "read_profile_live_exports_prefetch_failures",
+    "read_profile_live_exports_prefetched",
+    "read_profile_read_retries",
+    "read_profile_read_timeouts",
+    "read_profile_selected",
 ];
 
 pub(crate) fn measurement_read_evidence(
@@ -924,33 +1333,13 @@ pub(crate) fn measurement_read_evidence(
     attempted: bool,
     drained: bool,
 ) -> serde_json::Value {
-    const COORDINATOR: &[&str] = &[
-        "read_rpc_count",
-        "hits",
-        "misses",
-        "inserts",
-        "evictions",
-        "rejected_oversize",
-        "bypass_disabled",
-        "bypass_admission",
-        "bypass_eviction_limit",
-        "admitted_bytes",
-        "served_bytes",
-        "read_profile_live_inline",
-        "write_authority_prepare_ns",
-        "write_authority_admit_ns",
-        "write_authority_windows",
-        "write_authority_batches",
-        "read_profile_live_inline_fallback_drain",
-        "read_profile_live_inline_fallback_busy",
-        "read_profile_live_inline_fallback_grant",
-        "read_profile_live_inline_fallback_credit",
-        "read_profile_live_inline_fallback_paused",
-        "read_profile_live_inline_fallback_coalesced",
-    ];
     let deltas = if attempted && drained && start["available"] == true && end["available"] == true {
         serde_json::json!({
-            "coordinator": counter_delta(&start["coordinator"], &end["coordinator"], COORDINATOR)
+            "coordinator": counter_delta(
+                &start["coordinator"],
+                &end["coordinator"],
+                MEASUREMENT_COORDINATOR_COUNTERS,
+            )
         })
     } else {
         serde_json::json!({"available": false, "error": if !attempted { "measurement not attempted" }
@@ -982,6 +1371,15 @@ pub(crate) fn measurement_read_evidence(
     };
     // Lifetime maxima are not monotonic counters: a delta would be meaningless, so both
     // boundary values are recorded and the maximum is not attributed to the measurement window.
+    let live_histograms = if attempted && drained {
+        nvmeof_histogram_delta(
+            &start["live_nvmeof"],
+            &end["live_nvmeof"],
+            LIVE_NVMEOF_HISTOGRAM_FIELDS,
+        )
+    } else {
+        serde_json::json!({"available": false, "error": "measurement not attempted or not drained"})
+    };
     let live_peaks = LIVE_NVMEOF_PEAK_FIELDS
         .iter()
         .map(|field| {
@@ -997,17 +1395,22 @@ pub(crate) fn measurement_read_evidence(
         .collect::<serde_json::Map<_, _>>();
     serde_json::json!({
         "schema_version": 1, "scope": "measurement_boundary",
+        // Additive to schema 1: older readers ignore it and stay strict, while
+        // readers that know it admit the listed groups as unavailable.
+        "retired_groups": RETIRED_MEASUREMENT_GROUPS,
         "start_boundary": "after warmup, aging and measurement gate; before measurement run_phase",
         "end_boundary": "after measurement run_phase and worker drain; before completion gate, profile finalization and postqualification",
         "measurement_attempted": attempted, "measurement_drained": drained,
         "snapshot_semantics": "sequential component and owner samples, not a globally atomic cut; raw snapshots include gauges and lifetime peaks",
         "limitations": "logical WAL reads, NOWAIT successes and async submissions are not physical IOPS or per-operation NAND evidence",
         "start": start, "end": end, "deltas": deltas, "live_nvmeof":live_nvmeof,
+        "live_nvmeof_histograms": live_histograms,
         "live_nvmeof_peaks": live_peaks,
         "client_pool": client_pool
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn preload<B: KvBackend>(
     backend: &Arc<B>,
     config: &RunConfig,
@@ -1016,6 +1419,7 @@ async fn preload<B: KvBackend>(
     deadline: Instant,
     oracle: &Arc<KeyOracle>,
     reporter: &mut Reporter,
+    thread_cpu: &Arc<crate::thread_cpu::ThreadCpuRecorder>,
 ) -> BackendResult<()> {
     let verify_existing = config.phases.verify_existing_dataset;
     let phase = if verify_existing {
@@ -1024,7 +1428,7 @@ async fn preload<B: KvBackend>(
         "preload"
     };
     let mut preparation_failed = false;
-    let mut pool = WorkerPool::new(backend, config, namespace, origin, oracle)?;
+    let mut pool = WorkerPool::new(backend, config, namespace, origin, oracle, thread_cpu)?;
     let drain_deadline = deadline + Duration::from_secs(config.limits.shutdown_grace_seconds);
     let mut next_snapshot = Instant::now() + Duration::from_secs(1);
     let mut expired = false;
@@ -1101,8 +1505,8 @@ async fn preload<B: KvBackend>(
     Ok(())
 }
 
-async fn receive_with_snapshots(
-    pool: &mut WorkerPool,
+async fn receive_with_snapshots<B: KvBackend>(
+    pool: &mut WorkerPool<B>,
     reporter: &mut Reporter,
     deadline: Instant,
     next_snapshot: &mut Instant,
@@ -1448,6 +1852,7 @@ pub(crate) fn request_deadline(global: Instant, timeout_ms: u64) -> Instant {
 
 struct WorkerRequest {
     id: u64,
+    slot: usize,
     work: WorkItem,
     phase: &'static str,
     profiled_write: bool,
@@ -1459,29 +1864,137 @@ struct WorkerRequest {
 }
 
 struct WorkerCompletion {
+    /// Names the completed request for the operator tests; the slot is the
+    /// production key.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "read by tests to name the completed request")
+    )]
     id: u64,
+    slot: usize,
     worker_index: usize,
     sample: Sample,
 }
-
 struct PendingOperation {
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "read by tests to name the pending request")
+    )]
+    id: u64,
     operation: OperationKind,
     logical_keys: u64,
     bytes: u64,
     phase: &'static str,
+    profiled_write: bool,
     scheduled_ns: u64,
     caller_sample_id: Option<u64>,
+    global_deadline: Instant,
     dispatch_timestamp: Arc<AtomicU64>,
+    /// Present only for a direct pool: the work executes on the dispatch thread.
+    work: Option<WorkItem>,
 }
 
-struct WorkerPool {
+/// Pending operations indexed by slot, not by id.
+///
+/// One slot per admitted operation and one `Vec` index per access: the id-keyed
+/// `HashMap` allocated a bucket chain and hashed on every call, on both the
+/// dispatch and the completion path. A released slot returns to the free list;
+/// `ready` orders the slots a direct pool still has to execute.
+#[derive(Default)]
+struct PendingSlots {
+    slots: Vec<Option<PendingOperation>>,
+    free: Vec<usize>,
+    ready: std::collections::VecDeque<usize>,
+    len: usize,
+}
+
+impl PendingSlots {
+    /// Take a free slot without claiming it; `commit` or `cancel` must follow.
+    fn reserve(&mut self) -> usize {
+        match self.free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.slots.push(None);
+                self.slots.len() - 1
+            }
+        }
+    }
+
+    fn cancel(&mut self, slot: usize) {
+        self.free.push(slot);
+    }
+
+    fn commit(&mut self, slot: usize, pending: PendingOperation, ready: bool) {
+        self.slots[slot] = Some(pending);
+        self.len += 1;
+        if ready {
+            self.ready.push_back(slot);
+        }
+    }
+
+    fn release(&mut self, slot: usize) {
+        let Some(entry) = self.slots.get_mut(slot) else {
+            return;
+        };
+        *entry = None;
+        self.free.push(slot);
+        self.len = self.len.saturating_sub(1);
+    }
+
+    /// Remove the oldest directly dispatched operation and free its slot.
+    fn take_ready(&mut self) -> Option<(usize, PendingOperation)> {
+        let slot = self.ready.pop_front()?;
+        let pending = self.slots.get_mut(slot)?.take()?;
+        self.free.push(slot);
+        self.len = self.len.saturating_sub(1);
+        Some((slot, pending))
+    }
+
+    #[cfg(test)]
+    fn contains_id(&self, id: u64) -> bool {
+        self.slots.iter().flatten().any(|pending| pending.id == id)
+    }
+
+    fn drain(&mut self) -> Vec<PendingOperation> {
+        let mut drained = Vec::with_capacity(self.len);
+        for entry in &mut self.slots {
+            if let Some(pending) = entry.take() {
+                drained.push(pending);
+            }
+        }
+        self.free = (0..self.slots.len()).collect();
+        self.ready.clear();
+        self.len = 0;
+        drained
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// The bindings a direct pool needs to run one store call on its dispatch
+/// thread: the work item, the engine handles, and the oracle.
+struct DirectDispatch<B: KvBackend> {
+    backend: Arc<B>,
+    config: Arc<RunConfig>,
+    namespace: [u8; 16],
+    oracle: Arc<KeyOracle>,
+}
+
+struct WorkerPool<B: KvBackend> {
+    direct: Option<DirectDispatch<B>>,
     senders: Vec<std_mpsc::SyncSender<WorkerRequest>>,
     next_worker: usize,
     idle_workers: Vec<usize>,
     closed_loop: bool,
     completions: mpsc::Receiver<WorkerCompletion>,
     workers: Vec<JoinHandle<()>>,
-    pending: std::collections::HashMap<u64, PendingOperation>,
+    pending: PendingSlots,
     next_id: u64,
     id_stride: u64,
     origin: Instant,
@@ -1489,16 +2002,51 @@ struct WorkerPool {
     stream: Option<Stream>,
 }
 
-impl WorkerPool {
-    fn new<B: KvBackend>(
+impl<B: KvBackend> WorkerPool<B> {
+    fn new(
         backend: &Arc<B>,
         config: &RunConfig,
         namespace: &[u8; 16],
         origin: Instant,
         oracle: &Arc<KeyOracle>,
+        thread_cpu: &Arc<crate::thread_cpu::ThreadCpuRecorder>,
     ) -> BackendResult<Self> {
-        let (completion_tx, completions) = mpsc::channel(config.execution.queue_capacity.max(1));
         let closed_loop = config.execution.mode == ExecutionMode::ClosedLoop;
+        // The worker replaces exactly one in-flight call, so issuing the call on
+        // the dispatch thread keeps the cell's admission, arrivals and outcome
+        // accounting identical. It is opt-in: older cells keep the worker hop so
+        // their results stay comparable with every store. A shard that admits
+        // more than one call keeps its workers: one thread cannot hold two
+        // blocking engine calls at once.
+        let direct = config.execution.caller_dispatch
+            && backend.dispatches_on_caller()
+            && closed_loop
+            && config.execution.concurrency == 1;
+        thread_cpu.note_pool(direct);
+        let (completion_tx, completions) = mpsc::channel(config.execution.queue_capacity.max(1));
+        if direct {
+            drop(completion_tx);
+            return Ok(Self {
+                direct: Some(DirectDispatch {
+                    backend: Arc::clone(backend),
+                    config: Arc::new(config.clone()),
+                    namespace: *namespace,
+                    oracle: Arc::clone(oracle),
+                }),
+                senders: Vec::new(),
+                next_worker: 0,
+                idle_workers: Vec::new(),
+                closed_loop,
+                completions,
+                workers: Vec::new(),
+                pending: PendingSlots::default(),
+                next_id: 0,
+                id_stride: 1,
+                origin,
+                value_size: config.dataset.value_size,
+                stream: None,
+            });
+        }
         let mut idle_workers = Vec::new();
         if closed_loop {
             idle_workers.reserve(config.execution.concurrency);
@@ -1514,7 +2062,9 @@ impl WorkerPool {
         let config = Arc::new(config.clone());
         let namespace = *namespace;
         let handle = tokio::runtime::Handle::current();
+        let recorder = Arc::clone(thread_cpu);
         for worker_index in 0..config.execution.concurrency {
+            let recorder = Arc::clone(&recorder);
             let (sender, receiver) = std_mpsc::sync_channel::<WorkerRequest>(per_worker_capacity);
             let backend = Arc::clone(backend);
             let oracle = Arc::clone(oracle);
@@ -1528,6 +2078,7 @@ impl WorkerPool {
                         while let Ok(request) = receiver.recv() {
                             let WorkerRequest {
                                 id,
+                                slot,
                                 work,
                                 phase,
                                 profiled_write,
@@ -1555,6 +2106,7 @@ impl WorkerPool {
                             if tx
                                 .blocking_send(WorkerCompletion {
                                     id,
+                                    slot,
                                     worker_index,
                                     sample,
                                 })
@@ -1563,19 +2115,23 @@ impl WorkerPool {
                                 break;
                             }
                         }
+                        // The measurement sweep would otherwise lose this
+                        // thread: it exits inside the measured phase.
+                        recorder.record_current_thread_exit();
                     })?,
             );
             senders.push(sender);
         }
         drop(completion_tx);
         Ok(Self {
+            direct: None,
             senders,
             next_worker: 0,
             idle_workers,
             closed_loop,
             completions,
             workers,
-            pending: std::collections::HashMap::default(),
+            pending: PendingSlots::default(),
             next_id: 0,
             id_stride: 1,
             origin,
@@ -1603,8 +2159,30 @@ impl WorkerPool {
         } else {
             0
         };
+        let slot = self.pending.reserve();
+        if self.direct.is_some() {
+            self.pending.commit(
+                slot,
+                PendingOperation {
+                    id,
+                    operation,
+                    logical_keys,
+                    bytes,
+                    phase,
+                    profiled_write,
+                    scheduled_ns,
+                    caller_sample_id,
+                    global_deadline: deadline,
+                    dispatch_timestamp,
+                    work: Some(work),
+                },
+                true,
+            );
+            return Ok(());
+        }
         let mut request = WorkerRequest {
             id,
+            slot,
             work,
             phase,
             profiled_write,
@@ -1617,15 +2195,18 @@ impl WorkerPool {
         'dispatch: {
             if self.closed_loop {
                 let Some(index) = self.idle_workers.pop() else {
+                    self.pending.cancel(slot);
                     return Err(request.work);
                 };
                 match self.senders[index].try_send(request) {
                     Ok(()) => break 'dispatch,
                     Err(std_mpsc::TrySendError::Full(returned)) => {
                         self.idle_workers.push(index);
+                        self.pending.cancel(slot);
                         return Err(returned.work);
                     }
                     Err(std_mpsc::TrySendError::Disconnected(returned)) => {
+                        self.pending.cancel(slot);
                         return Err(returned.work);
                     }
                 }
@@ -1639,23 +2220,30 @@ impl WorkerPool {
                     }
                     Err(std_mpsc::TrySendError::Full(returned)) => request = returned,
                     Err(std_mpsc::TrySendError::Disconnected(returned)) => {
+                        self.pending.cancel(slot);
                         return Err(returned.work);
                     }
                 }
             }
+            self.pending.cancel(slot);
             return Err(request.work);
         }
-        self.pending.insert(
-            id,
+        self.pending.commit(
+            slot,
             PendingOperation {
+                id,
                 operation,
                 logical_keys,
                 bytes,
                 phase,
+                profiled_write,
                 scheduled_ns,
                 caller_sample_id,
+                global_deadline: deadline,
                 dispatch_timestamp,
+                work: None,
             },
+            false,
         );
         Ok(())
     }
@@ -1665,26 +2253,69 @@ impl WorkerPool {
         mut completion: WorkerCompletion,
         reporter: &mut Reporter,
     ) -> BackendResult<()> {
-        self.pending.remove(&completion.id);
+        // A direct pool frees the slot when the call returns; only a worker
+        // completion still owns a committed slot here.
+        if self.direct.is_none() {
+            self.pending.release(completion.slot);
+        }
         completion.sample.stream = self.stream;
         if let Err(error) = reporter.record(completion.sample).await {
             if self.stream.is_none() {
                 let _ = self.record_unknown_pending(reporter).await;
                 self.shutdown(false);
-            } else if self.closed_loop {
+            } else if self.closed_loop && self.direct.is_none() {
                 // Telemetry failure must not detach interference workers. The caller
                 // stops admission, drains every accepted call, then joins both pools.
                 self.idle_workers.push(completion.worker_index);
             }
             return Err(error);
         }
-        if self.closed_loop {
+        if self.closed_loop && self.direct.is_none() {
             self.idle_workers.push(completion.worker_index);
         }
         Ok(())
     }
 
+    fn is_direct(&self) -> bool {
+        self.direct.is_some()
+    }
+
     async fn receive(&mut self) -> BackendResult<WorkerCompletion> {
+        if let Some(direct) = &self.direct {
+            // The call runs here, on the thread that admitted it, with the same
+            // API boundary `execute_item` uses on a worker thread.
+            let (slot, pending) = self
+                .pending
+                .take_ready()
+                .ok_or_else(|| invalid("direct dispatch has no prepared operation"))?;
+            let work = pending
+                .work
+                .ok_or_else(|| invalid("direct dispatch lost its work item"))?;
+            let mut sample = execute_item(
+                direct.backend.as_ref(),
+                &direct.config,
+                &direct.namespace,
+                work,
+                pending.profiled_write,
+                pending.caller_sample_id,
+                pending.phase,
+                pending.scheduled_ns,
+                self.origin,
+                pending.global_deadline,
+                &direct.oracle,
+                pending.dispatch_timestamp,
+            )
+            .await;
+            // As on a worker thread: the sample row carries the caller id the
+            // read trace and write timeline join on.
+            sample.caller_sample_id = pending.caller_sample_id;
+            return Ok(WorkerCompletion {
+                id: pending.id,
+                slot,
+                worker_index: 0,
+                sample,
+            });
+        }
         self.completions
             .recv()
             .await
@@ -1694,7 +2325,7 @@ impl WorkerPool {
     async fn record_unknown_pending(&mut self, reporter: &mut Reporter) -> BackendResult<()> {
         let now = duration_ns(self.origin.elapsed());
         let mut first_error = None;
-        for (_, pending) in self.pending.drain() {
+        for pending in self.pending.drain() {
             let operation = pending.operation;
             let dispatch_marker = pending.dispatch_timestamp.load(Ordering::Acquire);
             let dispatch_observed = dispatch_marker > 0;
@@ -1754,7 +2385,7 @@ impl WorkerPool {
     }
 }
 
-impl Drop for WorkerPool {
+impl<B: KvBackend> Drop for WorkerPool<B> {
     fn drop(&mut self) {
         // Startup can fail after worker creation but before any request is sent.
         // Those idle threads must be joined, including a failed client-thread spawn.
@@ -1821,6 +2452,26 @@ pub(crate) async fn wait_for_measurement_gate(
     }
 }
 
+// The raw boundary snapshots carry route and fence lists that grow with live-read
+// geometry. The read-diagnostic artifact is bounded at 256KiB with lists of at most
+// 32, and its consumers read only the deltas. The complete snapshots stay in
+// measurement-read-evidence.json.
+fn compact_read_evidence(read_evidence: &serde_json::Value) -> serde_json::Value {
+    let mut compact = read_evidence.clone();
+    if let Some(object) = compact.as_object_mut() {
+        object.remove("start");
+        object.remove("end");
+        if let Some(counters) = object
+            .get_mut("live_nvmeof")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            counters.remove("routes");
+            counters.remove("fences");
+        }
+    }
+    compact
+}
+
 // Keep the measurement boundaries and selected diagnostic state explicit at export.
 #[allow(clippy::too_many_arguments)]
 async fn export_read_diagnostics<B: KvBackend>(
@@ -1834,8 +2485,13 @@ async fn export_read_diagnostics<B: KvBackend>(
     finish_deadline: Instant,
     read_evidence: &serde_json::Value,
 ) -> BackendResult<Option<String>> {
+    let supported = backend.supports_read_profile();
     let mut finish_error = arm_error.map(str::to_owned);
-    let mut profile = if armed {
+    let mut harvest_error = None;
+    // The cumulative counters stay valid without the finite sample, so harvest
+    // them in both cases; `armed` gates only the sample validation below. An
+    // unarmed harvest is diagnostic, so its failure cannot fail the case.
+    let mut profile = if supported {
         match timeout_at(
             TokioInstant::from_std(finish_deadline),
             backend.finish_read_profile(),
@@ -1844,11 +2500,20 @@ async fn export_read_diagnostics<B: KvBackend>(
         {
             Ok(Ok(profile)) => Some(profile),
             Ok(Err(error)) => {
-                finish_error = Some(error.to_string());
+                if armed {
+                    finish_error = Some(error.to_string());
+                } else {
+                    harvest_error = Some(format!("unarmed read counter harvest failed: {error}"));
+                }
                 None
             }
             Err(_) => {
-                finish_error = Some("read profile finalization exceeded shutdown grace".to_owned());
+                let error = "read profile finalization exceeded shutdown grace";
+                if armed {
+                    finish_error = Some(error.to_owned());
+                } else {
+                    harvest_error = Some(format!("unarmed read counter harvest failed: {error}"));
+                }
                 None
             }
         }
@@ -1926,9 +2591,14 @@ async fn export_read_diagnostics<B: KvBackend>(
                 "no remote read requests selected; measurement observed {hits} coordinator cache hits and {rpcs} remote read RPCs"
             )));
         }
-        object.insert("read_evidence".to_owned(), read_evidence.clone());
+        object.insert(
+            "read_evidence".to_owned(),
+            compact_read_evidence(read_evidence),
+        );
     }
     let field = |name: &str| profile.as_ref().and_then(|value| value.get(name));
+    // An unarmed harvest failure is diagnostic; only an armed one fails the case.
+    let artifact_error = finish_error.as_deref().or(harvest_error.as_deref());
     let evidence = serde_json::json!({
         "schema_version": 1,
         "backend": backend.info().name,
@@ -1947,7 +2617,7 @@ async fn export_read_diagnostics<B: KvBackend>(
         "overlap_semantics": field("overlap_semantics").cloned().unwrap_or_else(|| serde_json::json!("stage clocks overlap and are not additive")),
         "unsupported_stages": field("unsupported_stages").cloned().unwrap_or_else(|| serde_json::json!(["measurement_read_stage_profile"])),
         "profile": profile,
-        "error": finish_error
+        "error": artifact_error
     });
     std::fs::write(
         output.join("read-diagnostics.json"),
@@ -2144,6 +2814,7 @@ async fn run_interference_phase<B: KvBackend>(
     deadline: Instant,
     oracle: &Arc<KeyOracle>,
     reporter: &mut Reporter,
+    thread_cpu: &Arc<crate::thread_cpu::ThreadCpuRecorder>,
 ) -> (InterferenceResult, BackendResult<()>) {
     let mut result = InterferenceResult {
         schema_version: 1,
@@ -2163,22 +2834,24 @@ async fn run_interference_phase<B: KvBackend>(
     let mut read_config = config.clone();
     read_config.execution.mode = ExecutionMode::OpenLoop;
     read_config.execution.queue_capacity = settings.read_queue_capacity;
-    let mut reads = match WorkerPool::new(backend, &read_config, namespace, origin, oracle) {
-        Ok(pool) => pool,
-        Err(error) => return (result, Err(error)),
-    };
+    let mut reads =
+        match WorkerPool::new(backend, &read_config, namespace, origin, oracle, thread_cpu) {
+            Ok(pool) => pool,
+            Err(error) => return (result, Err(error)),
+        };
     reads.stream = Some(Stream::Read);
     let mut put_config = config.clone();
     put_config.execution.mode = ExecutionMode::ClosedLoop;
     put_config.execution.concurrency = settings.put_concurrency;
     put_config.execution.queue_capacity = settings.put_concurrency;
-    let mut puts = match WorkerPool::new(backend, &put_config, namespace, origin, oracle) {
-        Ok(pool) => pool,
-        Err(error) => {
-            reads.shutdown(true);
-            return (result, Err(error));
-        }
-    };
+    let mut puts =
+        match WorkerPool::new(backend, &put_config, namespace, origin, oracle, thread_cpu) {
+            Ok(pool) => pool,
+            Err(error) => {
+                reads.shutdown(true);
+                return (result, Err(error));
+            }
+        };
     puts.stream = Some(Stream::Put);
     let start = Instant::now();
     let admission_end = start + Duration::from_secs(settings.duration_seconds);
@@ -2398,6 +3071,35 @@ fn client_budget(total: usize, clients: usize, shard: usize) -> usize {
     total / clients + usize::from(shard < total % clients)
 }
 
+/// Why a phase stopped offering new calls. The count-bound phases report `Count`
+/// for every successful end; a duration-bound phase reports `Count` only when its
+/// operation ceiling was reached before its wall-clock bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhaseEnd {
+    Count,
+    Duration,
+}
+
+impl PhaseEnd {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Count => "count",
+            Self::Duration => "duration",
+        }
+    }
+}
+
+/// How one phase ended and how long it waited for outstanding calls afterwards.
+struct PhaseOutcome {
+    end: PhaseEnd,
+    drain_seconds: f64,
+    /// Wall time the phase kept offering new calls, from its common start epoch
+    /// to the moment the duration bound stopped it. Raw row latency cannot show
+    /// this: the first call starts after the epoch and the last completes after
+    /// the bound, so a slow cell's rows span less than the offered window.
+    exposure_ns: u64,
+}
+
 struct ClientSchedule {
     epoch: Instant,
     shard: u64,
@@ -2416,14 +3118,16 @@ async fn run_phase<B: KvBackend>(
     generators: &mut Vec<WorkloadGenerator>,
     phase: &'static str,
     count: u64,
+    seconds: u64,
     origin: Instant,
     deadline: Instant,
     oracle: &Arc<KeyOracle>,
     reporter: &mut Reporter,
-) -> BackendResult<()> {
+    thread_cpu: &Arc<crate::thread_cpu::ThreadCpuRecorder>,
+) -> BackendResult<PhaseOutcome> {
     let clients = config.execution.effective_client_shards();
     if clients == 1 {
-        let mut pool = WorkerPool::new(backend, config, namespace, origin, oracle)?;
+        let mut pool = WorkerPool::new(backend, config, namespace, origin, oracle, thread_cpu)?;
         let schedule = ClientSchedule {
             epoch: Instant::now(),
             shard: 0,
@@ -2435,6 +3139,7 @@ async fn run_phase<B: KvBackend>(
             &mut generators[0],
             phase,
             count,
+            seconds,
             origin,
             deadline,
             reporter,
@@ -2444,12 +3149,18 @@ async fn run_phase<B: KvBackend>(
         .await;
     }
     let handle = tokio::runtime::Handle::current();
+    let client_thread_cpu = Arc::clone(thread_cpu);
     // Owner: parent phase task. Capacity K: one readiness message per client, no
     // per-operation messages. Senders wait; all are dropped after phase startup.
     let (ready_tx, mut ready_rx) = mpsc::channel(clients);
     let sweep_cursor = Arc::new(AtomicU64::new(0));
     let mut threads = Vec::with_capacity(clients);
     let mut first_error = None;
+    // A client that reaches its ceiling instead of the wall-clock bound shortens
+    // the common window, so one such end reports the phase as count-bound.
+    let mut ends = PhaseEnd::Duration;
+    let mut drain_seconds = 0.0_f64;
+    let mut exposure_ns = 0_u64;
     for (shard, mut generator) in std::mem::take(generators).into_iter().enumerate() {
         let mut client_config = config.clone();
         client_config.execution.concurrency =
@@ -2461,7 +3172,14 @@ async fn run_phase<B: KvBackend>(
         client_config.diagnostics.write_timeline_limit =
             client_budget(config.diagnostics.write_timeline_limit, clients, shard);
         let mut client_reporter = reporter.fork_client();
-        let mut pool = match WorkerPool::new(backend, &client_config, namespace, origin, oracle) {
+        let mut pool = match WorkerPool::new(
+            backend,
+            &client_config,
+            namespace,
+            origin,
+            oracle,
+            thread_cpu,
+        ) {
             Ok(pool) => pool,
             Err(error) => {
                 first_error = Some(error);
@@ -2477,6 +3195,7 @@ async fn run_phase<B: KvBackend>(
         let ready = ready_tx.clone();
         let handle = handle.clone();
         let sweep_cursor = Arc::clone(&sweep_cursor);
+        let client_thread_cpu = Arc::clone(&client_thread_cpu);
         let spawned = thread::Builder::new()
             .name(format!("kv-research-client-{shard}"))
             .spawn(move || {
@@ -2495,6 +3214,7 @@ async fn run_phase<B: KvBackend>(
                         &mut generator,
                         phase,
                         count,
+                        seconds,
                         origin,
                         deadline,
                         &mut client_reporter,
@@ -2506,6 +3226,9 @@ async fn run_phase<B: KvBackend>(
                     Err(invalid("client phase startup cancelled"))
                 };
                 let _ = done_tx.send((generator, client_reporter, result));
+                // The phase joins this thread before the measurement closes, so
+                // the boundary sweep cannot see it: record it now.
+                client_thread_cpu.record_current_thread_exit();
             });
         match spawned {
             Ok(thread) => threads.push((thread, start_tx, done_rx)),
@@ -2550,8 +3273,17 @@ async fn run_phase<B: KvBackend>(
             Ok((generator, client_reporter, result)) => {
                 generators.push(generator);
                 reporter.merge_client(client_reporter);
-                if let Err(error) = result {
-                    first_error.get_or_insert(error);
+                match result {
+                    Ok(outcome) => {
+                        if outcome.end == PhaseEnd::Count {
+                            ends = PhaseEnd::Count;
+                        }
+                        drain_seconds = drain_seconds.max(outcome.drain_seconds);
+                        exposure_ns = exposure_ns.max(outcome.exposure_ns);
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
                 }
             }
             Err(_) => {
@@ -2559,7 +3291,14 @@ async fn run_phase<B: KvBackend>(
             }
         }
     }
-    first_error.map_or(Ok(()), Err)
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(PhaseOutcome {
+            end: ends,
+            drain_seconds,
+            exposure_ns,
+        }),
+    }
 }
 
 // Keep phase state and reporter borrowing explicit at this private boundary.
@@ -2570,19 +3309,35 @@ async fn run_phase<B: KvBackend>(
 #[allow(clippy::cast_precision_loss)]
 // Match makes the received-event and disconnected-channel paths explicit in select branches.
 #[allow(clippy::single_match_else)]
-async fn run_client_phase(
+async fn run_client_phase<B: KvBackend>(
     config: &RunConfig,
     generator: &mut WorkloadGenerator,
     phase: &'static str,
     count: u64,
+    seconds: u64,
     origin: Instant,
     deadline: Instant,
     reporter: &mut Reporter,
-    pool: &mut WorkerPool,
+    pool: &mut WorkerPool<B>,
     schedule: &ClientSchedule,
-) -> BackendResult<()> {
+) -> BackendResult<PhaseOutcome> {
     let mut scheduled_index = schedule.shard;
+    // A duration-bound cell stops offering new calls at its wall-clock bound and
+    // then drains; the count stays a hard ceiling in the count-bound cells.
+    let phase_end = (seconds > 0).then(|| schedule.epoch + Duration::from_secs(seconds));
+    if phase == "measurement" {
+        // Every sample carries the run-origin clock, so the trace needs the
+        // window's own offset; a client shard opens the same epoch.
+        reporter.begin_rate_trace(
+            duration_ns(schedule.epoch.saturating_duration_since(origin)),
+            seconds,
+        );
+    }
     let mut phase_expired = false;
+    // A window that stopped admission is reported as duration-bound even when
+    // the loop exits before `Instant::now()` reaches the bound: an open-loop
+    // arrival whose due time is past the window is not scheduled.
+    let mut window_ended = false;
     let mut next_snapshot = Instant::now() + Duration::from_secs(1);
     let mut profiled_selected = 0usize;
     let mut timeline_selected = 0usize;
@@ -2592,11 +3347,36 @@ async fn run_client_phase(
     match config.execution.mode {
         ExecutionMode::ClosedLoop | ExecutionMode::Interference => {
             while scheduled_index < count {
+                if phase_end.is_some_and(|end| Instant::now() >= end) {
+                    window_ended = true;
+                    break;
+                }
                 if Instant::now() >= deadline {
                     phase_expired = true;
                     break;
                 }
                 if pool.pending.len() >= config.execution.concurrency {
+                    if pool.is_direct() {
+                        // One admitted call is ready. A direct pool runs it on
+                        // this thread, so there is no worker signal to wait for.
+                        match pool.receive().await {
+                            Ok(completion) => {
+                                if let Err(error) =
+                                    pool.record_completion(completion, reporter).await
+                                {
+                                    let _ = pool.record_unknown_pending(reporter).await;
+                                    pool.shutdown(false);
+                                    return Err(error);
+                                }
+                            }
+                            Err(error) => {
+                                let _ = pool.record_unknown_pending(reporter).await;
+                                pool.shutdown(false);
+                                return Err(error);
+                            }
+                        }
+                        continue;
+                    }
                     tokio::select! {
                         () = sleep_until(TokioInstant::from_std(next_snapshot)) => {
                             reporter.snapshot()?;
@@ -2685,6 +3465,12 @@ async fn run_client_phase(
                     break;
                 }
                 let due = schedule.epoch + Duration::from_secs_f64(scheduled_index as f64 / rate);
+                if phase_end.is_some_and(|end| due >= end) {
+                    // The arrival belongs after the offered window; the
+                    // operation ceiling stays a hard upper bound, not a clock.
+                    window_ended = true;
+                    break;
+                }
                 if due >= deadline {
                     phase_expired = true;
                     break;
@@ -2773,7 +3559,25 @@ async fn run_client_phase(
             }
         }
     }
-    let drain_deadline = deadline + Duration::from_secs(config.limits.shutdown_grace_seconds);
+    // The window stays open until its bound even when the last permitted
+    // arrival was offered one inter-arrival period earlier; drain starts when
+    // the window closes, so the recorded exposure is the offered window.
+    if window_ended && let Some(end) = phase_end {
+        sleep_until(TokioInstant::from_std(end.min(deadline))).await;
+    }
+    let drain_started = Instant::now();
+    // A capacity step must not run unbounded past its window: every dispatched
+    // call is already bounded by the request timeout, so its drain waits at most
+    // that timeout plus the shutdown grace instead of the case deadline.
+    let drain_deadline = if config.workload.capacity_step.is_some() {
+        (deadline + Duration::from_secs(config.limits.shutdown_grace_seconds)).min(
+            drain_started
+                + Duration::from_millis(config.execution.request_timeout_ms)
+                + Duration::from_secs(config.limits.shutdown_grace_seconds),
+        )
+    } else {
+        deadline + Duration::from_secs(config.limits.shutdown_grace_seconds)
+    };
     reporter.set_phase("drain");
     while !pool.pending.is_empty() {
         tokio::select! {
@@ -2799,12 +3603,77 @@ async fn run_client_phase(
         }
     }
     pool.shutdown(true);
+    let drain_seconds = drain_started.elapsed().as_secs_f64();
     if phase_expired {
         return Err(invalid(
             "global deadline expired before all phase arrivals were scheduled",
         ));
     }
-    Ok(())
+    let end = if window_ended || phase_end.is_some_and(|end| Instant::now() >= end) {
+        PhaseEnd::Duration
+    } else {
+        PhaseEnd::Count
+    };
+    // The offered window stops when the scheduling loop exits, before any drain.
+    let exposure_ns = if seconds > 0 {
+        u64::try_from(drain_started.duration_since(schedule.epoch).as_nanos())
+            .map_err(|_| invalid("phase exposure exceeds the representable bound"))?
+    } else {
+        0
+    };
+    Ok(PhaseOutcome {
+        end,
+        drain_seconds,
+        exposure_ns,
+    })
+}
+
+/// Sustained fraction below which a capacity step is not sustained.
+const CAPACITY_SUSTAINED_FRACTION: f64 = 0.99;
+
+/// The recorded verdict of one capacity-ladder step.
+///
+/// The step's own outcome accounting decides the completed fraction, the
+/// rejection and the timeout reasons; the p99-at-most-four-times-c1 criterion
+/// needs the series reference cell, so it is applied when the series is analysed.
+// A count of at most 100 million rows is exactly representable in f64.
+#[allow(clippy::cast_precision_loss)]
+fn capacity_step_verdict(
+    step: crate::config::CapacityStep,
+    measured: crate::report::PhaseTotals,
+) -> serde_json::Value {
+    let fraction = if measured.offered == 0 {
+        0.0
+    } else {
+        measured.completed as f64 / measured.offered as f64
+    };
+    let mut reasons = Vec::new();
+    if measured.offered == 0 || fraction < CAPACITY_SUSTAINED_FRACTION {
+        reasons.push("completed_fraction_below_99_percent");
+    }
+    if measured.rejected > 0 {
+        reasons.push("rejected_arrivals");
+    }
+    if measured.timeout > 0 {
+        reasons.push("timeouts_or_unknown_outcomes");
+    }
+    if measured.error > 0 {
+        reasons.push("error_or_wrong_value_outcomes");
+    }
+    serde_json::json!({
+        "operation": step.operation.as_str(),
+        "offered_operations": measured.offered,
+        "completed_terminal_operations": measured.completed,
+        "succeeded_operations": measured.succeeded,
+        "rejected_arrivals": measured.rejected,
+        "timeouts_or_unknown_mutations": measured.timeout,
+        "errors_or_wrong_values": measured.error,
+        "completed_fraction": fraction,
+        "sustained": reasons.is_empty(),
+        "reasons": reasons,
+        "rule": "a step is sustained when its measured completed calls are at least 99 percent of its offered calls and it records no rejected arrival and no timeout or unknown outcome; the p99-at-most-4x-c1 criterion is applied when the series is analysed",
+        "series_criterion": "api_p99_at_most_4x_c1",
+    })
 }
 
 fn client_sweep_item(
@@ -2883,10 +3752,9 @@ async fn execute_item<B: KvBackend>(
             config.dataset.entropy,
         )
     };
-    let entries = if matches!(
-        operation,
-        OperationKind::Read | OperationKind::Put | OperationKind::GetMany | OperationKind::PutBatch
-    ) {
+    // Only a write needs the payload bytes. A read checks one recorded fingerprint
+    // per key, so it never regenerates an 8 KiB value.
+    let entries = if matches!(operation, OperationKind::Put | OperationKind::PutBatch) {
         work.keys
             .iter()
             .zip(&key_bytes_vec)
@@ -2895,6 +3763,9 @@ async fn execute_item<B: KvBackend>(
     } else {
         Vec::new()
     };
+    for (id, (_, value)) in work.keys.iter().zip(&entries) {
+        oracle.record_value(*id, value.as_ref());
+    }
     let key_count = work.keys.len() as u64;
     let bytes = match operation {
         OperationKind::Put | OperationKind::PutBatch => {
@@ -3030,9 +3901,13 @@ async fn execute_item<B: KvBackend>(
             let (returned_bytes, outcome, error_kind) = match response {
                 BackendResponse::Read(value) => {
                     let absent = value.is_none();
+                    let fingerprint = value
+                        .as_ref()
+                        .map(|actual| oracle.value_matches(work.keys[0], actual.as_ref()));
                     let valid = operation == OperationKind::MissingRead
-                        || match value.as_ref() {
-                            Some(actual) => actual.as_ref() == entries[0].1.as_ref(),
+                        || match fingerprint {
+                            Some(Some(true)) => true,
+                            Some(Some(false)) | Some(None) => false,
                             None => oracle.absence_allowed(
                                 work.keys[0],
                                 read_marks.first().copied().unwrap_or_default(),
@@ -3057,22 +3932,30 @@ async fn execute_item<B: KvBackend>(
                     } else if value.is_none() {
                         "read returned no value and no completed or overlapping delete explains it"
                             .to_owned()
+                    } else if fingerprint == Some(None) {
+                        "read returned a value for a key with no recorded value fingerprint"
+                            .to_owned()
                     } else {
-                        "read bytes differ from deterministic payload".to_owned()
+                        "read value differs from the recorded value fingerprint".to_owned()
                     };
                     (returned_bytes, outcome, error)
                 }
                 BackendResponse::Many(values) => {
                     let valid_count = values.len() == work.keys.len();
-                    let valid_values = values.iter().zip(&entries).enumerate().all(
-                        |(index, (actual, expected))| match actual.as_ref() {
-                            Some(value) => value.as_ref() == expected.1.as_ref(),
-                            None => oracle.absence_allowed(
-                                work.keys[index],
-                                read_marks.get(index).copied().unwrap_or_default(),
-                            ),
-                        },
-                    );
+                    let valid_values =
+                        values
+                            .iter()
+                            .zip(&work.keys)
+                            .enumerate()
+                            .all(|(index, (actual, key))| match actual.as_ref() {
+                                Some(value) => {
+                                    oracle.value_matches(*key, value.as_ref()) == Some(true)
+                                }
+                                None => oracle.absence_allowed(
+                                    *key,
+                                    read_marks.get(index).copied().unwrap_or_default(),
+                                ),
+                            });
                     let valid = valid_count && valid_values;
                     (
                         values
@@ -3084,7 +3967,7 @@ async fn execute_item<B: KvBackend>(
                         if valid {
                             String::new()
                         } else {
-                            "get_many result count, presence, or ordered value bytes differ"
+                            "get_many result count, presence, or ordered value fingerprints differ"
                                 .to_owned()
                         },
                     )
@@ -3321,8 +4204,8 @@ struct KeyState {
 ///
 /// A delete with an unknown outcome (error, timeout) may still land later, so it sets the sticky
 /// `UNCERTAIN` bit and the flag is never cleared for that key again. A put with an unknown outcome
-/// never clears the flag. Present values are always compared exactly by the caller. This is not a
-/// linearizability check.
+/// never clears the flag. Present values are always checked by the caller: against the fingerprint
+/// the write or preparation pass recorded for that key. This is not a linearizability check.
 ///
 /// All operations use `SeqCst`: the argument is about real-time order across threads and an
 /// external store, per-key operations are rare against I/O cost, and a single total order keeps
@@ -3332,6 +4215,8 @@ struct KeyOracle {
     checked: bool,
     /// Empty unless the mix contains a mutation; then one state per logical key.
     states: Box<[KeyState]>,
+    /// Expected value of every prepared key; see [`crate::workload::ValueDigests`].
+    digests: ValueDigests,
 }
 
 impl KeyOracle {
@@ -3349,7 +4234,28 @@ impl KeyOracle {
                     puts: AtomicU64::new(0),
                 })
                 .collect(),
+            digests: ValueDigests::new(keys)?,
         })
+    }
+
+    /// Record the value a write sends, so later reads of this key compare one word.
+    fn record_value(&self, key: u64, value: &[u8]) {
+        self.digests.record(key, value);
+    }
+
+    /// `Some(true)`/`Some(false)` when the key has a recorded value, `None` otherwise.
+    fn value_matches(&self, key: u64, value: &[u8]) -> Option<bool> {
+        self.digests.matches(key, value)
+    }
+
+    /// Fill every prepared key for a run that does not write its dataset: each read then
+    /// compares a fingerprint, and no read regenerates a payload. The dataset is deterministic,
+    /// so the cost is one generation pass over the keys.
+    fn prepare_values(&self, namespace: &[u8; 16], seed: u64, dataset: &DatasetConfig) {
+        for id in 0..dataset.keys {
+            let value = value_bytes(namespace, seed, id, dataset.value_size, dataset.entropy);
+            self.digests.record(id, value.as_ref());
+        }
     }
 
     fn tracks_mutations(&self) -> bool {
@@ -3546,3533 +4452,20 @@ fn hardware_identity() -> serde_json::Value {
 fn invalid(message: &str) -> Box<dyn std::error::Error + Send + Sync> {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_owned()).into()
 }
-#[cfg(test)]
-mod tests {
-    /// Auxiliary exact-oracle primitive cost, not a storage workload. The 90/10
-    /// read/put sequence exercises the same shared atomics as the native mixed run.
-    #[test]
-    #[ignore = "explicit local release-mode accounting measurement"]
-    fn client_oracle_atomic_cost() {
-        for clients in [1, 2, 4] {
-            for keys in [1, 4096] {
-                let oracle = KeyOracle::new(true, keys, true).unwrap();
-                let barrier = std::sync::Barrier::new(clients + 1);
-                let elapsed = std::thread::scope(|scope| {
-                    let mut threads = Vec::with_capacity(clients);
-                    for shard in 0..clients {
-                        let oracle = &oracle;
-                        let barrier = &barrier;
-                        threads.push(scope.spawn(move || {
-                            barrier.wait();
-                            for index in 0..1_000_000 / clients {
-                                let key = (index * clients + shard) as u64 % keys;
-                                if index % 10 == 0 {
-                                    let ticket = oracle.begin_put(key);
-                                    oracle.end_put(key, ticket, true);
-                                } else {
-                                    let before = oracle.snapshot(key);
-                                    std::hint::black_box(oracle.absence_allowed(key, before));
-                                }
-                            }
-                        }));
-                    }
-                    let started = Instant::now();
-                    barrier.wait();
-                    for thread in threads {
-                        thread.join().unwrap();
-                    }
-                    started.elapsed()
-                });
-                println!(
-                    "client_oracle_atomic_cost clients={clients} keys={keys} aggregate_ns_per_call={:.3}",
-                    elapsed.as_nanos() as f64 / 1_000_000.0
-                );
-            }
-        }
-    }
 
-    #[tokio::test]
-    async fn client_shards_one_raw_operation_sequence_matches_original_generator() {
-        let guard = result_directory("client-one-sequence");
-        let directory = guard.path().to_path_buf();
-        let output = directory.join("result");
-        let mut config = read_test_config();
-        config.execution.concurrency = 1;
-        config.execution.queue_capacity = 1;
-        config.dataset.keys = 31;
-        config.workload.mix = crate::config::OperationMix {
-            read: 7,
-            put: 3,
-            delete: 2,
-            missing_read: 1,
-            get_many: 2,
-            put_batch: 1,
-        };
-        config.phases.warmup_operations = 11;
-        config.phases.aging_operations = 7;
-        config.phases.measurement_operations = 127;
-        let mut original = WorkloadGenerator::new(
-            config.seed ^ 0x6b76_7265_7365_6172,
-            config.dataset.keys,
-            config.workload.mix.clone(),
-            config.workload.batch_size,
-            config.workload.distribution.clone(),
-            config.workload.put_key_policy,
-            Arc::new(AtomicU64::new(0)),
-        );
-        for _ in 0..18 {
-            original.next_item().unwrap();
-        }
-        let expected = (0..127)
-            .map(|_| {
-                let work = original.next_item().unwrap();
-                (work.operation.as_str(), work.keys.len())
-            })
-            .collect::<Vec<_>>();
-        run(
-            MemoryBackend::new(false, false),
-            config,
-            &output,
-            prometheus::Registry::new(),
-        )
-        .await
-        .unwrap();
-        let samples = std::fs::read_to_string(output.join("samples.csv")).unwrap();
-        let actual = samples
-            .lines()
-            .filter(|row| row.starts_with("measurement,"))
-            .map(|row| {
-                let fields = row.split(',').collect::<Vec<_>>();
-                assert_eq!(fields[2], "success");
-                (fields[1], fields[10].parse::<usize>().unwrap())
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(actual, expected);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn client_shards_bound_overload_and_cancel_timed_out_calls() {
-        for overload in [false, true] {
-            let guard = result_directory("client-shards-bounds");
-            let directory = guard.path().to_path_buf();
-            let mut config = read_test_config();
-            config.execution.concurrency = 7;
-            config.execution.queue_capacity = 11;
-            config.execution.client_shards = Some(3);
-            config.execution.request_timeout_ms = if overload { 1000 } else { 1 };
-            if overload {
-                config.execution.mode = ExecutionMode::OpenLoop;
-                config.execution.offered_ops_per_second = Some(1_000_000_000.0);
-            }
-            let active = Arc::new(AtomicUsize::new(0));
-            let backend = Arc::new(InterferenceBackend {
-                inner: Arc::new(MemoryBackend::new(false, false)),
-                read_delay: Duration::from_millis(20),
-                put_delay: Duration::ZERO,
-                active: Arc::clone(&active),
-            });
-            let oracle = Arc::new(KeyOracle::new(false, 0, false).unwrap());
-            let mut reporter = Reporter::create(
-                &directory.join("result"),
-                prometheus::Registry::new(),
-                "memory-test".into(),
-            )
-            .unwrap();
-            let origin = Instant::now();
-            let mut generators = client_generators(&config);
-            run_phase(
-                &backend,
-                &config,
-                &[0; 16],
-                &mut generators,
-                "measurement",
-                101,
-                origin,
-                origin + Duration::from_secs(5),
-                &oracle,
-                &mut reporter,
-            )
-            .await
-            .unwrap();
-            assert_eq!(generators.len(), 3);
-            assert_eq!(active.load(Ordering::Relaxed), 0);
-            let totals = reporter.totals();
-            assert_eq!(totals.0, 101);
-            assert_eq!(totals.1 + totals.2, 101);
-            if overload {
-                assert!(totals.2 >= 90);
-                assert_eq!(totals.3, 0);
-            } else {
-                assert_eq!(totals.2, 0);
-                assert_eq!(totals.3, 101);
-            }
-            let receiver = reporter.stall_sample_writer_for_test();
-            drop(receiver);
-            drop(reporter);
-        }
-    }
-
-    #[test]
-    fn client_shards_one_keeps_original_workload_sequence() {
-        let mut config = read_test_config();
-        config.execution.client_shards = Some(1);
-        config.dataset.keys = 31;
-        config.workload.mix = crate::config::OperationMix {
-            read: 7,
-            put: 3,
-            delete: 2,
-            missing_read: 1,
-            get_many: 2,
-            put_batch: 1,
-        };
-        let mut original = WorkloadGenerator::new(
-            config.seed ^ 0x6b76_7265_7365_6172,
-            config.dataset.keys,
-            config.workload.mix.clone(),
-            config.workload.batch_size,
-            config.workload.distribution.clone(),
-            config.workload.put_key_policy,
-            Arc::new(AtomicU64::new(0)),
-        );
-        let mut clients = client_generators(&config);
-        assert_eq!(clients.len(), 1);
-        for _phase in 0..3 {
-            for _ in 0..257 {
-                let expected = original.next_item().unwrap();
-                let actual = clients[0].next_item().unwrap();
-                assert_eq!(actual.operation, expected.operation);
-                assert_eq!(actual.keys, expected.keys);
-            }
-        }
-    }
-
-    #[test]
-    fn client_shards_streams_are_deterministic_and_budgets_are_exact() {
-        let mut config = read_test_config();
-        config.execution.concurrency = 7;
-        config.execution.queue_capacity = 11;
-        config.execution.client_shards = Some(3);
-        config.workload.mix.put = 1;
-        let mut first = client_generators(&config);
-        let mut second = client_generators(&config);
-        for index in 0..101 {
-            let shard = index % config.execution.effective_client_shards();
-            let left = first[shard].next_item().unwrap();
-            let right = second[shard].next_item().unwrap();
-            assert_eq!(left.operation, right.operation);
-            assert_eq!(left.keys, right.keys);
-        }
-        for concurrency in 1..32 {
-            for clients in 1..=concurrency {
-                for capacity in [concurrency, concurrency + 1, concurrency * 3 + 1] {
-                    assert_eq!(
-                        (0..clients)
-                            .map(|s| client_budget(concurrency, clients, s))
-                            .sum::<usize>(),
-                        concurrency
-                    );
-                    assert_eq!(
-                        (0..clients)
-                            .map(|s| client_budget(capacity, clients, s))
-                            .sum::<usize>(),
-                        capacity
-                    );
-                    for shard in 0..clients {
-                        assert!(client_budget(concurrency, clients, shard) > 0);
-                        assert!(
-                            client_budget(capacity, clients, shard)
-                                >= client_budget(concurrency, clients, shard)
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn client_shards_preserve_sample_counts_and_oracle_results() {
-        for clients in [1, 3] {
-            for mixed in [false, true] {
-                let guard = result_directory("client-shards-counts");
-                let directory = guard.path().to_path_buf();
-                let output = directory.join("result");
-                let mut config = read_test_config();
-                config.execution.concurrency = 7;
-                config.execution.queue_capacity = 11;
-                config.execution.client_shards = Some(clients);
-                config.dataset.keys = 31;
-                config.phases.warmup_operations = 62;
-                config.phases.aging_operations = 19;
-                config.phases.measurement_operations = 127;
-                if mixed {
-                    config.workload.mix = crate::config::OperationMix {
-                        read: 7,
-                        put: 3,
-                        delete: 2,
-                        missing_read: 1,
-                        get_many: 2,
-                        put_batch: 1,
-                    };
-                }
-                run(
-                    MemoryBackend::new(false, false),
-                    config,
-                    &output,
-                    prometheus::Registry::new(),
-                )
-                .await
-                .unwrap();
-                let samples = std::fs::read_to_string(output.join("samples.csv")).unwrap();
-                for (phase, expected) in [("warmup", 62), ("aging", 19), ("measurement", 127)] {
-                    let rows = samples
-                        .lines()
-                        .filter(|row| row.starts_with(&format!("{phase},")))
-                        .collect::<Vec<_>>();
-                    assert_eq!(rows.len(), expected);
-                    for row in rows {
-                        let fields = row.split(',').collect::<Vec<_>>();
-                        assert_eq!(fields[2], "success");
-                        let number = |index: usize| fields[index].parse::<u64>().unwrap();
-                        assert_eq!(number(7), number(6) - number(4));
-                        assert_eq!(number(8), number(6) - number(3));
-                        assert_eq!(number(9), number(4) - number(3));
-                        assert!(number(14) >= number(6));
-                    }
-                }
-                let summary: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(output.join("summary.json")).unwrap())
-                        .unwrap();
-                assert_eq!(summary["execution"]["effective_client_shards"], clients);
-                let mix = summary["phase_counts"]["realized_mix"].as_object().unwrap();
-                let measurement_count: u64 = mix
-                    .iter()
-                    .filter(|(key, _)| key.starts_with("measurement."))
-                    .map(|(_, value)| value["offered"].as_u64().unwrap())
-                    .sum();
-                let fraction: f64 = mix
-                    .iter()
-                    .filter(|(key, _)| key.starts_with("measurement."))
-                    .map(|(_, value)| value["fraction"].as_f64().unwrap())
-                    .sum();
-                assert_eq!(measurement_count, 127);
-                assert!((fraction - 1.0).abs() < 1e-12);
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn client_shards_sweeps_find_the_same_lost_baseline_key() {
-        for clients in [1, 3] {
-            for missing in [false, true] {
-                let guard = result_directory("client-shards-sweep");
-                let directory = guard.path().to_path_buf();
-                let output = directory.join("result");
-                let mut config = read_test_config();
-                config.execution.concurrency = 7;
-                config.execution.queue_capacity = 11;
-                config.execution.client_shards = Some(clients);
-                config.dataset.keys = 31;
-                config.phases.warmup_operations = 62;
-                config.phases.warmup_key_sweep = true;
-                config.phases.measurement_operations = 31;
-                config.phases.measurement_key_sweep = true;
-                let backend = if missing {
-                    MemoryBackend::omitting_put(5)
-                } else {
-                    MemoryBackend::new(false, false)
-                };
-                let result = run(backend, config, &output, prometheus::Registry::new()).await;
-                assert_eq!(result.is_ok(), !missing);
-                let outcomes = measurement_outcomes(&output);
-                assert_eq!(outcomes.len(), 31);
-                assert_eq!(
-                    outcomes
-                        .iter()
-                        .filter(|value| value.as_str() == "wrong_value")
-                        .count(),
-                    usize::from(missing)
-                );
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn client_shards_open_loop_keeps_global_due_times() {
-        for clients in [1, 3] {
-            let guard = result_directory("client-shards-arrivals");
-            let directory = guard.path().to_path_buf();
-            let output = directory.join("result");
-            let mut config = read_test_config();
-            config.execution.mode = ExecutionMode::OpenLoop;
-            config.execution.concurrency = 7;
-            config.execution.queue_capacity = 11;
-            config.execution.client_shards = Some(clients);
-            config.execution.offered_ops_per_second = Some(200.0);
-            config.phases.measurement_operations = 17;
-            run(
-                MemoryBackend::new(false, false),
-                config,
-                &output,
-                prometheus::Registry::new(),
-            )
-            .await
-            .unwrap();
-            let samples = std::fs::read_to_string(output.join("samples.csv")).unwrap();
-            let mut arrivals = samples
-                .lines()
-                .filter(|row| row.starts_with("measurement,"))
-                .map(|row| {
-                    let fields = row.split(',').collect::<Vec<_>>();
-                    assert_eq!(fields[2], "success");
-                    fields[3].parse::<u64>().unwrap()
-                })
-                .collect::<Vec<_>>();
-            arrivals.sort_unstable();
-            assert_eq!(arrivals.len(), 17);
-            for (index, arrival) in arrivals.iter().enumerate() {
-                assert_eq!(
-                    *arrival - arrivals[0],
-                    duration_ns(Duration::from_secs_f64(index as f64 / 200.0))
-                );
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn client_shards_expired_deadline_joins_without_offering_work() {
-        let guard = result_directory("client-shards-deadline");
-        let directory = guard.path().to_path_buf();
-        let mut config = read_test_config();
-        config.execution.concurrency = 7;
-        config.execution.queue_capacity = 11;
-        config.execution.client_shards = Some(3);
-        let backend = Arc::new(MemoryBackend::new(false, false));
-        let oracle = Arc::new(KeyOracle::new(false, 0, false).unwrap());
-        let mut reporter = Reporter::create(
-            &directory.join("result"),
-            prometheus::Registry::new(),
-            "memory-test".into(),
-        )
-        .unwrap();
-        let origin = Instant::now();
-        let mut generators = client_generators(&config);
-        let result = run_phase(
-            &backend,
-            &config,
-            &[0; 16],
-            &mut generators,
-            "measurement",
-            101,
-            origin,
-            origin,
-            &oracle,
-            &mut reporter,
-        )
-        .await;
-        assert!(result.is_err());
-        assert_eq!(generators.len(), 3);
-        assert_eq!(reporter.totals().0, 0);
-        let receiver = reporter.stall_sample_writer_for_test();
-        drop(receiver);
-        drop(reporter);
-    }
-
-    use super::*;
-    use crate::backend::BackendInfo;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use std::sync::atomic::AtomicUsize;
-    #[tokio::test]
-    async fn native_group_barrier_receipt_has_synchronous_cohort() {
-        let guard = result_directory("native-group-barrier-receipt");
-        let directory = guard.path().to_path_buf();
-        let mut config = read_test_config();
-        config.backend.kind = "native".to_owned();
-        config.backend.options = serde_json::json!({
-            "path": directory.join("data"),
-            "durability": "value_wal_group_barrier",
-            "native_wal_geometry": "small",
-        });
-        let backend =
-            crate::backends::native::open(&config.backend.options, &prometheus::Registry::new())
-                .await
-                .unwrap();
-        let receipt = durability_receipt(&config, &backend.info());
-        assert_eq!(receipt["system"], "native");
-        assert_eq!(receipt["tier"], "value_wal_group_barrier");
-        assert_eq!(
-            receipt["comparison_cohort"],
-            DurabilityTier::Synchronous.comparison_cohort()
-        );
-        backend.shutdown().await.unwrap();
-    }
-
-    #[test]
-    fn external_acknowledgement_receipts_preserve_defaults_and_classify_relaxed_contracts() {
-        let mut config = read_test_config();
-        for name in ["valkey_tcp", "valkey_rdma", "kvrocks", "garnet"] {
-            config.backend.kind = name.into();
-            let mut info = BackendInfo {
-                name: name.into(),
-                server_version: String::new(),
-                client_version: String::new(),
-                acknowledgement: String::new(),
-                consistency: String::new(),
-                replication_factor: 1,
-                measurement_boundary: String::new(),
-                get_many_strategy: String::new(),
-                batch_atomicity: crate::backend::BatchAtomicity::Unsupported,
-                topology: serde_json::json!({}),
-                configuration: serde_json::json!({}),
-            };
-            let expected = if name.starts_with("valkey") {
-                serde_json::json!({"system":name,"tier":"appendfsync_always",
-                    "comparison_cohort":DurabilityTier::Synchronous.comparison_cohort()})
-            } else {
-                serde_json::json!({"system":name,"tier":"unclassified","comparison_cohort":"none"})
-            };
-            assert_eq!(durability_receipt(&config, &info), expected);
-            info.configuration["ack_contract"] = serde_json::json!("synced");
-            assert_eq!(durability_receipt(&config, &info), expected);
-            let cases = if name.starts_with("valkey") {
-                vec![
-                    ("os_buffered", "appendfsync_no", "os_buffered"),
-                    ("periodic_sync", "appendfsync_everysec", "periodic_sync"),
-                ]
-            } else if name == "kvrocks" {
-                vec![(
-                    "page_cache",
-                    "wal_sync_no",
-                    DurabilityTier::Native.comparison_cohort(),
-                )]
-            } else {
-                Vec::new()
-            };
-            for (contract, tier, cohort) in cases {
-                info.configuration["ack_contract"] = serde_json::json!(contract);
-                assert_eq!(
-                    durability_receipt(&config, &info),
-                    serde_json::json!({
-                        "system":name,"tier":tier,"comparison_cohort":cohort,
-                        "confirmed_by_backend_receipt":contract,
-                    })
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn new_put_keys_reach_all_workers_across_phases_and_manifest() {
-        for batch in [false, true] {
-            let guard = result_directory(if batch { "new-batch" } else { "new-put" });
-            let directory = guard.path().to_path_buf();
-            let output = directory.join("result");
-            let mut config = read_test_config();
-            let namespace = [3; 16];
-            config.key_namespace_hex = Some(hex(&namespace));
-            config.workload.put_key_policy = crate::config::PutKeyPolicy::New;
-            config.workload.mix = crate::config::OperationMix {
-                put: u32::from(!batch),
-                put_batch: u32::from(batch),
-                ..crate::config::OperationMix::default()
-            };
-            config.execution.concurrency = 4;
-            config.execution.queue_capacity = 4;
-            config.phases.preload = true;
-            config.phases.warmup_operations = 4;
-            config.phases.aging_operations = 4;
-            config.phases.measurement_operations = 8;
-            let expected_keys = config.dataset.keys + 16 * if batch { 2 } else { 1 };
-            let backend = MemoryBackend::new(false, false);
-            let data = Arc::clone(&backend.data);
-            run(
-                backend,
-                config.clone(),
-                &output,
-                prometheus::Registry::new(),
-            )
-            .await
-            .unwrap();
-            {
-                let data = data.lock().unwrap();
-                assert_eq!(u64::try_from(data.len()).unwrap(), expected_keys);
-                for id in 0..expected_keys {
-                    assert_eq!(
-                        data.get(key_bytes(&namespace, config.seed, id).as_ref()),
-                        Some(&value_bytes(
-                            &namespace,
-                            config.seed,
-                            id,
-                            config.dataset.value_size,
-                            config.dataset.entropy,
-                        ))
-                    );
-                }
-            }
-            let manifest: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(output.join("manifest.json")).unwrap())
-                    .unwrap();
-            assert_eq!(
-                manifest["run"]["config"]["workload"]["put_key_policy"],
-                "new"
-            );
-            assert_eq!(manifest["run"]["data_policy"]["put_key_policy"], "new");
-        }
-    }
-
-    #[test]
-    fn nested_lock_counters_are_differenced_and_a_missing_path_is_unavailable() {
-        let at =
-            |wait: u64| serde_json::json!({"device_credit_lock": {"wait_ns": wait, "hold_ns": 1}});
-        let delta = counter_delta(&at(10), &at(25), &["device_credit_lock.wait_ns"]);
-        assert_eq!(delta["counters"]["device_credit_lock.wait_ns"], 15);
-        let missing = counter_delta(&at(10), &at(25), &["pool_registry_lock.wait_ns"]);
-        assert_eq!(missing["available"], false);
-        let reset = counter_delta(&at(25), &at(10), &["device_credit_lock.wait_ns"]);
-        assert_eq!(reset["available"], false);
-    }
-
-    #[test]
-    fn deltas_reject_resets() {
-        assert_eq!(
-            counter_delta(
-                &serde_json::json!({"reads": 4}),
-                &serde_json::json!({"reads": 1}),
-                &["reads"]
-            )["available"],
-            false
-        );
-    }
-
-    #[tokio::test]
-    async fn read_evidence_excludes_warmup_and_postqualification() {
-        let guard = result_directory("read-boundary");
-        let directory = guard.path().to_path_buf();
-        let output = directory.join("result");
-        let mut config = read_test_config();
-        config.phases.preload = true;
-        config.phases.warmup_operations = 3;
-        config.phases.measurement_operations = 2;
-        run(
-            MemoryBackend::new(false, false),
-            config,
-            &output,
-            prometheus::Registry::new(),
-        )
-        .await
-        .unwrap();
-        let evidence: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(output.join("measurement-read-evidence.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(evidence["deltas"]["coordinator"]["counters"]["hits"], 2);
-        assert!(evidence["start"]["coordinator"]["hits"].as_u64().unwrap() >= 3);
-        assert!(!output.join("read-diagnostics.json").exists());
-        for name in [
-            "write_authority_prepare_ns",
-            "write_authority_admit_ns",
-            "write_authority_windows",
-            "write_authority_batches",
-        ] {
-            assert_eq!(evidence["start"]["coordinator"][name], 0);
-            assert_eq!(evidence["end"]["coordinator"][name], 0);
-            assert_eq!(evidence["deltas"]["coordinator"]["counters"][name], 0);
-        }
-    }
-
-    #[cfg(all(target_os = "linux", feature = "test-utils"))]
-    #[tokio::test]
-    async fn mapped_wal_eviction_precedes_measurement_and_failure_blocks_gate() {
-        for supported in [true, false] {
-            let guard = result_directory(if supported { "evict-ok" } else { "evict-fail" });
-            let directory = guard.path().to_path_buf();
-            let output = directory.join("result");
-            let mut config = read_test_config();
-            config.backend.kind = "native".into();
-            config.phases.warmup_operations = 3;
-            config.phases.measurement_operations = 2;
-            config.phases.evict_mapped_wal_before_measurement = true;
-            if !supported {
-                config.measurement_gate = Some(crate::config::MeasurementGateConfig {
-                    ready_file: directory.join("ready"),
-                    release_file: directory.join("release"),
-                    timeout_seconds: 1,
-                });
-            }
-            let mut backend = MemoryBackend::new(false, false);
-            backend.eviction_supported = supported;
-            let result = run(backend, config, &output, prometheus::Registry::new()).await;
-            let eviction: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(output.join("pre-measurement-wal-eviction.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(eviction["available"], supported);
-            if supported {
-                result.unwrap();
-                let evidence: serde_json::Value = serde_json::from_slice(
-                    &std::fs::read(output.join("measurement-read-evidence.json")).unwrap(),
-                )
-                .unwrap();
-                assert_eq!(
-                    eviction["evidence"]["reads_before"],
-                    evidence["start"]["coordinator"]["hits"]
-                );
-                assert_eq!(measurement_outcomes(&output).len(), 2);
-            } else {
-                assert!(result.is_err());
-                assert!(!directory.join("ready").exists());
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn read_profile_is_confined_to_measurement_and_exports_empty_coverage() {
-        let guard = result_directory("read-profile-boundary");
-        let directory = guard.path().to_path_buf();
-        let output = directory.join("result");
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let mut backend = MemoryBackend::new(false, false);
-        backend.profile_events = Some(Arc::clone(&events));
-        let mut config = read_test_config();
-        config.backend.kind = "tidehunter".to_owned();
-        config.phases.warmup_operations = 3;
-        config.phases.measurement_operations = 2;
-        config.diagnostics.read_profile_limit = 4;
-        run(backend, config, &output, prometheus::Registry::new())
-            .await
-            .unwrap();
-        let events = events.lock().unwrap();
-        let arm = events.iter().position(|event| *event == "arm").unwrap();
-        let finish = events.iter().position(|event| *event == "finish").unwrap();
-        assert!(events[..arm].contains(&"read"));
-        assert_eq!(
-            events[arm + 1..finish]
-                .iter()
-                .filter(|event| **event == "read")
-                .count(),
-            2
-        );
-        assert!(events[finish + 1..].contains(&"read"));
-        let evidence: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(output.join("read-diagnostics.json")).unwrap())
-                .unwrap();
-        assert_eq!(evidence["runtime_enabled"], true);
-        assert_eq!(evidence["selection"]["requested_limit"], 4);
-        assert_eq!(evidence["selection"]["selected_operations"], 0);
-        assert_eq!(
-            evidence["profile"]["owners"]["7"]["stages"]["server_async"]["available"],
-            false
-        );
-        assert_eq!(
-            evidence["profile"]["owners"]["7"]["counters"]["read_profile_server_async_count"],
-            0
-        );
-        assert!(evidence["error"].is_null());
-        assert_eq!(
-            evidence["profile"]["read_evidence"]["measurement_attempted"],
-            true
-        );
-    }
-
-    #[tokio::test]
-    async fn read_profile_exports_arm_failure_and_incomplete_measurement() {
-        let guard = result_directory("read-profile-failure");
-        let directory = guard.path().to_path_buf();
-        std::fs::create_dir_all(&directory).unwrap();
-        let mut config = read_test_config();
-        config.diagnostics.read_profile_limit = 1;
-        let mut backend = MemoryBackend::new(false, false);
-        let read_evidence = serde_json::json!({});
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let error = export_read_diagnostics(
-            &backend,
-            &config,
-            &directory,
-            false,
-            false,
-            false,
-            Some("arm failed"),
-            deadline,
-            &read_evidence,
-        )
-        .await
-        .unwrap();
-        assert_eq!(error.as_deref(), Some("arm failed"));
-        let artifact: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(directory.join("read-diagnostics.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(artifact["runtime_enabled"], false);
-        assert!(artifact["profile"].is_null());
-        let events = Arc::new(Mutex::new(Vec::new()));
-        backend.profile_events = Some(Arc::clone(&events));
-        backend.arm_read_profile(1).unwrap();
-        let error = export_read_diagnostics(
-            &backend,
-            &config,
-            &directory,
-            true,
-            false,
-            true,
-            None,
-            deadline,
-            &read_evidence,
-        )
-        .await
-        .unwrap();
-        assert!(error.unwrap().contains("did not complete and drain"));
-        assert_eq!(events.lock().unwrap().as_slice(), ["arm", "finish"]);
-    }
-
-    #[tokio::test]
-    async fn read_profile_rejects_unobserved_activation_and_missing_rpc_samples() {
-        let guard = result_directory("read-profile-missing-coverage");
-        let directory = guard.path().to_path_buf();
-        let mut config = read_test_config();
-        config.diagnostics.read_profile_limit = 2;
-        let mut backend = MemoryBackend::new(false, false);
-        backend.profile_events = Some(Arc::new(Mutex::new(Vec::new())));
-        backend.arm_read_profile(1).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let evidence = serde_json::json!({"deltas": {"coordinator": {"counters": {
-            "hits": 0, "read_rpc_count": 3
-        }}}});
-        let error = export_read_diagnostics(
-            &backend, &config, &directory, true, true, true, None, deadline, &evidence,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(error.contains("activation mismatch"));
-        assert!(error.contains("selected no requests"));
-        let artifact: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(directory.join("read-diagnostics.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(artifact["runtime_enabled"], true);
-        assert_eq!(artifact["profile"]["runtime_limit"], 1);
-        assert!(
-            artifact["error"]
-                .as_str()
-                .unwrap()
-                .contains("selected no requests")
-        );
-    }
-
-    #[tokio::test]
-    async fn failed_read_boundaries_fail_case_and_preserve_terminal_evidence() {
-        for boundary in [0, 1] {
-            let guard = result_directory(&format!("read-boundary-error-{boundary}"));
-            let directory = guard.path().to_path_buf();
-            let output = directory.join("result");
-            let mut backend = MemoryBackend::new(false, false);
-            backend.observation_failure_at = Some(boundary);
-            let mut config = read_test_config();
-            config.phases.preload = true;
-            config.phases.measurement_operations = 2;
-            let error = run(backend, config, &output, prometheus::Registry::new())
-                .await
-                .err()
-                .unwrap()
-                .to_string();
-            assert!(error.contains(if boundary == 0 {
-                "measurement start boundary failed"
-            } else {
-                "measurement end boundary failed"
-            }));
-            assert!(error.contains("adoption boundary did not quiesce"));
-            let evidence: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(output.join("measurement-read-evidence.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(evidence["measurement_attempted"], boundary == 1);
-            assert_eq!(evidence["measurement_drained"], false);
-            assert!(output.join("manifest.json").exists());
-        }
-    }
-
-    struct MemoryBackend {
-        data: Arc<Mutex<HashMap<Vec<u8>, Bytes>>>,
-        corrupt_reads: bool,
-        reverse_groups: bool,
-        omit_put_number: Option<usize>,
-        put_count: AtomicUsize,
-        read_count: AtomicUsize,
-        profile_events: Option<Arc<Mutex<Vec<&'static str>>>>,
-        profile_limit: AtomicUsize,
-        write_gate_counter: Option<Arc<AtomicUsize>>,
-        write_armed: AtomicUsize,
-        write_snapshot_calls: Arc<AtomicUsize>,
-        write_finish_calls: Arc<AtomicUsize>,
-        write_snapshot_error: bool,
-        write_snapshot_boundary_error: bool,
-        observation_failure_at: Option<usize>,
-        observation_calls: AtomicUsize,
-        eviction_supported: bool,
-        health_failure_at: Option<usize>,
-        health_calls: AtomicUsize,
-        read_failure_at: Option<usize>,
-    }
-
-    impl MemoryBackend {
-        fn new(corrupt_reads: bool, reverse_groups: bool) -> Self {
-            Self {
-                data: Arc::new(Mutex::new(HashMap::new())),
-                corrupt_reads,
-                reverse_groups,
-                omit_put_number: None,
-                put_count: AtomicUsize::new(0),
-                read_count: AtomicUsize::new(0),
-                profile_limit: AtomicUsize::new(0),
-                profile_events: None,
-                eviction_supported: false,
-                write_gate_counter: None,
-                write_armed: AtomicUsize::new(0),
-                write_snapshot_calls: Arc::new(AtomicUsize::new(0)),
-                write_finish_calls: Arc::new(AtomicUsize::new(0)),
-                write_snapshot_error: false,
-                write_snapshot_boundary_error: false,
-                observation_failure_at: None,
-                observation_calls: AtomicUsize::new(0),
-                health_failure_at: None,
-                health_calls: AtomicUsize::new(0),
-                read_failure_at: None,
-            }
-        }
-
-        fn omitting_put(number: usize) -> Self {
-            Self {
-                omit_put_number: Some(number),
-                ..Self::new(false, false)
-            }
-        }
-
-        fn should_omit_put(&self) -> bool {
-            self.put_count.fetch_add(1, Ordering::Relaxed)
-                == self.omit_put_number.unwrap_or(usize::MAX)
-        }
-
-        fn actual_value(&self, value: Bytes) -> Bytes {
-            if self.corrupt_reads {
-                Bytes::from(vec![0xff; value.len()])
-            } else {
-                value
-            }
-        }
-
-        /// Counts GET and MGET calls together; the selected call fails with a typed cause.
-        fn count_read(&self) -> BackendResult<()> {
-            let call = self.read_count.fetch_add(1, Ordering::Relaxed);
-            if self.read_failure_at == Some(call) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "injected backend read failure",
-                )
-                .into());
-            }
-            Ok(())
-        }
-    }
-
-    impl KvBackend for MemoryBackend {
-        fn info(&self) -> BackendInfo {
-            BackendInfo {
-                name: "memory-test".to_owned(),
-                server_version: "test".to_owned(),
-                client_version: "test".to_owned(),
-                acknowledgement: "test acknowledgement".to_owned(),
-                consistency: "test sequential".to_owned(),
-                replication_factor: 1,
-                measurement_boundary: "in process".to_owned(),
-                get_many_strategy: "ordered".to_owned(),
-                batch_atomicity: BatchAtomicity::SerializableTransaction,
-                topology: serde_json::json!({"owners": 1}),
-                // Stands in for the Tidehunter adapter in tests that select that backend kind.
-                configuration: serde_json::json!({"durability_tier": "native"}),
-            }
-        }
-        fn check_background_health(&self) -> Option<BackendResult<()>> {
-            let failure_at = self.health_failure_at?;
-            let call = self.health_calls.fetch_add(1, Ordering::Relaxed);
-            Some(if call >= failure_at {
-                Err(invalid(
-                    "native flusher panic: background health regression",
-                ))
-            } else {
-                Ok(())
-            })
-        }
-        fn read_observation(&self) -> BackendResult<serde_json::Value> {
-            let boundary = self.observation_calls.fetch_add(1, Ordering::Relaxed);
-            if self.observation_failure_at == Some(boundary) {
-                return Err(invalid("leased adoption boundary did not quiesce"));
-            }
-            let reads = self.read_count.load(Ordering::Relaxed);
-            Ok(serde_json::json!({"available": true, "coordinator": {
-                "read_rpc_count": 0, "hits": reads, "misses": 0, "inserts": 0,
-                "evictions": 0, "rejected_oversize": 0,
-                "bypass_disabled": 0, "bypass_admission": 0, "bypass_eviction_limit": 0,
-                "admitted_bytes": 0, "served_bytes": 0,
-                "read_profile_live_inline": 0,
-                "write_authority_prepare_ns": 0,
-                "write_authority_admit_ns": 0,
-                "write_authority_windows": 0,
-                "write_authority_batches": 0,
-                "read_profile_live_inline_fallback_drain": 0,
-                "read_profile_live_inline_fallback_busy": 0,
-                "read_profile_live_inline_fallback_grant": 0,
-                "read_profile_live_inline_fallback_credit": 0,
-                "read_profile_live_inline_fallback_paused": 0,
-                "read_profile_live_inline_fallback_coalesced": 0},
-                "client_resident": {"available": false, "error": "test unavailable"}}))
-        }
-        fn arm_write_profile(&self, _limit: usize) -> BackendResult<()> {
-            if self.write_gate_counter.is_none() {
-                return Err(invalid("write profile unsupported"));
-            }
-            self.write_armed.store(1, Ordering::Relaxed);
-            Ok(())
-        }
-
-        fn snapshot_write_profile(&self) -> BackendResult<serde_json::Value> {
-            self.write_snapshot_calls.fetch_add(1, Ordering::Relaxed);
-            if self.write_armed.load(Ordering::Relaxed) != 1 {
-                return Err(invalid("write profile is not armed"));
-            }
-            if self.write_snapshot_error {
-                if self.write_snapshot_boundary_error {
-                    return Err(Box::new(crate::backend::LiveAdoptionBoundaryError(
-                        "snapshot unavailable",
-                    )));
-                }
-                return Err(invalid("snapshot unavailable"));
-            }
-            let counter = self
-                .write_gate_counter
-                .as_ref()
-                .ok_or_else(|| invalid("write profile unsupported"))?;
-            Ok(serde_json::json!({"available": true, "value": counter.load(Ordering::Relaxed)}))
-        }
-
-        async fn finish_write_profile(&self) -> BackendResult<serde_json::Value> {
-            self.write_finish_calls.fetch_add(1, Ordering::Relaxed);
-            if self.write_armed.swap(0, Ordering::Relaxed) != 1 {
-                return Err(invalid("write profile was disabled before finish"));
-            }
-            let counter = self
-                .write_gate_counter
-                .as_ref()
-                .ok_or_else(|| invalid("write profile unsupported"))?;
-            Ok(
-                serde_json::json!({"selected_operations": 1, "post_gate_value": counter.load(Ordering::Relaxed)}),
-            )
-        }
-
-        fn evict_mapped_wal_before_measurement(&self) -> BackendResult<serde_json::Value> {
-            if !self.eviction_supported {
-                return Err(invalid("eviction unsupported"));
-            }
-            Ok(serde_json::json!({"reads_before":self.read_count.load(Ordering::Relaxed)}))
-        }
-        fn arm_read_profile(&self, limit: usize) -> BackendResult<()> {
-            let events = self
-                .profile_events
-                .as_ref()
-                .ok_or_else(|| invalid("read profile unsupported"))?;
-            assert!(limit > 0);
-            self.profile_limit.store(limit, Ordering::Relaxed);
-            events.lock().unwrap().push("arm");
-            Ok(())
-        }
-
-        async fn finish_read_profile(&self) -> BackendResult<serde_json::Value> {
-            let events = self
-                .profile_events
-                .as_ref()
-                .ok_or_else(|| invalid("read profile unsupported"))?;
-            events.lock().unwrap().push("finish");
-            Ok(serde_json::json!({
-                "runtime_enabled": true,
-                "runtime_limit": self.profile_limit.swap(0, Ordering::Relaxed),
-                "runtime_observation_mode": "test",
-                "selected_operations": 0,
-                "completed_operations": 0,
-                "stages": {},
-                "owners": {"7": {
-                    "stages": {"server_async": {"available": false, "sum_ns": null, "count": 0, "max_ns": null, "unavailable_reason": "no profiled owner responses for this partition"}},
-                    "counters": {"read_profile_server_async_count": 0}
-                }},
-                "coverage": {"reason": "no remote reads in test backend"}
-            }))
-        }
-
-        async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {
-            if let Some(events) = &self.profile_events {
-                events.lock().unwrap().push("read");
-            }
-            self.count_read()?;
-            Ok(self
-                .data
-                .lock()
-                .map_err(|_| invalid("poisoned test store"))?
-                .get(key)
-                .cloned()
-                .map(|value| self.actual_value(value)))
-        }
-
-        async fn put(&self, key: Bytes, value: Bytes) -> BackendResult<()> {
-            if !self.should_omit_put() {
-                self.data
-                    .lock()
-                    .map_err(|_| invalid("poisoned test store"))?
-                    .insert(key.as_ref().to_vec(), value);
-            }
-            Ok(())
-        }
-
-        async fn delete(&self, key: Bytes) -> BackendResult<()> {
-            self.data
-                .lock()
-                .map_err(|_| invalid("poisoned test store"))?
-                .remove(key.as_ref());
-            Ok(())
-        }
-
-        async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
-            self.count_read()?;
-            let data = self
-                .data
-                .lock()
-                .map_err(|_| invalid("poisoned test store"))?;
-            let mut values = keys
-                .iter()
-                .map(|key| {
-                    data.get(key.as_ref())
-                        .cloned()
-                        .map(|value| self.actual_value(value))
-                })
-                .collect::<Vec<_>>();
-            if self.reverse_groups {
-                values.reverse();
-            }
-            Ok(values)
-        }
-
-        async fn put_batch(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
-            let mut data = self
-                .data
-                .lock()
-                .map_err(|_| invalid("poisoned test store"))?;
-            for (key, value) in entries {
-                if !self.should_omit_put() {
-                    data.insert(key.as_ref().to_vec(), value.clone());
-                }
-            }
-            Ok(())
-        }
-    }
-    #[derive(Default)]
-    struct TimelineTestState {
-        armed: bool,
-        arms: usize,
-        finishes: usize,
-        finish_gate: Option<std_mpsc::Receiver<()>>,
-        finish_started: Option<std_mpsc::Sender<()>>,
-        mutation_gate: Option<std_mpsc::Receiver<()>>,
-        partial_owner_export: bool,
-        write_wait_metrics: Option<serde_json::Value>,
-        calls: Vec<(&'static str, Option<u64>, bool)>,
-    }
-
-    struct TimelineTestBackend {
-        inner: MemoryBackend,
-        state: Arc<Mutex<TimelineTestState>>,
-    }
-
-    impl TimelineTestBackend {
-        fn record(&self, operation: &'static str, id: Option<u64>) {
-            let mut state = self.state.lock().unwrap();
-            let armed = state.armed;
-            state.calls.push((operation, id, armed));
-        }
-    }
-
-    impl KvBackend for TimelineTestBackend {
-        fn info(&self) -> BackendInfo {
-            self.inner.info()
-        }
-
-        fn arm_write_timeline(&self, limit: usize, sample_every: usize) -> BackendResult<()> {
-            assert!(limit > 0);
-            assert!(sample_every > 0);
-            let mut state = self.state.lock().unwrap();
-            assert!(!state.armed);
-            state.armed = true;
-            state.arms += 1;
-            Ok(())
-        }
-
-        fn finish_write_timeline(&self, _deadline: Instant) -> BackendResult<serde_json::Value> {
-            let (gate, started) = {
-                let mut state = self.state.lock().unwrap();
-                (state.finish_gate.take(), state.finish_started.take())
-            };
-            if let Some(started) = started {
-                let _ = started.send(());
-            }
-            if let Some(gate) = gate {
-                let _ = gate.recv();
-            }
-            let mut state = self.state.lock().unwrap();
-            assert!(state.armed);
-            state.armed = false;
-            state.finishes += 1;
-            let records: Vec<_> = state
-                .calls
-                .iter()
-                .filter_map(|(operation, id, _)| {
-                    id.map(|id| serde_json::json!({"caller_sample_id": id, "operation": operation}))
-                })
-                .collect();
-            let errors = if state.partial_owner_export {
-                serde_json::json!([{"owner": 2, "phase": "fetch", "message": "test fetch failure", "truncated": false}])
-            } else {
-                serde_json::json!([])
-            };
-            let mut value = serde_json::json!({
-                "records": records,
-                "owner_records": [{"owner": 1, "envelope_id": 10}],
-                "owner_errors": errors,
-                "owner_expected_connections": 2,
-                "owner_captured_connections": if state.partial_owner_export { 1 } else { 2 }
-            });
-            if let Some(metrics) = &state.write_wait_metrics {
-                value["write_wait_metrics"] = metrics.clone();
-            }
-            Ok(value)
-        }
-
-        async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {
-            self.inner.get(key).await
-        }
-
-        async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
-            self.inner.get_many(keys).await
-        }
-
-        async fn put(&self, key: Bytes, value: Bytes) -> BackendResult<()> {
-            self.record("put", None);
-            self.inner.put(key, value).await
-        }
-
-        async fn delete(&self, key: Bytes) -> BackendResult<()> {
-            self.record("delete", None);
-            self.inner.delete(key).await
-        }
-
-        async fn put_batch(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
-            self.record("put_batch", None);
-            self.inner.put_batch(entries).await
-        }
-
-        async fn traced_put(&self, key: Bytes, value: Bytes, id: u64) -> BackendResult<()> {
-            self.record("put", Some(id));
-            let gate = self.state.lock().unwrap().mutation_gate.take();
-            if let Some(gate) = gate {
-                let _ = gate.recv();
-            }
-            self.inner.put(key, value).await
-        }
-
-        async fn traced_delete(&self, key: Bytes, id: u64) -> BackendResult<()> {
-            self.record("delete", Some(id));
-            self.inner.delete(key).await
-        }
-
-        async fn traced_put_batch(&self, entries: &[(Bytes, Bytes)], id: u64) -> BackendResult<()> {
-            self.record("put_batch", Some(id));
-            self.inner.put_batch(entries).await
-        }
-    }
-
-    struct GatedBackend {
-        calls: AtomicUsize,
-        slow_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-        slow_release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-    }
-
-    #[test]
-    fn unsupported_peer_observation_is_explicitly_unavailable() {
-        let peer = GatedBackend {
-            calls: AtomicUsize::new(0),
-            slow_started: Mutex::new(None),
-            slow_release: Mutex::new(None),
-        };
-        let snapshot = peer.read_observation().unwrap();
-        let evidence = measurement_read_evidence(&snapshot, &snapshot, true, true);
-        assert_eq!(evidence["deltas"]["available"], false);
-        assert!(snapshot["error"].as_str().is_some());
-    }
-
-    impl KvBackend for GatedBackend {
-        fn info(&self) -> BackendInfo {
-            MemoryBackend::new(false, false).info()
-        }
-
-        async fn get(&self, _key: &[u8]) -> BackendResult<Option<Bytes>> {
-            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
-                if let Some(started) = self.slow_started.lock().unwrap().take() {
-                    let _ = started.send(());
-                }
-                let release = { self.slow_release.lock().unwrap().take().unwrap() };
-                let _ = release.await;
-            }
-            Ok(Some(Bytes::from_static(b"value")))
-        }
-
-        async fn put(&self, _key: Bytes, _value: Bytes) -> BackendResult<()> {
-            Ok(())
-        }
-
-        async fn delete(&self, _key: Bytes) -> BackendResult<()> {
-            Ok(())
-        }
-
-        async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
-            Ok(vec![None; keys.len()])
-        }
-
-        async fn put_batch(&self, _entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
-            Ok(())
-        }
-    }
-
-    fn read_test_config() -> RunConfig {
-        let mut config: RunConfig = serde_json::from_str(include_str!("../example.json")).unwrap();
-        config.dataset.keys = 1;
-        config.dataset.value_size = 256;
-        config.workload.batch_size = 2;
-        config.workload.mix = crate::config::OperationMix {
-            read: 1,
-            ..crate::config::OperationMix::default()
-        };
-        config.phases.warmup_operations = 0;
-        config.phases.aging_operations = 0;
-        config.phases.measurement_operations = 1;
-        config.execution.request_timeout_ms = 1000;
-        config.limits.deadline_seconds = 30;
-        config
-    }
-
-    fn measurement_outcomes(path: &Path) -> Vec<String> {
-        std::fs::read_to_string(path.join("samples.csv"))
-            .unwrap()
-            .lines()
-            .filter(|line| line.starts_with("measurement,"))
-            .map(|line| line.split(',').nth(2).unwrap().to_owned())
-            .collect()
-    }
-
-    /// Result tree of one test case. `Drop` removes the tree also when an
-    /// assertion panics, so a failing run cannot leave it behind.
-    fn result_directory(name: &str) -> tempfile::TempDir {
-        tempfile::TempDir::with_prefix(format!("kv-research-{name}-"))
-            .expect("create the result directory")
-    }
-
-    /// Hang guard for a test task that waits on a marker file another task
-    /// writes. The measurement gate bounds its own release wait with
-    /// `timeout_seconds`, so this cap only stops a stuck test: it is never the
-    /// expected wait and it must stay far above the gate timeout.
-    const MARKER_WAIT_HANG_GUARD: Duration = Duration::from_secs(120);
-
-    /// Wait until another task creates `marker`. The poll observes progress
-    /// (the file appears); only the cap treats a missing file as a failure.
-    async fn wait_for_marker(marker: &Path) {
-        let waited = tokio::time::timeout(MARKER_WAIT_HANG_GUARD, async {
-            while !marker.exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
-        assert!(
-            waited.is_ok(),
-            "marker {} was not created within {MARKER_WAIT_HANG_GUARD:?}",
-            marker.display()
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn background_health_failure_at_each_boundary_fails_and_preserves_reason() {
-        for boundary in 0..3 {
-            let guard = result_directory(&format!("background-health-{boundary}"));
-            let directory = guard.path().to_path_buf();
-            let mut backend = MemoryBackend::new(false, false);
-            backend.health_failure_at = Some(boundary);
-            let result = run(
-                backend,
-                read_test_config(),
-                &directory,
-                prometheus::Registry::new(),
-            )
-            .await;
-            assert!(result.is_err());
-            let summary: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(directory.join("summary.json")).unwrap())
-                    .unwrap();
-            assert_eq!(summary["status"], "failed");
-            let manifest: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(directory.join("manifest.json")).unwrap())
-                    .unwrap();
-            assert!(
-                manifest["run"]["qualification_failure"]
-                    .as_str()
-                    .unwrap()
-                    .contains("native flusher panic: background health regression")
-            );
-        }
-    }
-
-    struct ActiveCall(Arc<AtomicUsize>);
-    impl Drop for ActiveCall {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-
-    struct InterferenceBackend {
-        inner: Arc<MemoryBackend>,
-        read_delay: Duration,
-        put_delay: Duration,
-        active: Arc<AtomicUsize>,
-    }
-
-    impl InterferenceBackend {
-        async fn delay(&self, duration: Duration) -> ActiveCall {
-            self.active.fetch_add(1, Ordering::Relaxed);
-            let active = ActiveCall(Arc::clone(&self.active));
-            tokio::time::sleep(duration).await;
-            active
-        }
-    }
-
-    impl KvBackend for InterferenceBackend {
-        fn info(&self) -> BackendInfo {
-            self.inner.info()
-        }
-        async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {
-            let _active = self.delay(self.read_delay).await;
-            self.inner.get(key).await
-        }
-        async fn put(&self, key: Bytes, value: Bytes) -> BackendResult<()> {
-            let _active = self.delay(self.put_delay).await;
-            self.inner.put(key, value).await
-        }
-        async fn delete(&self, key: Bytes) -> BackendResult<()> {
-            self.inner.delete(key).await
-        }
-        async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
-            self.inner.get_many(keys).await
-        }
-        async fn put_batch(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
-            self.inner.put_batch(entries).await
-        }
-    }
-
-    fn interference_test_config() -> RunConfig {
-        let mut c = read_test_config();
-        c.case_id = Some("dual-stream-test".into());
-        c.key_namespace_hex = Some("01010101010101010101010101010101".into());
-        c.execution.mode = ExecutionMode::Interference;
-        c.execution.concurrency = 1;
-        c.execution.queue_capacity = 3;
-        c.phases.measurement_operations = 10_000;
-        c.interference = Some(crate::config::InterferenceConfig {
-            read_offered_per_second: 100,
-            read_queue_capacity: 2,
-            put_concurrency: 2,
-            duration_seconds: 1,
-            key_policy: crate::config::InterferenceKeyPolicy::DisjointReadPut,
-        });
-        c
-    }
-
-    #[tokio::test]
-    async fn interference_catches_up_late_reads_but_bounds_scheduler_lateness_and_puts() {
-        for lateness in [
-            Duration::from_millis(4),
-            INTERFERENCE_ARRIVAL_CATCH_UP + Duration::from_millis(10),
-        ] {
-            let guard = result_directory("interference-arrival-tail");
-            let directory = guard.path().to_path_buf();
-            let output = directory.join("result");
-            let mut config = interference_test_config();
-            let settings = config.interference.as_mut().unwrap();
-            settings.read_offered_per_second = 1000;
-            settings.read_queue_capacity = 1000;
-            let backend = Arc::new(MemoryBackend::new(false, false));
-            let mut reporter =
-                Reporter::create(&output, prometheus::Registry::new(), "arrival-tail".into())
-                    .unwrap();
-            let mut generator = WorkloadGenerator::new(
-                1,
-                1,
-                config.workload.mix.clone(),
-                2,
-                crate::config::KeyDistribution::Uniform,
-                config.workload.put_key_policy,
-                Arc::new(AtomicU64::new(0)),
-            );
-            let origin = Instant::now();
-            let oracle = Arc::new(KeyOracle::new(false, 0, false).unwrap());
-            let mut phase = Box::pin(run_interference_phase(
-                &backend,
-                &config,
-                &[1; 16],
-                &mut generator,
-                origin,
-                origin + Duration::from_secs(5),
-                &oracle,
-                &mut reporter,
-            ));
-            // The phase uses std::Instant, so pause polling, not the Tokio clock.
-            // Workers may finish, but the scheduler cannot offer another arrival.
-            std::future::poll_fn(|cx| {
-                let data = backend.data.lock().unwrap();
-                let polled = phase.as_mut().poll(cx);
-                drop(data);
-                assert!(polled.is_pending());
-                std::task::Poll::Ready(())
-            })
-            .await;
-            sleep_until(TokioInstant::from_std(
-                Instant::now() + Duration::from_secs(1) + lateness,
-            ))
-            .await;
-            let (result, status) = phase.await;
-            if lateness < INTERFERENCE_ARRIVAL_CATCH_UP {
-                status.unwrap();
-                assert_eq!(result.read.offered, 1000);
-                assert_eq!(result.read.rejected, 0);
-            } else {
-                let error = status.unwrap_err().to_string();
-                assert!(
-                    error
-                        .starts_with("interference arrival scheduler missed the admission window:")
-                );
-                assert!(error.contains("lateness_ns="));
-                assert!(error.contains(&format!("offered={}, planned=1000", result.read.offered)));
-                assert!(result.read.offered < 1000);
-            }
-            assert!(result.measurement_drained);
-            assert_eq!(result.read.admitted, result.read.completed);
-            assert_eq!(result.put.admitted, result.put.completed);
-            assert_eq!(result.put.offered, 2);
-            let summary = RunSummary {
-                status: "completed".into(),
-                durability: serde_json::json!({}),
-                started_unix_seconds: 0.0,
-                finished_unix_seconds: 0.0,
-                backend: backend.info(),
-                execution: serde_json::json!({}),
-                phase_counts: serde_json::json!({}),
-                distributions: reporter.distribution_summaries(),
-                limitations: Vec::new(),
-            };
-            reporter
-                .finish(&summary, false, &serde_json::json!({}))
-                .unwrap();
-            let admission_end_ns = result.window_start_ns + 1_000_000_000;
-            let samples = std::fs::read_to_string(output.join("samples.csv")).unwrap();
-            let mut last_read = None;
-            for row in samples.lines().skip(1) {
-                let fields: Vec<_> = row.split(',').collect();
-                let scheduled: u64 = fields[3].parse().unwrap();
-                assert!(scheduled < admission_end_ns);
-                if fields[15] == "read" {
-                    last_read = Some((scheduled, fields[9].parse::<u64>().unwrap()));
-                } else {
-                    assert_eq!(fields[15], "put");
-                }
-            }
-            if lateness < INTERFERENCE_ARRIVAL_CATCH_UP {
-                let (scheduled, scheduling_ns) = last_read.unwrap();
-                assert_eq!(scheduled, admission_end_ns - 1_000_000);
-                assert!(scheduling_ns >= duration_ns(lateness) + 1_000_000);
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn interference_keeps_read_arrivals_independent_of_slow_puts_and_drains() {
-        for read_delay in [Duration::ZERO, Duration::from_millis(40)] {
-            let guard = result_directory("interference-streams");
-            let directory = guard.path().to_path_buf();
-            let output = directory.join("result");
-            let config = interference_test_config();
-            let inner = Arc::new(MemoryBackend::new(false, false));
-            let active = Arc::new(AtomicUsize::new(0));
-            let backend = InterferenceBackend {
-                inner: Arc::clone(&inner),
-                read_delay,
-                put_delay: Duration::from_millis(30),
-                active: Arc::clone(&active),
-            };
-            run(
-                backend,
-                config.clone(),
-                &output,
-                prometheus::Registry::new(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(active.load(Ordering::Relaxed), 0);
-            let result: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(output.join("interference_result.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(result["measurement_drained"], true);
-            assert_eq!(result["read"]["offered"], 100);
-            assert_eq!(result["read_offered_per_second"], 100);
-            let start = result["window_start_ns"].as_u64().unwrap();
-            let end = result["window_end_ns"].as_u64().unwrap();
-            assert_eq!(result["measurement_elapsed_ns"], end - start);
-            for stream in ["read", "put"] {
-                let s = &result[stream];
-                assert_eq!(
-                    s["offered"].as_u64().unwrap(),
-                    s["admitted"].as_u64().unwrap() + s["rejected"].as_u64().unwrap()
-                );
-                assert_eq!(s["admitted"], s["completed"]);
-                assert_eq!(s["successful"], s["completed"]);
-                assert_eq!(s["failed"], 0);
-                assert!(s["first_dispatch_ns"].as_u64().unwrap() >= start);
-                assert!(s["last_completion_ns"].as_u64().unwrap() <= end);
-            }
-            assert_eq!(result["put"]["rejected"], 0);
-            if !read_delay.is_zero() {
-                assert!(result["read"]["rejected"].as_u64().unwrap() > 0);
-            }
-            let overlap_start = result["read"]["first_dispatch_ns"]
-                .as_u64()
-                .unwrap()
-                .max(result["put"]["first_dispatch_ns"].as_u64().unwrap());
-            let overlap_end = result["read"]["last_completion_ns"]
-                .as_u64()
-                .unwrap()
-                .min(result["put"]["last_completion_ns"].as_u64().unwrap());
-            assert!(overlap_end - overlap_start > 800_000_000);
-            let samples = std::fs::read_to_string(output.join("samples.csv")).unwrap();
-            let mut read_arrivals = Vec::new();
-            let mut stream_rows = [0_u64; 2];
-            for line in samples
-                .lines()
-                .skip(1)
-                .filter(|line| line.starts_with("measurement,"))
-            {
-                let fields: Vec<_> = line.split(',').collect();
-                let scheduled: u64 = fields[3].parse().unwrap();
-                let completed: u64 = fields[6].parse().unwrap();
-                let response: u64 = fields[8].parse().unwrap();
-                assert_eq!(response, completed - scheduled);
-                if fields[15] == "read" {
-                    read_arrivals.push(scheduled);
-                    stream_rows[0] += 1;
-                } else {
-                    assert_eq!(fields[15], "put");
-                    stream_rows[1] += 1;
-                }
-                assert_eq!(fields[1], fields[15]);
-                if fields[5] == "true" {
-                    let dispatch: u64 = fields[4].parse().unwrap();
-                    assert_eq!(fields[7].parse::<u64>().unwrap(), completed - dispatch);
-                    assert_eq!(fields[9].parse::<u64>().unwrap(), dispatch - scheduled);
-                }
-            }
-            read_arrivals.sort_unstable();
-            assert_eq!(
-                read_arrivals,
-                (0..100)
-                    .map(|index| start + index * 10_000_000)
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(stream_rows[0], 100);
-            assert_eq!(stream_rows[1], result["put"]["offered"].as_u64().unwrap());
-            // The fake backend acknowledges only after storing each new value.
-            let data = inner.data.lock().unwrap();
-            for id in 0..result["put"]["successful"].as_u64().unwrap() + 1 {
-                assert_eq!(
-                    data.get(key_bytes(&[1; 16], config.seed, id).as_ref())
-                        .unwrap(),
-                    &value_bytes(
-                        &[1; 16],
-                        config.seed,
-                        id,
-                        config.dataset.value_size,
-                        config.dataset.entropy
-                    )
-                );
-            }
-            drop(data);
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stalled_sample_writer_fails_interference_without_delaying_admission_or_drain() {
-        let guard = result_directory("interference-stalled-writer");
-        let directory = guard.path().to_path_buf();
-        let output = directory.join("result");
-        let mut config = interference_test_config();
-        config.interference.as_mut().unwrap().duration_seconds = 20;
-        let backend = Arc::new(InterferenceBackend {
-            inner: Arc::new(MemoryBackend::new(false, false)),
-            read_delay: Duration::from_millis(20),
-            put_delay: Duration::from_millis(30),
-            active: Arc::new(AtomicUsize::new(0)),
-        });
-        let mut reporter = Reporter::create(
-            &output,
-            prometheus::Registry::new(),
-            "stalled-writer".into(),
-        )
-        .unwrap();
-        // Keep the bounded receiver alive but never consume a row.
-        let stalled_writer = reporter.stall_sample_writer_for_test();
-        let mut generator = WorkloadGenerator::new(
-            1,
-            1,
-            config.workload.mix.clone(),
-            2,
-            crate::config::KeyDistribution::Uniform,
-            config.workload.put_key_policy,
-            Arc::new(AtomicU64::new(0)),
-        );
-        let origin = Instant::now();
-        let oracle = Arc::new(KeyOracle::new(false, 0, false).unwrap());
-        let (result, status) = tokio::time::timeout(
-            Duration::from_secs(2),
-            run_interference_phase(
-                &backend,
-                &config,
-                &[1; 16],
-                &mut generator,
-                origin,
-                origin + Duration::from_secs(5),
-                &oracle,
-                &mut reporter,
-            ),
-        )
-        .await
-        .expect("telemetry saturation must not await the stalled consumer");
-        assert!(
-            status
-                .unwrap_err()
-                .to_string()
-                .contains("interference telemetry admission failed")
-        );
-        assert!(result.read.offered < 2000);
-        assert!(result.measurement_drained);
-        assert_eq!(result.read.admitted, result.read.completed);
-        assert_eq!(result.put.admitted, result.put.completed);
-        assert_eq!(backend.active.load(Ordering::Relaxed), 0);
-        assert_eq!(Arc::strong_count(&backend), 1);
-        let summary = RunSummary {
-            status: "failed".into(),
-            durability: serde_json::json!({}),
-            started_unix_seconds: 0.0,
-            finished_unix_seconds: 0.0,
-            backend: backend.info(),
-            execution: serde_json::json!({}),
-            phase_counts: serde_json::json!({}),
-            distributions: reporter.distribution_summaries(),
-            limitations: Vec::new(),
-        };
-        assert!(
-            reporter
-                .finish(
-                    &summary,
-                    true,
-                    &serde_json::json!({"interference":{"schema_version":1}})
-                )
-                .is_err()
-        );
-        drop(stalled_writer);
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(output.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(manifest["status"], "failed");
-        assert_eq!(manifest["raw_samples_complete"], false);
-        assert_eq!(manifest["sample_writer_backpressure_events"], 0);
-        assert!(
-            manifest["sample_writer_admission"]["submit_errors"]
-                .as_u64()
-                .unwrap()
-                > 0
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn interference_timeouts_cancel_async_calls_and_leave_no_pending_work() {
-        for (timeout_ms, deadline_ms) in [(10, 5000), (1000, 50)] {
-            let guard = result_directory("interference-timeout");
-            let directory = guard.path().to_path_buf();
-            let mut config = interference_test_config();
-            config.execution.request_timeout_ms = timeout_ms;
-            let backend = Arc::new(InterferenceBackend {
-                inner: Arc::new(MemoryBackend::new(false, false)),
-                read_delay: Duration::from_secs(60),
-                put_delay: Duration::from_secs(60),
-                active: Arc::new(AtomicUsize::new(0)),
-            });
-            let mut reporter = Reporter::create(
-                &directory.join("result"),
-                prometheus::Registry::new(),
-                "timeout-test".into(),
-            )
-            .unwrap();
-            let mut generator = WorkloadGenerator::new(
-                1,
-                1,
-                config.workload.mix.clone(),
-                2,
-                crate::config::KeyDistribution::Uniform,
-                config.workload.put_key_policy,
-                Arc::new(AtomicU64::new(0)),
-            );
-            let origin = Instant::now();
-            let oracle = Arc::new(KeyOracle::new(false, 0, false).unwrap());
-            let (result, status) = run_interference_phase(
-                &backend,
-                &config,
-                &[1; 16],
-                &mut generator,
-                origin,
-                origin + Duration::from_millis(deadline_ms),
-                &oracle,
-                &mut reporter,
-            )
-            .await;
-            assert_eq!(status.is_ok(), deadline_ms == 5000);
-            assert!(result.measurement_drained);
-            if deadline_ms == 5000 {
-                assert_eq!(result.read.offered, 100);
-            } else {
-                assert!(result.read.offered < 100);
-            }
-            assert_eq!(result.read.admitted, result.read.completed);
-            assert_eq!(result.put.admitted, result.put.completed);
-            assert_eq!(result.read.successful + result.put.successful, 0);
-            assert_eq!(backend.active.load(Ordering::Relaxed), 0);
-            assert!(Arc::strong_count(&backend) == 1);
-            let summary = RunSummary {
-                status: "failed".into(),
-                durability: serde_json::json!({}),
-                started_unix_seconds: 0.0,
-                finished_unix_seconds: 0.0,
-                backend: backend.info(),
-                execution: serde_json::json!({}),
-                phase_counts: serde_json::json!({}),
-                distributions: reporter.distribution_summaries(),
-                limitations: Vec::new(),
-            };
-            reporter
-                .finish(&summary, true, &serde_json::json!({}))
-                .unwrap();
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn interference_native_barrier_puts_survive_local_reopen() {
-        let guard = result_directory("interference-native-barrier");
-        let directory = guard.path().to_path_buf();
-        let output = directory.join("result");
-        let mut config = interference_test_config();
-        config.phases.measurement_operations = 1_000_000;
-        config.limits.max_operations = 1_000_001;
-        config.backend.options = serde_json::json!({
-            "path":directory.join("data"), "key_count":1_000_001,
-            "durability":"value_wal_barrier", "native_wal_geometry":"small",
-        });
-        let backend =
-            crate::backends::native::open(&config.backend.options, &prometheus::Registry::new())
-                .await
-                .unwrap();
-        run(
-            backend,
-            config.clone(),
-            &output,
-            prometheus::Registry::new(),
-        )
-        .await
-        .unwrap();
-        let result: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(output.join("interference_result.json")).unwrap(),
-        )
-        .unwrap();
-        let puts = result["put"]["successful"].as_u64().unwrap();
-        assert!(puts > 0);
-        assert_eq!(result["put"]["admitted"], puts);
-        let reopened =
-            crate::backends::native::open(&config.backend.options, &prometheus::Registry::new())
-                .await
-                .unwrap();
-        for id in 0..=puts {
-            assert_eq!(
-                reopened
-                    .get(key_bytes(&[1; 16], config.seed, id).as_ref())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                value_bytes(
-                    &[1; 16],
-                    config.seed,
-                    id,
-                    config.dataset.value_size,
-                    config.dataset.entropy
-                )
-            );
-        }
-        reopened.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn interference_safety_ceiling_fails_closed_and_still_drains_both_streams() {
-        let guard = result_directory("interference-ceiling");
-        let directory = guard.path().to_path_buf();
-        let output = directory.join("result");
-        let mut config = interference_test_config();
-        config.phases.measurement_operations = 101;
-        let error = run(
-            MemoryBackend::new(false, false),
-            config,
-            &output,
-            prometheus::Registry::new(),
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("operation safety bound"));
-        let result: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(output.join("interference_result.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(result["measurement_drained"], true);
-        for stream in ["read", "put"] {
-            assert_eq!(result[stream]["admitted"], result[stream]["completed"]);
-            assert_eq!(result[stream]["failed"], 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn write_wait_export_preserves_exact_finish_values_and_legacy_gating() {
-        let metrics = serde_json::json!({
-            "enabled": true, "saturated": false, "complete": true,
-            "windows": (["owner_enqueue_to_dequeue", "admitted_to_append_enqueue", "harvest_to_durable"].map(|wait| serde_json::json!({
-                "wait":wait, "observations": 5, "depth_sum": 9, "depth_max": 3, "wake_attempts": 4, "wake_coalesced": 2,
-            }))),
-        });
-        for focused in [false, true] {
-            let guard = result_directory("write-wait-export");
-            let directory = guard.path().to_path_buf();
-            let output = directory.join("result");
-            let mut config = read_test_config();
-            config.backend.kind = "tidehunter".into();
-            config.diagnostics.write_timeline_limit = 2;
-            config.case_id = focused.then(|| "g9-test".into());
-            let state = Arc::new(Mutex::new(TimelineTestState {
-                write_wait_metrics: Some(metrics.clone()),
-                ..TimelineTestState::default()
-            }));
-            let backend = TimelineTestBackend {
-                inner: MemoryBackend::new(false, false),
-                state: Arc::clone(&state),
-            };
-            run(backend, config, &output, prometheus::Registry::new())
-                .await
-                .unwrap();
-            assert_eq!(state.lock().unwrap().finishes, 1);
-            let path = output.join("write_wait_metrics.json");
-            assert_eq!(path.exists(), focused);
-            if focused {
-                let value: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-                assert_eq!(value.as_object().unwrap().len(), 6);
-                assert_eq!(value["schema_version"], 1);
-                assert_eq!(value["case_id"], "g9-test");
-                assert_eq!(value["enabled"], metrics["enabled"]);
-                assert_eq!(value["saturated"], metrics["saturated"]);
-                assert_eq!(value["complete"], metrics["complete"]);
-                assert_eq!(value["windows"], metrics["windows"]);
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn idle_worker_starts_replacement_while_first_request_is_gated() {
-        let guard = result_directory("idle-worker-progress");
-        let directory = guard.path().to_path_buf();
-        let output = directory.join("result");
-        let mut config: RunConfig = serde_json::from_str(include_str!("../example.json")).unwrap();
-        config.execution.concurrency = 2;
-        config.execution.queue_capacity = 2;
-        config.execution.request_timeout_ms = 30_000;
-        let (slow_started_tx, slow_started_rx) = tokio::sync::oneshot::channel();
-        let (slow_release_tx, slow_release_rx) = tokio::sync::oneshot::channel();
-        let backend = Arc::new(GatedBackend {
-            calls: AtomicUsize::new(0),
-            slow_started: Mutex::new(Some(slow_started_tx)),
-            slow_release: Mutex::new(Some(slow_release_rx)),
-        });
-        let mut reporter = Reporter::create(
-            &output,
-            prometheus::Registry::new(),
-            "gated-test".to_owned(),
-        )
-        .unwrap();
-        let origin = Instant::now();
-        let deadline = origin + Duration::from_secs(30);
-        let oracle = Arc::new(KeyOracle::new(false, 0, false).unwrap());
-        let mut pool = WorkerPool::new(&backend, &config, &[0; 16], origin, &oracle).unwrap();
-        let read = |id| WorkItem {
-            operation: OperationKind::Read,
-            keys: vec![id],
-        };
-
-        pool.try_dispatch(read(0), "measurement", 0, deadline, false, None)
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), slow_started_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        pool.try_dispatch(read(1), "measurement", 0, deadline, false, None)
-            .unwrap();
-        let fast = tokio::time::timeout(Duration::from_secs(5), pool.receive())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(fast.id, 1);
-        pool.record_completion(fast, &mut reporter).await.unwrap();
-
-        pool.try_dispatch(read(2), "measurement", 0, deadline, false, None)
-            .unwrap();
-        let replacement = tokio::time::timeout(Duration::from_secs(5), pool.receive()).await;
-        let (replacement, completed_while_slow_pending) = match replacement {
-            Ok(Ok(completion)) => {
-                let completion_id = completion.id;
-                (
-                    Some(completion),
-                    completion_id == 2 && pool.pending.contains_key(&0),
-                )
-            }
-            Ok(Err(_)) | Err(_) => (None, false),
-        };
-        let _ = slow_release_tx.send(());
-        let slow = pool.receive().await.unwrap();
-        let slow_id = slow.id;
-        pool.record_completion(slow, &mut reporter).await.unwrap();
-        let replacement_id = if let Some(completion) = replacement {
-            let id = completion.id;
-            pool.record_completion(completion, &mut reporter)
-                .await
-                .unwrap();
-            id
-        } else {
-            let completion = pool.receive().await.unwrap();
-            let id = completion.id;
-            pool.record_completion(completion, &mut reporter)
-                .await
-                .unwrap();
-            id
-        };
-        pool.shutdown(true);
-        drop(pool);
-        drop(reporter);
-        assert!(completed_while_slow_pending);
-        assert_eq!(slow_id, 0);
-        assert_eq!(replacement_id, 2);
-    }
-
-    #[tokio::test]
-    async fn full_preload_missing_scalar_read_is_wrong_value() {
-        let guard = result_directory("full-preload-missing-read");
-        let directory = guard.path().to_path_buf();
-        let mut config = read_test_config();
-        config.phases.preload = true;
-        let output = directory.join("result");
-        let result = run(
-            MemoryBackend::omitting_put(5),
-            config,
-            &output,
-            prometheus::Registry::new(),
-        )
-        .await;
-        let outcomes = measurement_outcomes(&output);
-        assert!(result.is_err());
-        assert_eq!(outcomes, ["wrong_value"]);
-    }
-
-    #[tokio::test]
-    async fn full_preload_missing_get_many_value_is_wrong_value() {
-        let guard = result_directory("full-preload-missing-many");
-        let directory = guard.path().to_path_buf();
-        let mut config = read_test_config();
-        config.dataset.keys = 2;
-        config.workload.mix = crate::config::OperationMix {
-            get_many: 1,
-            ..crate::config::OperationMix::default()
-        };
-        config.seed = (0..10_000)
-            .find(|seed| {
-                let mut generator = WorkloadGenerator::new(
-                    *seed ^ 0x6b76_7265_7365_6172,
-                    config.dataset.keys,
-                    config.workload.mix.clone(),
-                    config.workload.batch_size,
-                    config.workload.distribution.clone(),
-                    config.workload.put_key_policy,
-                    Arc::new(AtomicU64::new(0)),
-                );
-                let keys = generator.next_item().unwrap().keys;
-                keys.contains(&0) && keys.contains(&1)
-            })
-            .expect("small deterministic seed search finds both dataset keys");
-        let output = directory.join("result");
-        let result = run(
-            MemoryBackend::omitting_put(5),
-            config,
-            &output,
-            prometheus::Registry::new(),
-        )
-        .await;
-        let outcomes = measurement_outcomes(&output);
-        assert!(result.is_err());
-        assert_eq!(outcomes, ["wrong_value"]);
-    }
-
-    #[tokio::test]
-    async fn partial_preload_missing_scalar_read_remains_success() {
-        let guard = result_directory("partial-preload-missing-read");
-        let directory = guard.path().to_path_buf();
-        let mut config = read_test_config();
-        config.phases.preload = false;
-        let output = directory.join("result");
-        let result = run(
-            MemoryBackend::new(false, false),
-            config,
-            &output,
-            prometheus::Registry::new(),
-        )
-        .await;
-        let outcomes = measurement_outcomes(&output);
-        assert!(result.is_ok());
-        assert_eq!(outcomes, ["success"]);
-    }
-
-    #[tokio::test]
-    async fn aging_delete_keeps_later_missing_read_valid() {
-        let guard = result_directory("aging-delete-missing-read");
-        let directory = guard.path().to_path_buf();
-        let mut config = read_test_config();
-        config.workload.mix = crate::config::OperationMix {
-            read: 1,
-            delete: 1,
-            ..crate::config::OperationMix::default()
-        };
-        config.phases.aging_operations = 1;
-        config.phases.measurement_operations = 1;
-        config.seed = (0..10_000)
-            .find(|seed| {
-                let mut generator = WorkloadGenerator::new(
-                    *seed ^ 0x6b76_7265_7365_6172,
-                    config.dataset.keys,
-                    config.workload.mix.clone(),
-                    config.workload.batch_size,
-                    config.workload.distribution.clone(),
-                    config.workload.put_key_policy,
-                    Arc::new(AtomicU64::new(0)),
-                );
-                generator.next_item().unwrap().operation == OperationKind::Delete
-                    && generator.next_item().unwrap().operation == OperationKind::Read
-            })
-            .expect("small deterministic seed search finds delete then read");
-        let output = directory.join("result");
-        let result = run(
-            MemoryBackend::new(false, false),
-            config,
-            &output,
-            prometheus::Registry::new(),
-        )
-        .await;
-        let outcomes = measurement_outcomes(&output);
-        assert!(result.is_ok());
-        assert_eq!(outcomes, ["success"]);
-    }
-
-    #[tokio::test]
-    async fn mixed_delete_run_fails_when_a_never_deleted_key_is_lost() {
-        let guard = result_directory("mixed-delete-lost-key");
-        let directory = guard.path().to_path_buf();
-        let mut config = read_test_config();
-        config.dataset.keys = 2;
-        config.execution.concurrency = 1;
-        config.execution.queue_capacity = 1;
-        config.workload.mix = crate::config::OperationMix {
-            read: 1,
-            delete: 1,
-            ..crate::config::OperationMix::default()
-        };
-        // The only measured operation reads key 0, which the backend lost and nothing deleted.
-        config.seed = (0..10_000)
-            .find(|seed| {
-                let mut generator = WorkloadGenerator::new(
-                    *seed ^ 0x6b76_7265_7365_6172,
-                    config.dataset.keys,
-                    config.workload.mix.clone(),
-                    config.workload.batch_size,
-                    config.workload.distribution.clone(),
-                    config.workload.put_key_policy,
-                    Arc::new(AtomicU64::new(0)),
-                );
-                let item = generator.next_item().unwrap();
-                item.operation == OperationKind::Read && item.keys == [0]
-            })
-            .expect("small deterministic seed search finds a read of key 0");
-        let output = directory.join("result");
-        // Qualification issues five puts, so put number 5 is the first preload put (key 0).
-        let result = run(
-            MemoryBackend::omitting_put(5),
-            config,
-            &output,
-            prometheus::Registry::new(),
-        )
-        .await;
-        let outcomes = measurement_outcomes(&output);
-        assert!(result.is_err());
-        assert_eq!(outcomes, ["wrong_value"]);
-    }
-
-    #[tokio::test]
-    async fn samples_carry_a_worker_release_clock_after_the_api_boundary() {
-        let guard = result_directory("worker-release-clock");
-        let directory = guard.path().to_path_buf();
-        let output = directory.join("result");
-        let result = run(
-            MemoryBackend::new(false, false),
-            read_test_config(),
-            &output,
-            prometheus::Registry::new(),
-        )
-        .await;
-        assert!(result.is_ok());
-        let samples = std::fs::read_to_string(output.join("samples.csv")).unwrap();
-        let mut lines = samples.lines();
-        let columns: Vec<_> = lines.next().unwrap().split(',').collect();
-        let completed = columns.iter().position(|c| *c == "completed_ns").unwrap();
-        let released = columns.iter().position(|c| *c == "released_ns").unwrap();
-        let mut rows = 0_u64;
-        for line in lines {
-            let fields: Vec<_> = line.split(',').collect();
-            let completed: u64 = fields[completed].parse().unwrap();
-            let released: u64 = fields[released].parse().unwrap();
-            assert!(released >= completed, "{line}");
-            rows += 1;
-        }
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(output.join("manifest.json")).unwrap()).unwrap();
-        assert!(rows > 0);
-        assert_eq!(
-            manifest["worker_release"]["samples"],
-            manifest["completed_operations"]
-        );
-        assert!(manifest["sample_writer_admission"]["stall_events"].is_u64());
-    }
-
-    #[test]
-    fn completed_delete_explains_absence_until_a_clean_put_restores_the_key() {
-        let oracle = KeyOracle::new(true, 2, true).unwrap();
-        assert!(!oracle.absence_allowed(0, oracle.snapshot(0)));
-        oracle.begin_delete(0);
-        oracle.end_delete(0, true);
-        assert!(oracle.absence_allowed(0, oracle.snapshot(0)));
-        assert!(!oracle.absence_allowed(1, oracle.snapshot(1)));
-        let ticket = oracle.begin_put(0);
-        oracle.end_put(0, ticket, true);
-        assert!(!oracle.absence_allowed(0, oracle.snapshot(0)));
-    }
-
-    #[test]
-    fn put_overlapping_a_delete_cannot_restore_the_guarantee() {
-        let oracle = KeyOracle::new(true, 1, true).unwrap();
-        // Delete in flight when the put starts: the delete may take effect after the put.
-        oracle.begin_delete(0);
-        let ticket = oracle.begin_put(0);
-        oracle.end_delete(0, true);
-        oracle.end_put(0, ticket, true);
-        assert!(oracle.absence_allowed(0, oracle.snapshot(0)));
-        // Delete starting during a later clean put.
-        let ticket = oracle.begin_put(0);
-        assert!(!ticket.overlapped_delete);
-        oracle.begin_delete(0);
-        oracle.end_put(0, ticket, true);
-        oracle.end_delete(0, true);
-        assert!(oracle.absence_allowed(0, oracle.snapshot(0)));
-        // An unacknowledged put never restores presence.
-        let ticket = oracle.begin_put(0);
-        oracle.end_put(0, ticket, false);
-        assert!(oracle.absence_allowed(0, oracle.snapshot(0)));
-    }
-
-    #[test]
-    fn read_spanning_a_delete_cycle_may_see_absence() {
-        let oracle = KeyOracle::new(true, 1, true).unwrap();
-        let before = oracle.snapshot(0);
-        // Delete and a clean rewrite both finish inside the read interval.
-        oracle.begin_delete(0);
-        oracle.end_delete(0, true);
-        let ticket = oracle.begin_put(0);
-        oracle.end_put(0, ticket, true);
-        assert!(oracle.absence_allowed(0, before));
-        assert!(!oracle.absence_allowed(0, oracle.snapshot(0)));
-        // A delete still in flight at the end of the read also explains absence.
-        let before = oracle.snapshot(0);
-        oracle.begin_delete(0);
-        assert!(oracle.absence_allowed(0, before));
-    }
-
-    #[test]
-    fn delete_with_unknown_outcome_keeps_absence_allowed_forever() {
-        let oracle = KeyOracle::new(true, 1, true).unwrap();
-        oracle.begin_delete(0);
-        oracle.end_delete(0, false);
-        let ticket = oracle.begin_put(0);
-        oracle.end_put(0, ticket, true);
-        assert!(oracle.absence_allowed(0, oracle.snapshot(0)));
-    }
-
-    #[test]
-    fn oracle_without_baseline_accepts_absence_and_without_deletes_rejects_it() {
-        let unchecked = KeyOracle::new(false, 4, true).unwrap();
-        assert!(unchecked.absence_allowed(3, unchecked.snapshot(3)));
-        let strict = KeyOracle::new(true, 4, false).unwrap();
-        assert!(!strict.tracks_mutations());
-        assert!(!strict.absence_allowed(3, strict.snapshot(3)));
-    }
-
-    #[test]
-    fn read_overlapping_a_put_may_see_absence_but_not_before_or_after() {
-        let oracle = KeyOracle::new(true, 1, true).unwrap();
-        // Put in flight when the read starts.
-        let ticket = oracle.begin_put(0);
-        let before = oracle.snapshot(0);
-        oracle.end_put(0, ticket, true);
-        assert!(oracle.absence_allowed(0, before));
-        // Put starts and ends inside the read interval.
-        let before = oracle.snapshot(0);
-        let ticket = oracle.begin_put(0);
-        oracle.end_put(0, ticket, true);
-        assert!(oracle.absence_allowed(0, before));
-        // Put still in flight when the read returns.
-        let before = oracle.snapshot(0);
-        let ticket = oracle.begin_put(0);
-        assert!(oracle.absence_allowed(0, before));
-        // A put that finished before the read began explains nothing.
-        oracle.end_put(0, ticket, false);
-        assert!(!oracle.absence_allowed(0, oracle.snapshot(0)));
-    }
-
-    /// Reads return nothing (a lost key); the put blocks until released.
-    struct OverlapBackend {
-        started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-        release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-    }
-
-    impl OverlapBackend {
-        async fn gate(&self) {
-            let started = self.started.lock().unwrap().take();
-            if let Some(started) = started {
-                let _ = started.send(());
-            }
-            let release = self.release.lock().unwrap().take();
-            if let Some(release) = release {
-                let _ = release.await;
-            }
-        }
-    }
-    impl KvBackend for OverlapBackend {
-        fn info(&self) -> BackendInfo {
-            MemoryBackend::new(false, false).info()
-        }
-        async fn get(&self, _key: &[u8]) -> BackendResult<Option<Bytes>> {
-            Ok(None)
-        }
-        async fn put(&self, _key: Bytes, _value: Bytes) -> BackendResult<()> {
-            self.gate().await;
-            Ok(())
-        }
-        async fn delete(&self, _key: Bytes) -> BackendResult<()> {
-            Ok(())
-        }
-        async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
-            Ok(vec![None; keys.len()])
-        }
-        async fn put_batch(&self, _entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
-            self.gate().await;
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn gated_put_explains_an_absent_read_only_while_it_is_in_flight() {
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let backend = OverlapBackend {
-            started: Mutex::new(Some(started_tx)),
-            release: Mutex::new(Some(release_rx)),
-        };
-        let config = read_test_config();
-        let oracle = KeyOracle::new(true, 1, true).unwrap();
-        let origin = Instant::now();
-        let deadline = origin + Duration::from_secs(30);
-        let run = |operation| {
-            execute_item(
-                &backend,
-                &config,
-                &[0; 16],
-                WorkItem {
-                    operation,
-                    keys: vec![0],
-                },
-                false,
-                None,
-                "measurement",
-                0,
-                origin,
-                deadline,
-                &oracle,
-                Arc::new(AtomicU64::new(0)),
-            )
-        };
-        let (put, during) = tokio::join!(run(OperationKind::Put), async {
-            started_rx.await.unwrap();
-            let sample = run(OperationKind::Read).await;
-            release_tx.send(()).unwrap();
-            sample
-        });
-        let after = run(OperationKind::Read).await;
-        assert_eq!(put.outcome, "success");
-        assert_eq!(
-            during.outcome, "success",
-            "absence during the put is explained"
-        );
-        assert_eq!(
-            after.outcome, "wrong_value",
-            "the same lost key after the put is not"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_batch_repeating_one_key_is_one_in_flight_put() {
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let backend = OverlapBackend {
-            started: Mutex::new(Some(started_tx)),
-            release: Mutex::new(Some(release_rx)),
-        };
-        let config = read_test_config();
-        let oracle = KeyOracle::new(true, 1, true).unwrap();
-        let origin = Instant::now();
-        // Far more members than workers, all naming key 0: counted per member this would be 2048.
-        let members = 2048;
-        let put = execute_item(
-            &backend,
-            &config,
-            &[0; 16],
-            WorkItem {
-                operation: OperationKind::PutBatch,
-                keys: vec![0; members],
-            },
-            false,
-            None,
-            "measurement",
-            0,
-            origin,
-            origin + Duration::from_secs(60),
-            &oracle,
-            Arc::new(AtomicU64::new(0)),
-        );
-        let observe = async {
-            started_rx.await.unwrap();
-            let during = oracle.snapshot(0);
-            release_tx.send(()).unwrap();
-            during
-        };
-        let (_, during) = tokio::join!(put, observe);
-        assert_eq!(inflight(during.puts), 1);
-        assert_eq!(epoch(during.puts), 1);
-        assert_eq!(oracle.snapshot(0).puts & INFLIGHT_MASK, 0);
-        assert!(oracle.ensure_capacity(4096).is_ok());
-        assert!(
-            oracle
-                .ensure_capacity(usize::try_from(INFLIGHT_MASK).unwrap())
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn run_refuses_a_tier_the_backend_receipt_does_not_confirm() {
-        let guard = result_directory("tier-unconfirmed");
-        let directory = guard.path().to_path_buf();
-        let mut config = read_test_config();
-        config.backend.kind = "tidehunter".to_owned();
-        config.backend.options = serde_json::json!({"durability_tier": "synchronous"});
-        let output = directory.join("result");
-        // The test backend reports the native tier, so a synchronous request must not run.
-        let result = run(
-            MemoryBackend::new(false, false),
-            config,
-            &output,
-            prometheus::Registry::new(),
-        )
-        .await;
-        let created = output.exists();
-        assert!(result.is_err());
-        assert!(!created, "no artifact may describe an unconfirmed tier");
-    }
-
-    #[tokio::test]
-    async fn confirmed_tier_and_cohort_are_recorded_in_summary_and_manifest() {
-        let guard = result_directory("tier-confirmed");
-        let directory = guard.path().to_path_buf();
-        let mut config = read_test_config();
-        config.backend.kind = "tidehunter".to_owned();
-        let output = directory.join("result");
-        let result = run(
-            MemoryBackend::new(false, false),
-            config,
-            &output,
-            prometheus::Registry::new(),
-        )
-        .await;
-        let read = |name: &str| -> serde_json::Value {
-            serde_json::from_slice(&std::fs::read(output.join(name)).unwrap()).unwrap()
-        };
-        let (summary, manifest) = (read("summary.json"), read("manifest.json"));
-        assert!(result.is_ok());
-        for durability in [&summary["durability"], &manifest["durability"]] {
-            assert_eq!(durability["tier"], "native");
-            assert_eq!(durability["comparison_cohort"], "native_pagecache");
-        }
-        assert_eq!(manifest["run"]["durability"], summary["durability"]);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn open_loop_completions_do_not_release_future_arrivals() {
-        let guard = result_directory("arrivals");
-        let directory = guard.path().to_path_buf();
-        let output = directory.join("result");
-        let mut config: RunConfig = serde_json::from_str(include_str!("../example.json")).unwrap();
-        config.dataset.keys = 8;
-        config.dataset.value_size = 256;
-        config.workload.batch_size = 2;
-        config.workload.mix = crate::config::OperationMix {
-            read: 1,
-            ..crate::config::OperationMix::default()
-        };
-        config.execution.mode = ExecutionMode::OpenLoop;
-        config.execution.concurrency = 1;
-        config.execution.queue_capacity = 2;
-        config.execution.offered_ops_per_second = Some(100.0);
-        config.execution.request_timeout_ms = 1000;
-        config.phases.warmup_operations = 0;
-        config.phases.aging_operations = 0;
-        config.phases.measurement_operations = 8;
-        config.limits.deadline_seconds = 30;
-        let result = run(
-            MemoryBackend::new(false, false),
-            config,
-            &output,
-            prometheus::Registry::new(),
-        )
-        .await;
-        let raw = std::fs::read_to_string(output.join("samples.csv"));
-        result.unwrap();
-        let raw = raw.unwrap();
-        let rows: Vec<_> = raw
-            .lines()
-            .filter(|line| line.starts_with("measurement,"))
-            .collect();
-        assert_eq!(
-            rows.len(),
-            8,
-            "every declared arrival must have a terminal row"
-        );
-        for row in rows {
-            let columns: Vec<_> = row.split(',').collect();
-            let scheduled: u64 = columns[3].parse().unwrap();
-            let dispatched: u64 = columns[4].parse().unwrap();
-            let completed: u64 = columns[6].parse().unwrap();
-            assert!(
-                scheduled <= dispatched && dispatched <= completed,
-                "early or inconsistent dispatch: {row}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn qualification_rejects_wrong_returned_bytes() {
-        let backend = MemoryBackend::new(true, false);
-        assert!(
-            qualify(
-                &backend,
-                &[3; 16],
-                42,
-                Instant::now() + Duration::from_secs(3),
-                1000
-            )
-            .await
-            .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn qualification_rejects_reordered_get_many_results() {
-        let backend = MemoryBackend::new(false, true);
-        assert!(
-            qualify(
-                &backend,
-                &[3; 16],
-                42,
-                Instant::now() + Duration::from_secs(3),
-                1000
-            )
-            .await
-            .is_err()
-        );
-    }
-
-    /// Qualification GET/MGET substeps in call order (the memory backend supports batches).
-    const QUALIFICATION_READ_STEPS: [&str; 5] = [
-        "qualification initial read",
-        "qualification overwritten read",
-        "qualification scalar ordered get_many",
-        "qualification ordered batch read",
-        "qualification delete verification",
-    ];
-
-    #[tokio::test]
-    async fn qualification_read_errors_name_substep_and_keep_typed_source() {
-        for (call, step) in QUALIFICATION_READ_STEPS.into_iter().enumerate() {
-            let mut backend = MemoryBackend::new(false, false);
-            backend.read_failure_at = Some(call);
-            let error = qualify(
-                &backend,
-                &[3; 16],
-                42,
-                Instant::now() + Duration::from_secs(3),
-                1000,
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                format!("{step}: injected backend read failure")
-            );
-            let source = error
-                .source()
-                .and_then(|source| source.downcast_ref::<std::io::Error>())
-                .expect("backend error must remain the source");
-            assert_eq!(source.kind(), std::io::ErrorKind::TimedOut);
-            assert!(is_timed_out(error.as_ref()));
-            assert_eq!(backend.read_count.load(Ordering::Relaxed), call + 1);
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn qualification_read_error_substep_is_retained_in_manifest() {
-        for (call, step) in QUALIFICATION_READ_STEPS.into_iter().enumerate() {
-            let guard = result_directory(&format!("qualification-read-{call}"));
-            let directory = guard.path().to_path_buf();
-            let mut backend = MemoryBackend::new(false, false);
-            backend.read_failure_at = Some(call);
-            let result = run(
-                backend,
-                read_test_config(),
-                &directory,
-                prometheus::Registry::new(),
-            )
-            .await;
-            let manifest: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(directory.join("manifest.json")).unwrap())
-                    .unwrap();
-            assert!(result.is_err());
-            let failure = manifest["run"]["qualification_failure"].as_str().unwrap();
-            assert!(
-                failure.contains(&format!(
-                    "pre-workload qualification failed: {step}: injected backend read failure"
-                )),
-                "{failure}"
-            );
-        }
-    }
-
-    #[test]
-    fn sample_latency_uses_shared_dispatch_and_completion_instants() {
-        let sample = make_sample_at(
-            "measurement",
-            "read",
-            "success",
-            3,
-            7,
-            true,
-            17,
-            10,
-            1,
-            8,
-            Cow::Borrowed(""),
-        );
-        assert_eq!(sample.scheduling_ns, 4);
-        assert_eq!(sample.response_ns, 14);
-    }
-
-    #[test]
-    fn backend_timed_out_errors_are_timeout_outcomes() {
-        let error = std::io::Error::new(std::io::ErrorKind::TimedOut, "backend deadline");
-        assert!(is_timed_out(&error));
-        assert_eq!(timeout_outcome(OperationKind::PutBatch), "unknown_mutation");
-        assert_eq!(timeout_outcome(OperationKind::GetMany), "timeout");
-    }
-    #[test]
-    fn rejected_arrivals_keep_nonzero_response_and_zero_dispatch() {
-        let origin = Instant::now()
-            .checked_sub(Duration::from_nanos(100))
-            .unwrap();
-        let work = WorkItem {
-            operation: OperationKind::GetMany,
-            keys: vec![1, 2, 3],
-        };
-        let sample = rejected_sample("measurement", &work, 1, origin, "capacity");
-        assert_eq!(sample.dispatched_ns, 0);
-        assert!(sample.response_ns >= 99);
-        assert_eq!(sample.logical_keys, 3);
-        assert_eq!(sample.outcome, "rejected");
-    }
-    #[tokio::test]
-    async fn write_snapshot_precedes_completion_gate_without_finishing_profile() {
-        let guard = result_directory("write-profile-gate");
-        let directory = guard.path().to_path_buf();
-        let output = directory.join("result");
-        let ready = directory.join("complete");
-        let release = directory.join("observed");
-        let counter = Arc::new(AtomicUsize::new(7));
-        let mut backend = MemoryBackend::new(false, false);
-        backend.write_gate_counter = Some(Arc::clone(&counter));
-        let snapshot_calls = Arc::clone(&backend.write_snapshot_calls);
-        let finish_calls = Arc::clone(&backend.write_finish_calls);
-        let gate_snapshot_calls = Arc::clone(&snapshot_calls);
-        let gate_finish_calls = Arc::clone(&finish_calls);
-        let mut config = read_test_config();
-        config.diagnostics.write_profile_limit = 1;
-        config.measurement_completion_gate = Some(crate::config::MeasurementGateConfig {
-            ready_file: ready.clone(),
-            release_file: release.clone(),
-            timeout_seconds: 2,
-        });
-        let controller = tokio::spawn(async move {
-            wait_for_marker(&ready).await;
-            assert_eq!(
-                gate_snapshot_calls.load(Ordering::Relaxed),
-                1,
-                "the gate must observe exactly the pre-gate snapshot"
-            );
-            assert_eq!(
-                gate_finish_calls.load(Ordering::Relaxed),
-                0,
-                "the profile must not finish before the gate releases"
-            );
-            counter.store(19, Ordering::Relaxed);
-            std::fs::write(release, b"observed").unwrap();
-        });
-        run(backend, config, &output, prometheus::Registry::new())
-            .await
-            .unwrap();
-        controller.await.unwrap();
-        assert_eq!(snapshot_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(finish_calls.load(Ordering::Relaxed), 1);
-        let evidence: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(output.join("write-diagnostics.json")).unwrap())
-                .unwrap();
-        assert_eq!(evidence["pre_completion_gate"]["value"], 7);
-        assert_eq!(evidence["profile"]["post_gate_value"], 19);
-    }
-
-    #[tokio::test]
-    async fn disabled_write_profile_never_snapshots_or_finishes() {
-        let guard = result_directory("write-profile-disabled");
-        let directory = guard.path().to_path_buf();
-        let output = directory.join("result");
-        let backend = MemoryBackend::new(false, false);
-        let snapshots = Arc::clone(&backend.write_snapshot_calls);
-        let finishes = Arc::clone(&backend.write_finish_calls);
-        run(
-            backend,
-            read_test_config(),
-            &output,
-            prometheus::Registry::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(snapshots.load(Ordering::Relaxed), 0);
-        assert_eq!(finishes.load(Ordering::Relaxed), 0);
-        assert!(!output.join("write-diagnostics.json").exists());
-        assert!(!output.join("write-timeline.json").exists());
-    }
-
-    #[tokio::test]
-    async fn timeline_dispatch_and_csv_join_are_bounded_and_disabled_cleanly() {
-        for operation in ["put", "delete", "put_batch"] {
-            for limit in [0, 3] {
-                let guard = result_directory("timeline-end-to-end");
-                let directory = guard.path().to_path_buf();
-                let output = directory.join("result");
-                let state = Arc::new(Mutex::new(TimelineTestState::default()));
-                let backend = TimelineTestBackend {
-                    inner: MemoryBackend::new(false, false),
-                    state: Arc::clone(&state),
-                };
-                let mut config = read_test_config();
-                config.backend.kind = "tidehunter".to_owned();
-                config.dataset.keys = 8;
-                config.execution.concurrency = 1;
-                config.phases.warmup_operations = 2;
-                config.phases.measurement_operations = 6;
-                config.diagnostics.write_timeline_limit = limit;
-                config.workload.mix = crate::config::OperationMix::default();
-                match operation {
-                    "put" => config.workload.mix.put = 1,
-                    "delete" => config.workload.mix.delete = 1,
-                    "put_batch" => config.workload.mix.put_batch = 1,
-                    _ => unreachable!(),
-                }
-                run(backend, config, &output, prometheus::Registry::new())
-                    .await
-                    .unwrap();
-                let csv = std::fs::read_to_string(output.join("samples.csv")).unwrap();
-                let mut rows = csv.lines();
-                let header: Vec<_> = rows.next().unwrap().split(',').collect();
-                let id_column = header
-                    .iter()
-                    .position(|name| *name == "caller_sample_id")
-                    .unwrap();
-                let mut raw_ids = Vec::new();
-                let mut warmup_count = 0;
-                let mut measurement_count = 0;
-                for row in rows {
-                    let fields: Vec<_> = row.split(',').collect();
-                    if fields[0] == "warmup" {
-                        warmup_count += 1;
-                        assert_eq!(fields[id_column], "");
-                    } else if fields[0] == "measurement" {
-                        measurement_count += 1;
-                        if !fields[id_column].is_empty() {
-                            assert_eq!(fields[1], operation);
-                            raw_ids.push(fields[id_column].parse::<u64>().unwrap());
-                        }
-                    }
-                }
-                assert_eq!(warmup_count, 2);
-                assert_eq!(measurement_count, 6);
-                raw_ids.sort_unstable();
-                assert_eq!(raw_ids, (0..limit as u64).collect::<Vec<_>>());
-                let state = state.lock().unwrap();
-                assert_eq!(state.arms, usize::from(limit > 0));
-                assert_eq!(state.finishes, usize::from(limit > 0));
-                assert!(
-                    state
-                        .calls
-                        .iter()
-                        .filter(|(_, id, _)| id.is_some())
-                        .all(|(name, _, armed)| *name == operation && *armed)
-                );
-                if limit > 0 {
-                    assert_eq!(
-                        state
-                            .calls
-                            .iter()
-                            .filter(|(name, id, armed)| *name == operation
-                                && id.is_none()
-                                && *armed)
-                            .count(),
-                        3
-                    );
-                    assert!(
-                        state
-                            .calls
-                            .iter()
-                            .filter(|(name, id, armed)| *name == operation
-                                && id.is_none()
-                                && !*armed)
-                            .count()
-                            >= 2
-                    );
-                    let evidence: serde_json::Value = serde_json::from_slice(
-                        &std::fs::read(output.join("write-timeline.json")).unwrap(),
-                    )
-                    .unwrap();
-                    let mut sidecar_ids: Vec<_> = evidence["timeline"]["records"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|record| record["caller_sample_id"].as_u64().unwrap())
-                        .collect();
-                    sidecar_ids.sort_unstable();
-                    assert_eq!(sidecar_ids, raw_ids);
-                } else {
-                    assert!(state.calls.iter().all(|(_, id, _)| id.is_none()));
-                    assert!(
-                        state
-                            .calls
-                            .iter()
-                            .filter(|(name, _, _)| *name == operation)
-                            .count()
-                            >= 8
-                    );
-                    assert!(!output.join("write-timeline.json").exists());
-                }
-                drop(state);
-            }
-        }
-    }
-
-    #[test]
-    fn timeline_owner_status_detects_errors_and_coverage_independently() {
-        let mut value = serde_json::json!({
-            "owner_errors": [],
-            "owner_expected_connections": 2,
-            "owner_captured_connections": 2
-        });
-        assert!(write_timeline_owner_error(&value).is_none());
-        value["deadline_exceeded"] = serde_json::json!(true);
-        assert!(
-            write_timeline_owner_error(&value)
-                .unwrap()
-                .contains("partial evidence")
-        );
-        value["deadline_exceeded"] = serde_json::json!(false);
-        value["owner_captured_connections"] = serde_json::json!(1);
-        assert!(write_timeline_owner_error(&value).is_some());
-        value["owner_captured_connections"] = serde_json::json!(2);
-        value["owner_errors"] = serde_json::json!([{"phase": "disarm"}]);
-        assert!(write_timeline_owner_error(&value).is_some());
-        value.as_object_mut().unwrap().remove("owner_errors");
-        assert!(write_timeline_owner_error(&value).is_some());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn failed_drain_and_stalled_finalizer_still_publish_terminal_artifacts() {
-        let guard = result_directory("timeline-stalled-finalizer");
-        let directory = guard.path().to_path_buf();
-        let output = directory.join("result");
-        let (mutation_release, mutation_gate) = std_mpsc::channel();
-        let (finish_release, finish_gate) = std_mpsc::channel();
-        let (finish_started, started) = std_mpsc::channel();
-        let state = Arc::new(Mutex::new(TimelineTestState {
-            mutation_gate: Some(mutation_gate),
-            finish_gate: Some(finish_gate),
-            finish_started: Some(finish_started),
-            ..TimelineTestState::default()
-        }));
-        let backend = TimelineTestBackend {
-            inner: MemoryBackend::new(false, false),
-            state,
-        };
-        let mut config = read_test_config();
-        config.backend.kind = "tidehunter".to_owned();
-        config.diagnostics.write_timeline_limit = 1;
-        config.workload.mix = crate::config::OperationMix {
-            put: 1,
-            ..crate::config::OperationMix::default()
-        };
-        config.limits.deadline_seconds = 1;
-        config.limits.shutdown_grace_seconds = 1;
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(5),
-            run(backend, config, &output, prometheus::Registry::new()),
-        )
-        .await;
-        assert!(outcome.unwrap().is_err());
-        assert!(output.join("samples.csv").is_file());
-        assert!(output.join("summary.json").is_file());
-        let evidence: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(output.join("write-timeline.json")).unwrap())
-                .unwrap();
-        assert_eq!(evidence["status"], "failed");
-        assert_eq!(evidence["available"], false);
-        assert!(
-            evidence["error"]
-                .as_str()
-                .unwrap()
-                .contains("shutdown grace")
-        );
-        started.recv_timeout(Duration::from_secs(1)).unwrap();
-        let _ = mutation_release.send(());
-        let _ = finish_release.send(());
-    }
-
-    #[tokio::test]
-    async fn partial_owner_timeline_export_fails_run_but_retains_records() {
-        let guard = result_directory("timeline-partial-owner");
-        let directory = guard.path().to_path_buf();
-        let output = directory.join("result");
-        let state = Arc::new(Mutex::new(TimelineTestState {
-            partial_owner_export: true,
-            ..TimelineTestState::default()
-        }));
-        let backend = TimelineTestBackend {
-            inner: MemoryBackend::new(false, false),
-            state: Arc::clone(&state),
-        };
-        let mut config = read_test_config();
-        config.backend.kind = "tidehunter".to_owned();
-        config.diagnostics.write_timeline_limit = 1;
-        config.workload.mix = crate::config::OperationMix {
-            put: 1,
-            ..crate::config::OperationMix::default()
-        };
-        assert!(
-            run(backend, config, &output, prometheus::Registry::new())
-                .await
-                .is_err()
-        );
-        let evidence: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(output.join("write-timeline.json")).unwrap())
-                .unwrap();
-        assert_eq!(evidence["available"], true);
-        assert_eq!(evidence["status"], "failed");
-        assert!(
-            evidence["error"]
-                .as_str()
-                .unwrap()
-                .contains("owner timeline capture incomplete")
-        );
-        assert_eq!(
-            evidence["timeline"]["owner_errors"][0]["message"],
-            "test fetch failure"
-        );
-        assert_eq!(evidence["timeline"]["owner_records"][0]["envelope_id"], 10);
-        assert_eq!(evidence["timeline"]["records"][0]["caller_sample_id"], 0);
-        assert_eq!(state.lock().unwrap().finishes, 1);
-    }
-
-    #[tokio::test]
-    async fn write_timeline_arm_error_exports_unavailable_evidence() {
-        let guard = result_directory("timeline-arm-error");
-        let directory = guard.path().to_path_buf();
-        let output = directory.join("result");
-        let mut config = read_test_config();
-        config.backend.kind = "tidehunter".to_owned();
-        config.diagnostics.write_timeline_limit = 1;
-        assert!(
-            run(
-                MemoryBackend::new(false, false),
-                config,
-                &output,
-                prometheus::Registry::new()
-            )
-            .await
-            .is_err()
-        );
-        let evidence: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(output.join("write-timeline.json")).unwrap())
-                .unwrap();
-        assert_eq!(evidence["available"], false);
-        assert!(evidence["error"].as_str().unwrap().contains("timeline"));
-        assert!(evidence["timeline"].is_null());
-    }
-
-    #[tokio::test]
-    async fn write_snapshot_error_is_unavailable_but_profile_still_finishes() {
-        for adoption_boundary in [false, true] {
-            let guard = result_directory(&format!("write-snapshot-error-{adoption_boundary}"));
-            let directory = guard.path().to_path_buf();
-            let output = directory.join("result");
-            let mut backend = MemoryBackend::new(false, false);
-            backend.write_gate_counter = Some(Arc::new(AtomicUsize::new(7)));
-            backend.write_snapshot_error = true;
-            backend.write_snapshot_boundary_error = adoption_boundary;
-            let snapshots = Arc::clone(&backend.write_snapshot_calls);
-            let finishes = Arc::clone(&backend.write_finish_calls);
-            let mut config = read_test_config();
-            config.diagnostics.write_profile_limit = 1;
-            let result = run(backend, config, &output, prometheus::Registry::new()).await;
-            if adoption_boundary {
-                assert!(
-                    result
-                        .err()
-                        .unwrap()
-                        .to_string()
-                        .contains("measurement write profile boundary failed")
-                );
-            } else {
-                result.unwrap();
-            }
-            let evidence: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(output.join("write-diagnostics.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(snapshots.load(Ordering::Relaxed), 1);
-            assert_eq!(finishes.load(Ordering::Relaxed), 1);
-            assert_eq!(evidence["pre_completion_gate"]["available"], false);
-            assert!(
-                evidence["pre_completion_gate"]["reason"]
-                    .as_str()
-                    .unwrap()
-                    .contains("snapshot unavailable")
-            );
-            assert_eq!(evidence["profile"]["post_gate_value"], 7);
-        }
-    }
-
-    #[tokio::test]
-    async fn measurement_completion_gate_waits_for_release_with_process_live() {
-        let guard = result_directory("measurement-completion-gate");
-        let directory = guard.path().to_path_buf();
-        let ready_file = directory.join("measurement.complete");
-        let release_file = directory.join("measurement.observed");
-        let gate = crate::config::MeasurementGateConfig {
-            ready_file: ready_file.clone(),
-            release_file: release_file.clone(),
-            timeout_seconds: 2,
-        };
-        let controller = tokio::spawn(async move {
-            wait_for_marker(&ready_file).await;
-            std::fs::write(release_file, b"observed\n").unwrap();
-        });
-        wait_for_measurement_gate(&gate, Instant::now() + Duration::from_secs(3))
-            .await
-            .unwrap();
-        controller.await.unwrap();
-        assert!(gate.ready_file.exists());
-    }
-
-    #[tokio::test]
-    async fn measurement_completion_gate_timeout_preserves_ready_marker() {
-        let guard = result_directory("measurement-completion-timeout");
-        let directory = guard.path().to_path_buf();
-        let gate = crate::config::MeasurementGateConfig {
-            ready_file: directory.join("measurement.complete"),
-            release_file: directory.join("measurement.observed"),
-            timeout_seconds: 1,
-        };
-        assert!(
-            wait_for_measurement_gate(&gate, Instant::now() + Duration::from_secs(2))
-                .await
-                .is_err()
-        );
-        assert!(gate.ready_file.exists());
-    }
-    #[test]
-    fn timeline_selection_is_measurement_only_and_includes_batches() {
-        for op in [
-            OperationKind::Put,
-            OperationKind::Delete,
-            OperationKind::PutBatch,
-        ] {
-            assert!(!is_timeline_candidate("warmup", op, 0, 1));
-            assert!(is_timeline_candidate("measurement", op, 0, 1));
-            assert!(!is_timeline_candidate("measurement", op, 1, 1));
-            assert!(!is_timeline_candidate("measurement", op, 0, 0));
-        }
-        assert!(!is_timeline_candidate(
-            "measurement",
-            OperationKind::Read,
-            0,
-            1
-        ));
-    }
-
-    #[test]
-    fn diagnostic_selection_is_measurement_only_and_bounded_to_scalar_mutations() {
-        assert!(!is_profile_candidate("warmup", OperationKind::Put, 0, 4));
-        assert!(!is_profile_candidate(
-            "measurement",
-            OperationKind::Read,
-            0,
-            4
-        ));
-        assert!(!is_profile_candidate(
-            "measurement",
-            OperationKind::PutBatch,
-            0,
-            4
-        ));
-        assert!(is_profile_candidate(
-            "measurement",
-            OperationKind::Put,
-            0,
-            4
-        ));
-        assert!(is_profile_candidate(
-            "measurement",
-            OperationKind::Delete,
-            3,
-            4
-        ));
-        assert!(!is_profile_candidate(
-            "measurement",
-            OperationKind::Put,
-            4,
-            4
-        ));
-    }
-    #[tokio::test]
-    async fn existing_dataset_checks_all_values_before_measurement_without_overwriting() {
-        for scenario in ["present", "missing", "corrupt"] {
-            let guard = result_directory(&format!("existing-{scenario}"));
-            let directory = guard.path().to_path_buf();
-            let mut config = read_test_config();
-            let namespace = [9; 16];
-            config.key_namespace_hex = Some(hex(&namespace));
-            config.dataset.keys = 2;
-            config.phases.preload = false;
-            config.phases.verify_existing_dataset = true;
-            let backend = MemoryBackend::new(false, false);
-            for id in 0..2 {
-                if scenario == "missing" && id == 1 {
-                    continue;
-                }
-                let mut value = value_bytes(
-                    &namespace,
-                    config.seed,
-                    id,
-                    config.dataset.value_size,
-                    config.dataset.entropy,
-                )
-                .to_vec();
-                if scenario == "corrupt" && id == 1 {
-                    value[32] ^= 1;
-                }
-                backend.data.lock().unwrap().insert(
-                    key_bytes(&namespace, config.seed, id).to_vec(),
-                    value.into(),
-                );
-            }
-            let output = directory.join("result");
-            let result = run(backend, config, &output, prometheus::Registry::new()).await;
-            assert_eq!(result.is_ok(), scenario == "present");
-            if scenario != "present" {
-                assert!(measurement_outcomes(&output).is_empty());
-                let samples = std::fs::read_to_string(output.join("samples.csv")).unwrap();
-                assert!(
-                    samples
-                        .lines()
-                        .any(|line| line.starts_with("verify_existing_dataset,read,wrong_value,"))
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn live_interval_requires_complete_monotone_route_counters() {
-        let mut stats = serde_json::json!({
-            "completed_read_ops": 2, "completed_read_bytes": 4096,
-            "completed_write_ops": 3, "completed_write_bytes": 8192,
-            "recovery_read_ops": 1, "recovery_read_bytes": 4096,
-            "metadata_requests": 4, "namespace_connects": 1,
-            "unknown_writes": 0, "errors": 0,
-            "queue_ns": 0, "queue_samples": 0, "submit_ns": 0, "submit_samples": 0,
-            "cq_ns": 0, "cq_samples": 0, "control_ns": 0, "control_samples": 0,
-            "validation_ns": 0, "validation_samples": 0, "publication_ns": 0,
-            "publication_samples": 0, "namespace_setup_ns": 0, "namespace_setup_samples": 0,
-            "read_io_ns": 0, "read_io_samples": 0,
-            "route_evidence_dropped": 0, "fence_evidence_dropped": 0
-        });
-        // Counters added with the multi-flight lanes; every one must be present to difference.
-        for name in [
-            "lane_inflight_samples",
-            "lane_inflight_request_sum",
-            "lane_inflight_op_sum",
-            "delivery_ns",
-            "delivery_samples",
-            "controller_connect_ns",
-            "controller_connect_samples",
-            "controller_disconnect_ns",
-            "controller_disconnect_samples",
-            "grant_hits",
-            "grant_misses",
-            "grant_evictions",
-            "copy_bytes_avoided",
-            "leased_frame_batches",
-            "write_submit_calls",
-            "owner_drains",
-            "owner_drain_batches",
-            "owner_drain_stop_empty",
-            "owner_drain_stop_allocated",
-            "owner_drain_stop_fence",
-            "owner_drain_stop_limit",
-            "owner_drain_stop_credit",
-            "leased_submit_ready_left",
-            "leased_submit_ready_left_batches",
-            "leased_submit_ready_left_full",
-            "leased_submit_ready_left_full_batches",
-            "leased_deferred_submits",
-            "lease_exchanges",
-            "leased_frames",
-            "leased_eventfd_unavailable",
-            "leased_worker_waits",
-            "leased_worker_wait_timeouts",
-            "leased_flushes",
-            "leased_flush_ns",
-            "leased_flush_samples",
-            "leased_flush_covered_frames",
-            "read_lane_pin_failures",
-            "leased_bytes",
-            "leased_skip_markers",
-            "extents_leased",
-            "adoption_async_exchanges",
-            "adoption_sync_exchanges",
-            "adoption_history_full_settles",
-            "fua_writes",
-            "leased_failed_writes",
-            "leased_short_writes",
-            "leased_timed_out_writes",
-            "leased_full_writes",
-            "failed_write_ops",
-            "short_write_ops",
-            "short_write_bytes",
-            "lease_reserve_ns",
-            "lease_namespace_sync_ns",
-            "lease_publish_ns",
-            "lease_profile_samples",
-            "adopt_owner_ns",
-            "adopt_close_scan_ns",
-            "adopt_close_scan_bytes",
-            "adopt_profile_samples",
-            "extent_preleases",
-            "extent_switch_waits",
-            "resume_attempts",
-            "resume_rewrites",
-            "resume_frames",
-            "resume_refused",
-        ] {
-            stats[name] = serde_json::json!(0);
-        }
-        for stage in [
-            "adoption_async",
-            "adoption_settle",
-            "leased_write",
-            "extent_switch",
-        ] {
-            stats[format!("{stage}_ns")] = serde_json::json!(10);
-            stats[format!("{stage}_samples")] = serde_json::json!(1);
-        }
-        let start = serde_json::json!({"available":true, "live_nvmeof": stats});
-        let mut end = start.clone();
-        end["live_nvmeof"]["completed_write_ops"] = serde_json::json!(5);
-        let evidence = measurement_read_evidence(&start, &end, true, true);
-        assert_eq!(evidence["live_nvmeof"]["available"], true);
-        assert_eq!(
-            evidence["live_nvmeof"]["counters"]["completed_write_ops"],
-            2
-        );
-        for name in [
-            "lease_reserve_ns",
-            "lease_namespace_sync_ns",
-            "lease_publish_ns",
-            "lease_profile_samples",
-            "adopt_owner_ns",
-            "adopt_close_scan_ns",
-            "adopt_close_scan_bytes",
-            "adopt_profile_samples",
-            "extent_preleases",
-            "extent_switch_waits",
-        ] {
-            let mut measured = end.clone();
-            measured["live_nvmeof"][name] = serde_json::json!(7);
-            let delta = measurement_read_evidence(&start, &measured, true, true);
-            assert_eq!(delta["live_nvmeof"]["counters"][name], 7, "{name}");
-            measured["live_nvmeof"]
-                .as_object_mut()
-                .unwrap()
-                .remove(name);
-            assert_eq!(
-                measurement_read_evidence(&start, &measured, true, true)["live_nvmeof"]["available"],
-                false,
-                "{name}",
-            );
-        }
-        for stage in [
-            "adoption_async",
-            "adoption_settle",
-            "leased_write",
-            "extent_switch",
-        ] {
-            let mut measured = end.clone();
-            measured["live_nvmeof"][format!("{stage}_ns")] = serde_json::json!(40);
-            measured["live_nvmeof"][format!("{stage}_samples")] = serde_json::json!(3);
-            let delta = measurement_read_evidence(&start, &measured, true, true);
-            assert_eq!(delta["live_nvmeof"]["counters"][format!("{stage}_ns")], 30);
-            assert_eq!(
-                delta["live_nvmeof"]["counters"][format!("{stage}_samples")],
-                2
-            );
-            measured["live_nvmeof"]
-                .as_object_mut()
-                .unwrap()
-                .remove(&format!("{stage}_samples"));
-            assert_eq!(
-                measurement_read_evidence(&start, &measured, true, true)["live_nvmeof"]["available"],
-                false
-            );
-            measured["live_nvmeof"][format!("{stage}_samples")] = serde_json::json!(0);
-            assert_eq!(
-                measurement_read_evidence(&start, &measured, true, true)["live_nvmeof"]["available"],
-                false
-            );
-        }
-        let mut incomplete = end.clone();
-        incomplete["live_nvmeof"]
-            .as_object_mut()
-            .unwrap()
-            .remove("metadata_requests");
-        assert_eq!(
-            measurement_read_evidence(&start, &incomplete, true, true)["live_nvmeof"]["available"],
-            false
-        );
-        end["live_nvmeof"]["completed_read_ops"] = serde_json::json!(1);
-        assert_eq!(
-            measurement_read_evidence(&start, &end, true, true)["live_nvmeof"]["available"],
-            false
-        );
-    }
-
-    fn read_boundary() -> serde_json::Value {
-        let coordinator: serde_json::Map<String, serde_json::Value> = [
-            "read_rpc_count",
-            "hits",
-            "misses",
-            "inserts",
-            "evictions",
-            "rejected_oversize",
-            "bypass_disabled",
-            "bypass_admission",
-            "bypass_eviction_limit",
-            "admitted_bytes",
-            "served_bytes",
-            "read_profile_live_inline",
-            "write_authority_prepare_ns",
-            "write_authority_admit_ns",
-            "write_authority_windows",
-            "write_authority_batches",
-            "read_profile_live_inline_fallback_drain",
-            "read_profile_live_inline_fallback_busy",
-            "read_profile_live_inline_fallback_grant",
-            "read_profile_live_inline_fallback_credit",
-            "read_profile_live_inline_fallback_paused",
-            "read_profile_live_inline_fallback_coalesced",
-        ]
-        .into_iter()
-        .map(|name| (name.to_owned(), serde_json::json!(0)))
-        .collect();
-        serde_json::json!({"available": true, "coordinator": coordinator})
-    }
-
-    #[test]
-    fn live_inline_boundaries_require_complete_monotone_route_counts() {
-        let start = read_boundary();
-        let mut end = start.clone();
-        end["coordinator"]["read_profile_live_inline"] = serde_json::json!(7);
-        let measured = measurement_read_evidence(&start, &end, true, true);
-        assert_eq!(
-            measured["deltas"]["coordinator"]["counters"]["read_profile_live_inline"],
-            7
-        );
-        let reset = measurement_read_evidence(&end, &start, true, true);
-        assert_eq!(reset["deltas"]["coordinator"]["available"], false);
-        end["coordinator"]
-            .as_object_mut()
-            .unwrap()
-            .remove("read_profile_live_inline_fallback_grant");
-        let missing = measurement_read_evidence(&start, &end, true, true);
-        assert_eq!(missing["deltas"]["coordinator"]["available"], false);
-    }
-
-    #[test]
-    fn authority_split_read_boundaries_require_complete_monotone_counters() {
-        for name in [
-            "write_authority_prepare_ns",
-            "write_authority_admit_ns",
-            "write_authority_windows",
-            "write_authority_batches",
-        ] {
-            let mut start = read_boundary();
-            start["coordinator"][name] = serde_json::json!(10);
-            let mut end = start.clone();
-            end["coordinator"][name] = serde_json::json!(17);
-            let evidence = measurement_read_evidence(&start, &end, true, true);
-            assert_eq!(evidence["start"]["coordinator"][name], 10);
-            assert_eq!(evidence["end"]["coordinator"][name], 17);
-            assert_eq!(evidence["deltas"]["coordinator"]["counters"][name], 7);
-            assert_eq!(evidence["deltas"]["coordinator"]["available"], true);
-            let reset = measurement_read_evidence(&end, &start, true, true);
-            assert_eq!(reset["deltas"]["coordinator"]["available"], false);
-            for invalid in [
-                serde_json::Value::Null,
-                serde_json::json!("17"),
-                serde_json::json!(-1),
-            ] {
-                let mut invalid_end = end.clone();
-                invalid_end["coordinator"][name] = invalid;
-                let evidence = measurement_read_evidence(&start, &invalid_end, true, true);
-                assert_eq!(evidence["deltas"]["coordinator"]["available"], false);
-            }
-            end["coordinator"].as_object_mut().unwrap().remove(name);
-            let missing = measurement_read_evidence(&start, &end, true, true);
-            assert_eq!(missing["deltas"]["coordinator"]["available"], false);
-        }
-    }
-
-    /// The exported live delta and peak sets and the observer exporter's admitted
-    /// sets change together: both are pinned to one checked-in fixture.
-    #[test]
-    fn live_nvmeof_counter_fields_match_the_observer_fixture() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../experiments/kv-comparison/observability/live_nvmeof_counter_fields.json");
-        let fixture: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let sorted = |fields: &[&'static str]| {
-            let mut fields = fields.to_vec();
-            fields.sort_unstable();
-            fields
-        };
-        let expected = serde_json::json!({
-            "delta": sorted(LIVE_NVMEOF_DELTA_FIELDS),
-            "peak": sorted(LIVE_NVMEOF_PEAK_FIELDS),
-        });
-        assert_eq!(
-            fixture,
-            expected,
-            "update {} to:\n{}",
-            path.display(),
-            serde_json::to_string_pretty(&expected).unwrap()
-        );
-    }
-
-    /// Every serialized live counter is either a measurement delta or a lifetime peak.
-    #[test]
-    fn live_nvmeof_counter_fields_cover_every_serialized_live_counter() {
-        let stats = serde_json::to_value(
-            tidehunter::distributed::nvmeof::live_metrics::LiveNvmeStats::default(),
-        )
-        .unwrap();
-        // Routes and fences are evidence lists, not counters.
-        let mut serialized: Vec<&str> = stats
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .filter(|key| !matches!(*key, "routes" | "fences"))
-            .collect();
-        serialized.sort_unstable();
-        let mut fields = [LIVE_NVMEOF_DELTA_FIELDS, LIVE_NVMEOF_PEAK_FIELDS].concat();
-        fields.sort_unstable();
-        assert_eq!(serialized, fields);
-    }
+/// Write one evidence artifact; serialization of a value the runner built
+/// cannot fail for a reason the caller could fix, so it maps to the same I/O
+/// failure the write reports.
+fn write_json_artifact(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    std::fs::write(path, bytes)
 }
+
+#[cfg(test)]
+#[path = "runner/direct_dispatch_bench_tests.rs"]
+mod direct_dispatch_bench;
+#[cfg(test)]
+#[path = "runner/scheduling_tests.rs"]
+mod scheduling_tests;
+#[cfg(test)]
+mod tests;

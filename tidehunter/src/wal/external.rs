@@ -3,6 +3,8 @@ use super::position::WalFileId;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -11,25 +13,43 @@ const ALIGNMENT: usize = 4096;
 
 pub(super) struct ExternalPreparation {
     pub(super) prewrite: bool,
+    /// Set only by [`super::Wal::open_owner`]: this stream may grant fragments
+    /// to a remote writer. A single-host open leaves this false.
+    live_owner: bool,
+    /// Exclusive end of the file ids whole-file zero-filled at open. Only a
+    /// file that existed on disk when this stream opened can hold stale bytes;
+    /// the prewrite knob zeroes those at open. A file created in this run is a
+    /// hole or a fallocated extent (reads see zeros), so it is prepared with
+    /// fallocate only. Immutable after construction: the open publishes it
+    /// before the mapper can read it.
+    prewritten_through: u64,
     pub(super) ready: AtomicU64,
     bytes: AtomicU64,
     ns: AtomicU64,
     files: AtomicU64,
     #[cfg(test)]
-    fail_before_ready: std::sync::atomic::AtomicBool,
+    fail_before_ready: AtomicBool,
 }
 
 impl ExternalPreparation {
-    pub(super) fn new(prewrite: bool) -> Self {
+    pub(super) fn new(prewrite: bool, live_owner: bool, prewritten_through: u64) -> Self {
         Self {
             prewrite,
+            live_owner,
+            prewritten_through,
             ready: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             ns: AtomicU64::new(0),
             files: AtomicU64::new(0),
             #[cfg(test)]
-            fail_before_ready: std::sync::atomic::AtomicBool::new(false),
+            fail_before_ready: AtomicBool::new(false),
         }
+    }
+
+    /// Whether this stream is a live owner with no native deletion path.
+    #[cfg(feature = "experimental-distributed")]
+    pub(super) fn is_live_owner(&self) -> bool {
+        self.live_owner
     }
 
     pub(super) fn stats(&self) -> (u64, u64, u64) {
@@ -43,7 +63,7 @@ impl ExternalPreparation {
 
     /// The initial opener, then the sole mapper, owns preparation. No file may
     /// be granted or written before this succeeds. The marker is memory-only:
-    /// reopening an ungranted file repeats zeroing instead of trusting its size.
+    /// reopening an ungranted file repeats prewrite instead of trusting its size.
     pub(super) fn prepare(
         &self,
         file: &File,
@@ -62,21 +82,32 @@ impl ExternalPreparation {
             ));
         }
         crate::distributed::sys::allocate(file, len)?;
-        if self.prewrite {
-            self.zero_and_sync(file, len, scratch)?;
+        // A file created in this run is a hole or a fallocated extent: every
+        // read inside it sees zeros, the recovery scan stops at the first one,
+        // and a writer starting in it has nothing to clear (files.rs). Only a
+        // file that existed on disk at open can hold stale bytes; the opt-in
+        // prewrite zeroes those at open, one whole file at a time.
+        if self.prewrite && id.0 < self.prewritten_through {
+            self.zero_and_sync_at(file, 0, len, scratch)?;
         }
         #[cfg(test)]
         // Relaxed: deterministic fault injection, not an I/O ordering edge.
         if self.fail_before_ready.swap(false, Ordering::Relaxed) {
             return Err(io::Error::other("injected crash before prepared marker"));
         }
-        // Release publishes successful preallocation, and (when enabled)
-        // every zero write and its data barrier, before any readiness check.
+        // Release publishes successful preallocation, and (when enabled) the
+        // whole-file prewrite and its data barrier, before any readiness check.
         self.ready.fetch_max(id.0 + 1, Ordering::Release);
         Ok(())
     }
 
-    fn zero_and_sync(&self, file: &File, len: u64, scratch: &mut Vec<u8>) -> io::Result<()> {
+    fn zero_and_sync_at(
+        &self,
+        file: &File,
+        offset: u64,
+        len: u64,
+        scratch: &mut Vec<u8>,
+    ) -> io::Result<()> {
         let started = Instant::now();
         // One reusable 1 MiB, 4096-aligned slice, without an unsafe allocator.
         if scratch.is_empty() {
@@ -84,12 +115,13 @@ impl ExternalPreparation {
         }
         let start = scratch.as_ptr().align_offset(ALIGNMENT);
         let zeros = &scratch[start..start + ZERO_BYTES];
-        // Exactly ceil(file_bytes / 1 MiB) positional writes; never dirty an
-        // already-granted file. The sole preparer publishes ready only below.
-        for offset in (0..len).step_by(ZERO_BYTES) {
-            let count = (len - offset).min(ZERO_BYTES as u64) as usize;
-            file.write_all_at(&zeros[..count], offset)?;
-            // Relaxed: bytes count successful work, including interrupted prepares.
+        // Exactly ceil(len / 1 MiB) positional writes; never dirty a range the
+        // caller has not proven ungranted. The sole preparer publishes readiness
+        // only after this returns.
+        for done in (0..len).step_by(ZERO_BYTES) {
+            let count = (len - done).min(ZERO_BYTES as u64) as usize;
+            file.write_all_at(&zeros[..count], offset + done)?;
+            // Relaxed: bytes count successful work, including interrupted fills.
             self.bytes.fetch_add(count as u64, Ordering::Relaxed);
         }
         file.sync_data()?;
@@ -183,96 +215,5 @@ pub(crate) mod fiemap {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::fiemap::assert_written_extents;
-    use super::*;
-    use std::fs::OpenOptions;
-
-    fn file() -> (tempdir::TempDir, File) {
-        let directory = tempdir::TempDir::new("wal-prewrite").unwrap();
-        let file = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(directory.path().join("wal"))
-            .unwrap();
-        (directory, file)
-    }
-
-    #[test]
-    fn prewrite_zeroes_and_initializes_every_extent() {
-        let (_directory, file) = file();
-        let len = 2 * ZERO_BYTES as u64 + ALIGNMENT as u64;
-        let preparation = ExternalPreparation::new(true);
-        let mut scratch = Vec::new();
-        preparation
-            .prepare(&file, WalFileId(0), len, &mut scratch)
-            .unwrap();
-        assert_eq!(preparation.ready.load(Ordering::Acquire), 1);
-        let mut bytes = vec![1; len as usize];
-        file.read_exact_at(&mut bytes, 0).unwrap();
-        assert!(bytes.iter().all(|byte| *byte == 0));
-        assert_written_extents(&file, len);
-        assert_eq!(preparation.stats().0, len);
-        assert!(preparation.stats().1 > 0);
-        preparation
-            .prepare(&file, WalFileId(0), len, &mut scratch)
-            .unwrap();
-        assert_eq!(
-            preparation.stats().0,
-            len,
-            "ready files must never be zeroed again"
-        );
-    }
-
-    #[test]
-    fn disabled_prewrite_preserves_existing_file_bytes() {
-        let (_directory, file) = file();
-        file.write_all_at(&[7; 4096], 0).unwrap();
-        let preparation = ExternalPreparation::new(false);
-        let mut scratch = Vec::new();
-        preparation
-            .prepare(&file, WalFileId(0), 8192, &mut scratch)
-            .unwrap();
-        let mut bytes = [0; 4096];
-        file.read_exact_at(&mut bytes, 0).unwrap();
-        assert_eq!(bytes, [7; 4096]);
-        assert!(scratch.is_empty());
-        assert_eq!(preparation.stats(), (0, 0, 0));
-    }
-
-    #[test]
-    fn crash_before_ready_repeats_prewrite_on_restart() {
-        let (_directory, file) = file();
-        let preparation = ExternalPreparation::new(true);
-        // Relaxed: only this test thread arms the injected crash.
-        preparation.fail_before_ready.store(true, Ordering::Relaxed);
-        assert!(
-            preparation
-                .prepare(&file, WalFileId(0), 8192, &mut Vec::new())
-                .is_err()
-        );
-        assert_eq!(preparation.ready.load(Ordering::Acquire), 0);
-        assert_eq!(preparation.stats().0, 8192);
-        // An ungranted file's surviving size/content is not a prepared marker.
-        file.write_all_at(&[9; 4096], 0).unwrap();
-        let restarted = ExternalPreparation::new(true);
-        assert_eq!(restarted.ready.load(Ordering::Acquire), 0);
-        restarted
-            .prepare(&file, WalFileId(0), 8192, &mut Vec::new())
-            .unwrap();
-        let mut bytes = [1; 8192];
-        file.read_exact_at(&mut bytes, 0).unwrap();
-        assert_eq!(bytes, [0; 8192]);
-        assert_eq!(restarted.stats().0, 8192);
-        assert_eq!(restarted.ready.load(Ordering::Acquire), 1);
-        // An empty successor created by `ensure_external_file` and left
-        // unallocated by a crash is prepared by the next restart.
-        let (_successor_dir, successor_file) = self::file();
-        assert_eq!(successor_file.metadata().unwrap().len(), 0);
-        restarted
-            .prepare(&successor_file, WalFileId(1), 8192, &mut Vec::new())
-            .unwrap();
-        assert_eq!(successor_file.metadata().unwrap().len(), 8192);
-    }
-}
+#[path = "external_tests.rs"]
+mod tests;

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(feature = "experimental-distributed")]
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Open WAL files keyed by `WalFileId`. The map may be sparse — the index WAL
 /// is GC'd by file id, so middle file ids can be missing after a snapshot
@@ -19,8 +20,16 @@ use std::sync::atomic::AtomicUsize;
 pub(crate) struct WalFiles {
     pub(crate) base_path: PathBuf,
     pub(crate) files: BTreeMap<WalFileId, Arc<File>>,
+    /// This load created file 0 because the directory held no WAL file. Every
+    /// byte of that file is a hole or a fallocated extent, so a writer starting
+    /// in it has nothing to clear; a reopened file may hold stale bytes.
+    pub(crate) created: bool,
     #[cfg(feature = "experimental-distributed")]
     pub(crate) read_pins: Option<BTreeMap<WalFileId, Arc<AtomicUsize>>>,
+    /// How many times files were removed from the map, shared by every
+    /// version of it. Bumped before the version without them is published,
+    /// so a reader that finds a file gone also sees the bump.
+    pub(crate) deletions: Arc<AtomicU64>,
 }
 
 impl WalFiles {
@@ -62,15 +71,18 @@ impl WalFiles {
                 files.insert(WalFileId(id), Arc::new(file));
             }
         }
-        if files.is_empty() {
+        let created = files.is_empty();
+        if created {
             let file = Wal::open_file(&layout.wal_file_name(base_path, WalFileId(0)), layout)?;
             files.insert(WalFileId(0), Arc::new(file));
         }
         Ok(Self {
             base_path: base_path.to_path_buf(),
+            created,
             #[cfg(feature = "experimental-distributed")]
             read_pins: None,
             files,
+            deletions: Default::default(),
         })
     }
 
@@ -111,8 +123,10 @@ impl WalFiles {
         );
         Ok(Self {
             base_path: base_path.to_path_buf(),
+            created: false,
             read_pins,
             files,
+            deletions: Default::default(),
         })
     }
 
@@ -128,7 +142,7 @@ impl WalFiles {
             .expect("WalFiles is never empty")
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn current_file(&self) -> &Arc<File> {
         self.files
             .values()
@@ -147,7 +161,9 @@ impl WalFiles {
 
     /// Returns a new `WalFiles` with the listed file ids removed, along with
     /// the `(WalFileId, Arc<File>)` pairs that were removed. Ids not present
-    /// in the map contribute no entry to the returned vec.
+    /// in the map contribute no entry to the returned vec. When any file is
+    /// removed, `deletions` is bumped here, before the caller publishes the
+    /// new map.
     pub(crate) fn without_files(
         &self,
         to_remove: &[WalFileId],
@@ -165,12 +181,17 @@ impl WalFiles {
                 removed.push((*id, file));
             }
         }
+        if !removed.is_empty() {
+            self.deletions.fetch_add(1, Ordering::SeqCst);
+        }
         (
             Self {
                 base_path: self.base_path.clone(),
+                created: self.created,
                 #[cfg(feature = "experimental-distributed")]
                 read_pins,
                 files,
+                deletions: self.deletions.clone(),
             },
             removed,
         )
@@ -193,9 +214,11 @@ impl WalFiles {
         }
         Self {
             base_path: self.base_path.clone(),
+            created: self.created,
             #[cfg(feature = "experimental-distributed")]
             read_pins,
             files,
+            deletions: self.deletions.clone(),
         }
     }
 }

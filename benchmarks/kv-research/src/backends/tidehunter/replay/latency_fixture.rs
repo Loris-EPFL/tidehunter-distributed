@@ -23,7 +23,6 @@
 //!   "repetitions": 512,
 //!   "concurrency": 1,
 //!   "tier": "native",
-//!   "durable_cut": {"lag_ms": 1000, "lag_bytes": 67108864},
 //!   "buffered": true,
 //!   "deadline_seconds": 600,
 //!   "shutdown_grace_seconds": 20,
@@ -34,22 +33,22 @@ use super::{TidehunterBackend, shape};
 use crate::backend::{BackendResult, KvBackend, native_error};
 use crate::backends::replay::ReplayBackend;
 use crate::backends::tidehunter::open_record::{OpenKind, OpenRecord};
+use crate::config::DurabilityTier;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tidehunter::distributed::durability::{DurabilityTier, DurableCutConfig};
 use tidehunter::distributed::nvmeof::NvmeofTransport;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::sui;
 use tidehunter::distributed::tcp::{
-    LiveTargetPool, OwnerHost, OwnerHostConfig, TcpError, TcpLimits, TlsFiles, Transport,
+    LiveTargetPool, OwnerHost, OwnerHostConfig, ServeShutdown, TcpError, TcpLimits, TlsFiles,
+    Transport,
 };
 use tidehunter::metrics::Metrics;
 
@@ -90,9 +89,6 @@ pub(crate) struct Driver {
     concurrency: usize,
     #[serde(default)]
     tier: DurabilityTier,
-    /// `None` keeps the engine defaults (nudges at 1000 ms or 64 MiB).
-    #[serde(default)]
-    durable_cut: Option<DurableCutConfig>,
     /// Buffered ordinary-file backing (the kernel target's file backing).
     #[serde(default = "default_buffered")]
     buffered: bool,
@@ -146,10 +142,6 @@ impl Driver {
         if self.concurrency == 0 || self.repetitions == 0 {
             return Err("concurrency and repetitions must be positive".into());
         }
-        if let Some(cut) = &self.durable_cut {
-            cut.validate()
-                .map_err(|error| format!("durable_cut: {error}"))?;
-        }
         Ok(())
     }
 }
@@ -179,7 +171,7 @@ const fn default_max_bytes() -> u64 {
 /// One in-process owner host per partition of one node database. Every owner
 /// is joined by `stop` or `Drop`, so no owner outlives the roots it serves.
 struct Owners {
-    stop: Arc<AtomicBool>,
+    stop: Arc<ServeShutdown>,
     servers: Vec<JoinHandle<Result<(), TcpError>>>,
 }
 
@@ -190,8 +182,7 @@ impl Owners {
     }
 
     fn halt(&mut self) -> Vec<String> {
-        // Release wakes every owner reactor, as the other fixture owners.
-        self.stop.store(true, Ordering::Release);
+        self.stop.stop();
         self.servers
             .drain(..)
             .enumerate()
@@ -235,16 +226,11 @@ fn tls() -> TlsFiles {
 
 /// Coordinator configuration of one node database with `owners` partitions and
 /// the pinned replay batch limits (one 519-member complete batch is one frame).
-fn remote_config(
-    db: u8,
-    tier: DurabilityTier,
-    addresses: &[String],
-    durable_cut: Option<DurableCutConfig>,
-) -> BackendResult<RemoteDatabaseConfig> {
+fn remote_config(db: u8, addresses: &[String]) -> BackendResult<RemoteDatabaseConfig> {
     let partitions = (0..addresses.len())
         .map(u32::try_from)
         .collect::<Result<Vec<u32>, _>>()?;
-    let mut document = json!({
+    let document = json!({
         "storage": {
             "partitions": partitions,
             "batch_limits": {"max_operations": 519, "max_encoded_bytes": 500_000},
@@ -259,15 +245,11 @@ fn remote_config(
         })).collect::<Vec<_>>(),
         "tls": tls(),
         "timeout": {"secs": 60, "nanos": 0},
-        "max_admitted_batches": 8192,
         "max_pending_batches": 64,
         "max_pending_bytes": 32 * 1024 * 1024,
         "owner_append_occupancy": 16,
-        "pipelined_writes": true,
         "read_cache_bytes": 0,
         "read_memory_allowance_bytes": 128 * 1024 * 1024,
-        "read_lanes": 2,
-        "pin_read_lanes": false,
         "max_pending_reads": 64,
         "max_pending_read_bytes": 16 * 1024 * 1024,
         "write_profile_limit": 0,
@@ -278,21 +260,9 @@ fn remote_config(
             "max_inflight_bytes": 4 * 1024 * 1024,
             "connect_timeout_ms": 10_000,
             "io_timeout_ms": 60_000,
-            "leased_durability": match tier {
-                DurabilityTier::Native => "native",
-                DurabilityTier::Synchronous => "synchronous",
-            },
-            "leased_write_window": 1,
-            "leased_sync": "per_frame_fua",
-            "leased_flush_min_frame_bytes": 0,
-            "inline_reads": true,
-            "lease_ahead": true,
-            "polled_writes": false
+            "leased_write_window": 1
         }
     });
-    if let Some(cut) = durable_cut {
-        document["durable_cut"] = serde_json::to_value(cut)?;
-    }
     let config: RemoteDatabaseConfig = serde_json::from_value(document)?;
     config
         .validate()
@@ -326,12 +296,7 @@ fn replay_config(
                     "transport": {"kind": "tcp-trusted"},
                     "path": output.join(format!("db-{id}")),
                     "owners": driver.owners,
-                    "external_remote_config": remote_config(
-                        *id,
-                        driver.tier,
-                        &owner_addresses,
-                        driver.durable_cut,
-                    )?
+                    "external_remote_config": remote_config(*id, &owner_addresses)?
                 }
             }))
         })
@@ -382,7 +347,7 @@ fn start_owners(
     partitions: usize,
 ) -> BackendResult<(Owners, Vec<String>, Vec<Arc<OwnerHost>>)> {
     let mut owners = Owners {
-        stop: Arc::new(AtomicBool::new(false)),
+        stop: Arc::new(ServeShutdown::new()?),
         servers: Vec::with_capacity(partitions),
     };
     let mut addresses = Vec::with_capacity(partitions);
@@ -409,7 +374,6 @@ fn start_owners(
             trusted_coordinator_id: Some(TRUSTED_COORDINATOR),
             wal_member_read_policy: Default::default(),
             wal_prewrite: false,
-            max_device_reads_per_status: 64,
             durability: Default::default(),
         };
         host_config.validate()?;
@@ -457,7 +421,7 @@ pub async fn run(driver_path: &Path, output: &Path) -> BackendResult<()> {
     let mut databases = BTreeMap::new();
     for id in &driver.node_databases {
         let (owner_set, addresses, hosts) = start_owners(&root, *id, driver.owners)?;
-        let configuration = remote_config(*id, driver.tier, &addresses, driver.durable_cut)?;
+        let configuration = remote_config(*id, &addresses)?;
         let base = root.join(format!("db-{id}"));
         let coordinator = base.join("coordinator");
         fs::create_dir_all(&coordinator)?;
@@ -497,6 +461,7 @@ pub async fn run(driver_path: &Path, output: &Path) -> BackendResult<()> {
             TidehunterBackend {
                 db: Some(db),
                 keyspace,
+                relocation_marker: None,
                 endpoints: configuration
                     .endpoints
                     .iter()
@@ -504,7 +469,6 @@ pub async fn run(driver_path: &Path, output: &Path) -> BackendResult<()> {
                     .collect(),
                 owners: driver.owners,
                 backend_name: "tidehunter_leased_fixture",
-                durability_tier: driver.tier,
                 evidence_path: base.clone(),
                 effective_configuration: json!({
                     "backend": "tidehunter_leased_fixture",
@@ -512,7 +476,6 @@ pub async fn run(driver_path: &Path, output: &Path) -> BackendResult<()> {
                     "data_backend": if driver.buffered { "buffered ordinary file" } else { "direct ordinary file" },
                     "database": tidehunter::distributed::tcp::host::identity::database_hex(&database),
                     "durability_tier": driver.tier.as_str(),
-                    "durable_cut": driver.durable_cut,
                     "remote": configuration,
                 }),
                 read_evidence_written: false,
@@ -661,7 +624,6 @@ pub async fn run(driver_path: &Path, output: &Path) -> BackendResult<()> {
             "node_databases": driver.node_databases,
             "owners": driver.owners,
             "tier": driver.tier.as_str(),
-            "durable_cut": driver.durable_cut,
             "buffered": driver.buffered,
             "concurrency": driver.concurrency,
             "repetitions": driver.repetitions,

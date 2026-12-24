@@ -1,0 +1,761 @@
+# ts=1796195364.2609637
+# HELP bench_reads bench_reads
+# TYPE bench_reads histogram
+bench_reads_bucket{db="tidehunter",le="5"} 4519772
+bench_reads_bucket{db="tidehunter",le="7"} 4971396
+bench_reads_bucket{db="tidehunter",le="9.799999999999999"} 5081670
+bench_reads_bucket{db="tidehunter",le="13.719999999999997"} 5140263
+bench_reads_bucket{db="tidehunter",le="19.207999999999995"} 5159458
+bench_reads_bucket{db="tidehunter",le="26.89119999999999"} 5165595
+bench_reads_bucket{db="tidehunter",le="37.64767999999999"} 5169612
+bench_reads_bucket{db="tidehunter",le="52.70675199999998"} 5171781
+bench_reads_bucket{db="tidehunter",le="73.78945279999996"} 5299150
+bench_reads_bucket{db="tidehunter",le="103.30523391999995"} 5496861
+bench_reads_bucket{db="tidehunter",le="144.6273274879999"} 5674208
+bench_reads_bucket{db="tidehunter",le="202.47825848319985"} 5801626
+bench_reads_bucket{db="tidehunter",le="283.46956187647976"} 5895059
+bench_reads_bucket{db="tidehunter",le="396.85738662707166"} 5951187
+bench_reads_bucket{db="tidehunter",le="555.6003412779003"} 5993538
+bench_reads_bucket{db="tidehunter",le="777.8404777890603"} 6029336
+bench_reads_bucket{db="tidehunter",le="1088.9766689046844"} 6065194
+bench_reads_bucket{db="tidehunter",le="1524.5673364665581"} 6092967
+bench_reads_bucket{db="tidehunter",le="2134.3942710531815"} 6105591
+bench_reads_bucket{db="tidehunter",le="2988.151979474454"} 6115330
+bench_reads_bucket{db="tidehunter",le="4183.412771264236"} 6121084
+bench_reads_bucket{db="tidehunter",le="5856.777879769929"} 6124647
+bench_reads_bucket{db="tidehunter",le="8199.4890316779"} 6135529
+bench_reads_bucket{db="tidehunter",le="11479.28464434906"} 6161490
+bench_reads_bucket{db="tidehunter",le="16070.998502088683"} 6162143
+bench_reads_bucket{db="tidehunter",le="22499.397902924156"} 6165258
+bench_reads_bucket{db="tidehunter",le="31499.157064093815"} 6165270
+bench_reads_bucket{db="tidehunter",le="44098.81988973134"} 6165270
+bench_reads_bucket{db="tidehunter",le="61738.34784562387"} 6165306
+bench_reads_bucket{db="tidehunter",le="86433.68698387341"} 6165306
+bench_reads_bucket{db="tidehunter",le="+Inf"} 6165306
+bench_reads_sum{db="tidehunter"} 720439097
+bench_reads_count{db="tidehunter"} 6165306
+# HELP bench_writes bench_writes
+# TYPE bench_writes histogram
+bench_writes_bucket{db="tidehunter",le="5"} 2899377
+bench_writes_bucket{db="tidehunter",le="7"} 3594787
+bench_writes_bucket{db="tidehunter",le="9.799999999999999"} 3988107
+bench_writes_bucket{db="tidehunter",le="13.719999999999997"} 4347191
+bench_writes_bucket{db="tidehunter",le="19.207999999999995"} 4566629
+bench_writes_bucket{db="tidehunter",le="26.89119999999999"} 4739751
+bench_writes_bucket{db="tidehunter",le="37.64767999999999"} 5003706
+bench_writes_bucket{db="tidehunter",le="52.70675199999998"} 5311841
+bench_writes_bucket{db="tidehunter",le="73.78945279999996"} 5577951
+bench_writes_bucket{db="tidehunter",le="103.30523391999995"} 5765097
+bench_writes_bucket{db="tidehunter",le="144.6273274879999"} 5891334
+bench_writes_bucket{db="tidehunter",le="202.47825848319985"} 5975040
+bench_writes_bucket{db="tidehunter",le="283.46956187647976"} 6030212
+bench_writes_bucket{db="tidehunter",le="396.85738662707166"} 6065177
+bench_writes_bucket{db="tidehunter",le="555.6003412779003"} 6090042
+bench_writes_bucket{db="tidehunter",le="777.8404777890603"} 6107941
+bench_writes_bucket{db="tidehunter",le="1088.9766689046844"} 6120633
+bench_writes_bucket{db="tidehunter",le="1524.5673364665581"} 6130367
+bench_writes_bucket{db="tidehunter",le="2134.3942710531815"} 6137994
+bench_writes_bucket{db="tidehunter",le="2988.151979474454"} 6150291
+bench_writes_bucket{db="tidehunter",le="4183.412771264236"} 6157438
+bench_writes_bucket{db="tidehunter",le="5856.777879769929"} 6160502
+bench_writes_bucket{db="tidehunter",le="8199.4890316779"} 6161047
+bench_writes_bucket{db="tidehunter",le="11479.28464434906"} 6162028
+bench_writes_bucket{db="tidehunter",le="16070.998502088683"} 6162452
+bench_writes_bucket{db="tidehunter",le="22499.397902924156"} 6163002
+bench_writes_bucket{db="tidehunter",le="31499.157064093815"} 6163277
+bench_writes_bucket{db="tidehunter",le="44098.81988973134"} 6163383
+bench_writes_bucket{db="tidehunter",le="61738.34784562387"} 6163391
+bench_writes_bucket{db="tidehunter",le="86433.68698387341"} 6163427
+bench_writes_bucket{db="tidehunter",le="+Inf"} 6163463
+bench_writes_sum{db="tidehunter"} 341730524
+bench_writes_count{db="tidehunter"} 6163463
+# HELP benchmark_param_background_writes Background writes per second
+# TYPE benchmark_param_background_writes gauge
+benchmark_param_background_writes 0
+# HELP benchmark_param_direct_io Direct IO enabled (1) or disabled (0)
+# TYPE benchmark_param_direct_io gauge
+benchmark_param_direct_io 0
+# HELP benchmark_param_frag_size Fragment size for tidehunter
+# TYPE benchmark_param_frag_size gauge
+benchmark_param_frag_size 1073741824
+# HELP benchmark_param_key_len Length of keys in bytes
+# TYPE benchmark_param_key_len gauge
+benchmark_param_key_len 32
+# HELP benchmark_param_max_dirty_keys Maximum dirty keys threshold
+# TYPE benchmark_param_max_dirty_keys gauge
+benchmark_param_max_dirty_keys 1024
+# HELP benchmark_param_max_maps Maximum memory maps
+# TYPE benchmark_param_max_maps gauge
+benchmark_param_max_maps 64
+# HELP benchmark_param_mixed_duration_secs Duration of mixed phase in seconds
+# TYPE benchmark_param_mixed_duration_secs gauge
+benchmark_param_mixed_duration_secs 30
+# HELP benchmark_param_mixed_threads Number of mixed read/write threads
+# TYPE benchmark_param_mixed_threads gauge
+benchmark_param_mixed_threads 36
+# HELP benchmark_param_num_flusher_threads Number of flusher threads
+# TYPE benchmark_param_num_flusher_threads gauge
+benchmark_param_num_flusher_threads 12
+# HELP benchmark_param_read_percentage Percentage of reads in mixed phase (0-100)
+# TYPE benchmark_param_read_percentage gauge
+benchmark_param_read_percentage 50
+# HELP benchmark_param_write_size Size of each write in bytes
+# TYPE benchmark_param_write_size gauge
+benchmark_param_write_size 1024
+# HELP benchmark_param_write_threads Number of write threads
+# TYPE benchmark_param_write_threads gauge
+benchmark_param_write_threads 36
+# HELP benchmark_param_writes Number of writes per thread
+# TYPE benchmark_param_writes gauge
+benchmark_param_writes 110000
+# HELP benchmark_param_zipf_exponent Zipf distribution exponent for key selection
+# TYPE benchmark_param_zipf_exponent gauge
+benchmark_param_zipf_exponent 0
+# HELP db_op db_op
+# TYPE db_op histogram
+db_op_bucket{ks="root",op="exists",le="5"} 0
+db_op_bucket{ks="root",op="exists",le="7"} 0
+db_op_bucket{ks="root",op="exists",le="9.799999999999999"} 0
+db_op_bucket{ks="root",op="exists",le="13.719999999999997"} 0
+db_op_bucket{ks="root",op="exists",le="19.207999999999995"} 0
+db_op_bucket{ks="root",op="exists",le="26.89119999999999"} 0
+db_op_bucket{ks="root",op="exists",le="37.64767999999999"} 0
+db_op_bucket{ks="root",op="exists",le="52.70675199999998"} 0
+db_op_bucket{ks="root",op="exists",le="73.78945279999996"} 0
+db_op_bucket{ks="root",op="exists",le="103.30523391999995"} 0
+db_op_bucket{ks="root",op="exists",le="144.6273274879999"} 0
+db_op_bucket{ks="root",op="exists",le="202.47825848319985"} 0
+db_op_bucket{ks="root",op="exists",le="283.46956187647976"} 0
+db_op_bucket{ks="root",op="exists",le="396.85738662707166"} 0
+db_op_bucket{ks="root",op="exists",le="555.6003412779003"} 0
+db_op_bucket{ks="root",op="exists",le="777.8404777890603"} 0
+db_op_bucket{ks="root",op="exists",le="1088.9766689046844"} 0
+db_op_bucket{ks="root",op="exists",le="1524.5673364665581"} 0
+db_op_bucket{ks="root",op="exists",le="2134.3942710531815"} 0
+db_op_bucket{ks="root",op="exists",le="2988.151979474454"} 0
+db_op_bucket{ks="root",op="exists",le="4183.412771264236"} 0
+db_op_bucket{ks="root",op="exists",le="5856.777879769929"} 0
+db_op_bucket{ks="root",op="exists",le="8199.4890316779"} 0
+db_op_bucket{ks="root",op="exists",le="11479.28464434906"} 0
+db_op_bucket{ks="root",op="exists",le="16070.998502088683"} 0
+db_op_bucket{ks="root",op="exists",le="+Inf"} 0
+db_op_sum{ks="root",op="exists"} 0
+db_op_count{ks="root",op="exists"} 0
+db_op_bucket{ks="root",op="get",le="5"} 0
+db_op_bucket{ks="root",op="get",le="7"} 0
+db_op_bucket{ks="root",op="get",le="9.799999999999999"} 0
+db_op_bucket{ks="root",op="get",le="13.719999999999997"} 0
+db_op_bucket{ks="root",op="get",le="19.207999999999995"} 0
+db_op_bucket{ks="root",op="get",le="26.89119999999999"} 0
+db_op_bucket{ks="root",op="get",le="37.64767999999999"} 0
+db_op_bucket{ks="root",op="get",le="52.70675199999998"} 0
+db_op_bucket{ks="root",op="get",le="73.78945279999996"} 0
+db_op_bucket{ks="root",op="get",le="103.30523391999995"} 0
+db_op_bucket{ks="root",op="get",le="144.6273274879999"} 0
+db_op_bucket{ks="root",op="get",le="202.47825848319985"} 0
+db_op_bucket{ks="root",op="get",le="283.46956187647976"} 0
+db_op_bucket{ks="root",op="get",le="396.85738662707166"} 0
+db_op_bucket{ks="root",op="get",le="555.6003412779003"} 0
+db_op_bucket{ks="root",op="get",le="777.8404777890603"} 0
+db_op_bucket{ks="root",op="get",le="1088.9766689046844"} 0
+db_op_bucket{ks="root",op="get",le="1524.5673364665581"} 0
+db_op_bucket{ks="root",op="get",le="2134.3942710531815"} 0
+db_op_bucket{ks="root",op="get",le="2988.151979474454"} 0
+db_op_bucket{ks="root",op="get",le="4183.412771264236"} 0
+db_op_bucket{ks="root",op="get",le="5856.777879769929"} 0
+db_op_bucket{ks="root",op="get",le="8199.4890316779"} 0
+db_op_bucket{ks="root",op="get",le="11479.28464434906"} 0
+db_op_bucket{ks="root",op="get",le="16070.998502088683"} 0
+db_op_bucket{ks="root",op="get",le="+Inf"} 0
+db_op_sum{ks="root",op="get"} 0
+db_op_count{ks="root",op="get"} 0
+db_op_bucket{ks="root",op="insert",le="5"} 3049854
+db_op_bucket{ks="root",op="insert",le="7"} 3691241
+db_op_bucket{ks="root",op="insert",le="9.799999999999999"} 4045967
+db_op_bucket{ks="root",op="insert",le="13.719999999999997"} 4370422
+db_op_bucket{ks="root",op="insert",le="19.207999999999995"} 4577991
+db_op_bucket{ks="root",op="insert",le="26.89119999999999"} 4748997
+db_op_bucket{ks="root",op="insert",le="37.64767999999999"} 5012724
+db_op_bucket{ks="root",op="insert",le="52.70675199999998"} 5318776
+db_op_bucket{ks="root",op="insert",le="73.78945279999996"} 5581649
+db_op_bucket{ks="root",op="insert",le="103.30523391999995"} 5766958
+db_op_bucket{ks="root",op="insert",le="144.6273274879999"} 5892262
+db_op_bucket{ks="root",op="insert",le="202.47825848319985"} 5975461
+db_op_bucket{ks="root",op="insert",le="283.46956187647976"} 6030428
+db_op_bucket{ks="root",op="insert",le="396.85738662707166"} 6065282
+db_op_bucket{ks="root",op="insert",le="555.6003412779003"} 6090113
+db_op_bucket{ks="root",op="insert",le="777.8404777890603"} 6107965
+db_op_bucket{ks="root",op="insert",le="1088.9766689046844"} 6120644
+db_op_bucket{ks="root",op="insert",le="1524.5673364665581"} 6130382
+db_op_bucket{ks="root",op="insert",le="2134.3942710531815"} 6138000
+db_op_bucket{ks="root",op="insert",le="2988.151979474454"} 6150298
+db_op_bucket{ks="root",op="insert",le="4183.412771264236"} 6157440
+db_op_bucket{ks="root",op="insert",le="5856.777879769929"} 6160503
+db_op_bucket{ks="root",op="insert",le="8199.4890316779"} 6161047
+db_op_bucket{ks="root",op="insert",le="11479.28464434906"} 6162028
+db_op_bucket{ks="root",op="insert",le="16070.998502088683"} 6162452
+db_op_bucket{ks="root",op="insert",le="+Inf"} 6163463
+db_op_sum{ks="root",op="insert"} 339521678
+db_op_count{ks="root",op="insert"} 6163463
+db_op_bucket{ks="root",op="next_cell",le="5"} 6164915
+db_op_bucket{ks="root",op="next_cell",le="7"} 6165109
+db_op_bucket{ks="root",op="next_cell",le="9.799999999999999"} 6165187
+db_op_bucket{ks="root",op="next_cell",le="13.719999999999997"} 6165232
+db_op_bucket{ks="root",op="next_cell",le="19.207999999999995"} 6165256
+db_op_bucket{ks="root",op="next_cell",le="26.89119999999999"} 6165267
+db_op_bucket{ks="root",op="next_cell",le="37.64767999999999"} 6165275
+db_op_bucket{ks="root",op="next_cell",le="52.70675199999998"} 6165284
+db_op_bucket{ks="root",op="next_cell",le="73.78945279999996"} 6165292
+db_op_bucket{ks="root",op="next_cell",le="103.30523391999995"} 6165297
+db_op_bucket{ks="root",op="next_cell",le="144.6273274879999"} 6165303
+db_op_bucket{ks="root",op="next_cell",le="202.47825848319985"} 6165303
+db_op_bucket{ks="root",op="next_cell",le="283.46956187647976"} 6165304
+db_op_bucket{ks="root",op="next_cell",le="396.85738662707166"} 6165306
+db_op_bucket{ks="root",op="next_cell",le="555.6003412779003"} 6165306
+db_op_bucket{ks="root",op="next_cell",le="777.8404777890603"} 6165306
+db_op_bucket{ks="root",op="next_cell",le="1088.9766689046844"} 6165306
+db_op_bucket{ks="root",op="next_cell",le="1524.5673364665581"} 6165306
+db_op_bucket{ks="root",op="next_cell",le="2134.3942710531815"} 6165306
+db_op_bucket{ks="root",op="next_cell",le="2988.151979474454"} 6165306
+db_op_bucket{ks="root",op="next_cell",le="4183.412771264236"} 6165306
+db_op_bucket{ks="root",op="next_cell",le="5856.777879769929"} 6165306
+db_op_bucket{ks="root",op="next_cell",le="8199.4890316779"} 6165306
+db_op_bucket{ks="root",op="next_cell",le="11479.28464434906"} 6165306
+db_op_bucket{ks="root",op="next_cell",le="16070.998502088683"} 6165306
+db_op_bucket{ks="root",op="next_cell",le="+Inf"} 6165306
+db_op_sum{ks="root",op="next_cell"} 13817
+db_op_count{ks="root",op="next_cell"} 6165306
+db_op_bucket{ks="root",op="next_entry",le="5"} 4968247
+db_op_bucket{ks="root",op="next_entry",le="7"} 5092555
+db_op_bucket{ks="root",op="next_entry",le="9.799999999999999"} 5129835
+db_op_bucket{ks="root",op="next_entry",le="13.719999999999997"} 5154340
+db_op_bucket{ks="root",op="next_entry",le="19.207999999999995"} 5163633
+db_op_bucket{ks="root",op="next_entry",le="26.89119999999999"} 5167869
+db_op_bucket{ks="root",op="next_entry",le="37.64767999999999"} 5170873
+db_op_bucket{ks="root",op="next_entry",le="52.70675199999998"} 5172549
+db_op_bucket{ks="root",op="next_entry",le="73.78945279999996"} 5312042
+db_op_bucket{ks="root",op="next_entry",le="103.30523391999995"} 5504229
+db_op_bucket{ks="root",op="next_entry",le="144.6273274879999"} 5679103
+db_op_bucket{ks="root",op="next_entry",le="202.47825848319985"} 5803713
+db_op_bucket{ks="root",op="next_entry",le="283.46956187647976"} 5896251
+db_op_bucket{ks="root",op="next_entry",le="396.85738662707166"} 5951692
+db_op_bucket{ks="root",op="next_entry",le="555.6003412779003"} 5993866
+db_op_bucket{ks="root",op="next_entry",le="777.8404777890603"} 6029531
+db_op_bucket{ks="root",op="next_entry",le="1088.9766689046844"} 6065377
+db_op_bucket{ks="root",op="next_entry",le="1524.5673364665581"} 6093025
+db_op_bucket{ks="root",op="next_entry",le="2134.3942710531815"} 6105623
+db_op_bucket{ks="root",op="next_entry",le="2988.151979474454"} 6115343
+db_op_bucket{ks="root",op="next_entry",le="4183.412771264236"} 6121088
+db_op_bucket{ks="root",op="next_entry",le="5856.777879769929"} 6124647
+db_op_bucket{ks="root",op="next_entry",le="8199.4890316779"} 6135545
+db_op_bucket{ks="root",op="next_entry",le="11479.28464434906"} 6161491
+db_op_bucket{ks="root",op="next_entry",le="16070.998502088683"} 6162143
+db_op_bucket{ks="root",op="next_entry",le="+Inf"} 6165306
+db_op_sum{ks="root",op="next_entry"} 712837636
+db_op_count{ks="root",op="next_entry"} 6165306
+db_op_bucket{ks="root",op="remove",le="5"} 0
+db_op_bucket{ks="root",op="remove",le="7"} 0
+db_op_bucket{ks="root",op="remove",le="9.799999999999999"} 0
+db_op_bucket{ks="root",op="remove",le="13.719999999999997"} 0
+db_op_bucket{ks="root",op="remove",le="19.207999999999995"} 0
+db_op_bucket{ks="root",op="remove",le="26.89119999999999"} 0
+db_op_bucket{ks="root",op="remove",le="37.64767999999999"} 0
+db_op_bucket{ks="root",op="remove",le="52.70675199999998"} 0
+db_op_bucket{ks="root",op="remove",le="73.78945279999996"} 0
+db_op_bucket{ks="root",op="remove",le="103.30523391999995"} 0
+db_op_bucket{ks="root",op="remove",le="144.6273274879999"} 0
+db_op_bucket{ks="root",op="remove",le="202.47825848319985"} 0
+db_op_bucket{ks="root",op="remove",le="283.46956187647976"} 0
+db_op_bucket{ks="root",op="remove",le="396.85738662707166"} 0
+db_op_bucket{ks="root",op="remove",le="555.6003412779003"} 0
+db_op_bucket{ks="root",op="remove",le="777.8404777890603"} 0
+db_op_bucket{ks="root",op="remove",le="1088.9766689046844"} 0
+db_op_bucket{ks="root",op="remove",le="1524.5673364665581"} 0
+db_op_bucket{ks="root",op="remove",le="2134.3942710531815"} 0
+db_op_bucket{ks="root",op="remove",le="2988.151979474454"} 0
+db_op_bucket{ks="root",op="remove",le="4183.412771264236"} 0
+db_op_bucket{ks="root",op="remove",le="5856.777879769929"} 0
+db_op_bucket{ks="root",op="remove",le="8199.4890316779"} 0
+db_op_bucket{ks="root",op="remove",le="11479.28464434906"} 0
+db_op_bucket{ks="root",op="remove",le="16070.998502088683"} 0
+db_op_bucket{ks="root",op="remove",le="+Inf"} 0
+db_op_sum{ks="root",op="remove"} 0
+db_op_count{ks="root",op="remove"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="5"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="7"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="9.799999999999999"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="13.719999999999997"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="19.207999999999995"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="26.89119999999999"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="37.64767999999999"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="52.70675199999998"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="73.78945279999996"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="103.30523391999995"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="144.6273274879999"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="202.47825848319985"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="283.46956187647976"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="396.85738662707166"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="555.6003412779003"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="777.8404777890603"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="1088.9766689046844"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="1524.5673364665581"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="2134.3942710531815"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="2988.151979474454"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="4183.412771264236"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="5856.777879769929"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="8199.4890316779"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="11479.28464434906"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="16070.998502088683"} 0
+db_op_bucket{ks="root",op="update_flushed_index",le="+Inf"} 0
+db_op_sum{ks="root",op="update_flushed_index"} 0
+db_op_count{ks="root",op="update_flushed_index"} 0
+# HELP decompress_cache_bytes decompress_cache_bytes
+# TYPE decompress_cache_bytes gauge
+decompress_cache_bytes 0
+# HELP decompress_cache_contention decompress_cache_contention
+# TYPE decompress_cache_contention histogram
+decompress_cache_contention_bucket{le="1"} 0
+decompress_cache_contention_bucket{le="1.5"} 0
+decompress_cache_contention_bucket{le="2.25"} 0
+decompress_cache_contention_bucket{le="3.375"} 0
+decompress_cache_contention_bucket{le="5.0625"} 0
+decompress_cache_contention_bucket{le="7.59375"} 0
+decompress_cache_contention_bucket{le="11.390625"} 0
+decompress_cache_contention_bucket{le="17.0859375"} 0
+decompress_cache_contention_bucket{le="25.62890625"} 0
+decompress_cache_contention_bucket{le="38.443359375"} 0
+decompress_cache_contention_bucket{le="57.6650390625"} 0
+decompress_cache_contention_bucket{le="86.49755859375"} 0
+decompress_cache_contention_bucket{le="+Inf"} 0
+decompress_cache_contention_sum 0
+decompress_cache_contention_count 0
+# HELP decompress_cache_evictions decompress_cache_evictions
+# TYPE decompress_cache_evictions counter
+decompress_cache_evictions 0
+# HELP decompress_cache_rejected decompress_cache_rejected
+# TYPE decompress_cache_rejected counter
+decompress_cache_rejected 0
+# HELP decompress_cache_wait_mcs decompress_cache_wait_mcs
+# TYPE decompress_cache_wait_mcs counter
+decompress_cache_wait_mcs 0
+# HELP dirty_keys dirty_keys
+# TYPE dirty_keys gauge
+dirty_keys{ks="root"} 21413004
+# HELP flat_index_bytes flat_index_bytes
+# TYPE flat_index_bytes gauge
+flat_index_bytes{ks="root"} 763001338
+# HELP flat_promotion_job_time_mcs flat_promotion_job_time_mcs
+# TYPE flat_promotion_job_time_mcs counter
+flat_promotion_job_time_mcs 512976
+# HELP flush_pending flush_pending
+# TYPE flush_pending gauge
+flush_pending 0
+# HELP get_lt_result get_lt_result
+# TYPE get_lt_result counter
+get_lt_result{result="found"} 6112160
+get_lt_result{result="not_found"} 53146
+# HELP index_blob_cache_bytes index_blob_cache_bytes
+# TYPE index_blob_cache_bytes gauge
+index_blob_cache_bytes 0
+# HELP index_blob_cache_contention index_blob_cache_contention
+# TYPE index_blob_cache_contention histogram
+index_blob_cache_contention_bucket{le="1"} 0
+index_blob_cache_contention_bucket{le="1.5"} 0
+index_blob_cache_contention_bucket{le="2.25"} 0
+index_blob_cache_contention_bucket{le="3.375"} 0
+index_blob_cache_contention_bucket{le="5.0625"} 0
+index_blob_cache_contention_bucket{le="7.59375"} 0
+index_blob_cache_contention_bucket{le="11.390625"} 0
+index_blob_cache_contention_bucket{le="17.0859375"} 0
+index_blob_cache_contention_bucket{le="25.62890625"} 0
+index_blob_cache_contention_bucket{le="38.443359375"} 0
+index_blob_cache_contention_bucket{le="57.6650390625"} 0
+index_blob_cache_contention_bucket{le="86.49755859375"} 0
+index_blob_cache_contention_bucket{le="+Inf"} 0
+index_blob_cache_contention_sum 0
+index_blob_cache_contention_count 0
+# HELP index_blob_cache_drops index_blob_cache_drops
+# TYPE index_blob_cache_drops counter
+index_blob_cache_drops 0
+# HELP index_blob_cache_evictions index_blob_cache_evictions
+# TYPE index_blob_cache_evictions counter
+index_blob_cache_evictions 0
+# HELP index_blob_cache_fill_mcs index_blob_cache_fill_mcs
+# TYPE index_blob_cache_fill_mcs counter
+index_blob_cache_fill_mcs 0
+# HELP index_blob_cache_fills index_blob_cache_fills
+# TYPE index_blob_cache_fills counter
+index_blob_cache_fills 0
+# HELP index_blob_cache_hits index_blob_cache_hits
+# TYPE index_blob_cache_hits counter
+index_blob_cache_hits 0
+# HELP index_blob_cache_rejected index_blob_cache_rejected
+# TYPE index_blob_cache_rejected counter
+index_blob_cache_rejected 0
+# HELP index_blob_cache_unreadable index_blob_cache_unreadable
+# TYPE index_blob_cache_unreadable counter
+index_blob_cache_unreadable 0
+# HELP index_blob_cache_wait_mcs index_blob_cache_wait_mcs
+# TYPE index_blob_cache_wait_mcs counter
+index_blob_cache_wait_mcs 0
+# HELP index_size index_size
+# TYPE index_size histogram
+index_size_bucket{le="100"} 36057
+index_size_bucket{le="200"} 6152864
+index_size_bucket{le="400"} 6163463
+index_size_bucket{le="800"} 6163463
+index_size_bucket{le="1600"} 6163463
+index_size_bucket{le="3200"} 6163463
+index_size_bucket{le="6400"} 6163463
+index_size_bucket{le="12800"} 6163463
+index_size_bucket{le="25600"} 6163463
+index_size_bucket{le="51200"} 6163463
+index_size_bucket{le="102400"} 6163463
+index_size_bucket{le="204800"} 6163463
+index_size_bucket{le="409600"} 6163463
+index_size_bucket{le="819200"} 6163463
+index_size_bucket{le="1638400"} 6163463
+index_size_bucket{le="3276800"} 6163463
+index_size_bucket{le="6553600"} 6163463
+index_size_bucket{le="13107200"} 6163463
+index_size_bucket{le="26214400"} 6163463
+index_size_bucket{le="52428800"} 6163463
+index_size_bucket{le="+Inf"} 6163463
+index_size_sum 874322264
+index_size_count 6163463
+# HELP large_table_contention large_table_contention
+# TYPE large_table_contention histogram
+large_table_contention_bucket{ks="root",le="1"} 103
+large_table_contention_bucket{ks="root",le="1.5"} 103
+large_table_contention_bucket{ks="root",le="2.25"} 125
+large_table_contention_bucket{ks="root",le="3.375"} 131
+large_table_contention_bucket{ks="root",le="5.0625"} 136
+large_table_contention_bucket{ks="root",le="7.59375"} 137
+large_table_contention_bucket{ks="root",le="11.390625"} 140
+large_table_contention_bucket{ks="root",le="17.0859375"} 143
+large_table_contention_bucket{ks="root",le="25.62890625"} 146
+large_table_contention_bucket{ks="root",le="38.443359375"} 152
+large_table_contention_bucket{ks="root",le="57.6650390625"} 156
+large_table_contention_bucket{ks="root",le="86.49755859375"} 165
+large_table_contention_bucket{ks="root",le="+Inf"} 209
+large_table_contention_sum{ks="root"} 35883
+large_table_contention_count{ks="root"} 209
+# HELP large_table_init_mcs large_table_init_mcs
+# TYPE large_table_init_mcs counter
+large_table_init_mcs{ks="root"} 92152
+# HELP loaded_key_bytes loaded_key_bytes
+# TYPE loaded_key_bytes gauge
+loaded_key_bytes{ks="root"} 960232154
+# HELP lookup_io_bytes lookup_io_bytes
+# TYPE lookup_io_bytes counter
+lookup_io_bytes 0
+# HELP lookup_io_mcs lookup_io_mcs
+# TYPE lookup_io_mcs counter
+lookup_io_mcs 0
+# HELP lookup_iterations lookup_iterations
+# TYPE lookup_iterations histogram
+lookup_iterations_bucket{le="1"} 0
+lookup_iterations_bucket{le="2"} 0
+lookup_iterations_bucket{le="3"} 0
+lookup_iterations_bucket{le="4"} 0
+lookup_iterations_bucket{le="5"} 0
+lookup_iterations_bucket{le="6"} 0
+lookup_iterations_bucket{le="7"} 0
+lookup_iterations_bucket{le="8"} 0
+lookup_iterations_bucket{le="9"} 0
+lookup_iterations_bucket{le="10"} 0
+lookup_iterations_bucket{le="+Inf"} 0
+lookup_iterations_sum 0
+lookup_iterations_count 0
+# HELP lookup_mcs lookup_mcs
+# TYPE lookup_mcs histogram
+lookup_mcs_bucket{ks="root",type="cached",le="5"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="7"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="9.799999999999999"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="13.719999999999997"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="19.207999999999995"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="26.89119999999999"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="37.64767999999999"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="52.70675199999998"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="73.78945279999996"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="103.30523391999995"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="144.6273274879999"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="202.47825848319985"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="283.46956187647976"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="396.85738662707166"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="555.6003412779003"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="777.8404777890603"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="1088.9766689046844"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="1524.5673364665581"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="2134.3942710531815"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="2988.151979474454"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="4183.412771264236"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="5856.777879769929"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="8199.4890316779"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="11479.28464434906"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="16070.998502088683"} 0
+lookup_mcs_bucket{ks="root",type="cached",le="+Inf"} 0
+lookup_mcs_sum{ks="root",type="cached"} 0
+lookup_mcs_count{ks="root",type="cached"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="5"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="7"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="9.799999999999999"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="13.719999999999997"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="19.207999999999995"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="26.89119999999999"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="37.64767999999999"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="52.70675199999998"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="73.78945279999996"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="103.30523391999995"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="144.6273274879999"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="202.47825848319985"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="283.46956187647976"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="396.85738662707166"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="555.6003412779003"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="777.8404777890603"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="1088.9766689046844"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="1524.5673364665581"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="2134.3942710531815"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="2988.151979474454"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="4183.412771264236"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="5856.777879769929"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="8199.4890316779"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="11479.28464434906"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="16070.998502088683"} 0
+lookup_mcs_bucket{ks="root",type="mapped",le="+Inf"} 0
+lookup_mcs_sum{ks="root",type="mapped"} 0
+lookup_mcs_count{ks="root",type="mapped"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="5"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="7"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="9.799999999999999"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="13.719999999999997"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="19.207999999999995"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="26.89119999999999"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="37.64767999999999"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="52.70675199999998"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="73.78945279999996"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="103.30523391999995"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="144.6273274879999"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="202.47825848319985"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="283.46956187647976"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="396.85738662707166"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="555.6003412779003"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="777.8404777890603"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="1088.9766689046844"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="1524.5673364665581"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="2134.3942710531815"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="2988.151979474454"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="4183.412771264236"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="5856.777879769929"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="8199.4890316779"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="11479.28464434906"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="16070.998502088683"} 0
+lookup_mcs_bucket{ks="root",type="syscall",le="+Inf"} 0
+lookup_mcs_sum{ks="root",type="syscall"} 0
+lookup_mcs_count{ks="root",type="syscall"} 0
+# HELP lookup_result lookup_result
+# TYPE lookup_result counter
+lookup_result{ks="root",result="found",source="bloom"} 0
+lookup_result{ks="root",result="found",source="cache"} 0
+lookup_result{ks="root",result="found",source="index_0"} 0
+lookup_result{ks="root",result="found",source="index_1"} 0
+lookup_result{ks="root",result="found",source="lru"} 0
+lookup_result{ks="root",result="found",source="prefix"} 0
+lookup_result{ks="root",result="not_found",source="bloom"} 0
+lookup_result{ks="root",result="not_found",source="cache"} 0
+lookup_result{ks="root",result="not_found",source="index_0"} 0
+lookup_result{ks="root",result="not_found",source="index_1"} 0
+lookup_result{ks="root",result="not_found",source="lru"} 0
+lookup_result{ks="root",result="not_found",source="prefix"} 0
+# HELP lookup_scan_mcs lookup_scan_mcs
+# TYPE lookup_scan_mcs counter
+lookup_scan_mcs 0
+# HELP map_time_mcs map_time_mcs
+# TYPE map_time_mcs histogram
+map_time_mcs_bucket{le="5"} 0
+map_time_mcs_bucket{le="7"} 0
+map_time_mcs_bucket{le="9.799999999999999"} 0
+map_time_mcs_bucket{le="13.719999999999997"} 0
+map_time_mcs_bucket{le="19.207999999999995"} 0
+map_time_mcs_bucket{le="26.89119999999999"} 0
+map_time_mcs_bucket{le="37.64767999999999"} 0
+map_time_mcs_bucket{le="52.70675199999998"} 0
+map_time_mcs_bucket{le="73.78945279999996"} 0
+map_time_mcs_bucket{le="103.30523391999995"} 0
+map_time_mcs_bucket{le="144.6273274879999"} 0
+map_time_mcs_bucket{le="202.47825848319985"} 0
+map_time_mcs_bucket{le="283.46956187647976"} 0
+map_time_mcs_bucket{le="396.85738662707166"} 0
+map_time_mcs_bucket{le="555.6003412779003"} 0
+map_time_mcs_bucket{le="777.8404777890603"} 0
+map_time_mcs_bucket{le="1088.9766689046844"} 0
+map_time_mcs_bucket{le="1524.5673364665581"} 0
+map_time_mcs_bucket{le="2134.3942710531815"} 0
+map_time_mcs_bucket{le="2988.151979474454"} 0
+map_time_mcs_bucket{le="4183.412771264236"} 0
+map_time_mcs_bucket{le="5856.777879769929"} 0
+map_time_mcs_bucket{le="8199.4890316779"} 0
+map_time_mcs_bucket{le="11479.28464434906"} 0
+map_time_mcs_bucket{le="16070.998502088683"} 0
+map_time_mcs_bucket{le="+Inf"} 0
+map_time_mcs_sum 0
+map_time_mcs_count 0
+# HELP max_index_size max_index_size
+# TYPE max_index_size gauge
+max_index_size 247
+# HELP memory_estimate memory_estimate
+# TYPE memory_estimate gauge
+memory_estimate{kind="index_cache",ks="root"} 6442450944
+memory_estimate{kind="maps",ks="_"} 68719476736
+# HELP pending_promotion_job_remaining pending_promotion_job_remaining
+# TYPE pending_promotion_job_remaining gauge
+pending_promotion_job_remaining{ks="root"} 0
+# HELP pending_promotion_job_time_mcs pending_promotion_job_time_mcs
+# TYPE pending_promotion_job_time_mcs counter
+pending_promotion_job_time_mcs 0
+# HELP pending_table_len pending_table_len
+# TYPE pending_table_len gauge
+pending_table_len{ks="root"} 0
+# HELP promote_flat_arc_miss promote_flat_arc_miss
+# TYPE promote_flat_arc_miss counter
+promote_flat_arc_miss 0
+# HELP read read
+# TYPE read counter
+read{kind="compressed_batch",ks="root",type="cached"} 0
+read{kind="compressed_batch",ks="root",type="mapped"} 0
+read{kind="compressed_batch",ks="root",type="syscall"} 0
+read{kind="index",ks="root",type="cached"} 0
+read{kind="index",ks="root",type="mapped"} 0
+read{kind="index",ks="root",type="syscall"} 0
+read{kind="record",ks="root",type="cached"} 0
+read{kind="record",ks="root",type="mapped"} 6112160
+read{kind="record",ks="root",type="syscall"} 0
+read{kind="tombstone",ks="root",type="cached"} 0
+read{kind="tombstone",ks="root",type="mapped"} 0
+read{kind="tombstone",ks="root",type="syscall"} 0
+# HELP read_bytes read_bytes
+# TYPE read_bytes counter
+read_bytes{kind="compressed_batch",ks="root",type="cached"} 0
+read_bytes{kind="compressed_batch",ks="root",type="mapped"} 0
+read_bytes{kind="compressed_batch",ks="root",type="syscall"} 0
+read_bytes{kind="index",ks="root",type="cached"} 0
+read_bytes{kind="index",ks="root",type="mapped"} 0
+read_bytes{kind="index",ks="root",type="syscall"} 0
+read_bytes{kind="record",ks="root",type="cached"} 0
+read_bytes{kind="record",ks="root",type="mapped"} 6478889600
+read_bytes{kind="record",ks="root",type="syscall"} 0
+read_bytes{kind="tombstone",ks="root",type="cached"} 0
+read_bytes{kind="tombstone",ks="root",type="mapped"} 0
+read_bytes{kind="tombstone",ks="root",type="syscall"} 0
+# HELP read_decompress_cache_hits read_decompress_cache_hits
+# TYPE read_decompress_cache_hits counter
+read_decompress_cache_hits{ks="root"} 0
+# HELP read_decompress_count read_decompress_count
+# TYPE read_decompress_count counter
+read_decompress_count{ks="root"} 0
+# HELP read_decompress_mcs read_decompress_mcs
+# TYPE read_decompress_mcs counter
+read_decompress_mcs{ks="root"} 0
+# HELP rebuild_control_region_time_mcs rebuild_control_region_time_mcs
+# TYPE rebuild_control_region_time_mcs histogram
+rebuild_control_region_time_mcs_bucket{le="2000"} 0
+rebuild_control_region_time_mcs_bucket{le="4000"} 0
+rebuild_control_region_time_mcs_bucket{le="8000"} 0
+rebuild_control_region_time_mcs_bucket{le="16000"} 0
+rebuild_control_region_time_mcs_bucket{le="32000"} 0
+rebuild_control_region_time_mcs_bucket{le="64000"} 0
+rebuild_control_region_time_mcs_bucket{le="128000"} 0
+rebuild_control_region_time_mcs_bucket{le="256000"} 0
+rebuild_control_region_time_mcs_bucket{le="512000"} 0
+rebuild_control_region_time_mcs_bucket{le="1024000"} 0
+rebuild_control_region_time_mcs_bucket{le="2048000"} 0
+rebuild_control_region_time_mcs_bucket{le="4096000"} 0
+rebuild_control_region_time_mcs_bucket{le="+Inf"} 0
+rebuild_control_region_time_mcs_sum 0
+rebuild_control_region_time_mcs_count 0
+# HELP relocation_current_keyspace relocation_current_keyspace
+# TYPE relocation_current_keyspace gauge
+relocation_current_keyspace 0
+# HELP relocation_stripes relocation_stripes
+# TYPE relocation_stripes counter
+relocation_stripes 0
+# HELP relocation_target_position relocation_target_position
+# TYPE relocation_target_position gauge
+relocation_target_position 0
+# HELP relocation_terminal_position relocation_terminal_position
+# TYPE relocation_terminal_position gauge
+relocation_terminal_position 0
+# HELP relocation_written_bytes relocation_written_bytes
+# TYPE relocation_written_bytes counter
+relocation_written_bytes 0
+# HELP replayed_wal_records replayed_wal_records
+# TYPE replayed_wal_records counter
+replayed_wal_records 27734666
+# HELP snapshot_lock_time_mcs snapshot_lock_time_mcs
+# TYPE snapshot_lock_time_mcs histogram
+snapshot_lock_time_mcs_bucket{le="500"} 0
+snapshot_lock_time_mcs_bucket{le="1000"} 0
+snapshot_lock_time_mcs_bucket{le="2000"} 0
+snapshot_lock_time_mcs_bucket{le="4000"} 0
+snapshot_lock_time_mcs_bucket{le="8000"} 0
+snapshot_lock_time_mcs_bucket{le="16000"} 0
+snapshot_lock_time_mcs_bucket{le="32000"} 0
+snapshot_lock_time_mcs_bucket{le="64000"} 0
+snapshot_lock_time_mcs_bucket{le="128000"} 0
+snapshot_lock_time_mcs_bucket{le="256000"} 0
+snapshot_lock_time_mcs_bucket{le="512000"} 0
+snapshot_lock_time_mcs_bucket{le="1024000"} 0
+snapshot_lock_time_mcs_bucket{le="+Inf"} 0
+snapshot_lock_time_mcs_sum 0
+snapshot_lock_time_mcs_count 0
+# HELP snapshot_written_bytes snapshot_written_bytes
+# TYPE snapshot_written_bytes counter
+snapshot_written_bytes 0
+# HELP value_cache_size value_cache_size
+# TYPE value_cache_size gauge
+value_cache_size{ks="root"} 0
+# HELP wal_active_latches wal_active_latches
+# TYPE wal_active_latches gauge
+wal_active_latches{kind="index"} 0
+wal_active_latches{kind="wal"} 0
+# HELP wal_internal_last_processed_position wal_internal_last_processed_position
+# TYPE wal_internal_last_processed_position gauge
+wal_internal_last_processed_position{kind="index"} 0
+wal_internal_last_processed_position{kind="wal"} 36338823856
+# HELP wal_last_processed_position wal_last_processed_position
+# TYPE wal_last_processed_position gauge
+wal_last_processed_position{kind="index"} 0
+wal_last_processed_position{kind="wal"} 36338823856
+# HELP wal_mapper_time_mcs wal_mapper_time_mcs
+# TYPE wal_mapper_time_mcs counter
+wal_mapper_time_mcs 20899912
+# HELP wal_mmap_bytes wal_mmap_bytes
+# TYPE wal_mmap_bytes gauge
+wal_mmap_bytes 17179869184
+# HELP wal_synced_position wal_synced_position
+# TYPE wal_synced_position gauge
+wal_synced_position{kind="wal"} 35433480192
+# HELP wal_tracker_time_mcs wal_tracker_time_mcs
+# TYPE wal_tracker_time_mcs counter
+wal_tracker_time_mcs 13509693
+# HELP wal_unlinker_close_retry_count wal_unlinker_close_retry_count
+# TYPE wal_unlinker_close_retry_count counter
+wal_unlinker_close_retry_count{kind="index"} 0
+wal_unlinker_close_retry_count{kind="wal"} 0
+# HELP wal_unlinker_time_mcs wal_unlinker_time_mcs
+# TYPE wal_unlinker_time_mcs counter
+wal_unlinker_time_mcs{kind="index"} 0
+wal_unlinker_time_mcs{kind="wal"} 0
+# HELP wal_write_wait wal_write_wait
+# TYPE wal_write_wait counter
+wal_write_wait 25988
+# HELP wal_written_bytes wal_written_bytes
+# TYPE wal_written_bytes gauge
+wal_written_bytes 36338822784
+# HELP wal_written_bytes_type wal_written_bytes_type
+# TYPE wal_written_bytes_type counter
+wal_written_bytes_type{ks="root",type="compressed_batch"} 0
+wal_written_bytes_type{ks="root",type="index"} 0
+wal_written_bytes_type{ks="root",type="record"} 6582578484
+wal_written_bytes_type{ks="root",type="tombstone"} 0
+

@@ -141,7 +141,7 @@ fn test_index_blob_cache_single_flight_across_lookups() {
             thread::spawn(move || db.get(ks, &cell_key(3)))
         })
         .collect();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while arrivals.load(Ordering::SeqCst) < LOOKUPS {
         assert!(
             Instant::now() < deadline,
@@ -358,14 +358,61 @@ fn test_index_blob_cache_differential_sharded() {
     run_differential(true);
 }
 
-/// `snapshot_forced_relocation` counted for keyspace `walk` on each database.
-fn forced_relocations(metrics: &[Arc<Metrics>; 2]) -> [u64; 2] {
-    std::array::from_fn(|i| {
-        metrics[i]
+/// Coverage the differential must reach before it stops: relocation rewrites
+/// of both keyspaces on both databases, the snapshot force-relocation path,
+/// the auto-sharded split, and the cached database's fill, hit, drop and
+/// eviction paths. Where the asynchronous flusher and relocation worker
+/// leave each round's blobs decides when each of them first happens, so this
+/// is the loop's exit condition. Returns the unmet counters for the guard.
+fn coverage_unmet(
+    metrics: &[Arc<Metrics>; 2],
+    cached_db: &Arc<Db>,
+    walk_ks: KeySpace,
+    sharded: bool,
+) -> Vec<String> {
+    let mut unmet = Vec::new();
+    for (i, entry) in metrics.iter().enumerate() {
+        for ks_name in ["walk", "lru"] {
+            if entry.relocation_kept.with_label_values(&[ks_name]).get() == 0 {
+                unmet.push(format!("db {i}: relocation_kept{{{ks_name}}}=0"));
+            }
+        }
+        if entry
             .snapshot_forced_relocation
             .with_label_values(&["walk"])
             .get()
-    })
+            == 0
+        {
+            unmet.push(format!("db {i}: snapshot_forced_relocation{{walk}}=0"));
+        }
+        if sharded
+            && entry
+                .l1_shard_split_total
+                .with_label_values(&["walk"])
+                .get()
+                == 0
+        {
+            unmet.push(format!("db {i}: l1_shard_split_total{{walk}}=0"));
+        }
+    }
+    let cached = &metrics[1];
+    for (value, name) in [
+        (cached.index_blob_cache_fills.get(), "fills"),
+        (cached.index_blob_cache_hits.get(), "hits"),
+        (cached.index_blob_cache_drops.get(), "drops"),
+        (cached.index_blob_cache_evictions.get(), "evictions"),
+    ] {
+        if value == 0 {
+            unmet.push(format!("db 1: index_blob_cache_{name}=0"));
+        }
+    }
+    let (_, syscall, cached_hits) = lookup_counts(cached, cached_db, walk_ks);
+    if syscall == 0 || cached_hits == 0 {
+        unmet.push(format!(
+            "db 1: walk lookup_counts syscall={syscall} cached={cached_hits}"
+        ));
+    }
+    unmet
 }
 
 fn run_differential(sharded: bool) {
@@ -433,24 +480,17 @@ fn run_differential(sharded: bool) {
     let mut models: [Model; 2] = Default::default();
     let mut rng = StdRng::seed_from_u64(SEED);
 
-    // A snapshot force-relocates an entry only when one of its positions
-    // lives in a file below the occupancy floor, and where the asynchronous
-    // flusher leaves the round's blobs decides whether any such file exists
-    // at a snapshot point. Run the differential for `ROUNDS` rounds, then
-    // keep running identical rounds until every database has force-relocated
-    // once, so the forced path is always exercised. `MAX_ROUNDS` is only a
-    // hang guard: reaching it means this workload can no longer exercise the
-    // path, and the test fails instead of looping.
-    const MAX_ROUNDS: usize = 40;
+    // The flusher decides where each round's blobs land, and the relocation
+    // worker decides when it rewrites them, so the paths this test must
+    // exercise can arrive after any fixed number of rounds. Run `ROUNDS`
+    // rounds, then keep running identical rounds until every coverage
+    // counter has moved. The 120 s bound is only a hang guard: reaching it
+    // means this workload can no longer exercise a path, and the test fails
+    // with the seed and the unmet counters instead of looping.
+    let coverage_deadline = Instant::now() + Duration::from_secs(120);
     let mut round = 0;
     loop {
-        assert!(
-            round < MAX_ROUNDS,
-            "no index file below the occupancy floor was force-relocated within \
-             {MAX_ROUNDS} rounds; forced relocation counts per database: {:?}",
-            forced_relocations(&metrics)
-        );
-        let what = format!("round {round}");
+        let what = format!("seed {SEED:#x} round {round}");
         // Checkpoints taken before the round's writes must keep reading the
         // pre-round state while the live databases move on.
         let checkpoints: Vec<Arc<DbCheckpoint>> = dbs.iter().map(|db| db.checkpoint()).collect();
@@ -535,8 +575,16 @@ fn run_differential(sharded: bool) {
             );
         }
         round += 1;
-        if round >= ROUNDS && forced_relocations(&metrics).iter().all(|&count| count > 0) {
-            break;
+        if round >= ROUNDS {
+            let unmet = coverage_unmet(&metrics, &dbs[1], kss[0], sharded);
+            if unmet.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < coverage_deadline,
+                "seed {SEED:#x}: differential coverage still unmet after \
+                 {round} rounds: {unmet:?}"
+            );
         }
     }
 

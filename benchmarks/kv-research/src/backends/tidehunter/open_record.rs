@@ -82,8 +82,15 @@ fn recovery_json(stats: &RecoveryStats) -> Value {
     json!({
         "tail_batches": stats.tail_batches,
         "tail_bytes": stats.tail_bytes,
+        "retired_leftover_controllers": stats.retired_leftover_controllers,
+        "retired_adoptable_leftovers": stats.retired_adoptable_leftovers,
         "below_cut_skipped": stats.below_cut_skipped,
         "tail_replay_ns": stats.tail_replay_ns,
+        "archive_open_ns": stats.archive_open_ns,
+        "table_open_ns": stats.table_open_ns,
+        "archive_join_ns": stats.archive_join_ns,
+        "controller_connect_ns": stats.controller_connect_ns,
+        "checkpoint_load_ns": stats.checkpoint_load_ns,
         "old_generation_replayed_from_zero": stats.old_generation_replayed_from_zero,
         "stale_region_rows_skipped": stats.stale_region_rows_skipped,
         "connection_setup_ns": stats.connection_setup_ns,
@@ -91,10 +98,16 @@ fn recovery_json(stats: &RecoveryStats) -> Value {
         "tls_config_ns": stats.tls_config_ns,
         "cut": {
             "discarded_batches": stats.cut_discarded_batches,
-            "extended_batches": stats.cut_extended_batches,
-            "skipped_versions": stats.cut_skipped_versions,
-            "continuity_bound": stats.cut_continuity_bound,
         },
+        "recovered_epochs": stats.recovered_epochs.iter().map(|recovered| json!({
+            "epoch": recovered.epoch,
+            "recovered_end": recovered.recovered_end,
+            "last_persisted_cut": recovered.last_persisted_cut,
+            "recovered_below_last": recovered.recovered_below_last,
+            "reason": recovered.reason.as_str(),
+        })).collect::<Vec<_>>(),
+        "recovered_below_persisted_total": stats.recovered_below_persisted_total,
+        "epochs_stopped_by_older_total": stats.epochs_stopped_by_older_total,
         "semantics": "engine timing fields may nest; tail counts are batches the index received",
     })
 }

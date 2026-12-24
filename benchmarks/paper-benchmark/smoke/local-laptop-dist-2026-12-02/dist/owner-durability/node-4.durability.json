@@ -1,0 +1,1 @@
+{"address": "198.18.0.15:9400", "boot_id": "c9e913a2-09b2-4373-a7b9-9d7b33009b1a", "durability": {"max_pending_completions": 4096, "max_unsynced_age_ms": null, "tier": "native"}, "launch_nonce": "b4dfd8cf1ccb43061eb6454b2b48c0bd", "partition": 4, "pid": 464541, "started_unix_ns": 1796193629004951482}

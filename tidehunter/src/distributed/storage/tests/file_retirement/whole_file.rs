@@ -4,7 +4,7 @@
 use super::*;
 
 /// The bound for the prepared-grant wait. It only ends a failed wait.
-const GRANT_WAIT: Duration = Duration::from_secs(5);
+const GRANT_WAIT: Duration = crate::distributed::test_bounds::PROGRESS_CAP;
 /// The bound for a put that must complete while a seal sync is parked.
 const PUT_WAIT: Duration = Duration::from_secs(30);
 
@@ -239,6 +239,7 @@ fn seal_is_lease_logical_and_denies_any_stale_grant() {
     // No further file is past the allocator.
     assert_eq!(log.seal_ready_files().unwrap(), 0);
     // A sealed file stays readable through its unchanged inode.
+    log.persist_appended().unwrap();
     let receipt = log.receipt_page(0, 1).unwrap()[0];
     assert_eq!(
         log.read_batch(receipt).unwrap().id(),
@@ -285,46 +286,17 @@ fn seal_root_crash_cuts_leave_every_file_and_recover() {
     }
 }
 
-/// The live frame of `batch(config, sequence)`, position independent.
-fn frame_of(config: &PartitionConfig, sequence: u64) -> Vec<u8> {
-    let group = CompleteGroup::new_live(
-        &shape(),
-        vec![batch(config, sequence)],
-        config.batch_limits,
-        config.group_limits,
-    )
-    .unwrap();
-    LiveGroupDescriptor::from_group(&group).unwrap().1.to_vec()
-}
-
-/// Design §3 step 3: sequences strictly ascend for the stream. A valid frame
-/// replaying an earlier sequence below the durable position is corruption,
-/// both inside one file and across the boundary with the previous seal.
+/// A seal records the last batch sequence adopted into its file, which the
+/// retirement witness compares with the persisted cut.
 #[test]
-fn seal_requires_strictly_ascending_batch_sequences() {
-    // (stream offset of the replaced group, replayed sequence, seals kept)
-    for (offset, replayed, kept) in [(16 * 1024, 0, 0), (FILE, 1, 1)] {
-        let (temp, config, log) = fixture();
-        fill(&log, &config, 0, 6);
-        log.persist_wal_through(log.appended_frontier()).unwrap();
-        let path = temp.path().join("stream");
-        let frame = frame_of(&config, replayed);
-        assert_eq!(frame.len(), 4096);
-        write_at(
-            &path.join(format!("wal_{:016x}", offset / FILE)),
-            offset % FILE,
-            &frame,
-        );
-        assert!(matches!(
-            log.seal_ready_files(),
-            Err(StorageError::Invalid(message)) if message.contains("ascend")
-        ));
-        let (seals, pending) = log.file_retirement_state();
-        assert_eq!(seals.len(), kept, "offset {offset}");
-        assert!(pending.is_empty());
-        assert!(seals.iter().all(|seal| seal.last_batch_sequence == Some(1)));
-        assert!(log.state.lock().poison.is_some(), "offset {offset}");
-    }
+fn a_seal_records_the_last_sequence_adopted_into_its_file() {
+    let (_temp, config, log) = fixture();
+    fill(&log, &config, 0, 6);
+    log.persist_wal_through(log.appended_frontier()).unwrap();
+    assert_eq!(log.seal_ready_files().unwrap(), 3);
+    let (seals, _) = log.file_retirement_state();
+    let last: Vec<_> = seals.iter().map(|seal| seal.last_batch_sequence).collect();
+    assert_eq!(last, [Some(1), Some(3), Some(5)]);
 }
 
 #[test]
@@ -394,25 +366,20 @@ fn retirement_completes_while_the_stream_serves_and_the_root_stays_bounded() {
     let mut next = 0;
     let mut sizes = Vec::new();
     for _ in 0..12 {
-        let allocator_end = fill(&log, &config, next, 4);
+        fill(&log, &config, next, 4);
         next += 4;
         log.persist_wal_through(log.appended_frontier()).unwrap();
         log.seal_ready_files().unwrap();
-        // The file that ends exactly at the allocator keeps a writable last
-        // fragment map until the next fragment is allocated, so the mapper
-        // refuses to detach it (`WouldBlock`) and refuses its whole batch:
-        // it is left out here (the test below pins that refusal). Finalization
-        // of every other file is asynchronous, so wait for the maintenance
-        // threads first: the pass then sees the final map state.
+        // Finalization of the non-current files is asynchronous; wait for the
+        // maintenance threads first, then retire every sealed file, including
+        // the one that ends exactly at the allocator.
         log.quiesce_wal_maps();
-        let mut victims = proofs(&log);
-        victims.retain(|proof| proof.file_start + FILE != allocator_end);
-        if !victims.is_empty() {
-            assert_eq!(
-                log.retire_proved_files(&victims, Some(&witness())).unwrap(),
-                RetirementOutcome::Completed
-            );
-        }
+        let victims = proofs(&log);
+        assert!(!victims.is_empty(), "premise: sealed files exist");
+        assert_eq!(
+            log.retire_proved_files(&victims, Some(&witness())).unwrap(),
+            RetirementOutcome::Completed
+        );
         let (seals, pending) = log.file_retirement_state();
         assert!(
             pending.is_empty(),
@@ -427,15 +394,13 @@ fn retirement_completes_while_the_stream_serves_and_the_root_stays_bounded() {
     fill(&log, &config, next, 1);
 }
 
-/// The deferral IS the mechanism: a batch that holds the file ending exactly at
-/// the allocator is refused whole by the mapper (the writer's last fragment map
-/// stays writable until the next fragment is allocated). The retirement is
-/// durable (the pass returns `Completed`), nothing is unlinked, every file stays
-/// in the cleanup set, and the next allocation plus a repeat unlinks all of
-/// them. No sleeps: `quiesce_wal_maps` waits for the maintenance threads.
+/// A sealed file ending exactly at the allocator is passed by the allocator:
+/// the owner's retirement drops its stale writeable map and unlinks it while
+/// idle, with no next lease and no repeat request. No sleeps:
+/// `quiesce_wal_maps` waits for the maintenance threads.
 #[test]
-fn retiring_the_file_that_ends_at_the_allocator_is_deferred_until_the_next_lease() {
-    let (temp, config, log) = sealed_stream_at_the_allocator();
+fn retiring_the_file_that_ends_at_the_allocator_completes_while_idle() {
+    let (temp, _config, log) = sealed_stream_at_the_allocator();
     let path = temp.path().join("stream");
     let victims = proofs(&log);
     assert_eq!(victims.len(), 3);
@@ -444,26 +409,15 @@ fn retiring_the_file_that_ends_at_the_allocator_is_deferred_until_the_next_lease
         log.retire_proved_files(&victims, Some(&witness())).unwrap(),
         RetirementOutcome::Completed
     );
-    let (_, pending) = log.file_retirement_state();
-    assert_eq!(pending.len(), 3, "the whole batch is deferred: {pending:?}");
-    for file in 0..3 {
-        assert!(wal_exists(&path, file), "file {file} was unlinked early");
-    }
-    // The next lease allocates a new fragment: the last map is finalized.
-    lease_and_resolve(&log, &config);
-    log.quiesce_wal_maps();
-    // The repeat of the same proofs (the serving stream takes the watermark
-    // witness) unlinks what the first pass deferred.
-    assert_eq!(
-        log.retire_proved_files(&victims, Some(&witness())).unwrap(),
-        RetirementOutcome::Completed
-    );
     assert!(
         log.file_retirement_state().1.is_empty(),
-        "the repeat clears the cleanup set"
+        "idle retirement must not wait for a new allocation"
     );
     for file in 0..3 {
-        assert!(!wal_exists(&path, file), "file {file} was not unlinked");
+        assert!(
+            !wal_exists(&path, file),
+            "file {file} was not unlinked while idle"
+        );
     }
 }
 
@@ -604,7 +558,7 @@ fn an_ambiguous_sealed_root_failure_poison_closes_until_recovery() {
             .reserve_sealed_retirement(&victims)
             .unwrap()
             .expect("premise: the unpinned victims are reserved");
-        log.fail_next_position_persist(phase);
+        log.fail_wal_root.store(phase, Ordering::Release);
         let error = log.finish_sealed_retirement(reservation).unwrap_err();
         let message = error.to_string();
         let pending = path.join(".partition-wal-root-v1.pending");
@@ -696,6 +650,7 @@ fn a_pinned_pending_file_keeps_every_victim_open_until_the_lease_drops() {
     let (temp, config, log) = sealed_stream_then_the_next_extent_is_leased();
     let log = Arc::new(log);
     let path = temp.path().join("stream");
+    log.persist_appended().unwrap();
     let receipt = log.receipt_page(0, 1).unwrap()[0];
     let reference = batch(&config, 0)
         .record_reference(receipt.address(), 0)
@@ -752,6 +707,12 @@ fn a_pinned_pending_file_keeps_every_victim_open_until_the_lease_drops() {
         log.resolve_live_record(&reference).is_err(),
         "a retired file must refuse new leases"
     );
+    // A replay page decoded before the retirement names a retired file.
+    assert!(
+        log.lease_batch_span(receipt, log.appended_frontier())
+            .is_err(),
+        "a retired file must refuse a replay lease"
+    );
 }
 
 /// A read that has captured a victim counter holds admission until its pin is
@@ -761,6 +722,7 @@ fn a_pinned_pending_file_keeps_every_victim_open_until_the_lease_drops() {
 fn a_read_in_flight_pins_before_pending_retirement_can_close() {
     let (temp, config, log) = sealed_stream_then_the_next_extent_is_leased();
     let log = Arc::new(log);
+    log.persist_appended().unwrap();
     let receipt = log.receipt_page(0, 1).unwrap()[0];
     let reference = batch(&config, 0)
         .record_reference(receipt.address(), 0)
@@ -930,14 +892,14 @@ fn prepared_grant_completes_while_maintenance_holds_persistence() {
 }
 
 /// The root names a seal only together with `synced_end >= end`, and only after
-/// the file was synced. Sealing with no earlier position proof (the Native
-/// tier, where nothing else advances `synced_end`) used to install a seal over
-/// `synced_end == 0`, which `validate_root_sets` refuses at the next open.
+/// the file was synced. Only a seal advances `synced_end`, so the first seal
+/// installs it; a seal over `synced_end == 0` is refused at the next open by
+/// `validate_root_sets`.
 #[test]
-fn a_seal_installed_without_a_prior_position_proof_reopens() {
+fn a_seal_installed_over_an_empty_synced_end_reopens() {
     let (temp, config, log) = fixture();
     fill(&log, &config, 0, 6);
-    assert_eq!(synced_end(&log), 0, "no position proof was taken");
+    assert_eq!(synced_end(&log), 0, "no seal was installed yet");
     assert_eq!(log.seal_ready_files().unwrap(), 3);
     assert!(synced_end(&log) >= 3 * FILE);
     drop(log);

@@ -20,6 +20,7 @@
 
 use crate::backend::BackendResult;
 use crate::backends::tidehunter::FixtureIndexGeometry;
+use crate::config::DurabilityTier;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs::{self, OpenOptions};
@@ -27,18 +28,17 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tidehunter::distributed::codec::BatchLimits;
-use tidehunter::distributed::durability::{DurabilityTier, DurableCutConfig};
 use tidehunter::distributed::group::GroupLimits;
 use tidehunter::distributed::nvmeof::NvmeofTransport;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::sui;
 use tidehunter::distributed::tcp::host::identity::database_hex;
 use tidehunter::distributed::tcp::{
-    LiveTargetPool, OwnerHost, OwnerHostConfig, TcpError, TcpLimits, TlsFiles, Transport,
+    LiveTargetPool, OwnerHost, OwnerHostConfig, ServeShutdown, TcpError, TcpLimits, TlsFiles,
+    Transport,
 };
 use tidehunter::key_shape::KeyShape;
 use tidehunter::metrics::Metrics;
@@ -64,7 +64,6 @@ const MAX_OWNERS: u32 = 16;
 #[serde(deny_unknown_fields)]
 pub(crate) struct CoordinatorSpec {
     pub timeout_secs: u64,
-    pub max_admitted_batches: usize,
     pub max_pending_batches: usize,
     pub max_pending_bytes: usize,
     pub read_memory_allowance_bytes: usize,
@@ -76,9 +75,6 @@ pub(crate) struct CoordinatorSpec {
 pub(crate) struct LiveSpec {
     /// `None` uses queue credit and owner append occupancy only.
     pub write_window: Option<usize>,
-    /// Per-frame FUA instead of group flush (Synchronous tier only; the
-    /// Native tier acknowledges at completion either way).
-    pub per_frame_fua: bool,
 }
 
 /// One owner host: its partition and fixed loopback listen address.
@@ -117,9 +113,6 @@ pub(crate) struct FixtureSpec {
     /// the native small geometry instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<FixtureIndexGeometry>,
-    /// Coordinator durable-cut tuning; `None` keeps the engine default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub durable_cut: Option<DurableCutConfig>,
 }
 
 /// A fresh live initiator identity: random, never all zero.
@@ -182,10 +175,7 @@ impl FixtureSpec {
     }
 
     fn tier_name(&self) -> &'static str {
-        match self.tier {
-            DurabilityTier::Native => "native",
-            DurabilityTier::Synchronous => "synchronous",
-        }
+        self.tier.as_str()
     }
 
     /// Owner host root of `partition`.
@@ -252,16 +242,11 @@ impl FixtureSpec {
             "host_nqn": self.host_nqn, "host_id": self.host_id,
             "max_inflight_requests": 16, "max_inflight_bytes": 2 * frame + 4 * PAGE,
             "connect_timeout_ms": 10_000, "io_timeout_ms": 60_000,
-            "leased_durability": self.tier_name(),
-            "lease_ahead": true, "inline_reads": true, "polled_writes": false,
         });
         if let Some(window) = self.live.write_window {
             live["leased_write_window"] = json!(window);
         }
-        if self.live.per_frame_fua {
-            live["leased_sync"] = json!("per_frame_fua");
-            live["leased_flush_min_frame_bytes"] = json!(0);
-        }
+        let _ = self.tier_name();
         let partitions: Vec<u32> = self.owners.iter().map(|owner| owner.partition).collect();
         let endpoints: Vec<_> = self
             .owners
@@ -279,12 +264,12 @@ impl FixtureSpec {
                 "max_reference_metadata_bytes": self.max_reference_metadata_bytes},
             "endpoints": endpoints,
             "tls": trusted_tls(), "timeout": {"secs": coordinator.timeout_secs, "nanos": 0},
-            "max_admitted_batches": coordinator.max_admitted_batches,
             "max_pending_batches": coordinator.max_pending_batches,
             "max_pending_bytes": coordinator.max_pending_bytes,
             "owner_append_occupancy": 16, "read_cache_bytes": 0,
             "read_memory_allowance_bytes": coordinator.read_memory_allowance_bytes,
-            "read_lanes": 2, "max_pending_reads": 64, "max_pending_read_bytes": 16 * MIB,
+            "max_pending_reads": 64, "max_pending_read_bytes": 16 * MIB,
+            "leased_seal_mode": "adaptive",
             "live_nvme": live,
         });
         // Absent keeps the hybrid's production index defaults, which is the
@@ -292,9 +277,6 @@ impl FixtureSpec {
         // row existed.
         if let Some(index) = &self.index {
             document["index"] = serde_json::to_value(index)?;
-        }
-        if let Some(cut) = &self.durable_cut {
-            document["durable_cut"] = serde_json::to_value(cut)?;
         }
         let config: RemoteDatabaseConfig = serde_json::from_value(document)?;
         config
@@ -326,7 +308,6 @@ impl FixtureSpec {
             wal_member_read_policy: Default::default(),
             // Sparse owner files: actual blocks are monitored, never prewritten.
             wal_prewrite: false,
-            max_device_reads_per_status: 64,
             durability: Default::default(),
         };
         config.validate()?;
@@ -359,23 +340,32 @@ pub(crate) fn open_coordinator(
         .map_err(|error| format!("{error:?}").into())
 }
 
+/// [`open_coordinator`] with caller-owned engine metrics.
+pub(crate) fn open_coordinator_with_metrics(
+    path: &Path,
+    shape: KeyShape,
+    config: RemoteDatabaseConfig,
+    metrics: Arc<Metrics>,
+) -> BackendResult<Arc<sui::Db>> {
+    sui::Db::open_remote_with_local_live_fixture_metrics(path, shape, config, true, metrics)
+        .map_err(|error| format!("{error:?}").into())
+}
+
 /// In-process owner hosts, one per partition, over trusted loopback TCP.
 pub(crate) struct LeasedOwner {
-    stop: Arc<AtomicBool>,
+    stop: Arc<ServeShutdown>,
     servers: Vec<JoinHandle<Result<(), TcpError>>>,
     config: RemoteDatabaseConfig,
-    pub tier: DurabilityTier,
 }
 
 impl LeasedOwner {
     pub(crate) fn start(spec: &FixtureSpec) -> BackendResult<Self> {
         let config = spec.remote_config()?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(ServeShutdown::new()?);
         let mut owner = Self {
             stop,
             servers: Vec::with_capacity(spec.owners.len()),
             config,
-            tier: spec.tier,
         };
         for fixture in &spec.owners {
             let host = spec.open_host(fixture.partition)?;
@@ -402,8 +392,7 @@ impl LeasedOwner {
     }
 
     fn halt(&mut self) -> BackendResult<()> {
-        // Release pairs with the owner service's shutdown check.
-        self.stop.store(true, Ordering::Release);
+        self.stop.stop();
         let mut result = Ok(());
         for server in self.servers.drain(..) {
             let joined = match server.join() {
@@ -633,16 +622,15 @@ pub(crate) fn maybe_run_owner_child() -> BackendResult<bool> {
         std::process::id(),
         launch.partition
     );
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(ServeShutdown::new()?);
     let monitor_shutdown = Arc::clone(&shutdown);
     let stop_file = launch.stop_file;
     let monitor = std::thread::Builder::new()
         .name("leased-fixture-stop".into())
         .spawn(move || {
-            // Release pairs with the owner service's shutdown check.
-            while !monitor_shutdown.load(Ordering::Acquire) {
+            while !monitor_shutdown.is_stopped() {
                 if stop_file.exists() {
-                    monitor_shutdown.store(true, Ordering::Release);
+                    monitor_shutdown.stop();
                     break;
                 }
                 std::thread::sleep(POLL);
@@ -654,7 +642,7 @@ pub(crate) fn maybe_run_owner_child() -> BackendResult<bool> {
         TcpLimits::default(),
         Arc::clone(&shutdown),
     );
-    shutdown.store(true, Ordering::Release);
+    shutdown.stop();
     monitor.join().map_err(|_| "owner stop monitor panicked")?;
     // After every serving session joined, as the production owner launcher.
     let cleanup = host.finish_live_target_shutdown();
@@ -690,30 +678,23 @@ pub(crate) fn maybe_run_owner_child() -> BackendResult<bool> {
 /// route, from the benchmark adapter's checked overrides: batch 32 ops /
 /// 320 KiB, group at most 32 batches / 2 MiB, pending 64 batches / 32 MiB,
 /// reference metadata 64 MiB, read memory 128 MiB per side, one leased write
-/// flight, per-frame FUA for Synchronous, no coordinator value cache.
+/// flight, no coordinator value cache.
 pub(crate) struct BenchmarkGeometry {
     pub fragment_bytes: u64,
     pub wal_file_bytes: u64,
-    pub max_admitted_batches: usize,
+    pub max_batches_per_partition: usize,
     /// Coordinator index geometry; `None` keeps the hybrid's production
     /// defaults.
     pub index: Option<FixtureIndexGeometry>,
-    /// Coordinator durable-cut tuning; `None` keeps the engine default.
-    pub durable_cut: Option<DurableCutConfig>,
 }
 
 impl BenchmarkGeometry {
-    pub(crate) fn spec(
-        &self,
-        root: PathBuf,
-        tier: DurabilityTier,
-        owners: Vec<FixtureOwner>,
-    ) -> FixtureSpec {
+    pub(crate) fn spec(&self, root: PathBuf, owners: Vec<FixtureOwner>) -> FixtureSpec {
         FixtureSpec {
             root,
             host_id: fresh_host_id(),
             owners,
-            tier,
+            tier: DurabilityTier::Native,
             host_nqn: "nqn.2026-11.test:leased-fixture".into(),
             fragment_bytes: self.fragment_bytes,
             wal_file_bytes: self.wal_file_bytes,
@@ -725,21 +706,21 @@ impl BenchmarkGeometry {
                 max_batches: 32,
                 max_encoded_bytes: 2 * MIB,
             },
-            max_batches_per_partition: self.max_admitted_batches,
+            max_batches_per_partition: self.max_batches_per_partition,
             max_reference_metadata_bytes: 64 * MIB,
             coordinator: CoordinatorSpec {
                 timeout_secs: 60,
-                max_admitted_batches: self.max_admitted_batches,
                 max_pending_batches: 64,
                 max_pending_bytes: 32 * MIB,
-                read_memory_allowance_bytes: 128 * MIB,
+                // Every lane charges its whole grant cache: two owners x
+                // two lanes x eight rings of about 4 MiB. Reserve the
+                // engine default so the fixture opens at any geometry.
+                read_memory_allowance_bytes: 512 * MIB,
             },
             live: LiveSpec {
                 write_window: Some(1),
-                per_frame_fua: true,
             },
             index: self.index,
-            durable_cut: self.durable_cut,
         }
     }
 }

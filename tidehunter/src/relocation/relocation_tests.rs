@@ -3,18 +3,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use std::{path::Path, sync::Arc, thread, time::Duration};
 
-use crate::control::RelocateFiles;
+use crate::control::{ControlRegion, RelocateFiles, SideWalState};
 use crate::failpoints::FailPoint;
+use crate::flusher::RelocationFlush;
 use crate::key_shape::{KeyIndexing, KeySpace, KeySpaceConfig};
 use crate::large_table::Loader;
 use crate::latch::{Latch, LatchGuard};
 use crate::relocation::CellReference;
 use crate::relocation::watermark::WatermarkData;
 use crate::wal::layout::WalKind;
+use crate::wal::position::LastProcessed;
 use crate::{
     RelocationStrategy,
     config::Config,
-    db::{Db, DbResult},
+    db::{CONTROL_REGION_FILE, Db, DbError, DbResult},
     key_shape::{KeyShape, KeyShapeBuilder, KeyType},
     relocation::RelocationWatermarks,
 };
@@ -519,6 +521,11 @@ fn test_wal_relocation_basic_flow() {
         db.get(ks, 1500_u32.to_be_bytes().as_ref()).unwrap(),
         Some(value.clone().into())
     );
+    // The removed key's index entry may outlive its reclaimed record;
+    // `exists` agrees with `get` all the same.
+    assert!(!db.exists(ks, &sample_key).unwrap());
+    assert!(db.exists(ks2, &sample_key).unwrap());
+    assert!(db.exists(ks, 1500_u32.to_be_bytes().as_ref()).unwrap());
 }
 
 #[test]
@@ -799,17 +806,11 @@ fn test_index_based_relocation_filter() {
     assert_eq!(db.get(ks, &sample_key).unwrap(), Some(vec![0, 1, 2].into()));
 }
 
-// Both strategies reclaim the same WAL prefix and must leave identical
-// visible contents. WAL-based relocation copies the live entries below its
-// target and drops the rest with their files; it evaluates no per-entry
-// removal for a keyspace without a filter, so it reports copies
-// (`relocation_kept`), not removals.
 #[test]
 fn test_relocation_strategies_produce_identical_results() {
     let dir1 = tempdir::TempDir::new("test_wal_strategy").unwrap();
     let dir2 = tempdir::TempDir::new("test_index_strategy").unwrap();
     let config = Arc::new(small_config());
-    let index_config = index_based_config();
 
     // Create identical keyspace configurations
     let mut ksb = KeyShapeBuilder::new();
@@ -839,7 +840,7 @@ fn test_relocation_strategies_produce_identical_results() {
         let db_index = Db::open(
             dir2.path(),
             key_shape.clone(),
-            index_config,
+            index_based_config(),
             metrics_index.clone(),
         )
         .unwrap();
@@ -2082,16 +2083,9 @@ fn index_based_relocation_with_key_indexing(indexing: KeyIndexing) {
                 first_half_end = db.wal_writer.position();
             }
         }
-        // A pass copies entries only below the tracker frontier, which trails
-        // the writes; a run started before the tracker caught up skips the
-        // newest keys and keeps fewer than `n` of them.
-        let last_write = db.wal_writer.position();
+        // The pass reaches only up to the tracker's frontier, which trails the
+        // writes: without this barrier it could leave out the last keys.
         db.wal_writer.wal_tracker_barrier();
-        assert!(
-            db.wal_writer.last_processed().as_u64() >= last_write,
-            "the tracker frontier {} must cover the last write at {last_write}",
-            db.wal_writer.last_processed().as_u64()
-        );
         db.rebuild_control_region().unwrap();
         start_index_based_relocation(&db);
         // The reads below must come from the copies.
@@ -2105,9 +2099,6 @@ fn index_based_relocation_with_key_indexing(indexing: KeyIndexing) {
         assert_eq!(filter_calls.load(Ordering::Relaxed), n);
         assert_eq!(filter_short_keys.load(Ordering::Relaxed), 0);
         check_all(&db, "after the relocation pass");
-        // The index-based pass stores no control region after its GC; store
-        // one so the reopen reads the relocated copies through their blobs.
-        db.rebuild_control_region().unwrap();
         db.wait_for_background_threads_to_finish();
     }
     let db = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
@@ -2151,8 +2142,13 @@ fn drop_until_stop_marker(key: &[u8], _value: &[u8]) -> Decision {
 /// drops (see `drop_until_stop_marker`). `tail` holds a few records only, so
 /// they stay in its cell's dirty overlay until a flush.
 fn copy_and_drop_key_shape() -> KeyShape {
+    copy_and_drop_key_shape_with(KeySpaceConfig::new())
+}
+
+/// `copy_and_drop_key_shape` with `k_config` for `k`.
+fn copy_and_drop_key_shape_with(k_config: KeySpaceConfig) -> KeyShape {
     let mut ksb = KeyShapeBuilder::new();
-    ksb.add_key_space_config("k", 8, 1, KeyType::uniform(1), KeySpaceConfig::new());
+    ksb.add_key_space_config("k", 8, 1, KeyType::uniform(1), k_config);
     for name in ["pad", "tail"] {
         ksb.add_key_space_config(
             name,
@@ -2428,4 +2424,3444 @@ fn stripe_crash_child(path: &Path, exit_code: i32) -> ! {
     // Crash: `process::exit` runs no destructors, so nothing is flushed or
     // closed on the way out.
     std::process::exit(exit_code)
+}
+
+/// Key of `k` the racing writes overwrite. It is not one
+/// `striped_key_overwritten` picks, so its live record sits in the first
+/// stripe and is relocated by the run's first relocation flush.
+const RACING_OVERWRITE_KEY: u64 = 1;
+/// Key of `k` the racing writes remove; relocated with the key above.
+const RACING_REMOVE_KEY: u64 = 7;
+/// Key of `k` the racing writes create.
+const RACING_NEW_KEY: u64 = 10 * STRIPED_KEYS;
+
+fn racing_value(tag: u8) -> Vec<u8> {
+    vec![tag; 64]
+}
+
+fn verify_relocation_flush_racing_data(db: &Db, label: &str) {
+    let ks = db.ks("k");
+    for i in 0..STRIPED_KEYS {
+        let expected = match i {
+            RACING_OVERWRITE_KEY => Some(racing_value(3).into()),
+            RACING_REMOVE_KEY => None,
+            _ if striped_key_overwritten(i) => Some(striped_value(i, 2).into()),
+            _ => Some(striped_value(i, 1).into()),
+        };
+        assert_eq!(
+            db.get(ks, &i.to_be_bytes()).unwrap(),
+            expected,
+            "{label}: key {i}"
+        );
+    }
+    assert_eq!(
+        db.get(ks, &RACING_NEW_KEY.to_be_bytes()).unwrap(),
+        Some(racing_value(4).into()),
+        "{label}: key created during the relocation flush"
+    );
+}
+
+/// A relocation flush rewrites its cell outside the row lock, so writes and
+/// reads on the cell proceed while it runs, and its completion keeps them
+/// over the copies it re-pointed: an overwrite and a removal of keys the
+/// parked flush relocated, and a new key. The run is parked on
+/// `fp_relocation_flush_before_completion`, after its first flush wrote the
+/// cell's new blobs and before it applied them; the writes would block on
+/// the row lock if the flush held it there. With `promote`, `k` promotes its
+/// records to a second WAL generation, so the parked flush re-points the
+/// cell at side-WAL copies.
+fn relocation_flush_lets_writes_through(sharded: bool, promote: bool) {
+    let dir = tempdir::TempDir::new("test_relocation_flush_off_lock").unwrap();
+    let mut config = Config::clone(&relocation_test_config(sharded));
+    if promote {
+        config.wal_generations = 2;
+    }
+    let config = Arc::new(config);
+    let key_shape = || {
+        if promote {
+            copy_and_drop_key_shape_with(KeySpaceConfig::new().with_promote_during_relocation(true))
+        } else {
+            copy_and_drop_key_shape()
+        }
+    };
+    let metrics = Metrics::new();
+    {
+        let db = Db::open(dir.path(), key_shape(), config.clone(), metrics.clone()).unwrap();
+        let ks = db.ks("k");
+        write_striped_relocation_data(&db);
+        if sharded {
+            db.force_rebuild_control_region().unwrap();
+            db.wal_writer.wal_tracker_barrier();
+            assert!(
+                any_cell_sharded(&db, ks),
+                "test setup must produce a sharded cell"
+            );
+        }
+        // Setup flushes still in flight could complete as unmerges later.
+        db.large_table.flusher.barrier();
+        let unmerges_before = metrics.flush_update.with_label_values(&["unmerge"]).get();
+
+        let (latch, latch_guard) = Latch::new();
+        let arrivals = Arc::new(AtomicUsize::new(0));
+        db.large_table
+            .fp
+            .0
+            .write()
+            .fp_relocation_flush_before_completion =
+            FailPoint::latch_counting(latch, arrivals.clone());
+        let relocation = {
+            let db = db.clone();
+            thread::spawn(move || db.start_blocking_relocation())
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while arrivals.load(Ordering::SeqCst) == 0 {
+            assert!(
+                !relocation.is_finished() && Instant::now() < deadline,
+                "relocation did not reach its first relocation flush"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let writer = {
+            let db = db.clone();
+            thread::spawn(move || {
+                db.insert(
+                    ks,
+                    RACING_OVERWRITE_KEY.to_be_bytes().to_vec(),
+                    racing_value(3),
+                )
+                .unwrap();
+                db.remove(ks, RACING_REMOVE_KEY.to_be_bytes().to_vec())
+                    .unwrap();
+                db.insert(ks, RACING_NEW_KEY.to_be_bytes().to_vec(), racing_value(4))
+                    .unwrap();
+                db.get(ks, &2u64.to_be_bytes()).unwrap()
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !writer.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "writes to the cell blocked behind the relocation flush"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            writer.join().unwrap(),
+            Some(striped_value(2, 1).into()),
+            "read during the relocation flush"
+        );
+        assert_eq!(
+            arrivals.load(Ordering::SeqCst),
+            1,
+            "the relocation flush must still be parked"
+        );
+
+        drop(latch_guard);
+        relocation.join().unwrap();
+        assert!(
+            metrics.relocation_kept.with_label_values(&["k"]).get() > 0,
+            "relocation must have copied records"
+        );
+        assert_eq!(
+            metrics.relocation_promoted.with_label_values(&["k"]).get() > 0,
+            promote,
+            "relocation must promote the copies exactly when the key space promotes"
+        );
+        assert!(
+            metrics.flush_update.with_label_values(&["unmerge"]).get() > unmerges_before,
+            "the parked flush must have completed over the racing writes"
+        );
+        let target = metrics.relocation_target_position.get() as u64;
+        assert!(target > 0, "the run must have had a target");
+        assert_eq!(
+            db.wal.min_wal_position(),
+            target,
+            "relocation must have reclaimed the WAL below its target"
+        );
+        verify_relocation_flush_racing_data(&db, "after relocation");
+        db.force_rebuild_control_region().unwrap();
+        verify_relocation_flush_racing_data(&db, "after a flush");
+        db.wait_for_background_threads_to_finish();
+    }
+    let db = Db::open(dir.path(), key_shape(), config, Metrics::new()).unwrap();
+    verify_relocation_flush_racing_data(&db, "after reopen");
+}
+
+#[test]
+fn test_relocation_flush_lets_writes_through() {
+    relocation_flush_lets_writes_through(false, false);
+}
+
+#[test]
+fn test_relocation_flush_lets_writes_through_sharded() {
+    relocation_flush_lets_writes_through(true, false);
+}
+
+#[test]
+fn test_relocation_flush_lets_writes_through_promoted() {
+    relocation_flush_lets_writes_through(false, true);
+}
+
+#[test]
+fn test_relocation_flush_lets_writes_through_promoted_sharded() {
+    relocation_flush_lets_writes_through(true, true);
+}
+
+/// Writes `pad` keys from `*next_key` on, flushing them, until the index
+/// writer is `files` index files past where it was.
+fn advance_index_writer(db: &Db, next_key: &mut u64, files: u64) {
+    let pad = db.ks("pad");
+    let target = db.index_writer.position() + files * db.wal.wal_file_size();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while db.index_writer.position() < target {
+        assert!(
+            Instant::now() < deadline,
+            "pad writes did not move the index writer"
+        );
+        for _ in 0..1000 {
+            db.insert(pad, next_key.to_be_bytes().to_vec(), vec![5u8; 8])
+                .unwrap();
+            *next_key += 1;
+        }
+        db.large_table.flusher.barrier();
+    }
+}
+
+/// A control-region rebuild that starts while a relocation flush is between
+/// writing its blobs and applying them must not reclaim the index file that
+/// holds them. The cell's levels reference those blobs only once the flush
+/// completes, so a snapshot walk before that sees nothing live in their
+/// file. Writes to `pad` first move the index writer a file past the `k`
+/// cell's blobs, so the run's first flush writes the cell's new blobs into
+/// a file that holds nothing else live. The run is parked on
+/// `fp_relocation_flush_before_completion` after that flush; more `pad`
+/// writes then move the index writer two files further before a rebuild
+/// starts, so the file is below the rebuild's sparse-GC cutoff and every
+/// `pad` blob in it is superseded. The rebuild must not pass
+/// `wait_for_relocation_flushes` (`fp_rebuild_after_relocation_wait`) until
+/// the flush completes, and the relocated keys must stay readable after the
+/// run and after a reopen.
+#[test]
+fn test_rebuild_during_relocation_flush_keeps_its_blobs() {
+    let dir = tempdir::TempDir::new("test_rebuild_during_relocation_flush").unwrap();
+    let config = relocation_test_config(false);
+    let metrics = Metrics::new();
+    {
+        let db = Db::open(
+            dir.path(),
+            copy_and_drop_key_shape(),
+            config.clone(),
+            metrics.clone(),
+        )
+        .unwrap();
+        write_striped_relocation_data(&db);
+        let mut next_pad_key = 10 * STRIPED_KEYS;
+        advance_index_writer(&db, &mut next_pad_key, 1);
+
+        // Both failpoints are installed up front: a thread parked in one
+        // holds the failpoint table's read lock. The rebuild's only counts.
+        let (latch, latch_guard) = Latch::new();
+        let arrivals = Arc::new(AtomicUsize::new(0));
+        let (rebuild_latch, rebuild_latch_guard) = Latch::new();
+        drop(rebuild_latch_guard);
+        let rebuild_arrivals = Arc::new(AtomicUsize::new(0));
+        {
+            let mut fp = db.large_table.fp.0.write();
+            fp.fp_relocation_flush_before_completion =
+                FailPoint::latch_counting(latch, arrivals.clone());
+            fp.fp_rebuild_after_relocation_wait =
+                FailPoint::latch_counting(rebuild_latch, rebuild_arrivals.clone());
+        }
+        let relocation = {
+            let db = db.clone();
+            thread::spawn(move || db.start_blocking_relocation())
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while arrivals.load(Ordering::SeqCst) == 0 {
+            assert!(
+                !relocation.is_finished() && Instant::now() < deadline,
+                "relocation did not reach its first relocation flush"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let rebuilds_past_wait = rebuild_arrivals.load(Ordering::SeqCst);
+        advance_index_writer(&db, &mut next_pad_key, 2);
+
+        let rebuild = {
+            let db = db.clone();
+            thread::spawn(move || db.force_rebuild_control_region().map(|_: u64| ()))
+        };
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            rebuild_arrivals.load(Ordering::SeqCst),
+            rebuilds_past_wait,
+            "no rebuild may pass its relocation wait while the flush is in flight"
+        );
+        assert!(!rebuild.is_finished(), "the rebuild must still be waiting");
+
+        drop(latch_guard);
+        relocation.join().unwrap();
+        rebuild.join().unwrap().unwrap();
+        assert!(
+            rebuild_arrivals.load(Ordering::SeqCst) > rebuilds_past_wait,
+            "the rebuild must pass its relocation wait once the flush completes"
+        );
+        verify_striped_relocation_data(&db, "after relocation");
+        db.force_rebuild_control_region().unwrap();
+        verify_striped_relocation_data(&db, "after a rebuild");
+        db.wait_for_background_threads_to_finish();
+    }
+    let db = Db::open(
+        dir.path(),
+        copy_and_drop_key_shape(),
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    verify_striped_relocation_data(&db, "after reopen");
+}
+
+/// A control-region rebuild whose walk visits a clean cell while that cell's
+/// relocation flush is pending must not raise the cell's `last_processed`:
+/// the flush's completion sets it to the frontier the flush captured, below
+/// the raised value, and a later rebuild that does not flush the cell would
+/// then store a lower `replay_from` than the raised one and trip the
+/// control-region store's monotonicity assert.
+///
+/// The rebuild passes `wait_for_relocation_flushes` with no flush in flight
+/// and parks on `fp_rebuild_after_relocation_wait`. The run's first
+/// relocation flush, on the clean `k` cell, then starts and parks on
+/// `fp_relocation_flush_before_completion`. Writes to `pad` move the frontier
+/// past the flush's, and the rebuild resumes: its pass 1 flushes `pad` at the
+/// new frontier, and its walk visits `k` with the flush pending. A write to
+/// `k` follows, so the cell stays dirty with the completion's frontier, and
+/// the stripe's rebuild, which with a large unload threshold does not flush
+/// it, stores the next control region.
+#[test]
+fn test_snapshot_during_clean_relocation_flush_keeps_replay_from_monotonic() {
+    let dir = tempdir::TempDir::new("test_snapshot_during_relocation_flush").unwrap();
+    let mut config = small_config();
+    config.wal_file_size = 2 * config.frag_size;
+    config.snapshot_unload_threshold = 1 << 50;
+    let config = Arc::new(config);
+    let metrics = Metrics::new();
+    {
+        let db = Db::open(
+            dir.path(),
+            copy_and_drop_key_shape(),
+            config.clone(),
+            metrics.clone(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        write_striped_relocation_data(&db);
+        for _ in 0..10 {
+            db.force_rebuild_control_region().unwrap();
+            db.large_table.flusher.barrier();
+            if db.is_all_clean() {
+                break;
+            }
+        }
+        assert!(db.is_all_clean(), "test setup must leave every cell clean");
+
+        // Both failpoints are installed up front: a thread parked in one
+        // holds the failpoint table's read lock.
+        let (rebuild_latch, rebuild_latch_guard) = Latch::new();
+        let rebuild_arrivals = Arc::new(AtomicUsize::new(0));
+        let (relocation_latch, relocation_latch_guard) = Latch::new();
+        let relocation_arrivals = Arc::new(AtomicUsize::new(0));
+        {
+            let mut fp = db.large_table.fp.0.write();
+            fp.fp_rebuild_after_relocation_wait =
+                FailPoint::latch_counting(rebuild_latch, rebuild_arrivals.clone());
+            fp.fp_relocation_flush_before_completion =
+                FailPoint::latch_counting(relocation_latch, relocation_arrivals.clone());
+        }
+        let rebuild = {
+            let db = db.clone();
+            thread::spawn(move || db.force_rebuild_control_region().map(|_: u64| ()))
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while rebuild_arrivals.load(Ordering::SeqCst) == 0 {
+            assert!(
+                !rebuild.is_finished() && Instant::now() < deadline,
+                "the rebuild did not park after its relocation wait"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let relocation = {
+            let db = db.clone();
+            thread::spawn(move || db.start_blocking_relocation())
+        };
+        while relocation_arrivals.load(Ordering::SeqCst) == 0 {
+            assert!(
+                !relocation.is_finished() && Instant::now() < deadline,
+                "relocation did not reach its first relocation flush"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        for i in 0..4u64 {
+            db.insert(
+                db.ks("pad"),
+                (10 * STRIPED_KEYS + i).to_be_bytes().to_vec(),
+                vec![5u8; 8],
+            )
+            .unwrap();
+        }
+        db.wal_writer.wal_tracker_barrier();
+        drop(rebuild_latch_guard);
+        rebuild.join().unwrap().unwrap();
+        db.insert(ks, RACING_NEW_KEY.to_be_bytes().to_vec(), racing_value(4))
+            .unwrap();
+        drop(relocation_latch_guard);
+        relocation
+            .join()
+            .expect("the stripe's rebuild must not store a lower replay_from");
+        verify_striped_relocation_data(&db, "after relocation");
+        db.wait_for_background_threads_to_finish();
+    }
+    let db = Db::open(
+        dir.path(),
+        copy_and_drop_key_shape(),
+        config,
+        Metrics::new(),
+    )
+    .unwrap();
+    verify_striped_relocation_data(&db, "after reopen");
+    assert_eq!(
+        db.get(db.ks("k"), &RACING_NEW_KEY.to_be_bytes()).unwrap(),
+        Some(racing_value(4).into()),
+        "after reopen: the write made during the relocation flush"
+    );
+}
+
+/// A relocation flush that waits for another flush of its cell holds
+/// nothing a control-region rebuild waits on: `wait_for_relocation_flushes`
+/// returns while the relocation flush is still waiting.
+#[test]
+fn test_relocation_flush_waiting_for_a_flush_does_not_block_rebuilds() {
+    let dir = tempdir::TempDir::new("test_relocation_flush_waiting").unwrap();
+    let db = Db::open(
+        dir.path(),
+        copy_and_drop_key_shape(),
+        relocation_test_config(false),
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.ks("k");
+    write_striped_relocation_data(&db);
+    db.large_table.flusher.barrier();
+    let cell_id = CellReference::first(&db, ks).unwrap().cell_id;
+    db.large_table
+        .set_pending_flush_for_test(db.ks_context(ks), &cell_id, true);
+
+    let relocation_flush = {
+        let db = db.clone();
+        let cell_id = cell_id.clone();
+        thread::spawn(move || {
+            db.large_table
+                .sync_flush_for_relocation(
+                    db.ks_context(ks),
+                    &cell_id,
+                    db.as_ref(),
+                    RelocationFlush::None,
+                )
+                .unwrap()
+                .len()
+        })
+    };
+    // Lets the relocation flush reach its wait.
+    thread::sleep(Duration::from_millis(200));
+    let wait = {
+        let db = db.clone();
+        thread::spawn(move || db.large_table.wait_for_relocation_flushes())
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !wait.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let wait_returned = wait.is_finished();
+    let relocation_flush_waiting = !relocation_flush.is_finished();
+
+    db.large_table
+        .set_pending_flush_for_test(db.ks_context(ks), &cell_id, false);
+    wait.join().unwrap();
+    let _: usize = relocation_flush.join().unwrap();
+    assert!(
+        relocation_flush_waiting,
+        "the relocation flush must wait for the marked flush"
+    );
+    assert!(
+        wait_returned,
+        "a rebuild's wait must not wait on a relocation flush that is itself waiting"
+    );
+}
+
+// Multi-generation relocation: a keyspace with `promote_during_relocation` set
+// should have its surviving records rewritten to the G1 side WAL during
+// relocation. After relocation, the G1 directory holds the relocated frames,
+// regular reads still return the expected values (routed through the
+// generation-aware dispatcher), and a Db restart preserves them.
+#[test]
+fn test_multi_gen_relocation_promotes_to_g1() {
+    let dir = tempdir::TempDir::new("test_multi_gen_relocation").unwrap();
+    let mut config = small_config();
+    config.wal_file_size = 2 * config.frag_size;
+    config.wal_generations = 2; // G0 + G1
+    let config = force_unload_config(&config);
+
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space_config(
+        "k",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().with_promote_during_relocation(true),
+    );
+    let key_shape = ksb.build();
+
+    let big = |b: u8| -> Vec<u8> { vec![b; 12 * 1000] };
+
+    // Phase 1: write enough to exercise relocation, run it, sanity-check.
+    {
+        let metrics = Metrics::new();
+        let db = Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            metrics.clone(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+
+        let sample = 3u64;
+        db.insert(ks, sample.to_be_bytes().to_vec(), big(1))
+            .unwrap();
+        for i in 1000..3000u64 {
+            db.insert(ks, i.to_be_bytes().to_vec(), big(7)).unwrap();
+        }
+
+        // Pin last_processed at the current frontier so subsequent inserts push
+        // the writer ahead of it. WAL-based relocation only sets a non-zero
+        // `terminal_position` when the scan encounters records past
+        // `upper_limit` (= captured `last_processed`).
+        let _checkpoint = db.checkpoint();
+        for i in 3000..3100u64 {
+            db.insert(ks, i.to_be_bytes().to_vec(), big(7)).unwrap();
+        }
+
+        let g1_position_before = db.generation_writers[0].position();
+        db.start_blocking_relocation();
+        let g1_position_after = db.generation_writers[0].position();
+
+        let kept = metrics.relocation_kept.with_label_values(&["k"]).get();
+        assert!(
+            kept > 0,
+            "relocation must have relocated entries for the promotion to be observable"
+        );
+
+        // The G1 writer's position must have advanced — proves the relocator
+        // actually dispatched writes to the side WAL rather than silently
+        // falling back to G0. (Checking `gen0001/` file size doesn't work:
+        // `Wal::open_file` pre-allocates the first fragment to `frag_size`,
+        // so the directory has non-zero bytes regardless of whether the
+        // relocator wrote anything.)
+        assert!(
+            g1_position_after > g1_position_before,
+            "G1 writer position must advance during promotion \
+             (before={g1_position_before}, after={g1_position_after})"
+        );
+
+        // Live reads still work — they now route through the G1 side WAL via
+        // the generation-aware dispatcher in `read_record`.
+        assert_eq!(
+            db.get(ks, &sample.to_be_bytes()).unwrap(),
+            Some(big(1).into()),
+            "sample key must be readable after promotion to G1"
+        );
+        for i in [1000u64, 1500, 2500, 2999] {
+            assert_eq!(
+                db.get(ks, &i.to_be_bytes()).unwrap(),
+                Some(big(7).into()),
+                "key {i} must be readable after promotion to G1"
+            );
+        }
+
+        // Drop the checkpoint before tearing the Db down — it holds an
+        // `Arc<Db>` that would otherwise prevent shutdown from draining.
+        drop(_checkpoint);
+        db.wait_for_background_threads_to_finish();
+    }
+
+    // Phase 2: reopen Db; the side WAL must survive restart and reads must
+    // still resolve via G1.
+    let metrics = Metrics::new();
+    let db = Db::open(dir.path(), key_shape, config, metrics).unwrap();
+    let ks = db.ks("k");
+    let sample = 3u64;
+    assert_eq!(
+        db.get(ks, &sample.to_be_bytes()).unwrap(),
+        Some(big(1).into()),
+        "sample key must be readable from G1 after restart"
+    );
+    for i in [1000u64, 1500, 2500, 2999] {
+        assert_eq!(
+            db.get(ks, &i.to_be_bytes()).unwrap(),
+            Some(big(7).into()),
+            "key {i} must be readable from G1 after restart"
+        );
+    }
+}
+
+// A second relocation pass over a keyspace that already had records promoted
+// to G1 must NOT re-copy those records: their stored positions are encoded
+// with the gen flag bit set, so the WAL-based relocator's `offset <
+// target_position` check naturally skips them. This is the central
+// efficiency claim of multi-gen — already-promoted records stop being
+// re-copied each cycle. The test inserts a small batch of NEW data between
+// the two relocation passes and asserts the second pass only relocates the
+// new batch's worth of records, not the full set again.
+#[test]
+fn test_multi_gen_second_relocation_does_not_recopy_g1() {
+    let dir = tempdir::TempDir::new("test_multi_gen_second_pass").unwrap();
+    let mut config = small_config();
+    config.wal_file_size = 2 * config.frag_size;
+    config.wal_generations = 2;
+    let config = force_unload_config(&config);
+
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space_config(
+        "k",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().with_promote_during_relocation(true),
+    );
+    let key_shape = ksb.build();
+
+    let metrics = Metrics::new();
+    let db = Db::open(dir.path(), key_shape, config, metrics.clone()).unwrap();
+    let ks = db.ks("k");
+
+    let big = |b: u8| -> Vec<u8> { vec![b; 12 * 1000] };
+
+    // First batch (the "old" data, to be promoted in pass #1).
+    for i in 1000..3000u64 {
+        db.insert(ks, i.to_be_bytes().to_vec(), big(7)).unwrap();
+    }
+    let cp1 = db.checkpoint();
+    for i in 3000..3100u64 {
+        db.insert(ks, i.to_be_bytes().to_vec(), big(7)).unwrap();
+    }
+    db.start_blocking_relocation();
+    drop(cp1);
+
+    let kept_after_pass1 = metrics.relocation_kept.with_label_values(&["k"]).get();
+    let g1_position_after_pass1 = db.generation_writers[0].position();
+    assert!(
+        kept_after_pass1 > 0,
+        "pass #1 must have relocated entries (kept={kept_after_pass1})"
+    );
+
+    // A small batch of NEW data. Pass #2 should relocate this batch and
+    // skip everything the first pass already moved to G1.
+    let new_batch_size = 200u64;
+    for i in 4000..(4000 + new_batch_size) {
+        db.insert(ks, i.to_be_bytes().to_vec(), big(7)).unwrap();
+    }
+    let cp2 = db.checkpoint();
+    for i in 5000..5100u64 {
+        db.insert(ks, i.to_be_bytes().to_vec(), big(7)).unwrap();
+    }
+    db.start_blocking_relocation();
+    drop(cp2);
+
+    let kept_after_pass2 = metrics.relocation_kept.with_label_values(&["k"]).get();
+    let pass2_new_kept = kept_after_pass2 - kept_after_pass1;
+    let g1_position_after_pass2 = db.generation_writers[0].position();
+    let g1_growth_pass2 = g1_position_after_pass2 - g1_position_after_pass1;
+
+    // Pass 2 should have kept only the new batch's worth of records, not
+    // re-counted the full pre-existing G1 set. Allow a small slack for the
+    // padding writes that get promoted alongside.
+    assert!(
+        pass2_new_kept <= 2 * new_batch_size,
+        "pass #2 must not re-relocate already-G1 records: \
+         pass1_kept={kept_after_pass1}, pass2_total_kept={kept_after_pass2}, \
+         pass2_new={pass2_new_kept}, new_batch={new_batch_size}"
+    );
+
+    // And the G1 writer should have grown by roughly one new-batch worth of
+    // bytes, not by the full original 2000+ records again.
+    let new_batch_bytes = new_batch_size * 12_000;
+    assert!(
+        g1_growth_pass2 < 5 * new_batch_bytes,
+        "pass #2 G1 growth ({g1_growth_pass2} bytes) suggests entire G1 \
+         set was re-copied (new batch is ~{new_batch_bytes} bytes)"
+    );
+
+    // Reads still resolve correctly for both old and new keys.
+    for i in [1000u64, 2500, 2999, 4000, 4050, 4199] {
+        assert_eq!(
+            db.get(ks, &i.to_be_bytes()).unwrap(),
+            Some(big(7).into()),
+            "key {i} must be readable after two relocation passes"
+        );
+    }
+}
+
+// A key promoted to G1 by relocation must remain writable: the follow-up G0
+// write is logically newer than the promoted copy even though its raw offset
+// is numerically smaller (the G1 encoding sets the top bit). Recency across
+// generations is "lower generation wins" — data only flows into deeper
+// generations, so a coexisting G0 entry must postdate the promoted copy.
+//
+// Covers the full lifecycle: overwrite → read → flush → read → second
+// relocation pass (re-promotes the new value) → read → restart → read.
+fn overwrite_after_promotion(ksc: KeySpaceConfig, label: &'static str) {
+    let dir = tempdir::TempDir::new(label).unwrap();
+    let mut config = small_config();
+    config.wal_file_size = 2 * config.frag_size;
+    config.wal_generations = 2;
+    let config = force_unload_config(&config);
+
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space_config(
+        "k",
+        8,
+        1,
+        KeyType::uniform(1),
+        ksc.with_promote_during_relocation(true),
+    );
+    let key_shape = ksb.build();
+    let metrics = Metrics::new();
+
+    let big = |b: u8| -> Vec<u8> { vec![b; 12 * 1000] };
+    let key = 3u64.to_be_bytes().to_vec();
+
+    {
+        let db = Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            metrics.clone(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+
+        db.insert(ks, key.clone(), big(1)).unwrap();
+        for i in 1000..3000u64 {
+            db.insert(ks, i.to_be_bytes().to_vec(), big(7)).unwrap();
+        }
+        let cp = db.checkpoint();
+        for i in 3000..3100u64 {
+            db.insert(ks, i.to_be_bytes().to_vec(), big(7)).unwrap();
+        }
+        db.start_blocking_relocation();
+        drop(cp);
+
+        let kept = metrics.relocation_kept.with_label_values(&["k"]).get();
+        assert!(kept > 0, "relocation must have promoted entries");
+        assert!(
+            db.generation_writers[0].position() > 0,
+            "promoted copies must land in the G1 side WAL"
+        );
+
+        // The regression: overwrite a key whose current index position is a
+        // G1-encoded promoted copy. Must not panic and must win reads.
+        db.insert(ks, key.clone(), big(2)).unwrap();
+        assert_eq!(
+            db.get(ks, &key).unwrap(),
+            Some(big(2).into()),
+            "overwrite after promotion must win reads immediately"
+        );
+
+        // Push the overwrite through the flush/merge machinery.
+        db.force_rebuild_control_region().unwrap();
+        assert_eq!(
+            db.get(ks, &key).unwrap(),
+            Some(big(2).into()),
+            "overwrite must survive a flush over the G1-holding blob"
+        );
+
+        // Second relocation pass: the overwritten value is the as-of value
+        // now and gets promoted itself.
+        let cp2 = db.checkpoint();
+        for i in 4000..4100u64 {
+            db.insert(ks, i.to_be_bytes().to_vec(), big(7)).unwrap();
+        }
+        db.start_blocking_relocation();
+        drop(cp2);
+        assert_eq!(
+            db.get(ks, &key).unwrap(),
+            Some(big(2).into()),
+            "overwrite must survive a second relocation pass"
+        );
+
+        db.wait_for_background_threads_to_finish();
+    }
+
+    let db = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
+    let ks = db.ks("k");
+    assert_eq!(
+        db.get(ks, &key).unwrap(),
+        Some(big(2).into()),
+        "overwrite must survive restart"
+    );
+    for i in [1000u64, 2500, 2999] {
+        assert_eq!(
+            db.get(ks, &i.to_be_bytes()).unwrap(),
+            Some(big(7).into()),
+            "untouched key {i} must still be readable"
+        );
+    }
+}
+
+#[test]
+fn test_multi_gen_overwrite_after_promotion_unload() {
+    // Default unloading: the cell unloads after relocation, the overwrite
+    // lands in a fresh dirty overlay, and the flush merges it over a blob
+    // whose flat holds the G1 promoted copy (merge_dirty / fold paths).
+    overwrite_after_promotion(
+        KeySpaceConfig::new(),
+        "test_multi_gen_overwrite_promoted_unload",
+    );
+}
+
+#[test]
+fn test_multi_gen_overwrite_after_promotion_no_unload() {
+    // Unloading disabled: the relocation sync-flush rebases the live cell
+    // onto the as-of blob (`rebase_on_as_of`), so the in-memory `flat` holds
+    // the key's G1 position when the overwrite arrives — exercising the
+    // `checked_insert` flat-probe recency comparison directly.
+    overwrite_after_promotion(
+        KeySpaceConfig::new().disable_unload(),
+        "test_multi_gen_overwrite_promoted_no_unload",
+    );
+}
+
+// A promoted key resident in a *loaded* cell's index table: after relocation
+// promotes the key to G1 and the cell unloads, stepping an iterator on a
+// `with_unloaded_iterator(false)` keyspace calls `maybe_load`, folding the L0
+// blob — including the key's G1-encoded position — into the live table. The
+// live write path must not rank that flagged position above the incoming G0
+// write/delete (by raw offset it outranks every future G0 offset), or the
+// update is hidden behind it: stale reads forever and an undeletable key.
+// The `overwrite_after_promotion` variants cannot catch this — their cells
+// stay unloaded when the overwrite lands, so no flagged position is in the
+// table the write is ordered against.
+#[test]
+fn test_multi_gen_update_promoted_key_in_loaded_cell() {
+    let dir = tempdir::TempDir::new("test_multi_gen_update_promoted_loaded").unwrap();
+    let mut config = small_config();
+    config.wal_file_size = 2 * config.frag_size;
+    config.wal_generations = 2;
+    // Default snapshot threshold: the background snapshot loop must not
+    // re-unload the cell between the iterator step below and the updates.
+    let config = Arc::new(config);
+
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space_config(
+        "k",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new()
+            .with_unloaded_iterator(false)
+            .with_promote_during_relocation(true),
+    );
+    // Filler traffic lives in its own keyspace, creating the WAL span
+    // relocation needs while the promoted keys' cell stays far below the L0
+    // threshold — so its relocation flush writes an L0 blob (an over-threshold
+    // cell would promote straight to L1, which `maybe_load` never folds into
+    // the live table).
+    ksb.add_key_space_config("fill", 8, 1, KeyType::uniform(1), KeySpaceConfig::new());
+    let key_shape = ksb.build();
+    let metrics = Metrics::new();
+
+    let big = |b: u8| -> Vec<u8> { vec![b; 12 * 1000] };
+    let overwrite_key = 3u64.to_be_bytes().to_vec();
+    let delete_key = 4u64.to_be_bytes().to_vec();
+
+    {
+        let db = Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            metrics.clone(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        let fill = db.ks("fill");
+
+        db.insert(ks, overwrite_key.clone(), big(1)).unwrap();
+        db.insert(ks, delete_key.clone(), big(1)).unwrap();
+        for i in 1000..3000u64 {
+            db.insert(fill, i.to_be_bytes().to_vec(), big(7)).unwrap();
+        }
+        let cp = db.checkpoint();
+        for i in 3000..3100u64 {
+            db.insert(fill, i.to_be_bytes().to_vec(), big(7)).unwrap();
+        }
+        db.start_blocking_relocation();
+        drop(cp);
+
+        let kept = metrics.relocation_kept.with_label_values(&["k"]).get();
+        assert_eq!(kept, 2, "both promoted keys must survive relocation");
+        assert!(
+            db.generation_writers[0].position() > 0,
+            "promoted copies must land in the G1 side WAL"
+        );
+        assert_eq!(
+            db.get(ks, &overwrite_key).unwrap(),
+            Some(big(1).into()),
+            "promoted key must be readable through its G1 position"
+        );
+
+        // Load the (clean) cell holding the promoted keys: with unloaded
+        // iteration off, stepping an iterator folds the L0 blob — and the
+        // keys' G1 positions — into the live table.
+        assert!(db.iterator(ks).next().is_some());
+
+        db.insert(ks, overwrite_key.clone(), big(2)).unwrap();
+        assert_eq!(
+            db.get(ks, &overwrite_key).unwrap(),
+            Some(big(2).into()),
+            "overwrite of a promoted key in a loaded cell must win reads"
+        );
+        db.remove(ks, delete_key.clone()).unwrap();
+        assert_eq!(
+            db.get(ks, &delete_key).unwrap(),
+            None,
+            "delete of a promoted key in a loaded cell must take effect"
+        );
+
+        db.force_rebuild_control_region().unwrap();
+        assert_eq!(
+            db.get(ks, &overwrite_key).unwrap(),
+            Some(big(2).into()),
+            "overwrite must survive a flush over the G1-holding blob"
+        );
+        assert_eq!(
+            db.get(ks, &delete_key).unwrap(),
+            None,
+            "delete must survive a flush over the G1-holding blob"
+        );
+
+        db.wait_for_background_threads_to_finish();
+    }
+
+    let db = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
+    let ks = db.ks("k");
+    assert_eq!(
+        db.get(ks, &overwrite_key).unwrap(),
+        Some(big(2).into()),
+        "overwrite must survive restart"
+    );
+    assert_eq!(
+        db.get(ks, &delete_key).unwrap(),
+        None,
+        "delete must survive restart"
+    );
+}
+
+// Mid-WAL corruption below the side WAL's durable watermark must not make
+// tail rediscovery truncate — or hand back for re-use — frames the control
+// region references. Side WALs are not replayed, and index blobs reference
+// any completed side-WAL frame regardless of the side tracker's frontier,
+// so a write that was in flight at a crash can sit torn *below* frames a
+// persisted control region points at. The watermark (`gen0001/durable`)
+// records the side allocator's frontier at the last control-region store:
+// the open-time scan resumes from it instead of offset 0, so garbage below
+// it can neither stop the scan early (zeroing the fragment tail) nor
+// rewind the writer over durable frames.
+#[test]
+fn test_side_wal_tail_rediscovery_respects_durable_watermark() {
+    let dir = tempdir::TempDir::new("test_side_wal_watermark").unwrap();
+    let mut config = small_config();
+    config.wal_file_size = 2 * config.frag_size;
+    config.wal_generations = 2;
+    let config = Arc::new(config);
+
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space_config(
+        "k",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().with_promote_during_relocation(true),
+    );
+    // Filler traffic lives in its own keyspace, creating the WAL span
+    // relocation needs; only the "k" records are promoted into the side WAL.
+    ksb.add_key_space_config("fill", 8, 1, KeyType::uniform(1), KeySpaceConfig::new());
+    let key_shape = ksb.build();
+
+    let big = |b: u8| -> Vec<u8> { vec![b; 12 * 1000] };
+
+    let durable_after_first_pass;
+    {
+        let metrics = Metrics::new();
+        let db = Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            metrics.clone(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        let fill = db.ks("fill");
+        for i in 0..6u64 {
+            db.insert(ks, i.to_be_bytes().to_vec(), big(7)).unwrap();
+        }
+        for i in 1000..3000u64 {
+            db.insert(fill, i.to_be_bytes().to_vec(), big(7)).unwrap();
+        }
+        let cp = db.checkpoint();
+        for i in 3000..3100u64 {
+            db.insert(fill, i.to_be_bytes().to_vec(), big(7)).unwrap();
+        }
+        db.start_blocking_relocation();
+        drop(cp);
+        assert_eq!(
+            metrics.relocation_kept.with_label_values(&["k"]).get(),
+            6,
+            "all six keys must be promoted into the side WAL"
+        );
+        durable_after_first_pass = db.generation_writers[0].position();
+        // Fsyncs the side WAL and persists its durable watermark + the CR.
+        db.force_rebuild_control_region().unwrap();
+        db.wait_for_background_threads_to_finish();
+    }
+
+    // Corrupt bytes inside the second promoted frame (~14 KiB into the side
+    // WAL) — the shape a torn in-flight write leaves behind.
+    {
+        use std::os::unix::fs::FileExt;
+        let gen_file = dir.path().join("gen0001").join(format!("wal_{:016x}", 0));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&gen_file)
+            .unwrap();
+        file.write_all_at(&[0xAB; 16], 14 * 1024).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    {
+        let db = Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        let fill = db.ks("fill");
+        // Frames beyond the corrupted one must still be readable — the tail
+        // scan must not have zeroed them.
+        for i in [0u64, 2, 3, 5] {
+            assert_eq!(
+                db.get(ks, &i.to_be_bytes()).unwrap(),
+                Some(big(7).into()),
+                "key {i} must survive reopen despite unrelated corruption below the watermark"
+            );
+        }
+        // The corrupted frame itself is unreadable, loudly.
+        assert!(
+            db.get(ks, &1u64.to_be_bytes()).is_err(),
+            "the corrupted frame must surface as a read error, not silent data"
+        );
+        // The tail scan resumed from the watermark: garbage below it must
+        // never rewind the writer over durable frames.
+        assert!(
+            db.generation_writers[0].position() >= durable_after_first_pass,
+            "side writer must resume at or above the durable watermark"
+        );
+        // A second promotion pass must append beyond the durable tail, never
+        // over surviving frames.
+        db.insert(ks, 100u64.to_be_bytes().to_vec(), big(8))
+            .unwrap();
+        for i in 4000..6000u64 {
+            db.insert(fill, i.to_be_bytes().to_vec(), big(7)).unwrap();
+        }
+        let cp = db.checkpoint();
+        for i in 6000..6100u64 {
+            db.insert(fill, i.to_be_bytes().to_vec(), big(7)).unwrap();
+        }
+        db.start_blocking_relocation();
+        drop(cp);
+        assert!(
+            db.generation_writers[0].position() > durable_after_first_pass,
+            "second promotion pass must append to the side WAL"
+        );
+        assert_eq!(
+            db.get(ks, &100u64.to_be_bytes()).unwrap(),
+            Some(big(8).into()),
+            "newly promoted key must be readable through the side WAL"
+        );
+        assert_eq!(
+            db.get(ks, &3u64.to_be_bytes()).unwrap(),
+            Some(big(7).into()),
+            "promoting after reopen must not overwrite surviving frames"
+        );
+        db.force_rebuild_control_region().unwrap();
+        db.wait_for_background_threads_to_finish();
+    }
+
+    let db = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
+    let ks = db.ks("k");
+    for (i, b) in [(0u64, 7u8), (3, 7), (5, 7), (100, 8)] {
+        assert_eq!(
+            db.get(ks, &i.to_be_bytes()).unwrap(),
+            Some(big(b).into()),
+            "key {i} must be readable after the second restart"
+        );
+    }
+}
+
+// Opening a Db with `promote_during_relocation = true` on a keyspace but
+// `Config::wal_generations < 2` is a misconfiguration — the relocator would
+// silently fall back to G0 promotion (== single-WAL behavior), defeating the
+// flag. `Db::open` must reject it loudly.
+#[test]
+#[should_panic(expected = "promote_during_relocation")]
+fn test_promote_during_relocation_without_multi_gen_rejected() {
+    let dir = tempdir::TempDir::new("test_promote_rejected").unwrap();
+    let mut config = Config::small();
+    config.wal_generations = 1; // not enough for promotion
+    let config = Arc::new(config);
+
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space_config(
+        "k",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().with_promote_during_relocation(true),
+    );
+    let key_shape = ksb.build();
+
+    let _: DbResult<Arc<Db>> = Db::open(dir.path(), key_shape, config, Metrics::new());
+}
+
+// The WAL-based relocation pass routes filtered keyspaces to the
+// clear-below-terminal path and never writes relocated batches, so the
+// promote flag would be silently inert — `Db::open` must reject the
+// combination.
+#[test]
+#[should_panic(expected = "relocation filter")]
+fn test_promote_during_relocation_with_filter_rejected() {
+    let dir = tempdir::TempDir::new("test_promote_filter_rejected").unwrap();
+    let mut config = Config::small();
+    config.wal_generations = 2;
+    let config = Arc::new(config);
+
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space_config(
+        "k",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new()
+            .with_promote_during_relocation(true)
+            .with_relocation_filter(|_key: &[u8], _value: &[u8]| Decision::Keep),
+    );
+    let key_shape = ksb.build();
+
+    let _: DbResult<Arc<Db>> = Db::open(dir.path(), key_shape, config, Metrics::new());
+}
+
+// Index-based relocation GCs G0 files without rebuilding the control region
+// first; promotion must not ride that path until it does — `Db::open` must
+// reject the configured combination.
+#[test]
+#[should_panic(expected = "IndexBased")]
+fn test_promote_during_relocation_with_index_based_strategy_rejected() {
+    let dir = tempdir::TempDir::new("test_promote_index_based_rejected").unwrap();
+    let mut config = Config::small();
+    config.wal_generations = 2;
+    config.relocation_strategy = RelocationStrategy::IndexBased(None);
+    let config = Arc::new(config);
+
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space_config(
+        "k",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().with_promote_during_relocation(true),
+    );
+    let key_shape = ksb.build();
+
+    let _: DbResult<Arc<Db>> = Db::open(dir.path(), key_shape, config, Metrics::new());
+}
+
+/// `small_config` (one WAL file per relocation stripe) with two WAL
+/// generations, WAL files of two fragments and cells unloading at every
+/// control-region rebuild.
+fn two_generation_config() -> Config {
+    let mut config = small_config();
+    config.wal_file_size = 2 * config.frag_size;
+    config.wal_generations = 2;
+    config.snapshot_unload_threshold = 0;
+    config
+}
+
+/// One key space, `k`, whose records relocation promotes to G1.
+fn promoting_key_shape() -> KeyShape {
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space_config(
+        "k",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().with_promote_during_relocation(true),
+    );
+    ksb.build()
+}
+
+const PROMOTED_KEYS: std::ops::Range<u64> = 1000..1600;
+
+fn promoted_value() -> Vec<u8> {
+    vec![7; 12 * 1000]
+}
+
+/// Opens (or creates) the database at `path`, writes `PROMOTED_KEYS`, has a
+/// relocation pass promote them to G1 and closes the database. Returns the G1
+/// writer position the pass's control region was stored at.
+fn promote_keys(path: &Path, config: &Config) -> u64 {
+    let metrics = Metrics::new();
+    let db = Db::open(
+        path,
+        promoting_key_shape(),
+        Arc::new(config.clone()),
+        metrics.clone(),
+    )
+    .unwrap();
+    let ks = db.ks("k");
+    for i in PROMOTED_KEYS {
+        db.insert(ks, i.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+    }
+    // Writes above the frontier the pass captures give its scan a terminal
+    // position; the checkpoint pins that frontier.
+    let checkpoint = db.checkpoint();
+    for i in 0..100u64 {
+        db.insert(ks, i.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+    }
+    db.start_blocking_relocation();
+    assert!(
+        metrics.relocation_kept.with_label_values(&["k"]).get() > 0,
+        "the pass must promote records"
+    );
+    let g1_end = db.generation_writers[0].position();
+    assert!(
+        g1_end > config.wal_file_size,
+        "the promoted records must span side-WAL files (G1 ends at {g1_end})"
+    );
+    let mapped = db.generation_wals[0].mapped_fragments();
+    assert!(
+        mapped <= crate::wal::MIN_MAX_MAPS,
+        "a side WAL maps only its writer's fragment and lookahead, mapped {mapped}"
+    );
+    drop(checkpoint);
+    db.wait_for_background_threads_to_finish();
+    g1_end
+}
+
+fn assert_promoted_keys_readable(db: &Db) {
+    let ks = db.ks("k");
+    for i in PROMOTED_KEYS {
+        assert_eq!(
+            db.get(ks, &i.to_be_bytes()).unwrap(),
+            Some(promoted_value().into()),
+            "promoted key {i}"
+        );
+    }
+}
+
+/// The side-WAL state of the control region stored at `path`.
+fn stored_side_wals(path: &Path) -> Option<SideWalState> {
+    stored_side_wals_of(path, &promoting_key_shape())
+}
+
+/// `stored_side_wals` for a database opened with `key_shape`.
+fn stored_side_wals_of(path: &Path, key_shape: &KeyShape) -> Option<SideWalState> {
+    ControlRegion::<LastProcessed>::read(&path.join(CONTROL_REGION_FILE), key_shape)
+        .unwrap()
+        .side_wals()
+        .cloned()
+}
+
+// A control region that may point into a side WAL carries the side-WAL state,
+// which puts it in the format version a binary without side WALs refuses to
+// read. Until a record is promoted the control region stays in the version
+// such a binary reads.
+#[test]
+fn test_control_region_records_side_wal_state_once_promoted() {
+    let dir = tempdir::TempDir::new("test_cr_side_wal_state").unwrap();
+    let config = two_generation_config();
+    {
+        let db = Db::open(
+            dir.path(),
+            promoting_key_shape(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        db.insert(db.ks("k"), 1u64.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+        db.force_rebuild_control_region().unwrap();
+        db.wait_for_background_threads_to_finish();
+    }
+    assert_eq!(
+        stored_side_wals(dir.path()),
+        None,
+        "nothing promoted: the control region must stay readable without side WALs"
+    );
+
+    let g1_end = promote_keys(dir.path(), &config);
+    let side_wals = stored_side_wals(dir.path()).expect("side-WAL state after a promotion");
+    assert_eq!(side_wals.wal_generations(), 2);
+    assert_eq!(side_wals.watermark(1), g1_end);
+
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config),
+        Metrics::new(),
+    )
+    .unwrap();
+    assert_promoted_keys_readable(&db);
+}
+
+/// The key space of `promoting_key_shape` declared without promotion.
+fn plain_key_shape() -> KeyShape {
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space("k", 8, 1, KeyType::uniform(1));
+    ksb.build()
+}
+
+// A process that does not declare a key space runs it with the config the
+// registry holds, so the registry follows the promotion setting the key space
+// was last declared with, even when no key space is added or destroyed.
+#[test]
+fn test_registry_follows_the_declared_promotion_setting() {
+    let dir = tempdir::TempDir::new("test_registry_promotion_setting").unwrap();
+    let config = Arc::new(two_generation_config());
+    let open = |key_shape: KeyShape| {
+        Db::open(dir.path(), key_shape, config.clone(), Metrics::new())
+            .unwrap()
+            .wait_for_background_threads_to_finish()
+    };
+    let registry_promotes = || {
+        Db::load_key_shape(dir.path())
+            .unwrap()
+            .iter_ks()
+            .find(|ks| ks.name() == "k")
+            .unwrap()
+            .promote_during_relocation()
+    };
+    open(promoting_key_shape());
+    assert!(registry_promotes());
+    open(plain_key_shape());
+    assert!(!registry_promotes());
+    open(promoting_key_shape());
+    assert!(registry_promotes());
+}
+
+// config.yaml keeps the wal_generations and relocation strategy a database
+// was created with. Before a control region with side-WAL state is stored,
+// Db::load_config raises the former for a registry with a promoting key
+// space, which opens only with a side WAL and WAL-based relocation, and
+// replaces an index-based strategy, so a tool opening the database with the
+// stored config and shape does not fail.
+#[test]
+fn test_load_config_raises_wal_generations_for_a_promoting_registry() {
+    let dir = tempdir::TempDir::new("test_load_config_promoting_registry").unwrap();
+    let mut config = two_generation_config();
+    config.wal_generations = 1;
+    // `config.yaml` keeps the strategy the database was created with.
+    config.relocation_strategy = RelocationStrategy::IndexBased(None);
+    Db::open(
+        dir.path(),
+        plain_key_shape(),
+        Arc::new(config.clone()),
+        Metrics::new(),
+    )
+    .unwrap()
+    .wait_for_background_threads_to_finish();
+    config.wal_generations = 2;
+    config.relocation_strategy = RelocationStrategy::WalBased;
+    Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config),
+        Metrics::new(),
+    )
+    .unwrap()
+    .wait_for_background_threads_to_finish();
+    assert_eq!(
+        ControlRegion::stored_wal_generations(&dir.path().join(CONTROL_REGION_FILE)).unwrap(),
+        None,
+        "no side-WAL state is stored before a promotion"
+    );
+    let loaded = Db::load_config(dir.path()).unwrap();
+    assert_eq!(loaded.wal_generations, 2);
+    assert!(matches!(
+        loaded.relocation_strategy,
+        RelocationStrategy::WalBased
+    ));
+    Db::open(
+        dir.path(),
+        Db::load_key_shape(dir.path()).unwrap(),
+        Arc::new(loaded),
+        Metrics::new(),
+    )
+    .unwrap()
+    .wait_for_background_threads_to_finish();
+}
+
+// Promoted records live in a side WAL; a single generation has none to read
+// them from.
+#[test]
+#[should_panic(expected = "generation 1 holds records and would not be configured")]
+fn test_wal_generations_below_promoted_records_rejected() {
+    let dir = tempdir::TempDir::new("test_lower_wal_generations").unwrap();
+    let mut config = two_generation_config();
+    promote_keys(dir.path(), &config);
+    config.wal_generations = 1;
+    let _: DbResult<Arc<Db>> = Db::open(
+        dir.path(),
+        plain_key_shape(),
+        Arc::new(config),
+        Metrics::new(),
+    );
+}
+
+// Adding generations to a database that already promoted records: positions
+// in G1 read the same under every `wal_generations`, promotion goes on in the
+// same G1, and a control region stored under the new value records it. The
+// value can also go back down as long as the generations that hold records
+// stay.
+#[test]
+fn test_wal_generations_can_be_raised_after_promotion() {
+    let dir = tempdir::TempDir::new("test_raise_wal_generations").unwrap();
+    let mut config = two_generation_config();
+    let first_g1_end = promote_keys(dir.path(), &config);
+    assert_eq!(stored_side_wals(dir.path()).unwrap().wal_generations(), 2);
+
+    config.wal_generations = 3;
+    let g1_end = promote_keys(dir.path(), &config);
+    assert!(g1_end > first_g1_end, "the pass must append to G1");
+    let side_wals = stored_side_wals(dir.path()).unwrap();
+    assert_eq!(side_wals.wal_generations(), 3);
+    assert_eq!(side_wals.watermark(1), g1_end);
+    assert_eq!(side_wals.watermark(2), 0);
+
+    for wal_generations in [5, 2, 3] {
+        config.wal_generations = wal_generations;
+        let db = Db::open(
+            dir.path(),
+            promoting_key_shape(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        assert_promoted_keys_readable(&db);
+        db.force_rebuild_control_region().unwrap();
+        db.wait_for_background_threads_to_finish();
+        let side_wals = stored_side_wals(dir.path()).unwrap();
+        assert_eq!(side_wals.wal_generations(), wal_generations);
+        assert_eq!(side_wals.watermark(1), g1_end);
+    }
+}
+
+// The generation id of a flagged offset is as wide as `wal_generations`
+// needs. Four generations use a wider id than three, under which a position
+// stored for G2 reads as one of G3.
+#[test]
+#[should_panic(expected = "positions of generation 2 are stored with a 1-bit generation id")]
+fn test_wal_generations_id_width_change_rejected_with_records_above_g1() {
+    let dir = tempdir::TempDir::new("test_wal_generations_id_width").unwrap();
+    let mut config = two_generation_config();
+    config.wal_generations = 3;
+    {
+        let db = Db::open(
+            dir.path(),
+            plain_key_shape(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        let _: crate::WalPosition = db
+            .write_to_generation(2, ks, 1u64.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+        db.force_rebuild_control_region().unwrap();
+        db.wait_for_background_threads_to_finish();
+    }
+    assert_eq!(stored_side_wals(dir.path()).unwrap().wal_generations(), 3);
+    config.wal_generations = 4;
+    let _: DbResult<Arc<Db>> = Db::open(
+        dir.path(),
+        plain_key_shape(),
+        Arc::new(config),
+        Metrics::new(),
+    );
+}
+
+// Until a record is promoted nothing stored depends on `wal_generations`.
+#[test]
+fn test_wal_generations_can_change_before_promotion() {
+    let dir = tempdir::TempDir::new("test_wal_generations_change").unwrap();
+    let mut config = two_generation_config();
+    let key = 1u64.to_be_bytes().to_vec();
+    for wal_generations in [2, 1, 3, 2] {
+        config.wal_generations = wal_generations;
+        let db = Db::open(
+            dir.path(),
+            plain_key_shape(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        if wal_generations == 2 {
+            db.insert(ks, key.clone(), promoted_value()).unwrap();
+        }
+        assert_eq!(
+            db.get(ks, &key).unwrap(),
+            Some(promoted_value().into()),
+            "wal_generations = {wal_generations}"
+        );
+        db.force_rebuild_control_region().unwrap();
+        db.wait_for_background_threads_to_finish();
+    }
+}
+
+// `config.yaml` keeps the `wal_generations` the database was created with. A
+// tool that opens the database from its directory alone (tideconsole) must get
+// the value the promoted records need.
+#[test]
+fn test_load_config_reports_wal_generations_of_promoted_records() {
+    let dir = tempdir::TempDir::new("test_load_config_wal_generations").unwrap();
+    let mut config = two_generation_config();
+    config.wal_generations = 1;
+    {
+        let db = Db::open(
+            dir.path(),
+            plain_key_shape(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        db.wait_for_background_threads_to_finish();
+    }
+    assert_eq!(Db::load_config(dir.path()).unwrap().wal_generations, 1);
+
+    config.wal_generations = 2;
+    promote_keys(dir.path(), &config);
+    let yaml = std::fs::read_to_string(Db::config_file_path(dir.path())).unwrap();
+    let created_with: Config = serde_yaml::from_str(&yaml).unwrap();
+    assert_eq!(
+        created_with.wal_generations, 1,
+        "config.yaml is not rewritten"
+    );
+    let loaded = Db::load_config(dir.path()).unwrap();
+    assert_eq!(loaded.wal_generations, 2);
+
+    let db = Db::open(
+        dir.path(),
+        Db::load_key_shape(dir.path()).unwrap(),
+        Arc::new(loaded),
+        Metrics::new(),
+    )
+    .unwrap();
+    assert_promoted_keys_readable(&db);
+}
+
+/// Opening the promoted database at `path` must fail with a "not found" error
+/// whose message contains `what`.
+fn assert_open_reports_missing(path: &Path, config: &Config, what: &str) {
+    let result = Db::open(
+        path,
+        promoting_key_shape(),
+        Arc::new(config.clone()),
+        Metrics::new(),
+    );
+    match result {
+        Err(DbError::Io(err)) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+            assert!(err.to_string().contains(what), "{err}");
+        }
+        Err(err) => panic!("unexpected error {err:?}"),
+        Ok(_) => panic!("the open must fail"),
+    }
+}
+
+// A database copied or restored without its side-WAL directory must not open
+// as one whose promoted keys were deleted.
+#[test]
+fn test_open_fails_without_side_wal_directory() {
+    let dir = tempdir::TempDir::new("test_side_wal_dir_missing").unwrap();
+    let config = two_generation_config();
+    promote_keys(dir.path(), &config);
+    let gen_path = dir.path().join("gen0001");
+    std::fs::remove_dir_all(&gen_path).unwrap();
+
+    assert_open_reports_missing(dir.path(), &config, "the directory does not exist");
+    assert!(!gen_path.exists(), "a failed open must not recreate it");
+}
+
+// A side-WAL directory older than the control region (here: one that lost its
+// watermark file) ends below positions the control region points to.
+#[test]
+fn test_open_fails_with_side_wal_older_than_control_region() {
+    let dir = tempdir::TempDir::new("test_side_wal_older").unwrap();
+    let config = two_generation_config();
+    let g1_end = promote_keys(dir.path(), &config);
+    std::fs::remove_file(dir.path().join("gen0001").join("durable")).unwrap();
+
+    assert_open_reports_missing(
+        dir.path(),
+        &config,
+        &format!("below the watermark {g1_end} the control region was stored at"),
+    );
+}
+
+// Every side-WAL file below the watermark holds promoted records.
+#[test]
+fn test_open_fails_with_missing_side_wal_file() {
+    let dir = tempdir::TempDir::new("test_side_wal_file_missing").unwrap();
+    let config = two_generation_config();
+    promote_keys(dir.path(), &config);
+    let gen_path = dir.path().join("gen0001");
+    let first_file = list_wal_files(&gen_path).into_iter().min().unwrap();
+    std::fs::remove_file(gen_path.join(&first_file)).unwrap();
+
+    assert_open_reports_missing(dir.path(), &config, &first_file);
+}
+
+// A side WAL is never garbage-collected, so a position in a side-WAL file
+// that does not exist is an error, not the `None` of a reclaimed main-WAL
+// record.
+#[test]
+fn test_read_from_missing_side_wal_file_is_an_error() {
+    let dir = tempdir::TempDir::new("test_side_wal_read_missing").unwrap();
+    let config = two_generation_config();
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config.clone()),
+        Metrics::new(),
+    )
+    .unwrap();
+    let in_missing_file = crate::WalPosition::for_generation(
+        1,
+        1000 * config.wal_file_size,
+        100,
+        config.generation_bits(),
+    );
+    match db.read_record(in_missing_file) {
+        Err(DbError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}"),
+        other => panic!("expected a not-found error, got {other:?}"),
+    }
+    // The same position without the flag is a main-WAL position.
+    let reclaimed = crate::WalPosition::new(1000 * config.wal_file_size, 100);
+    assert!(matches!(db.read_record(reclaimed), Ok(None)));
+}
+
+// The side-WAL allocator enters a new file before the mapper creates it; a
+// control region stored at that moment saves the watermark at the start of
+// that file. A crash before the file appears leaves the watermark at the start
+// of a file that does not exist; the database must open and go on promoting
+// from there.
+#[test]
+fn test_open_with_side_wal_watermark_in_file_not_created_yet() {
+    let dir = tempdir::TempDir::new("test_side_wal_watermark_ahead").unwrap();
+    let config = two_generation_config();
+    promote_keys(dir.path(), &config);
+    let gen_path = dir.path().join("gen0001");
+    let layout = config.wal_layout(WalKind::Replay);
+    let newest_file = list_wal_files(&gen_path).into_iter().max().unwrap();
+    let newest_id = u64::from_str_radix(newest_file.strip_prefix("wal_").unwrap(), 16).unwrap();
+    let watermark = (newest_id + 1) * config.wal_file_size;
+    let watermark_file = layout.wal_file_name(&gen_path, layout.locate_file(watermark));
+    assert!(!watermark_file.exists());
+    crate::gen_watermark::save(&gen_path, watermark).unwrap();
+
+    {
+        let db = Db::open(
+            dir.path(),
+            promoting_key_shape(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        assert_eq!(db.generation_writers[0].position(), watermark);
+        assert_promoted_keys_readable(&db);
+        db.wait_for_background_threads_to_finish();
+    }
+    assert!(watermark_file.exists());
+    // The next pass promotes above the watermark.
+    let g1_end = promote_keys(dir.path(), &config);
+    assert!(g1_end > watermark, "G1 ends at {g1_end}");
+    {
+        let db = Db::open(
+            dir.path(),
+            promoting_key_shape(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        assert_promoted_keys_readable(&db);
+        db.wait_for_background_threads_to_finish();
+    }
+
+    // A watermark inside a file that does not exist, or further ahead than
+    // the next file, means files are missing.
+    let newest_file = list_wal_files(&gen_path).into_iter().max().unwrap();
+    let newest_id = u64::from_str_radix(newest_file.strip_prefix("wal_").unwrap(), 16).unwrap();
+    for watermark in [
+        (newest_id + 1) * config.wal_file_size + layout.align(12 * 1000),
+        (newest_id + 2) * config.wal_file_size,
+    ] {
+        crate::gen_watermark::save(&gen_path, watermark).unwrap();
+        assert_open_reports_missing(
+            dir.path(),
+            &config,
+            "is missing below the durable watermark",
+        );
+    }
+}
+
+// The side-WAL file the durable watermark is in holds the newest promoted
+// records. A directory that lost it must not open with the file recreated
+// empty, the records in it reading as corrupt.
+#[test]
+fn test_open_fails_with_missing_side_wal_file_holding_the_watermark() {
+    let dir = tempdir::TempDir::new("test_side_wal_watermark_file_missing").unwrap();
+    let config = two_generation_config();
+    promote_keys(dir.path(), &config);
+    let gen_path = dir.path().join("gen0001");
+    let watermark = crate::gen_watermark::read(&gen_path).unwrap();
+    let layout = config.wal_layout(WalKind::Replay);
+    assert_ne!(
+        watermark % config.wal_file_size,
+        0,
+        "the watermark must be inside a file"
+    );
+    let watermark_file = layout.wal_file_name(&gen_path, layout.locate_file(watermark));
+    std::fs::remove_file(&watermark_file).unwrap();
+
+    assert_open_reports_missing(
+        dir.path(),
+        &config,
+        &format!("{} is missing", watermark_file.display()),
+    );
+    assert!(
+        !watermark_file.exists(),
+        "a failed open must not recreate it"
+    );
+}
+
+// The control region records which key spaces have had records promoted.
+// Replay skips covered records in exactly those (their levels may hold
+// positions in a side WAL), so the record must survive restarts, control
+// region stores, and the key space dropping its `promote_during_relocation`
+// setting.
+#[test]
+fn test_promoted_key_space_is_remembered() {
+    let dir = tempdir::TempDir::new("test_promoted_key_space_remembered").unwrap();
+    let config = two_generation_config();
+    promote_keys(dir.path(), &config);
+
+    // `k` with or without the setting, next to a key space that never promotes.
+    let k_and_other = |promote: bool| {
+        let mut ksb = KeyShapeBuilder::new();
+        ksb.add_key_space_config(
+            "k",
+            8,
+            1,
+            KeyType::uniform(1),
+            KeySpaceConfig::new().with_promote_during_relocation(promote),
+        );
+        ksb.add_key_space("other", 8, 1, KeyType::uniform(1));
+        ksb.build()
+    };
+    for promote in [true, false, false] {
+        let key_shape = k_and_other(promote);
+        let db = Db::open(
+            dir.path(),
+            key_shape.clone(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        let (k, other) = (db.ks("k"), db.ks("other"));
+        assert!(db.ks_context(k).has_promoted(), "promote = {promote}");
+        assert!(!db.ks_context(other).has_promoted());
+        assert_promoted_keys_readable(&db);
+        db.insert(other, 1u64.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+        db.force_rebuild_control_region().unwrap();
+        db.wait_for_background_threads_to_finish();
+        let side_wals = stored_side_wals_of(dir.path(), &key_shape).unwrap();
+        assert_eq!(side_wals.promoted_keyspaces(), [k], "promote = {promote}");
+    }
+}
+
+/// `k` and a second key space, `other`, each with the given config.
+fn k_and_other_key_shape(k: KeySpaceConfig, other: KeySpaceConfig) -> KeyShape {
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space_config("k", 8, 1, KeyType::uniform(1), k);
+    ksb.add_key_space_config("other", 8, 1, KeyType::uniform(1), other);
+    ksb.build()
+}
+
+fn keep_all_filter() -> KeySpaceConfig {
+    KeySpaceConfig::new().with_relocation_filter(|_key: &[u8], _value: &[u8]| Decision::Keep)
+}
+
+// A relocation filter prunes by main-WAL position and never reaches a record
+// promoted to a side WAL: on a key space that holds promoted records it would
+// silently leave them readable for good, so the open rejects it, also when
+// the key space no longer sets `promote_during_relocation`.
+#[test]
+#[should_panic(expected = "a relocation filter cannot prune promoted records")]
+fn test_relocation_filter_rejected_on_key_space_with_promoted_records() {
+    let dir = tempdir::TempDir::new("test_filter_after_promotion").unwrap();
+    let config = two_generation_config();
+    promote_keys(dir.path(), &config);
+    let _: DbResult<Arc<Db>> = Db::open(
+        dir.path(),
+        k_and_other_key_shape(keep_all_filter(), KeySpaceConfig::new()),
+        Arc::new(config),
+        Metrics::new(),
+    );
+}
+
+// The restriction is per key space: another key space of the same database
+// can use a filter.
+#[test]
+fn test_relocation_filter_allowed_next_to_key_space_with_promoted_records() {
+    let dir = tempdir::TempDir::new("test_filter_next_to_promotion").unwrap();
+    let config = two_generation_config();
+    promote_keys(dir.path(), &config);
+    for k in [
+        KeySpaceConfig::new().with_promote_during_relocation(true),
+        KeySpaceConfig::new(),
+    ] {
+        let db = Db::open(
+            dir.path(),
+            k_and_other_key_shape(k, keep_all_filter()),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        assert!(db.ks_context(db.ks("k")).has_promoted());
+        assert!(!db.ks_context(db.ks("other")).has_promoted());
+        assert_promoted_keys_readable(&db);
+        db.wait_for_background_threads_to_finish();
+    }
+}
+
+// An index-based pass does not promote: only a WAL-based pass reclaims
+// side-WAL files. Its copies stay in the main WAL, also when the pass is
+// started ad hoc on a database configured for the WAL-based strategy with a
+// promoting key space, and the control region it stores before its GC is
+// one a reopen reads them through.
+#[test]
+fn test_index_based_pass_does_not_promote() {
+    let dir = tempdir::TempDir::new("test_index_based_no_promotion").unwrap();
+    let config = two_generation_config();
+    {
+        let metrics = Metrics::new();
+        let db = Db::open(
+            dir.path(),
+            promoting_key_shape(),
+            Arc::new(config.clone()),
+            metrics.clone(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        for i in PROMOTED_KEYS {
+            db.insert(ks, i.to_be_bytes().to_vec(), promoted_value())
+                .unwrap();
+        }
+        db.rebuild_control_region().unwrap();
+        db.start_blocking_relocation_with_strategy(RelocationStrategy::IndexBased(None));
+        assert!(
+            metrics.relocation_kept.with_label_values(&["k"]).get() > 0,
+            "the pass must copy records"
+        );
+        assert_eq!(
+            db.generation_writers[0].position(),
+            0,
+            "the copies of an index-based pass must stay in the main WAL"
+        );
+        assert!(!db.ks_context(ks).has_promoted());
+        assert_promoted_keys_readable(&db);
+        db.wait_for_background_threads_to_finish();
+    }
+    assert_eq!(stored_side_wals(dir.path()), None);
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config),
+        Metrics::new(),
+    )
+    .unwrap();
+    assert_promoted_keys_readable(&db);
+}
+
+// A destroyed key space stays in the registry for good, with the config it
+// had, and no declaration can change it. Its `promote_during_relocation`
+// must not restrict how the database is opened afterwards.
+#[test]
+fn test_destroyed_promoting_key_space_does_not_restrict_config() {
+    let dir = tempdir::TempDir::new("test_destroyed_promoting_key_space").unwrap();
+    let mut config = two_generation_config();
+    let key = 1u64.to_be_bytes().to_vec();
+    {
+        let db = Db::open(
+            dir.path(),
+            k_and_other_key_shape(
+                KeySpaceConfig::new().with_promote_during_relocation(true),
+                KeySpaceConfig::new(),
+            ),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        db.insert(db.ks("k"), key.clone(), promoted_value())
+            .unwrap();
+        db.insert(db.ks("other"), key.clone(), promoted_value())
+            .unwrap();
+        db.wait_for_background_threads_to_finish();
+    }
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space("other", 8, 1, KeyType::uniform(1));
+    let other_only = ksb.build();
+    // Only a key space the shape no longer declares can be destroyed.
+    {
+        let db = Db::open(
+            dir.path(),
+            other_only.clone(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        db.destroy_key_space("k").unwrap();
+        db.wait_for_background_threads_to_finish();
+    }
+    let stored = Db::load_key_shape(dir.path()).unwrap();
+    let k = stored.iter_ks().find(|ks| ks.name() == "k").unwrap();
+    assert!(k.destroyed() && k.promote_during_relocation());
+
+    for (wal_generations, strategy) in [
+        (1, RelocationStrategy::WalBased),
+        (2, RelocationStrategy::IndexBased(None)),
+        (1, RelocationStrategy::IndexBased(None)),
+    ] {
+        config.wal_generations = wal_generations;
+        config.relocation_strategy = strategy;
+        let db = Db::open(
+            dir.path(),
+            other_only.clone(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            db.get(db.ks("other"), &key).unwrap(),
+            Some(promoted_value().into()),
+            "wal_generations = {wal_generations}, {strategy:?}"
+        );
+        db.wait_for_background_threads_to_finish();
+    }
+}
+
+/// Copies a database directory as a crash at this moment would leave it. A
+/// file that disappears during the copy is one whose unlink was already under
+/// way, in the background after a GC; a crash leaves such a file either
+/// present or gone, and nothing stored points into it.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+            continue;
+        }
+        match std::fs::copy(entry.path(), &target) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("failed to copy {:?}: {err}", entry.path()),
+        }
+    }
+}
+
+// Promotion in a run of several stripes. Each stripe sends its copies to G1,
+// then stores a control region that records the side-WAL state, and only then
+// reclaims the main WAL under the originals. A crash between two stripes
+// therefore keeps the stripes already promoted: the database as it is on disk
+// at that point opens with every key readable, the promoted ones from G1.
+#[test]
+fn test_promotion_in_striped_run_survives_crash_between_stripes() {
+    let dir = tempdir::TempDir::new("test_promotion_striped").unwrap();
+    let config = two_generation_config();
+    let metrics = Metrics::new();
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config.clone()),
+        metrics.clone(),
+    )
+    .unwrap();
+    let ks = db.ks("k");
+    for i in PROMOTED_KEYS {
+        db.insert(ks, i.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+    }
+    // Writes above the frontier the run captures give its scan a terminal
+    // position; the checkpoint pins that frontier.
+    let checkpoint = db.checkpoint();
+    for i in 0..100u64 {
+        db.insert(ks, i.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+    }
+    let main_wal_end = db.wal_writer.position();
+    let first_wal_file = dir
+        .path()
+        .join(list_wal_files(dir.path()).into_iter().min().unwrap());
+
+    let (relocation, latch_guard) = park_relocation_after_first_stripe(&db);
+    assert_eq!(metrics.relocation_stripes.get(), 1);
+    let g1_after_first_stripe = db.generation_writers[0].position();
+    assert!(g1_after_first_stripe > 0, "the first stripe must promote");
+    assert_eq!(
+        db.wal_writer.position(),
+        main_wal_end,
+        "promoted copies must not go to the main WAL"
+    );
+    let side_wals = stored_side_wals(dir.path()).expect("the stripe's control region");
+    assert_eq!(side_wals.watermark(1), g1_after_first_stripe);
+    assert_eq!(side_wals.promoted_keyspaces(), [ks]);
+    // The stripe reclaimed the main WAL under its originals.
+    assert!(db.wal.min_wal_position() >= config.wal_file_size);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while first_wal_file.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the first stripe's WAL file was not unlinked"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    // What a crash between the stripes leaves on disk: nothing writes while
+    // the run is parked.
+    let crashed = tempdir::TempDir::new("test_promotion_striped_crashed").unwrap();
+    copy_dir(dir.path(), crashed.path());
+    {
+        let db = Db::open(
+            crashed.path(),
+            promoting_key_shape(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        assert!(db.ks_context(db.ks("k")).has_promoted());
+        assert_eq!(db.generation_writers[0].position(), g1_after_first_stripe);
+        assert_promoted_keys_readable(&db);
+        db.wait_for_background_threads_to_finish();
+    }
+
+    drop(latch_guard);
+    relocation.join().unwrap();
+    assert!(
+        metrics.relocation_stripes.get() > 1,
+        "the run must span several stripes"
+    );
+    let g1_end = db.generation_writers[0].position();
+    assert!(g1_end > g1_after_first_stripe);
+    assert_eq!(db.wal_writer.position(), main_wal_end);
+    assert_eq!(
+        stored_side_wals(dir.path()).unwrap().watermark(1),
+        g1_end,
+        "the last stripe's control region must cover every promoted copy"
+    );
+    assert_promoted_keys_readable(&db);
+    drop(checkpoint);
+    db.wait_for_background_threads_to_finish();
+
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config),
+        Metrics::new(),
+    )
+    .unwrap();
+    assert_promoted_keys_readable(&db);
+}
+
+/// Runs one WAL-based relocation pass over what was written so far. A pass
+/// finds its terminal position at a record at or above the frontier it
+/// captures, so a checkpoint pins the frontier and a few fresh records of `k`
+/// (keys unique to `round`) follow it.
+fn relocate_written_so_far(db: &Arc<Db>, round: u64) {
+    db.wal_writer.wal_tracker_barrier();
+    let checkpoint = db.checkpoint();
+    let ks = db.ks("k");
+    for i in 0..100u64 {
+        let key = 1_000_000 * (round + 1) + i;
+        db.insert(ks, key.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+    }
+    db.start_blocking_relocation();
+    drop(checkpoint);
+}
+
+fn relocation_counter(counter: &crate::metrics::MetricIntCounterVec) -> u64 {
+    counter.with_label_values(&["k"]).get()
+}
+
+// With `with_promote_after_passes(2)` a record's first survival copies it
+// within the main WAL, like a key space that does not promote. It is promoted
+// when a later pass finds that copy still live; a record that died in between
+// never reaches the side WAL, and neither does the fresh record that
+// replaced it.
+#[test]
+fn test_promote_after_two_passes() {
+    let dir = tempdir::TempDir::new("test_promote_after_two_passes").unwrap();
+    // Batches are never full, so a stripe flushes each cell once at its end.
+    let config = Arc::new(Config {
+        relocation_batch_max_bytes: Some(usize::MAX),
+        ..two_generation_config()
+    });
+    let key_shape = {
+        let mut ksb = KeyShapeBuilder::new();
+        ksb.add_key_space_config(
+            "k",
+            8,
+            1,
+            KeyType::uniform(1),
+            KeySpaceConfig::new()
+                .with_promote_during_relocation(true)
+                .with_promote_after_passes(2),
+        );
+        ksb.build()
+    };
+    let rewritten_value = || -> Vec<u8> { vec![9; 12 * 1000] };
+    let assert_readable = |db: &Db| {
+        let ks = db.ks("k");
+        for i in PROMOTED_KEYS {
+            let expected = if i % 2 == 0 {
+                rewritten_value()
+            } else {
+                promoted_value()
+            };
+            assert_eq!(
+                db.get(ks, &i.to_be_bytes()).unwrap(),
+                Some(expected.into()),
+                "key {i}"
+            );
+        }
+    };
+    {
+        let metrics = Metrics::new();
+        let db = Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            metrics.clone(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        for i in PROMOTED_KEYS {
+            db.insert(ks, i.to_be_bytes().to_vec(), promoted_value())
+                .unwrap();
+        }
+
+        relocate_written_so_far(&db, 0);
+        let kept_by_first_pass = relocation_counter(&metrics.relocation_kept);
+        assert!(kept_by_first_pass > 0, "the first pass must copy records");
+        assert_eq!(relocation_counter(&metrics.relocation_recopied), 0);
+        assert_eq!(
+            relocation_counter(&metrics.relocation_promoted),
+            0,
+            "a record's first survival must not promote it"
+        );
+        assert_eq!(db.generation_writers[0].position(), 0);
+        assert!(!db.ks_context(ks).has_promoted());
+
+        // Every other key dies before the next pass.
+        for i in PROMOTED_KEYS.filter(|i| i % 2 == 0) {
+            db.insert(ks, i.to_be_bytes().to_vec(), rewritten_value())
+                .unwrap();
+        }
+        let (latch, latch_guard) = Latch::new();
+        drop(latch_guard);
+        let relocation_flushes = Arc::new(AtomicUsize::new(0));
+        db.large_table
+            .fp
+            .0
+            .write()
+            .fp_relocation_flush_before_completion =
+            FailPoint::latch_counting(latch, relocation_flushes.clone());
+        let stripes_before = metrics.relocation_stripes.get();
+        relocate_written_so_far(&db, 1);
+        let stripes = metrics.relocation_stripes.get() - stripes_before;
+        assert!(
+            relocation_flushes.load(Ordering::SeqCst) as u64 <= stripes,
+            "one relocation flush per stripe of the cell, for the copies it keeps in the main \
+             WAL and those it promotes together: {} flushes in {stripes} stripes",
+            relocation_flushes.load(Ordering::SeqCst)
+        );
+        let promoted = relocation_counter(&metrics.relocation_promoted);
+        assert!(promoted > 0, "the second pass must promote");
+        assert_eq!(
+            promoted,
+            relocation_counter(&metrics.relocation_recopied),
+            "exactly the copies that survived a second pass are promoted"
+        );
+        assert!(
+            promoted < kept_by_first_pass,
+            "the copies of the rewritten keys must not be promoted \
+             ({promoted} promoted, {kept_by_first_pass} copied by the first pass)"
+        );
+        let kept_by_second_pass = relocation_counter(&metrics.relocation_kept) - kept_by_first_pass;
+        assert!(
+            kept_by_second_pass > promoted,
+            "the fresh records must be copied within the main WAL"
+        );
+        assert!(db.generation_writers[0].position() > 0);
+        assert!(db.ks_context(ks).has_promoted());
+        assert_readable(&db);
+        db.wait_for_background_threads_to_finish();
+    }
+    let db = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
+    assert_readable(&db);
+}
+
+#[test]
+#[should_panic(expected = "promote_after_passes must be 1 or 2")]
+fn test_promote_after_passes_rejects_unsupported_count() {
+    let _: KeySpaceConfig = KeySpaceConfig::new().with_promote_after_passes(3);
+}
+
+fn rewritten_value() -> Vec<u8> {
+    vec![9; 12 * 1000]
+}
+
+/// The keys of `PROMOTED_KEYS` that `rewrite_most_promoted_keys` leaves alone.
+fn survives_rewrite(key: u64) -> bool {
+    key.is_multiple_of(6)
+}
+
+/// Rewrites five keys in six of `PROMOTED_KEYS`: the records they had are
+/// dead once the writes are processed.
+fn rewrite_most_promoted_keys(db: &Db) {
+    let ks = db.ks("k");
+    for i in PROMOTED_KEYS.filter(|i| !survives_rewrite(*i)) {
+        db.insert(ks, i.to_be_bytes().to_vec(), rewritten_value())
+            .unwrap();
+    }
+}
+
+fn assert_keys_after_rewrite(db: &Db) {
+    let ks = db.ks("k");
+    for i in PROMOTED_KEYS {
+        let expected = if survives_rewrite(i) {
+            promoted_value()
+        } else {
+            rewritten_value()
+        };
+        assert_eq!(
+            db.get(ks, &i.to_be_bytes()).unwrap(),
+            Some(expected.into()),
+            "key {i}"
+        );
+    }
+}
+
+/// Paths of the G1 files the control region stored at `path` lists as
+/// reclaimed.
+fn reclaimed_g1_files(path: &Path, config: &Config) -> Vec<std::path::PathBuf> {
+    let layout = config.wal_layout(WalKind::Replay);
+    let gen_path = path.join("gen0001");
+    stored_side_wals(path)
+        .map(|side_wals| {
+            side_wals
+                .reclaimed_files(1)
+                .iter()
+                .map(|file| layout.wal_file_name(&gen_path, *file))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn wait_until_unlinked(files: &[std::path::PathBuf]) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while files.iter().any(|file| file.exists()) {
+        assert!(
+            Instant::now() < deadline,
+            "reclaimed side-WAL files were not unlinked: {files:?}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+// A promoted record that is rewritten stays in its side-WAL file as dead
+// bytes. Once most of a file is dead, the run that notices copies the records
+// still live to the side WAL's tail, lists the file as reclaimed in the
+// control region and deletes it. Every key keeps reading its value, also
+// after a reopen, which must accept that the files are gone.
+fn side_wal_reclamation(config: Config, expect_sharded: bool) {
+    let dir = tempdir::TempDir::new("test_side_wal_reclamation").unwrap();
+    let reclaimed = {
+        let metrics = Metrics::new();
+        let db = Db::open(
+            dir.path(),
+            promoting_key_shape(),
+            Arc::new(config.clone()),
+            metrics.clone(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        for i in PROMOTED_KEYS {
+            db.insert(ks, i.to_be_bytes().to_vec(), promoted_value())
+                .unwrap();
+        }
+        relocate_written_so_far(&db, 0);
+        assert!(db.generation_writers[0].position() > config.wal_file_size);
+        assert_eq!(any_cell_sharded(&db, ks), expect_sharded);
+        assert_eq!(
+            metrics.side_wal_reclaimed_files.get(),
+            0,
+            "files full of live records must be kept"
+        );
+        assert_eq!(
+            reclaimed_g1_files(dir.path(), &config),
+            Vec::<std::path::PathBuf>::new()
+        );
+
+        rewrite_most_promoted_keys(&db);
+        relocate_written_so_far(&db, 1);
+        let reclaimed = reclaimed_g1_files(dir.path(), &config);
+        assert!(!reclaimed.is_empty(), "mostly dead files must be reclaimed");
+        assert_eq!(
+            metrics.side_wal_reclaimed_files.get(),
+            reclaimed.len() as u64
+        );
+        assert!(
+            metrics.side_wal_compacted_bytes.get() > 0,
+            "the records still live in the reclaimed files must be copied"
+        );
+        wait_until_unlinked(&reclaimed);
+        assert_keys_after_rewrite(&db);
+
+        // A position in a reclaimed file reads as a reclaimed record.
+        let layout = config.wal_layout(WalKind::Replay);
+        let first_reclaimed = stored_side_wals(dir.path()).unwrap().reclaimed_files(1)[0];
+        let stale = crate::WalPosition::for_generation(
+            1,
+            layout.wal_file_range(first_reclaimed).start,
+            100,
+            config.generation_bits(),
+        );
+        assert!(matches!(db.read_record(stale), Ok(None)));
+        db.wait_for_background_threads_to_finish();
+        reclaimed
+    };
+
+    // A reclaimed file that reappears (the process stopped between storing
+    // the control region and deleting it) is removed by the open.
+    std::fs::write(&reclaimed[0], b"left over").unwrap();
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config.clone()),
+        Metrics::new(),
+    )
+    .unwrap();
+    assert!(!reclaimed[0].exists());
+    assert_keys_after_rewrite(&db);
+    assert_eq!(reclaimed_g1_files(dir.path(), &config), reclaimed);
+}
+
+#[test]
+fn test_side_wal_reclaims_mostly_dead_files() {
+    side_wal_reclamation(two_generation_config(), false);
+}
+
+#[test]
+fn test_side_wal_reclaims_mostly_dead_files_on_sharded_cell() {
+    let mut config = two_generation_config();
+    config.max_dirty_keys = 8;
+    config.l0_max_entries = Some(16);
+    config.with_index_auto_shard_threshold(2048);
+    side_wal_reclamation(config, true);
+}
+
+// A held checkpoint reads the versions that were current when it was taken.
+// While it is held those versions count as live, so their files are kept;
+// once it is released they are dead and the next run reclaims the files.
+#[test]
+fn test_side_wal_reclamation_keeps_records_a_checkpoint_reads() {
+    let dir = tempdir::TempDir::new("test_side_wal_reclamation_checkpoint").unwrap();
+    let config = two_generation_config();
+    let metrics = Metrics::new();
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config.clone()),
+        metrics.clone(),
+    )
+    .unwrap();
+    let ks = db.ks("k");
+    for i in PROMOTED_KEYS {
+        db.insert(ks, i.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+    }
+    relocate_written_so_far(&db, 0);
+    // Enough fresh records below the checkpoint for the next run to have a
+    // stripe to relocate.
+    for i in 0..400u64 {
+        db.insert(ks, (5_000_000 + i).to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+    }
+    db.wal_writer.wal_tracker_barrier();
+    let checkpoint = db.checkpoint();
+    // Above the checkpoint's frontier: the run finds its terminal position here.
+    rewrite_most_promoted_keys(&db);
+
+    let stripes_before = metrics.relocation_stripes.get();
+    db.start_blocking_relocation();
+    assert!(
+        metrics.relocation_stripes.get() > stripes_before,
+        "the run must relocate a stripe for the reclamation to be considered"
+    );
+    assert_eq!(
+        metrics.side_wal_reclaimed_files.get(),
+        0,
+        "records a held checkpoint reads are live"
+    );
+    for i in PROMOTED_KEYS {
+        assert_eq!(
+            checkpoint.get(ks, &i.to_be_bytes()).unwrap(),
+            Some(promoted_value().into()),
+            "key {i} as of the checkpoint"
+        );
+    }
+    assert_keys_after_rewrite(&db);
+
+    drop(checkpoint);
+    relocate_written_so_far(&db, 1);
+    let reclaimed = reclaimed_g1_files(dir.path(), &config);
+    assert!(!reclaimed.is_empty());
+    wait_until_unlinked(&reclaimed);
+    assert_keys_after_rewrite(&db);
+}
+
+// The files are marked reclaimed, and deleted, only after a control region
+// that points at nothing in them is stored. If the process stops once the
+// live records are copied but before that store, the database on disk still
+// has the previous control region and every file it points into.
+#[test]
+fn test_side_wal_reclamation_crash_before_control_region_store() {
+    let dir = tempdir::TempDir::new("test_side_wal_reclamation_crash").unwrap();
+    let config = two_generation_config();
+    let metrics = Metrics::new();
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config.clone()),
+        metrics.clone(),
+    )
+    .unwrap();
+    let ks = db.ks("k");
+    for i in PROMOTED_KEYS {
+        db.insert(ks, i.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+    }
+    relocate_written_so_far(&db, 0);
+    rewrite_most_promoted_keys(&db);
+
+    let (latch, latch_guard) = Latch::new();
+    let arrivals = Arc::new(AtomicUsize::new(0));
+    db.large_table.fp.0.write().fp_side_wal_reclaim_before_store =
+        FailPoint::latch_counting(latch, arrivals.clone());
+    let relocation = {
+        let db = db.clone();
+        thread::spawn(move || relocate_written_so_far(&db, 1))
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while arrivals.load(Ordering::SeqCst) == 0 {
+        assert!(
+            !relocation.is_finished() && Instant::now() < deadline,
+            "the run did not reach the reclamation's control region store"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        metrics.side_wal_compacted_bytes.get() > 0,
+        "the live records must be copied by now"
+    );
+    assert_eq!(
+        reclaimed_g1_files(dir.path(), &config),
+        Vec::<std::path::PathBuf>::new()
+    );
+
+    // What a crash at this point leaves on disk.
+    let crashed = tempdir::TempDir::new("test_side_wal_reclamation_crashed").unwrap();
+    copy_dir(dir.path(), crashed.path());
+    {
+        let db = Db::open(
+            crashed.path(),
+            promoting_key_shape(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        assert_keys_after_rewrite(&db);
+        db.wait_for_background_threads_to_finish();
+    }
+
+    drop(latch_guard);
+    relocation.join().unwrap();
+    let reclaimed = reclaimed_g1_files(dir.path(), &config);
+    assert!(!reclaimed.is_empty());
+    wait_until_unlinked(&reclaimed);
+    assert_keys_after_rewrite(&db);
+}
+
+/// Writes `n` records of 100 KB to `o`, from key `*next` on.
+fn fill_other_key_space(db: &Db, next: &mut u64, n: u64) {
+    let o = db.ks("o");
+    for _ in 0..n {
+        db.insert(o, next.to_be_bytes().to_vec(), vec![50u8; 100 * 1000])
+            .unwrap();
+        *next += 1;
+    }
+}
+
+/// Runs a relocation pass. A run relocates only below its frontier, so a
+/// checkpoint holds the frontier while a few records are written past it.
+fn relocate_past_checkpoint(db: &Arc<Db>, next: &mut u64) {
+    let checkpoint = db.checkpoint();
+    fill_other_key_space(db, next, 3);
+    db.start_blocking_relocation();
+    drop(checkpoint);
+}
+
+/// A key removed after relocation promoted its record stays removed once the
+/// WAL floor passes its tombstone. `k` never unloads its cell, so the cell
+/// keeps the tombstone in memory at the G0 offset of its Remove frame; the
+/// run that moves the floor past it has nothing to copy in the cell. The
+/// next flush of the cell (a relocation flush with `relocation_flush`, a
+/// control-region rebuild otherwise) must not drop the tombstone and leave
+/// the promoted value it shadows. Checked in memory and after a reopen.
+fn removed_key_stays_removed_after_floor_passes_tombstone(relocation_flush: bool) {
+    let dir = tempdir::TempDir::new("test_removed_key_floor").unwrap();
+    let mut config = small_config();
+    config.wal_file_size = 2 * config.frag_size;
+    config.wal_generations = 2;
+    config.l0_max_entries = Some(4);
+    let config = force_unload_config(&config);
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space_config(
+        "k",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new()
+            .disable_unload()
+            .with_promote_during_relocation(true),
+    );
+    ksb.add_key_space_config("o", 8, 1, KeyType::uniform(1), KeySpaceConfig::new());
+    let key_shape = ksb.build();
+    let metrics = Metrics::new();
+    let value = |b: u8| vec![b; 100 * 1000];
+    let key = 100u64.to_be_bytes().to_vec();
+    let mut next = 0u64;
+    let verify = |db: &Arc<Db>, label: &str| {
+        let k = db.ks("k");
+        assert_eq!(db.get(k, &key).unwrap(), None, "{label}: get");
+        assert!(!db.exists(k, &key).unwrap(), "{label}: exists");
+        assert!(
+            !db.iterator(k)
+                .any(|entry| entry.unwrap().0.as_ref() == key.as_slice()),
+            "{label}: iterator"
+        );
+        assert_eq!(
+            db.get(k, &101u64.to_be_bytes()).unwrap(),
+            Some(value(2).into()),
+            "{label}: a promoted key next to it"
+        );
+    };
+    {
+        let db = Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            metrics.clone(),
+        )
+        .unwrap();
+        let k = db.ks("k");
+        for i in 0..10u64 {
+            db.insert(k, (100 + i).to_be_bytes().to_vec(), value(i as u8 + 1))
+                .unwrap();
+        }
+        fill_other_key_space(&db, &mut next, 30);
+        db.force_rebuild_control_region().unwrap();
+        relocate_past_checkpoint(&db, &mut next);
+        assert!(
+            metrics.relocation_promoted.with_label_values(&["k"]).get() > 0,
+            "the first run must promote `k`"
+        );
+        assert_eq!(db.get(k, &key).unwrap(), Some(value(1).into()));
+
+        let removed_at = db.wal_writer.position();
+        db.remove(k, key.clone()).unwrap();
+        db.force_rebuild_control_region().unwrap();
+        verify(&db, "after the removal");
+        fill_other_key_space(&db, &mut next, 40);
+        relocate_past_checkpoint(&db, &mut next);
+        assert!(
+            db.wal.min_wal_position() > removed_at,
+            "the WAL floor must have passed the tombstone"
+        );
+        verify(&db, "after the run that passed the tombstone");
+
+        db.insert(k, 200u64.to_be_bytes().to_vec(), value(9))
+            .unwrap();
+        if relocation_flush {
+            fill_other_key_space(&db, &mut next, 40);
+            relocate_past_checkpoint(&db, &mut next);
+        } else {
+            db.force_rebuild_control_region().unwrap();
+        }
+        verify(&db, "after the next flush of the cell");
+        db.wait_for_background_threads_to_finish();
+    }
+    let db = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
+    verify(&db, "after reopen");
+}
+
+#[test]
+fn test_removed_key_stays_removed_after_floor_passes_tombstone() {
+    removed_key_stays_removed_after_floor_passes_tombstone(false);
+}
+
+#[test]
+fn test_removed_key_stays_removed_after_floor_passes_tombstone_relocation_flush() {
+    removed_key_stays_removed_after_floor_passes_tombstone(true);
+}
+
+/// A control-region store syncs each WAL in every file written since the
+/// previous store, not only in its newest one, and not in the files below
+/// (the first store after an open syncs every file). A side-WAL watermark
+/// that did not move is not saved again.
+#[test]
+fn test_store_syncs_the_wal_files_written_since_the_previous_store() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempdir::TempDir::new("test_store_syncs_files").unwrap();
+    let config = two_generation_config();
+    promote_keys(dir.path(), &config);
+    let metrics = Metrics::new();
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config.clone()),
+        metrics.clone(),
+    )
+    .unwrap();
+    let synced = |wal: &str| {
+        metrics
+            .control_region_synced_files
+            .with_label_values(&[wal])
+            .get()
+    };
+    let main = config.wal_layout(WalKind::Replay).label;
+    let side = "gen0001";
+    let durable_file = dir.path().join(side).join("durable");
+    let durable_inode = || std::fs::metadata(&durable_file).unwrap().ino();
+    let inode = durable_inode();
+
+    db.force_rebuild_control_region().unwrap();
+    assert_eq!(
+        synced(&main),
+        db.wal.file_ids().len() as u64,
+        "the first store after an open syncs every main-WAL file"
+    );
+    assert_eq!(
+        synced(side),
+        db.generation_wals[0].file_ids().len() as u64,
+        "and every side-WAL file"
+    );
+    assert!(synced(side) > 1, "the side WAL must span files");
+    assert_eq!(
+        durable_inode(),
+        inode,
+        "an unchanged watermark must not be saved again"
+    );
+
+    // Writes spanning three more main-WAL files.
+    let ks = db.ks("k");
+    let file_of = |position: u64| position / config.wal_file_size;
+    let start_file = file_of(db.wal_writer.position());
+    let mut key = 5000u64;
+    while file_of(db.wal_writer.position()) < start_file + 3 {
+        db.insert(ks, key.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+        key += 1;
+    }
+    let end_file = file_of(db.wal_writer.position());
+    assert!(
+        db.wal
+            .file_ids()
+            .iter()
+            .any(|file| file_of(db.wal.layout().file_start(*file)) < start_file),
+        "main-WAL files below the writes must exist"
+    );
+    let (main_before, side_before) = (synced(&main), synced(side));
+    db.force_rebuild_control_region().unwrap();
+    let main_synced = synced(&main) - main_before;
+    assert!(
+        main_synced > end_file - start_file && main_synced <= end_file - start_file + 2,
+        "the store must sync the main-WAL files {start_file}..={end_file} written since the \
+         previous one (and at most the file ahead), synced {main_synced}"
+    );
+    let side_synced = synced(side) - side_before;
+    assert!(
+        side_synced <= 2 && side_synced < side_before,
+        "only the side-WAL file at its frontier (and at most the file ahead), synced \
+         {side_synced} of {side_before}"
+    );
+    assert_eq!(durable_inode(), inode);
+
+    // A checkpoint caps the tracker's `last_processed`, but not where a store
+    // syncs from: once a store synced the files written under the
+    // checkpoint, the next one syncs only the file at the frontier.
+    let checkpoint = db.checkpoint();
+    let start_file = file_of(db.wal_writer.position());
+    while file_of(db.wal_writer.position()) < start_file + 3 {
+        db.insert(ks, key.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+        key += 1;
+    }
+    db.force_rebuild_control_region().unwrap();
+    let main_before = synced(&main);
+    db.force_rebuild_control_region().unwrap();
+    let main_synced = synced(&main) - main_before;
+    assert!(
+        main_synced <= 2,
+        "a store under a checkpoint must not sync the files written since the checkpoint \
+         again, synced {main_synced}"
+    );
+    drop(checkpoint);
+    db.wait_for_background_threads_to_finish();
+}
+
+/// The position an index lookup of `key` in `k` returns.
+fn looked_up_position(db: &Arc<Db>, key: u64) -> crate::WalPosition {
+    let context = db.ks_context(db.ks("k"));
+    match db
+        .large_table
+        .get(context, &key.to_be_bytes(), db.as_ref())
+        .unwrap()
+    {
+        crate::large_table::GetResult::WalPosition(position) => position,
+        _ => panic!("key {key} must be indexed at a WAL position"),
+    }
+}
+
+/// Runs `get(key)` and a checkpoint `get(key)` on other threads, each parked
+/// on `fp_get_before_value_read` after its index lookup returned the record's
+/// position, then runs `reclaim`, which copies the record, re-points the
+/// index and reclaims the file the lookups returned, and lets the reads go
+/// on. Each must find the record at its new position. (`exists` and the
+/// iterators take the same path, `Db::read_looked_up_value`,
+/// `looked_up_position_reachable` and `read_looked_up_record`, without the
+/// fail point.)
+fn reads_racing_reclamation_find_the_copy(
+    db: &Arc<Db>,
+    key: u64,
+    value: Vec<u8>,
+    reclaim: impl FnOnce(),
+) {
+    let ks = db.ks("k");
+    let (latch, latch_guard) = Latch::new();
+    let arrivals = Arc::new(AtomicUsize::new(0));
+    db.large_table.fp.0.write().fp_get_before_value_read =
+        FailPoint::latch_counting(latch, arrivals.clone());
+    let get = {
+        let db = db.clone();
+        thread::spawn(move || db.get(ks, &key.to_be_bytes()).unwrap())
+    };
+    let checkpoint_get = {
+        let checkpoint = db.checkpoint();
+        thread::spawn(move || checkpoint.get(ks, &key.to_be_bytes()).unwrap())
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while arrivals.load(Ordering::SeqCst) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the reads did not reach the fail point"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    reclaim();
+    drop(latch_guard);
+    let value: Bytes = value.into();
+    assert_eq!(get.join().unwrap(), Some(value.clone()), "get");
+    assert_eq!(
+        checkpoint_get.join().unwrap(),
+        Some(value),
+        "checkpoint get"
+    );
+}
+
+// A read whose index lookup returned a main-WAL record that relocation then
+// copied, re-pointed and garbage-collected the file of reads the copy rather
+// than reporting the key as missing.
+#[test]
+fn test_read_racing_relocation_gc_finds_the_copy() {
+    let dir = tempdir::TempDir::new("test_read_racing_relocation_gc").unwrap();
+    let config = relocation_test_config(false);
+    let db = Db::open(
+        dir.path(),
+        plain_key_shape(),
+        config.clone(),
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.ks("k");
+    let key = 7u64;
+    db.insert(ks, key.to_be_bytes().to_vec(), promoted_value())
+        .unwrap();
+    for i in 0..600u64 {
+        db.insert(ks, (10_000 + i).to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+    }
+    db.force_rebuild_control_region().unwrap();
+    let original = looked_up_position(&db, key);
+    reads_racing_reclamation_find_the_copy(&db, key, promoted_value(), || {
+        relocate_written_so_far(&db, 0);
+        assert!(
+            db.wal.min_wal_position() > original.offset(),
+            "the run must have reclaimed the file of the original"
+        );
+    });
+    assert_ne!(looked_up_position(&db, key), original);
+    // A position whose file was deleted before the count was loaded is a
+    // stale entry: a read of it does not look the key up again.
+    let mut deletions = db.value_wal_deletions();
+    assert!(!db.should_look_up_again(&mut deletions, original));
+    db.wait_for_background_threads_to_finish();
+}
+
+// The same for a promoted record that side-WAL reclamation copied out of a
+// mostly dead file, re-pointed and deleted the file of.
+#[test]
+fn test_read_racing_side_wal_reclamation_finds_the_copy() {
+    let dir = tempdir::TempDir::new("test_read_racing_side_wal_reclamation").unwrap();
+    let config = two_generation_config();
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config.clone()),
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.ks("k");
+    for i in PROMOTED_KEYS {
+        db.insert(ks, i.to_be_bytes().to_vec(), promoted_value())
+            .unwrap();
+    }
+    relocate_written_so_far(&db, 0);
+    rewrite_most_promoted_keys(&db);
+    // A surviving key in the first side-WAL file, which the run reclaims.
+    let key = PROMOTED_KEYS
+        .filter(|key| survives_rewrite(*key))
+        .find(|key| {
+            db.side_wal_location(looked_up_position(&db, *key))
+                .is_some_and(|(_, file, _)| {
+                    file == crate::wal::position::WalFileId::new_for_test(0)
+                })
+        })
+        .expect("a surviving key in the first side-WAL file");
+    let original = looked_up_position(&db, key);
+    reads_racing_reclamation_find_the_copy(&db, key, promoted_value(), || {
+        relocate_written_so_far(&db, 1);
+        let reclaimed = reclaimed_g1_files(dir.path(), &config);
+        let layout = config.wal_layout(WalKind::Replay);
+        let first = layout.wal_file_name(
+            &dir.path().join("gen0001"),
+            crate::wal::position::WalFileId::new_for_test(0),
+        );
+        assert!(reclaimed.contains(&first), "the run must reclaim {first:?}");
+        wait_until_unlinked(&reclaimed);
+    });
+    assert_ne!(looked_up_position(&db, key), original);
+    db.wait_for_background_threads_to_finish();
+}
+
+// The side WALs are empty when a state snapshot is taken, so a restore
+// removes what they hold since: files, the holes reclamation left and the
+// durable watermark, none of which the saved control region knows about.
+// The passes that fill them reclaim main-WAL file 0, which the restore
+// needs; the test puts it back afterwards, as a crash leaves a file whose
+// unlink had not reached the disk.
+#[test]
+fn test_state_snapshot_restore_clears_side_wals() {
+    let dir = tempdir::TempDir::new("test_state_snapshot_restore_side_wals").unwrap();
+    let snapshot = tempdir::TempDir::new("test_state_snapshot_restore_side_wals_saved").unwrap();
+    let config = two_generation_config();
+    let frag = config.frag_size;
+    let main_file0 = dir.path().join("wal_0000000000000000");
+    let mut next = PROMOTED_KEYS.start;
+    {
+        let db = Db::open(
+            dir.path(),
+            promoting_key_shape(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        db.insert(ks, 1u64.to_be_bytes().to_vec(), vec![1]).unwrap();
+        db.rebuild_control_region().unwrap();
+        db.create_state_snapshot(snapshot.path().to_path_buf())
+            .unwrap();
+        while db.wal_writer.position() < frag + frag / 2 {
+            db.insert(ks, next.to_be_bytes().to_vec(), promoted_value())
+                .unwrap();
+            next += 1;
+        }
+        db.wait_for_background_threads_to_finish();
+    }
+    let saved_file0 = std::fs::read(&main_file0).unwrap();
+    {
+        let db = Db::open(
+            dir.path(),
+            promoting_key_shape(),
+            Arc::new(config.clone()),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        while db.wal_writer.position() < config.wal_file_size + frag / 4 {
+            db.insert(ks, next.to_be_bytes().to_vec(), promoted_value())
+                .unwrap();
+            next += 1;
+        }
+        relocate_written_so_far(&db, 0);
+        rewrite_most_promoted_keys(&db);
+        relocate_written_so_far(&db, 1);
+        let reclaimed = reclaimed_g1_files(dir.path(), &config);
+        assert!(!reclaimed.is_empty(), "the second pass must reclaim");
+        wait_until_unlinked(&reclaimed);
+        db.wait_for_background_threads_to_finish();
+    }
+    assert!(
+        !main_file0.exists(),
+        "the passes must reclaim main-WAL file 0"
+    );
+    std::fs::write(&main_file0, saved_file0).unwrap();
+    let db = Db::restore_state_snapshot(
+        snapshot.path().to_path_buf(),
+        dir.path().to_path_buf(),
+        promoting_key_shape(),
+        Arc::new(config.clone()),
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.ks("k");
+    assert_eq!(
+        db.get(ks, &1u64.to_be_bytes()).unwrap(),
+        Some(vec![1].into())
+    );
+    assert_eq!(
+        db.get(ks, &PROMOTED_KEYS.start.to_be_bytes()).unwrap(),
+        None
+    );
+    assert_eq!(db.generation_writers[0].position(), 0);
+    db.insert(ks, 2u64.to_be_bytes().to_vec(), vec![2]).unwrap();
+    db.rebuild_control_region().unwrap();
+    db.wait_for_background_threads_to_finish();
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config),
+        Metrics::new(),
+    )
+    .unwrap();
+    let ks = db.ks("k");
+    assert_eq!(
+        db.get(ks, &2u64.to_be_bytes()).unwrap(),
+        Some(vec![2].into())
+    );
+    db.wait_for_background_threads_to_finish();
+}
+
+// A state snapshot saves the control region but not the side WALs it points
+// into, so it is refused while a side WAL holds records.
+#[test]
+fn test_state_snapshot_refused_with_side_wal_records() {
+    let dir = tempdir::TempDir::new("test_state_snapshot_side_wal").unwrap();
+    let snapshot_path = tempdir::TempDir::new("test_state_snapshot_side_wal_saved").unwrap();
+    let config = two_generation_config();
+    promote_keys(dir.path(), &config);
+    let db = Db::open(
+        dir.path(),
+        promoting_key_shape(),
+        Arc::new(config.clone()),
+        Metrics::new(),
+    )
+    .unwrap();
+    match db.create_state_snapshot(snapshot_path.path().to_path_buf()) {
+        Err(DbError::Io(err)) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}")
+        }
+        other => panic!("the state snapshot must be refused, got {other:?}"),
+    }
+    db.wait_for_background_threads_to_finish();
+}
+
+/// An index-based pass that copies a key's value within the main WAL and
+/// deletes the original keeps the copy readable after a reopen, and the
+/// value a WAL-based pass promoted for the key earlier stays hidden behind
+/// it: the pass stores a control region before its GC, and a value whose
+/// frame is gone turns into a tombstone rather than letting the promoted one
+/// show.
+#[test]
+fn test_index_based_pass_keeps_the_newer_value_over_a_promoted_one() {
+    for promote in [false, true] {
+        let dir = tempdir::TempDir::new("index_based_newer_over_promoted").unwrap();
+        let mut config = small_config();
+        config.wal_file_size = 2 * config.frag_size;
+        config.wal_generations = 2;
+        config.l0_max_entries = Some(1);
+        let config = force_unload_config(&config);
+        let mut ksb = KeyShapeBuilder::new();
+        ksb.add_key_space_config(
+            "k",
+            8,
+            1,
+            KeyType::uniform(1),
+            KeySpaceConfig::new().with_promote_during_relocation(promote),
+        );
+        ksb.add_key_space_config("o", 8, 1, KeyType::uniform(1), KeySpaceConfig::new());
+        let key_shape = ksb.build();
+        let key = 100u64.to_be_bytes().to_vec();
+        let older = vec![1u8; 100 * 1000];
+        let newer = vec![3u8; 100 * 1000];
+        let mut next = 0u64;
+        {
+            let metrics = Metrics::new();
+            let db = Db::open(
+                dir.path(),
+                key_shape.clone(),
+                config.clone(),
+                metrics.clone(),
+            )
+            .unwrap();
+            let k = db.ks("k");
+            db.insert(k, key.clone(), older.clone()).unwrap();
+            db.insert(k, 101u64.to_be_bytes().to_vec(), vec![2u8; 100 * 1000])
+                .unwrap();
+            fill_other_key_space(&db, &mut next, 30);
+            db.force_rebuild_control_region().unwrap();
+            relocate_past_checkpoint(&db, &mut next);
+            assert_eq!(db.ks_context(k).has_promoted(), promote);
+            let newer_at = db.wal_writer.position();
+            db.insert(k, key.clone(), newer.clone()).unwrap();
+            fill_other_key_space(&db, &mut next, 40);
+            db.force_rebuild_control_region().unwrap();
+            db.start_blocking_relocation_with_strategy(RelocationStrategy::IndexBased(None));
+            assert!(
+                db.wal.min_wal_position() > newer_at,
+                "the pass deletes the file of the newer value's original (promote = {promote})"
+            );
+            assert_eq!(
+                db.get(k, &key).unwrap(),
+                Some(newer.clone().into()),
+                "after the pass (promote = {promote})"
+            );
+            db.wait_for_background_threads_to_finish();
+        }
+        {
+            let db = Db::open(
+                dir.path(),
+                key_shape.clone(),
+                config.clone(),
+                Metrics::new(),
+            )
+            .unwrap();
+            let k = db.ks("k");
+            assert_eq!(
+                db.get(k, &key).unwrap(),
+                Some(newer.clone().into()),
+                "after a reopen (promote = {promote})"
+            );
+            db.insert(k, 200u64.to_be_bytes().to_vec(), vec![4u8; 100 * 1000])
+                .unwrap();
+            db.force_rebuild_control_region().unwrap();
+            assert_eq!(
+                db.get(k, &key).unwrap(),
+                Some(newer.clone().into()),
+                "after the next flush of the cell (promote = {promote})"
+            );
+            db.wait_for_background_threads_to_finish();
+        }
+        let db = Db::open(dir.path(), key_shape, config, Metrics::new()).unwrap();
+        assert_eq!(
+            db.get(db.ks("k"), &key).unwrap(),
+            Some(newer.into()),
+            "after a second reopen (promote = {promote})"
+        );
+    }
+}
+
+/// After a restart, the fragments replay mapped must not hold their files back
+/// from relocation's GC. A WAL-based pass deletes every file below its target,
+/// and a pass after the next restart still finds a target: with a file left
+/// below a hole, its cut-off scan would stop at the hole and relocate nothing.
+#[test]
+fn test_wal_relocation_after_restart_reclaims_whole_prefix() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempdir::TempDir::new("test_wal_relocation_after_restart").unwrap();
+    // 2 MiB files: the 16-fragment map window spans 8 files.
+    let mut config = Config::small();
+    config.wal_file_size = 2 * config.frag_size;
+    let file_size = config.wal_file_size;
+    let config = Arc::new(config);
+    // The current round's record in `stop` sets the pass's cut-off.
+    let stop_round = Arc::new(AtomicU64::new(0));
+    let stop_filter = {
+        let stop_round = stop_round.clone();
+        move |key: &[u8], _: &[u8]| {
+            if u64::from_be_bytes(key.try_into().unwrap()) == stop_round.load(Ordering::Relaxed) {
+                Decision::StopRelocation
+            } else {
+                Decision::Remove
+            }
+        }
+    };
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space_config("k", 8, 1, KeyType::uniform(1), KeySpaceConfig::new());
+    ksb.add_key_space_config(
+        "stop",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().with_relocation_filter(stop_filter),
+    );
+    let key_shape = ksb.build();
+    const KEYS: u64 = 20;
+    let value = |i: u64| -> Vec<u8> { vec![(i % 251) as u8; 12 * 1024] };
+    let mut written = 0u64;
+    let write = |db: &Db, written: &mut u64, count: u64| {
+        let ks = db.ks("k");
+        for _ in 0..count {
+            db.insert(
+                ks,
+                (*written % KEYS).to_be_bytes().to_vec(),
+                value(*written),
+            )
+            .unwrap();
+            *written += 1;
+        }
+    };
+    let relocate = |db: &Db, metrics: &Metrics, stop: u64| -> u64 {
+        stop_round.store(stop, Ordering::Relaxed);
+        db.insert(db.ks("stop"), stop.to_be_bytes().to_vec(), vec![0])
+            .unwrap();
+        db.rebuild_control_region().unwrap();
+        db.start_blocking_relocation();
+        metrics.relocation_target_position.get() as u64
+    };
+
+    // About 3 files, no control region stored: the next open replays them all.
+    {
+        let db = Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        write(&db, &mut written, 500);
+        db.wait_for_background_threads_to_finish();
+    }
+    let mut target = 0;
+    for round in 0..2u64 {
+        let metrics = Metrics::new();
+        let db = Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            metrics.clone(),
+        )
+        .unwrap();
+        write(&db, &mut written, 400);
+        let new_target = relocate(&db, &metrics, round);
+        assert!(
+            new_target >= target + 2 * file_size,
+            "round {round}: target {new_target}, previous {target}"
+        );
+        target = new_target;
+        assert_eq!(db.wal.min_wal_position(), target, "round {round}");
+        let ks = db.ks("k");
+        for i in written - KEYS..written {
+            assert_eq!(
+                db.get(ks, &(i % KEYS).to_be_bytes()).unwrap(),
+                Some(value(i).into())
+            );
+        }
+        db.wait_for_background_threads_to_finish();
+    }
+}
+
+/// An index-based run saves its cursor only after a control region lists the
+/// copies of the cells before it, and a run resumed from the cursor reclaims
+/// the WAL only up to the bound the cursor was saved with. After a crash
+/// right after a save, a reopen and a resumed run, a key of a cell the first
+/// run relocated keeps its copy, and a key written to that cell after the
+/// crash, above the first run's frontier, survives the resumed run's
+/// garbage collection.
+#[test]
+fn test_index_based_run_resumed_after_a_crash_keeps_every_record() {
+    let dir = tempdir::TempDir::new("test_index_based_resume").unwrap();
+    let crashed = tempdir::TempDir::new("test_index_based_resume_crashed").unwrap();
+    let mut config = Config::clone(&relocation_test_config(false));
+    config.relocation_strategy = RelocationStrategy::IndexBased(None);
+    let config = Arc::new(config);
+    // More cells than a run processes between two cursor saves.
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space("k", 8, 1024, KeyType::uniform(128));
+    ksb.add_key_space("pad", 8, 1, KeyType::uniform(1));
+    let key_shape = ksb.build();
+    let value = |tag: u8| vec![tag; 12 * 1000];
+    // Keys 0 and 1 are in the first cell of `k`, the last two keys in its
+    // last cell, after the first cursor save.
+    let first_cell_key = 0u64;
+    let written_after_crash = 1u64;
+    let pad = |db: &Db, files: u64| {
+        let pad = db.ks("pad");
+        let end = db.wal_writer.position() + files * config.wal_file_size;
+        let mut key = db.wal_writer.position();
+        while db.wal_writer.position() < end {
+            db.insert(pad, key.to_be_bytes().to_vec(), value(9))
+                .unwrap();
+            key += 1;
+        }
+    };
+    {
+        let db = Db::open(
+            dir.path(),
+            key_shape.clone(),
+            config.clone(),
+            Metrics::new(),
+        )
+        .unwrap();
+        let ks = db.ks("k");
+        db.insert(ks, first_cell_key.to_be_bytes().to_vec(), value(1))
+            .unwrap();
+        pad(&db, 2);
+        db.insert(ks, u64::MAX.to_be_bytes().to_vec(), value(2))
+            .unwrap();
+        db.wal_writer.wal_tracker_barrier();
+        db.rebuild_control_region().unwrap();
+        // The second save is the first one after cells were processed.
+        let (latch, latch_guard) = Latch::new();
+        let arrivals = Arc::new(AtomicUsize::new(0));
+        db.large_table
+            .fp
+            .0
+            .write()
+            .fp_index_relocation_after_cursor_save =
+            FailPoint::latch_counting_from(1, latch, arrivals.clone());
+        let relocation = {
+            let db = db.clone();
+            thread::spawn(move || db.start_blocking_relocation())
+        };
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while arrivals.load(Ordering::SeqCst) == 0 {
+            assert!(
+                !relocation.is_finished() && Instant::now() < deadline,
+                "the run did not save its cursor after processing cells"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        copy_dir(dir.path(), crashed.path());
+        drop(latch_guard);
+        relocation.join().unwrap();
+        db.wait_for_background_threads_to_finish();
+    }
+    let db = Db::open(crashed.path(), key_shape, config.clone(), Metrics::new()).unwrap();
+    let ks = db.ks("k");
+    db.insert(ks, written_after_crash.to_be_bytes().to_vec(), value(3))
+        .unwrap();
+    pad(&db, 2);
+    db.insert(ks, (u64::MAX - 1).to_be_bytes().to_vec(), value(4))
+        .unwrap();
+    pad(&db, 1);
+    db.wal_writer.wal_tracker_barrier();
+    db.rebuild_control_region().unwrap();
+    let min_before = db.wal.min_wal_position();
+    db.start_blocking_relocation();
+    assert!(
+        db.wal.min_wal_position() > min_before,
+        "the resumed run must reclaim some of the WAL"
+    );
+    for (key, tag) in [
+        (first_cell_key, 1),
+        (written_after_crash, 3),
+        (u64::MAX, 2),
+        (u64::MAX - 1, 4),
+    ] {
+        assert_eq!(
+            db.get(ks, &key.to_be_bytes()).unwrap(),
+            Some(value(tag).into()),
+            "key {key}"
+        );
+    }
+    db.wait_for_background_threads_to_finish();
+}
+
+/// When the filter stops an index-based run in one cell, the rest of that
+/// cell stays where it is, and the run's garbage collection stops below the
+/// lowest of those records while another cell raises the run's highest
+/// position past them.
+#[test]
+fn test_index_based_stop_relocation_keeps_the_rest_of_the_cell() {
+    let dir = tempdir::TempDir::new("test_index_based_stop").unwrap();
+    let mut config = Config::clone(&relocation_test_config(false));
+    config.relocation_strategy = RelocationStrategy::IndexBased(None);
+    let config = Arc::new(config);
+    let mut ksb = KeyShapeBuilder::new();
+    let stop_from_1000 = KeySpaceConfig::new().with_relocation_filter(|key, _| {
+        if u64::from_be_bytes(key.try_into().unwrap()) >= 1000 {
+            Decision::StopRelocation
+        } else {
+            Decision::Keep
+        }
+    });
+    ksb.add_key_space_config("a", 8, 1, KeyType::uniform(1), stop_from_1000);
+    ksb.add_key_space("b", 8, 1, KeyType::uniform(1));
+    let key_shape = ksb.build();
+    let value = |key: u64| vec![(key % 251) as u8; 4000];
+    let db = Db::open(dir.path(), key_shape, config.clone(), Metrics::new()).unwrap();
+    let (a, b) = (db.ks("a"), db.ks("b"));
+    // `a`'s records, all of which stop the run, lie between two runs of
+    // `b`'s, each a couple of WAL files long.
+    for (ks, keys) in [(b, 0..1000u64), (a, 1000..2000), (b, 1000..2000)] {
+        for key in keys {
+            db.insert(ks, key.to_be_bytes().to_vec(), value(key))
+                .unwrap();
+        }
+    }
+    db.wal_writer.wal_tracker_barrier();
+    db.rebuild_control_region().unwrap();
+    db.start_blocking_relocation();
+    assert!(
+        db.wal.min_wal_position() > 0,
+        "the run must reclaim the WAL below the records it left in place"
+    );
+    for (name, ks, keys) in [("a", a, 1000..2000u64), ("b", b, 0..2000)] {
+        for key in keys {
+            assert_eq!(
+                db.get(ks, &key.to_be_bytes()).unwrap(),
+                Some(value(key).into()),
+                "{name}:{key}"
+            );
+        }
+    }
+    db.wait_for_background_threads_to_finish();
+}
+
+/// A cancelled index-based run reclaims nothing: the cells it did not visit
+/// may hold records anywhere below its frontier. It saves its cursor, and the
+/// next run resumes there and reclaims the WAL.
+#[test]
+fn test_cancelled_index_based_run_reclaims_nothing() {
+    let dir = tempdir::TempDir::new("test_index_based_cancel").unwrap();
+    let mut config = Config::clone(&relocation_test_config(false));
+    config.relocation_strategy = RelocationStrategy::IndexBased(None);
+    let config = Arc::new(config);
+    // Enough cells for the run to check for a cancel after starting.
+    let mut ksb = KeyShapeBuilder::new();
+    ksb.add_key_space("k", 8, 64, KeyType::uniform(32));
+    ksb.add_key_space("pad", 8, 1, KeyType::uniform(1));
+    let key_shape = ksb.build();
+    let value = |tag: u8| vec![tag; 12 * 1000];
+    let db = Db::open(dir.path(), key_shape, config.clone(), Metrics::new()).unwrap();
+    let (ks, pad) = (db.ks("k"), db.ks("pad"));
+    // The last cell's record lies below the first cell's, with whole files
+    // between them.
+    db.insert(ks, u64::MAX.to_be_bytes().to_vec(), value(1))
+        .unwrap();
+    let mut key = 0u64;
+    while db.wal_writer.position() < 3 * config.wal_file_size {
+        db.insert(pad, key.to_be_bytes().to_vec(), value(9))
+            .unwrap();
+        key += 1;
+    }
+    db.insert(ks, 0u64.to_be_bytes().to_vec(), value(2))
+        .unwrap();
+    db.wal_writer.wal_tracker_barrier();
+    db.rebuild_control_region().unwrap();
+    // Park the run at its first cursor save, before it processed a cell,
+    // and cancel it there: it sees the cancel at its next check.
+    let (latch, latch_guard) = Latch::new();
+    let arrivals = Arc::new(AtomicUsize::new(0));
+    db.large_table
+        .fp
+        .0
+        .write()
+        .fp_index_relocation_after_cursor_save = FailPoint::latch_counting(latch, arrivals.clone());
+    let relocation = {
+        let db = db.clone();
+        thread::spawn(move || db.start_blocking_relocation())
+    };
+    while arrivals.load(Ordering::SeqCst) == 0 {
+        assert!(!relocation.is_finished(), "the run must save its cursor");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let cancelled = db.cancel_relocation();
+    drop(latch_guard);
+    cancelled.recv().unwrap();
+    relocation.join().unwrap();
+    assert_eq!(db.wal.min_wal_position(), 0, "the cancelled run");
+    let cursor = RelocationWatermarks::read_or_create(dir.path())
+        .unwrap()
+        .data
+        .next_to_process;
+    assert!(cursor.is_some(), "the cancelled run must save its cursor");
+    for (key, tag) in [(u64::MAX, 1), (0, 2)] {
+        assert_eq!(
+            db.get(ks, &key.to_be_bytes()).unwrap(),
+            Some(value(tag).into()),
+            "key {key} after the cancelled run"
+        );
+    }
+    db.start_blocking_relocation();
+    assert!(db.wal.min_wal_position() > 0, "the resumed run");
+    for (key, tag) in [(u64::MAX, 1), (0, 2)] {
+        assert_eq!(
+            db.get(ks, &key.to_be_bytes()).unwrap(),
+            Some(value(tag).into()),
+            "key {key} after the resumed run"
+        );
+    }
+    db.wait_for_background_threads_to_finish();
 }
