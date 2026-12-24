@@ -8770,7 +8770,9 @@ class Controller:
                                 fatal = "the engine returned wrong data: " + failure
                             elif self.case_attempt == 2 and "storage provider" in failure:
                                 fatal = "an owner cannot start: " + failure
-                            retry = fatal is None and self.case_attempt == 1
+                            # A restore runs once: hours on six hosts, same outcome.
+                            retry = (fatal is None and self.case_attempt == 1
+                                     and job.get("case_kind") != "sui_restore")
                         # The report row is bound before the checkpoint so the
                         # archive carries it and no later report re-reads samples.
                         if not retry:
