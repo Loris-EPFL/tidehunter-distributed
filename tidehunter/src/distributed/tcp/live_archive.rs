@@ -163,7 +163,8 @@ const MIN_QUEUE_SIZE: u32 = 16;
 const DEPTH_STEP_QUEUE_SIZE: u32 = 32;
 
 /// Write and archive geometries to plan with, the configured ones first:
-/// archive queues of [`DEPTH_STEP_QUEUE_SIZE`], then fewer archive I/O queues,
+/// shallower archive queues down to [`DEPTH_STEP_QUEUE_SIZE`], then fewer
+/// archive I/O queues,
 /// then shallower archive queues, then fewer and shallower queues of the
 /// current controllers.
 fn geometry_candidates(
@@ -175,11 +176,9 @@ fn geometry_candidates(
         std::mem::replace(&mut geometry.queue_size, next) > next
     };
     let mut candidates = vec![(write, base)];
-    let mut archive = LiveQueueGeometry {
-        queue_size: base.queue_size.min(DEPTH_STEP_QUEUE_SIZE),
-        ..base
-    };
-    if archive != base {
+    let mut archive = base;
+    while archive.queue_size > DEPTH_STEP_QUEUE_SIZE {
+        archive.queue_size = (archive.queue_size / 2).max(DEPTH_STEP_QUEUE_SIZE);
         candidates.push((write, archive));
     }
     for io_queues in (1..base.io_queues).rev() {

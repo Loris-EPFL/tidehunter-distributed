@@ -320,8 +320,8 @@ configured_archive_read_io_cap)`. CPU queue count remains a soft preference.
 
 The RDMA budget gate reduces the geometry only when the base geometry does not
 fit the inequalities above with the extra-current and reconnect reserves. It
-selects the first geometry that fits of: the base; the base count at queue size
-32; `io_a - 1, ..., 1` at queue size 32; one queue of 16; then fewer and
+selects the first geometry that fits of: the base; the base count at halved
+queue sizes down to 32; `io_a - 1, ..., 1` at queue size 32; one queue of 16; then fewer and
 shallower queues of the current controllers. A step is left out when the base
 queue size is already as low. If the last one does not fit, the open fails fast
 with typed `ControllerBudgetExhausted` before archive configfs creation. The chosen

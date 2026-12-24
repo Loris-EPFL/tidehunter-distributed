@@ -403,6 +403,17 @@ fn geometry_candidates_order_depth_then_queues_then_the_write_side() {
             at(1, 16, 1, 16),
         ]
     );
+    // A deeper base halves down to 32 before it gives up a queue.
+    assert_eq!(
+        geometry_candidates(geometry(1, 16), geometry(2, 128)),
+        [
+            at(1, 16, 2, 128),
+            at(1, 16, 2, 64),
+            at(1, 16, 2, 32),
+            at(1, 16, 1, 32),
+            at(1, 16, 1, 16),
+        ]
+    );
     // A base at or below 32 has no depth step, so no candidate twice.
     assert_eq!(
         geometry_candidates(geometry(1, 16), geometry(2, 32)),
