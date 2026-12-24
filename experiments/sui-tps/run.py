@@ -57,7 +57,46 @@ import proc_sampler                    # noqa: E402
 import report                          # noqa: E402
 
 REHEARSAL_LOCK = '/var/lib/th-reh/.kv-rehearsal.lock'
-REHEARSAL_ROOT = '/var/lib/th-reh'
+# Owner state on the lab ext4 image, like the coordinator data.
+REHEARSAL_ROOT = '/var/lib/th-reh/ext4/sui-validator'
+# nvmet port IDs and service ports are global to the host, and other harnesses
+# use it at the same time. This one keeps to port IDs 9000-12999 (services
+# 12420-16419) and only ever removes objects reached from those ports.
+NVMET_PORT_SHIFT = 8000
+NVMET_PORTS = (9000, 13000)
+SCOPED_CLEANUP = r'''
+cd /sys/kernel/config/nvmet || exit 1
+nqns=
+for port in ports/*; do
+  id=${port#ports/}
+  [ "$id" -ge @LOW@ ] && [ "$id" -lt @HIGH@ ] || continue
+  for link in "$port"/subsystems/*; do
+    [ -L "$link" ] || continue
+    nqns="$nqns ${link##*/}"
+    rm "$link" && echo "REMOVED link $link"
+  done
+  rmdir "$port" && echo "REMOVED port $port" || echo "FAILED port $port"
+done
+for nqn in $nqns; do
+  for c in /sys/class/nvme/nvme*; do
+    [ -e "$c/subsysnqn" ] && [ "$(cat "$c/subsysnqn" 2>/dev/null)" = "$nqn" ] && echo 1 > "$c/delete_controller"
+  done
+  sub=subsystems/$nqn
+  [ -d "$sub" ] || continue
+  for ns in "$sub"/namespaces/*; do
+    [ -d "$ns" ] || continue
+    echo 0 > "$ns/enable"; rmdir "$ns" || echo "FAILED namespace $ns"
+  done
+  for host in "$sub"/allowed_hosts/*; do [ -L "$host" ] && rm "$host"; done
+  rmdir "$sub" && echo "REMOVED subsystem $sub" || echo "FAILED subsystem $sub"
+done
+echo COMPLETE
+'''
+
+
+def scoped_cleanup_script():
+    return (SCOPED_CLEANUP.replace('@LOW@', str(NVMET_PORTS[0]))
+            .replace('@HIGH@', str(NVMET_PORTS[1])))
 ROOT_IMAGE = 'tidehunter-rehearsal:latest'
 ROOT_PREFIX = ('docker', 'run', '--rm', '--privileged', '--network=host',
                '--pid=host', '--cgroupns=host',
@@ -890,20 +929,8 @@ class Run:
         objects, and proves the owner control ports are free.
         """
         script = (
-            'set -e; test -d /sys/kernel/config/nvmet; '
-            'test -d /sys/kernel/config/nvmet/subsystems; '
-            'command -v nvme >/dev/null; '
-            'stale=0; '
-            'for c in /sys/class/nvme/nvme*; do '
-            '  [ -e "$c/subsysnqn" ] || continue; '
-            '  nqn=$(cat "$c/subsysnqn" 2>/dev/null || true); '
-            f'  case "$nqn" in {owner_lifecycle.NQN_PREFIX}*) '
-            '    echo "STALE $c $nqn"; '
-            '    echo 1 > "$c/delete_controller" 2>/dev/null || stale=1; '
-            '  esac; '
-            'done; '
-            '[ "$stale" -eq 0 ] || { echo STALE-CONTROLLERS; exit 3; }; '
-            'echo PREFLIGHT-OK')
+            'set -e; test -d /sys/kernel/config/nvmet/subsystems; '
+            'test -c /dev/nvme-fabrics; echo PREFLIGHT-OK')
         result = subprocess.run(self._root_shell_argv(script), capture_output=True,
                                 text=True, timeout=180)
         (self.run_dir / 'logs/preflight.log').write_text(
@@ -911,13 +938,12 @@ class Run:
         if result.returncode != 0 or 'PREFLIGHT-OK' not in result.stdout:
             raise RuntimeError('the root wrapper cannot see nvmet/configfs/nvme')
         cleanup = subprocess.run(
-            self._root_shell_argv(owner_lifecycle.cleanup_script()),
+            self._root_shell_argv(scoped_cleanup_script()),
             capture_output=True, text=True, timeout=180)
         (self.run_dir / 'logs/preflight-cleanup.log').write_text(
             f'exit {cleanup.returncode}\n{cleanup.stdout}\n{cleanup.stderr}\n')
-        if ('COMPLETE' not in cleanup.stdout
-                or 'REMAINS' in cleanup.stdout or 'FAILED' in cleanup.stdout):
-            raise RuntimeError('tidehunter configfs objects remain before the run')
+        if 'COMPLETE' not in cleanup.stdout or 'FAILED' in cleanup.stdout:
+            raise RuntimeError('this harness\'s nvmet port range is not clean')
         for row in self.plan['validators']:
             for slot in row['owners']:
                 for process in slot['owner_processes']:
@@ -1010,138 +1036,116 @@ class Run:
         log(f'fullnode config {path}: databases={{}}')
 
     def provision(self):
-        schema_rows = deployment.schemas(self.run_dir / 'schema', 'native')
-        missing = [name for name in planning.REMOTE_NAMESPACES if name not in schema_rows]
-        if missing:
-            raise ValueError(f'native export lacks {missing}')
-        shape_yamls = {}
-        for namespace in planning.REMOTE_NAMESPACES:
-            shape = self.run_dir / 'schema' / namespace / 'shape.yaml'
-            shape_yamls[namespace] = shape.read_text()
-        selected = {name: schema_rows[name] for name in planning.REMOTE_NAMESPACES}
         for index, row in enumerate(self.plan['validators']):
-            directory = Path(row['deployment_dir'])
-            if directory.exists():
-                # Fail closed: an existing deployment tree is evidence
-                # (config.json, nodes.json) that must not be overwritten.
-                # Relaunch into a fresh workdir instead.
-                raise ValueError(f'{directory}: deployment directory already exists; '
-                                 'choose a fresh --workdir')
-            # The engine refuses a target path whose ancestors are not root
-            # owned and non-writable by group/other. The coordinator tree is
-            # user owned, so owner state and WALs live under the root-owned
-            # rehearsal root instead.
-            guest_root = (Path(REHEARSAL_ROOT) / 'sui-tps' / self.run_id
-                          / f'validator-{index}')
-            self.root_mkdir(guest_root)
-            hosts = [slot['address'] for slot in row['owners']]
-            config, nodes = deployment.prepare(
-                directory, selected, row['live'], shape_yamls=shape_yamls,
-                hosts=hosts, port=planning.CONTROL_PORT_BASE
-                + planning.CONTROL_PORT_STRIDE * index,
-                transport='tcp', coordinator_cache=self.args.coordinator_cache_mib
-                * deployment.MIB, shard_cache=0,
-                owners=planning.DEFAULT_OWNERS,
-                live_transport='tcp', guest_root=guest_root)
-            # prepare() writes TLS under the deployment directory but the
-            # launch/config name the runtime root; with a separate guest root
-            # the material must be copied there as root.
-            if guest_root != directory:
-                script = (f'mkdir -p {guest_root}/tls && '
-                          f'cp -a {directory}/tls/. {guest_root}/tls/ && '
-                          f'chmod -R a+rX {guest_root}/tls')
-                result = subprocess.run(self._root_shell_argv(script),
-                                        capture_output=True, text=True, timeout=120)
-                if result.returncode != 0:
-                    raise RuntimeError(f'cannot stage owner TLS: {result.stderr[-300:]}')
-            namespaces = set(config['databases'])
-            if namespaces != set(planning.REMOTE_NAMESPACES):
-                raise ValueError(f'validator {index} provisioned {sorted(namespaces)}')
-            # Production geometry: 1 GiB fragments everywhere. The native arm
-            # keeps TH_FRAG_SIZE unset (prod default 1 GiB); a remote store is
-            # refused at >= 1 GiB, so it uses the largest 4 KiB-aligned value
-            # below it.
-            config_path = directory / 'config.json'
-            document = json.loads(config_path.read_text())
-            for database in document['databases'].values():
-                database['storage']['fragment_bytes'] = planning.REMOTE_FRAGMENT_BYTES
-                database['storage']['wal_file_bytes'] = planning.OWNER_WAL_FILE_BYTES
-                # A 1 GiB WAL prewrite per owner is slow on one disk; the
-                # coordinator's remote-operation deadline must admit it.
-                database['timeout'] = {'secs': 120, 'nanos': 0}
-                database['live_nvme']['connect_timeout_ms'] = 120000
-                database['live_nvme']['io_timeout_ms'] = 120000
-            config_path.write_text(json.dumps(document, indent=2) + '\n')
-            self.plan['placement']['geometry'] = dict(
-                native_fragment_bytes=planning.PRODUCTION_FRAGMENT_BYTES,
-                native_source='TH_FRAG_SIZE unset; typed-store prod default',
-                remote_fragment_bytes=planning.REMOTE_FRAGMENT_BYTES,
-                remote_fragment_reason='engine rejects fragment_bytes >= 1 GiB',
-                wal_file_bytes=planning.OWNER_WAL_FILE_BYTES,
-                owners=planning.DEFAULT_OWNERS,
-                provision_timeout_seconds=120)
-            # The owner state lives under a root-owned tree, where this process
-            # cannot create the stop marker. The marker stays in the
-            # user-owned deployment directory; the owner reads it as root.
-            import yaml
-            for node in nodes:
-                launch_path = Path(node['launch'])
-                launch = yaml.safe_load(launch_path.read_text())
-                stop = str(launch_path.parent / 'stop')
-                launch['stop_file'] = stop
-                launch_path.write_text(yaml.safe_dump(launch, sort_keys=False))
-                node['stop'] = stop
-            (directory / 'nodes.json').write_text(
-                json.dumps(nodes, indent=2) + '\n')
-            for node in nodes:
-                # The owner publishes its ready file under the runtime root;
-                # with a separate guest root that tree is ours to create.
-                self.root_mkdir(Path(node['ready']).parent)
-            # `prepare` sizes each validator's live-target window as if it were
-            # alone on the host, but configfs port IDs are global. Shift each
-            # validator's window by two partitions' worth of IDs so four
-            # coordinators on one machine never share a port object.
-            import yaml
-            for node in nodes:
-                launch_path = Path(node['launch'])
-                launch = yaml.safe_load(launch_path.read_text())
-                pool = launch['host']['live_target_pool']
-                shift = 128 * index
-                # 1 GiB prewrite per owner exceeds prepare()'s 60 s default.
-                launch['limits']['io_timeout'] = {'secs': 300, 'nanos': 0}
-                # The shakedown does not need prewritten WAL files, and the
-                # owner's provisioning must finish inside the coordinator's
-                # 120 s static limit.
-                launch['host']['wal_prewrite'] = False
-                for field in ('public_port_base', 'public_service_base',
-                              'commissioning_port_base',
-                              'commissioning_service_base'):
-                    pool[field] += shift
-                launch_path.write_text(yaml.safe_dump(launch, sort_keys=False))
-                node['live_target_pool'] = pool
-            for node in nodes:
-                namespace_index = planning.REMOTE_NAMESPACES.index(node['namespace'])
-                role = f'owner-{index}-ns{namespace_index}-p{node["partition"]}'
-                service = Service(
-                    role, [self.storage_node, '--experimental-storage-node', node['launch']],
-                    run=self, role=role,
-                    root=self.args.root, env={'RUST_LOG': 'warn'},
-                    log_path=self.run_dir / 'logs' / f'{role}.log')
-                service.stop_file = node['stop']
-                service.start()
-                self.owner_services.append(service)
-                self.services.append(service)
-                wait_for(lambda path=node['ready']: Path(path).is_file(),
-                         READY_SECONDS, what=f'owner {index}/{node["partition"]} ready',
-                         interval=0.1)
-            log(f'validator {index}: {len(nodes)} owners ready, '
-                f'namespaces {sorted(namespaces)}')
+            config, _ = self.provision_node(
+                f'validator-{index}', index, Path(row['deployment_dir']),
+                row['live'], [slot['address'] for slot in row['owners']])
             row['distributed_config'] = dict(
                 root=config['root'], databases=list(config['databases']),
                 endpoints={name: [endpoint['address']
                                   for endpoint in database['endpoints']]
                            for name, database in config['databases'].items()})
         (self.run_dir / 'plan.json').write_text(planning.plan_json(self.plan))
+
+    def provision_node(self, name, index, directory, live, hosts):
+        """Start the owners of one node's two remote stores and write its config.
+
+        `index` selects the control ports, live-target ports and loopback
+        aliases, so two provisioned nodes need different indexes. Returns the
+        configuration document and the owner services.
+        """
+        schema_rows = deployment.schemas(self.run_dir / 'schema', 'native')
+        missing = [ns for ns in planning.REMOTE_NAMESPACES if ns not in schema_rows]
+        if missing:
+            raise ValueError(f'native export lacks {missing}')
+        shape_yamls = {ns: (self.run_dir / 'schema' / ns / 'shape.yaml').read_text()
+                       for ns in planning.REMOTE_NAMESPACES}
+        selected = {ns: schema_rows[ns] for ns in planning.REMOTE_NAMESPACES}
+        if directory.exists():
+            # Fail closed: an existing deployment tree is evidence
+            # (config.json, nodes.json) that must not be overwritten.
+            raise ValueError(f'{directory}: deployment directory already exists; '
+                             'choose a fresh --workdir')
+        # The engine refuses a target path whose ancestors are not root
+        # owned and non-writable by group/other. The coordinator tree is
+        # user owned, so owner state and WALs live under the root-owned
+        # rehearsal root instead.
+        guest_root = Path(REHEARSAL_ROOT) / 'sui-tps' / self.run_id / name
+        self.root_mkdir(guest_root)
+        config, nodes = deployment.prepare(
+            directory, selected, live, shape_yamls=shape_yamls,
+            hosts=hosts, port=planning.CONTROL_PORT_BASE
+            + planning.CONTROL_PORT_STRIDE * index,
+            transport='tcp', coordinator_cache=self.args.coordinator_cache_mib
+            * deployment.MIB, shard_cache=0,
+            owners=planning.DEFAULT_OWNERS, owner_wal='engine_default',
+            live_transport='tcp', guest_root=guest_root)
+        # prepare() writes TLS under the deployment directory but the
+        # launch/config name the runtime root; with a separate guest root
+        # the material must be copied there as root.
+        script = (f'mkdir -p {guest_root}/tls && '
+                  f'cp -a {directory}/tls/. {guest_root}/tls/ && '
+                  f'chmod -R a+rX {guest_root}/tls')
+        result = subprocess.run(self._root_shell_argv(script),
+                                capture_output=True, text=True, timeout=120)
+        if result.returncode != 0:
+            raise RuntimeError(f'cannot stage owner TLS: {result.stderr[-300:]}')
+        namespaces = set(config['databases'])
+        if namespaces != set(planning.REMOTE_NAMESPACES):
+            raise ValueError(f'{name} provisioned {sorted(namespaces)}')
+        config_path = directory / 'config.json'
+        document = json.loads(config_path.read_text())
+        for database in document['databases'].values():
+            # A 10 GiB WAL file per owner is slow to create on one disk; the
+            # coordinator's remote-operation deadline must admit it.
+            database['timeout'] = {'secs': 120, 'nanos': 0}
+            database['live_nvme']['connect_timeout_ms'] = 120000
+            database['live_nvme']['io_timeout_ms'] = 120000
+        config_path.write_text(json.dumps(document, indent=2) + '\n')
+        self.plan['placement']['geometry'] = dict(
+            native_fragment_bytes=planning.PRODUCTION_FRAGMENT_BYTES,
+            native_source='TH_FRAG_SIZE unset; typed-store prod default',
+            owner_wal='engine_default: 160 MiB fragments, 10 GiB files, prewrite on',
+            owners=planning.DEFAULT_OWNERS,
+            coordinator_cache_mib=self.args.coordinator_cache_mib,
+            provision_timeout_seconds=120)
+        # The owner state lives under a root-owned tree, where this process
+        # cannot create the stop marker. The marker stays in the user-owned
+        # deployment directory; the owner reads it as root. `prepare` sizes the
+        # live-target window as if the node were alone on the host, but
+        # configfs port IDs are global, so shift each node's window.
+        import yaml
+        for node in nodes:
+            launch_path = Path(node['launch'])
+            launch = yaml.safe_load(launch_path.read_text())
+            node['stop'] = launch['stop_file'] = str(launch_path.parent / 'stop')
+            launch['limits']['io_timeout'] = {'secs': 300, 'nanos': 0}
+            pool = launch['host']['live_target_pool']
+            for field in ('public_port_base', 'public_service_base',
+                          'commissioning_port_base', 'commissioning_service_base'):
+                pool[field] += NVMET_PORT_SHIFT + 128 * index
+            launch_path.write_text(yaml.safe_dump(launch, sort_keys=False))
+            node['live_target_pool'] = pool
+        (directory / 'nodes.json').write_text(json.dumps(nodes, indent=2) + '\n')
+        owners = []
+        for node in nodes:
+            # The owner publishes its ready file under the runtime root.
+            self.root_mkdir(Path(node['ready']).parent)
+            namespace_index = planning.REMOTE_NAMESPACES.index(node['namespace'])
+            role = f'owner-{name}-ns{namespace_index}-p{node["partition"]}'
+            service = Service(
+                role, [self.storage_node, '--experimental-storage-node', node['launch']],
+                run=self, role=role, root=self.args.root, env={'RUST_LOG': 'warn'},
+                log_path=self.run_dir / 'logs' / f'{role}.log')
+            service.stop_file = node['stop']
+            service.start()
+            self.owner_services.append(service)
+            self.services.append(service)
+            owners.append(service)
+            wait_for(lambda path=node['ready']: Path(path).is_file(),
+                     READY_SECONDS, what=f'{role} ready', interval=0.1)
+        log(f'{name}: {len(nodes)} owners ready, namespaces {sorted(namespaces)}')
+        return config, owners
 
     def start_nodes(self):
         """Start the committee; mixed mode opens one validator's remote stores at a time.
@@ -1220,6 +1224,12 @@ class Run:
         if not ({'uptime', 'checkpoint_exec_epoch'} <= families
                 or {'uptime', 'last_executed_checkpoint'} <= families):
             return None
+        uptime = metrics.optional_scalar(samples, 'uptime')
+        started = self.service_for(f'validator-{row["index"]}').started_unix_ns
+        if uptime is not None and uptime > (now_ns() - started) / 1e9 + 5:
+            raise RuntimeError(
+                f'validator-{row["index"]}: the metrics port answers with uptime '
+                f'{uptime}s, older than the process started here; a stray node is running')
         return dict(
             last_executed_checkpoint=int(
                 metrics.optional_scalar(samples, 'last_executed_checkpoint') or 0),
@@ -1360,12 +1370,16 @@ class Run:
         wait_for(started, 300, what=f'{phase["id"]} first submission', interval=0.5)
         start_ns = now_ns()
         start = self.sampler.await_snapshot(start_ns, 'stress')
+        if not warmup:
+            self.scrape_full(f'{phase["id"]}-start')
         end_wall = time.monotonic() + phase['seconds'] + 600
         while service.process.poll() is None:
             if time.monotonic() > end_wall:
                 raise TimeoutError(f'{phase["id"]}: stress did not exit')
             time.sleep(0.5)
         end_ns = now_ns()
+        if not warmup:
+            self.scrape_full(f'{phase["id"]}-end')
         time.sleep(SAMPLE_SECONDS)
         end = self.sampler.snapshot_with('stress', end_ns)
         window = (end['unix_ns'] - start['unix_ns']) / 1e9
@@ -1386,6 +1400,21 @@ class Run:
         service.stop()
         return dict(phase=phase, start=start, end=end, window=window,
                     report=report_row, stats=stats, service=service)
+
+    def scrape_full(self, label):
+        """Keep the whole metrics text of every node: the sampler keeps only
+        selected families, and the store latency histograms are not among them."""
+        nodes = [f'validator-{row["index"]}' for row in self.plan['validators']]
+        nodes.append('fullnode')
+        ports = [row['ports']['metrics'] for row in self.plan['validators']]
+        ports.append(self.plan['fullnode']['ports']['metrics'])
+        for node, port in zip(nodes, ports):
+            try:
+                text = http_get(f'http://127.0.0.1:{port}/metrics', timeout=10)
+            except (urllib.error.URLError, TimeoutError, OSError) as error:
+                self.errors.append(dict(scrape=f'{label}-{node}', error=str(error)))
+                continue
+            (self.run_dir / 'logs' / f'{label}-{node}.prom').write_text(text)
 
     def measured_phase(self, phase, owner):
         record = self.stress_phase(phase, owner)
@@ -1484,9 +1513,9 @@ class Run:
             self.reclaim()
 
     def cleanup_targets(self):
-        """Remove only tidehunter-prefixed configfs objects after the owners."""
+        """Remove this harness's nvmet objects (its port range) after the owners."""
         try:
-            script = owner_lifecycle.cleanup_script()
+            script = scoped_cleanup_script()
             for name in ('configfs-cleanup-before', 'configfs-cleanup-after'):
                 result = subprocess.run(self._root_shell_argv(script),
                                         capture_output=True, text=True, timeout=180)
@@ -1669,7 +1698,7 @@ def parse_args(argv=None):
     parser.add_argument('--server-threads', type=int, default=planning.SERVER_THREADS)
     parser.add_argument('--transfer-accounts', type=int,
                         default=planning.TRANSFER_ACCOUNTS)
-    parser.add_argument('--coordinator-cache-mib', type=int, default=8)
+    parser.add_argument('--coordinator-cache-mib', type=int, default=0)
     parser.add_argument('--use-fullnode', action='store_true',
                         help='submit through the fullnode instead of the validators')
     parser.add_argument('--root', action='store_true',

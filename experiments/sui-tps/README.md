@@ -35,6 +35,9 @@ written into `config.json`.
 | `report.py` | `results.json` and `report.md` assembly, host gate, per-store tables |
 | `compare.py` | one native-vs-mixed comparison from two `results.json` documents |
 | `run.py` | orchestrator: genesis, optional schema export and owner provisioning, node startup, load phases, teardown, artifacts |
+| `chain.py` | one validator chain with a restart, then full nodes replaying it from empty; `--audit` compares both stores table by table |
+| `restart.py` | restart time of a validator after load (SIGTERM, SIGKILL); `--remove-port` breaks one owner port on purpose |
+| `analyze.py` | store commit and read latencies from the full metric scrapes |
 | `test_*.py` | unit tests over the pure half, the local process lifecycle, the dry run and the arm comparison |
 | `fixtures/` | saved Sui Prometheus text, `stress` report and stats documents |
 
@@ -147,8 +150,12 @@ cost without the shared-disk artifact. Native startup is not staggered.
 local KV rehearsal uses (`docker run --privileged --network=host --pid=host
 --cgroupns=host ... nsenter --target 1 --mount --root --wd --`). Native mode
 needs neither root nor Docker. Mixed mode takes a blocking `flock` on
-`/var/lib/th-reh/.kv-rehearsal.lock` for the whole run, and removes only
-`nqn.2026-01.local.tidehunter:` configfs objects at teardown.
+`/var/lib/th-reh/.kv-rehearsal.lock` for the whole run. nvmet port IDs are
+global to the host and other harnesses use them: this one keeps to port IDs
+9000-12999 (services 12420-16419) and removes only objects reached from those
+ports. Owner state lives below `/var/lib/th-reh/ext4/sui-validator`; put
+`--workdir` on the same filesystem. Owners use the engine defaults (10 GiB WAL
+files) and the coordinator read cache is off by default.
 
 ## What is measured
 

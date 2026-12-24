@@ -9,7 +9,16 @@ use tidehunter::{
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--rows=DIR` also writes each table's sorted row hashes, so that two
+    // arms that synced different amounts can be compared as sets.
+    let rows_dir = args
+        .last()
+        .and_then(|last| last.strip_prefix("--rows="))
+        .map(std::path::PathBuf::from);
+    if rows_dir.is_some() {
+        args.pop();
+    }
     if !(args.len() == 3 && args[0] == "native" || args.len() == 5 && args[0] == "remote") {
         return Err(
             "usage: sui-sharded-state-audit native DB SHAPE | remote DB SHAPE CONFIG NAMESPACE"
@@ -45,6 +54,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Native/remote iteration order may differ for reduced/hash indexes.
         // Fixed 32-byte row hashes are sorted, never full values; duplicates retained.
         let mut hashes = Vec::new();
+        // `objects` keys are (ObjectID, version): the object compactor may drop
+        // older versions at different times in two arms, so the newest row of
+        // each object is compared on its own as well.
+        let mut latest = BTreeMap::<Vec<u8>, (Vec<u8>, [u8; 32])>::new();
         for row in db.iterator(ks.id()) {
             let (key, value) = row.map_err(|error| format!("{error:?}"))?;
             records += 1;
@@ -62,9 +75,33 @@ fn main() -> Result<(), Box<dyn Error>> {
             hash.update(&key);
             hash.update((value.len() as u64).to_be_bytes());
             hash.update(&value);
-            hashes.push(<[u8; 32]>::from(hash.finalize()));
+            let row_hash = <[u8; 32]>::from(hash.finalize());
+            hashes.push(row_hash);
+            if ks.name() == "objects" {
+                let (id, version) = key.split_at(32);
+                let newest = latest
+                    .entry(id.to_vec())
+                    .or_insert_with(|| (version.to_vec(), row_hash));
+                if version > newest.0.as_slice() {
+                    *newest = (version.to_vec(), row_hash);
+                }
+            }
         }
         hashes.sort_unstable();
+        if let (Some(directory), false) = (&rows_dir, latest.is_empty()) {
+            let mut newest: Vec<[u8; 32]> = latest.into_values().map(|(_, hash)| hash).collect();
+            newest.sort_unstable();
+            fs::write(
+                directory.join(format!("{}.latest.rows", ks.name())),
+                newest.as_flattened(),
+            )?;
+        }
+        if let Some(directory) = &rows_dir {
+            fs::write(
+                directory.join(format!("{}.rows", ks.name())),
+                hashes.as_flattened(),
+            )?;
+        }
         let mut hash = Sha256::new();
         for row in hashes {
             hash.update(row);
