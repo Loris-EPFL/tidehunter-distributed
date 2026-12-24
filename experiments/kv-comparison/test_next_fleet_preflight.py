@@ -20,6 +20,20 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+class LeftPortsTest(unittest.TestCase):
+    def test_only_new_unlinked_ports_of_this_run_are_left_behind(self):
+        import desktop_next_fleet_rehearsal as rehearsal
+
+        with tempfile.TemporaryDirectory() as temp:
+            for port, linked in (("999", False), ("1000", False), ("1002", False),
+                                 ("1003", True), ("1320", False)):
+                (Path(temp) / port / "subsystems").mkdir(parents=True)
+                if linked:
+                    (Path(temp) / port / "subsystems/nqn").mkdir()
+            left = rehearsal.left_ports({"1000"}, 5, temp)
+            self.assertEqual([port.name for port in left], ["1002"])
+
+
 class PreflightTest(unittest.TestCase):
     def build(self, root):
         """One sealed package, two GOs, four tools, a clean rehearsal and gcloud."""
