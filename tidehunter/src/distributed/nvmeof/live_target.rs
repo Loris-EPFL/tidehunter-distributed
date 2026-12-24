@@ -44,7 +44,9 @@ const CONFIGFS: &str = "/sys/kernel/config/nvmet";
 /// In-capsule limit of the RDMA port, the kernel's maximum. A write up to this
 /// size travels with its command, so the target needs no RDMA READ. It costs
 /// three more receive pages per I/O queue slot than the default of one page.
-/// TCP ports keep the kernel default, which is 16 KiB already.
+/// TCP ports keep the kernel default, which is 16 KiB already. The kernel
+/// shares one size per card between all ports, so the writer proves what its
+/// controller takes before its first write (`live_connect/inline.rs`).
 const RDMA_INLINE_DATA_SIZE: &str = "16384";
 /// Threads that wait side by side in `in_parallel`.
 const TARGET_WORKERS: usize = 8;
@@ -738,11 +740,6 @@ impl LiveTargetManager {
             NvmeofTransport::Tcp => "tcp",
             NvmeofTransport::Rdma => "rdma",
         };
-        // Before `addr_trtype`: the scan of another owner must never see an
-        // RDMA port that does not have its final size yet.
-        if matches!(self.config.transport, NvmeofTransport::Rdma) {
-            self.raise_inline_data_size(&public_port)?;
-        }
         for (p, tr, family, address, service) in [
             (
                 &public_port,
@@ -769,50 +766,24 @@ impl LiveTargetManager {
                 self.put(&p.join(key), value)?;
             }
         }
+        if matches!(self.config.transport, NvmeofTransport::Rdma) {
+            self.raise_inline_data_size(&public_port)?;
+        }
         Ok(())
     }
 
     /// The port must not be enabled yet. A kernel that refuses the value keeps
-    /// its default and the port still comes up. At the first connect the kernel
-    /// lowers a value that the device cannot receive, and warns itself.
+    /// its default and the port still comes up.
     fn raise_inline_data_size(&self, port: &Path) -> io::Result<()> {
         let path = self.full(&port.join("param_inline_data_size"))?;
-        let reason = match self.smaller_rdma_port(port)? {
-            Some(other) => format!(": {} has another size", other.display()),
-            None => {
-                self.configfs_step()?;
-                write_attribute(&path, RDMA_INLINE_DATA_SIZE)
-                    .err()
-                    .map_or_else(String::new, |error| format!(": {error}"))
-            }
-        };
-        let effective = attribute(&path).unwrap_or_else(|_| "unknown".to_owned());
-        eprintln!(
-            "nvmet rdma port {}: param_inline_data_size is {effective} \
-             (asked {RDMA_INLINE_DATA_SIZE}, -1 is the kernel default){reason}",
-            self.config.port_id
-        );
-        Ok(())
-    }
-
-    /// Another RDMA port with a smaller in-capsule size. The kernel sizes the
-    /// receive buffers of one device after the port that connects there first:
-    /// next to such a port a larger write of ours would fail its controller.
-    fn smaller_rdma_port(&self, own: &Path) -> io::Result<Option<PathBuf>> {
-        let own = self.full(own)?;
-        for entry in configfs_entries(&self.configfs.join("ports"))? {
-            let port = entry.path();
-            if port == own
-                || optional_attribute(&port.join("addr_trtype"))?.as_deref() != Some("rdma")
-            {
-                continue;
-            }
-            let size = optional_attribute(&port.join("param_inline_data_size"))?;
-            if size.is_some_and(|size| size != RDMA_INLINE_DATA_SIZE) {
-                return Ok(Some(port));
-            }
+        self.configfs_step()?;
+        if let Err(error) = write_attribute(&path, RDMA_INLINE_DATA_SIZE) {
+            eprintln!(
+                "nvmet rdma port {}: keeps the default in-capsule size: {error}",
+                self.config.port_id
+            );
         }
-        Ok(None)
+        Ok(())
     }
 
     fn file(&self, identity: &LiveFileIdentity) -> io::Result<File> {

@@ -29,12 +29,21 @@ next extent is leased before the current one is full (`PreleaseLiveExtent`).
 - An owner asks for 16 KiB of in-capsule data on its public RDMA port, so a
   write up to that size needs no RDMA READ (`nvmeof/live_target.rs`). The
   kernel sizes the receive buffers of one RDMA card after the port that
-  connects there first. The owner therefore keeps the kernel default (4 KiB)
-  when another RDMA port in configfs has another size. It cannot see a smaller
-  port that is created after its own: if such a port connects while the owner
-  has no queue on the card, writes above 4 KiB fail and the controller reports
-  a fatal error. No write is confirmed falsely. On one card, run one engine
-  version and no other nvmet RDMA export with a smaller size.
+  connects there first, for all ports of the card. A writer therefore sends one
+  write of the advertised size past the end of the namespace, which the target
+  refuses, before the first real write on a controller
+  (`nvmeof/live_connect/inline.rs`). If the controller dies in it, another port
+  on the card takes less: the writer then limits its namespaces to 4 KiB per
+  command until the coordinator restarts, and logs a warning. The limit holds
+  for reads too. A batch or value of N KiB then takes N/4 commands instead of
+  one (64 KiB: 16), which costs throughput and CPU; not measured. To avoid it,
+  run one engine version on an owner host and no other nvmet RDMA export with
+  a smaller size. The counters are
+  `tidehunter_nvmeof_live_inline_16k_proven_controllers_total`,
+  `..._inline_below_16k_controllers_total` and `..._inline_fallbacks_total`.
+- The probe needs a device that sends four data segments in the capsule
+  (irdma, mlx5). A `nvme reset` of a controller by hand reconnects its queues
+  without a new probe; the engine never resets a controller.
 - One subsystem holds up to 1,024 files (`nvmeof/live_storage.rs`
   `FILES_PER_SUBSYSTEM`).
 - There is no target journal. A restarted owner scans the configfs objects of

@@ -1,5 +1,6 @@
 use super::*;
 use crate::distributed::test_bounds::PROGRESS_CAP;
+use std::sync::atomic::AtomicUsize;
 
 /// Deadline of a call that must end by timing out. It is the stimulus, not a
 /// measurement: the call polls until the deadline and the outcome does not depend on
@@ -317,6 +318,7 @@ fn batch_udev_settle_disconnect_skips_the_per_controller_wait() {
             test_binding_file: None,
             keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
             disks: Mutex::default(),
+            inline: Default::default(),
         }),
         instance: 0,
         deletion: DeletionState::NotStarted,
@@ -3094,6 +3096,7 @@ fn resolver_verify_types_a_vanished_or_replaced_controller_as_lost() {
         test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         disks: Mutex::default(),
+        inline: Default::default(),
     };
     resolver.verify().expect("the matching controller verifies");
     // A live controller with another host identity is a real mismatch.
@@ -3181,6 +3184,7 @@ fn resolver_waits_for_a_connecting_controller_and_keeps_identity_fatal() {
         test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         disks: Mutex::default(),
+        inline: Default::default(),
     };
     // The bounded wait ends at its own deadline and never reports a loss.
     let error = resolver
@@ -3494,8 +3498,137 @@ fn namespace_resolver_fixture(
         test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         disks: Mutex::default(),
+        inline: Default::default(),
     };
     (resolver, controllers, block_root)
+}
+
+/// Root only, on a real RDMA card. `TH_INLINE_TARGET` names a file namespace
+/// that a script exported: `nqn uuid-hex address service bytes`. Connects as a
+/// writer (and so runs the in-capsule proof), prints `PROVED`, waits for a line
+/// on stdin, then writes and reads back 4, 8, 16 and 32 KiB.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "root only: needs an exported RDMA namespace in TH_INLINE_TARGET"]
+fn kernel_in_capsule_proof() {
+    use std::os::unix::fs::FileExt;
+    #[repr(C, align(4096))]
+    struct Page([u8; 32 << 10]);
+
+    let spec = std::env::var("TH_INLINE_TARGET").expect("TH_INLINE_TARGET");
+    let fields: Vec<_> = spec.split_whitespace().collect();
+    let [nqn, uuid, address, service, bytes] = fields[..] else {
+        panic!("TH_INLINE_TARGET needs five fields");
+    };
+    let target = LiveConnectTarget {
+        nqn: nqn.to_owned(),
+        uuid: u128::from_str_radix(uuid, 16).unwrap().to_be_bytes(),
+        nsid: 1,
+        bytes: bytes.parse().unwrap(),
+        block_size: 4096,
+        address: address.to_owned(),
+        service: service.parse().unwrap(),
+        transport: NvmeofTransport::Rdma,
+        geometry: LiveQueueGeometry::default(),
+    };
+    let temp = tempdir::TempDir::new("inline-proof").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&temp.path().join("registry"), RegistryMode::Retire).unwrap();
+    let connected = registry.connect(
+        &target,
+        "nqn.2026-12.local.inline-data:engine",
+        [0x33; 16],
+        LiveNamespaceAccess::ReadWrite,
+        None,
+        Instant::now() + Duration::from_secs(30),
+    );
+    let (mut controller, binding) = match connected {
+        Ok(connected) => connected,
+        Err(error) => panic!("REFUSED: {error}"),
+    };
+    println!("PROVED {}", binding.namespace_path.display());
+    std::io::stdin().read_line(&mut String::new()).unwrap();
+    // Verifies the descriptor's identity: a device name that was reused while
+    // this test waited is refused, never written.
+    let namespace = LiveNamespace::open(&binding).unwrap();
+    let file = &namespace.file;
+    for (index, kib) in [4_usize, 8, 16, 32].into_iter().enumerate() {
+        let mut data = Box::new(Page([index as u8 + 1; 32 << 10]));
+        let offset = (index as u64) << 15;
+        file.write_all_at(&data.0[..kib << 10], offset).unwrap();
+        data.0.fill(0);
+        file.read_exact_at(&mut data.0[..kib << 10], offset)
+            .unwrap();
+        assert!(data.0[..kib << 10].iter().all(|b| *b == index as u8 + 1));
+        println!("WROTE {kib} KiB");
+    }
+    drop(namespace);
+    controller
+        .disconnect(Instant::now() + Duration::from_secs(30))
+        .unwrap();
+}
+
+/// Accepts the probe, as no healthy target does.
+struct AcceptingProbe(Arc<AtomicUsize>);
+
+impl super::inline::ProbeTarget for AcceptingProbe {
+    fn advertised_bytes(&mut self) -> io::Result<u32> {
+        Ok(16 << 10)
+    }
+
+    fn blocks(&mut self) -> io::Result<(u64, u32)> {
+        Ok((1, 4096))
+    }
+
+    fn write(&mut self, _start: u64, _blocks: u32, _bytes: u32) -> io::Result<u32> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(0)
+    }
+
+    fn lost(&self) -> bool {
+        false
+    }
+
+    fn limit_request(&mut self, _kib: u32) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The resolve path reaches the gate: a writable RDMA namespace is not handed
+/// out without the proof, a shared reader and TCP need none.
+#[test]
+fn only_a_writable_rdma_namespace_waits_for_the_proof() {
+    use LiveNamespaceAccess::{ReadShared, ReadWrite};
+    for (transport, name, access, probes) in [
+        (NvmeofTransport::Rdma, "rdma", ReadWrite, 1),
+        (NvmeofTransport::Rdma, "rdma", ReadShared, 0),
+        (NvmeofTransport::Tcp, "tcp", ReadWrite, 0),
+    ] {
+        let temp = tempdir::TempDir::new("namespace-proof").unwrap();
+        let (mut resolver, controllers, block_root) =
+            namespace_resolver_fixture(&temp, "nvme7", None);
+        resolver.target.transport = transport;
+        std::fs::write(controllers.join("nvme7/transport"), format!("{name}\n")).unwrap();
+        let disk = block_root.join("nvme7n1");
+        std::fs::create_dir_all(&disk).unwrap();
+        std::os::unix::fs::symlink(controllers.join("nvme7"), disk.join("device")).unwrap();
+        let uuid = "01010101-0101-0101-0101-010101010101";
+        for (attribute, value) in [
+            ("hidden", "0\n".to_owned()),
+            ("nsid", "1\n".to_owned()),
+            ("uuid", format!("{uuid}\n")),
+            ("wwid", format!("uuid.{uuid}\n")),
+            ("dev", "259:7\n".to_owned()),
+        ] {
+            std::fs::write(disk.join(attribute), value).unwrap();
+        }
+        resolver.test_binding_file = Some(temp.path().join("namespace"));
+        let writes = Arc::new(AtomicUsize::new(0));
+        *resolver.inline.double.lock().unwrap() = Some(Box::new(AcceptingProbe(writes.clone())));
+        let binding = resolver.resolve_namespace(1, [1; 16], access, Instant::now() + PROGRESS_CAP);
+        assert_eq!(binding.is_ok(), probes == 0, "{name} {access:?}");
+        assert_eq!(writes.load(Ordering::Relaxed), probes);
+    }
 }
 
 #[test]
@@ -3876,6 +4009,7 @@ fn live_controller_without_expected_namespace_times_out_before_connect_deadline(
         test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         disks: Mutex::default(),
+        inline: Default::default(),
     };
     let deadline = Instant::now() + EXPECTED_TIMEOUT;
     let error = resolver
@@ -3942,6 +4076,7 @@ fn live_controller_without_expected_namespace_short_deadline_stays_timeout() {
         test_binding_file: None,
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         disks: Mutex::default(),
+        inline: Default::default(),
     };
     let deadline = Instant::now() + Duration::from_millis(100);
     let error = resolver

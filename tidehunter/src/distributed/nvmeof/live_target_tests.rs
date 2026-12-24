@@ -424,51 +424,6 @@ fn only_the_public_rdma_port_asks_for_larger_inline_data() {
     }
 }
 
-/// Another owner counts a port as RDMA by `addr_trtype`. Were the size written
-/// later, it would keep the default next to a port that then raises it.
-#[test]
-fn an_rdma_port_never_shows_its_type_without_its_final_size() {
-    let mut f = Fixture::new();
-    f.config.transport = NvmeofTransport::Rdma;
-    let port = f.configfs.join("ports").join(f.config.port_id.to_string());
-    let early = Arc::new(AtomicUsize::new(0));
-    let seen = early.clone();
-    let _manager = f
-        .open_with(Box::new(move |_index| {
-            let typed = optional_attribute(&port.join("addr_trtype"))?.as_deref() == Some("rdma");
-            let size = optional_attribute(&port.join("param_inline_data_size"))?;
-            if typed && size.as_deref() != Some("16384") {
-                seen.fetch_add(1, AtomicOrdering::Relaxed);
-            }
-            Ok(())
-        }))
-        .unwrap();
-    assert_eq!(early.load(AtomicOrdering::Relaxed), 0);
-}
-
-#[test]
-fn a_smaller_rdma_port_of_another_owner_keeps_the_default() {
-    for (transport, size, public) in [
-        ("rdma", "4096", "-1"),
-        ("rdma", "-1", "-1"),
-        ("rdma", "16384", "16384"),
-        ("tcp", "4096", "16384"),
-    ] {
-        let mut f = Fixture::new();
-        f.config.transport = NvmeofTransport::Rdma;
-        let other = f.configfs.join("ports/99");
-        fs::create_dir(&other).unwrap();
-        fs::write(other.join("addr_trtype"), transport).unwrap();
-        fs::write(other.join("param_inline_data_size"), size).unwrap();
-        let _manager = f.open().unwrap();
-        assert_eq!(
-            inline_data_size(&f, f.config.port_id).as_deref(),
-            Some(public),
-            "{transport} {size}"
-        );
-    }
-}
-
 #[test]
 fn rdma_port_comes_up_when_the_kernel_has_no_inline_data_size() {
     let mut f = Fixture::new();
