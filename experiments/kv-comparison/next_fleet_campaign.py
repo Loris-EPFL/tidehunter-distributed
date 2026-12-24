@@ -349,9 +349,10 @@ def _inflight_jobs(fleet):
 
 
 # Live I/O queues per owner, one cell each, the base count again third to
-# show a drift of the fleet; a cut window loses only the last. Each cell fills anew: more than the owner's page
+# show a drift of the fleet. The device may refuse the last count (it has fewer
+# completion vectors); that is a result and the window ends with the others. Each cell fills anew: more than the owner's page
 # cache, little enough to fill in minutes.
-QUEUE_TEST_QUEUES = (4, 16, 4, 8)
+QUEUE_TEST_QUEUES = (4, 8, 4, 16)
 QUEUE_TEST_DATA_BYTES = 48 * 10**9
 QUEUE_TEST_GAP_SECONDS = 5
 
@@ -361,6 +362,9 @@ def _queue_jobs(fleet):
     for index, queues in enumerate(QUEUE_TEST_QUEUES):
         workloads = [paper_campaign._parallel_workload("read", 64),
                      paper_campaign._device_batch_workload("read", 16, 16)]
+        if index == 2:
+            # A row for a short kernel trace; it is not a measurement.
+            workloads.append(_named("read", 64, "read-c64-diagnostic"))
         job = _paper_cell(fleet, 4096, workloads, f"paper-queues{queues}-{index}",
                           QUEUE_TEST_DATA_BYTES)
         job["paper"]["gap_seconds"] = QUEUE_TEST_GAP_SECONDS
