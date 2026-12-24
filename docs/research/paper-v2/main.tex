@@ -914,12 +914,9 @@ of their time inside calls with single keys,
 batches and \val{scale.incall.writebatch.min}--\val{scale.incall.writebatch.max}\%
 with write batches (measured). With 16~KiB values they spent at least
 \val{scale16.incall.other.min}\%, except in batched reads with three owners,
-\val{scale16.incall.readbatch.3}\% (ringed in Figure~\ref{fig:scaling}). In
-those 16~KiB reads, single and batched, values reached the coordinator at
-\val{scale16.read.gbit.3.min}--\val{scale16.read.gbit.3.max}~Gbit/s while the
-benchmark used at most \val{scale16.read.cpu.3.max}\% of the coordinator's
-processors. We do not know what sets that rate; the client may, so both 16~KiB
-read points with three owners may understate what the owners can serve.
+\val{scale16.incall.readbatch.3}\% (ringed in Figure~\ref{fig:scaling}). There
+the benchmark used at most \val{scale16.readbatch.cpu.3.max}\% of the
+coordinator's processors; we have not isolated the cause.
 
 \smallskip\noindent\textbf{Answer:} From one to three owners, reads grew
 \val{scale.both.read.times.min} to \val{scale.both.read.times.max} times and
