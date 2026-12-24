@@ -21,6 +21,7 @@ use crate::distributed::codec::BatchLimits;
 
 use crate::distributed::group::GroupLimits;
 use crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics;
+use crate::distributed::nvmeof::live_storage::{FILES_PER_SUBSYSTEM, wal_export_name};
 use crate::distributed::storage::CrashCut;
 use crate::distributed::tcp::{
     LiveClientConfig, OwnerHostConfig, ServeShutdown, StorageNode, TcpLimits, Transport,
@@ -633,6 +634,51 @@ fn dead_sealed_serving_file_is_unlinked_while_writes_continue() {
         assert_eq!(logical_state(&db), model(written + ROUND_WRITES));
         db.shutdown().unwrap();
     }
+}
+
+/// A retired serving file leaves no handle in the controller pool: its
+/// controller serves the other files of the subsystem and stays, so nothing
+/// else would close the handle.
+#[test]
+fn a_retired_serving_file_leaves_no_pool_handle() {
+    let fixture = Fixture::new();
+    let db = fixture.open();
+    let generation = db.epoch;
+    churn(&db, 0, INITIAL_WRITES);
+    stop_marker(&db);
+    let mut written = INITIAL_WRITES;
+    let deadline = Instant::now() + PROGRESS_CAP;
+    while fixture.wal_files(generation).contains(&0) {
+        retire(&db).unwrap();
+        churn(&db, written, ROUND_WRITES);
+        written += ROUND_WRITES;
+        assert!(Instant::now() < deadline, "file 0 was never retired");
+    }
+    let core = db.write_core();
+    let pool = core.live_pool.clone().unwrap();
+    let held = |file| {
+        let name = wal_export_name(
+            FILES_PER_SUBSYSTEM,
+            core.config.storage.database,
+            0,
+            generation,
+            file,
+        );
+        pool.holds_member(&name.nqn, name.nsid)
+    };
+    let files = fixture.wal_files(generation);
+    assert!(
+        files.iter().any(|&file| held(file)),
+        "the pool keeps the handles of files in use: {files:?}"
+    );
+    let left: Vec<u64> = (0..*files.last().unwrap())
+        .filter(|file| !files.contains(file) && held(*file))
+        .collect();
+    assert!(
+        left.is_empty(),
+        "retired files {left:?} still have a handle"
+    );
+    db.shutdown().unwrap();
 }
 
 /// A live read pin on a serving-generation file defers that file's

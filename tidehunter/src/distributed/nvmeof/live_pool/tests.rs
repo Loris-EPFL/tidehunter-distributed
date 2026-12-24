@@ -19,6 +19,13 @@ impl LiveControllerPool {
     pub(crate) fn shutdown(&self, deadline: Instant) -> io::Result<()> {
         self.shutdown_with(deadline, None, false)
     }
+
+    /// Whether the controller of `nqn` keeps a handle of namespace `nsid`.
+    pub(crate) fn holds_member(&self, nqn: &str, nsid: u32) -> bool {
+        let state = self.state.lock().expect("pool state");
+        matches!(state.entries.get(nqn), Some(Entry::Ready { lease, .. })
+            if lease.namespaces.lock().expect("namespace map").keys().any(|&(known, _)| known == nsid))
+    }
 }
 
 fn local_resolver(dir: &std::path::Path) -> Arc<LiveNamespaceResolver> {
