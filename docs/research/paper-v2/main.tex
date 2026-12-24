@@ -829,18 +829,19 @@ on both configurations; the distributed one verifies faster.\caveat{One run of
 each.}
 
 \subsection{Throughput and the Number of Owners (Q7)}\label{sec:eval-scaling}
-We loaded the same \val{data.4k.gb}~GB of 4~KiB values onto one and three owners,
-each machine on its own physical server, with a newer engine build and an
-in-capsule size of 16~KiB. Each workload ran three times for 60~seconds in turn;
+We loaded the same data, \val{data.4k.gb}~GB of 4~KiB values or
+\val{data.16k.gb}~GB of 16~KiB values, onto one and onto three owners, each
+machine on its own physical server, with a newer engine build and an in-capsule
+size of 16~KiB. Each workload ran three times for 60~seconds in turn;
 Figure~\ref{fig:scaling} shows the medians.\caveat{Five owners are not measured
-yet.}
+yet.} The paragraphs below are about 4~KiB values unless they say otherwise.
 
 \begin{figure}[t]
 \centering
 \includegraphics{figures/eval-scaling.pdf}
-\caption{Keys per second with 4~KiB values over the number of owners: the median
-of three runs, short bars marking the runs, and linear growth from one owner
-(dotted). One and three owners are measured; the axis reaches five for the linear
+\caption{Keys per second over the number of owners with 4~KiB (top) and 16~KiB
+values (bottom): the median of three runs, short bars marking the runs, and linear
+growth from one owner (dotted). One and three owners are measured; the axis reaches five for the linear
 line only.}
 \label{fig:scaling}
 \end{figure}
@@ -891,16 +892,35 @@ limit of 32~Gbit/s, so the link is not the cause; we have not isolated it. Batch
 writes grew \val{scale.write-batch-k16-c16.3.times} times, to
 \val{scale.write-batch-k16-c16.3.gbit}~Gbit/s, close to that limit.
 
-\paragraph{The client.} The benchmark program was not the limit: its callers
-spent \val{scale.incall.single.min}--\val{scale.incall.single.max}\% of their time
-inside calls with single keys,
+\paragraph{16~KiB values.} Single reads grew from
+\val{scale16.read-c64.1.kops}{,}000 to \val{scale16.read-c64.3.kops}{,}000 per
+second, \val{scale16.read-c64.3.times} times, and batched reads from
+\val{scale16.read-batch-k16-c16.1.kops}{,}000 to
+\val{scale16.read-batch-k16-c16.3.kops}{,}000 values per second,
+\val{scale16.read-batch-k16-c16.3.times} times (measured). Writes grew
+\val{scale16.write-c64.3.times} times with single keys, to
+\val{scale16.write-c64.3.kops}{,}000 per second, and
+\val{scale16.write-batch-k16-c16.3.times} times in batches, to
+\val{scale16.write-batch-k16-c16.3.kops}{,}000 values per second. With three
+owners the coordinator then sent \val{scale16.write-c64.3.gbit} and
+\val{scale16.write-batch-k16-c16.3.gbit}~Gbit/s, close to the egress limit of
+32~Gbit/s, which is consistent with its link, not the owners, limiting these
+writes.
+
+\paragraph{The client.} The benchmark program was not the limit for 4~KiB values:
+its callers spent \val{scale.incall.single.min}--\val{scale.incall.single.max}\%
+of their time inside calls with single keys,
 \val{scale.incall.readbatch.min}--\val{scale.incall.readbatch.max}\% with read
 batches and \val{scale.incall.writebatch.min}--\val{scale.incall.writebatch.max}\%
-with write batches (measured).
+with write batches (measured). With 16~KiB values they spent at least
+\val{scale16.incall.other.min}\%, except in batched reads with three owners,
+\val{scale16.incall.readbatch.3}\%, so the client may hold that rate down.
 
-\smallskip\noindent\textbf{Answer:} From one to three owners, batched reads grow
-almost in step with the owners; single calls grow less. One owner serves far fewer
-reads than a single machine, for a reason we have not found.
+\smallskip\noindent\textbf{Answer:} From one to three owners, reads grew
+\val{scale.both.read.times.min} to \val{scale.both.read.times.max} times and
+writes \val{scale.both.write.times.min} to \val{scale.both.write.times.max} times
+at 4 and 16~KiB. One owner serves far fewer 4~KiB reads than a single machine,
+for a reason we have not found.
 
 \begin{figure*}[t]
 \centering

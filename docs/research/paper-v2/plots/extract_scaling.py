@@ -2,8 +2,10 @@
 """Write data/scaling-rows.json: throughput over the number of owners.
 
 Sources:
-  --fleet     folder of one scaling fleet (one owner count): checkpoints/*.tar.gz
-              and placement.json. Give it once per owner count.
+  --fleet     folder of one scaling fleet (one owner count): placement.json and
+              checkpoints/*.tar.gz, one archive per value size (failed attempts,
+              named *.attemptN.tar.gz, are left out). Give it once per owner
+              count.
   --campaign  evidence folder of the 23/24 December 2026 campaign, for the single
               caller of the five-owner run, and for the single machine's rate and
               the share of values it read from its SSD with 64 callers.
@@ -90,18 +92,27 @@ def run_row(tf: tarfile.TarFile, phase: dict) -> dict:
     return row
 
 
-def read_fleet(folder: Path, sources: list) -> dict:
-    (archive,) = sorted((folder / "checkpoints").glob("*.tar.gz"))
+def read_fleet(folder: Path, sources: list) -> list:
+    """One entry per value size the fleet ran."""
     placement = folder / "placement.json"
     hosts = [i["physical_host"] for i in json.loads(placement.read_text())["instances"].values()]
     if len(set(hosts)) != len(hosts):
         raise ValueError(f"{folder}: two instances on one physical server")
+    archives = sorted(a for a in (folder / "checkpoints").glob("*.tar.gz")
+                      if not re.search(r"\.attempt\d+\.tar\.gz$", a.name))
+    if not archives:
+        raise FileNotFoundError(f"no case archives in {folder}")
+    sources.append({"file": f"{folder.name}/{placement.name}", "sha256": sha256(placement)})
+    return [read_case(folder, archive, len(hosts), sources) for archive in archives]
+
+
+def read_case(folder: Path, archive: Path, hosts: int, sources: list) -> dict:
     with tarfile.open(archive, "r:gz") as tf:
         result = json.loads(member(tf, "paper_result.json"))
         settings = json.loads(member(tf, "owner-settings.json"))
         owners = len(settings["param_inline_data_size"])
-        if owners + 1 != len(hosts):
-            raise ValueError(f"{folder}: {len(hosts)} hosts for {owners} owners")
+        if owners + 1 != hosts:
+            raise ValueError(f"{folder}: {hosts} hosts for {owners} owners")
         fill = result["fill"]["argv"]
         workloads: dict = {}
         for phase in result["phases"]:
@@ -114,15 +125,17 @@ def read_fleet(folder: Path, sources: list) -> dict:
     missing = sorted(set(WORKLOADS) - set(workloads))
     if missing:
         raise ValueError(f"{archive}: workloads missing {missing}")
-    sources.extend({"file": p.name, "sha256": sha256(p)} for p in (archive, placement))
+    sources.append({"file": archive.name, "sha256": sha256(archive)})
+    value_size = int(fill[fill.index("--write-size") + 1])
     return {
         "owners": owners,
+        "value_size": value_size,
         "case_id": result["case_id"],
         "binary_sha256": result["binary_sha256"],
         "inline_data_bytes": settings["param_inline_data_size"][0][0],
         "wal_prewrite": settings["wal_prewrite"][0],
         "data_bytes": int(fill[fill.index("--write-threads") + 1])
-        * int(fill[fill.index("--writes") + 1]) * int(fill[fill.index("--write-size") + 1]),
+        * int(fill[fill.index("--writes") + 1]) * value_size,
         "workloads": workloads,
     }
 
@@ -151,12 +164,20 @@ def main() -> int:
     parser.add_argument("--campaign", type=Path, required=True)
     args = parser.parse_args()
     sources: list = []
-    fleets = sorted((read_fleet(f, sources) for f in args.fleet), key=lambda f: f["owners"])
-    for field in ("binary_sha256", "inline_data_bytes", "wal_prewrite", "data_bytes"):
+    fleets = sorted((c for f in args.fleet for c in read_fleet(f, sources)),
+                    key=lambda c: (c["value_size"], c["owners"]))
+    for field in ("binary_sha256", "inline_data_bytes", "wal_prewrite"):
         if len({json.dumps(f[field]) for f in fleets}) != 1:
             raise ValueError(f"fleets differ in {field}")
-    if len({f["owners"] for f in fleets}) != len(fleets):
-        raise ValueError("two fleets with the same number of owners")
+    for size in {f["value_size"] for f in fleets}:
+        cases = [f for f in fleets if f["value_size"] == size]
+        if len({f["data_bytes"] for f in cases}) != 1:
+            raise ValueError(f"fleets differ in data size at {size}-byte values")
+        if len({f["owners"] for f in cases}) != len(cases):
+            raise ValueError(f"two fleets with the same number of owners at {size}-byte values")
+        # One owner count shows no scaling.
+        if len(cases) < 2:
+            raise ValueError(f"only one owner count at {size}-byte values")
     campaign = campaign_values(args.campaign, sources)
     OUTPUT.write_text(json.dumps(
         {"sources": sources, "fleets": fleets, "campaign": campaign}, indent=1) + "\n")

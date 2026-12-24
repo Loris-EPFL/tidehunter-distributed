@@ -361,35 +361,81 @@ def restore_values(restores: list) -> dict:
 
 
 def scaling_values(data: dict) -> dict:
-    """Numbers of the scaling text. The text's claims are checked here: a change
-    in the data stops the build."""
+    """Numbers of the scaling text, scale.* for 4 KiB values and scale16.* for
+    16 KiB values. The text's claims are checked here: a change in the data stops
+    the build."""
     values = {}
-    fleets = {f["owners"]: f for f in data["fleets"]}
+    by_size: dict = {}
+    for fleet in data["fleets"]:
+        by_size.setdefault(fleet["value_size"], {})[fleet["owners"]] = fleet
 
-    def median(owners: int, workload: str, field: str) -> float:
+    def median_of(fleets: dict, owners: int, workload: str, field: str) -> float:
         return statistics.median(r[field] for r in fleets[owners]["workloads"][workload]["runs"])
 
     def check(condition: bool, claim: str) -> None:
         if not condition:
             raise ValueError(f"the data no longer says that {claim}: rewrite Section Q7")
 
-    check({1, 3} <= set(fleets), "one and three owners were measured")
-    for owners, fleet in fleets.items():
-        for workload, entry in fleet["workloads"].items():
-            key = f"scale.{workload}.{owners}"
-            values[f"{key}.kops"] = f"{median(owners, workload, 'keys_per_second') / 1000:.0f}"
-            values[f"{key}.us"] = f"{median(owners, workload, 'mean_micros'):.0f}"
-            values[f"{key}.times"] = (f"{median(owners, workload, 'keys_per_second') / median(1, workload, 'keys_per_second'):.1f}")
-        reads = [r for w in ("read-c64", "read-batch-k16-c16") for r in fleet["workloads"][w]["runs"]]
-        values[f"scale.devr.{owners}.min"] = f"{min(r['device_reads_per_value'] for r in reads):.2f}"
-        values[f"scale.devr.{owners}.max"] = f"{max(r['device_reads_per_value'] for r in reads):.2f}"
-        values[f"scale.cache.{owners}.gb"] = f"{statistics.median(r['owner_cache_bytes'] for r in reads) / 1e9:.0f}"
-        values[f"scale.batch.perowner.{owners}"] = (
-            f"{median(owners, 'read-batch-k16-c16', 'keys_per_second') / owners / 1000:.0f}")
-        values[f"scale.frame.{owners}"] = f"{median(owners, 'write-c64', 'keys_per_frame'):.0f}"
-        for workload in ("write-c64", "write-batch-k16-c16"):
-            values[f"scale.{workload}.{owners}.gbit"] = (
-                f"{median(owners, workload, 'wire_bytes_per_second') * 8 / 1e9:.1f}")
+    for size, prefix in ((4096, "scale"), (16384, "scale16")):
+        fleets = by_size.get(size, {})
+        check({1, 3} <= set(fleets), f"one and three owners were measured at {size} bytes")
+        for owners, fleet in fleets.items():
+            for workload in fleet["workloads"]:
+                key = f"{prefix}.{workload}.{owners}"
+                rate = median_of(fleets, owners, workload, "keys_per_second")
+                values[f"{key}.kops"] = f"{rate / 1000:.0f}"
+                values[f"{key}.us"] = f"{median_of(fleets, owners, workload, 'mean_micros'):.0f}"
+                values[f"{key}.times"] = (
+                    f"{rate / median_of(fleets, 1, workload, 'keys_per_second'):.1f}")
+            reads = [r for w in ("read-c64", "read-batch-k16-c16")
+                     for r in fleet["workloads"][w]["runs"]]
+            values[f"{prefix}.devr.{owners}.min"] = f"{min(r['device_reads_per_value'] for r in reads):.2f}"
+            values[f"{prefix}.devr.{owners}.max"] = f"{max(r['device_reads_per_value'] for r in reads):.2f}"
+            values[f"{prefix}.cache.{owners}.gb"] = (
+                f"{statistics.median(r['owner_cache_bytes'] for r in reads) / 1e9:.0f}")
+            values[f"{prefix}.batch.perowner.{owners}"] = (
+                f"{median_of(fleets, owners, 'read-batch-k16-c16', 'keys_per_second') / owners / 1000:.0f}")
+            values[f"{prefix}.frame.{owners}"] = f"{median_of(fleets, owners, 'write-c64', 'keys_per_frame'):.0f}"
+            for workload in ("write-c64", "write-batch-k16-c16"):
+                values[f"{prefix}.{workload}.{owners}.gbit"] = (
+                    f"{median_of(fleets, owners, workload, 'wire_bytes_per_second') * 8 / 1e9:.1f}")
+        for kind, workloads in (("single", ("read-c64", "write-c64")),
+                                ("readbatch", ("read-batch-k16-c16",)),
+                                ("writebatch", ("write-batch-k16-c16",))):
+            shares = [r["in_call"] for f in fleets.values() for w in workloads
+                      for r in f["workloads"][w]["runs"]]
+            values[f"{prefix}.incall.{kind}.min"] = f"{math.floor(100 * min(shares))}"
+            values[f"{prefix}.incall.{kind}.max"] = f"{math.floor(100 * max(shares))}"
+
+    # The 4 KiB text: the callers, not the benchmark, set the pace.
+    check(all(float(values[f"scale.incall.{kind}.min"]) > 85
+              for kind in ("single", "readbatch", "writebatch")),
+          "4 KiB callers spent almost all their time inside calls")
+    # The 16 KiB text: callers outside calls only in batched reads with three
+    # owners, and writes near the coordinator's egress limit.
+    big = by_size[16384]
+    values["scale16.incall.readbatch.3"] = (
+        f"{100 * median_of(big, 3, 'read-batch-k16-c16', 'in_call'):.0f}")
+    others = [r["in_call"] for o, f in big.items() for w, entry in f["workloads"].items()
+              if not (o == 3 and w == "read-batch-k16-c16") for r in entry["runs"]]
+    check(min(others) > 0.89 and median_of(big, 3, "read-batch-k16-c16", "in_call") < 0.85,
+          "16 KiB callers were outside calls mostly in batched reads with three owners")
+    values["scale16.incall.other.min"] = f"{math.floor(100 * min(others))}"
+    for workload in ("write-c64", "write-batch-k16-c16"):
+        check(median_of(big, 3, workload, "wire_bytes_per_second") * 8 > 25e9,
+              f"16 KiB {workload} traffic is near the egress limit with three owners")
+    for kind in ("read", "write"):
+        times = [float(values[f"{p}.{w}.3.times"]) for p in ("scale", "scale16")
+                 for w in (f"{kind}-c64", f"{kind}-batch-k16-c16")]
+        values[f"scale.both.{kind}.times.min"] = f"{min(times):.1f}"
+        values[f"scale.both.{kind}.times.max"] = f"{max(times):.1f}"
+
+    # The claims below are about 4 KiB values.
+    fleets = by_size[4096]
+
+    def median(owners: int, workload: str, field: str) -> float:
+        return median_of(fleets, owners, workload, field)
+
     values["scale.write.requests.times"] = (
         f"{median(3, 'write-c64', 'write_requests_per_second') / median(1, 'write-c64', 'write_requests_per_second'):.1f}")
     # Five owners share 64 callers as well; the owner count is the only input.
@@ -412,13 +458,6 @@ def scaling_values(data: dict) -> dict:
     values["scale.read.bound.5"] = f"{bound5 / 1000:.0f}"
     values["camp.d.read-c1.mean"] = f"{campaign['read_c1_mean_micros']:.1f}"
     values["scale.single.ssd"] = f"{100 * campaign['single_read_c64_device_reads_per_value']:.0f}"
-    for kind, workloads in (("single", ("read-c64", "write-c64")),
-                            ("readbatch", ("read-batch-k16-c16",)),
-                            ("writebatch", ("write-batch-k16-c16",))):
-        shares = [r["in_call"] for f in fleets.values() for w in workloads for r in f["workloads"][w]["runs"]]
-        check(min(shares) > 0.85, f"callers waited in {kind} calls almost all the time")
-        values[f"scale.incall.{kind}.min"] = f"{math.floor(100 * min(shares))}"
-        values[f"scale.incall.{kind}.max"] = f"{math.floor(100 * max(shares))}"
     return values
 
 

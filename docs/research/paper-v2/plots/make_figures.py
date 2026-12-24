@@ -234,35 +234,43 @@ def plot_batches(rows_of: dict, single_batch_reads: list):
 
 
 def plot_owner_scaling(data: dict):
-    """Keys per second over the number of owners; dots are the repeats, the line
-    their median, the dotted line linear growth from one owner."""
-    fig, axes = plt.subplots(1, 2, figsize=(COLUMN, 1.75))
+    """Keys per second over the number of owners, one row per value size; bars
+    are the repeats, the line their median, the dotted line linear growth from
+    one owner."""
+    sizes = sorted({f["value_size"] for f in data["fleets"]})
+    fig, grid = plt.subplots(len(sizes), 2, figsize=(COLUMN, 0.55 + 1.25 * len(sizes)),
+                             sharex=True, squeeze=False)
     owners = [1, 3, 5]
     blue = COLORS["distributed"]
-    fleets = sorted(data["fleets"], key=lambda f: f["owners"])
     series = [("batches, 16 callers", "batch-k16-c16", "-", blue),
               ("single keys, 64 callers", "c64", "--", "white")]
-    for ax, (title, kind) in zip(axes, (("Reads", "read"), ("Writes", "write"))):
-        for _, suffix, linestyle, face in series:
-            name = f"{kind}-{suffix}"
-            x = [f["owners"] for f in fleets]
-            runs = [[r["keys_per_second"] / 1000 for r in f["workloads"][name]["runs"]]
-                    for f in fleets]
-            medians = [float(np.median(r)) for r in runs]
-            ax.plot(x, medians, color=blue, marker="o", markerfacecolor=face, linestyle=linestyle)
-            for at, values in zip(x, runs):
-                ax.plot([at] * len(values), values, linestyle="none", marker="_",
-                        markersize=8, color="0.15", zorder=3)
-            ax.plot(owners, [medians[0] * n for n in owners], color="0.55", linestyle=":",
-                    linewidth=1.0)
-        ax.set_title(title, pad=11)
-        ax.set_xticks(owners)
-        ax.set_xlim(0.6, 5.4)
-        ax.set_ylim(bottom=0)
-        ax.yaxis.set_major_locator(MaxNLocator(5))
-        ax.set_xlabel("Owners")
-        better(ax, HIGHER)
-    axes[0].set_ylabel("kkeys/s")
+    for row, (axes, size) in enumerate(zip(grid, sizes)):
+        fleets = sorted((f for f in data["fleets"] if f["value_size"] == size),
+                        key=lambda f: f["owners"])
+        for ax, (title, kind) in zip(axes, (("Reads", "read"), ("Writes", "write"))):
+            for _, suffix, linestyle, face in series:
+                name = f"{kind}-{suffix}"
+                x = [f["owners"] for f in fleets]
+                runs = [[r["keys_per_second"] / 1000 for r in f["workloads"][name]["runs"]]
+                        for f in fleets]
+                medians = [float(np.median(r)) for r in runs]
+                ax.plot(x, medians, color=blue, marker="o", markerfacecolor=face,
+                        linestyle=linestyle)
+                for at, values in zip(x, runs):
+                    ax.plot([at] * len(values), values, linestyle="none", marker="_",
+                            markersize=8, color="0.15", zorder=3)
+                ax.plot(owners, [medians[0] * n for n in owners], color="0.55",
+                        linestyle=":", linewidth=1.0)
+            if row == 0:
+                ax.set_title(title, pad=11)
+            if row == len(sizes) - 1:
+                ax.set_xlabel("Owners")
+            ax.set_xticks(owners)
+            ax.set_xlim(0.6, 5.4)
+            ax.set_ylim(bottom=0)
+            ax.yaxis.set_major_locator(MaxNLocator(5))
+            better(ax, HIGHER)
+        axes[0].set_ylabel(f"{size_label(size)}\nkkeys/s")
     figure_legend(fig, [Line2D([0], [0], color=blue, marker="o", markerfacecolor=face,
                                linestyle=linestyle, label=label)
                         for label, _, linestyle, face in series]

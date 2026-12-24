@@ -80,10 +80,11 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    --fleet <three owners> --campaign <evidence-2026-12-24>` reads one scaling
    fleet per owner count and writes `data/scaling-rows.json`, every run kept,
    with the SHA-256 of every source. A fleet folder holds `placement.json` and
-   `checkpoints/*.tar.gz`; the copies used are in `scratch/W4/scaling-evidence/`
-   of the project root, not in this repository. Add the five-owner fleet with one
-   more `--fleet`; the script stops if it differs from the others in benchmark
-   binary, in-capsule size, WAL preallocation or data size.
+   one `checkpoints/*.tar.gz` per value size (4 and 16 KiB); the copies used are
+   in `scratch/W4/scaling-evidence/` of the project root, not in this repository.
+   Add the five-owner fleet with one more `--fleet`; the script stops if fleets
+   differ in benchmark binary, in-capsule size or WAL preallocation, if the data
+   size differs within a value size, or if a value size has one owner count only.
 
 ## Page limit
 
