@@ -1,0 +1,13 @@
+{
+ "case_id": "SUIRN-restore-r0-2385719011dd5b00a6f0",
+ "schema_version": 1,
+ "spans": [
+  {
+   "host_index": 0,
+   "monotonic_end_ns": 4012700030476,
+   "monotonic_start_ns": 208889561728,
+   "operation": "standalone_case",
+   "status": "completed"
+  }
+ ]
+}
