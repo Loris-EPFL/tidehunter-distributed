@@ -1512,7 +1512,7 @@ def dry_run(spec=None, *, machine='z4m-highmem-16'):
     if (isinstance(submitted, dict)
             and isinstance(submitted.get('selection'), str)
             and (submitted['selection'].startswith('fair_nextfleet_')
-                 or submitted['selection'].startswith(('fair_sui_restore', 'fair_store_')))):
+                 or submitted['selection'].startswith(('fair_sui_restore', 'fair_store_', 'fair_scaling_')))):
         import next_fleet_campaign
         return next_fleet_campaign.dry_run(submitted)
     if (isinstance(submitted, dict)

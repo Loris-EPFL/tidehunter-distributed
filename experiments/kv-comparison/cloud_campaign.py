@@ -1672,6 +1672,8 @@ def selection_owner_hosts(selection):
     if selection in ("campaign_b_twin", "campaign_b_w4_k_twin",
                      "campaign_b_w4_k_twin_k3", CAMPAIGN_B_REHEARSAL_SELECTION):
         return 0
+    if selection.startswith("fair_scaling_o"):
+        return int(selection.removeprefix("fair_scaling_o"))
     if selection in ("fair_sui_restore", "fair_store_rerun"):
         return 5
     if selection == "fair_sui_restore_native":
