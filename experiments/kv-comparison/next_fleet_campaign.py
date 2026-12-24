@@ -309,6 +309,11 @@ def _device_jobs(fleet):
     for value_size, wide in fleet["fills"]:
         workloads = (_scaling_workloads() if fleet["selection"] in SCALING
                      else _case_workloads(fleet, value_size, wide))
+        if fleet["selection"] == SCALING[-1]:
+            # 64 callers cannot drive five owners: a lone caller's latency bounds
+            # them below the fleet's rate. These rows follow all the others.
+            workloads += [_named("read", 256, f"read-c256-r{repeat}")
+                          for repeat in (1, 2, 3)]
         jobs.append(_paper_cell(fleet, value_size, workloads,
                                 f"paper-{fleet['label']}-{value_size}"))
     return jobs
