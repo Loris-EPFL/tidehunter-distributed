@@ -3,6 +3,33 @@
 
 use super::*;
 
+/// The sealer commits a root while the owner builds an inventory page: the
+/// page's seals and its `wal_synced_end` must come from one root, or the
+/// coordinator refuses the page (a seal that ends above the synced end).
+#[test]
+fn inventory_page_seals_never_end_above_its_synced_end() {
+    let (_temp, config, log) = fixture();
+    // Three fragments, two per file: file 0 is passed and not yet sealed, and
+    // the root's synced end is below its end.
+    fill(&log, &config, 0, 3);
+    assert!(synced_end(&log) < FILE, "synced end {}", synced_end(&log));
+    let mut sealed = 0;
+    let (page, _) = log
+        .file_inventory_page_hooked(None, 16, || sealed = log.seal_ready_files().unwrap())
+        .unwrap();
+    assert_eq!(sealed, 1, "the hook sealed the passed file");
+    let synced = page.wal_synced_end.expect("a live stream has a WAL root");
+    for seal in page.rows.iter().filter_map(|row| row.seal) {
+        assert!(seal.end <= synced, "seal {seal:?} ends above {synced}");
+    }
+    let (next, _) = log.file_inventory_page(None, 16).unwrap();
+    assert_eq!(
+        next.rows.iter().filter(|row| row.seal.is_some()).count(),
+        1,
+        "the next page reports the seal: {next:?}"
+    );
+}
+
 /// The bound for the prepared-grant wait. It only ends a failed wait.
 const GRANT_WAIT: Duration = crate::distributed::test_bounds::PROGRESS_CAP;
 /// The bound for a put that must complete while a seal sync is parked.
