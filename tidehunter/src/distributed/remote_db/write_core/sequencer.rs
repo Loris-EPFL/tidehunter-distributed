@@ -242,6 +242,25 @@ impl Sequencer {
         self.reuse_next.load(Ordering::Acquire)
     }
 
+    /// Drawn sequences whose slot has not returned to the ring, at some moment
+    /// during the call: never less than the live count at the second load, and
+    /// more than it by what retired in between.
+    pub(super) fn retained(&self) -> u64 {
+        self.retained_with(|| {})
+    }
+
+    /// [`Self::retained`] with a test's step between its two loads.
+    #[inline]
+    fn retained_with(&self, between: impl FnOnce()) -> u64 {
+        // `reuse_next` first: the retiring CAS saw the slot initialised for its
+        // generation, so this Acquire load makes that draw visible and the
+        // later load of `next` cannot read below it. The other order can, and
+        // the difference underflows.
+        let reuse_next = self.reuse_next();
+        between();
+        self.next() - reuse_next
+    }
+
     pub(super) fn capacity(&self) -> usize {
         self.slots.len()
     }

@@ -129,6 +129,26 @@ fn prefix_stress_from(start: u64) {
     assert_eq!(sequencer.reuse_next(), sequencer.next());
 }
 
+/// A caller is preempted between the two loads while others draw and retire
+/// past what it read first; loading `next` first underflowed here.
+#[test]
+fn retained_count_with_retirement_between_its_loads() {
+    let sequencer = Sequencer::new(4);
+    let retained = sequencer.retained_with(|| {
+        for expected in 0..2 {
+            let sequence = sequencer.allocate([0; 16], 1, WriteGrant::default());
+            assert_eq!(sequence, expected);
+            publish(&sequencer, sequence);
+            outcome(&sequencer, sequence);
+            sequencer.complete_resolve(sequence);
+            sequencer.complete_release(sequence);
+        }
+    });
+    assert_eq!(sequencer.reuse_next(), 2);
+    assert_eq!(retained, 2);
+    assert_eq!(sequencer.retained(), 0);
+}
+
 #[test]
 fn concurrent_prefix_completion() {
     for start in [0, 1 << 40] {
