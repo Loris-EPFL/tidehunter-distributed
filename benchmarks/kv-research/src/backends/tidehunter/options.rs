@@ -155,8 +155,8 @@ pub(super) fn parse_options(value: &serde_json::Value) -> BackendResult<Options>
     {
         return Err(format!("{name} path and evidence path must not be empty").into());
     }
-    if !matches!(options.owners, 1 | 2 | 4 | 5 | 16) {
-        return Err(format!("{name} owners must be one of 1, 2, 4, 5, or 16").into());
+    if !matches!(options.owners, 1..=5 | 16) {
+        return Err(format!("{name} owners must be 1 to 5, or 16").into());
     }
     if options.key_count == 0 || options.max_batches_per_partition == 0 {
         return Err("key_count and max_batches_per_partition must be positive".into());

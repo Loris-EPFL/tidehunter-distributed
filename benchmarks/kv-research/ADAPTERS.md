@@ -256,7 +256,7 @@ Use the built binary's pure prep mode to generate engine-native external configs
 kv-research --prepare-external-case input.json --output FRESH_DIR
 ```
 
-`input.json` specifies an absolute `guest_root`, one, two, four, five, or sixteen
+`input.json` specifies an absolute `guest_root`, one to five, or sixteen
 unique `addresses` as `IPv4:port`/`[IPv6]:port`, a structured engine `transport`,
 optional `owner_transports`, and the required `live_nvmeof` settings below.
 Set a positive `max_batches_per_partition`, a
@@ -283,7 +283,7 @@ scalar writes/deletes, atomic batches and mixed workloads. Historical sealed
 controls carry the explicit `sealed_read` route and remain separate populations.
 See [live WAL architecture and source map](../../experiments/nvmeof/LIVE_WAL.md).
 
-External preparation accepts one, two, four, five, or sixteen owners. In
+External preparation accepts one to five, or sixteen owners. In
 `live_nvmeof`, `port_id` and `service` are the public pool bases for owner 0.
 `max_databases` is optional (default 1, valid range 1–16). With `M` slots per
 owner, owner `p` gets `M` public slots starting at `base + 2*p*M`, followed
