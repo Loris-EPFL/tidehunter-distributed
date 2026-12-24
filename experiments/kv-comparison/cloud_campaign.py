@@ -160,7 +160,7 @@ def active_owner_count(job):
     count = job.get("owner_count", 5)
     if type(count) is not int or count not in LOGICAL_OWNER_COUNTS:
         raise ValueError("unsupported logical owner_count")
-    if os.environ.get("TH_LOCAL_UNREVIEWED_CELLS") == "1" and count in (1, 2, 5):
+    if os.environ.get("TH_LOCAL_UNREVIEWED_CELLS") == "1" and count in (1, 2, 3, 5):
         # Local single-host rehearsal only: the operator states that this cell
         # is not a reviewed fleet case (the paid-fleet guard is unchanged).
         return count
