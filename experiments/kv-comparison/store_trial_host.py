@@ -309,10 +309,17 @@ def stop(request):
 
 
 def images(request):
-    """Every server image of the trial is in this host's Docker cache at its
-    pinned digest. The hosts have no route to a registry."""
-    pinned = {name: local.IMAGES[name] for name in ("kvrocks", "tikv", "pd", "garnet")}
-    pinned["aerospike"] = aerospike_store.IMAGE
+    """Every server image of the fleet's stores is in this host's Docker cache
+    at its pinned digest. The hosts have no route to a registry."""
+    pinned = {}
+    for store in request["image_stores"]:
+        kind = store_trial.STORES[store]["kind"]
+        if kind == "aerospike":
+            pinned["aerospike"] = aerospike_store.IMAGE
+        elif kind in ("kvrocks", "garnet"):
+            pinned[kind] = local.IMAGES[kind]
+        elif kind == "tikv":
+            pinned.update({name: local.IMAGES[name] for name in ("tikv", "pd")})
     return {"images": {name: run(["docker", "image", "inspect", "--format", "{{.Id}}", image]).strip()
                        for name, image in pinned.items()}}
 

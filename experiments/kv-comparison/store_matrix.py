@@ -61,7 +61,9 @@ def keys_of(store, value_size):
 
 def stores_of(value_size):
     return tuple(store for store in MEASURED_STORES
-                 if store != "kvrocks-blob" or value_size >= BLOB_FROM)
+                 if (store != "kvrocks-blob" or value_size >= BLOB_FROM)
+                 # The transport comparison is made at one size.
+                 and (store != "tidehunter-tcp" or value_size == 4096))
 
 
 def cells_of(value_size, store):
@@ -104,7 +106,8 @@ def fleets(value_sizes=(4096, 256, 1024, 16384, 65536)):
                 if (store == "tidehunter-single") != (vms == FLEET_VMS["single"]):
                     continue
                 hours = case_hours(store, value_size)
-                limit = MAX_FLEET_HOURS - FLEET_OVERHEAD_SECONDS / 3600
+                # A third of spare time: the fill rates are assumed.
+                limit = MAX_FLEET_HOURS / 1.3 - FLEET_OVERHEAD_SECONDS / 3600
                 if open_fleet is None or open_fleet["case_hours"] + hours > limit:
                     open_fleet = {"value_size": value_size, "vms": vms, "cases": [], "case_hours": 0.0}
                     packed.append(open_fleet)

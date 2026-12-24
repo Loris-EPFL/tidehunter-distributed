@@ -89,6 +89,8 @@ def trial_jobs(selection):
         jobs.append(job)
     # A failure of the first store ends the fleet: nothing else would be proven.
     jobs[0]["check_case"] = True
+    # The servers whose images the hosts must hold.
+    jobs[0]["image_stores"] = list(store_trial.TRIAL_STORES)
     return jobs
 
 
@@ -385,6 +387,7 @@ class Hosts:
                    "cpus": self.floors["server_cpus"], "memory_mib": self.floors["server_memory_mib"],
                    "settings": planned, "wrong_settings": self.floors["wrong_settings"],
                    "port_stride": self.floors["port_stride"],
+                   "image_stores": self.job.get("image_stores", []),
                    **self.valkey_binary()}
         result = self.controller.request(index, {"action": "store_trial", "operation": operation,
                                                  "request": request},

@@ -55,8 +55,8 @@ SETTINGS = {
 TEST_SETTINGS = {"service.service-threads": "10", FILES: "4",
                  _ENGINE + "filesize": str(2 * 1024**3),
                  _ENGINE + "max-write-cache": str(1024**3),
-                 # A desktop's loop device writes synchronous direct blocks at a few
-                 # hundred KiB/s, and the device queue fills at once.
+                 # A desktop's loop device cannot take synchronous direct blocks as
+                 # fast as the callers write, and the device queue fills.
                  _ENGINE + "disable-odsync": "true", _ENGINE + "direct-files": "false"}
 
 
