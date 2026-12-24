@@ -133,9 +133,9 @@ PLAN_MARGIN = device_tier.PLAN_RESERVATION_MARGIN
 MIN_RESERVATION_HOURS = device_tier.PLAN_MIN_RESERVATION_HOURS
 MAX_RESERVATION_HOURS = device_tier.PLAN_MAX_RESERVATION_HOURS
 W2_MODELED_SECONDS = (45 + 65) * 60
-# The store window is a fixed two hours: the controller starts a repeat only
+# The store window is a fixed hour: the controller starts a repeat only
 # while its measured estimate fits, so the whole reservation is priced.
-STORE_RESERVATION_HOURS = 2
+STORE_RESERVATION_HOURS = 1
 STORE_CASE_DEADLINE_SECONDS = 1800
 # Wall seconds expected of one 38-case repeat, stamped on the first job of each
 # repeat. Later repeats use the longest finished one when that is longer.
