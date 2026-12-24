@@ -311,6 +311,8 @@ def stop(request):
 def images(request):
     """Every server image of the fleet's stores is in this host's Docker cache
     at its pinned digest. The hosts have no route to a registry."""
+    if not request["image_stores"]:
+        raise ValueError("the image check names no store of the fleet")
     pinned = {}
     for store in request["image_stores"]:
         kind = store_trial.STORES[store]["kind"]
