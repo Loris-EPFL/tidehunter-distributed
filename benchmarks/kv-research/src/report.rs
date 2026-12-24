@@ -1019,7 +1019,8 @@ impl Reporter {
             });
         let totals = self.phase_totals.remove("measurement").unwrap_or_default();
         let trace = self.rate_trace.take();
-        if let Some(trace) = &trace {
+        // A trace is a rate over time: a failed cell leaves none.
+        if let Some(trace) = trace.as_ref().filter(|_| !self.halted()) {
             self.write_rate_trace(trace, &format!("rate-trace-{name}.csv"))?;
         }
         Ok(serde_json::json!({

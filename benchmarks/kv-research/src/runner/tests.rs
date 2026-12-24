@@ -2667,6 +2667,7 @@ async fn a_failed_call_stops_its_cell_and_leaves_no_rate() {
     for field in ["exposure_ns", "completed", "succeeded", "distributions"] {
         assert!(cells[0].get(field).is_none(), "{field} would give a rate");
     }
+    assert!(!output.join("rate-trace-first.csv").exists());
 }
 
 #[tokio::test]
