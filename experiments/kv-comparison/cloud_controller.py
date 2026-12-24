@@ -5014,6 +5014,9 @@ class Controller:
         self.retried_cases = []
         self.repeats_started = []
         self.repeat_stop = None
+        self.repeat_wall_seconds = {}
+        self.repeat_started_clock = {}
+        self.current_repeat = None
 
     def _deadline_epoch(self, monotonic):
         return utc().timestamp() + (monotonic - self.clock())
@@ -8725,10 +8728,17 @@ class Controller:
                     self.skipped_case_ids.append(job["case_id"])
                     continue
                 if job["repeat"] not in ordered_repeats:
-                    estimate = job.get("repeat_estimate_seconds")
-                    if estimate is not None:
-                        if type(estimate) is not int or estimate <= 0:
+                    if self.current_repeat is not None and job["repeat"] != self.current_repeat:
+                        self.repeat_wall_seconds[self.current_repeat] = round(
+                            self.clock() - self.repeat_started_clock[self.current_repeat], 3)
+                    base = job.get("repeat_estimate_seconds")
+                    if base is not None:
+                        if type(base) is not int or base <= 0:
                             raise ValueError("repeat_estimate_seconds must be a positive integer")
+                        estimate = base
+                        longest = max(self.repeat_wall_seconds.values(), default=None)
+                        if job["repeat"] > 0 and longest is not None:
+                            estimate = max(base, math.ceil(longest * 1.15))
                         try:
                             remaining = self.remaining()
                         except DeadlineError as exc:
@@ -8737,6 +8747,8 @@ class Controller:
                             self.repeat_stop = {
                                 "repeat": job["repeat"],
                                 "repeat_estimate_seconds": estimate,
+                                "base_repeat_estimate_seconds": base,
+                                "longest_finished_repeat_seconds": longest,
                                 "remaining_seconds": round(remaining, 3),
                             }
                             raise CampaignTimeLimit("repeat boundary budget reached")
@@ -8745,6 +8757,8 @@ class Controller:
                     ordered_repeats.add(job["repeat"])
                     if job["repeat"] not in self.repeats_started:
                         self.repeats_started.append(job["repeat"])
+                    self.repeat_started_clock[job["repeat"]] = self.clock()
+                    self.current_repeat = job["repeat"]
                 if not self.monitoring_complete:
                     raise InfrastructureError("monitoring failed; refusing the next benchmark case")
                 backend = job["backend"]
@@ -8873,7 +8887,8 @@ class Controller:
             time_limit_reached = True
             outcome = {"outcome": "campaign time limit reached",
                        "repeats_started": sorted(self.repeats_started),
-                       "repeats_completed": self.completed_repeats(repeat_jobs)}
+                       "repeats_completed": self.completed_repeats(repeat_jobs),
+                       "repeat_wall_seconds": dict(self.repeat_wall_seconds)}
             if self.repeat_stop is not None:
                 outcome["repeat_stop"] = self.repeat_stop
             self.persist("campaign-outcome.json", outcome)
@@ -8926,10 +8941,15 @@ class Controller:
                     name = "lifecycle-owner.json" if termination.get("external_lifecycle_owner") else "termination-request.json"
                     dump(self.root / name, termination)
         if isinstance(report, dict):
+            if self.current_repeat is not None and self.current_repeat in self.repeat_started_clock:
+                if self.current_repeat not in self.repeat_wall_seconds:
+                    self.repeat_wall_seconds[self.current_repeat] = round(
+                        self.clock() - self.repeat_started_clock[self.current_repeat], 3)
             report["failed_cases"] = self.failed_cases
             report["skipped_case_ids"] = list(self.skipped_case_ids)
             report["repeats_started"] = sorted(self.repeats_started)
             report["repeats_completed"] = self.completed_repeats(repeat_jobs)
+            report["repeat_wall_seconds"] = dict(self.repeat_wall_seconds)
         # A continued window that ran every case to an outcome is not aborted:
         # the failed and skipped cases stay listed in the report, and the
         # receipt keeps the truthful incomplete status of the case rows.
