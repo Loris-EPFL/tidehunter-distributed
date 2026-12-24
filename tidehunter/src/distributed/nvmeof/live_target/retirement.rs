@@ -17,7 +17,7 @@ impl LiveTargetManager {
         device: u64,
         inode: u64,
     ) -> io::Result<bool> {
-        if self.poisoned {
+        if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
         self.revoke_unpublished_file(wal_path)?;
@@ -64,8 +64,8 @@ impl LiveTargetManager {
             self.sealed_directory.sync_all()?;
             Ok(removed)
         })();
-        if result.is_err() {
-            self.poisoned = true;
+        if let Err(error) = &result {
+            self.quarantine("finish retired file", wal_path.display(), error);
         }
         result
     }
@@ -78,7 +78,7 @@ impl LiveTargetManager {
         path: &Path,
         crash_before_sync: bool,
     ) -> io::Result<()> {
-        if self.poisoned {
+        if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
         // A staged archive shard may still export the file.
@@ -102,8 +102,8 @@ impl LiveTargetManager {
                 }
                 self.sealed_directory.sync_all()
             });
-            if result.is_err() {
-                self.poisoned = true;
+            if let Err(error) = &result {
+                self.quarantine("release trim lookahead", path.display(), error);
             }
             result
         } else {
