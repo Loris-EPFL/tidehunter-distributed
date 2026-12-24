@@ -8821,6 +8821,7 @@ class Controller:
                     self.current_repeat = job["repeat"]
                 if not self.monitoring_complete:
                     raise InfrastructureError("monitoring failed; refusing the next benchmark case")
+                attempt_started = self.clock()
                 backend = job["backend"]
                 if self.shared_tide is not None and (backend == "native" or "sealed_dataset" not in job):
                     self.stop_tide()
@@ -8882,6 +8883,18 @@ class Controller:
                             # another long fill.
                             retry = (fatal is None and self.case_attempt == 1
                                      and job.get("case_kind") not in ("sui_restore", "store_trial"))
+                            if retry:
+                                # A retry repeats the whole attempt: it starts
+                                # only if the work time still holds one.
+                                sizing = job.get("measurement_sizing") or {}
+                                needed = max(self.clock() - attempt_started,
+                                             sizing.get("expected_case_seconds", 0))
+                                self._refresh_deadline()
+                                left = self.work_end - self.clock()
+                                if left < needed:
+                                    retry = False
+                                    failure += ("; not retried: %d s of work time left, the case needs %d s"
+                                                % (max(0, left), needed))
                         # The report row is bound before the checkpoint so the
                         # archive carries it and no later report re-reads samples.
                         if not retry:
