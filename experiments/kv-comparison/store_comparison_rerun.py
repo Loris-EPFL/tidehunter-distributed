@@ -117,7 +117,10 @@ def _label(job):
     return "native_parallel_get" if job["profile"] == "read-many32" else "th_single"
 
 
-def make_new_jobs(repeats):
+def make_new_jobs(repeats, repeat_estimate_seconds=None):
+    if repeat_estimate_seconds is not None:
+        if type(repeat_estimate_seconds) is not int or repeat_estimate_seconds <= 0:
+            raise ValueError("repeat_estimate_seconds must be a positive integer")
     base = _base_jobs()
     order = _cell_order()
     jobs = []
@@ -141,6 +144,8 @@ def make_new_jobs(repeats):
                 job["_label"] = _label(job)
                 job["_repeat_position"] = index * 2 + position
                 job["_required_repeat"] = repeat < REQUIRED_REPEATS
+                if repeat_estimate_seconds is not None and index == 0 and position == 0:
+                    job["repeat_estimate_seconds"] = repeat_estimate_seconds
                 jobs.append(job)
     if len(jobs) != repeats * 38:
         raise AssertionError("unexpected job count")
@@ -248,12 +253,36 @@ def old_reconstruction_diff(new_jobs, pop_path, f2b_path):
     return diffs
 
 
-def preflight(jobs, labels, diffs, repeats):
+def preflight(jobs, labels, diffs, repeats, repeat_estimate_seconds=None):
     failures = []
     if len(jobs) != repeats * 38:
         failures.append(f"planned cases {len(jobs)} != {repeats * 38}")
     if repeats < REQUIRED_REPEATS:
         failures.append("fewer than three repeats")
+    estimates = {}
+    for job in jobs:
+        if job.get("repeat_estimate_seconds") is not None:
+            estimates.setdefault(job["repeat"], set()).add(job["repeat_estimate_seconds"])
+    for repeat in range(repeats):
+        if repeat not in estimates:
+            failures.append(f"repeat {repeat} has no repeat_estimate_seconds guard")
+            continue
+        first = next(job for job in jobs if job["repeat"] == repeat)
+        if first.get("repeat_estimate_seconds") is None:
+            failures.append(f"repeat {repeat} guard is not on first job")
+        if len(estimates[repeat]) != 1:
+            failures.append(f"repeat {repeat} has differing repeat_estimate_seconds")
+    measured = repeat_estimate_seconds
+    fit_seconds = None
+    if measured is not None:
+        if type(measured) is not int or measured <= 0:
+            failures.append("repeat_estimate_seconds must be positive")
+        else:
+            # Repo planning model: 45 min fleet setup plus 15 min margin plus
+            # the measured duration of each required repeat (3).
+            fit_seconds = 45 * 60 + 15 * 60 + REQUIRED_REPEATS * measured
+            if fit_seconds > 2 * 3600:
+                failures.append(f"measured repeat fit {fit_seconds}s exceeds 7200s window")
     orders = defaultdict(list)
     for job in jobs:
         orders[job["repeat"]].append(job)
@@ -337,6 +366,9 @@ def preflight(jobs, labels, diffs, repeats):
         "planned_cases": len(jobs),
         "required_cases": len([job for job in jobs if job["repeat"] < REQUIRED_REPEATS]),
         "cells_per_engine_per_repeat": 19,
+        "repeat_estimate_seconds": measured,
+        "required_fit_seconds": fit_seconds,
+        "window_seconds": 2 * 3600,
         "repeat_count": repeats,
         "required_repeats": REQUIRED_REPEATS,
         "engines_page_cache_only": True,
@@ -363,6 +395,8 @@ def ceiling(hosts=FLEET_HOSTS, hours=2):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, default=MAX_REPEATS)
+    parser.add_argument("--repeat-estimate-seconds", type=int, default=None,
+                        help="measured wall seconds of one 38-case repeat; stamped on first job of each repeat")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--populations", type=Path,
                         default=Path("/home/hybr1d/Desktop/PDM/TideHunter/scratch/W4/brief-1213/docs/research/supervisor-brief-2026-12-15/evidence/nov10/populations.csv"))
@@ -371,14 +405,14 @@ def main():
     args = parser.parse_args()
     if not REQUIRED_REPEATS <= args.repeats <= MAX_REPEATS:
         parser.error("repeats must be 3..5")
-    jobs = make_new_jobs(args.repeats)
+    jobs = make_new_jobs(args.repeats, args.repeat_estimate_seconds)
     diffs = old_reconstruction_diff(jobs, args.populations, args.f2b)
     labels = {job["case_id"]: job["_label"] for job in jobs}
     required_cases = {job["case_id"] for job in jobs if job["_required_repeat"]}
     jobs = [{key: value for key, value in job.items() if not key.startswith("_")}
             for job in jobs]
     args.output.mkdir(parents=True, exist_ok=True)
-    preflight_result = preflight(jobs, labels, diffs, args.repeats)
+    preflight_result = preflight(jobs, labels, diffs, args.repeats, args.repeat_estimate_seconds)
     summary = {
         "schema_version": 1,
         "status": "plan_only_no_cloud_launch",
