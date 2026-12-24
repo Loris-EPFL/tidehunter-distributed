@@ -1375,6 +1375,9 @@ def _check_config(config, spec, surcharge_cents):
             or len(config.get('candidates', [])) != 1
             or config['candidates'][0].get('zone') != 'us-central1-a'):
         raise ValueError('manual campaign requires the reviewed single zonal configuration')
+    spread = config.get('spread_domains')
+    if spread is not None and (type(spread) is not int or not 2 <= spread <= 8):
+        raise ValueError('spread_domains must be 2 to 8 availability domains')
     pinned_image_receipt(spec, config)
     if spec.get('perf_variant') == PERF_SPEC['perf_variant']:
         # The perf plan resolves automatic lanes from the reviewed coordinator
@@ -2514,7 +2517,10 @@ def _record_verified_spend(store, parent, child):
     if not isinstance(instances, list) or not instances:
         raise ValueError('verified fleet teardown has no instance records')
     host_count = child.get('host_count')
-    if type(host_count) is not int or host_count != len(instances):
+    # Candidates that placement did not choose ran too and cost money.
+    instances = instances + child.get('discarded_instances', [])
+    limit = child.get('candidate_limit') or host_count
+    if type(host_count) is not int or not host_count <= len(instances) <= limit:
         raise ValueError('fleet host count does not match the instance records')
     lifetimes = gcp_budget.verified_lifetimes(instances)
     if lifetimes is None:
@@ -3342,7 +3348,9 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         fleet = []
         gated = _gate(config['bucket'], fleet_state)
         selection = spec.get('selection')
-        candidates = placement_candidates(selection, host_count)
+        # A spread policy already puts every VM on hardware of its own.
+        candidates = (host_count if config.get('spread_domains')
+                      else placement_candidates(selection, host_count))
         # Scaling compares owner counts, so each owner needs its own server;
         # two store owners may share one, as the receipt then shows.
         owners_per_server = None

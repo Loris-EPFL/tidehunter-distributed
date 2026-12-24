@@ -495,6 +495,14 @@ def placement_evidence(vm):
     """Physical placement fields GCP reports for one created instance."""
     status = vm.get('resourceStatus') if isinstance(vm, dict) else None
     status = status if isinstance(status, dict) else {}
+    scheduling = status.get('scheduling')
+    domain = scheduling.get('availabilityDomain') if isinstance(scheduling, dict) else None
+    # A spread policy reports no physical host; its distinct availability
+    # domains are distinct hardware.
+    if status.get('physicalHost') is None and type(domain) is int:
+        return {'instance_id': str(vm.get('id')) if vm.get('id') is not None else None,
+                'physical_host': f'availability-domain-{domain}',
+                'physical_host_topology': {'availability_domain': domain}}
     return {'instance_id': str(vm.get('id')) if isinstance(vm, dict) and vm.get('id') is not None else None,
             'physical_host': status.get('physicalHost'),
             'physical_host_topology': status.get('physicalHostTopology')}
@@ -757,9 +765,15 @@ class Compute:
         group = obj.get('groupPlacementPolicy', {})
         description = json.dumps({'run': self.state['run_id'], 'source': self.state['source_sha256'],
                                   'expiry': self.state['deadline'], 'owner': self.state['owner_nonce']}, sort_keys=True)
+        if rec.get('spread_domains'):
+            placed = (group.get('availabilityDomainCount') == rec['spread_domains']
+                      and group.get('collocation') != 'COLLOCATED')
+        else:
+            placed = (group.get('collocation') == 'COLLOCATED'
+                      and group.get('maxDistance') == rec.get('max_distance', self.config['max_distance']))
         return (obj.get('name') == rec['name'] and _end(obj.get('region'), REGION)
                 and rec.get('description') == description and obj.get('description') == description
-                and group.get('collocation') == 'COLLOCATED' and group.get('maxDistance') == rec.get('max_distance', self.config['max_distance'])
+                and placed
                 and (not require_id or _id(obj.get('id')) == _id(rec.get('id'))))
 
     async def create_policy(self):
@@ -774,10 +788,15 @@ class Compute:
             {'run': self.state['run_id'], 'source': self.state['source_sha256'],
              'expiry': self.state['deadline'], 'owner': self.state['owner_nonce']}, sort_keys=True),
                'max_distance': self.config['max_distance'], 'uncertain': True}
+        spread = self.config.get('spread_domains')
+        if spread:
+            rec['spread_domains'] = spread
         self.state['policy'] = rec
         self._save()
         command = ['beta', 'compute', 'resource-policies', 'create', 'group-placement', name,
-                   '--region=' + REGION, '--collocation=collocated', '--max-distance=' + str(self.config['max_distance']),
+                   '--region=' + REGION,
+                   *(['--availability-domain-count=' + str(spread)] if spread else
+                     ['--collocation=collocated', '--max-distance=' + str(self.config['max_distance'])]),
                    '--description=' + rec['description']]
         error = None
         try:
@@ -979,7 +998,8 @@ class Compute:
             raise ComputeError('placement policy attachment mismatch')
         placements = self.state.setdefault('placement_instances', {})
         placements[rec['name']] = placement_evidence(vm)
-        self.state['placement_max_distance'] = self.config['max_distance']
+        self.state['placement_max_distance'] = (None if self.config.get('spread_domains')
+                                                else self.config['max_distance'])
         self._save()
         # The name's number is the slot, unless placement chose the roles.
         index = self.state.get('slots', {}).get(rec['name'], int(rec['name'].rsplit('-', 1)[1]))

@@ -362,7 +362,8 @@ def _placement(value):
     if not isinstance(value, dict) or set(value) != {'max_distance', 'policy', 'instances'}:
         raise RuntimeSafetyError('placement requires max_distance, policy and instances')
     distance = value['max_distance']
-    if type(distance) is not int or distance not in (1, 2, 3):
+    # None records a spread policy, which bounds no distance.
+    if distance is not None and (type(distance) is not int or distance not in (1, 2, 3)):
         raise RuntimeSafetyError('placement max_distance must be 1, 2 or 3')
     policy = value['policy']
     if (not isinstance(policy, dict) or set(policy) != {'name', 'id'}
@@ -669,10 +670,11 @@ def verify_fleet(config, clients, *, terminating=False, starting=False):
         region = r['fleet'][0]['zone'].rsplit('-', 1)[0]
         observed_policy = clients['platform'].request('GET', f'beta/regions/{region}/resourcePolicies/{placement["name"]}')
         group = observed_policy.get('groupPlacementPolicy', {})
-        if (str(observed_policy.get('id')) != str(placement['id'])
-                or group.get('collocation') != 'COLLOCATED'
-                or group.get('maxDistance') not in (1, 2, 3)):
-            raise RuntimeSafetyError('live compact placement policy differs from admitted identity')
+        domains = group.get('availabilityDomainCount')
+        compact = group.get('collocation') == 'COLLOCATED' and group.get('maxDistance') in (1, 2, 3)
+        spread = group.get('collocation') != 'COLLOCATED' and type(domains) is int and 2 <= domains <= 8
+        if str(observed_policy.get('id')) != str(placement['id']) or not (compact or spread):
+            raise RuntimeSafetyError('live placement policy differs from admitted identity')
     observed = {}
     for host in r['fleet']:
         instance = clients['platform'].request('GET', f'beta/zones/{host["zone"]}/instances/{host["name"]}')
