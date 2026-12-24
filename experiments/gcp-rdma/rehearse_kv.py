@@ -59,6 +59,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -1760,8 +1761,8 @@ class ContainerMode:
             with tempfile.NamedTemporaryFile("w", suffix=".json") as stream:
                 json.dump(request["request"], stream)
                 stream.flush()
-                return json.loads(campaign.command([sys.executable, "-B", script, request["operation"],
-                                                    stream.name], timeout=timeout))
+                return json.loads(self.original_command([sys.executable, "-B", script, request["operation"],
+                                                         stream.name], timeout=timeout))
         if action == "snapshot":
             return self.snapshot_host(index, request)
         if action in ("monitor_start", "monitor_stop"):
@@ -2929,8 +2930,10 @@ def run_rehearsal(args, scope, spec, cells):
         (controller.root / "image-receipt.json").write_text(
             json.dumps({"image": args.image, "id": image}, indent=2) + "\n")
         print("[PASS] containers and store: " + ", ".join(fleet.started), flush=True)
-        mode.qualification = run_qualification(controller, mode, cells[0])
-        print("[PASS] five-owner live qualification: " + mode.qualification["cell"], flush=True)
+        # A store case has no live paper cell to derive the probe from.
+        if cells[0].get("case_kind") != "store_trial":
+            mode.qualification = run_qualification(controller, mode, cells[0])
+            print("[PASS] five-owner live qualification: " + mode.qualification["cell"], flush=True)
         progress = []
         for job in cells:
             print("$ cell " + job["case_id"], flush=True)

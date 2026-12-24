@@ -63,7 +63,9 @@ def container(request):
                        f"--peer-urls=http://{address}:2380", f"--advertise-peer-urls=http://{address}:2380",
                        f"--initial-cluster=pd0=http://{address}:2380", "--config=/config/pd.toml"]
     if kind == "kvrocks":
-        return argv + ["--entrypoint", "kvrocks", local.IMAGES["kvrocks"], "-c", "/config/kvrocks.conf"]
+        # The image runs as its own user, which cannot write the directory made here.
+        return argv + ["--user", "0:0", "--entrypoint", "kvrocks", local.IMAGES["kvrocks"],
+                       "-c", "/config/kvrocks.conf"]
     if kind == "tikv":
         return argv + [local.IMAGES["tikv"], "--addr", f"{address}:20160",
                        "--advertise-addr", f"{address}:20160", "--status-addr", f"{address}:20180",

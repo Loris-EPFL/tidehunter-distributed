@@ -17,8 +17,6 @@ import fabric_counters
 import store_trial
 
 SERVER_HOSTS = store_trial.STORAGE_HOSTS
-NVME_QUEUE_COUNT = "5"  # four I/O queues and the admin queue
-NVME_SQSIZE = "127"  # queue size 128, zero based
 CALL_CEILING = 1_000_000_000
 
 
@@ -107,8 +105,10 @@ def server_options(store, data_addresses, pd_address):
             "required_replication_factor": 1, "request_timeout_ms": 10_000}
 
 
-def queue_geometry_problems(sysfs=Path("/sys/class/nvme")):
-    """NVMe-oF controllers whose queues differ from the plan, and how many exist."""
+def queue_geometry_problems(job, sysfs=Path("/sys/class/nvme")):
+    """NVMe-oF controllers whose queues differ from the job's, and how many exist."""
+    # The kernel counts the admin queue and prints the size zero based.
+    planned = (str(job["live_io_queues"] + 1), str(job["live_io_queue_size"] - 1))
     wrong, controllers = [], 0
     for path in sorted(sysfs.glob("nvme*")):
         if (path / "transport").read_text().strip() != "rdma":
@@ -116,7 +116,7 @@ def queue_geometry_problems(sysfs=Path("/sys/class/nvme")):
         controllers += 1
         queues = (path / "queue_count").read_text().strip()
         depth = (path / "sqsize").read_text().strip()
-        if (queues, depth) != (NVME_QUEUE_COUNT, NVME_SQSIZE):
+        if (queues, depth) != planned:
             wrong.append(f"{path.name}: queue_count {queues}, sqsize {depth}")
     return controllers, wrong
 
@@ -284,6 +284,7 @@ def run_client(controller, job, config, directory, deadline_seconds, watch, envi
                 process.kill()
                 process.wait(timeout=60)
     if process.returncode:
+        watch()  # names the failed cell, if the client wrote one
         raise RuntimeError(f"kv-research ended with code {process.returncode}")
 
 
@@ -324,7 +325,7 @@ def run_case(controller, job, api_module):
         def tick():
             # Local rehearsals have no NVMe-oF controller to read.
             if kind == "tidehunter" and not geometry and controller.local_mode is None:
-                controllers, wrong = queue_geometry_problems()
+                controllers, wrong = queue_geometry_problems(job)
                 if wrong:
                     raise RuntimeError("NVMe queues differ from the plan: " + "; ".join(wrong))
                 if controllers >= SERVER_HOSTS:

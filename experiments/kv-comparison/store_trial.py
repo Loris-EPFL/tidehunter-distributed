@@ -54,6 +54,7 @@ _TIKV = {
 # replies before a sync, "synced" waits for its log.
 STORES = {
     "tidehunter": {
+        # `live_io_queues` carries the reads: 8 gave 2.2 times 4 on one owner.
         "kind": "tidehunter", "chart": "memory", "settings": {},
         "job": {"owner_wal_geometry": "paper", "live_io_queues": 4, "live_io_queue_size": 128},
     },
