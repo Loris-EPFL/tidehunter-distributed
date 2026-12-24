@@ -2670,6 +2670,48 @@ async fn a_failed_call_stops_its_cell_and_leaves_no_rate() {
     assert!(!output.join("rate-trace-first.csv").exists());
 }
 
+/// The store-trial controller tells wrong data from other failures by this
+/// counter in `live.prom`, so a corrupted read must reach it under this label.
+#[tokio::test]
+async fn a_corrupted_read_in_a_cell_is_counted_as_a_wrong_value_in_live_metrics() {
+    let guard = result_directory("cells-wrong-value");
+    let output = guard.path().join("result");
+    let mut config = read_test_config();
+    config.phases.preload = true;
+    config.phases.cells = vec![crate::config::CellConfig {
+        name: "read".to_owned(),
+        concurrency: 1,
+        seconds: 3,
+        mix: crate::config::OperationMix {
+            read: 100,
+            ..crate::config::OperationMix::default()
+        },
+        batch_size: None,
+    }];
+    config.dataset.keys = 8;
+    config.execution.concurrency = 1;
+    config.execution.queue_capacity = 4;
+    config.phases.measurement_operations = 1_000_000;
+    config.limits.max_operations = 3_000_000;
+    let mut backend = MemoryBackend::new(true, false);
+    // Qualification reads five times; every measured read is corrupted.
+    backend.fault_from_read = 5;
+    let error = run(backend, config, &output, prometheus::Registry::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("cell read"), "{error}");
+    let metrics = std::fs::read_to_string(output.join("live.prom")).unwrap();
+    assert!(
+        metrics.lines().any(|line| {
+            line.starts_with("kv_comparison_error_total{")
+                && line.contains("outcome=\"wrong_value\"")
+                && !line.ends_with(" 0")
+        }),
+        "{metrics}"
+    );
+}
+
 #[tokio::test]
 async fn measurement_seconds_bounds_a_closed_loop_phase_by_wall_time() {
     let guard = result_directory("measurement-seconds-bound");

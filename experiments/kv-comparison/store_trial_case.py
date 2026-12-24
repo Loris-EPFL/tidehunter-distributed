@@ -143,6 +143,8 @@ def reread(controller, job, options, floors, directory, environment):
     judged = Judge(directory / "result", floors)
     observed = []
 
+    # The cells are judged after the client ended: it stops itself at a failed
+    # call, and only a client that ended on its own has written its last counts.
     def tick():
         if not observed and controller.local_mode is None:
             controllers, wrong = queue_geometry_problems({**job, "live_io_queues": queues})
@@ -150,7 +152,6 @@ def reread(controller, job, options, floors, directory, environment):
                 raise RuntimeError("NVMe queues differ from the plan: " + "; ".join(wrong))
             if controllers >= SERVER_HOSTS:
                 observed.append(controllers)
-        judged()
 
     run_client(controller, job, config, directory, deadline_seconds, tick, environment)
     judged()
@@ -162,16 +163,28 @@ def reread(controller, job, options, floors, directory, environment):
     return found
 
 
-def contained_reread(run, directory, api_module):
+def wrong_values(metrics):
+    """Reads that returned another value than the one written, or a key that
+    should not exist, from the client's live Prometheus text."""
+    return int(sum(float(line.rsplit(" ", 1)[1]) for line in metrics.splitlines()
+                   if line.startswith("kv_comparison_error_total{")
+                   and ('outcome="wrong_value"' in line
+                        or 'outcome="unexpected_present"' in line)))
+
+
+def contained_reread(run, directory):
     """`(cells, None)` of `run()`, or `([], error)` when it failed.
 
     The reread is an extra: its failure must not fail the first case, which would
-    end the window before the other stores run. Wrong data still does.
+    end the window before the other stores run. Wrong data still does, and so
+    does a client that ran and left no counts to rule it out.
     """
     try:
         return run(), None
     except RuntimeError as error:
-        if api_module.reports_wrong_data(directory):
+        result = directory / "result"
+        metrics = result / "live.prom"
+        if result.exists() and (not metrics.is_file() or wrong_values(metrics.read_text())):
             raise
         return [], f"{type(error).__name__}: {error}"[:2000]
 
@@ -459,7 +472,7 @@ def run_case(controller, job, api_module):
             again, error = contained_reread(
                 lambda: reread(controller, job, options, floors, directory / "reread",
                                api_module.environment(controller.config)),
-                directory / "reread", api_module)
+                directory / "reread")
             if error:
                 receipt["reread_error"] = error
                 print(f"store-trial {job['case_id']}: reread failed: {error}", flush=True)

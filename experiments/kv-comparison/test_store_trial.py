@@ -115,23 +115,30 @@ class Settings(unittest.TestCase):
 
 class Admission(unittest.TestCase):
     def test_a_failing_reread_is_recorded_and_only_wrong_data_fails_the_case(self):
-        wrong = [False]
-
-        class Api:
-            @staticmethod
-            def reports_wrong_data(directory):
-                return wrong[0]
-
         def fails():
             raise RuntimeError("the 8 I/O queues were never observed")
 
-        cells, error = store_trial_case.contained_reread(fails, Path("x"), Api)
-        self.assertEqual(cells, [])
-        self.assertIn("never observed", error)
-        wrong[0] = True
-        with self.assertRaises(RuntimeError):
-            store_trial_case.contained_reread(fails, Path("x"), Api)
-        self.assertEqual(store_trial_case.contained_reread(lambda: [1], Path("x"), Api), ([1], None))
+        def counts(outcome):
+            return ('kv_comparison_error_total{backend="tidehunter",operation="read",'
+                    f'outcome="{outcome}",phase="verify_existing_dataset"}} 1\n')
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            # The client never ran.
+            cells, error = store_trial_case.contained_reread(fails, directory)
+            self.assertEqual(cells, [])
+            self.assertIn("never observed", error)
+            (directory / "result").mkdir()
+            with self.assertRaises(RuntimeError):
+                store_trial_case.contained_reread(fails, directory)  # no counts
+            metrics = directory / "result/live.prom"
+            metrics.write_text(counts("error"))
+            self.assertEqual(store_trial_case.contained_reread(fails, directory)[0], [])
+            for outcome in ("wrong_value", "unexpected_present"):
+                metrics.write_text(counts(outcome))
+                with self.assertRaises(RuntimeError):
+                    store_trial_case.contained_reread(fails, directory)
+            self.assertEqual(store_trial_case.contained_reread(lambda: [1], directory), ([1], None))
 
     def test_only_tikv_has_its_own_fill_floor_and_case_limit(self):
         jobs = next_fleet_campaign.cells_for(next_fleet_campaign.TRIAL)
