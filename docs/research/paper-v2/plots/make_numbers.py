@@ -113,6 +113,12 @@ def comparison_values(rows: list) -> dict:
                          and not r["client_limited"])
     if open_valkey != [("valkey_tcp", max(sizes))]:
         raise ValueError(f"unringed Valkey batched points changed: {open_valkey}")
+    # The text says Valkey's measured median was lower at every such size.
+    for store in ("valkey_rdma", "valkey_tcp"):
+        for size in [s for s in (64, 256, 1024, 8192) if s <= max(sizes)]:
+            if (by_key[store, "read-batch", "synced", size]["p50_micros"]
+                    >= by_key["distributed", "read-batch", "memory", size]["p50_micros"]):
+                raise ValueError(f"{store} is not faster at {size}: rewrite the batched-read text")
     theirs = by_key["valkey_tcp", "read-batch", "synced", max(sizes)]
     ours = by_key["distributed", "read-batch", "memory", max(sizes)]
     for name, row in (("valkey", theirs), ("ours", ours)):

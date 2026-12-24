@@ -900,15 +900,18 @@ other stores were measured in November, in short runs, most below one second, an
 on other fleets than TideHunter.}
 
 \ifx\cmpsinglebatch\cmpnorows\else
-\paragraph{Batched reads.} For values of up to \val{cmp.batch.maxsize}~KiB,
-the batched reads of Distributed TideHunter, Cassandra, FoundationDB, Kvrocks,
-TiKV and Garnet carry no ring. There the median latency of those five stores was
-\val{cmp.batch.p50.min} to \val{cmp.batch.p50.max} times that of Distributed
-TideHunter, and their 99th percentile at least \val{cmp.batch.p99.min} times.
-Valkey's batched reads are ringed there except over TCP at
-\val{cmp.batch.maxsize}~KiB, where Valkey's median was
-\val{cmp.batch.valkey.p50}~\us{} against \val{cmp.batch.ours.p50}~\us{}
-distributed, and its 99th percentile \val{cmp.batch.valkey.p99}~\us{} against
+\paragraph{Batched reads.} For values of up to \val{cmp.batch.maxsize}~KiB, the
+client kept at least 14 of its 16 calls in flight for the batched reads of
+Distributed TideHunter, Cassandra, FoundationDB, Kvrocks, TiKV and Garnet. There
+the median latency of those five stores was \val{cmp.batch.p50.min} to
+\val{cmp.batch.p50.max} times that of Distributed TideHunter, and their 99th
+percentile at least \val{cmp.batch.p99.min} times. Valkey's measured median was
+lower than that of Distributed TideHunter at every size up to
+\val{cmp.batch.maxsize}~KiB. All but one of these Valkey points are ringed,
+taken with fewer calls in flight, so we do not rank them; at the unringed one,
+over TCP at \val{cmp.batch.maxsize}~KiB, Valkey's median was
+\val{cmp.batch.valkey.p50}~\us{} against \val{cmp.batch.ours.p50}~\us, and its
+99th percentile \val{cmp.batch.valkey.p99}~\us{} against
 \val{cmp.batch.ours.p99}~\us.
 
 \paragraph{Point reads and writes.} Most points of the point reads and of the
