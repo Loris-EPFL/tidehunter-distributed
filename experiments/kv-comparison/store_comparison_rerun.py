@@ -30,8 +30,8 @@ STANDARD_PROFILES = ("read-concurrent", "write-concurrent", "read-many32")
 CELL_SIZES = OLD_SIZES + CONTRACT_SIZES
 SPEC_OLD = json.loads((HERE / "cloud-campaign.json").read_text())
 FLEET_HOSTS = 6
-REQUIRED_REPEATS = 3
-MAX_REPEATS = 5
+REQUIRED_REPEATS = 2
+MAX_REPEATS = 2
 SEED = 1775
 OLD_JOBS_FIXTURE = HERE / "store_comparison_old_jobs.json"
 
@@ -413,7 +413,7 @@ def main():
                         default=Path("/home/hybr1d/Desktop/PDM/TideHunter/scratch/brief-v5-wt/docs/research/supervisor-brief-v5/data/cross-figure-manifest-v3.json"))
     args = parser.parse_args()
     if not REQUIRED_REPEATS <= args.repeats <= MAX_REPEATS:
-        parser.error("repeats must be 3..5")
+        parser.error("repeats must be 2")
     jobs = make_new_jobs(args.repeats, args.repeat_estimate_seconds)
     diffs = old_reconstruction_diff(jobs, args.populations, args.f2b)
     labels = labels_for(jobs)
@@ -449,8 +449,8 @@ def main():
         json.dumps(preflight_result, indent=2, sort_keys=True) + "\n")
     lines = [
         "# Store comparison rerun plan", "",
-        f"Cases: {len(jobs)} planned, {REQUIRED_REPEATS * 48} required "
-        f"({REQUIRED_REPEATS} repeats x 24 cells x 2 engines).", "",
+        f"Cases: {len(jobs)} planned, {REQUIRED_REPEATS * 38} required "
+        f"({REQUIRED_REPEATS} repeats x 19 cells x 2 engines).", "",
         f"Hard ceiling 2 h / 6 hosts: USD {summary['ceiling_2h']['hard_ceiling_usd']:.2f} "
         f"(compute USD {summary['ceiling_2h']['expected_usd_at_compute']:.2f}).", "",
         "## Cells", "",
