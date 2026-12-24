@@ -158,12 +158,14 @@ fn queue_geometry_admission_requires_exact_readable_kernel_attributes() {
     }
 
     std::fs::write(path.join("queue_count"), "17\n").unwrap();
-    assert_eq!(
-        verify_queue_geometry(path, LiveQueueGeometry::default())
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::InvalidData
-    );
+    let refused = verify_queue_geometry(path, LiveQueueGeometry::default()).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidData, "{refused}");
+    for setting in ["queue_geometry.io_queues", "archive_io_queues"] {
+        assert!(
+            refused.to_string().contains(setting),
+            "the refusal must name {setting}: {refused}"
+        );
+    }
     std::fs::write(path.join("queue_count"), "5\n").unwrap();
     std::fs::write(path.join("sqsize"), "31\n").unwrap();
     assert_eq!(

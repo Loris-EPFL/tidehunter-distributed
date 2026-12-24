@@ -15,8 +15,8 @@ no read threads. Paths are under `tidehunter/src/distributed/`.
 | `read_cache_bytes` | 8 MiB | Coordinator value cache |
 | `live_nvme.queue_geometry.io_queues` | 4 | I/O queues of the current controller, 1 to 16 |
 | `live_nvme.queue_geometry.queue_size` | 128 | Queue size, 2 to 128 |
-| `live_nvme.archive_io_queues` | `io_queues` | I/O queues of the archive controller |
-| `live_nvme.archive_queue_size` | 128 | Archive queue size |
+| `live_nvme.archive_io_queues` | `io_queues`; RDMA: at least `min(8, CPUs)` | I/O queues of the archive controller, 1 to 16; they read the sealed data |
+| `live_nvme.archive_queue_size` | 128; RDMA: 64 above 4 archive queues | Archive queue size, 2 to 128 |
 | `live_nvme.archive_read_io_cap` | none | Cap on the archive I/O queues |
 
 Sources: `remote_db.rs`, `nvmeof/mod.rs`, `tcp/live_client.rs`.
@@ -49,6 +49,11 @@ reads for that long, but not the other owners' own rings.
 - `max_pending_reads` should cover the threads that read at once. More rings
   only hold memory; fewer make callers wait until their deadline.
 - Keep the queue geometry unless a measurement shows queue slots are the limit.
+- On RDMA, the archive queue count limits the reads of sealed data of one owner.
+  A host that must use few queues sets `archive_io_queues`, or
+  `archive_read_io_cap`; a low `queue_geometry.io_queues` alone does not.
+- A kernel that grants fewer queues than asked fails the open. Set
+  `archive_io_queues` or `queue_geometry.io_queues` to the granted count.
 
 ## 4. Find the limit
 

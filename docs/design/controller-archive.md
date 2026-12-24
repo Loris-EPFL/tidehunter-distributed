@@ -246,9 +246,9 @@ dynamic shard or queue headroom.
 
 ```text
 archive geometry = { io_a, poll_a, queue_size qs_a }
-io_a = archive_io_queues if set, else io_read;
+io_a = archive_io_queues if set, else io_read, on RDMA max(io_read, min(8, CPUs));
 io_a = min(io_a, configured_archive_read_io_cap) if set;
-poll_a = poll_read; qs_a = archive_queue_size if set, else 128;
+poll_a = poll_read; qs_a = archive_queue_size if set, else 128, on RDMA 64 when io_a > 4;
 ```
 
 The open validates `archive_io_queues` in 1..=16, `archive_queue_size` in
@@ -302,25 +302,29 @@ sum_owners (C_current_owner + 1) * C_qp_init(io_w,poll_w)
 
 ### Archive `io_a` selection and reconnect reserve
 
-The archive controller serves every sealed generation through one controller,
-so its I/O queue count defaults to the base read geometry: `io_a = io_read`
-unless `archive_io_queues` sets it explicitly. Lanes above the archive queue
-count share archive queues round-robin. `poll_a = poll_read` and `qs_a =
-archive_queue_size` when set, else 128. The archive queue size defaults to 128
-because all namespaces of one archive controller share one blk-mq tag set,
-with `queue_size - 1` tags per hardware context; the old per-generation layout
-had several tag sets per owner, and a shallow depth parks batch reads in
-io-wq. The open validates `archive_io_queues` in 1..=16, `archive_queue_size`
+The archive controller serves every sealed generation through one controller.
+Without `archive_io_queues`, `io_a = io_read` on TCP and
+`max(io_read, min(8, CPUs))` on RDMA, where the queue count limits the read
+rate of an owner. Lanes above the archive queue count share archive queues
+round-robin. `poll_a = poll_read` and `qs_a = archive_queue_size` when set.
+Otherwise `qs_a = 128`, on RDMA 64 when `io_a` is above 4: 8 x 64 has the total
+tags and the owner memory of 4 x 128. The depth stays high because all
+namespaces of one archive controller share one blk-mq tag set, with
+`queue_size - 1` tags per hardware context; the old per-generation layout had
+several tag sets per owner, and a shallow depth parks batch reads in io-wq. The
+open validates `archive_io_queues` in 1..=16, `archive_queue_size`
 in 2..=128 and `archive_read_io_cap` in 1..=16; an invalid explicit value
 fails the open with a typed configuration error. A configured
 `archive_read_io_cap` can only lower `io_a`: `io_a = min(io_a,
 configured_archive_read_io_cap)`. CPU queue count remains a soft preference.
 
-The RDMA budget gate reduces `io_a` only when the base geometry does not fit
-the inequalities above with the extra-current and reconnect reserves. It
-tries `io_a = base_io_a, base_io_a - 1, ..., 1` and selects the first geometry
-that fits; if even `io_a = 1` does not fit, the open fails fast with typed
-`ControllerBudgetExhausted` before archive configfs creation. The chosen
+The RDMA budget gate reduces the geometry only when the base geometry does not
+fit the inequalities above with the extra-current and reconnect reserves. It
+selects the first geometry that fits of: the base; the base count at queue size
+32; `io_a - 1, ..., 1` at queue size 32; one queue of 16; then fewer and
+shallower queues of the current controllers. A step is left out when the base
+queue size is already as low. If the last one does not fit, the open fails fast
+with typed `ControllerBudgetExhausted` before archive configfs creation. The chosen
 geometry is recorded in the open report
 (`LiveArchiveReady.archive_shards[].geometry`) and in `ShardMeta.geometry`;
 archive read, connect, polled and route-evidence paths use that geometry.
