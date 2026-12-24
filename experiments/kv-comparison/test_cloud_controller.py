@@ -198,6 +198,24 @@ class CaseTelemetryTests(unittest.TestCase):
             self.assertFalse((root / "case-telemetry" / "CASE-1").exists())
 
 
+class ForeignRdmaPortTests(unittest.TestCase):
+    def test_only_engine_exports_are_ours(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for port, trtype, subsystem in (("1", "rdma", controller.ENGINE_NQN_PREFIX + "db-x"),
+                                            ("2", "rdma", "nqn.other:data"),
+                                            ("3", "tcp", "nqn.other:data"),
+                                            ("4", "rdma", None)):
+                path = Path(tmp) / port
+                (path / "subsystems").mkdir(parents=True)
+                (path / "addr_trtype").write_text(trtype + "\n")
+                (path / "param_inline_data_size").write_text("16384\n")
+                if subsystem:
+                    (path / "subsystems" / subsystem).mkdir()
+            ports = controller.nvmet_rdma_ports(Path(tmp))
+            self.assertEqual([row["port"] for row in ports], ["1", "2", "4"])
+            self.assertEqual(controller.foreign_rdma_ports(ports), ["2", "4"])
+
+
 class ContinuedWindowTests(unittest.TestCase):
     """The continue/skip semantics a campaign-B window runs under."""
 

@@ -3514,6 +3514,33 @@ def reports_wrong_data(directory):
     return False
 
 
+ENGINE_NQN_PREFIX = "nqn.2026-01.local.tidehunter:"
+
+
+def nvmet_rdma_ports(root=Path("/sys/kernel/config/nvmet/ports")):
+    """Each nvmet RDMA port of this host with its effective in-capsule size."""
+    ports = []
+    for port in sorted(Path(root).glob("*")):
+        if (port / "addr_trtype").read_text().strip() != "rdma":
+            continue
+        subsystems = port / "subsystems"
+        ports.append({
+            "port": port.name,
+            "inline_data_size": int((port / "param_inline_data_size").read_text()),
+            "subsystems": sorted(path.name for path in subsystems.iterdir())
+                          if subsystems.is_dir() else []})
+    return ports
+
+
+def foreign_rdma_ports(ports):
+    """Ports that export anything but engine subsystems. The kernel sizes one
+    card's receive buffers after the port that connects first, so such a port
+    can make the engine's larger in-capsule writes fail."""
+    return [port["port"] for port in ports
+            if not port["subsystems"]
+            or any(not name.startswith(ENGINE_NQN_PREFIX) for name in port["subsystems"])]
+
+
 def guest_operation(config, request, clients, *, local_mode=None):
     action = request.get("action")
     if isinstance(action, str) and action.startswith("sui_restore_"):
@@ -4450,6 +4477,8 @@ def guest_operation(config, request, clients, *, local_mode=None):
                     raise SafetyError("host_setup min_free_kbytes readback mismatch")
         (root / "host-setup.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
         return record
+    if action == "owner_nvmet_ports":
+        return {"nvmet_ports": nvmet_rdma_ports()}
     if action == "owner_anon_sample":
         # The owner process's anonymous RSS under load. The W4 rehearsal records
         # it so the owner page-cache cap can be derived (usable = R/5 + anon).

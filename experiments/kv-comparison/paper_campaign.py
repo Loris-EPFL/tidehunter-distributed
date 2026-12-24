@@ -1867,6 +1867,34 @@ def _read_delta(before, after):
             for index in before}
 
 
+# The coordinator probes every new writable RDMA controller before its first
+# write and logs the result.
+_INLINE_PROBE = re.compile(r"in-capsule writes of \d+ bytes proven \(16 KiB: (yes|no)\)")
+
+
+def require_inline_writes(log_text, controllers):
+    """Refuse a fill whose log lacks a 16 KiB proof for every owner or shows a fallback."""
+    results = _INLINE_PROBE.findall(log_text)
+    if "no" in results or len(results) < controllers:
+        raise RuntimeError(
+            f"16 KiB in-capsule writes not proven: {results.count('yes')} yes, "
+            f"{results.count('no')} no, {controllers} owners")
+
+
+def _require_owner_inline_writes(controller, job, directory, api):
+    """Check the fill's probe lines and record each owner's port size as extra evidence."""
+    ports = [controller.request(owner, {"action": "owner_nvmet_ports", "case_id": job["case_id"]},
+                                case=job["case_id"], timeout=30)["nvmet_ports"]
+             for owner in range(job["owner_count"])]
+    path = directory / "owner-settings.json"
+    settings = json.loads(path.read_text()) if path.is_file() else {}
+    settings["param_inline_data_size"] = [
+        sorted({port["inline_data_size"] for port in owner}) for owner in ports]
+    api.dump(path, settings)
+    require_inline_writes((directory / "fill" / "client.log").read_text(errors="replace"),
+                          job["owner_count"])
+
+
 def _between_phase_sample(controller, job, owner_count):
     """This host's network counters and each owner's CPU and network counters."""
     owners = []
@@ -2659,6 +2687,8 @@ def run_harness_case(controller, job, paper, binary, directory, api):
                          owner_anon_samples=paper.get("owner_anon_samples", 0),
                          owner_count=job.get("owner_count", 0))
         result["fill"] = fill
+        if is_dist and job["backend"] == "tidehunter_nvme_rdma":
+            _require_owner_inline_writes(controller, job, directory, api)
         (directory / "fill-rate.jsonl").write_text(
             (directory / "fill" / "phase-rate.jsonl").read_text())
         if paper["cooldown_seconds"]:

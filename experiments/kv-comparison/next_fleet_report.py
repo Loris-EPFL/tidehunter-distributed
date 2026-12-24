@@ -70,6 +70,9 @@ PAPER_TABLES = (
     ("fabric_requests", "Requests over the fabric per operation, from the engine", "requests"),
     ("netdev", "Cross-check: coordinator RDMA interface bytes per operation", "B"),
     ("irdma", "Cross-check: coordinator irdma operations per operation", "operations"),
+    ("in_rdma_reads_per_write",
+     "RDMA READs the owners sent the coordinator per written value (0: all in capsule)",
+     "operations"),
 )
 RESTORE_TABLES = (
     ("restore_s", "Restore time", "s"),
@@ -360,6 +363,8 @@ def paper_values(case):
             _sum([wire.get("tx_bytes"), wire.get("rx_bytes")]), ops)
         row["irdma"] = 0 if native else _ratio(
             _sum([wire.get(field) for field in fabric_counters.IRDMA if field.startswith("Out")]), ops)
+        row["in_rdma_reads_per_write"] = (None if native or not written else _ratio(
+            wire.get("InRdmaReads"), written / case["job"]["value_size"]))
         row["_netdev_check"] = (None if native or not written else
                                 (wire.get("tx_bytes"), io.get("fabric_write_bytes")))
         row["_sampling"] = (between is not None, phase.get("engine_io") is not None)

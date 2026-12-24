@@ -988,6 +988,12 @@ def admit_fabrics(config, index, clients, root):
             # The coordinator, before any engine runs on it.
             evidence['autoconnect'] = block_autoconnect()
             require_no_engine_controller()
+        elif nvme_requested:
+            import cloud_controller
+            foreign = cloud_controller.foreign_rdma_ports(cloud_controller.nvmet_rdma_ports())
+            if foreign:
+                raise RuntimeSafetyError('nvmet RDMA ports of another export exist on this owner: '
+                                         + ', '.join(foreign))
     if requested:
         if valkey_requested or nvme_requested:
             subprocess.run(['modprobe', 'rdma_cm'], check=True, timeout=30)
