@@ -202,7 +202,8 @@ def admit_sui_tool_engines(tools, revision, repo):
 def check_sui_tool_engine_metadata(manifest):
     """Require every staged Sui restore tool to be bound to recorded engine metadata."""
     files = manifest.get("files") or {}
-    present = [name for name in ("runtime/bin/sui-tool", "runtime/bin/sui-tool-native")
+    present = [name for name in ("runtime/bin/sui-tool", "runtime/bin/sui-tool-native",
+                                 "runtime/bin/sui-node", "runtime/bin/sui-node-native")
                if name in files]
     if not present:
         return None
@@ -922,7 +923,7 @@ def _stage_case_binaries(output, packages, seals):
 
 def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None, spdk_prefix=None, nvmet_fix_prefix=None,
           *, focused=False, focused_valkey=False, case_packages=None, case_binaries=None, sui_tool=None,
-          sui_tool_native=None):
+          sui_tool_native=None, sui_node=None, sui_node_native=None):
     source, receipt = admit_build(snapshot_dir, build_dir, fdb_prefix, valkey_source,
                                   focused=focused, focused_valkey=focused_valkey)
     profile = "focused_valkey" if focused_valkey else "focused"
@@ -950,6 +951,10 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
         sui_tool_paths["sui-tool"] = Path(sui_tool)
     if sui_tool_native is not None:
         sui_tool_paths["sui-tool-native"] = Path(sui_tool_native)
+    if sui_node is not None:
+        sui_tool_paths["sui-node"] = Path(sui_node)
+    if sui_node_native is not None:
+        sui_tool_paths["sui-node-native"] = Path(sui_node_native)
     sui_tool_engine = None
     for name, original in sorted(sui_tool_paths.items()):
         regular(original)
@@ -1231,6 +1236,10 @@ def main():
                       help="seal the Sui fork mainnet restore binary as runtime/bin/sui-tool")
     pack.add_argument("--sui-tool-native", type=Path,
                       help="seal the native single-host Sui restore binary as runtime/bin/sui-tool-native")
+    pack.add_argument("--sui-node", type=Path,
+                      help="seal the Sui fork node of the catch-up cases as runtime/bin/sui-node")
+    pack.add_argument("--sui-node-native", type=Path,
+                      help="seal the node built without sharded-wal as runtime/bin/sui-node-native")
     verify = sub.add_parser("verify")
     choice = verify.add_mutually_exclusive_group(required=True)
     choice.add_argument("--directory", type=Path)
@@ -1254,7 +1263,8 @@ def main():
         result = stage(args.repo, args.snapshot, args.build, args.fdb_prefix, args.output,
                        args.valkey_source, args.spdk_prefix, args.nvmet_fix_prefix,
                        focused=args.focused, focused_valkey=args.focused_valkey,
-                       sui_tool=args.sui_tool, sui_tool_native=args.sui_tool_native)
+                       sui_tool=args.sui_tool, sui_tool_native=args.sui_tool_native,
+                       sui_node=args.sui_node, sui_node_native=args.sui_node_native)
         result = {k: v for k, v in result.items() if k != "files"}
     else:
         if args.archive:

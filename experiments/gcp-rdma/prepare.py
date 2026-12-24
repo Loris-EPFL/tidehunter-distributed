@@ -187,7 +187,7 @@ def wants_paper_client(spec, paper_client=None):
 
 def prepare(engine, output, revision, deadline_seconds, spec_path=None, build_container=None,
             manual_allow_dirty=False, nvmet_fix_prefix=None, paper_client=None, sui_tool=None,
-            sui_tool_native=None):
+            sui_tool_native=None, sui_node=None, sui_node_native=None):
     engine = Path(engine).resolve(strict=True)
     if engine != ROOT:
         raise ValueError('preparer must execute from the selected engine checkout')
@@ -197,6 +197,10 @@ def prepare(engine, output, revision, deadline_seconds, spec_path=None, build_co
         sui_tool_paths["sui-tool"] = Path(sui_tool).resolve(strict=True)
     if sui_tool_native is not None:
         sui_tool_paths["sui-tool-native"] = Path(sui_tool_native).resolve(strict=True)
+    if sui_node is not None:
+        sui_tool_paths["sui-node"] = Path(sui_node).resolve(strict=True)
+    if sui_node_native is not None:
+        sui_tool_paths["sui-node-native"] = Path(sui_node_native).resolve(strict=True)
     sui_tool_engine = (cloud_package.admit_sui_tool_engines(sui_tool_paths, revision, engine)
                        if sui_tool_paths else None)
     frozen_inventory = cloud_package.inventory(engine)
@@ -278,10 +282,16 @@ def prepare(engine, output, revision, deadline_seconds, spec_path=None, build_co
         admit_sui_tool_abi(sui_tool)
     if sui_tool_native is not None:
         admit_sui_tool_abi(sui_tool_native)
+    if sui_node is not None:
+        admit_sui_tool_abi(sui_node)
+    if sui_node_native is not None:
+        admit_sui_tool_abi(sui_node_native)
     package = output / 'package'
     cloud_package.stage(engine, snapshot, build, fdb, package,
                         valkey_source=valkey_source, nvmet_fix_prefix=nvmet_fix_prefix,
-                        sui_tool=sui_tool, sui_tool_native=sui_tool_native, **profile_args)
+                        sui_tool=sui_tool, sui_tool_native=sui_tool_native,
+                        sui_node=sui_node, sui_node_native=sui_node_native,
+                        **profile_args)
     if nvmet_fix_prefix is not None:
         staged = json.loads((package / 'manifest.json').read_text()).get('nvmet_fix') or {}
         if staged.get('module_sha256') != NVMET_FIX_MODULE_SHA256:
@@ -394,6 +404,10 @@ def main():
     parser.add_argument('--admit-transfer', action='store_true')
     parser.add_argument('--manual-allow-dirty', action='store_true',
                         help='allow a frozen dirty checkout only for the reviewed manual KV campaign')
+    parser.add_argument('--sui-node', type=Path,
+                        help='optional Sui fork sui-node to seal at runtime/bin/sui-node')
+    parser.add_argument('--sui-node-native', type=Path,
+                        help='optional node built without sharded-wal, runtime/bin/sui-node-native')
     args = parser.parse_args()
     if args.manual_allow_dirty and args.admit_transfer:
         parser.error('--manual-allow-dirty is only for manual KV preparation')
@@ -405,7 +419,8 @@ def main():
         result = prepare(args.engine, args.output, args.revision, args.deadline, args.spec,
                          args.build_container, manual_allow_dirty=args.manual_allow_dirty,
                          nvmet_fix_prefix=args.nvmet_fix_prefix, sui_tool=args.sui_tool,
-                         sui_tool_native=args.sui_tool_native)
+                         sui_tool_native=args.sui_tool_native, sui_node=args.sui_node,
+                         sui_node_native=args.sui_node_native)
     print(json.dumps(result, sort_keys=True))
 
 
