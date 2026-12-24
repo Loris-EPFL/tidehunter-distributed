@@ -292,9 +292,11 @@ the data of a write with a separate RDMA READ. Data up to the in-capsule size
 travels with the write command and saves that round trip. The kernel target's
 default is 4~KiB; the engine raises it to 16~KiB on its ports, which the owners'
 network ports accept, and the coordinator verifies the size a new connection
-accepts with one write that the target refuses before any I/O. Only the
-in-capsule experiment (Section~\ref{sec:eval-setting}) and the restore used
-the larger size.
+accepts with one write that the target refuses before any I/O. The in-capsule
+experiment (Section~\ref{sec:eval-setting}), the restore
+(Section~\ref{sec:eval-sui}), the runs over the number of owners
+(Section~\ref{sec:eval-scaling}) and Distributed TideHunter in the comparison with
+other stores (Section~\ref{sec:eval-compare}) used the larger size.
 
 \paragraph{Confirmation and publication.} A batch is confirmed when its NVMe-oF
 write completes, which places its bytes in the owner's page cache. The caller
@@ -558,7 +560,10 @@ The evaluation answers eight questions:
 \subsection{Experimental Setup}\label{sec:eval-setup}
 We ran both systems on Google Cloud z4m-highmem-16 machines (16 vCPUs, 128~GB of % config
 memory, one local SSD of 14{,}000~GiB, up to 32~Gbit/s of egress bandwidth per machine~\cite{gcp_z4m}), in one % config
-zone and placement block, with Rocky Linux 9.8 and a CIQ kernel 5.14.0-687. The
+zone, with Rocky Linux 9.8 and a CIQ kernel 5.14.0-687. In Q1 to Q6 the machines
+of a run were in one placement block; the runs over the number of owners and the
+comparison with other stores spread them over availability domains
+(Sections~\ref{sec:eval-scaling} and~\ref{sec:eval-compare}). The
 distributed configuration used one coordinator and five owners connected over
 Google Cloud's RDMA network (Falcon transport, irdma driver), so six machines and
 five data SSDs; single-node TideHunter used one machine and one SSD. The read, write, mix
@@ -589,7 +594,10 @@ the database and measured for 60~seconds. Keys were uniform, writes overwrote % 
 existing keys, mixed workloads issued reads and writes in equal proportion, and
 batches held 16 keys. We report completed calls per second and latency per call.
 At 16~KiB the runs stop at 16 callers; the runs with 64 and 256 callers used 1 and
-4~KiB. Each case ran once. Repeated reads within a case differed by at most
+4~KiB. Each case of Q1 to Q6 ran once; the runs over the number of owners ran each
+workload three times (Section~\ref{sec:eval-scaling}), and
+Section~\ref{sec:eval-compare} describes the comparison with other stores.
+Repeated reads within a case differed by at most
 \val{spread.reads}\% in throughput, writes were not repeated, and we treat
 differences below 10\% as equal.\caveat{One run per case.} We did not vary the % config
 number of owners, except in Q7. No relocation ran during these experiments, and we report no CPU
@@ -602,7 +610,9 @@ configurations with the standard system memory allocator; the in-capsule
 experiment used a later build with the same allocator on a separate set of
 machines. The restore experiment used its own build, with the 16~KiB capsule, a
 matching version of Sui's snapshot restore tool and the jemalloc allocator that
-the Sui node uses. The data files record exact versions.
+the Sui node uses. The runs over the number of owners and over the I/O queues
+used a later build again, with the 16~KiB capsule and the standard system
+allocator, on further sets of machines. The data files record exact versions.
 
 \subsection{Point Reads and Writes (Q1)}\label{sec:eval-point}
 Figures~\ref{fig:throughput} and~\ref{fig:latency} show throughput and latency
@@ -871,7 +881,9 @@ bound from a single caller is \val{scale.read.bound.3}{,}000, above three times
 the one-owner rate, so the callers alone do not explain the gap there. It is
 consistent with fewer reads outstanding at each owner,
 \val{scale.outstanding.1}, \val{scale.outstanding.3} and
-\val{scale.outstanding.5} at one, three and five owners.
+\val{scale.outstanding.5} at one, three and five owners. The number of queues
+grew too, 4, 12 and 20 in all, which fits the queue result of
+Figure~\ref{fig:queues}; the two effects are not separated.
 
 \paragraph{Batched reads.} With 16 callers reading batches of 16 keys, 256 reads
 are outstanding, and the rate grew from

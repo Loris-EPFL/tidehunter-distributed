@@ -138,7 +138,7 @@ at the text width.
 | Point reads, writes, mixes, batches, reads after writes | `69cf3e5c` (both configurations) | standard system allocator |
 | In-capsule writes | `12ad8173` | standard system allocator |
 | Sui restore | `8ae9d54d` (both configurations) | Sui `43081fcdf6`, jemalloc |
-| Throughput over owners | packages `cd601303` and `1c92af72`, same engine sources | 16 KiB in-capsule size, all fleets |
+| Throughput over owners and I/O queues | `cd601303` (`1c92af72` and `8a6bbe55` hold the same engine sources) | standard system allocator, 16 KiB in-capsule size |
 
 The mechanism descriptions and diagrams were checked against the main line
 `w4/e2a-measurement` at `70179a897`.
