@@ -738,6 +738,11 @@ impl LiveTargetManager {
             NvmeofTransport::Tcp => "tcp",
             NvmeofTransport::Rdma => "rdma",
         };
+        // Before `addr_trtype`: the scan of another owner must never see an
+        // RDMA port that does not have its final size yet.
+        if matches!(self.config.transport, NvmeofTransport::Rdma) {
+            self.raise_inline_data_size(&public_port)?;
+        }
         for (p, tr, family, address, service) in [
             (
                 &public_port,
@@ -763,9 +768,6 @@ impl LiveTargetManager {
             ] {
                 self.put(&p.join(key), value)?;
             }
-        }
-        if matches!(self.config.transport, NvmeofTransport::Rdma) {
-            self.raise_inline_data_size(&public_port)?;
         }
         Ok(())
     }
