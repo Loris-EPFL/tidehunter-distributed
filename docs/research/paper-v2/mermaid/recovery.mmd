@@ -1,11 +1,12 @@
 flowchart LR
-  A["Coordinator:<br/>Control Region<br/>Read cell positions,<br/>log offsets<br/>&amp; replay cut"] --> B["Load Last<br/>Durable Index<br/>Snapshot"]
+  A["Coordinator:<br/>Control Region<br/>Cell positions,<br/>log offsets<br/>&amp; replay cut"] --> B["Load Last<br/>Durable Index<br/>Snapshot"]
   B --> C["Merge Owner<br/>Logs in Global<br/>Version Order"]
-  C --> D["Apply Batches from<br/>Cut to First Missing,<br/>Record Dropped<br/>Ends &amp; Serve"]
+  C --> D["Apply from Cut<br/>to First Gap,<br/>Record Dropped<br/>Ends &amp; Serve"]
 
-  J["Owner: Fence<br/>&amp; Drain Previous<br/>Generation"] --> K["Keep Whole<br/>Frames, Discard<br/>Torn Tail"]
+  A -->|"Fence,<br/>replay<br/>position"| J
+  J["Owner: Fence<br/>&amp; Drain<br/>Old Generation"] --> K["Keep Whole<br/>Frames, Drop<br/>Torn Tail"]
   K --> L["Sync, Seal<br/>&amp; Report<br/>Log End"]
-  L -.->|"Records<br/>without values"| C
+  L -.->|"Records,<br/>no values"| C
 
   classDef co fill:#eef3f7,stroke:#5b6b76,color:#152028
   classDef own fill:#f7f2ea,stroke:#8a7458,color:#2a2418

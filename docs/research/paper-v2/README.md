@@ -29,10 +29,10 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
 3. A single-node series that reads the keys of a batch in parallel goes into
    `data/batch-parallel-rows.json` (rows as in `w3-rows.json`, workload
    `read-batch-k16-c16`). The batched-read panels then use it, and
-   `make_numbers.py` defines `p.<size>.<workload>.*`. The "Reads" paragraph of
-   the batched-operations section, its figure caption and its answer describe the
-   sequential series and must be rewritten with it.
-
+   `make_numbers.py` defines `p.<size>.<workload>.*`. The build of `main.tex`
+   then stops on purpose: the batched-read paragraph, its figure caption and its
+   answer describe the sequential series and must be rewritten and approved
+   first. Remove the check after that.
 4. Comparison with other stores: rows in `data/comparison-rows.json`, one per
    store, operation (`read` or `write`), value size and number of callers, with
    `calls_per_second`, `p50_micros` and `p99_micros`; the store names are the
@@ -45,6 +45,12 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
 Open review points are printed in red with `\caveat{...}`. Remove them before
 submission. To build without them, set `\caveatsfalse` in `main.tex` or run
 `pdflatex '\def\hidecaveats{}\input{main}'`.
+
+## Page limit
+
+`\smallfiguresfalse` in `main.tex` (or `\def\dropsmallfigures{}` on the command
+line) drops the in-capsule and after-write figures; the text states their
+results.
 
 ## Diagrams
 
