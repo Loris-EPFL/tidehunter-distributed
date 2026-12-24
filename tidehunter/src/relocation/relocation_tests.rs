@@ -84,14 +84,6 @@ fn any_cell_sharded(db: &Db, ks: KeySpace) -> bool {
     false
 }
 
-fn relocation_removed(metrics: &Metrics, name: &str) -> u64 {
-    metrics
-        .relocation_removed
-        .get_metric_with_label_values(&[name])
-        .unwrap()
-        .get()
-}
-
 fn relocation_cells_processed(metrics: &Metrics, keyspace_name: &str) -> u64 {
     metrics
         .relocation_cells_processed
@@ -878,6 +870,10 @@ fn test_relocation_strategies_produce_identical_results() {
 
         (db_wal, db_index, ks)
     };
+    let first_wal_file = dir1.path().join(format!(
+        "wal_{:016x}",
+        db_wal.wal.min_wal_position() / config.wal_file_size
+    ));
 
     // Run different relocation strategies
     db_wal.rebuild_control_region().unwrap();
@@ -895,20 +891,26 @@ fn test_relocation_strategies_produce_identical_results() {
         assert_eq!(val_wal, val_index, "Databases differ for key {}", key);
     }
 
-    // Verify both processed data (metrics may differ but both should have done work)
-    let wal_removed = relocation_removed(&metrics_wal, "test");
+    // Both strategies must have done work: WAL-based copied live entries
+    // below its target, index-based processed cells. An idle unfiltered
+    // keyspace reaches the processed frontier as its terminal (the fallback in
+    // `relocate_wal_prefix`), so the WAL pass has a whole-file target.
+    let wal_kept = metrics_wal
+        .relocation_kept
+        .with_label_values(&["test"])
+        .get();
     let index_processed = relocation_cells_processed(&metrics_index, "test");
-
-    // WAL-based counts removed entries, index-based counts processed cells
-    // Both should be > 0 indicating work was done
-    assert!(
-        wal_removed > 0,
-        "WAL-based should have processed removed entries"
-    );
+    assert!(wal_kept > 0, "WAL-based should have copied live entries");
     assert!(
         index_processed > 0,
         "Index-based should have processed some cells"
     );
+    db_wal.wait_for_background_threads_to_finish();
+    assert!(
+        !first_wal_file.exists(),
+        "WAL-based should have reclaimed the first WAL file"
+    );
+    db_index.wait_for_background_threads_to_finish();
 }
 
 #[test]
