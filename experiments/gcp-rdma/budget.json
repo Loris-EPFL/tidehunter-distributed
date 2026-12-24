@@ -17,8 +17,15 @@
     },
     "ceiling_numer": 14500,
     "ceiling_denom": 11834,
-    "selection_caps": {
-      "fair_sui_restore": {
+  "selection_notes": {
+   "fair_store_trial": "NOT approved. Ceiling of the 3 h window on four z4m-highmem-16: USD 48.34. watch_stop_usd 0 refuses every admission; the user's yes sets it to 48.34."
+  },
+  "selection_caps": {
+   "fair_store_trial": {
+    "cap_usd": 48.34,
+    "watch_stop_usd": 0.0
+   },
+   "fair_sui_restore": {
         "cap_usd": 2500.0,
         "watch_stop_usd": 2400.0
       },

@@ -219,8 +219,18 @@ def stop(request):
     return {"removed": bool(present), "log": log}
 
 
-ACTIONS = {"start": start, "cluster": cluster, "settings": settings, "blobs": blob_bytes,
-           "net": net_counters, "stop": stop}
+def images(request):
+    """Every server image of the trial is in this host's Docker cache at its
+    pinned digest. The hosts have no route to a registry."""
+    present = {}
+    for name in ("kvrocks", "tikv", "pd"):
+        present[name] = run(["docker", "image", "inspect", "--format", "{{.Id}}",
+                             local.IMAGES[name]]).strip()
+    return {"images": present}
+
+
+ACTIONS = {"images": images, "start": start, "cluster": cluster, "settings": settings,
+           "blobs": blob_bytes, "net": net_counters, "stop": stop}
 
 
 def main(argv):

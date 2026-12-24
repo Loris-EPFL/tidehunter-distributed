@@ -380,6 +380,9 @@ def run_case(controller, job, api_module):
     hosts = Hosts(controller, job, directory, floors)
     try:
         controller.guard()
+        if job.get("check_case"):
+            # Minutes into the window, not after the first store's fill.
+            receipt["images"] = [hosts.call(index, "images") for index in range(-1, SERVER_HOSTS)]
         if kind == "tidehunter":
             options = controller.prepare_tide(job, directory)
         else:
