@@ -128,12 +128,7 @@ fn timed(stress: &Stress) -> u64 {
 }
 
 /// Runs one phase that must fail with `expected` and print no result line.
-fn assert_failed_phase(
-    stress: &Stress,
-    threads: usize,
-    phase: fn(StressThread),
-    expected: &str,
-) {
+fn assert_failed_phase(stress: &Stress, threads: usize, phase: fn(StressThread), expected: &str) {
     let mut report = Report::default();
     match stress.measure(threads, phase, &mut report) {
         Err(failure) => assert_eq!(failure, expected, "the phase names its failure"),
