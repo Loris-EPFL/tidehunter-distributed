@@ -1,0 +1,17 @@
+\begin{tabular}{llrrrr}
+\toprule
+ &  & \multicolumn{2}{c}{Single-node} & \multicolumn{2}{c}{Distributed} \\
+Value & One caller & p50 (\us) & p99 (\us) & p50 (\us) & p99 (\us) \\
+\midrule
+1 KiB & read & 75 & 91 & 105 & 126 \\
+1 KiB & read, polled queues & -- & -- & 141 & 155 \\
+1 KiB & write & 3 & 11 & 39 & 63 \\
+\midrule
+4 KiB & read & 77 & 93 & 108 & 126 \\
+4 KiB & read, polled queues & -- & -- & 141 & 156 \\
+4 KiB & write & 6 & 16 & 49 & 61 \\
+\midrule
+16 KiB & read & 86 & 105 & 121 & 139 \\
+16 KiB & write & 13 & 36 & 58 & 70 \\
+\bottomrule
+\end{tabular}

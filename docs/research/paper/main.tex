@@ -5,6 +5,12 @@
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc,patterns}
 \usepackage{xurl}
+\usepackage[section]{placeins}
+% Let floats share pages with text instead of collecting at the end.
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.75}
 % Captions: italic, smaller, and narrower than the body text so that figure
 % text is visually distinct from the main text.
 \usepackage[font={small,it},labelfont={small,it,bf},width=0.82\textwidth,skip=6pt]{caption}
@@ -14,6 +20,14 @@
 \newcommand{\us}{\ensuremath{\mu\mathrm{s}}}
 \newcommand{\prop}[1]{\textcolor{teal!65!black}{\textbf{#1}}}
 \newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
+% Measured numbers: \val{key}, generated from data/ by plots/make_numbers.py.
+\input{tables/numbers}
+\tikzset{
+  dbox/.style={draw,rounded corners=2pt,align=center,text width=3.1cm,
+    inner sep=4pt,fill=gray!6,font=\small},
+  dar/.style={-{Stealth[length=1.8mm]},thick},
+  darr/.style={{Stealth[length=1.8mm]}-{Stealth[length=1.8mm]},thick},
+  dlab/.style={font=\scriptsize\itshape,align=center}}
 \title{Distributed TideHunter: Architecture and Performance Overview}
 \author{{\rm Loris Tran}\\ EPFL}
 \date{}
@@ -22,33 +36,26 @@
 \onecolumn
 \maketitle
 \begin{abstract}
-Log-structured merge trees dominate persistent key-value storage, but their
-compaction repeatedly rewrites large values and becomes a bottleneck for
-hash-keyed workloads such as content-addressable storage, deduplication, and
+Log-structured merge trees repeatedly rewrite large values during compaction,
+a bottleneck for hash-keyed workloads such as content-addressable storage and
 blockchain state. TideHunter removes value compaction by treating the
-write-ahead log as the permanent value store and keeping a separate, lazily
-flushed index. We present Distributed TideHunter, which scales this write-once
-value layout across machines while preserving single-roundtrip reads
-(Figures~\ref{fig:arch} and \ref{fig:rpath}). A
-coordinator owns the sharded index and a single write order; storage owners
-export their append-only value logs as NVMe over Fabrics namespaces over RDMA.
-Three mechanisms make the design practical. First, leased writes, fencing
-generations, and namespace write protection make one-sided remote block access
-safe under crashes and stale coordinators (Figures~\ref{fig:wpath},
-\ref{fig:recov}, and \ref{fig:reloc}; formal argument in
-Section~\ref{sec:correctness}). Second, a sharded coordinator
-index, optimistic on-disk lookups, tiered caching, and bounded read lanes
-amortize index resolution and admission across callers. Third, parallel
-ordering, per-owner frame packing, write grouping, parallel publication, and
-batched reads amortize coordination and network costs (mechanisms illustrated
-in Figures~\ref{fig:wpath} and \ref{fig:rpath}; isolated mechanism studies
-marked TODO in Section~\ref{sec:performance}). We evaluate the design on
-Google Cloud with a distributed coordinator/owner cluster and a single-host
-native twin; this version reports a distributed-versus-native Sui mainnet
-snapshot restore across phase durations and ingestion/verification rates
-(Figure~\ref{fig:sui-restore}), while unified read/write and value-size
-measurements are pending the same-revision campaign (TODOs in
-Section~\ref{sec:evaluation}).
+write-ahead log as the permanent value store with a separate index. We present
+Distributed TideHunter, which keeps this write-once layout across machines: a
+coordinator holds the sharded index and one version order, and storage owners
+export their value logs as NVMe over Fabrics namespaces over RDMA, so that a
+read costs one remote fetch. Leases, fencing generations and prefix recovery
+make one-sided block access safe under crashes, targeting the guarantees of
+single-node TideHunter and not more. On Google Cloud, one coordinator with
+five owners against one single-node machine (not equal hardware, one run per
+case) reaches \val{read.pct.min}--\val{read.pct.max}\% of single-node point-read
+throughput at 1--16~KiB values; a remote read adds about
+\val{netcost.4k}~\us{}. Single writes with few callers are much slower, because
+single-node acknowledges from local memory, while write batches and large values
+with many callers are faster; batched reads are faster too, against a
+single-node benchmark that reads its keys one at a time. A restore of
+\val{restore.objects.total} objects of a Sui mainnet snapshot takes
+\val{restore.w2-final.minutes}~minutes distributed and
+\val{restore.w2n-je.minutes}~minutes single-node.
 \end{abstract}
 
 \section{Introduction}\label{sec:introduction}
@@ -71,87 +78,55 @@ appended once and never overwritten in place, so write amplification stays
 close to the size of the value itself. This property rests on byte-granular
 appends: records are laid out back to back in a memory-mapped log, so the
 operating system writes each log page once, however small the records in it
-are. A compact, sharded index maps each key
-to its value's log position; a background relocator reclaims space without
-blocking writers, and snapshots record index positions and replay offsets for
-fast restart. On a single machine, this design avoids value compaction and
-does not lose read locality as the log fragments (Figure~\ref{fig:evolution};
-original evaluation~\cite{chursin2026tidehunter}).
+are. A compact, sharded index maps each key to its value's log position; a
+background relocator reclaims space without blocking writers, and snapshots
+record index positions and replay offsets for fast restart. On a single
+machine, this design avoids value compaction and does not lose read locality as
+the log fragments (Figure~\ref{fig:evolution}; original
+evaluation~\cite{chursin2026tidehunter}).
 
 A single-node store is bounded by one machine's SSD capacity and bandwidth.
 Sui's validator state keeps growing, and a validator that must retain more
 history or serve more objects needs storage capacity and I/O parallelism beyond
 what one host can provide. The goal of Distributed TideHunter is to scale
 storage across machines while keeping TideHunter's write-once value layout and
-single-roundtrip read path: a read should still resolve a key in a coordinator
-index and fetch the value with one remote operation (Figures~\ref{fig:arch}
-and \ref{fig:rpath}). Three insights guide the design:
+single-roundtrip read path: a read still resolves a key in a coordinator index
+and fetches the value with one remote operation (Figures~\ref{fig:arch} and
+\ref{fig:rpath}). Three ideas guide the design:
 \begin{enumerate}
 \item \textbf{Keep values write-once and separate from ordering.} Value storage
   remains an append-only log on storage owners; only keys, versions, and
-  physical positions live in the coordinator's index. Moving the index and the
-  ordering point out of the storage nodes preserves the write amplification
-  benefit of TideHunter and avoids compaction of values across the cluster.
-  Because remote storage is written in whole blocks, the coordinator
-  \emph{packs} value frames back to back across blocks instead of giving each
-  value its own block (Section~\ref{sec:packing}); packing is what keeps the
-  near-one write amplification of single-node TideHunter for small values
-  (Figure~\ref{fig:packing} and the bounds in Section~\ref{sec:packing}). The
-  measured write-amplification effect across value sizes is pending the GCP
-  rerun (rerun data pending; benchmark TODO in Section~\ref{sec:packing}).
+  physical positions live in the coordinator's index. Because remote storage
+  is written in whole blocks, the coordinator \emph{packs} value frames back to
+  back across blocks, so that concurrent writes share pages
+  (Section~\ref{sec:packing}).
 \item \textbf{Export raw block namespaces and make one-sided access safe.} Each
   owner exports its WAL files as NVMe over Fabrics (NVMe-oF) namespaces over
-  RDMA. The coordinator reads and writes value frames through the kernel host
-  block path rather than through a target-side key-value server. Because a
-  remote host can write raw blocks, safety depends on leases, fencing
-  generations, namespace write protection, and crash recovery rather than on
-  the transport alone (Figures~\ref{fig:arch} and \ref{fig:wpath}; formal
-  argument in Section~\ref{sec:correctness}).
-\item \textbf{Amortize coordination and network costs explicitly.} A remote
-  read pays for index resolution, request admission, fabric transfer, and
-  verification; a remote write pays for ordering, leasing, packing, and
-  publication. The design hides these costs with parallel ordering and
-  per-owner frame packing, write grouping and parallel publication, bounded
-  read lanes and coalescing, batched multi-key reads, and tier-aware namespace
-  mapping and prefetch. Memory bounds keep both coordinator and owners within
-  a configured footprint (mechanisms drawn in Figures~\ref{fig:wpath} and
-  \ref{fig:rpath}; performance and mechanism TODOs in
-  Sections~\ref{sec:performance} and \ref{sec:evaluation}).
+  RDMA, and the coordinator reads and writes them through the kernel block
+  path. Because a remote host can write raw blocks, safety depends on leases,
+  fencing generations and crash recovery rather than on the transport alone
+  (Section~\ref{sec:correctness}).
+\item \textbf{Keep single-node's contract.} The distributed engine promises
+  what single-node TideHunter promises and nothing stronger where that would
+  cost a wait, a sync or a check on the hot path
+  (Section~\ref{sec:principles}).
 \end{enumerate}
-
-Figure~\ref{fig:sui-restore} summarizes the current distributed-versus-native
-Sui mainnet snapshot restore evaluation: phase durations for input copy,
-accumulation, insertion, backfill, and strict verification, together with
-insertion and verification rates over restore elapsed time. The remaining
-evaluation questions in Section~\ref{sec:evaluation}---remote read cost
-against device floors, caller scaling across 1, 4, and 16~KiB values, batched
-reads, and read-after-write behavior---are pending the same-revision GCP
-campaign and are marked as TODOs in the corresponding sections.
 
 This paper makes the following contributions:
 \begin{itemize}
-\item We present the architecture of Distributed TideHunter, a coordinator and
-  storage-owner design that keeps the write-once value log and the sharded
-  index on separate machines, exports owner WAL files as kernel NVMe-oF
-  namespaces over RDMA, and serves reads with one remote fetch.
-\item We describe the safety mechanisms that make one-sided remote block
-  access correct under failures: leased write extents, monotonic fencing
-  generations, namespace write protection, a page-cache or disk acknowledgement
-  rule, idempotent recovery from an exclusive global cut, and safe file
-  retirement.
-\item We describe the performance mechanisms that amortize remote coordination:
-  small-value packing, pre-written WAL files, write grouping, parallel
-  publication, read admission with lanes and coalescing, batched multi-key
-  reads, and tier-aware namespace prefetch and late-namespace handling
-  (mechanisms are illustrated in Figures~\ref{fig:packing}, \ref{fig:wpath},
-  and \ref{fig:rpath}; isolated mechanism benchmarks without data yet are
-  marked TODO in Section~\ref{sec:performance}).
-\item We evaluate the design on Google Cloud, currently reporting a
-  distributed-versus-native Sui mainnet restore comparison
-  (Figure~\ref{fig:sui-restore}). The unified read/write campaign at 1, 4, and
-  16~KiB values and the remaining mechanism figures are marked as TODOs with
-  their workload, arms, metric, and setup; same-revision rerun data are
-  pending.
+\item the architecture of Distributed TideHunter: a coordinator and storage
+  owners that keep the write-once value log and the sharded index on separate
+  machines and serve a read with one remote fetch;
+\item the safety mechanisms for one-sided remote block access: leased extents,
+  single-use fencing generations, a coordinator lease, prefix recovery across
+  owners, and safe file retirement;
+\item the mechanisms that reduce the cost of remoteness: packed frames,
+  in-capsule writes, grouping of queued batches, caller-side index updates and
+  per-thread read rings;
+\item a measured comparison with single-node TideHunter at 1, 4 and
+  16~KiB values and on a Sui mainnet snapshot restore
+  (Section~\ref{sec:evaluation}), with the failures and limits it showed
+  (Section~\ref{sec:limitations}).
 \end{itemize}
 
 \section{Background and Design Principles}\label{sec:background}
@@ -166,9 +141,7 @@ can reclaim later. Because reads resolve a key through the index and then read
 one log position, log fragmentation does not turn a read into a multi-level
 search. Relocation therefore trades write amplification for disk space only,
 and applications with ample storage can defer or skip it without degrading
-read latency (design summarized in Figure~\ref{fig:evolution} and placed in
-the distributed architecture in Figure~\ref{fig:arch}; original
-study~\cite{chursin2026tidehunter}).
+read latency~\cite{chursin2026tidehunter}.
 
 The index is a \emph{Large Table}: keys are partitioned into contiguous ranges
 called cells, each with its own lock and its own residency state. A cell is
@@ -181,26 +154,17 @@ index blob (L1). This organization allows the index to be larger than RAM
 without a single global lock or a full load on the first write to a cold
 cell.
 
-For uniform keys, TideHunter adds an \emph{optimistic index lookup}. An
-on-disk cell is a sorted array of fixed-size entries, each containing a
-32-byte key and an 8-byte WAL position (40 bytes). Given a query key, the
-engine estimates its byte offset from the key's fractional position in the
-key space, reads a small window of entries around that offset, and binary
-searches the window. If the key is outside the window's key range, the window
-shifts toward the beginning or end of the cell and the process repeats
-(analytical model in Section~\ref{sec:optimistic}). A
-Bloom filter per cell rejects absent keys before the index access, and an LRU
-value cache serves repeated reads from memory. The original TideHunter
-evaluation establishes the benefit of this design for large values and
-identifies a crossover with LSM-trees at small values~\cite{chursin2026tidehunter}.
+For uniform keys, TideHunter adds an \emph{optimistic index lookup}
+(Section~\ref{sec:optimistic}). A per-cell Bloom filter rejects absent keys
+before the index access, and a value cache serves repeated reads from memory.
+The original evaluation establishes the benefit of this design for large values
+and identifies a crossover with LSM-trees at small
+values~\cite{chursin2026tidehunter}.
 
 A \emph{Control Region} stores periodic snapshots of the Large Table: for each
-cell, the position of its latest flushed index blob, a replay position
-recording how much of the Value WAL is reflected in that blob, and a global
-replay-from position equal to the minimum across cells. Owner and coordinator
-recovery start from these positions rather than replaying the entire log
-(recovery procedure in Figure~\ref{fig:recov}; invariant in
-Section~\ref{sec:recovery-proof}). For workloads organized into epochs,
+cell, the position of its latest flushed index blob, and the position from
+which the Value WAL must be replayed. Recovery starts from these positions
+rather than replaying the entire log. For workloads organized into epochs,
 TideHunter can drop entire expired WAL segments, avoiding per-record garbage
 collection when an epoch expires.
 
@@ -217,83 +181,54 @@ access depending on configuration. The kernel target avoids a user-space
 storage server per object, and the initiator can issue reads and writes
 directly to exported namespaces~\cite{li2023rubbledb,sun2025scalio,luo2025nvmeof}.
 
-Distributed TideHunter uses this path to expose owner storage. Each storage
-owner maintains one or more append-only Value WAL files on its local SSD and
-exports them as NVMe-oF namespaces through the kernel target over RDMA. The coordinator connects to the target as an NVMe host and maps each namespace to
-a block device; value frames are read or written as blocks through that
-device. A separate control path manages leases and fences: leases authorize
-the coordinator to append to an extent of a namespace, and fences revoke that
-authorization and write-protect the namespace when a coordinator loses
-authority (topology in Figure~\ref{fig:arch}; safety argument in
-Sections~\ref{sec:fencing} and \ref{sec:leases}). The coordinator also renews
-a time-bounded coordinator lease on every owner, which acts as a failure
-detector.
+Distributed TideHunter uses this path to expose owner storage. Each owner
+keeps append-only Value WAL files on its local SSD and exports them as
+file-backed NVMe-oF namespaces with buffered I/O. The coordinator connects as
+an NVMe host and maps each namespace to a block device. A separate control
+channel over TCP grants leases, fences old epochs, seals files and reports
+synced positions.
 
 \subsection{One-Sided Remote Access and Its Safety Problem}\label{sec:one-sided}
 Exporting raw namespaces gives the coordinator direct, one-sided access to
-owner storage: the owner's CPU does not inspect each value request, and the
+owner storage: the owner's CPU does not serve each value request, and the
 coordinator chooses the exact block range to read or write. That efficiency
-creates a safety problem that a local single-node store does not face. A
-stale coordinator that has been partitioned away may still believe it holds
-write authority and attempt to append to a namespace now owned by its
-successor (a \emph{zombie writer}). An in-flight read may race with file
-retirement or namespace reuse and fetch bytes from a file that no longer
-represents the key (a \emph{stale reader}). A crash may occur after a frame
-has entered a target's page cache but before it reaches stable storage, or
-mid-frame while an owner or coordinator is appending; recovery must
-distinguish complete valid frames from torn tails without resurrecting a later
-batch while losing an earlier one. Multiple coordinators cannot safely share
-raw writable namespaces, and a block write is not by itself an atomic
-key-value batch.
+creates a safety problem that a local single-node store does not face. A stale
+coordinator that has been partitioned away may still believe it holds write
+authority and write into an owner's log (a \emph{zombie writer}). An in-flight
+read may race with file retirement and fetch bytes of a file that no longer
+represents the key (a \emph{stale reader}). A crash may leave a frame in one
+owner's page cache but not yet on disk while a later write is durable on
+another owner; recovery must not keep the later write and lose the earlier
+one. Several coordinators cannot safely share writable namespaces, and a block
+write is not by itself an atomic key-value batch.
 
-Distributed TideHunter addresses these hazards with four coupled ideas.
-First, it keeps a single coordinator order and a single writer per database
-for a given fencing generation. Second, it uses monotonic fencing generations
-and owner-enforced write protection so a stale coordinator cannot write into
-extents owned by a successor; owners reject requests from sealed generations.
-Third, it defines the acknowledgement rule and recovery procedure together:
-native acknowledgements return from the owner's page cache and recovery
-keeps a consistent prefix by using an exclusive durable cut, while
-synchronous acknowledgements wait for a forced disk write and survive a
-crash. Fourth, file retirement is governed by a safe watermark and read
-pinning, so a namespace file cannot be deleted or reused while a live index
-entry, an in-flight read, or a pending overwrite can reach it. These
-mechanisms are described in Section~\ref{sec:correctness}; Figures~\ref{fig:wpath}
-and \ref{fig:recov} illustrate the write acknowledgement and recovery paths,
-and Figures~\ref{fig:rpath} and \ref{fig:reloc} illustrate read pinning and
-safe retirement.
+Distributed TideHunter addresses these hazards with a single coordinator order
+and a single writer per database and fencing generation; frames that carry
+their own checksums and accept exactly whole batches; recovery that keeps an
+exact prefix of the version order across all owners; and retirement of a file
+only when neither recovery nor a reader can still reach it
+(Section~\ref{sec:correctness}).
 
 \subsection{Design Principles}\label{sec:principles}
-TideHunter's storage design can be read as a sequence of steps, each
-addressing a limitation of the previous step. Figure~\ref{fig:evolution}
-summarizes the evolution. We start with an append-only value log, which
-avoids value compaction but makes reads expensive because a key is buried in
-an unordered log. Adding an in-memory index maps each key to its log position
-and removes the scan. Persisting the index as sorted blobs allows datasets
-larger than memory while keeping lookups fast. Relocation reclaims obsolete
-log space by copying live values forward without blocking writers. Snapshots
-record cell index positions and a replay position so recovery does not scan
-the entire WAL. Finally, sharding the index into cells with independent
-residency states and locks removes the global index bottleneck and supports
-lazy loading and flushing.
+\textbf{Contract.} Distributed TideHunter targets the properties of
+single-node TideHunter: a write returns when its bytes are in a page cache
+(here, the owner's), so recent writes can be lost on a power failure in both
+engines; after a crash the database holds a consistent prefix of the write
+order; the value log is synced before the index that names it is saved; a read
+never returns a wrong value; and a batch is atomic. It does not promise more:
+there is no synchronous acknowledgement and no global visibility order across
+concurrent writers, because each would add a wait that single-node does not
+have. Where remoteness forces a difference, a visible error is preferred to a
+silent one.
 
-Distributed TideHunter extends these principles to a cluster. The value log
-stays append-only on storage owners, while ordering, version assignment, and
-the sharded index move to a coordinator. A write batch has exactly one owner
-and is stored as whole frames, so value storage scales across machines without
-replicating or compacting values during normal operation (topology in
-Figure~\ref{fig:arch}; packing layout in Figure~\ref{fig:packing}). Owners
-export their WAL files as NVMe-oF namespaces over RDMA; leases and fencing
-generations authorize one-sided writes to logged extents and prevent stale
-writers (Figure~\ref{fig:wpath}; Sections~\ref{sec:fencing} and
-\ref{sec:leases}). The coordinator keeps a single logical order and records
-the metadata needed to recover a consistent prefix (Figure~\ref{fig:recov};
-Section~\ref{sec:recovery-proof}). The performance mechanisms in
-Section~\ref{sec:performance} then address the costs introduced by placing
-ordering and indexing on a different machine from value storage (mechanism
-drawings in Figures~\ref{fig:wpath} and \ref{fig:rpath}; caller-scaling and
-batched-read evaluation and isolated mechanism TODOs in
-Sections~\ref{sec:evaluation} and \ref{sec:performance}).
+TideHunter's storage design can be read as a sequence of steps, each removing
+a limitation of the previous one (Figure~\ref{fig:evolution}): an append-only
+value log, an in-memory index, a persisted index, relocation, snapshots and a
+sharded index. Distributed TideHunter adds one step: the value log stays
+append-only on storage owners, while ordering, version assignment and the
+sharded index move to a coordinator. A write batch has exactly one owner and
+is stored in one frame, so value storage scales across machines without
+replicating or compacting values.
 
 \begin{figure}[t]
 \centering
@@ -306,7 +241,7 @@ Sections~\ref{sec:evaluation} and \ref{sec:performance}).
 \node[box,below=of s1] (s2) {\textbf{2. In-memory index.} A key-to-position map answers a lookup with one index resolution and one log read.};
 \node[box,below=of s2] (s3) {\textbf{3. Persisted index.} Sorted index blobs and a Control Region let the index exceed RAM while keeping recovery bounded.};
 \node[box,below=of s3] (s4) {\textbf{4. Relocation.} A background worker copies live values forward and reclaims dead log space without blocking writes.};
-\node[box,below=of s4] (s5) {\textbf{5. Snapshots.} The Control Region records flushed cell positions, stream offsets, and an exclusive replay cut.};
+\node[box,below=of s4] (s5) {\textbf{5. Snapshots.} The Control Region records flushed cell positions and the positions replay starts from.};
 \node[box,below=of s5] (s6) {\textbf{6. Sharded cells.} The Large Table shards keys into independently locked cells with lazy loading and flushing; the distributed engine places the index on a coordinator and value WAL namespaces on owners.};
 \draw[ar] (s1)--(s2); \draw[ar] (s2)--(s3); \draw[ar] (s3)--(s4);
 \draw[ar] (s4)--(s5); \draw[ar] (s5)--(s6);
@@ -322,544 +257,286 @@ sharded index (coordinator) from the append-only value namespaces (owners).}
 
 \section{Architecture}\label{sec:architecture}
 Distributed TideHunter separates indexing and ordering from value storage
-across two roles. The \textbf{coordinator} serves reads and writes from
-application threads (callers). It assigns each write batch a logical version,
-maintains the sharded Large Table mapping keys to value positions, and
-coordinates publication and recovery metadata. \textbf{Storage owners} hold
-the values. Each owner maintains append-only Value WAL files on its local SSD
-and exports them as NVMe-oF namespaces over RDMA. Each write batch is placed
-on a single owner rather than replicated across owners; a single coordinator
-orders all writes, and each batch has exactly one home. A separate control
-path grants leases for WAL extents and issues fencing generations, while the
-data path transfers value frames over NVMe-oF. Figure~\ref{fig:arch} shows
-this topology; Sections~\ref{sec:correctness} and \ref{sec:performance} analyze
-the safety and performance properties of this split.
+across two roles (Figure~\ref{fig:arch}). The \textbf{coordinator} serves reads
+and writes from application threads (callers). It assigns each write batch a
+logical version, keeps the sharded Large Table that maps keys to value
+positions, and saves the recovery metadata. \textbf{Storage owners} hold the
+values: each keeps one Value WAL for one partition and leases, seals, syncs and
+retires its files. Values are stored once, without copies on other owners
+(RF1). The data path carries frame writes and value reads over NVMe-oF/RDMA;
+the control path carries lease grants, fences and sync reports over TCP. The
+owner WAL is the only history of the writes; there is no separate receipt log.
 
-The engine assumes machines fail by crashing and that the coordinator and all
-owners are reachable while an operation completes. Reliable connections give
-the data path reliable delivery, no duplication, and no creation for as long
-as a connection lives; a write whose connection is lost stops the database
-rather than continuing with ambiguous buffering. A read is idempotent and can
-reopen a connection and retry, giving the read path a persistent behavior
-across connection failures. The coordinator also renews a time-bounded
-coordinator lease on every owner, which gives a failure detector with strong
-completeness: if the coordinator crashes, every owner suspects it once the
-lease lapses and write-protects its namespaces. Safety holds even when a live
-coordinator is suspected, because the coordinator's own view of the lease
-expires before the owners' view and it checks the lease before each write;
-this relies on bounded clock drift. Together with fences, the lease maintains
-a single writer per database across machines (formal argument in
-Section~\ref{sec:leases}). The crash contract for connection failures is
-argued in Section~\ref{sec:recovery-proof}.
+The engine assumes that machines fail by crashing. A connection that breaks
+with a write outstanding on the data path stops the database rather than
+continuing with a late copy of an older page; the application reopens it.
+An owner failure also stops the database, as a disk failure does on one
+machine.
 
 \begin{figure}[t]
 \centering
-\includegraphics[width=\linewidth]{figures/architecture.pdf}
-\caption{System architecture of Distributed TideHunter. Callers order and
-encode writes concurrently in the coordinator, which places batches in
-per-owner queues and maintains the index. Storage owners expose WAL files as
-NVMe-oF namespaces over RDMA; data-path completion notices travel with value
-frames, and the separate control path grants leases and issues fences.}
+\input{figures/architecture}
+\caption{System architecture. Callers version and encode their batches in the
+coordinator, one sender thread per owner writes frames, and callers update the
+index. Owners export their WAL files as NVMe-oF namespaces over RDMA; a
+separate TCP channel carries leases, fences, seals and sync reports.}
 \label{fig:arch}
 \end{figure}
 
-\subsection{Coordinator Index and the Large Table}\label{sec:large-table}
-The coordinator must keep lookups fast without requiring the entire keyspace
-to reside in RAM. It extends TideHunter's native Large Table with distributed
-version and location metadata. A cell is always in one of the five states
-introduced in Section~\ref{sec:tidehunter}: Empty, Loaded, Unloaded,
-DirtyLoaded, or DirtyUnloaded. For uniform keys, the cell array is
-pre-allocated. Recent writes accumulate in a small in-memory overlay (L0)
-above the cell's sorted on-disk index blob (L1). When a read misses in memory
-and targets an unloaded cell, it performs the optimistic on-disk search
-described in Section~\ref{sec:optimistic}.
-
-Single-node TideHunter stores a compact local WAL pointer per key. In the
-distributed engine, each index entry pairs the key with a 48-byte versioned
-position:
-\[
-\begin{gathered}
-\underbrace{[\text{kind}+\text{op}]}_{4}\;
-\underbrace{[\text{epoch}]}_{8}\;
-\underbrace{[\text{sequence}]}_{8}\;
-\underbrace{[\text{crc}]}_{4}\;\\
-\underbrace{[\text{partition}]}_{4}\;
-\underbrace{[\text{generation}]}_{8}\;
-\underbrace{[\text{offset}]}_{8}\;
-\underbrace{[\text{length}]}_{4}
-\;=\;48\ \text{B}.
-\end{gathered}
-\]
-Separating logical identity from physical location simplifies concurrency
-control. Ordering and equality checks inspect only the logical fields (epoch,
-sequence, and operation index), while compare-and-set updates during
-background relocation match on the physical fields (partition, fencing
-generation, offset, and length). Moving a live value to a new WAL file
-therefore updates its physical pointer without changing which logical write
-won (layout in Figure~\ref{fig:arch}; relocation safety in
-Section~\ref{sec:retire-safety}). The 4-byte CRC-32 covers the value payload
-and is verified on every remote read.
-
-The index on disk is sharded into per-cell sorted blobs. A cell's L0 overlay
-is flushed to a new L1 blob when it grows; the flusher serializes the dirty
-entries, appends the new blob to the coordinator's local index log, and then
-atomically replaces the cell's pointer. Readers continue to use the previous
-blob until that replacement. Because an index blob is stored in an
-append-only log, a flush never overwrites a blob that a concurrent reader may
-be using (design in Figure~\ref{fig:arch}; no isolated foreground-stall
-benchmark yet—see the relocation-stall TODO in Section~\ref{sec:relocation}).
+\subsection{Coordinator Index}\label{sec:large-table}
+The coordinator reuses TideHunter's native Large Table over versioned
+positions. Recent writes accumulate in an in-memory overlay above each cell's
+sorted on-disk index blob, and each cell blob is one entry in the coordinator's
+local index log. Single-node TideHunter stores a WAL offset per key. The
+distributed engine stores a 24-byte position: the owner stream and offset, the
+record length and entry kind, the batch version (epoch and sequence), and the
+operation index within the batch. With 32-byte keys an entry is 56 bytes on
+disk and larger in memory. Separating logical identity from physical location
+simplifies concurrency: order and equality look only at version and operation
+index, so relocation can move a value and re-point its entry with a
+compare-and-set on the physical position without changing which write won. The
+position carries no checksum: the record's own CRC-32 in the log is checked at
+every read, and an address is never reused.
 
 \subsection{Optimistic On-Disk Index Lookup}\label{sec:optimistic}
-When a cell's index resides on disk, loading the entire cell or traversing a
-multi-level directory would turn a cold lookup into a large read. TideHunter
-exploits the uniform key distribution instead. Consider $N$ keys sampled
-uniformly from the key space $[0,2^{256})$ and sorted into an array. For a
-query key $k$, the expected rank is
+When a cell's index resides on disk, loading the entire cell would turn a cold
+lookup into a large read. TideHunter exploits the uniform key distribution
+instead. Consider $N$ keys sampled uniformly from $[0,2^{256})$ and sorted into
+an array of entries of width $w$. For a query key $k$ the expected rank and
+byte offset are
 \[
-\hat{r}(k)=\frac{k}{2^{256}}N,
-\qquad
-\hat{o}(k)=40\,\hat{r}(k),
+\hat{r}(k)=\frac{k}{2^{256}}N,\qquad \hat{o}(k)=w\,\hat{r}(k),
 \]
-and the query engine reads a window of $W$ entries centered at the estimated
-byte offset $\hat{o}(k)$. If $k$ lies within the key range covered by the
-window, binary search finds the entry. Otherwise the window shifts toward the
-beginning or end of the cell based on the key comparison and the process
-repeats; for uniform keys the window converges to the target after a small
-number of shifts.
-
-The statistical justification is the order-statistic distribution. The
-$i$-th smallest of $N$ independent uniform samples on $[0,1)$ follows a
-$\mathrm{Beta}(i, N-i+1)$ distribution, which bounds the key's location with
-confidence intervals around $\hat{r}(k)$. The design reads a window of
-$W=800$ entries, approximately 32~KB, centered at the estimated offset;
-for sorted cells with 10K--100K entries this window contains the target key
-with probability greater than 0.99, and a miss shifts the window in the
-direction indicated by the boundary comparison, typically converging in one
-to three iterations. Choosing $W$ trades bytes read against the probability
-that the first window contains the target key, and a window of this size
-matches the batch-read behavior of SSDs: reading it costs little more than
-reading a single entry because internal device pages and command overhead
-dominate small reads. On-disk entries are fixed-size (40 bytes: a 32-byte key
-and an 8-byte position), so offset arithmetic is direct and requires no
-directory structure. A per-cell Bloom filter rejects absent keys before this
-lookup, and an in-memory LRU value cache serves repeated reads without an
-index access~\cite{chursin2026tidehunter}. This probability and iteration
-bound come from the analytic order-statistic model above, and the lookup path
-is drawn in Figure~\ref{fig:rpath}.
-\todo{Benchmark cold-cell optimistic lookup latency and device bytes read
-versus a loaded cell or full-cell load (distributed five-owner, 4 and 16 KiB
-values, 16 callers, GCP); no figure yet.}
+and the engine reads a window of $W$ entries centred at $\hat{o}(k)$. If $k$
+lies within the window, binary search finds the entry; otherwise the window
+moves towards the beginning or end of the cell and the process repeats. The
+$i$-th smallest of $N$ uniform samples follows a $\mathrm{Beta}(i,N-i+1)$
+distribution, which bounds the key's location around $\hat{r}(k)$. The window
+is $W=800$ entries; for sorted cells of 10K--100K entries it contains the
+target with probability above 0.99~\cite{chursin2026tidehunter}. The entry
+width is $w=40$ bytes in single-node TideHunter and $w=56$ bytes with
+distributed positions.
+\todo{No data: cold-cell optimistic lookup latency and device bytes read versus
+a loaded cell (distributed and single-node). The campaign did not isolate it.}
 
 \subsection{Write Flow}\label{sec:write-flow}
-A write request carries either a single key-value pair or an atomic batch of
-updates. Every write passes through the stages illustrated in
-Figure~\ref{fig:wpath}:
+A write carries one key-value pair or an atomic batch
+(Figure~\ref{fig:wpath}):
 \begin{enumerate}
-\item \textbf{Admission and grouping.} The coordinator bounds pending batches
-  and bytes to apply backpressure, grouping whole batches together as an
-  atomic completeness boundary.
-\item \textbf{Ordering.} A sequencer assigns each batch a unique logical
-  version consisting of an epoch and a sequence number while callers enter
-  concurrently.
-\item \textbf{Leasing.} The coordinator obtains a lease for a WAL extent on
-  the target owner, tagged with the active fencing generation.
-\item \textbf{Network write.} Callers encode complete frames (header, members,
-  and per-member CRCs), and a per-owner sender transmits each ready group in a
-  single NVMe-oF write.
-\item \textbf{Acknowledgement.} The owner signals completion once its progress
-  frontier covers the batch's version:
-  \[
-  \begin{gathered}
-  \operatorname{ack}(b)=\bigl[\,v_b \le F_\tau(o(b))\,\bigr],\\
-  F_{\text{native}}=\text{appended frontier},\\
-  F_{\text{synchronous}}=\text{synced frontier},
-  \end{gathered}
-  \]
-  where $o(b)$ is the batch's owner and $\tau$ is the configured durability
-  tier.
-\item \textbf{Publishing.} The coordinator installs the new entries into the
-  Large Table and advances the published prefix, defined as the highest
-  version below which every batch is visible.
-\item \textbf{Return.} Under the default native visibility contract, the call
-  returns once its own batch's index insert and slot outcome are installed.
-  The contiguous published prefix still advances and serves snapshots, held
-  checkpoints, drain, the durable cut, and recovery; the global-prefix wait
-  remains an explicit opt-in. Read-your-own-writes holds because the batch's
-  own insert precedes the return, as in a single-node store.
+\item \textbf{Choose the owner and admit.} The caller draws two candidate
+  owners, takes the one with fewer unfinished batches, and takes its share of
+  the pending limits (requests, bytes and version slots, in total and per
+  owner). The pending-byte limit bounds coordinator memory and is at most
+  4{,}000~MiB.
+\item \textbf{Version and encode.} The batch gets the next version
+  $(\mathit{epoch},\mathit{sequence})$; the caller encodes its records, one
+  CRC-32 per entry, and queues the batch for the owner.
+\item \textbf{Write.} One sender thread per owner packs queued batches into a
+  frame and writes it into a leased extent of the owner WAL with one NVMe-oF
+  write. The next extent is leased before the current one is full.
+\item \textbf{Confirm.} A batch is confirmed when its own write completed: its
+  bytes are in the owner's page cache. Earlier writes may still be in flight.
+  No fsync is part of it.
+\item \textbf{Apply.} The calling thread inserts its batch into the index and
+  returns. A batch waits for an earlier one only if a range delete covers its
+  keys. Writes of one key may apply in any order; the index keeps the highest
+  $(\mathit{epoch},\mathit{sequence},\mathit{operation})$.
+\item \textbf{Track.} A tracker thread advances the contiguous published
+  prefix, which snapshots, relocation and recovery cuts use.
 \end{enumerate}
-
-Deletes are written as tombstones in the same batch format, with higher
-logical versions superseding lower ones. Off the critical path, each owner
-periodically flushes and seals completed WAL files and records the sealed
-frontier in a durable root record for restart.
-
-Under the global-prefix opt-in these stages give writes a \prop{total order}:
-every caller observes batches becoming visible in version order, and no
-batch becomes visible before all lower versions. The default native
-visibility contract matches single-host TideHunter at batch granularity: a
-batch becomes visible at its own insert and outcome, same-key order is kept by
-the dependency gate, and cross-key order between concurrent batches is
-batch-insert order. \prop{FIFO order} and \prop{causal order} follow from
-real-time version issuance: the sequencer issues versions in real-time order,
-so a write issued after a caller has observed another write always receives a
-higher version. Each batch is also \prop{atomic}: it is stored on one owner as
-whole frames and becomes visible all at once or not at all. Every batch
-carries a unique version, so delivering or replaying its frames more than once
-has no additional effect (\prop{no duplication}). These ordering, visibility,
-and atomicity properties are argued in Section~\ref{sec:ack-vis}; the stages
-above are drawn in Figure~\ref{fig:wpath}.
+Deletes are tombstones in the same format. There is no operation identifier:
+every call is a new write, and a call that ends with an unknown outcome
+returns an error with its version; repeating it writes a second batch.
 
 \begin{figure}[t]
 \centering
-\includegraphics[width=\linewidth]{figures/write-path.pdf}
-\caption{Write path through the coordinator and a storage owner. The control
-path grants leased WAL extents tagged with the current fencing generation;
-data frames travel over NVMe-oF. Native acknowledgement returns once the
-owner appends the frame to its page-cache-backed WAL, while synchronous
-acknowledgement waits for the forced disk write. The coordinator installs the
-new key entries in its index before returning to the caller.}
+\input{figures/write-path}
+\caption{Write path. The caller chooses an owner, versions and encodes the
+batch; the owner's sender thread writes a packed frame; the caller applies its
+own batch to the index after the write completed in the owner's page cache.
+Syncing is separate and ordered before the index is saved.}
 \label{fig:wpath}
 \end{figure}
 
 \subsection{Read Flow}\label{sec:read-flow}
-Reads follow a short lookup hierarchy designed to avoid network hops when data
-is cached and to require at most one remote read on a cache miss
-(Figure~\ref{fig:rpath}):
-\begin{enumerate}
-\item \textbf{Coordinator cache.} If the value is present in the
-  coordinator's local value cache, it is returned immediately with no owner
-  traffic.
-\item \textbf{Index lookup.} On a cache miss, the Large Table resolves the key
-  to its 48-byte position, either directly from memory for a loaded cell or
-  via the optimistic window read for an unloaded cell.
-\item \textbf{Read lane and coalescing.} The request enters a bounded read
-  lane that merges concurrent lookups for the same physical record into a
-  single remote fetch.
-\item \textbf{Grant and pin.} The lane verifies a read grant and pins the
-  target extent so background reclamation cannot delete the underlying file
-  while the read is in flight.
-\item \textbf{Single remote fetch.} The coordinator reads only the exact byte
-  range of the value with one NVMe-oF read.
-\item \textbf{Verification.} The reader checks the CRC-32 stored in the index
-  position against the fetched bytes, decodes the value, inserts it into the
-  cache, and returns.
-\end{enumerate}
-
-If a WAL file is retired between the index lookup and the remote fetch, the
-reader re-resolves the key once through the index to follow any relocation; a
-second miss returns an eviction error. When a scalar read finds its lane idle
-with a valid grant, it executes inline on the caller thread to avoid
-scheduling overhead. Range scans iterate directly over the index; batched
-reads resolve multiple keys in one coordinator call and pipeline their fetches
-as described in Section~\ref{sec:read-batching}.
-
-The CRC check provides \prop{no creation}: a read never returns bytes that no
-write produced. Reads are idempotent, so after a connection failure a read
-lane reopens its session and retries, which gives reads the persistence of a
-\prop{stubborn link}. Read latency decomposes into four terms,
-\[
-T_{\text{get}} = T_{\text{resolve}} + T_{\text{lane}} + T_{\text{fetch}} + T_{\text{verify}},
-\]
-covering cache and index lookup, queueing and coalescing, the NVMe-oF fetch,
-and CRC verification. A coordinator cache hit removes the last three terms
-entirely. This decomposition is analytic; the empirical separation of
-distributed single-caller cost from device floors and its caller scaling are
-pending the same-revision campaign (TODOs in Sections~\ref{sec:eval-read-cost}
-and \ref{sec:eval-scaling}). The lookup structure and fetch path are drawn in
-Figure~\ref{fig:rpath}.
+A read takes the first source that has the value (Figure~\ref{fig:rpath}): the
+per-cell value cache, which holds the latest value of a key; the coordinator's
+read cache; or one read from the owner. For the last, the index resolves the
+key to its position and the calling thread itself issues one NVMe-oF read on
+its own \texttt{io\_uring} ring. It checks the record CRC-32, the record length
+against the position and the key, as single-node does. A file that the
+database retires is handed over with a reader count and a retiring flag, so a
+reader and a retirement cannot miss each other; a read that finds its value
+retired resolves the key once more. A multi-key read resolves and fetches keys
+in pages of 256, so its fetches run concurrently. Iterators read the live
+index at every step, as in single-node. The CRC check gives \prop{no
+creation}: a read never returns bytes that no write produced.
 
 \begin{figure}[t]
 \centering
-\includegraphics[width=\linewidth]{figures/read-path.pdf}
-\caption{Read path. After checking the coordinator value cache and resolving
-the key in the Large Table, a miss enters a read lane that coalesces duplicate
-fetches, verifies a read grant, pins the target extent, performs one
-exact-range NVMe-oF read, and checks the CRC-32. A retired file triggers one
-automatic re-lookup before the reader reports eviction.}
+\input{figures/read-path}
+\caption{Read path. A miss in the caches resolves the key to a versioned
+position and reads exactly that record with one NVMe-oF read issued by the
+caller's thread.}
 \label{fig:rpath}
 \end{figure}
 
 \subsection{Index Flushing and State Snapshots}\label{sec:snapshots}
-A background flusher persists dirty cells to the coordinator's local index log
-without blocking concurrent readers or writers. It captures a cell's dirty
-overlay, writes a new sorted L1 blob, atomically swaps the cell's pointer, and
-drops only the entries covered by that flush's cut. Readers continue using the
-previous blob until the swap completes. Because each L1 blob fits inside one
-index log fragment of size $F_{\text{frag}}$, a fragment holds
-\[
-n_{\text{cell}}=\left\lfloor \frac{F_{\text{frag}}}{k+48}\right\rfloor
-\]
-entries for keys of length $k$. A snapshot in the coordinator's Control
-Region records each cell's latest flushed index position together with each
-owner stream's WAL replay offset and writes them atomically. The minimum cut
-across all cells defines the global starting point for recovery, and the
-snapshot interval bounds the length of the WAL suffix scanned after restart
-(Figure~\ref{fig:recov}; measured recovery-time scaling is a TODO in
-Section~\ref{sec:recovery}).
+A background flusher appends new index blobs to the coordinator's local index
+log and atomically replaces each cell's pointer; readers keep the previous blob
+until then. A snapshot records in the Control Region, for every cell, its
+flushed blob, and for every owner stream the replay start and the end the owner
+had reported synced. The snapshot pass does not freeze a cut: writes that
+happen during it do not accumulate in memory, and the region records the
+highest version it captured, so an open refuses an index above the recovered
+end. A region is stored only after every version it names is published and
+synced on its owner (Section~\ref{sec:ack-vis}).
 
 \subsection{Crash Recovery}\label{sec:recovery}
-Because values and index state live on separate machines, recovery must bring
-both storage owners and the coordinator back to a consistent state after
-abrupt failures (Figure~\ref{fig:recov}). On restart, each owner reads its
-persisted root record and validates the frames inside it. It adopts any
-complete valid frames written beyond the root and discards any torn tail after
-the first invalid frame. Completed WAL files are sealed only after both the
-file data and its directory metadata are synced to disk, and the sealed
-frontier is installed atomically in the root record. If a stream fails to seal
-cleanly, it is marked poisoned and a new fencing generation is reserved on
-reopen.
-
-The coordinator reads its atomic Control Region, which stores the latest
-flushed index position for every cell, the WAL replay starting offset for
-every owner stream (including any retained older generations), and the
-exclusive global cut (the minimum flushed cut across all cells). Recovery
-then proceeds in five steps:
-\begin{enumerate}
-\item open the index store and load the last durable index snapshot;
-\item read each owner's verified WAL stream forward from its recorded replay
-  offset;
-\item merge the streams in global batch-version order;
-\item apply every complete batch at or above the global cut to the index,
-  skipping batches strictly below the cut;
-\item start background flushing, relocation, and log sealing.
-\end{enumerate}
-Because index updates are version-ordered and idempotent, replaying a batch
-that a given cell already flushed leaves the index unchanged. The global cut
-is exclusive, so the batch sitting exactly on the cut is always replayed
-(Figure~\ref{fig:recov}; invariant in Section~\ref{sec:recovery-proof}). Both
-single-owner crash recovery (in both durability tiers) and multi-owner reopen
-follow this procedure.
-\todo{Benchmark recovery time versus WAL suffix/log size and snapshot interval
-(single-owner distributed and five-owner reopen, native and synchronous tiers,
-GCP); no figure yet.}
-
-Recovery provides a \prop{consistent prefix}. Under native (page-cache)
-acknowledgement, each owner can lose a different unsynced suffix after a
-power loss, so a naive replay could keep a later batch while losing an earlier
-one. The coordinator therefore persists a durable cut and checks whether each
-owner ran without interruption; recovery keeps the longest run of versions
-that is certainly complete and discards everything after it. The recovered
-state is always a prefix of the order callers observed, as with one local WAL.
-Under synchronous acknowledgement, every acknowledged batch survives a crash
-(\prop{durability}).
+On open, the coordinator loads the Control Region and fences the old epoch on
+every owner. Each owner scans its unsealed stream from the replay start, keeps
+whole frames up to the first missing or invalid one, syncs what it keeps and
+seals the stream; sealed streams are not read again. The owner sends the
+replayed records without their values, because the index needs only keys and
+positions. The coordinator merges the streams by version and applies whole
+batches above the region cut, up to the first missing batch
+(Figure~\ref{fig:recov}; Section~\ref{sec:recovery-proof}). In the read/write
+campaign at 4~KiB, reopening the database after the load took
+\val{reopen.d.4k.fill}~s (single-node \val{reopen.s.4k.fill}~s), but reopening
+took up to \val{reopen.d.1k.longest}~s after the write workloads at 1~KiB
+(single-node at most \val{reopen.s.1k.longest}~s). We did not measure the
+cause; a likely one is the replay of writes made since the last saved index,
+which both engines do, but distributed replays them over the network.
+\todo{No data: recovery time as a function of WAL suffix length and snapshot
+interval. The campaign recorded only reopen times between workloads.}
 
 \begin{figure}[t]
 \centering
-\includegraphics[width=\linewidth]{figures/recovery.pdf}
-\caption{Owner and coordinator recovery. Each owner validates its local WAL
-frames and discards any incomplete tail before exposing the verified stream
-end. The coordinator reads its last atomic Control Region snapshot, loads the
-last durable index snapshot, and replays the verified owner WAL suffixes in
-global version order from the exclusive cut.}
+\input{figures/recovery}
+\caption{Recovery. Owners fence, scan and seal their streams; the coordinator
+applies the exact prefix of the version order up to the first missing batch.}
 \label{fig:recov}
 \end{figure}
 
 \subsection{Relocation and File Retirement}\label{sec:relocation}
-Since values are appended to immutable WAL segments, overwritten and deleted
-entries must eventually be reclaimed to bound disk usage. A single background
-worker per database performs relocation without taking an exclusive write
-lock, allowing foreground writes to continue uninterrupted
-(Figure~\ref{fig:reloc}):
-\begin{enumerate}
-\item scan the index and apply any application-level retention filters;
-\item copy each surviving live value into the current WAL generation;
-\item wait, with a bounded timeout, until the owners make those copies durable
-  at the pass cut; this step is unnecessary under synchronous acknowledgement
-  because every batch is already durable;
-\item re-point each moved key in the index using a compare-and-set on its
-  exact old physical position;
-\item persist an updated Control Region at the pass cut;
-\item retire the now-dead sealed WAL files.
-\end{enumerate}
-
-The physical compare-and-set preserves safety under concurrent writes: if a
-foreground writer updates a key while relocation is copying it, the physical
-position no longer matches, the relocation update is rejected, and the newer
-write remains intact (\prop{no lost update}). Similarly, if a pass fails to
-persist its Control Region, no old files are retired and the unused copies are
-reclaimed on a later pass. \prop{Eventual reclamation} is a liveness property:
-every dead file is eventually retired, even if a single pass has to leave it
-behind. TideHunter supports both WAL-based relocation, which scans the Value
-WAL from the oldest entries, and index-based relocation, which iterates over
-cells and selects entries below a target cutoff; the distributed engine
-re-points physical positions through the coordinator index and retires owner
-files only after the corresponding safe watermark is reached. Safety and
-liveness of relocation follow from the compare-and-set and watermark argument
-in Section~\ref{sec:retire-safety}; the flow is drawn in
-Figure~\ref{fig:reloc}.
-\todo{Benchmark foreground read/write throughput and p50/p99 latency during
-background relocation or index flushing versus an idle system (five-owner
-distributed, 4 and 16 KiB values, 16 callers, GCP); no figure yet.}
+Since values are appended to immutable WAL files, dead entries must be
+reclaimed. Relocation follows the native WAL-based rules on the owner WALs and
+never blocks writes; one pass runs at a time per database
+(Figure~\ref{fig:reloc}). A pass first waits until the batches up to its cut
+are synced, then works stripe by stripe: copy the live values, re-point each
+entry by compare-and-set on its old position, wait until the copies and the
+newer writes are synced, store a region that contains every re-point, raise the
+relocation start, and delete the files below both starts. A pass copies at
+most a bounded share of each owner's log. A concurrent write changes the
+position first, so the compare-and-set of the relocation fails and the newer
+value stays (\prop{no lost update}). A range delete is one batch in the log;
+only writes to the deleted range wait for it.
+\todo{No data: foreground throughput and latency during relocation or index
+flushing versus an idle system.}
 
 \begin{figure}[t]
 \centering
-\includegraphics[width=\linewidth]{figures/relocation.pdf}
-\caption{Background relocation and file retirement. Live values are copied to
-the current generation, made durable, and atomically re-pointed via
-compare-and-set before dead files behind the safe watermark are retired. If a
-pass cannot reach the durability cut or a file is pinned by a reader or a
-pending write, retirement is deferred to a later pass.}
+\input{figures/relocation}
+\caption{Relocation and retirement. Every step that a later step depends on is
+made durable first; a file that a reader or a pending write holds waits for a
+later pass.}
 \label{fig:reloc}
 \end{figure}
 
 \section{Correctness under Failures}\label{sec:correctness}
-Distributed TideHunter's correctness argument follows the lifetime of a write
-and a read across the coordinator, the owners, and the NVMe-oF data path
-(Figures~\ref{fig:wpath} and \ref{fig:rpath}). The
-design enforces the properties below through coordinated mechanisms rather
-than through transport assumptions; each subsection states the invariant that
-establishes its claim.
+\subsection{Fencing Generations}\label{sec:fencing}
+Every open reserves a fresh, single-use fencing generation in the authority
+manifest, and owners refuse requests of a generation they have sealed, as in
+CORFU~\cite{balakrishnan2012corfu}. A fence write-protects and drains the files
+of the old epoch that are still in use; the drain disables and re-enables each
+namespace, so every write the target had accepted ends before recovery reads.
+Sealed files are opened read-only by the coordinator and are never exported
+writable again. A partitioned or stale coordinator therefore cannot write into
+its successor's log. A successful open removes generations that never served
+and hold no data.
 
-\subsection{Fencing Generations and Write-Protected Namespaces}\label{sec:fencing}
-Each mechanism below operates on the control path drawn in
-Figure~\ref{fig:arch}. Each time a coordinator opens the database, it reserves a fresh, single-use
-fencing generation from the authority manifest. Generations only increase
-(\prop{local monotonicity}), and owners reject requests from a generation they
-have sealed, as in CORFU~\cite{balakrishnan2012corfu}. Every write lease and
-every physical index position carries this generation. A partitioned or stale
-coordinator therefore cannot write into extents owned by its successor: the
-owner refuses requests from a sealed generation, and the namespace of an
-older generation is write-protected at the device or target. Its sealed files
-remain readable but cannot be modified. Once all files of an older generation
-are retired and unpinned, that generation is removed from the manifest.
-
-\subsection{Coordination Leases and Single-Writer Safety}\label{sec:leases}
-The lease protocol uses the coordinator--owner control path in
-Figure~\ref{fig:arch}. Leases have two roles. A \emph{write lease} authorizes the coordinator to
-append to a specific WAL extent on an owner for a bounded interval, tagged
-with the active fencing generation. A time-bounded \emph{coordinator lease}
-renewed on every owner acts as a failure detector. If the coordinator
-crashes, every owner suspects it when its lease lapses and write-protects the
-owner's namespaces. The protocol preserves safety even if a live coordinator
-is suspected: the coordinator's view of its lease expires before the owners'
-view, and the coordinator checks its lease before every write, so it stops
-writing before any owner revokes its permission. This reasoning relies only
-on bounded clock drift. Together, write leases, coordinator leases, and
-fencing generations enforce a single writer per database across machines and
-prevent a stale coordinator from corrupting data.
+\subsection{Coordinator Lease and Single-Writer Safety}\label{sec:leases}
+An owner grants one coordinator a time-bounded lease to write the fenced epoch
+(five seconds by default, configurable from one to thirty). The coordinator
+renews it several times per period and stops writing 500 milliseconds before it
+ends; an owner whose grant passed its end plus one second write-protects the
+files still in use. The
+coordinator's view of the lease thus expires before the owner's, which needs
+only bounded clock drift. A lapse on any owner fails the database, and the
+application reopens it. A control connection that breaks to an owner that kept
+running is resumed within one deadline without rewriting frames; a data path
+lost under outstanding writes stops the database.
 
 \subsection{Acknowledgement, Durability, and Visibility}\label{sec:ack-vis}
-The write stages and acknowledgement rule are drawn in Figure~\ref{fig:wpath}.
-The acknowledgement rule separates durability from visibility. Under the
-native tier, an owner acknowledges a batch once the batch's version is covered
-by its appended frontier, which counts data placed in the owner's page cache;
-the crash-loss set is everything above the owner's synced frontier. Under the
-synchronous tier, an owner acknowledges only after a covering forced disk
-write, so every acknowledged batch survives a crash. The coordinator's
-publication step installs the batch's entries into the Large Table and
-installs the caller-visible outcome. Under the default native visibility
-contract, the caller returns after its own batch's insert and outcome are
-installed; same-key order is preserved by a dependency gate, and cross-key
-order between concurrent batches is batch-insert order. An explicit
-global-prefix mode waits for the contiguous published prefix and provides a
-total version order for all callers. In both modes a batch is atomic: its
-frames are stored on one owner and its entries become visible together or not
-at all. Unique versions make frame replay idempotent (\prop{no duplication}),
-and real-time version issuance preserves FIFO and causal order.
+There is one durability level, the single-node one. A write is confirmed when
+its bytes are in the owner's page cache; a confirmed write is lost if the
+owner loses its page cache before a sync, or if an earlier write of the order
+is lost (below). Each owner syncs its WAL when a fragment is finished, as
+single-node does, when a region store or an explicit flush asks, and on stop.
+The order between syncing and saving the index is the single-node one: the
+stored Control Region names only synced data,
+\[
+\forall v \in \mathrm{versions}(\mathit{region}):\quad
+  \mathrm{end}(v) \le \mathit{synced}(\mathrm{owner}(v)).
+\]
+A returned put is in the index and later reads see it or a newer value
+(\prop{read your writes}). A batch is committed to the index in one
+transaction (\prop{atomicity}). Concurrent batches may become visible in any
+order, as in single-node; snapshots, relocation and recovery use a prefix of
+the version order.
 
 \subsection{Crash Recovery and Consistent Prefix}\label{sec:recovery-proof}
-The recovery procedure is drawn in Figure~\ref{fig:recov}.
-After a crash, every owner validates its persisted root record and adopts
-only complete valid frames beyond it, discarding a torn tail. The coordinator
-loads its last Control Region snapshot and replays the verified owner WAL
-streams in global version order from the exclusive global cut. Applying a
-batch that a cell already flushed is idempotent, and the exclusive cut ensures
-that the batch on the cut is replayed. Under native acknowledgement, owners
-can hold different unsynced suffixes, so the coordinator persists a durable
-cut and uses owner continuity checks to keep only the longest certainly
-complete run of versions; the recovered state is a consistent prefix of the
-order callers observed. Under synchronous acknowledgement, all acknowledged
-batches are present. An owner failure stops the database and the application
-reopens it, matching the behavior of a disk failure on a single machine; a
-coordinator failure ends operations with an error rather than blocking, and a
-restarted coordinator uses a new fencing generation.
+Owners can lose different suffixes of their logs. Let $v^\star$ be the smallest
+version whose batch is not found whole in any owner stream after the region
+cut. Recovery keeps exactly the batches below $v^\star$ and drops every batch
+above it, including confirmed ones; the dropped ends are recorded so that a
+dropped batch never returns. The result is a \prop{consistent prefix} of the
+write order, which is what single-node recovery gives when it stops at the
+first invalid log entry. Damage below a position that was reported synced
+refuses the open instead: synced data is lost, and that must be visible. Every
+batch carries a unique version, so replaying it again has no effect
+(\prop{no duplication}).
 
-\subsection{File Retirement and Relocation Safety}\label{sec:retire-safety}
-The relocation and retirement flow is drawn in Figure~\ref{fig:reloc}.
-A sealed WAL file can be deleted only when no live index entry, in-flight
-read, or unpublished overwrite can still reference it. For each owner stream
-$s$, the coordinator computes a safe retirement watermark
-\[
-W_s = \min\bigl(W_{\text{gc}},\; w_s\bigr),
-\]
-where $W_{\text{gc}}$ is the garbage-collection watermark and $w_s$ is an
-in-memory witness recording the lowest offset still reachable by an active
-read view or pending overwrite. Any file extending past $W_s$ waits for a
-later pass. Because active read views disappear on restart, the witness
-resets cleanly when the coordinator reopens. Relocation updates index entries
-with a physical compare-and-set against the exact old position, so a
-concurrent foreground write invalidates the relocation update and is not lost;
-if a pass fails to persist its updated Control Region, no old files are
-retired and the unused copies are reclaimed later. These rules give safe file
-retirement and eventual reclamation under concurrency and crashes.
+\subsection{File Retirement Safety}\label{sec:retire-safety}
+Let $R_s$ be the relocation start and $P_s$ the replay start stored in the
+Control Region for owner stream $s$. A file of $s$ may be deleted only if it
+ends at or below $\min(R_s, P_s)$, so neither a later pass nor recovery reads
+it, and only after its readers released it. Because relocation raises $R_s$
+only after a stored region contains every re-point, a crash at any step leaves
+either the old entries with their old files or the new entries with their
+synced copies. A file that cannot be deleted yet waits for a later pass, so
+dead space is eventually reclaimed.
 
 \section{Performance Mechanisms}\label{sec:performance}
-Placing value storage on separate machines introduces costs that single-node
-TideHunter does not pay: remote frame transfers, coordinator-side ordering
-and publication, read admission across many callers, and namespace setup and
-memory management. This section describes the mechanisms that keep those
-costs bounded. The mechanisms are described as design choices; their
-qualitative effects are evaluated in Section~\ref{sec:evaluation}; caller
-scaling, value-size, batching, and mechanism-level effects without data yet
-carry explicit TODOs in Sections~\ref{sec:evaluation} and below.
+Placing value storage on separate machines adds costs that single-node
+TideHunter does not pay: a network transfer for every read and write, and
+coordination between the coordinator and owners. This section describes the
+mechanisms that keep these costs bounded; Section~\ref{sec:evaluation} measures
+the system as a whole. Where no measurement isolates a mechanism, we say so.
 
-\subsection{Small-Value Packing and Write Amplification}\label{sec:packing}
-Low write amplification is the defining property of TideHunter: a value is
-written once, at its final position, and never moved by compaction. On a
-single machine this holds for values of every size, because the value log is
-a memory-mapped file written at byte granularity. Records are appended back to
-back, a page of the log fills with as many records as fit, and the operating
-system writes each page to the device once. The bytes that reach the device
-are therefore the record bytes themselves, whatever the value size.
+\subsection{Small-Value Packing}\label{sec:packing}
+On a single machine, TideHunter writes its log through a memory-mapped file at
+byte granularity, so records share pages and each page is written once.
+Distributed TideHunter writes through a block device, which accepts only whole
+pages of size $B=4$~KiB. A naive design gives every frame its own pages: a
+frame with payload $E$ and overhead $H$ costs
+$W_{\text{naive}} = B\lceil (E+H)/B\rceil \ge B$ device bytes, so small values
+are amplified by at least $B/E$.
 
-Distributed TideHunter writes the value log through a block device: the
-coordinator submits writes to an owner's NVMe-oF namespace, and a block device
-accepts only whole blocks of size $B$. A naive design gives every value frame
-its own block range. A frame carrying encoded payload $E$ (key, value, version,
-and checksums) plus framing overhead $H$ then costs
-\[
-W_{\text{naive}} = B\left\lceil\frac{E+H}{B}\right\rceil
-\qquad\text{device bytes, so}\qquad
-A_{\text{naive}} = \frac{W_{\text{naive}}}{E} \;\ge\; \frac{B}{E}.
-\]
-For values much smaller than a block, almost every written byte is padding,
-and the amplification grows as the value shrinks. This is exactly the cost
-that TideHunter was designed to avoid, reintroduced by the block interface.
-
-\emph{Packing} restores the single-node property (Figure~\ref{fig:packing}).
-The coordinator lays value frames back to back in the leased log extent, with
-no padding between frames,
-exactly as the single-node log does. A block can hold the tail of one frame
-and the head of the next. Each owner sender writes, in one transfer, the
-contiguous run of frames that are ready, covering the whole blocks that the run
-touches. Only the two boundary blocks of a run can be partially filled: the
-first block of the run already holds the end of the previous run, so the
-sender writes it again with the previous bytes reproduced in front of the new
-frames, and the last block is padded until the next run continues it. For a
-run of $n$ frames,
+\emph{Packing} restores the single-node layout (Figure~\ref{fig:packing}):
+frames follow each other at their exact length, 8-byte aligned, inside the
+leased extent. A sender writes the frames that are ready with one page write
+that starts at the page boundary and repeats the bytes below its fill point.
+For a write of $n$ records,
 \[
 W_{\text{packed}} \;\le\; \sum_{i=1}^{n}\left(E_i + H\right) + 2B,
 \qquad
 A_{\text{packed}} \;\le\; 1 + \frac{H}{\bar{E}} + \frac{2B}{n\,\bar{E}},
 \]
-where $\bar{E}$ is the mean payload of the run. The padding term is paid once
-per transfer instead of once per value, so it shrinks as more frames share a
-transfer, and the amplification approaches the framing overhead alone, which
-is the bound of the single-node log. Load works in favour of packing: the
-more concurrent writers there are, the more frames are ready when a sender
-starts a transfer, and the larger $n$ becomes. Packing never waits for future
-writes to fill a block: a sender transmits whatever is ready, so a lone writer
-pays the boundary cost and no added latency.
-
-Rewriting a boundary block is safe because it reproduces bytes that are
-already durable and only appends new frames after them; two writes that touch
-the same block are ordered, so the second never races the first. Two further
-mechanisms keep the remaining device work proportional to the record bytes.
-\emph{Pre-written WAL files} are filled with zeros and synced before use, so
-runtime appends are pure overwrites and do not add filesystem allocation
-metadata writes. The page-cache durability tier acknowledges from the owner
-page cache and lets the operating system flush large sequential runs in the
-background instead of forcing a device flush on every reply.
+with $\bar E$ the mean payload. The page cost is paid once per write instead of
+once per record, so it shrinks as more callers share a write. A sender never
+waits for more writes to fill a page: a lone writer pays the page cost and no
+added latency.
 
 \begin{figure}[!t]
 \centering
@@ -895,305 +572,353 @@ only at the end of the run.}
 \label{fig:packing}
 \end{figure}
 
-Figure~\ref{fig:packing} illustrates the difference for a run of small frames.
-The formal bounds above and Figure~\ref{fig:packing} support the packing
-mechanism; isolated measurements of device bytes per value byte and boundary
-latency are pending.
-\todo{Benchmark device bytes written per value byte, packed versus unpacked,
-across 512 B, 1 KiB, 4 KiB, and 16 KiB values, for distributed five-owner and
-native twin, page-cache and synchronous tiers, GCP; include single-caller and
-16-caller write latency; no figure yet.} (rerun data pending for the 1, 4, and
-16 KiB value-size sweep.)
-\todo{Benchmark device metadata writes and write latency with pre-written
-versus runtime-allocated WAL files, and write throughput/p99 latency across
-page-cache and synchronous acknowledgment tiers (five-owner distributed and
-native twin, 4 and 16 KiB writes, 16 callers, GCP); no figure yet.}
+Table~\ref{tab:fabric} shows this on the measured system. A lone writer pays
+whole pages (\val{fabric.d.1k.write-c1} payload bytes per value byte at
+1~KiB); batches of 16 from 16 callers approach one byte per value byte at
+4 and 16~KiB.
 
-\subsection{Write Grouping and Parallel Publication}\label{sec:write-grouping}
-On the write path, ordering assigns a version, leasing reserves log space, and
-each owner sender packs ready frames into transfers. The coordinator's
-publication step is the serialized part that single-host writes do not have:
-the publication pass validates receipts, checks predecessors, admits against
-the fencing snapshot, inserts entries into the sharded rows, installs caller
-outcomes, and advances the published prefix. Several mechanisms amortize this
-work and keep it off the caller's critical path where possible.
+\begin{table}[t]
+\centering
+\input{tables/fabric-bytes}
+\caption{Payload bytes written over the fabric per value byte (distributed,
+engine \texttt{\val{rev.pair}}, uniform overwrites). Data:
+\texttt{data/w1-rows.json}.}
+\label{tab:fabric}
+\end{table}
+\todo{No data: bytes written by the owners' SSDs after writeback, compared with
+single-node. The device counters of the campaign were read at the end of each
+60~s window, when part of the data was still dirty.}
 
-\emph{Write grouping and publication combining} allow the sender and the
-publication path to process the work that has arrived together: a group of
-ready frames is transmitted in one NVMe-oF operation, and a publication pass
-combines the index updates for the batches it serves. Work-conserving sealing
-and deferred finalization reduce queueing waits when a small number of callers
-would otherwise wait for a seal or finalization that adds no throughput.
-These choices trade a small amount of batching latency for fewer transfers
-and fewer publication passes. The write path is drawn in
-Figure~\ref{fig:wpath}; aggregate write scaling and isolated grouping and
-publication effects are pending the same-revision campaign.
-\todo{Benchmark write throughput and p50/p99 latency with publication
-combining on and off, and with parallel publication versus a single publisher
-(five-owner distributed vs native twin, 4 and 16 KiB writes, 16 callers,
-GCP); no figure yet.}
+\subsection{In-Capsule Writes}\label{sec:capsule}
+With NVMe-oF over RDMA, the target normally fetches the data of a write with a
+separate RDMA READ after the command arrives. Data up to a configured
+in-capsule size travels with the command and saves that round trip. The owner's
+RDMA port takes up to 16~KiB in capsule. Because the kernel shares one receive
+size per card between all ports, the advertised value may not be what a
+connection really accepts, and a larger write would end it. The coordinator
+therefore sends, as the first write of every new connection, one write of the
+advertised size that the target must refuse; if the connection dies, the next
+one is limited to 4~KiB. The measured effect is in
+Section~\ref{sec:eval-setting}.
 
-\emph{Parallel publication} removes the single publication lock from the
-acknowledgement path. A harvester thread that owns a batch claims its slot
-with a generation-checked compare-and-set, inserts the batch's entries into
-the sharded Large Table rows, installs the batch's outcome, and wakes the
-caller. An off-path tracker maintains the global state machine: it scans
-slot states, advances the published prefix and durable cut, and completes
-slot resolution and retirement. Retained fencing epochs are read through an
-immutable snapshot, the retry window uses its own short lock, and harvesters
-coordinate drain with an in-flight counter. Slot reuse is gated by a
-finalized bit set by the tracker after it crosses the relevant sequence, and
-the claim operation checks the slot generation so a stale harvester cannot
-claim a reused slot. The design preserves the native acknowledgement rule
-(own batch's insert and outcome) while allowing publication to proceed
-concurrently across harvesters; the tracker remains the single writer of the
-global prefix and floor (Figure~\ref{fig:wpath};
-Section~\ref{sec:ack-vis}).
+\subsection{Grouping and Caller-Side Apply}\label{sec:write-grouping}
+Each owner has one sender thread, which groups the batches queued for it into
+one frame, up to one page write of 16~MiB; a larger batch goes alone. Grouping
+is work-conserving: it takes what is queued and does not wait. After the write
+completes, each caller applies its own batch to the index, as single-node
+callers do, so index work scales with callers rather than with owners.
+\todo{No data: isolated effect of grouping and of the choice between two
+owners (write throughput and latency with each mechanism disabled).}
 
-\subsection{Read Admission, Batching, and Lanes}\label{sec:read-batching}
-Remote reads have a longer critical path than local reads, and a burst of
-callers can queue behind admission and I/O work at the coordinator. The read
-path therefore separates admission from execution and offers several ways to
-serve concurrent demand. A scalar read first checks the coordinator value
-cache and resolves the key in the Large Table. It then enters a bounded read
-lane, which coalesces concurrent lookups for the same physical record,
-verifies a read grant, pins the target extent, and issues one NVMe-oF read.
-When a lane is idle and the read has a valid grant, a scalar read executes
-inline on the caller thread to avoid scheduling overhead; otherwise it queues
-in the lane and is served by the lane worker. Lanes are bounded, so admission
-applies backpressure and keeps read memory within its configured allowance.
-The read path is drawn in Figure~\ref{fig:rpath}; caller scaling and
-lane-count, coalescing, and inline-execution ablations are pending.
+\subsection{Read Path and Batching}\label{sec:read-batching}
+Reads take no permission from a shared table and queue behind no service
+thread: a caller takes a free ring from a pool, issues its read and waits for
+it, with no hand-off between threads.
+Memory is bounded by the number of rings and by a byte allowance, which only
+large values need to reserve. A multi-key read resolves a page of keys and
+issues their reads concurrently, to all owners at once. This trade-off is
+measured in Section~\ref{sec:eval-batched}.
 
-Batched reads amortize coordinator and fabric work across many keys in one
-call. A multi-key call resolves a batch of keys against one consistent cut,
-coalesces duplicates, and pipelines remote fetches instead of paying a full
-resolve-admit-wait cycle per key. The batch's frame carries many keys, so the
-per-key coordinator and queueing cost decreases while the per-call latency
-reflects the whole batch. This trade-off is evaluated in
-Section~\ref{sec:eval-batched}; the batched-read, caller-scaling, and
-single-caller remote-cost figures are pending the same-revision campaign.
-Lane-count, coalescing, and inline-execution effects are not isolated yet.
-Inline reads, lanes, and batched
-calls share the same safety rules: each fetch checks grants, pins the target
-extent, and verifies CRC-32 before returning data
-(Figure~\ref{fig:rpath}; Section~\ref{sec:retire-safety}).
-\todo{Benchmark read throughput and p50/p99 latency with 8 versus 16 read
-lanes, and with coalescing and inline execution on and off (five-owner
-distributed, 1, 16, and 64 callers, 4 and 16 KiB reads, GCP); no figure yet.}
-
-\subsection{Namespace Prefetch and Late-Namespace Handling}\label{sec:prefetch}
-Because each owner exports WAL files as NVMe-oF namespaces, the coordinator's
-first access to a file depends on the namespace being present and on its
-block mappings being usable. Namespace creation and discovery are
-asynchronous with coordinator startup and owner reconnect, and eagerly
-populating every mapping on the open path can stall unrelated operations.
-The coordinator therefore handles namespace lifecycle in two ways. It waits
-for an expected late namespace using the kernel's namespace-arrival
-notification within the operation deadline rather than polling or failing
-immediately; once the namespace appears, it is bound to the owner's stream and
-the operation proceeds. For mapping population, the owner and coordinator
-make prefetch tier-aware: a synchronous owner initiates page population of
-existing writable mappings asynchronously after the durability frontier is
-attached, while a native owner avoids eager population on the open path so
-that opening a namespace does not block coordination. This keeps the hot path for native writes short and gives the synchronous tier the mapping warmth it
-needs for predictable write completion. The data and control paths are drawn in
-Figures~\ref{fig:arch} and \ref{fig:wpath}; these tier-aware behaviors are
-design choices without an isolated measurement yet.
-\todo{Benchmark write latency and completion after owner reconnect or late
-namespace arrival with tier-aware prefetch on and off (five-owner distributed,
-4 and 16 KiB writes, 16 callers, GCP); no figure yet.}
+\subsection{WAL Files and Namespaces}\label{sec:prefetch}
+An owner preallocates a new WAL file without syncing it, as single-node does;
+its data and name become durable with the first barrier that covers it. Files
+that already existed when the owner opened can be zero-filled and synced again
+before reuse. Making a file visible to the coordinator takes milliseconds, so
+the owner's next file is exported when it is reserved, before the first write
+needs it, and the coordinator waits for a late namespace on the kernel's
+device notification within the operation's deadline.
 
 \subsection{Memory Bounds}\label{sec:memory}
-Both the coordinator and the owners operate within configured memory bounds.
-The coordinator bounds its read-path memory with a configurable allowance,
-keeps admission queues bounded, and flushes dirty Large Table cells so the
-index does not require the full keyspace in RAM. The coordinator value cache
-is optional and is disabled in the comparative evaluation so that measurements
-reflect the distributed storage path rather than local RAM hits. Each owner's
-page cache is capped, and the ownership logs and namespace mappings are
-accounted against that cap. Values are pre-written and accessed through
-mappings whose population is controlled by the tier-aware mechanism above;
-the native tier avoids eager population, while the synchronous tier populates
-mappings off the open path. These bounds keep the working set within
-configured limits and make the distributed and native arms comparable in
-available page cache (configured limits in Section~\ref{sec:eval-setup};
-direct memory traces are pending).
-\todo{Measure peak coordinator and owner memory across caller counts and
-configured cache caps to verify the bounds (five-owner distributed and native
-twin, 4 and 16 KiB, GCP); no figure yet.}
+The coordinator bounds pending writes by bytes and requests
+(Section~\ref{sec:write-flow}), pending reads by rings and a byte allowance,
+and index memory by flushing dirty cells. In the read/write campaign the peak
+anonymous memory of the benchmark process was at most \val{mem.d.max}~GiB
+(coordinator) against \val{mem.s.max}~GiB for single-node, both during 1~KiB
+write workloads. The restore of Section~\ref{sec:eval-sui} showed that the
+memory allocator matters as much as these limits.
+\todo{No data: peak coordinator and owner memory as a function of the
+configured limits (pending bytes, read allowance, cache caps).}
 
 \section{Implementation}\label{sec:implementation}
-Distributed TideHunter is implemented in Rust. The coordinator and storage
-owners run as user-space processes on Linux hosts. Owners export Value WAL
-files through the Linux kernel NVMe-oF target over RDMA; the coordinator
-accesses the resulting namespaces through the kernel host block driver and
-uses asynchronous block I/O for remote value frames
-(Figures~\ref{fig:wpath} and \ref{fig:rpath}). The control path carries
-lease grants, fence commands, namespace metadata, and coordinator lease
-renewals between the coordinator and each owner.
-
-Within the coordinator, background threads handle sequencing and publication
-tracking, index flushing, relocation, snapshot creation, and read-lane
-service. Owners run background threads for WAL mapping, segment sealing, and
-synchronization, and use kernel target queues to serve namespace traffic. The
-implementation supports both the native page-cache acknowledgement tier and
-the synchronous disk-acknowledgement tier; the acknowledgement rule is part
-of the write path rather than an application convention. Value frames carry
-per-member CRCs that the reader verifies before returning data, and index
-entries carry the version and physical fields described in
-Section~\ref{sec:large-table}. The same native paths are used to run the Sui
-snapshot restore workload in Section~\ref{sec:eval-sui}, without a separate
-storage engine for that workload (Figure~\ref{fig:sui-restore}).
+Distributed TideHunter is implemented in Rust as a mode of TideHunter. The
+coordinator and owners are user-space processes on Linux; owners export their
+WAL files through the kernel NVMe-oF target, and the coordinator accesses them
+through the kernel host driver with \texttt{io\_uring}. Only standard Linux
+NVMe-oF is used, over RDMA or TCP; control messages use TCP, optionally with
+mutual TLS. Background threads on the coordinator flush and snapshot the index,
+track the published prefix, renew leases and relocate; each owner has a syncer
+thread for its WAL. An adapter with Sui's store interface lets \texttt{sui-tool}
+restore a snapshot into either a single-node or a distributed database.
 
 \section{Experimental Evaluation}\label{sec:evaluation}
-Our evaluation answers the following questions:
+We answer:
 \begin{enumerate}
-\item What does one remote read cost over the local device floor?
-\item How do reads and writes scale with concurrent callers, distributed
-  versus single-node?
-\item Do batched reads recover throughput?
+\item What does one remote operation cost over single-node?
+\item How do reads, writes and mixes scale with callers at 1, 4 and 16~KiB?
+\item What do batched calls gain?
 \item Are reads after heavy writes as fast as before?
-\item How do distributed and native Sui mainnet restores compare by phase and
-  rate?
+\item What does sending write data with the command change?
+\item How do distributed and single-node Sui mainnet restores compare?
 \end{enumerate}
-This version reports the distributed-versus-native Sui mainnet restore
-comparison (Figure~\ref{fig:sui-restore}); the unified read/write campaign at
-1, 4, and 16~KiB values and the mechanism figures below are pending the
-same-revision GCP campaign.
-\todo{Populate the same-revision GCP campaign figures for 1, 4, and 16 KiB
-values (distributed five-owner and native twin; 4+16 KiB and 1 KiB arms; GCP
-z4m-highmem-16, same engine revision): read, write, and mixed caller sweeps
-with throughput, p50/p99 latency, and device bytes written per value byte.
-(rerun data pending)}
 
 \subsection{Setup}\label{sec:eval-setup}
-All experiments use Google Cloud \texttt{z4m-highmem-16} hosts in % config
-\texttt{us-central1} with kernel NVMe-oF over RDMA; separate floor-control
-runs use the same machine class and region. Each host has 16 vCPUs and 128~GiB % config
-of memory and a local NVMe SSD. % config
-The distributed arm runs one coordinator and five storage owners on separate
-hosts; the native arm is a single-host twin with the coordinator and storage
-in one process and one local SSD. Both arms use the same engine revision for
-distributed-versus-native comparisons. The coordinator value cache is
-disabled in all comparative runs. % config
-The storage layer's page-cache cap is set to the device tier: 16~GiB per owner % config
-across five owners for the distributed arm and 80~GiB for the native twin, % config
-so both arms have the same total page-cache budget and the dataset exceeds
-RAM. % config
-Dirty-page limits are configured for the hosts, and the experimental host
-setup is recorded per campaign.
+All runs use Google Cloud \texttt{z4m-highmem-16} hosts (16 vCPUs, 128~GB of % config
+memory, one local NVMe device) in \texttt{us-central1}. The distributed arm is % config
+one coordinator and five owners on separate hosts, connected with NVMe-oF over
+RDMA; the single-node arm is one host. The owners' page cache is capped at
+16~GiB each and the single-node host at 80~GiB, so both arms have the same % config
+total cache. The coordinator read cache is disabled.
 
-The pending unified distributed and native campaign runs the pair side by side
-on one engine revision at 1, 4, and 16~KiB values with 32-byte keys; each
-case pre-fills a logical dataset before the measurement phase, with 16 callers % config
-unless a caller sweep varies the count. % config
-Each workload runs for a fixed measurement window after the fill phase, with
-per-call median and tail percentiles and completed-call throughput. % config
-Sweeps vary callers; batched-read workloads vary keys per call, and the 50/50 % config
-mixed workload issues equal proportions of reads and writes. % config
-Floor controls use repeated runs and show mean and min--max whiskers across
-repetitions.
+\textbf{Engine revisions.} The runs do not share one revision:
+\begin{itemize}
+\item the 1, 4 and 16~KiB read/write pair, and the restores with the standard
+  allocator and the diagnostic restore, use engine \texttt{\val{rev.pair}};
+  both arms of the pair run the same benchmark binary. It lacks the
+  in-capsule setting of Section~\ref{sec:capsule};
+\item the ``new write setting'' rows of Section~\ref{sec:eval-setting} use the
+  later engine \texttt{\val{rev.setting}}, on other hosts;
+\item the final restore pair uses engine \texttt{\val{rev.final}} with the Sui
+  tool at \texttt{43081fcdf6}, the jemalloc allocator and Sui's original
+  batches in both arms. % config
+\end{itemize}
+The mechanisms of Section~\ref{sec:performance} describe the current main line,
+which includes the changes after \texttt{\val{rev.pair}}.
 
-The Sui restore comparison runs the five-owner distributed arm and the native
-single-host twin on the mainnet epoch-1287 formal snapshot from a bucket into a
-local database. % config
-The snapshot contains about 772.6 million objects; both arms use eight % config
-parallel chunks, 32 parallel downloads, eight parallel ingest workers, and 16 % config
-strict-verification threads with an 8~GiB memory reserve. % config
-Input copy time is recorded separately from restore phase timing and rates.
-Progress samples record input bytes, inserted objects, checkpoint fetches, and
-verified objects; phase durations and rates in Section~\ref{sec:eval-sui} are
-derived from those samples and the restore's phase events.
+\textbf{Read/write workloads.} For each value size, 32-byte keys and about % config
+350~GB of values (\val{data.4k.gb}~GB at 4~KiB) are loaded first, far more % config
+than the cache. Each workload then runs in a new process: reopen, a pause, and
+a 60~s measurement. Keys are chosen uniformly; writes overwrite existing keys; % config
+the mix is half reads and half writes; batches have 16 keys. Throughput counts % config
+calls, so a batch counts once, and keys/s counts keys. Latency is per call.
+Each case ran once. Two runs of one read workload within a cell differ by at
+most \val{spread.reads}\% in throughput, and we treat differences below % config
+10\% as not real. Six machines with five owner SSDs run against one machine % config
+with one SSD: this is not a comparison at equal hardware. A write is
+acknowledged when the value is in the owner's memory (distributed) or in local
+memory (single-node); recent writes can be lost on a power failure in both, and
+no value is replicated. All numbers in this section come from
+\texttt{data/} as generated by \texttt{plots/}.
 
-\subsection{Remote Read Cost over Device Floors}\label{sec:eval-read-cost}
-Question 1 asks what one remote read costs relative to the local device floor.
-The figure for this version is pending the same-revision campaign (rerun data
-pending).
-\todo{Build the remote-read-cost figure at 4 KiB: local SSD QD1 direct fio
-floor, kernel NVMe-oF QD1 fio floors with interrupt and polled queues, native
-TideHunter single-caller read, and distributed five-owner TideHunter
-single-caller read; metrics p50 and p99 latency; GCP z4m-highmem-16 with
-separate floor controls on the same machine class and region.
-(rerun data pending)}
+\textbf{Sui restore.} \texttt{sui-tool} restores the formal mainnet snapshot of % config
+epoch 1287 (\val{restore.objects.total} objects) from local files into a
+database and strictly verifies every object. Both arms use eight parallel
+chunks, 32 downloads, 14 ingest workers and 16 verification threads. Restore % config
+time starts after the input is copied to the coordinator
+(about \val{restore.w2-final.copyminutes}~minutes, not included).
+
+\subsection{One Operation at a Time}\label{sec:eval-read-cost}
+\begin{table}[!htbp]
+\centering
+\input{tables/latency}
+\caption{Latency of one caller (engine \texttt{\val{rev.pair}}). ``Polled
+queues'' polls the NVMe completion queue instead of sleeping; it was measured
+only distributed. Data: \texttt{data/w1-rows.json},
+\texttt{data/w3-rows.json}.}
+\label{tab:latency}
+\end{table}
+A single remote read adds about \val{netcost.1k} to \val{netcost.16k}~\us{}
+to a single-node read at the median (Table~\ref{tab:latency}). A single write
+is much slower: single-node returns from a copy into its own page cache, while
+the distributed write crosses the network. Polling the completion queue, which
+we expected to shorten the remote read, made it slower
+(\val{d.4k.sweep-read-c1-polled.p50} against \val{d.4k.read-c1.p50}~\us{} at
+4~KiB); the option has since been removed.
+\todo{No data: device floor (local SSD and NVMe-oF reads with fio) on the same
+hosts and host setup as this campaign, to separate engine cost from device and
+fabric cost.}
 
 \subsection{Scaling with Concurrent Callers}\label{sec:eval-scaling}
-Question 2 concerns caller scaling across 1, 4, and 16~KiB values. The
-same-revision read and write scaling figures are pending the campaign (rerun
-data pending).
-\todo{Build 1, 4, and 16 KiB caller-scaling figures for read, write, and 50/50
-mixed workloads: distributed five-owner and native single-host twin; metrics
-throughput, p50/p99 latency, and device bytes written per value byte; GCP
-z4m-highmem-16, same engine revision, coordinator cache disabled.
-(rerun data pending)}
+Figures~\ref{fig:scale1k}--\ref{fig:scale16k} show throughput and median and
+tail latency over the number of callers; Table~\ref{tab:ratios} summarises the
+ratios.
 
-\subsection{Batched Reads}\label{sec:eval-batched}
-Question 3 asks whether batched reads recover throughput. The batched-read
-figure is pending the same-revision campaign (rerun data pending).
-\todo{Build the batched-read figure at 4 KiB (and additional available value
-sizes): keys per call 1, 4, 16, and 64; distributed five-owner and native
-single-host twin; metrics aggregate keys/s and per-call p50/p99 latency; 16
-callers, GCP z4m-highmem-16; rerun data pending.}
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/eval-scaling-1k.pdf}
+\caption{1~KiB values: throughput (top) and latency p50 solid, p99 dashed
+(bottom) for point reads, overwrites and a 50/50 mix, over callers. Data:
+\texttt{data/w1-rows.json} (distributed), \texttt{data/w3-rows.json}
+(single-node).}
+\label{fig:scale1k}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/eval-scaling-4k.pdf}
+\caption{4~KiB values; panels and data as in Figure~\ref{fig:scale1k}.}
+\label{fig:scale4k}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/eval-scaling-16k.pdf}
+\caption{16~KiB values; panels and data as in Figure~\ref{fig:scale1k}. No
+runs above 16 callers at this size.}
+\label{fig:scale16k}
+\end{figure}
+
+\begin{table}[!htbp]
+\centering
+\input{tables/ratios}
+\caption{Distributed throughput divided by single-node throughput (engine
+\texttt{\val{rev.pair}}). Dashes: not measured. Data:
+\texttt{data/w1-rows.json}, \texttt{data/w3-rows.json}.}
+\label{tab:ratios}
+\end{table}
+
+\textbf{Reads.} Both arms scale with callers, and distributed stays at
+\val{read.pct.min}--\val{read.pct.max}\% of single-node at every caller count
+and value size. Median latency is nearly flat up to 64 callers in both arms and
+rises at 256.
+
+\textbf{Writes.} With few callers single-node is far ahead: at 1~KiB one
+single-node caller writes \val{s.1k.write-c1.ops} values per second against
+\val{d.1k.write-c1.ops}. Single-node throughput stops growing early: for 4 and
+16~KiB values with eight or more callers, and for batches, it writes
+\val{plateau.min}--\val{plateau.max}~GB of values per second. This ceiling is
+consistent with its one SSD; we did not measure the device's write limit.
+Distributed writes keep growing with callers and spread over five owners, so
+they pass single-node at 64 callers for 4~KiB
+(\val{times.4k.sweep-write-c64}$\times$) and at 8 callers for 16~KiB
+(\val{times.16k.write-c16}$\times$ at 16 callers). At 1~KiB single puts stay
+behind.
+
+\textbf{Mixed.} The mix has one latency distribution; reads and writes are not
+split. Distributed is slower at 1 and 4~KiB. At 16~KiB it is slower at 8
+callers (ratio \val{ratio.16k.mix50-c8}) and ahead at 16
+(\val{ratio.16k.mix50-c16}).
+
+\subsection{Batched Calls}\label{sec:eval-batched}
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/eval-batches.pdf}
+\caption{Batches of 16 keys against single-key calls, 16 callers: keys per
+second and latency per call (bar p50, mark p99). Single-node has no
+multi-key read in this benchmark, so its batched read is 16 sequential gets.
+Data: \texttt{data/w1-rows.json}, \texttt{data/w3-rows.json}.}
+\label{fig:batches}
+\end{figure}
+Write batches are faster distributed at all three sizes
+(\val{times.1k.write-batch-k16-c16}$\times$ at 1~KiB,
+\val{times.4k.write-batch-k16-c16}$\times$ at 4~KiB and
+\val{times.16k.write-batch-k16-c16}$\times$ at 16~KiB;
+Figure~\ref{fig:batches}). At 4 and 16~KiB single-node write batches also have
+long tails (p99 \val{s.4k.write-batch-k16-c16.p99} and
+\val{s.16k.write-batch-k16-c16.p99}~\us{}); we did not investigate them.
+
+Batched reads are \val{times.16k.read-batch-k16-c16} to
+\val{times.1k.read-batch-k16-c16}$\times$ faster distributed, but this compares
+APIs, not only engines: the benchmark has no multi-key read for single-node
+TideHunter, which therefore performs 16 reads one after the other in each
+call, while the distributed call issues them concurrently. A single-node read
+batch costs about 16 single reads (\val{s.4k.read-batch-k16-c16.p50}~\us{} at
+4~KiB). A single-node caller that read concurrently would close much of this
+gap.
+\todo{No data: batch sizes 4 and 64, and a single-node arm that issues the 16
+reads concurrently.}
 
 \subsection{Reads after Heavy Writes}\label{sec:eval-after-write}
-Question 4 asks whether reads stay fast after heavy writes. The
-read-after-write figure is pending the same-revision campaign (rerun data
-pending).
-\todo{Build the read-after-write figure at 4 KiB (and additional available
-value sizes): a 16-caller read workload measured before and after a heavy
-write phase on the same cell for the distributed five-owner and native
-single-host arms; metrics throughput, p50/p99 latency; GCP z4m-highmem-16;
-rerun data pending.}
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/eval-after-write.pdf}
+\caption{Point reads with 16 callers before and after the write workloads of
+the same cell. Data: \texttt{data/w1-rows.json},
+\texttt{data/w3-rows.json}.}
+\label{fig:after-write}
+\end{figure}
+Reads after the write workloads change by at most \val{after.maxdrop}\% in
+either arm, which is below what we treat as real
+(Figure~\ref{fig:after-write}). The disks were far from full, so the
+measurement says nothing about reads during or after relocation.
 
-\subsection{Sui Mainnet Restore}\label{sec:eval-sui}
-Question 5 compares the distributed five-owner restore and the native
-single-host twin on the formal epoch-1287 mainnet snapshot.
-Figure~\ref{fig:sui-restore} has three panels. The left panel compares phase
-durations for input copy, accumulation, object insertion, backfill, and strict
-verification; input copy is measured separately before the restore phase, and
-accumulation, insertion, and backfill overlap within the restore phase, so
-those phase bars are not additive. The middle and right panels plot
-object-insertion rate and strict-verification rate in millions of objects per
-second against restore elapsed time after input copy, on a common horizontal
-extent. In this comparison the distributed arm finishes input copy earlier,
-while its insertion and backfill phases run longer; its object-insertion rate
-stays below the native twin for most of insertion, and strict verification
-starts later because insertion and backfill finish later. Both arms reach
-similar strict-verification rates. The plot marks lower-is-better on phase
-duration and higher-is-better on the two rate panels; the time axes are
-inputs and carry no marker.
+\subsection{Write Data Sent with the Command}\label{sec:eval-setting}
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/eval-write-setting.pdf}
+\caption{Distributed only: engine \texttt{\val{rev.pair}} without (``before'')
+and engine \texttt{\val{rev.setting}} with the 16~KiB in-capsule setting
+(``new setting''), on different hosts. The read row is the control. Data:
+\texttt{data/w1-rows.json}, \texttt{data/wc-rows.json}.}
+\label{fig:setting}
+\end{figure}
+At 4~KiB a single writer goes from \val{d.4k.write-c1.p50} to
+\val{c.4k.write-c1.p50}~\us{} (\val{chg.4k.write-c1}\% throughput) and 16
+writers gain \val{chg.4k.write-c16}\% (Figure~\ref{fig:setting}). The RDMA
+READs per written value drop from \val{reads.d.4k.write-c1} to
+\val{reads.c.4k.write-c1} for one writer. With 64 callers and with batches,
+queued writes are combined into frames larger than 16~KiB, so the owner still
+issues about one READ per written value (\val{reads.c.4k.sweep-write-c64} at 64
+callers) and nothing is gained. At 16~KiB there is no gain: a value with its
+framing exceeds 16~KiB, the largest size the kernel accepts. Single writes and
+the mix change by \val{chg.16k.write-c1}\% and \val{chg.16k.mix50-c16}\%, and
+the control read by \val{chg.16k.read-c1}\%; most of this is likely the
+difference between hosts, but one run cannot exclude a small loss. 1~KiB values
+were not measured with the new setting.
 
-\begin{figure}[t]
+\subsection{Sui Mainnet Snapshot Restore}\label{sec:eval-sui}
+The setup is in Section~\ref{sec:eval-setup}; Table~\ref{tab:restore} lists all
+restores.
+
+\begin{table}[!htbp]
+\centering\small
+\input{tables/restore}
+\caption{All restores, in the order they ran. Glibc: the allocator of the
+standard build. ``8 MiB'' batches apply to the distributed bulk loader only.
+Peak anonymous memory is the coordinator's (or single-node) process; min.\ free
+is the smallest available memory of that host. Data:
+\texttt{data/restores.json}.}
+\label{tab:restore}
+\end{table}
+
+\begin{figure}[!htbp]
 \centering
 \includegraphics[width=\linewidth]{figures/eval-sui-restore.pdf}
-\caption{Distributed-versus-native Sui mainnet epoch-1287 restore. Left:
-phase durations (minutes) for input copy, accumulation, object insertion,
-backfill, and strict verification; input copy is measured separately before
-restore phases, and accumulation, insertion, and backfill overlap within the
-restore phase. Middle: object-insertion rate (million objects/s) versus
-restore elapsed time after input copy. Right: strict-verification rate
-(million objects/s) versus restore elapsed time. Blue circles: distributed
-five-owner arm. Orange squares: native single-host twin. Insets mark
-higher/lower-is-better; time axes are inputs. Boundary insertion intervals
-are omitted.}
+\caption{Final restore pair (engine \texttt{\val{rev.final}}, jemalloc,
+original batches). Left: phase times; accumulation, insertion and backfill run
+concurrently, so they do not add up to the restore time. Middle and right:
+object insertion and strict verification rates over restore time. Data:
+\texttt{data/restores.json}.}
 \label{fig:sui-restore}
 \end{figure}
 
-This comparison will be regenerated from the same-revision GCP campaign
-(rerun data pending).
-\todo{Regenerate the distributed-versus-native Sui restore figure from the
-same-revision W2/W2N next-six outputs (five-owner distributed vs native
-single-host, epoch-1287 formal snapshot; phase durations for input copy,
-accumulation, insertion, backfill, strict verify; insertion and verification
-rates over restore elapsed time; GCP; rerun data pending).}
+In the final pair both arms verified every object. The distributed restore took
+\val{restore.w2-final.restore}~s and single-node \val{restore.w2n-je.restore}~s,
+a difference of \val{restore.pct}\%, which is below our threshold: the two are
+about equal in one run each (Figure~\ref{fig:sui-restore}). Distributed
+inserted \val{restore.w2-final.rate} objects per second during ingestion against
+\val{restore.w2n-je.rate}, and verified \val{restore.w2-final.vrate} per second
+against \val{restore.w2n-je.vrate}. Unconfirmed writes reached at most
+\val{restore.w2-final.queued}~MB, far below the limit of
+\val{restore.pending}~MiB (\val{restore.w2-diag.queued}~MB in the 8~MiB-batch
+run).
 
-The current restore time series reports process RSS/HWM and host memory but
-not the new component gauges for index, overlay, and allocator memory, so a
-component memory figure is pending.
-\todo{Build a memory figure from the new index, overlay, and allocator gauges
-over restore elapsed time for the distributed five-owner and native
-single-host restores (epoch-1287 formal snapshot; coordinator/owner memory by
-component; GCP; rerun data pending).}
+\textbf{Memory and the failed restore.} The first distributed restore, with the
+standard allocator, ran out of memory at \val{restore.w2-glibc.objects}~million
+objects, at \val{restore.w2-glibc.anon}~GB of anonymous memory
+(Figure~\ref{fig:memory}). The same engine and batch size with jemalloc peaked
+at \val{restore.w2-diag.anon}~GB, and heap dumps of that run show
+\val{heap.min}--\val{heap.max}~GB of live allocations during ingestion, without
+growth with the object count. We therefore attribute the failure to memory that
+the standard allocator retained instead of returning. Single-node with the
+standard allocator also held far more than with jemalloc
+(\val{restore.w2n-glibc.anon} against \val{restore.w2n-je.anon}~GB) and was
+\val{restore.jemalloc.native}\% slower, although those two runs also differ in
+engine revision. Why the allocator retained so much more in distributed than in
+single-node is not proven; a likely reason is that distributed allocates and
+frees across many more threads. jemalloc is also the allocator of the Sui node.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/eval-sui-memory.pdf}
+\caption{Anonymous memory of the coordinator (or single-node process) over the
+objects inserted. Diamonds: live heap bytes of jemalloc in the diagnostic run.
+Engine \texttt{\val{rev.pair}} except the final pair
+(\texttt{\val{rev.final}}). Data: \texttt{data/restores.json}.}
+\label{fig:memory}
+\end{figure}
+\todo{No data: memory split by component (index, overlay, allocator) over time
+for both arms of the final pair; only the diagnostic run sampled component
+gauges.}
 
 \section{Related Work}\label{sec:related-work}
 \paragraph{LSM-tree stores and key-value separation.}
@@ -1315,61 +1040,52 @@ durable large-value storage and Sui-style state rather than replacing a
 GPU-direct cache tier or a KV-serving transfer engine.
 
 \section{Limitations and Future Work}\label{sec:limitations}
-Distributed TideHunter has several limitations. The coordinator is a single
-ordering and index point and the evaluation does not include replication or
-automatic failover; an owner failure stops the database and requires reopen,
-matching the single-node failure model but not providing high availability
-across owners. Coordinator CPU, read admission, and publication work bound
-restore and high-caller throughput; the current Sui restore comparison in
-Figure~\ref{fig:sui-restore} shows distributed phase durations and rates,
-while caller-scaling, batching, and isolated publication and lane-count
-measurements are pending the same-revision campaign (TODOs in
-Sections~\ref{sec:evaluation}, \ref{sec:write-grouping}, and
-\ref{sec:read-batching}). The design assumes bounded clock drift for its lease
-safety, and its one-sided remote reads and writes rely on a kernel NVMe-oF
-target and RDMA environment.
+\textbf{Design.} The coordinator is a single ordering and index point. Each
+value has one copy; there is no replication and no automatic failover, so an
+owner failure stops the database, and a lost owner disk loses data, as losing
+the disk of a single-node database does. Lease safety assumes bounded clock
+drift. The one-sided data path depends on the kernel NVMe-oF target and, for
+the measured performance, on RDMA.
 
-The current evaluation reports a distributed-versus-native Sui mainnet
-restore comparison (Figure~\ref{fig:sui-restore}). The same-revision unified
-1, 4, and 16~KiB read/write campaign, device-floor comparison, and
-component-memory figure are pending (rerun data pending; TODOs in
-Sections~\ref{sec:evaluation} and \ref{sec:eval-sui}). It does not include a
-cross-store comparison at the same engine revision, and replication or
-failover experiments are also not part of this evaluation. Large-value
-KV-cache chunks in the MiB range are outside the measured value sizes, so
-their transfer bandwidth, allocation behavior, and reclamation cost are not
-established here. The evaluation measures throughput and latency rather than
-long-run flash wear or space-reclamation cost; TideHunter avoids value
-compaction by design~\cite{chursin2026tidehunter}, but those long-run effects
-are not quantified by these experiments. Finally, the design currently relies
-on the CPU and kernel block stack for remote data movement; a GPU-direct path
-or a richer pushdown mechanism would require a different endpoint and is not
-part of this system.
+\textbf{Evaluation.} Each case ran once, and differences below 10\% are not
+treated as real. Six machines and five owner disks run against one machine and
+one disk, so the comparison is not at equal hardware. A write is acknowledged
+from the owner's memory (distributed) or local memory (single-node), and recent
+writes can be lost on power failure in both. The runs do not share one engine
+revision (Section~\ref{sec:eval-setup}). The first distributed restore failed
+from memory at \val{restore.w2-glibc.objects}~million objects; the cause is
+attributed to allocator retention by the glibc/jemalloc comparison, but why
+glibc retained more in distributed than in single-node is not proven. The
+1, 4 and 16~KiB runs use the standard allocator. 16~KiB writes gain nothing
+from the 16~KiB capsule, because value plus framing exceeds it, and 1~KiB was
+not measured with the new setting. Batched reads compare a concurrent
+multi-key read with sequential single-node gets. Measurement windows are one
+minute, so relocation, long-run flash wear, behaviour on a nearly full disk, and values in
+the MiB range are not covered. A validator ran on the distributed engine on a
+single desktop, not in the cloud; no execution throughput of a Sui node is
+reported.
+
+\textbf{Missing measurements.} Isolated mechanism ablations, a device floor on
+the same hosts, recovery-time scaling, cross-store comparisons, and replication
+or failover experiments remain open (TODOs above).
 
 \section{Conclusion}\label{sec:conclusion}
 Distributed TideHunter scales TideHunter's write-once value layout across
-machines by separating a coordinator's sharded index and single write order
-from storage owners' append-only WAL files, exported as kernel NVMe-oF
-namespaces over RDMA (Figures~\ref{fig:arch}, \ref{fig:evolution}, and
-\ref{fig:rpath}). Leased write extents, monotonic fencing generations,
-write-protected namespaces, a page-cache or disk acknowledgement rule, an
-exclusive recovery cut, and safe file retirement make one-sided remote block
-access safe under crashes and stale coordinators (Figures~\ref{fig:wpath},
-\ref{fig:recov}, and \ref{fig:reloc}; formal argument in
-Section~\ref{sec:correctness}). Parallel ordering and frame packing, write
-grouping and parallel publication, bounded read lanes and coalescing, batched
-reads, tier-aware namespace prefetch, and memory bounds amortize the costs of
-remote coordination (mechanisms and bounds in Figure~\ref{fig:packing};
-isolated mechanism TODOs in Sections~\ref{sec:performance} and
-\ref{sec:evaluation}). On Google Cloud, the current comparison reports a
-distributed-versus-native Sui mainnet snapshot restore across phase durations
-and ingestion/verification rates (Figure~\ref{fig:sui-restore}; same-revision
-rerun data pending). The unified read/write evaluation across 1, 4, and 16~KiB
-values is pending the same-revision campaign and is tracked as TODOs in
-Section~\ref{sec:evaluation}. These results, together with the architecture
-and safety arguments, support the central claim of the work: a WAL-as-values
-storage engine can be distributed without giving up its write-once value
-layout or its single-roundtrip read path.
+machines by separating a coordinator's sharded index and version order from
+storage owners' append-only WAL files, exported as kernel NVMe-oF namespaces
+over RDMA. Fencing generations, a coordinator lease, sync-before-index
+ordering, prefix recovery and watermark-based retirement keep single-node's
+guarantees over one-sided block access. Measured with one coordinator and five
+owners against one machine, point reads reach
+\val{read.pct.min}--\val{read.pct.max}\% of single-node throughput at the cost of
+about \val{netcost.4k}~\us{} per read; single writes with few callers are much
+slower; write batches and large writes with many callers are faster, consistent
+with five disks against one; batched reads are faster mainly because the
+single-node benchmark reads its keys one at a time; and a Sui mainnet restore
+takes about as long as on one machine, once both use jemalloc. The evidence supports the central claim: a
+WAL-as-values engine can be distributed without giving up its write-once layout
+or its single-roundtrip read path. It does not yet show what that costs at equal
+hardware or with replication.
 
 \bibliographystyle{plain}
 \bibliography{references}

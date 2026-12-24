@@ -1,0 +1,15 @@
+\begin{tabular}{lrrr}
+\toprule
+Distributed / single-node ops/s & 1 KiB & 4 KiB & 16 KiB \\
+\midrule
+Read, 1 caller & 0.72 & 0.67 & 0.67 \\
+Read, 16 callers & 0.72 & 0.71 & 0.74 \\
+Read, 256 callers & 0.66 & 0.81 & -- \\
+Write, 1 caller & 0.11 & 0.17 & 0.39 \\
+Write, 16 callers & 0.34 & 0.80 & 2.10 \\
+Write, 64 callers & 0.86 & 1.80 & -- \\
+50/50 mix, 16 callers & 0.51 & 0.58 & 1.22 \\
+Write batch of 16, 16 callers & 1.72 & 3.55 & 3.49 \\
+Read batch of 16, 16 callers & 4.37 & 3.78 & 3.07 \\
+\bottomrule
+\end{tabular}

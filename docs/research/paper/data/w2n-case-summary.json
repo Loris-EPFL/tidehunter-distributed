@@ -1,9 +1,0 @@
-{
- "case_id": "SUIRN-restore-r0-2385719011dd5b00a6f0",
- "archive": "SUIRN-restore-r0-2385719011dd5b00a6f0.tar.gz",
- "input_copy_seconds": 1265.955,
- "phase_seconds": 2537.254,
- "verify_elapsed_s": 907.589,
- "objects": 772581545,
- "failure": null
-}

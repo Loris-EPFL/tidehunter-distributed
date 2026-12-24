@@ -1,0 +1,12 @@
+\begin{tabular}{lllcrrrrrl}
+\toprule
+ &  &  &  & Restore & Insert rate & Verify & Peak anon. & Min. free &  \\
+Arm & Allocator & Batches & Engine & (s) & (objects/s) & (s) & (GB) & (GB) & Result \\
+\midrule
+Distributed & glibc & 8 MiB & 69cf3e5c & -- & -- & -- & 122.7 & 2.3 & failed at 743 M \\
+Single-node & glibc & original & 69cf3e5c & 2{,}749 & 594{,}000 & 903 & 57.2 & 47.3 & verified \\
+Distributed & jemalloc & 8 MiB & 69cf3e5c & 2{,}623 & 712{,}000 & 924 & 25.3 & 93.4 & verified \\
+Distributed & jemalloc & original & 8ae9d54d & 2{,}240 & 811{,}000 & 786 & 26.5 & 93.7 & verified \\
+Single-node & jemalloc & original & 8ae9d54d & 2{,}366 & 762{,}000 & 880 & 24.8 & 80.1 & verified \\
+\bottomrule
+\end{tabular}

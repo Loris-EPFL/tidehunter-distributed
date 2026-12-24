@@ -1,0 +1,16 @@
+\begin{tikzpicture}[node distance=7mm, font=\small]
+\node[dbox, fill=blue!6, text width=2.1cm] (cache) {\textbf{1.\ Caches}\\ per-cell value\\ cache, read\\ cache};
+\node[dbox, fill=blue!6, right=of cache] (index) {\textbf{2.\ Index}\\ key $\rightarrow$ 24-byte\\ versioned position\\ (memory or index blob)};
+\node[dbox, fill=blue!6, right=of index] (ring) {\textbf{3.\ Caller's thread}\\ one NVMe-oF read of\\ the record on its own\\ \texttt{io\_uring} ring};
+\node[dbox, fill=blue!6, right=of ring, text width=2.6cm] (check) {\textbf{4.\ Check}\\ record CRC-32,\\ length and key;\\ return};
+\node[dbox, fill=green!8, below=8mm of cache, text width=2.1cm] (hit) {Return cached\\ value};
+\node[dbox, fill=orange!8, below=8mm of ring] (owner) {\textbf{Owner}\\ file-backed namespace\\ (page cache or SSD)};
+\node[dbox, below=8mm of index] (again) {Value retired:\\ resolve the key\\ once more};
+\draw[dar] (cache) -- node[above] {miss} (index);
+\draw[dar] (index) -- (ring);
+\draw[dar] (ring) -- (check);
+\draw[dar] (cache) -- node[right] {hit} (hit);
+\draw[darr] (ring) -- (owner);
+\draw[dar, dashed] (ring.south west) -- (again.north east);
+\draw[dar, dashed] ([xshift=-4mm]again.north) -- ([xshift=-4mm]index.south);
+\end{tikzpicture}

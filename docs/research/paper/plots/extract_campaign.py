@@ -1,377 +1,237 @@
 #!/usr/bin/env python3
-"""Extract compact paper data from a next-six campaign output root.
+"""Extract the paper's data files from the raw campaign evidence.
 
-Accepted layout (local or remote via ~/th/dssh):
+Input is the evidence folder of the 23/24 December 2026 campaign (case
+archives, build manifests). Output is a few small JSON files under data/.
+Every number in the paper's text, tables and figures comes from these files.
 
-    out-next-six-<H8>/0N-*/results/case-checkpoints/*.tar.gz
+    python3 plots/extract_campaign.py --evidence-root <evidence-2026-12-24>
 
-Roles are discovered from the 0N directory names: W1-a/W1-b, W3-a/W3-b,
-W2 (distributed Sui restore), and W2N (native Sui restore). W1 rows combine
-the 4+16 KiB and 1 KiB cases; W3 rows combine the same pairs. Restore roles
-emit time-series, run-summary, phase-timing, summarized phase events, and a
-small case summary. Only small normalized JSON files are written locally.
-
-Examples:
-    python3 plots/extract_campaign.py --out-root /local/out-next-six-abcd1234
-    python3 plots/extract_campaign.py --remote-out-root ~/th/fc/out-next-six-abcd1234
-    python3 plots/extract_campaign.py --emit-json --out-root /local/out --only w2,w2n
+The engine revision of each run is read from the build manifest of its output
+folder, not typed by hand. Allocator and restore batch size are properties of
+the run that the archives do not record; they are declared in RESTORES below
+with their source.
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
 import json
-import os
 import re
-import shlex
-import subprocess
-import sys
 import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATA = ROOT / "data"
-ROLE_ORDER = ["w1a", "w1b", "w3a", "w3b", "w2", "w2n"]
-REPEATED_EVENT_NAMES = {"CHECKPOINT_FETCH", "PHASE_VERIFY:progress"}
-ROW_SCALAR_FIELDS = (
-    "client_cpu_utilisation",
-    "device_read_ops_per_key",
-    "device_read_bytes_per_key",
-    "device_read_bytes_per_call",
-    "device_write_ops_per_key",
-    "device_write_bytes_per_key",
-    "device_write_bytes_per_call",
-    "device_read_bytes",
-    "device_write_bytes",
-    "device_read_ops",
-    "device_write_ops",
-    "device_process_read_bytes",
-    "device_process_write_bytes",
-    "value_bytes_written",
-    "value_bytes_expected",
-    "owner_footprint_bytes_per_value_byte",
-    "owner_cache_residency_bytes",
-    "owner_cache_served_bytes",
-    "owner_hit_ratio",
-    "fill_ops_per_second",
-    "coordinator_cache_bytes",
-    "elapsed_seconds",
-    "clean_exit",
-    "frame_packing",
-    "copy_bytes_avoided",
-    "engine_share",
-)
+
+# Read/write cases. The probe cases are short in-memory checks, not paper cells.
+PAIR = "out-next-six-77806318"
+WINDOW_C = "out-c-dbeac153"
+WORKLOAD_SETS = {
+    # data file -> (arm, [case folders])
+    "w1-rows.json": ("distributed", [
+        f"{PAIR}/01-fair_nextfleet_w1a", f"{PAIR}/05-fair_nextfleet_w1b"]),
+    "w3-rows.json": ("single-node", [
+        f"{PAIR}/02-fair_nextfleet_w3a", f"{PAIR}/06-fair_nextfleet_w3b"]),
+    "wc-rows.json": ("distributed", [f"{WINDOW_C}/01-fair_nextfleet_w1a"]),
+}
+
+# Sui restores, in the order they ran. Allocator and batch size: the Sui tool
+# commits b9e341bb3e (jemalloc) and 253f725146 (8 MiB distributed batches; the
+# single-node path has no byte bound), and Part 3 of the campaign tables.
+RESTORES = [
+    {"id": "w2-glibc", "arm": "distributed", "allocator": "glibc",
+     "batches": "8 MiB", "dir": f"{PAIR}/03-fair_sui_restore"},
+    {"id": "w2n-glibc", "arm": "single-node", "allocator": "glibc",
+     "batches": "original", "dir": f"{PAIR}/04-fair_sui_restore_native"},
+    {"id": "w2-diag", "arm": "distributed", "allocator": "jemalloc",
+     "batches": "8 MiB", "dir": "out-diag-49f903b2/03-fair_sui_restore"},
+    {"id": "w2-final", "arm": "distributed", "allocator": "jemalloc",
+     "batches": "original", "dir": "out-b-abfdefb3/01-fair_sui_restore"},
+    {"id": "w2n-je", "arm": "single-node", "allocator": "jemalloc",
+     "batches": "original", "dir": "out-b-abfdefb3/02-fair_sui_restore_native"},
+]
 
 
-def classify_role(name: str):
-    low = name.lower()
-    if any(tag in low for tag in ("control-log", "refused", "credentials-gate")):
-        return None
-    if "sui_restore_native" in low or re.search(r"(^|[^a-z0-9])w2n([^a-z0-9]|$)", low):
-        return "w2n"
-    if "sui_restore" in low or re.search(r"(^|[^a-z0-9])w2([^a-z0-9]|$)", low):
-        return "w2"
-    for role in ("w1a", "w1b", "w3a", "w3b"):
-        stamp = role[0] + role[1] + "[-_]?" + role[2]
-        if re.search(rf"(^|[^a-z0-9]){stamp}([^a-z0-9]|$)", low):
-            return role
-    return None
-
-
-def parse_case_value_size(case_id: str, phases: list) -> int:
-    for row in phases:
-        argv = row.get("argv") or []
-        for i, token in enumerate(argv):
-            if token == "--write-size" and i + 1 < len(argv):
-                try:
-                    return int(argv[i + 1])
-                except (TypeError, ValueError):
-                    pass
-    m = re.search(r"(?:^|[-_])(1024|4096|16384)(?:[-_]|$)", case_id or "")
-    if m:
-        return int(m.group(1))
-    raise ValueError(f"cannot determine value size for case {case_id!r}")
-
-
-def to_float(value):
-    if value is None:
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def normalize_workload_row(row, value_size: int, case_id: str, role: str):
-    if not isinstance(row, dict):
-        return None
-    workload_obj = row.get("workload")
-    if isinstance(workload_obj, dict):
-        workload_name = workload_obj.get("name")
-    elif isinstance(workload_obj, str):
-        workload_name = workload_obj
-    else:
-        workload_name = row.get("name")
-    if not workload_name:
-        return None
-    calls = to_float(row.get("calls_per_second"))
-    if calls is None:
-        calls = to_float(row.get("ops_per_second"))
-    if calls is None or calls <= 0:
-        return None
-    latency_obj = row.get("latency_micros")
-    if not isinstance(latency_obj, dict):
-        latency_obj = {}
-
-    def pick(*values):
-        for value in values:
-            number = to_float(value)
-            if number is not None:
-                return number
-        return None
-
-    p50 = pick(row.get("p50_micros"), row.get("latency_p50_us"), latency_obj.get("p50"))
-    p99 = pick(row.get("p99_micros"), row.get("latency_p99_us"), latency_obj.get("p99"))
-    keys = pick(row.get("keys_per_second"))
-    if keys is None:
-        batch = None
-        if isinstance(workload_obj, dict):
-            batch = workload_obj.get("write_batch_size") or workload_obj.get(
-                "read_batch_size"
-            )
-        batch = batch or row.get("write_batch_size") or row.get("read_batch_size") or 1
-        keys = calls * to_float(batch)
-
-    out = {
-        "workload": workload_name,
-        "value_size": value_size,
-        "callers": row.get("callers")
-        or (workload_obj.get("callers") if isinstance(workload_obj, dict) else None),
-        "calls_per_second": calls,
-        "keys_per_second": keys,
-        "p50_micros": p50,
-        "p99_micros": p99,
-        "source_case": case_id,
-        "source_fleet": role,
-    }
-    for field in ROW_SCALAR_FIELDS:
-        if field in row:
-            out[field] = row[field]
-    return out
-
-
-def summarize_phase_events(raw):
-    events = raw.get("events") if isinstance(raw, dict) else raw
-    if not isinstance(events, list):
-        raise ValueError("phase-events.json does not contain an event list")
-    non_repetitive = []
-    partition_events = []
-    for event in events:
-        name = event.get("name")
-        if name == "OBJECT_PARTITION_DONE":
-            partition_events.append(event)
-        elif name in REPEATED_EVENT_NAMES:
-            continue
-        else:
-            non_repetitive.append(event)
-    summary = {
-        "non_repetitive_events": non_repetitive,
-        "object_partition_done_count": len(partition_events),
-    }
-    if partition_events:
-        summary["object_partition_done_first"] = partition_events[0]
-        summary["object_partition_done_last"] = partition_events[-1]
-    return summary
-
-
-def extract_restore_bundle(role: str, out_dir: Path) -> dict:
-    checkpoint_dir = out_dir / "results" / "case-checkpoints"
-    candidates = sorted(checkpoint_dir.glob("*.tar.gz"))
-    if not candidates:
-        raise FileNotFoundError(f"no case checkpoints under {checkpoint_dir}")
-
-    chosen = None
-    chosen_summary = None
-    for archive in candidates:
-        try:
-            with tarfile.open(archive, "r:gz") as tf:
-                rs = json.load(tf.extractfile("run-summary.json"))
-        except Exception:
-            continue
-        state = rs.get("phase_state") or {}
-        done = (
-            state.get("last_event") == "restore_complete"
-            and rs.get("failure") is None
-        )
-        if chosen is None or done:
-            chosen = archive
-            chosen_summary = rs
-            if done:
-                break
-    if chosen is None:
-        chosen = candidates[-1]
-
-    with tarfile.open(chosen, "r:gz") as tf:
-        names = set(tf.getnames())
-        required = {"time-series.json", "run-summary.json", "phase_timing.json"}
-        missing = required - names
-        if missing:
-            raise KeyError(f"{chosen} missing {sorted(missing)}")
-        time_series = json.load(tf.extractfile("time-series.json"))
-        run_summary = chosen_summary or json.load(tf.extractfile("run-summary.json"))
-        phase_timing = json.load(tf.extractfile("phase_timing.json"))
-        phase_events = (
-            json.load(tf.extractfile("phase-events.json"))
-            if "phase-events.json" in names
-            else []
-        )
-    phase_events_summary = summarize_phase_events(phase_events)
-    state = run_summary.get("phase_state") or {}
-    case_summary = {
-        "case_id": run_summary.get("case_id") or phase_timing.get("case_id"),
-        "archive": chosen.name,
-        "input_copy_seconds": state.get("input_copy_seconds"),
-        "phase_seconds": state.get("phase_seconds"),
-        "verify_elapsed_s": state.get("verify_elapsed_s"),
-        "objects": state.get("objects") or state.get("verify_objects"),
-        "failure": run_summary.get("failure"),
-    }
-    prefix = "w2n" if role == "w2n" else "w2"
+def engine_revision(evidence: Path, case_dir: str) -> dict:
+    """Engine commit and package revision of a case folder's output root."""
+    suffix = case_dir.split("/")[0].rsplit("-", 1)[1]
+    manifest = json.loads((evidence / "manifests" / f"manifest-{suffix}.json").read_text())
+    build = manifest["sui_tool_engine"]
     return {
-        f"{prefix}-time-series.json": time_series,
-        f"{prefix}-run-summary.json": run_summary,
-        f"{prefix}-phase-timing.json": phase_timing,
-        f"{prefix}-phase-events-summary.json": phase_events_summary,
-        f"{prefix}-case-summary.json": case_summary,
+        "engine_commit": build["embedded_commit"],
+        "package_revision": build["package_revision"],
     }
 
 
-def extract_workload_rows(roles, out_dirs: dict) -> list:
-    rows = []
-    for role in roles:
-        for out_dir in out_dirs.get(role, []):
-            checkpoint_dir = out_dir / "results" / "case-checkpoints"
-            for archive in sorted(checkpoint_dir.glob("*.tar.gz")):
-                with tarfile.open(archive, "r:gz") as tf:
-                    names = set(tf.getnames())
-                    if "paper_result.json" in names:
-                        result_name = "paper_result.json"
-                    elif "paper_result.partial.json" in names:
-                        result_name = "paper_result.partial.json"
-                    else:
-                        continue
-                    result = json.load(tf.extractfile(result_name))
-                phases = result.get("phases") or []
-                case_id = result.get("case_id") or archive.stem
-                value_size = parse_case_value_size(case_id, phases)
-                for phase in phases:
-                    row = normalize_workload_row(phase, value_size, case_id, role)
-                    if row is not None:
-                        rows.append(row)
-    rows.sort(key=lambda r: (r["value_size"], r["workload"], r.get("callers") or 0))
-    return rows
+def read_member(tf: tarfile.TarFile, name: str):
+    return json.load(tf.extractfile(name))
 
 
-def extract_output_root(out_root: Path, only: set | None = None) -> dict:
-    out_root = Path(out_root)
-    if not out_root.is_dir():
-        raise FileNotFoundError(f"output root is not a directory: {out_root}")
-    out_dirs: dict[str, list[Path]] = {role: [] for role in ROLE_ORDER}
-    for child in sorted(out_root.iterdir()):
-        if not child.is_dir():
-            continue
-        role = classify_role(child.name)
-        if role and (only is None or role in only):
-            out_dirs[role].append(child)
-
-    emitted = {}
-    missing = [role for role in ROLE_ORDER if (only is None or role in only) and not out_dirs[role]]
-    if missing:
-        print(
-            "extract_campaign: roles not present under output root: "
-            + ", ".join(missing),
-            file=sys.stderr,
-        )
-
-    w1_roles = [r for r in ("w1a", "w1b") if out_dirs[r]]
-    w3_roles = [r for r in ("w3a", "w3b") if out_dirs[r]]
-    if w1_roles:
-        emitted["w1-rows.json"] = extract_workload_rows(w1_roles, out_dirs)
-    if w3_roles:
-        emitted["w3-rows.json"] = extract_workload_rows(w3_roles, out_dirs)
-    for role in ("w2", "w2n"):
-        if out_dirs[role]:
-            # Use the newest matching output directory if a retry produced two.
-            emitted.update(extract_restore_bundle(role, out_dirs[role][-1]))
-    return emitted
+def case_archives(evidence: Path, case_dir: str) -> list[Path]:
+    archives = sorted((evidence / case_dir / "results" / "case-checkpoints").glob("*.tar.gz"))
+    if not archives:
+        raise FileNotFoundError(f"no case archives under {evidence / case_dir}")
+    return archives
 
 
-def emit_from_remote(remote_out_root: str, only: set | None) -> dict:
-    script_b64 = base64.b64encode(Path(__file__).read_bytes()).decode("ascii")
-    args = ["--emit-json", "--out-root", remote_out_root]
-    if only:
-        args += ["--only", ",".join(sorted(only))]
-    shell = (
-        f"echo {shlex.quote(script_b64)} | base64 -d | python3 - "
-        + " ".join(shlex.quote(arg) for arg in args)
-    )
-    dssh = os.path.expanduser("~/th/dssh")
-    proc = subprocess.run(
-        [dssh, "bash -s"],
-        input=shell,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            "remote extraction failed: " + (proc.stderr or proc.stdout).strip()
-        )
-    if proc.stderr:
-        print(proc.stderr, file=sys.stderr, end="")
-    return json.loads(proc.stdout)
+def fabric_counter_delta(phase: dict, counter: str) -> int:
+    """Change of an RDMA counter over the measured phase, summed over owners."""
+    totals = []
+    for edge in ("before", "after"):
+        owners = phase["between_phase"][edge].get("owners") or []
+        totals.append(sum(o["fabric"]["devices"]["irdma0"][counter] for o in owners))
+    return totals[1] - totals[0]
+
+
+def workload_row(phase: dict, value_size: int, case_id: str) -> dict:
+    workload = phase["workload"]
+    name = workload["name"] if isinstance(workload, dict) else workload
+    row = {
+        "workload": name,
+        "value_size": value_size,
+        "callers": phase["callers"],
+        "calls_per_second": phase["calls_per_second"],
+        "keys_per_second": phase["keys_per_second"],
+        "p50_micros": phase["latency_micros"]["p50"],
+        "p99_micros": phase["latency_micros"]["p99"],
+        "value_bytes_written": phase.get("value_bytes_written") or 0,
+        # Coordinator (or single-node) benchmark process, anonymous memory.
+        "peak_anon_kib": phase["client_peak_rss_anon_kib"],
+        "source_case": case_id,
+    }
+    engine_io = phase.get("engine_io") or {}
+    if "fabric_write_bytes" in engine_io:
+        row["fabric_write_bytes"] = engine_io["fabric_write_bytes"]
+        # RDMA READs the owners issued to fetch write payloads from the coordinator.
+        row["owner_rdma_reads"] = fabric_counter_delta(phase, "OutRdmaReads")
+    return row
+
+
+def argv_value(argv: list, flag: str) -> int:
+    return int(argv[argv.index(flag) + 1])
+
+
+def extract_workloads(evidence: Path, arm: str, case_dirs: list[str]) -> tuple[list, list]:
+    rows, cases = [], []
+    for case_dir in case_dirs:
+        for archive in case_archives(evidence, case_dir):
+            if "-probe-" in archive.name:
+                continue
+            with tarfile.open(archive, "r:gz") as tf:
+                result = read_member(tf, "paper_result.json")
+            case_id = result["case_id"]
+            fill = result["fill"]["argv"]
+            value_size = argv_value(fill, "--write-size")
+            phases = [p for p in result["phases"] if p.get("workload")]
+            rows += [workload_row(p, value_size, case_id) for p in phases]
+            cases.append({
+                "arm": arm,
+                "case_dir": case_dir,
+                "case_id": case_id,
+                "value_size": value_size,
+                "key_len": argv_value(fill, "--key-len"),
+                "write_threads": argv_value(fill, "--write-threads"),
+                "writes_per_thread": argv_value(fill, "--writes"),
+                "binary_sha256": result["binary_sha256"],
+                "reopen_after_fill_s": result["reopen_seconds"],
+                "reopen_longest_s": result["reopen_seconds_max"],
+                **engine_revision(evidence, case_dir),
+            })
+    rows.sort(key=lambda r: (r["value_size"], r["workload"], r["callers"]))
+    return rows, cases
+
+
+def heap_statistics(case_dir: Path) -> list:
+    """jemalloc totals of each heap dump of the diagnostic run."""
+    pattern = re.compile(
+        r"Allocated: (\d+), active: (\d+), metadata: (\d+).*?resident: (\d+), "
+        r"mapped: \d+, retained: (\d+)")
+    stats = []
+    for path in sorted(case_dir.glob("results/heap/*/dump-*.stats")):
+        match = pattern.search(path.read_text())
+        label = path.stem.split("-", 2)[2]
+        objects = re.fullmatch(r"objects(\d+)", label)
+        stats.append({
+            "label": label,
+            "objects": int(objects.group(1)) if objects else None,
+            "allocated_bytes": int(match.group(1)),
+            "resident_bytes": int(match.group(4)),
+            "retained_bytes": int(match.group(5)),
+        })
+    return stats
+
+
+def extract_restore(evidence: Path, spec: dict) -> dict:
+    case_dir = evidence / spec["dir"]
+    (archive,) = case_archives(evidence, spec["dir"])
+    with tarfile.open(archive, "r:gz") as tf:
+        summary = read_member(tf, "run-summary.json")
+        series = read_member(tf, "time-series.json")
+        events = read_member(tf, "phase-events.json")
+    if isinstance(events, dict):
+        events = events["events"]
+    # Repeated progress events are dropped; each remaining name occurs once.
+    repeated = {"CHECKPOINT_FETCH", "PHASE_VERIFY:progress", "OBJECT_PARTITION_DONE"}
+    milestones = {e["name"]: e["elapsed_s"] for e in events if e["name"] not in repeated}
+    matrix = json.loads((case_dir / "results" / "matrix.json").read_text())["jobs"][0]
+    state = summary["phase_state"]
+
+    samples = []
+    for row in series:
+        tool = row.get("sui_tool") or {}
+        samples.append({
+            "elapsed_s": row["elapsed_s"],
+            "phase": row.get("phase"),
+            "objects_inserted": row.get("objects_inserted") or 0,
+            "anon_bytes": tool.get("anon_bytes") or 0,
+            "rss_bytes": tool.get("rss_bytes") or 0,
+            "mem_available_bytes": (row.get("coordinator_meminfo") or {}).get("MemAvailable"),
+            "verify_rate_objects_s": row.get("verify_rate_objects_s"),
+            "verify_objects": row.get("verify_objects"),
+        })
+
+    return {
+        "id": spec["id"],
+        "arm": spec["arm"],
+        "allocator": spec["allocator"],
+        "batches": spec["batches"],
+        "case_dir": spec["dir"],
+        "case_id": matrix["case_id"],
+        **engine_revision(evidence, spec["dir"]),
+        "failure": summary.get("failure"),
+        "objects_expected": matrix["expected_objects"],
+        "objects": state.get("objects"),
+        "input_copy_s": state.get("input_copy_seconds"),
+        "restore_s": state.get("phase_seconds"),
+        "verify_s": state.get("verify_elapsed_s"),
+        "max_pending_bytes": matrix.get("max_pending_bytes"),
+        "queued_write_bytes_peak": max(
+            (row.get("adapter_metrics") or {}).get("write_concurrent_queue_bytes_peak", 0)
+            for row in series),
+        "milestones_s": milestones,
+        "samples": samples,
+        "heap_statistics": heap_statistics(case_dir),
+    }
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out-root", help="local out-next-six-<H8> directory")
-    parser.add_argument(
-        "--remote-out-root", help="desktop out-next-six-<H8> path via ~/th/dssh"
-    )
-    parser.add_argument(
-        "--data-dir",
-        default=str(DEFAULT_DATA),
-        help="local directory to write normalized JSON files (default: data/)",
-    )
-    parser.add_argument(
-        "--only",
-        help="comma list of roles (w1a,w1b,w3a,w3b,w2,w2n); default: all present",
-    )
-    parser.add_argument(
-        "--emit-json",
-        action="store_true",
-        help="print extracted files as one JSON object instead of writing files",
-    )
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--evidence-root", required=True, type=Path)
+    parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
     args = parser.parse_args(argv)
-    if not args.out_root and not args.remote_out_root:
-        parser.error("one of --out-root or --remote-out-root is required")
-    only = set(args.only.split(",")) if args.only else None
+    evidence = args.evidence_root
+    args.data_dir.mkdir(parents=True, exist_ok=True)
 
-    if args.remote_out_root:
-        emitted = emit_from_remote(args.remote_out_root, only)
-    else:
-        emitted = extract_output_root(Path(args.out_root), only)
+    outputs, cases = {}, []
+    for filename, (arm, case_dirs) in WORKLOAD_SETS.items():
+        outputs[filename], file_cases = extract_workloads(evidence, arm, case_dirs)
+        cases += [{"rows_file": filename, **c} for c in file_cases]
+    outputs["cases.json"] = cases
+    outputs["restores.json"] = [extract_restore(evidence, spec) for spec in RESTORES]
 
-    if args.emit_json:
-        json.dump(emitted, sys.stdout)
-        sys.stdout.write("\n")
-        return 0
-
-    data_dir = Path(args.data_dir)
-    data_dir.mkdir(parents=True, exist_ok=True)
-    for filename, payload in emitted.items():
-        target = data_dir / filename
+    for filename, payload in outputs.items():
+        target = args.data_dir / filename
         target.write_text(json.dumps(payload, indent=1) + "\n")
         print(f"wrote {target}")
     return 0

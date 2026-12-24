@@ -1,9 +1,0 @@
-{
- "case_id": "SUIR-restore-r0-3d483b89d92f20d07ee6",
- "archive": "SUIR-restore-r0-3d483b89d92f20d07ee6.tar.gz",
- "input_copy_seconds": 1183.862,
- "phase_seconds": 3499.248,
- "verify_elapsed_s": 979.25,
- "objects": 772581545,
- "failure": null
-}
