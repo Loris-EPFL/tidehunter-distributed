@@ -26,6 +26,31 @@ next extent is leased before the current one is full (`PreleaseLiveExtent`).
   (`nvmeof/live_target.rs`). A completed write is in the owner host's page
   cache. The initiator opens the block device with `O_DIRECT`
   (`nvmeof/live_namespace.rs`), which does not bypass the target's page cache.
+- An owner asks for 16 KiB of in-capsule data on its public RDMA port, so a
+  write up to that size needs no RDMA READ (`nvmeof/live_target.rs`). The
+  kernel sizes the receive buffers of one RDMA card after the port that
+  connects there first, for all ports of the card. A writer therefore sends one
+  write of the advertised size past the end of the namespace, which the target
+  refuses, before the first real write on a controller
+  (`nvmeof/live_connect/inline.rs`). If the controller dies in it, most likely
+  another port on the card takes less: the writer then limits the next
+  controller's namespace disks, and under multipath their path disks, to 4 KiB
+  per command, and logs a warning. The controller after that one tries 16 KiB
+  again, and no limit is raised on a disk that stays: on a card that stays
+  small every second connect loses one controller, which on a resume uses one
+  of its attempts. The limit holds
+  for reads too. A batch or value of N KiB then takes N/4 commands instead of
+  one (64 KiB: 16), which costs throughput and CPU; not measured. To avoid it,
+  run one engine version on an owner host and no other nvmet RDMA export with
+  a smaller size. The counters are
+  `tidehunter_nvmeof_live_inline_16k_proven_controllers_total`,
+  `..._inline_below_16k_controllers_total` and `..._inline_fallbacks_total`.
+- A path disk that a second controller of one subsystem adds to a capped
+  namespace is limited only when the engine opens that controller. The engine
+  keeps one controller per subsystem on a host; do not connect another by hand.
+- The probe needs a device that sends four data segments in the capsule
+  (irdma, mlx5). A `nvme reset` of a controller by hand reconnects its queues
+  without a new probe; the engine never resets a controller.
 - One subsystem holds up to 1,024 files (`nvmeof/live_storage.rs`
   `FILES_PER_SUBSYSTEM`).
 - There is no target journal. A restarted owner scans the configfs objects of

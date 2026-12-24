@@ -399,6 +399,52 @@ fn missing_state_directory_reports_operation_and_exact_path() {
     assert!(!path.exists());
 }
 
+fn inline_data_size(f: &Fixture, port: u16) -> Option<String> {
+    let port = f.configfs.join("ports").join(port.to_string());
+    optional_attribute(&port.join("param_inline_data_size")).unwrap()
+}
+
+#[test]
+fn only_the_public_rdma_port_asks_for_larger_inline_data() {
+    for (transport, public) in [
+        (NvmeofTransport::Tcp, "-1"),
+        (NvmeofTransport::Rdma, "16384"),
+    ] {
+        let mut f = Fixture::new();
+        f.config.transport = transport;
+        let _manager = f.open().unwrap();
+        assert_eq!(
+            inline_data_size(&f, f.config.port_id).as_deref(),
+            Some(public)
+        );
+        assert_eq!(
+            inline_data_size(&f, f.config.commissioning_port_id).as_deref(),
+            Some("-1")
+        );
+    }
+}
+
+#[test]
+fn rdma_port_comes_up_when_the_kernel_has_no_inline_data_size() {
+    let mut f = Fixture::new();
+    f.config.transport = NvmeofTransport::Rdma;
+    let port = f.configfs.join("ports").join(f.config.port_id.to_string());
+    let attribute = port.join("param_inline_data_size");
+    let removed = attribute.clone();
+    let mut manager = f
+        .open_with(Box::new(move |_index| match fs::remove_file(&removed) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }))
+        .unwrap();
+    let binding = manager
+        .export_permanent(&f.name(0), f.file.clone(), false)
+        .unwrap();
+    assert!(!attribute.exists());
+    assert!(port.join("subsystems").join(&binding.nqn).exists());
+    manager.shutdown().unwrap();
+}
+
 #[test]
 fn missing_configfs_attribute_reports_operation_and_exact_path() {
     let f = Fixture::new();

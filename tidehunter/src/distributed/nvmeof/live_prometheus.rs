@@ -53,6 +53,32 @@ const FRAME_LAST_BLOCK_BUCKET_METRICS: [&str; FRAME_LAST_BLOCK_BUCKETS] = [
     "leased_frame_last_block_3585_4095_total",
 ];
 
+/// Process totals of the in-capsule probe of writable RDMA controllers.
+fn inline_fields() -> [(&'static str, u64, bool, &'static str); 3] {
+    use super::live_connect::inline::{BELOW_16K, FALLBACKS, PROVEN_16K};
+    use std::sync::atomic::Ordering;
+    [
+        (
+            "inline_16k_proven_controllers_total",
+            PROVEN_16K.load(Ordering::Relaxed),
+            false,
+            "Writable RDMA controllers that proved in-capsule writes of 16 KiB",
+        ),
+        (
+            "inline_below_16k_controllers_total",
+            BELOW_16K.load(Ordering::Relaxed),
+            false,
+            "Writable RDMA controllers that proved less than 16 KiB in capsule",
+        ),
+        (
+            "inline_fallbacks_total",
+            FALLBACKS.load(Ordering::Relaxed),
+            false,
+            "Subsystems limited to 4 KiB per command after a controller died in its probe",
+        ),
+    ]
+}
+
 fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
     let c = s.counts;
     let mut values = vec![
@@ -942,7 +968,11 @@ impl Collector for LiveCollector {
     fn collect(&self) -> Vec<MetricFamily> {
         self.descs
             .iter()
-            .zip(fields(&self.metrics.snapshot()))
+            .zip(
+                fields(&self.metrics.snapshot())
+                    .into_iter()
+                    .chain(inline_fields()),
+            )
             .map(|(desc, (name, raw, gauge, _))| {
                 let value = if name.ends_with("_seconds_total") {
                     raw as f64 / 1_000_000_000.0
@@ -977,6 +1007,7 @@ pub(crate) fn register(
 ) -> Result<(), prometheus::Error> {
     let descs = fields(&LiveNvmeStats::default())
         .into_iter()
+        .chain(inline_fields())
         .map(|(name, _, _, help)| {
             Desc::new(
                 format!("tidehunter_nvmeof_live_{name}"),

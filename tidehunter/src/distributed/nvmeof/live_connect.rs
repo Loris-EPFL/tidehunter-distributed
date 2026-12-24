@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+pub(super) mod inline;
 mod registry;
 mod sysfs;
 
@@ -52,6 +53,7 @@ pub(crate) fn resolve_namespace_fixture_for_test(
         test_binding_file: Some(test_binding_file),
         keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
         disks: Mutex::default(),
+        inline: Default::default(),
     };
     resolver.resolve_namespace(
         expected_nsid,
@@ -68,6 +70,7 @@ pub use registry::LiveConnectionRegistry;
 pub(crate) use registry::RegistryMode;
 pub(crate) use sysfs::{NamespaceWatch, NamespaceWatchFactory, namespace_watch_degraded_total};
 
+use inline::{InlineGate, KernelProbe};
 use registry::*;
 use sysfs::*;
 
@@ -641,6 +644,8 @@ pub(crate) struct LiveNamespaceResolver {
     keep_alive_tmo: u32,
     /// Disks of this controller found by earlier scans.
     disks: Mutex<DiskIndex>,
+    /// No writable namespace is handed out before its proof of in-capsule writes.
+    inline: InlineGate,
 }
 
 /// What earlier disk scans learned, so that an attach of a known namespace reads
@@ -705,20 +710,28 @@ impl LiveController {
                 registry.retire_identity(target, host_nqn, host_id, deadline)?;
             }
         }
-        let mut controller = Self::connect_controller(
-            registry,
-            target,
-            host_nqn,
-            host_id,
-            owner_incarnation,
-            deadline,
-        )?;
-        match controller.resolve_verified(access, deadline) {
-            Ok(binding) => Ok((controller, binding)),
-            Err(error) => Err(connect_error_after_cleanup(
-                error,
-                controller.disconnect_inner(Instant::now() + CLEANUP_TIMEOUT),
-            )),
+        // Twice at most: a controller that dies in its in-capsule probe marks
+        // the subsystem, and the next one is limited before it is probed. It
+        // takes the mark, so a later connect tries the full size again.
+        loop {
+            let capped = registry.write_capped(&target.nqn)?;
+            let mut controller = Self::connect_controller(
+                registry,
+                target,
+                host_nqn,
+                host_id,
+                owner_incarnation,
+                deadline,
+            )?;
+            match controller.resolve_verified(access, deadline) {
+                Ok(binding) => return Ok((controller, binding)),
+                Err(error) => {
+                    let cleanup = controller.disconnect_inner(Instant::now() + CLEANUP_TIMEOUT);
+                    if cleanup.is_err() || capped || !registry.write_capped(&target.nqn)? {
+                        return Err(connect_error_after_cleanup(error, cleanup));
+                    }
+                }
+            }
         }
     }
     /// Establish and verify the owned controller without resolving a namespace
@@ -1027,6 +1040,7 @@ impl LiveController {
                 test_binding_file: None,
                 keep_alive_tmo,
                 disks: Mutex::default(),
+                inline: InlineGate::new(registry.inner.write_capped.clone()),
             }),
             instance,
             deletion: DeletionState::NotStarted,
@@ -1188,6 +1202,11 @@ impl LiveNamespaceResolver {
             self.wait_for_namespace_watch_and_disk(expected_nsid, expected_uuid, deadline)?;
         #[cfg(test)]
         if let Some(test_file) = &self.test_binding_file {
+            if access == LiveNamespaceAccess::ReadWrite
+                && self.target.transport == NvmeofTransport::Rdma
+            {
+                self.inline.admit_double(&self.target.nqn)?;
+            }
             return Ok(LiveNamespaceBinding {
                 namespace_path: test_file.clone(),
                 transport: self.target.transport,
@@ -1243,7 +1262,22 @@ impl LiveNamespaceResolver {
             || self.verify(),
             || LiveNamespace::open_device(&binding),
         )?;
-        drop(LiveNamespace::verify_opened_device(&binding, file)?);
+        let namespace = LiveNamespace::verify_opened_device(&binding, file)?;
+        if access == LiveNamespaceAccess::ReadWrite && binding.transport == NvmeofTransport::Rdma {
+            self.inline.admit_writer(
+                &binding.nqn,
+                &mut KernelProbe {
+                    resolver: self,
+                    file: &namespace.file,
+                    namespace_path: &binding.namespace_path,
+                    nsid: binding.nsid,
+                    uuid: binding.uuid,
+                    block_size: binding.block_size,
+                    deadline,
+                },
+            )?;
+        }
+        drop(namespace);
         self.verify()?;
         Ok(binding)
     }
@@ -1801,6 +1835,7 @@ impl LiveController {
                 test_binding_file: None,
                 keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
                 disks: Mutex::default(),
+                inline: Default::default(),
             }),
             instance: 0,
             deletion: DeletionState::Gone,
@@ -1869,6 +1904,7 @@ impl LiveController {
             test_binding_file: None,
             keep_alive_tmo: KEEP_ALIVE_TMO_SECS,
             disks: Mutex::default(),
+            inline: Default::default(),
         });
         Ok(controller)
     }
