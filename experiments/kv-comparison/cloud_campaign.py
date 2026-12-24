@@ -85,6 +85,9 @@ def is_parallel_selection(selection):
     if selection.startswith("fair_nextfleet_"):
         import next_fleet_campaign
         return selection in next_fleet_campaign.PAPER_SELECTIONS
+    if selection.startswith("fair_scaling_"):
+        import next_fleet_campaign
+        return selection in next_fleet_campaign.SCALING
     if not selection.startswith("fair_parallel_"):
         return False
     import parallel_campaign

@@ -2236,6 +2236,8 @@ def admit_guest_spec(spec):
     import cloud_campaign
     import cloud_controller
     jobs = cloud_controller.controller_matrix(spec)
+    for job in jobs:
+        cloud_controller.admit_case_dispatch(job)
     if spec.get("job_count") is not None and len(jobs) != spec["job_count"]:
         raise ValueError("guest matrix length differs from spec.job_count")
     if (spec.get("matrix_sha256") is not None

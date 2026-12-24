@@ -359,6 +359,9 @@ def fleet_cells(selection):
             jobs = _device_jobs(fleet)
         if selection in (W1A, W1B):
             jobs.insert(0, _probe_job(jobs[0]))
+        if selection in SCALING:
+            # A window whose first case cannot run measures nothing: end it.
+            jobs[0]["check_case"] = True
         ids = [job["case_id"] for job in jobs]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate next-fleet case ID")

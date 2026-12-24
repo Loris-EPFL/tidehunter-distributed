@@ -359,6 +359,7 @@ WINDOW_PROFILES = {
     "fair_nextfleet_w1b": "paper_w1_w3",
     "fair_nextfleet_w3a": "paper_w1_w3",
     "fair_nextfleet_w3b": "paper_w1_w3",
+    **{f"fair_scaling_o{owners}": "paper_w1_w3" for owners in (1, 3, 5)},
 }
 
 SHARED_NATIVE_KEYS = frozenset(

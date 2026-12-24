@@ -10,6 +10,7 @@ import fair_campaign
 import gcp_qualify_bootstrap
 import manual_campaign
 import matched_settings
+import cloud_controller
 import next_fleet_campaign as campaign
 
 
@@ -362,6 +363,21 @@ class NextFleetCampaignTest(unittest.TestCase):
                          campaign.W2_SUI_TOOL_SHA256)
         self.assertEqual(campaign.fleet_cells(campaign.W2N)[0]["sui_tool_sha256"],
                          campaign.W2N_SUI_TOOL_SHA256)
+
+
+class CaseDispatchTests(unittest.TestCase):
+    def test_every_case_of_every_selection_reaches_a_runner(self):
+        for selection in (*campaign.SELECTIONS, campaign.STORE, *campaign.SCALING):
+            for job in campaign.fleet_cells(selection):
+                with self.subTest(case=job["case_id"]):
+                    cloud_controller.admit_case_dispatch(job)
+                    if job.get("case_kind") == "paper_case":
+                        self.assertEqual(cloud_controller.case_route(job), "paper")
+
+    def test_a_paper_case_without_a_runner_is_refused(self):
+        job = campaign.fleet_cells(campaign.W1A)[0]
+        with self.assertRaisesRegex(ValueError, "no runner"):
+            cloud_controller.admit_case_dispatch({**job, "selection": "fair_unknown"})
 
 if __name__ == "__main__":
     unittest.main()
