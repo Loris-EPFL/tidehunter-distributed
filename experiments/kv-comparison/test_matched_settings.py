@@ -288,6 +288,14 @@ class MatchedSettingsTest(unittest.TestCase):
         self.assertFalse(result["matched"])
         self.assertTrue(any("read_cache_bytes" in row for row in result["errors"]))
 
+    def test_memory_totals_may_differ_by_the_pages_one_boot_reserves(self):
+        total = 128_182_878_208
+        for extra, matched in ((12_288, True), (total // 100, False)):
+            with self.subTest(extra=extra):
+                native = {"mem_total_bytes": total}
+                rows = settings._host_differences(native, {"mem_total_bytes": total + extra})
+                self.assertEqual(not rows, matched)
+
     def test_rust_log_and_memory_limit_are_compared(self):
         native = native_evidence("paper_w1_w3", environment={"RUST_LOG": "info"})
         document = distributed_document(

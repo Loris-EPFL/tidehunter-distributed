@@ -619,6 +619,11 @@ def _host_differences(native, distributed):
     right = _flatten(distributed)
     result = []
     for key in sorted(set(left) | set(right)):
+        if (key == "mem_total_bytes" and type(left.get(key)) is int
+                and type(right.get(key)) is int
+                # Two boots of one machine type reserve a few pages differently.
+                and abs(left[key] - right[key]) <= max(left[key], right[key]) // 1000):
+            continue
         if _norm(left.get(key)) != _norm(right.get(key)):
             result.append({
                 "setting": "host_fingerprint." + key,
