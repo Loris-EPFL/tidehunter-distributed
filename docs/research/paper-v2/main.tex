@@ -72,8 +72,8 @@ Our key insight is that a write-once log needs very little from the machine that
 stores it. A value never changes in place, so the index needs only its position,
 and writing it is a write of fresh blocks. The log can therefore live on other
 machines and be written and read as raw blocks over NVMe over Fabrics
-(NVMe-oF), while one coordinator keeps the index and orders all writes. No TideHunter code runs on a storage host for a read or a write: the
-kernel's NVMe-oF target serves both.
+(NVMe-oF), while one coordinator keeps the index and orders all writes. A read or a write completes without waiting for any TideHunter code on a storage
+host: the kernel's NVMe-oF target serves it.
 
 The difficulty lies in safety. A block device accepts whatever an initiator
 writes, a completed write is only in the memory of the remote host, and the
@@ -164,8 +164,8 @@ writes.}
 \end{figure*}
 
 Control messages travel over TCP and data over NVMe-oF. Over TCP the owners
-grant leases and extents of their logs, fence earlier coordinators, report which data they have synced and retire files. Values flow only between the
-coordinator and the kernel target, never through the owner process.
+grant leases and extents of their logs, fence earlier coordinators, report which data they have synced and retire files. Values travel over NVMe-oF to the kernel target; the owner process reads written
+frames back and checks them outside the request path.
 
 Three principles guide the design: a value is written once, directly to its
 final position on an owner; a lookup costs one remote read; and the store keeps
@@ -218,8 +218,8 @@ snapshot that names the data is stored.}
 
 \paragraph{Ordering without coordination between owners.} The caller first
 chooses an owner: it draws two candidates and takes the one with fewer unfinished
-batches. It then receives the next \emph{version}, an epoch and a sequence
-number, which orders all writes of the database. A batch has one owner, so
+batches. It then receives the next \emph{version}, which orders all writes of the database:
+an \emph{epoch}, the session of one coordinator, and a sequence number in it. A batch has one owner, so
 owners never coordinate with each other. The caller encodes the batch's records,
 each with a CRC-32, and queues the batch for the owner.
 
@@ -286,8 +286,9 @@ accepts with one write that the target refuses before any I/O.
 write completes, which places its bytes in the owner's page cache. The caller
 then inserts its batch into the index in one transaction and returns, so index
 work scales with the callers, as in TideHunter. A tracker thread advances the
-longest contiguous prefix of published versions, which snapshots, relocation and
-recovery use. Writes of one key may reach the index in any order; the index keeps
+longest contiguous prefix of published versions, which snapshots, relocation and recovery use. Behind the writes, the coordinator asks the owner to
+check the new frames in groups; the owner reads them and advances the checked end
+of its log, which sealing relies on. Writes of one key may reach the index in any order; the index keeps
 the one with the highest version. A delete appends a tombstone, and a range
 delete is one batch that writes to the deleted range wait for.
 
@@ -362,12 +363,12 @@ first missing batch.}
 \end{figure*}
 
 \paragraph{One prefix across logs.} Owners can lose different suffixes of their
-logs. Let $v^\star$ be the smallest version whose batch is missing from every log.
-Recovery keeps exactly the batches below $v^\star$ and records the ends it
-dropped, so a dropped batch stays dropped. The result is a prefix of the write
-order, the state a single-node replay reaches when it stops at the first
-incomplete log entry. A log that lost data it had reported as synced makes the
-open fail with an error.
+logs. Let $v^\star$ be the first version of the crashed epoch whose batch no log
+holds. Recovery keeps the batches of that epoch before $v^\star$ and records the
+ends it dropped, so a dropped batch stays dropped, and the next epoch builds on
+this state. Within an epoch the result is a prefix of the write order, as when a
+single-node replay stops at the first incomplete log entry. A log that lost data
+it had reported as synced makes the open fail with an error.
 
 \subsection{Fencing and Leases}\label{sec:leases}
 How is exactly one coordinator allowed to write?
@@ -425,19 +426,20 @@ an older page write could erase newer frames.
 
 \paragraph{G1: Returned writes survive process crashes.} If the coordinator or an
 owner process crashes, recovery returns every returned write whose predecessors
-in version order had all reached their owners. A returned write completed, so it
+in the same epoch had all reached their owners. A returned write completed, so it
 is in an owner's page cache, which outlives the process; recovery keeps whole
 frames up to the first missing one, and by hypothesis no earlier batch is
 missing. A write still in flight at the crash, and any write ordered after it,
 can be dropped. Single-node TideHunter has the same property, because its replay
 stops at the first incomplete entry.
 
-\paragraph{G2: Recovery yields a consistent prefix.} After any crash, including a
-power failure of owners, the recovered state consists of the batches below some
-version. Recovery merges the logs in version order, stops at the first batch
-missing from all of them and records what it dropped. A power failure can
-therefore lose recent writes, as on one machine, but never leaves a write without
-its predecessors.
+\paragraph{G2: Each recovery keeps a consistent prefix.} After any crash,
+including a power failure of owners, recovery keeps a prefix of the version order
+of the crashed epoch, on top of the state that earlier recoveries established. It
+merges the logs in version order, stops at the first batch missing from all of
+them and records what it dropped, so later epochs never bring a dropped batch
+back. A power failure can therefore lose recent writes, as on one machine, but
+never leaves a write of an epoch without its predecessors.
 
 \paragraph{G3: The index never runs ahead of the log.} A region is stored only
 after the data it names is synced (Section~\ref{sec:recovery}), and an open
@@ -469,8 +471,8 @@ Distributed TideHunter is written in Rust as a mode of TideHunter and uses the
 standard Linux NVMe-oF target and host drivers over RDMA, with asynchronous block
 I/O through io\_uring; control messages use TCP, optionally with mutual TLS. The
 coordinator runs one sender thread per owner, a publication tracker, the index
-flushers, a snapshot thread, a relocator and lease renewal; each owner runs a
-thread that syncs its log. Model tests explore interleavings of the concurrent
+flushers, a snapshot thread, a relocator and lease renewal; each owner runs a control service, which leases extents, checks written frames,
+seals and retires files, and a thread that syncs its log. Model tests explore interleavings of the concurrent
 protocols, crash tests check recovery, and an adapter with the store interface of
 Sui lets the Sui node software run on either a single-node or a distributed
 database.
@@ -558,8 +560,8 @@ the network: one writer saw \val{d.1k.write-c1.p50}, \val{d.4k.write-c1.p50} and
 \val{d.16k.write-c1.p50}~\us{} against \val{s.1k.write-c1.p50},
 \val{s.4k.write-c1.p50} and \val{s.16k.write-c1.p50}~\us. With more callers, the
 single machine levelled off at \val{plateau.min}--\val{plateau.max}~GB of values
-per second at 4 and 16~KiB on its one SSD. The distributed store, with writes
-spread over five SSDs, passed it at 64 callers at 4~KiB
+per second at 4 and 16~KiB on its one SSD. The distributed store passed it, which we attribute to writes being spread over
+five SSDs: at 64 callers at 4~KiB
 (\val{times.4k.sweep-write-c64} times) and from eight callers at 16~KiB
 (\val{times.16k.write-c16} times with 16 callers). At 1~KiB the single-node engine
 stayed ahead at every number of callers.
@@ -593,8 +595,8 @@ distributed store reached \val{pct.1k.mix50-c16}\% and \val{pct.4k.mix50-c16}\%
 of single-node throughput. At 16~KiB it reached \val{pct.16k.mix50-c8}\% with
 eight callers and \val{times.16k.mix50-c16} times the single-node rate with 16.
 
-\smallskip\noindent\textbf{Answer:} Mixed workloads are slower for small values, where the
-round trip dominates, and faster for large values at enough load.
+\smallskip\noindent\textbf{Answer:} Mixed workloads are slower for small values, which we attribute to the round
+trip, and faster for large values at enough load.
 
 \begin{figure*}[t]
 \centering
@@ -684,9 +686,9 @@ log.
 \paragraph{Reopening.} Reopening after the load took \val{reopen.d.4k.fill}~s
 distributed and \val{reopen.s.4k.fill}~s single-node at 4~KiB. After the write
 workloads it took up to \val{reopen.d.1k.longest}~s distributed and
-\val{reopen.s.1k.longest}~s single-node at 1~KiB. Recovery replays the writes made
-since the last stored index, and the distributed coordinator receives their
-records from the owners over the network.
+\val{reopen.s.1k.longest}~s single-node at 1~KiB. Recovery replays the writes made since the last stored index; we attribute the
+difference to the distributed coordinator receiving their records from the owners
+over the network.
 
 \paragraph{Memory.} The peak anonymous memory of the coordinator process during
 these workloads stayed within \val{mem.d.max}~GiB, and of the single-node process
@@ -736,8 +738,8 @@ NVMe-oF~\cite{li2023rubbledb}. Scalio serves small values from a DPU-based
 array of SSDs, where clients read with one-sided operations and the DPU groups
 writes~\cite{sun2025scalio}. 3FS is a distributed file system over SSDs and RDMA
 for AI workloads~\cite{deepseek2026_3fs}. Distributed TideHunter instead writes a
-log as raw blocks, with the order and the index on a coordinator and no storage
-server process on the data path.
+log as raw blocks, with the order and the index on a coordinator, and no request
+waits for a storage server process.
 
 \paragraph{Remote access to flash and memory.} ReFlex serves remote flash in
 software at a cost of tens of microseconds over local
@@ -747,6 +749,18 @@ with one-sided reads and transactions~\cite{dragojevic2014farm}; Pilaf reads wit
 one-sided RDMA and sends writes to the server~\cite{mitchell2013pilaf}; HERD
 argues for messages over one-sided reads~\cite{kalia2014herd}. Our data path
 uses the standard NVMe block commands, which the kernel target of the owner serves.
+
+\paragraph{Caches for model serving.} Large-language-model serving also moves
+values between machines, as blocks of attention state. LMCache provides a cache
+layer for inference engines over several storage
+backends~\cite{liu2025lmcache}, Mooncake builds a disaggregated cache of that
+state across a serving cluster~\cite{qin2025mooncake}, and the block manager of
+NVIDIA Dynamo moves blocks between GPU, host, disk and remote storage through
+its NIXL library~\cite{nvidia_dynamo_kvbm}. MFlashKV has GPU kernels read
+4~KiB blocks from remote SSDs through a custom target that exports NVMe queues
+over RDMA~\cite{xu2026mflashkv}. These systems serve caches of values that can be
+computed again; Distributed TideHunter is the durable store of its values and
+exports them as standard NVMe-oF namespaces.
 
 \paragraph{Shared logs and fencing.} CORFU stripes a shared log over flash units,
 with clients writing positions handed out by a sequencer and units sealing old
