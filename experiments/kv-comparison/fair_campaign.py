@@ -2746,8 +2746,10 @@ def admit_window_budget(spec, skip_case_ids=(), budget_value=None, watch_stop_us
     if profile in ("next-fleet", "sui-restore", "store-rerun"):
         # A next-fleet repeat drops the rows it does not run again.
         import next_fleet_campaign
+        # The store window is in no launch order: it is planned by its selection.
         planned_windows = next_fleet_campaign.plan(
-            rows={spec["selection"]: forced} if forced else None)
+            rows={spec["selection"]: forced}
+            if forced or profile == "store-rerun" else None)
     else:
         planned_windows = plan(profile, forced_drops=forced)
     windows = [window for window in planned_windows["windows"]
