@@ -810,6 +810,31 @@ class SuiEffectiveSettingsCollectionTest(unittest.TestCase):
             self.assertEqual(native["database"], "live/checkpoints")
 
 
+class HeapDiagnosticsTest(unittest.TestCase):
+    def test_a_dump_is_uploaded_when_announced_and_the_rest_at_close(self):
+        uploaded = []
+        api = types.SimpleNamespace(
+            upload_object=lambda clients, config, key, path: uploaded.append(key))
+        controller = types.SimpleNamespace(config={"prefix": "bench-x"}, clients={})
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sui, "_fetch_metrics", return_value=None):
+            directory = Path(tmp) / "heap"
+            heap = sui._HeapDiagnostics(controller, "case", directory, 1, {}, api)
+            for suffix in ("maps", "stats", "heap"):
+                (directory / ("dump-00-objects60000000." + suffix)).write_text(suffix)
+            heap.line(f"HEAP_DUMP {directory / 'dump-00-objects60000000.heap'}")
+            deadline = time.monotonic() + 30
+            while len(uploaded) < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(len(uploaded), 3)
+            (directory / "stats.tsv").write_text("row\n")
+            heap.close()
+        self.assertEqual(sorted(uploaded), [
+            "bench-x/results/heap/case/" + name for name in (
+                "dump-00-objects60000000.heap", "dump-00-objects60000000.maps",
+                "dump-00-objects60000000.stats", "stats.tsv")])
+
+
 class StoreUseEvidenceTest(unittest.TestCase):
     JOB = {"databases": ["live/store/perpetual", "live/checkpoints", "live/store/epoch_1"],
            "epoch": 1, "network": "testnet", "verify": "strict", "sui_tool_sha256": "a" * 64}
