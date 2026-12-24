@@ -7,7 +7,7 @@ Run from the paper directory, after plots/extract_campaign.py:
 
 It writes line charts as vector PDFs into figures/ and then runs
 plots/make_numbers.py, which writes the numbers of the text into data/. Every
-panel with a better direction says so above its top-left corner.
+panel says its better direction above its top-left corner.
 
 The comparison with other stores is drawn when data/comparison-rows.json exists:
 one row per store, operation, value size and number of callers, with the keys
@@ -66,6 +66,7 @@ STORES = {
     "foundationdb": ("FoundationDB", "#777777", "*", "white"),
 }
 HIGHER, LOWER = "↑ higher is better", "↓ lower is better"
+SOONER = "← sooner is better"
 
 # The captions are set in 9 pt; the figures are included at their own size.
 plt.rcParams.update({
@@ -358,11 +359,10 @@ def verification_rate_points(run: dict) -> list:
 
 def plot_sui_restore(runs: list):
     fig, axes = plt.subplots(2, 2, figsize=(FULL, 2.9), sharex=True)
-    # Progress counts have no better direction; the caption says so.
     panels = [
-        (axes[0, 0], inserted_points, "written (M)", None),
+        (axes[0, 0], inserted_points, "written (M)", SOONER),
         (axes[0, 1], insertion_rate_points, "write rate (M/s)", HIGHER),
-        (axes[1, 0], verified_points, "verified (M)", None),
+        (axes[1, 0], verified_points, "verified (M)", SOONER),
         (axes[1, 1], verification_rate_points, "verify rate (M/s)", HIGHER),
     ]
     for ax, series, ylabel, note in panels:
