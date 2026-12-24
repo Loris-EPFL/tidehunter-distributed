@@ -7,6 +7,7 @@ and the traffic on the data network are judged; after each cell its errors, rate
 and client CPU are. A difference stops the case. A cell whose callers were not
 mostly inside calls is only marked as limited by the client.
 """
+import copy
 import hashlib
 import json
 import os
@@ -36,8 +37,6 @@ def _job_validate(job):
 
 def trial_jobs(selection):
     """The first trial: every store with 4 KiB values, one repeat."""
-    import copy
-
     import store_comparison_rerun
     template = next(job for job in store_comparison_rerun.make_new_jobs(1)
                     if job["backend"] == "tidehunter_nvme_rdma" and job["value_size"] == 1024
@@ -52,6 +51,10 @@ def trial_jobs(selection):
         if plan["kind"] == "tidehunter":
             job = copy.deepcopy(template)
             job.pop("repeat_estimate_seconds", None)
+            queues = plan["job"]["live_io_queues"]
+            common["cells"] = common["cells"] + store_trial.queue_read_cells(queues)
+            common["reread"] = {"io_queues": store_trial.REREAD_IO_QUEUES,
+                                "cells": store_trial.queue_read_cells(store_trial.REREAD_IO_QUEUES)}
             job.update({**common, **plan["job"]}, concurrency=store_trial.FILL_CALLERS, client_shards=16,
                        # Sizes the owners' batch history for the overwrite cells.
                        warmup_operations=0, measurement_operations=200_000_000)
@@ -70,10 +73,15 @@ def fill_deadline_seconds(job):
     return job["keys"] // max(1, floor) + cells + 600
 
 
-def client_config(job, options, revision, deadline_seconds):
-    """The `kv-research` run: one fill with 64 callers, then the timed cells."""
+def client_config(job, options, revision, deadline_seconds, cells=None):
+    """The `kv-research` run: one fill with 64 callers, then the timed cells.
+
+    With `cells` it reopens the filled database instead: every key is read back
+    once, then those cells run.
+    """
     kind = store_trial.STORES[job["store"]]["kind"]
-    cells = job["cells"]
+    reopen = cells is not None
+    cells = cells if reopen else job["cells"]
     mix = {"read": 100, "put": 0, "delete": 0, "missing_read": 0, "get_many": 0, "put_batch": 0}
     execution = {"mode": "closed_loop", "concurrency": store_trial.FILL_CALLERS,
                  "queue_capacity": 128, "request_timeout_ms": 10_000, "offered_ops_per_second": None}
@@ -87,13 +95,56 @@ def client_config(job, options, revision, deadline_seconds):
         "dataset": {"keys": job["keys"], "value_size": job["value_size"], "entropy": 1.0},
         "workload": {"kind": "synthetic", "distribution": "uniform", "mix": mix, "batch_size": 16},
         "execution": execution,
-        "phases": {"preload": True, "warmup_operations": 0, "aging_operations": 0,
+        "phases": {"preload": not reopen, "verify_existing_dataset": reopen,
+                   "warmup_operations": 0, "aging_operations": 0,
                    "measurement_operations": CALL_CEILING, "cells": cells},
         "limits": {"max_keys": job["keys"], "max_bytes": job["keys"] * job["value_size"] + 1,
                    "max_operations": job["keys"] + CALL_CEILING * len(cells),
                    "deadline_seconds": deadline_seconds, "shutdown_grace_seconds": 60},
         "raw_samples": False,
     }
+
+
+def requeued_options(options, directory, io_queues):
+    """The options of the same database with another I/O queue count per owner."""
+    changed = copy.deepcopy(options)
+    changed["external_remote_config"]["live_nvme"]["queue_geometry"]["io_queues"] = io_queues
+    changed["evidence"] = str(directory / "read-evidence")
+    return changed
+
+
+def reread(controller, job, options, floors, directory, environment):
+    """Reopen the database with the queue count of `job["reread"]` and run its
+    cells.
+
+    Returns their results. A queue count other than the wanted one, a wrong
+    value or a failed call stops the case.
+    """
+    queues, cells = job["reread"]["io_queues"], job["reread"]["cells"]
+    directory.mkdir()
+    deadline_seconds = fill_deadline_seconds({**job, "cells": cells})
+    config = client_config(job, requeued_options(options, directory, queues),
+                           controller.config["source_revision"], deadline_seconds, cells)
+    judged = Judge(directory / "result", floors)
+    observed = []
+
+    def tick():
+        if not observed and controller.local_mode is None:
+            controllers, wrong = queue_geometry_problems({**job, "live_io_queues": queues})
+            if wrong:
+                raise RuntimeError("NVMe queues differ from the plan: " + "; ".join(wrong))
+            if controllers >= SERVER_HOSTS:
+                observed.append(controllers)
+        judged()
+
+    run_client(controller, job, config, directory, deadline_seconds, tick, environment)
+    judged()
+    if not observed and controller.local_mode is None:
+        raise RuntimeError(f"the {queues} I/O queues were never observed")
+    found = json.loads((directory / "result/cells.json").read_text())
+    if [cell["name"] for cell in found] != [cell["name"] for cell in cells]:
+        raise RuntimeError("the reopened database has cells without a result")
+    return found
 
 
 def server_options(store, data_addresses, pd_address):
@@ -150,6 +201,26 @@ def filled_keys(metrics):
                    and 'phase="preload"' in line))
 
 
+class Judge:
+    """Applies the per-cell stop rules to each new entry of `cells.json`."""
+
+    def __init__(self, result, floors):
+        self.result, self.floors = result, floors
+        self.judged_cells = 0
+
+    def __call__(self):
+        path = self.result / "cells.json"
+        if not path.is_file():
+            return
+        cells = json.loads(path.read_text())
+        problems = []
+        for cell in cells[self.judged_cells:]:
+            problems += store_trial.cell_problems(cell, self.floors)
+        self.judged_cells = len(cells)
+        if problems:
+            raise RuntimeError("; ".join(problems))
+
+
 class Watch:
     """The stop rules applied while the client runs."""
 
@@ -163,21 +234,12 @@ class Watch:
         self.launched = clock()
         self.first = None
         self.fill = None
-        self.judged_cells = 0
+        self.judge = Judge(result, floors)
 
     def __call__(self):
         if self.fill is None:
             self.check_fill()
-        path = self.result / "cells.json"
-        if not path.is_file():
-            return
-        cells = json.loads(path.read_text())
-        problems = []
-        for cell in cells[self.judged_cells:]:
-            problems += store_trial.cell_problems(cell, self.floors)
-        self.judged_cells = len(cells)
-        if problems:
-            raise RuntimeError("; ".join(problems))
+        self.judge()
 
     def check_fill(self):
         path = self.result / "live.prom"
@@ -358,6 +420,12 @@ def run_case(controller, job, api_module):
                    api_module.environment(controller.config))
         watch()
         cells = json.loads((directory / "result/cells.json").read_text())
+        planned = [cell["name"] for cell in job["cells"]]
+        if "reread" in job:
+            again = reread(controller, job, options, floors, directory / "reread",
+                           api_module.environment(controller.config))
+            cells += again
+            planned += [cell["name"] for cell in again]
         receipt["cells"] = cells
         receipt["fill"] = watch.fill
         receipt["time_inside_calls"] = {cell["name"]: store_trial.time_inside_calls(cell)
@@ -365,7 +433,7 @@ def run_case(controller, job, api_module):
         receipt["client_limited"] = {cell["name"]: share for cell in cells
                                      if (share := store_trial.client_limited(cell, floors)) is not None}
         problems = []
-        missing = [cell["name"] for cell in job["cells"] if cell["name"] not in receipt["time_inside_calls"]]
+        missing = [name for name in planned if name not in receipt["time_inside_calls"]]
         if missing:
             problems.append("cells without a result: " + ", ".join(missing))
         if watch.fill is None:

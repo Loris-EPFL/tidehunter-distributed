@@ -120,6 +120,17 @@ def trial_cells():
             + [_cell("write", callers) for callers in (16, 64)])
 
 
+# TideHunter reads the filled, overwritten data once more with this many I/O
+# queues per owner, after a reopen. The queues carry reads and writes alike.
+REREAD_IO_QUEUES = 8
+
+
+def queue_read_cells(queues):
+    """The pair that compares queue counts: single reads and batches of 16."""
+    return [{**cell, "name": f"{cell['name']}-q{queues}"}
+            for cell in (_cell("read", 64), _cell("read", 16, batch=16))]
+
+
 def block_cells(value_size):
     """The cells of one value size after the trial (plan section 12)."""
     if value_size != 4096:

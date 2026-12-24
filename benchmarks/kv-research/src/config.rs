@@ -585,7 +585,7 @@ impl RunConfig {
         let invalid = |message: &str| -> BackendResult<()> {
             Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message.to_owned()).into())
         };
-        if !self.phases.preload
+        if !(self.phases.preload || self.phases.verify_existing_dataset)
             || self.qualification_only
             || self.execution.mode != ExecutionMode::ClosedLoop
             || self.execution.caller_dispatch
@@ -594,7 +594,7 @@ impl RunConfig {
             || self.phases.relocation.requested()
         {
             return invalid(
-                "phases.cells requires a preloaded closed-loop run without measurement_seconds, key sweep, caller dispatch or relocation",
+                "phases.cells requires a preloaded or verified closed-loop run without measurement_seconds, key sweep, caller dispatch or relocation",
             );
         }
         let mut names = std::collections::BTreeSet::new();

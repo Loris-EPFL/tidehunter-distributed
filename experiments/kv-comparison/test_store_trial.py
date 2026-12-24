@@ -124,6 +124,11 @@ class Admission(unittest.TestCase):
         self.assertEqual(spec["owner_hosts"], 3)
         self.assertEqual(spec["hard_deadline_seconds"], 3 * 3600)
         tidehunter = jobs[0]
+        # The same read pair on the same data with four queues, then with eight.
+        self.assertEqual([cell["name"] for cell in tidehunter["cells"][-2:]],
+                         ["read-c64-q4", "read-c16-b16-q4"])
+        self.assertEqual([cell["name"] for cell in tidehunter["reread"]["cells"]],
+                         ["read-c64-q8", "read-c16-b16-q8"])
         self.assertEqual(cloud_campaign.active_owner_count(tidehunter), 3)
         json.dumps(jobs)
 
