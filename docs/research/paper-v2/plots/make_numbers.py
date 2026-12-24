@@ -23,6 +23,10 @@ ARMS = {"d": "w1-rows.json", "s": "w3-rows.json", "c": "wc-rows.json"}
 # Single-node batched reads in parallel, when that series exists.
 PARALLEL = "batch-parallel-rows.json"
 ARM_KEYS = {"distributed": "d", "single-node": "s"}
+OTHER_STORES = ("valkey_rdma", "valkey_tcp", "garnet", "kvrocks", "cassandra", "tikv",
+                "foundationdb")
+# The disk-based stores the comparison text sets apart from Valkey.
+DISK_STORES = ("cassandra", "foundationdb", "kvrocks", "tikv", "garnet")
 WRITE_NAMES = ["write-c1", "write-c8", "write-c16", "sweep-write-c64"]
 
 
@@ -50,6 +54,142 @@ def single_node(rows: dict, size: str, name: str) -> dict:
     if name.startswith("read-batch") and ("p", size, name) in rows:
         return rows["p", size, name]
     return rows["s", size, name]
+
+
+def comparison_values(rows: list, text_rows: list) -> dict:
+    """Numbers of the comparison text, once both TideHunter systems are in. The
+    text's claims are checked here: a change in the data stops the build."""
+    by_key = {(r["store"], r["operation"], r["ack"], r["value_size"]): r
+              for r in rows + text_rows}
+    new = [r for r in rows if r["store"] in ("distributed", "single-node")]
+    if not any(r["store"] == "single-node" for r in new):
+        return {}
+
+    def get(store: str, operation: str, size: int) -> dict | None:
+        # Reads do not depend on how writes are acknowledged.
+        acks = (("memory",) if operation == "write" or store in ("distributed", "single-node")
+                else ("synced",))
+        return next((by_key[store, operation, a, size] for a in acks
+                     if (store, operation, a, size) in by_key), None)
+
+    def check(condition: bool, claim: str) -> None:
+        if not condition:
+            raise ValueError(f"the data no longer says that {claim}: rewrite Section Q8")
+
+    # Distributed cases used the client scheduling of the rows they are set
+    # against.
+    for (store, operation, ack, size), row in by_key.items():
+        if store != "distributed":
+            continue
+        for other in OTHER_STORES:
+            partner = get(other, operation, size)
+            if partner:
+                check(partner["client_shards"] == row["client_shards"],
+                      f"client scheduling matches {other} at {operation} {size}")
+
+    values = {}
+    for (store, operation, ack, size), row in by_key.items():
+        if operation == "write" and ack != "memory":
+            continue
+        key = f"cmp.{operation}.{store}.{size}"
+        values[f"{key}.p50"] = thousands(row["p50_micros"])
+        values[f"{key}.p99"] = thousands(row["p99_micros"])
+        values[f"{key}.kops"] = f"{row['calls_per_second'] / 1000:.0f}"
+
+    for operation in ("read", "write", "read-batch"):
+        for (store, o, ack, size) in [k for k in by_key if k[0] == "distributed" and k[1] == operation]:
+            ours = by_key[store, o, ack, size]
+            for other in DISK_STORES:
+                partner = get(other, operation, size)
+                if partner:
+                    check(partner["p50_micros"] > ours["p50_micros"],
+                          f"{other} has a higher median at {operation} {size}")
+            valkey = get("valkey_rdma", operation, size)
+            if operation == "read-batch":
+                check(valkey["p50_micros"] < ours["p50_micros"],
+                      f"Valkey over RDMA reads batches faster at {size}")
+    for size in (512, 4096):
+        ours = get("distributed", "read", size)
+        for other in ("valkey_rdma", "kvrocks"):
+            check(ours["p99_micros"] > get(other, "read", size)["p99_micros"],
+                  f"our 99th percentile at {size} is above {other}")
+    for size in (512, 4096):
+        ours, valkey = get("distributed", "read", size), get("valkey_rdma", "read", size)
+        check(valkey["calls_per_second"] > ours["calls_per_second"]
+              and valkey["client_limited"],
+              f"Valkey over RDMA reads more at {size}, client-limited")
+    others = [get(s, "read", 65536) for s in OTHER_STORES]
+    check(min(others, key=lambda r: r["p50_micros"]) is get("valkey_rdma", "read", 65536),
+          "Valkey over RDMA is the next store at 64 KiB reads")
+    disk3 = [get(s, "read", 1024)["p50_micros"] for s in ("garnet", "kvrocks", "cassandra")]
+    values["cmp.read.disk3.min"], values["cmp.read.disk3.max"] = (
+        f"{min(disk3):.0f}", f"{max(disk3):.0f}")
+    for size in (64, 256, 1024, 8192, 65536):
+        batch = [get(s, "read-batch", size)["p50_micros"] for s in DISK_STORES]
+        values[f"cmp.batch.disk.{size}.min"] = thousands(min(batch))
+        values[f"cmp.batch.disk.{size}.max"] = thousands(max(batch))
+
+    ringed = [r["inflight"] for r in rows
+              if r["client_limited"] and r["store"] != "single-node"
+              and not r["store"].startswith("valkey")]
+    valkey = [r["inflight"] for r in rows if r["store"].startswith("valkey") and r["client_limited"]]
+    single = [r["inflight"] for r in rows if r["store"] == "single-node"]
+    values["cmp.ring.min"] = f"{min(ringed):.0f}"
+    values["cmp.ring.valkey.min"] = f"{min(valkey):.0f}"
+    values["cmp.single.inflight.min"] = f"{min(single):.1f}"
+    values["cmp.single.inflight.max"] = f"{max(single):.0f}"
+    ours = {r["runs"] for r in new}
+    check(len(ours) == 1, "both TideHunter systems ran each case equally often")
+    values["cmp.runs.new"] = str(ours.pop())
+    theirs = [r["runs"] for r in rows if r["store"] in OTHER_STORES]
+    values["cmp.runs.others.min"] = str(min(theirs))
+    values["cmp.runs.others.max"] = str(max(theirs))
+    values.update(tail_values(get, check))
+    return values
+
+
+def tail_values(get, check) -> dict:
+    """The write run length and the long tails the comparison text names."""
+    values = {}
+    writes = [get("distributed", "write", size) for size in (64, 256, 512, 1024, 4096, 8192, 65536)]
+    values["cmp.write.run.ms.min"] = f"{1000 * min(r['run_seconds_min'] for r in writes):.0f}"
+    values["cmp.write.run.ms.max"] = f"{1000 * max(r['run_seconds_max'] for r in writes):.0f}"
+    calls = {r["calls_per_run"] for r in writes}
+    check(len(calls) == 1, "every distributed write run made the same number of calls")
+    calls = calls.pop()
+    values["cmp.write.calls"] = thousands(calls)
+    values["cmp.write.tail"] = str(math.ceil(calls / 100))
+
+    # A lost packet costs Linux TCP at least this long before it is sent again.
+    rto_ms = 200
+    values["tcp.rto.min.ms"] = str(rto_ms)
+
+    def ms(row, field):
+        return f"{row[field] / 1000:.0f}"
+
+    for size in (8192, 65536):
+        row = get("valkey_tcp", "read-batch", size)
+        check(row["p99_micros_min"] > 0.95 * rto_ms * 1000,
+              f"every Valkey TCP batched run at {size} had a 99th percentile near {rto_ms} ms")
+        values[f"cmp.stall.valkey_tcp.{size}.min"] = ms(row, "p99_micros_min")
+        values[f"cmp.stall.valkey_tcp.{size}.max"] = ms(row, "p99_micros_max")
+        values[f"cmp.stall.valkey_tcp.{size}.runs"] = str(row["runs"])
+    for store in ("kvrocks", "cassandra"):
+        row = get(store, "read-batch", 65536)
+        check(row["p99_micros_max"] > 0.95 * rto_ms * 1000 and row["p99_micros_min"] < 100_000,
+              f"{store} had such a 99th percentile in one run at 64 KiB")
+        values[f"cmp.stall.{store}.65536.max"] = ms(row, "p99_micros_max")
+    rdma = get("valkey_rdma", "read-batch", 65536)
+    check(rdma["p99_micros_min"] > 30_000 and rdma["p99_micros_max"] < 60_000,
+          "Valkey over RDMA had tens of milliseconds in every batched run at 64 KiB")
+    for field, name in (("p99_micros_min", "min"), ("p99_micros_max", "max")):
+        values[f"cmp.stall.valkey_rdma.65536.{name}"] = ms(rdma, field)
+    values["cmp.stall.valkey_rdma.65536.runs"] = str(rdma["runs"])
+    point = get("valkey_rdma", "read", 65536)
+    check(point["p99_micros_max"] < 1000, "Valkey over RDMA point reads had no stall at 64 KiB")
+    values["cmp.read.valkey_rdma.65536.p50.min"] = f"{point['p50_micros_min']:.0f}"
+    values["cmp.read.valkey_rdma.65536.p50.max"] = f"{point['p50_micros_max']:.0f}"
+    return values
 
 
 def row_values(rows: dict) -> dict:
@@ -248,7 +388,7 @@ def scaling_values(data: dict) -> dict:
         values[f"scale.frame.{owners}"] = f"{median(owners, 'write-c64', 'keys_per_frame'):.0f}"
         for workload in ("write-c64", "write-batch-k16-c16"):
             values[f"scale.{workload}.{owners}.gbit"] = (
-                f"{median(owners, workload, 'wire_bytes_per_second') * 8 / 1e9:.1f}")
+                f"{median(owners, workload, 'wire_bytes_per_second') * 8 / 1e9:.0f}")
     values["scale.write.requests.times"] = (
         f"{median(3, 'write-c64', 'write_requests_per_second') / median(1, 'write-c64', 'write_requests_per_second'):.1f}")
     # Five owners share 64 callers as well; the owner count is the only input.
@@ -259,7 +399,7 @@ def scaling_values(data: dict) -> dict:
     one = median(1, "read-c64", "keys_per_second")
     bound5 = 64 / (campaign["read_c1_mean_micros"] * 1e-6)
     bound3 = 64 / (median(3, "read-c1", "mean_micros") * 1e-6)
-    check(bound5 < 5 * one, "the Q1 run's callers could not reach five times one owner")
+    check(bound5 < 5 * one, "the callers bound the five-owner point")
     check(bound3 > 3 * one and median(3, "read-c64", "keys_per_second") < 3 * one,
           "the callers alone do not explain the gap at three owners")
     single = campaign["single_read_c64_calls_per_second"]
@@ -270,6 +410,7 @@ def scaling_values(data: dict) -> dict:
     values["scale.read.bound.3"] = f"{bound3 / 1000:.0f}"
     values["scale.read.bound.5"] = f"{bound5 / 1000:.0f}"
     values["camp.d.read-c1.mean"] = f"{campaign['read_c1_mean_micros']:.1f}"
+    values["camp.d.read-c64.kops"] = f"{campaign['read_c64_calls_per_second'] / 1000:.0f}"
     values["scale.single.ssd"] = f"{100 * campaign['single_read_c64_device_reads_per_value']:.0f}"
     for kind, workloads in (("single", ("read-c64", "write-c64")),
                             ("readbatch", ("read-batch-k16-c16",)),
@@ -293,8 +434,18 @@ def main() -> int:
 
     values.update(scaling_values(load("scaling-rows.json")))
 
+    comparison = DATA / "comparison-rows.json"
+    single_batch = "none"
+    if comparison.exists():
+        data = load(comparison.name)
+        single_batch = data["single_node_batch"]
+        runs = sorted({r["runs"] for r in data["rows"]
+                       if r["store"] in ("distributed", "single-node")})
+        values.update(comparison_values(data["rows"], data["text_rows"]))
     macros = [
         "% Generated by plots/make_numbers.py from data/. Do not edit.",
+        # main.tex stops the build if its text describes another way of reading.
+        f"\\def\\cmpsinglebatch{{{single_batch}}}",
         "\\newcommand{\\val}[1]{\\ifcsname val@#1\\endcsname\\csname val@#1\\endcsname",
         "\\else\\errmessage{undefined value #1}\\fi}",
     ]

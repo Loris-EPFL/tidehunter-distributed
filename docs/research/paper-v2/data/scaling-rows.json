@@ -355,6 +355,7 @@
  ],
  "campaign": {
   "read_c1_mean_micros": 93.883,
+  "read_c64_calls_per_second": 601097.658,
   "single_read_c64_device_reads_per_value": 0.83626588941557,
   "single_read_c64_calls_per_second": 776517.694
  }

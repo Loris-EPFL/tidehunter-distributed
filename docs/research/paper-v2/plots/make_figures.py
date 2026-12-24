@@ -8,6 +8,10 @@ Run from the paper directory, after plots/extract_campaign.py:
 It writes line charts as vector PDFs into figures/ and then runs
 plots/make_numbers.py, which writes the numbers of the text into data/. Every
 panel says its better direction above its top-left corner.
+
+The comparison with other stores is drawn when data/comparison-rows.json exists
+(written by plots/extract_comparison.py): reads, overwrites by acknowledgement
+and batched reads with 16 callers over the value size, one line per store.
 """
 
 from __future__ import annotations
@@ -49,6 +53,22 @@ WRITE_NAMES = ["write-c1", "write-c8", "write-c16", "sweep-write-c64"]
 MIX_NAMES = ["mix50-c8", "mix50-c16"]
 OPERATIONS = [("Reads", READ_NAMES), ("Writes", WRITE_NAMES), ("50/50 mix", MIX_NAMES)]
 
+# Comparison with other stores: a colour and a marker of its own for each, so the
+# lines stay apart without colour. The two TideHunter systems keep the paper's
+# colours and are drawn thicker; no other store uses a blue, orange or yellow.
+TIDEHUNTER = ("distributed", "single-node")
+STORES = {
+    "distributed": ("Distributed TideHunter", COLORS["distributed"], "o", COLORS["distributed"]),
+    "single-node": ("Single-node TideHunter (reference)", COLORS["single-node"], "s",
+                    "white"),
+    "valkey_rdma": ("Valkey (RDMA)", "#009E73", "^", "#009E73"),
+    "valkey_tcp": ("Valkey (TCP)", "#009E73", "<", "white"),
+    "garnet": ("Garnet", "#8B0000", "v", "white"),
+    "kvrocks": ("Kvrocks", "#CC79A7", "D", "#CC79A7"),
+    "cassandra": ("Cassandra", "#7B3294", "P", "white"),
+    "tikv": ("TiKV", "#000000", "X", "#000000"),
+    "foundationdb": ("FoundationDB", "#777777", "*", "white"),
+}
 HIGHER, LOWER = "↑ higher is better", "↓ lower is better"
 SOONER = "← sooner is better"
 
@@ -404,6 +424,125 @@ def plot_sui_restore(runs: list):
     save(fig, "eval-sui-restore.pdf")
 
 
+def size_tick(value_size: int) -> str:
+    return f"{value_size // 1024}Ki" if value_size >= 1024 else str(value_size)
+
+
+CLIENT_LIMITED = {"linestyle": "none", "marker": "o", "markersize": 10.0,
+                  "markerfacecolor": "none", "markeredgecolor": "0.15",
+                  "markeredgewidth": 0.8, "zorder": 4,
+                  "clip_on": False}
+
+
+def store_width(store: str) -> dict:
+    if store == "single-node":
+        # A reference, not a ranked store: an in-process call with no network hop.
+        return {"linewidth": 2.2, "markersize": 6.0, "zorder": 3, "linestyle": "--"}
+    if store in TIDEHUNTER:
+        return {"linewidth": 2.6, "markersize": 6.0, "zorder": 3}
+    return {"linewidth": 1.0, "markersize": 4.0, "zorder": 2}
+
+
+# Runs of a point that differ by more than this are drawn as a range.
+WIDE_RANGE = 2.0
+# A distributed point measured with other engine settings than the line's: not
+# joined to it.
+OTHER_SETTINGS = {"linestyle": "none", "marker": "o", "markersize": 6.0,
+                  "markerfacecolor": "white", "markeredgecolor": COLORS["distributed"],
+                  "markeredgewidth": 1.4, "zorder": 3}
+
+
+def other_settings(rows: dict) -> set:
+    """Keys of the distributed rows whose engine settings differ from most."""
+    settings = {k: (r["io_queues"], r["queue_depth"], r["fragment_bytes"])
+                for k, r in rows.items() if k[0] == "distributed" and "io_queues" in r}
+    if not settings:
+        return set()
+    values = list(settings.values())
+    usual = max(set(values), key=values.count)
+    return {k for k, v in settings.items() if v != usual}
+
+
+def compare_row(fig, axes, rows: dict, operation: str, ack: str | None, keys_per_call: int):
+    """p50 and p99 latency, then throughput, of one operation over the value size.
+    A ring marks a throughput point where the client, not the store, set the rate.
+    A thin vertical line shows the range of runs that differ by more than 2x."""
+    apart = other_settings(rows)
+    columns = [("p50_micros", "p50, µs (log)", 1, LOWER),
+               ("p99_micros", "p99, µs (log)", 1, LOWER),
+               ("calls_per_second", "kkeys/s (log)" if keys_per_call > 1 else "kops/s (log)",
+                keys_per_call / 1000, HIGHER)]
+    ticks = [64, 256, 1024, 4096, 16384, 65536]
+    for ax, (metric, ylabel, scale, note) in zip(axes, columns):
+        for store, (_, color, marker, face) in STORES.items():
+            mine = {k: row for k, row in rows.items()
+                    if k[0] == store and k[1] == operation and (ack is None or k[2] == ack)}
+            points = sorted((k[3], row[metric] * scale) for k, row in mine.items() if k not in apart)
+            if points:
+                ax.plot(*zip(*points), color=color, marker=marker, markerfacecolor=face,
+                        **store_width(store))
+            alone = [(k[3], row[metric] * scale) for k, row in mine.items() if k in apart]
+            if alone:
+                ax.plot(*zip(*alone), **OTHER_SETTINGS)
+            for k, row in mine.items():
+                low, high = row[f"{metric}_min"], row[f"{metric}_max"]
+                if high > WIDE_RANGE * low:
+                    ax.plot([k[3], k[3]], [low * scale, high * scale], color=color,
+                            linewidth=0.8, marker="_", markersize=5.0, zorder=2)
+            limited = [(size, row[metric] * scale) for (s, o, a, size), row in rows.items()
+                       if metric == "calls_per_second" and s == store and o == operation
+                       and (ack is None or a == ack) and row.get("client_limited")]
+            if limited:
+                ax.plot(*zip(*limited), **CLIENT_LIMITED)
+        ax.set_xscale("log", base=2)
+        ax.set_xticks(ticks)
+        ax.set_xticklabels([size_tick(t) for t in ticks])
+        ax.xaxis.set_minor_locator(NullLocator())
+        ax.set_yscale("log")
+        plain_log(ax.yaxis)
+        better(ax, note)
+        ax.set_ylabel(ylabel)
+        ax.set_xlabel("Value size (bytes)")
+
+
+def plot_comparison(data: dict):
+    """Reads, overwrites by acknowledgement and batched reads of every store."""
+    rows: dict = {}
+    for row in data["rows"]:
+        key = (row["store"], row["operation"], row["ack"], row["value_size"])
+        if row["store"] not in STORES or row["operation"] not in ("read", "write", "read-batch"):
+            raise ValueError(f"unknown store or operation in comparison rows: {key}")
+        if key in rows:
+            raise ValueError(f"duplicate comparison row: {key}")
+        rows[key] = row
+    handles = [Line2D([0], [0], color=color, marker=marker, markerfacecolor=face, label=label,
+                      **store_width(store))
+               for store, (label, color, marker, face) in STORES.items()
+               if any(k[0] == store for k in rows)]
+    if any(row.get("client_limited") for row in rows.values()):
+        handles.append(Line2D([0], [0], label="client-limited rate", **CLIENT_LIMITED))
+    for operation, name, keys in (("read", "read", 1), ("read-batch", "batch", 32)):
+        fig, axes = plt.subplots(1, 3, figsize=(FULL, 2.4))
+        compare_row(fig, axes, rows, operation, None, keys)
+        figure_legend(fig, handles, 4)
+        save(fig, f"eval-compare-{name}.pdf")
+    # Only the write lines carry points measured with other engine settings.
+    if any(k[1] == "write" for k in other_settings(rows)):
+        handles.append(Line2D([0], [0], label="other engine settings", **OTHER_SETTINGS))
+    fig = plt.figure(figsize=(FULL, 4.3))
+    parts = fig.subfigures(2, 1)
+    for part, ack, title in zip(parts, ("memory", "synced"),
+                                ("Confirmed from memory", "Confirmed after a log sync or commit")):
+        axes = part.subplots(1, 3)
+        part.suptitle(title, fontsize=8.5)
+        # TideHunter writes are confirmed from memory: never in the synced row.
+        if ack == "synced" and any(k[0] in TIDEHUNTER and k[1:3] == ("write", ack) for k in rows):
+            raise ValueError("TideHunter rows among the synced writes")
+        compare_row(part, axes, rows, "write", ack, 1)
+    figure_legend(fig, handles, 4)
+    save(fig, "eval-compare-write.pdf")
+
+
 def main() -> int:
     FIGURES.mkdir(exist_ok=True)
     dist, single, setting = load("w1-rows.json"), load("w3-rows.json"), load("wc-rows.json")
@@ -419,6 +558,9 @@ def main() -> int:
     plot_fabric(dist)
     plot_sui_restore(load("restores.json"))
     plot_owner_scaling(load("scaling-rows.json"))
+    comparison = DATA / "comparison-rows.json"
+    if comparison.exists():
+        plot_comparison(load(comparison.name))
     return make_numbers.main()
 
 

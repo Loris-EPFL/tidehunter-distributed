@@ -5,8 +5,8 @@ Sources:
   --fleet     folder of one scaling fleet (one owner count): checkpoints/*.tar.gz
               and placement.json. Give it once per owner count.
   --campaign  evidence folder of the 23/24 December 2026 campaign, for the single
-              caller of the five-owner run, and for the single machine's rate and
-              the share of values it read from its SSD with 64 callers.
+              caller and the 64 callers of the five-owner run, and for the share
+              of values the single machine read from its SSD with 64 callers.
 
 Every run of a workload is kept; the figure and the text take the median and
 show the runs. The output names every source with its SHA-256.
@@ -35,7 +35,7 @@ WORKLOADS = {
     "write-c64": (64, 1),
     "write-batch-k16-c16": (16, 16),
 }
-# The point reads of the five-owner campaign run, and of the single machine.
+# The five-owner campaign run of the point reads, and the single machine's.
 CAMPAIGN_DIST = ("out-next-six-77806318/01-fair_nextfleet_w1a/results/case-checkpoints",
                  "NXW1-paper-next-w1-4096-r0-*.tar.gz")
 CAMPAIGN_SINGLE = ("out-next-six-77806318/02-fair_nextfleet_w3a/results/case-checkpoints",
@@ -133,11 +133,12 @@ def campaign_values(root: Path, sources: list) -> dict:
         (archive,) = sorted((root / folder).glob(pattern))
         with tarfile.open(archive, "r:gz") as tf:
             result = json.loads(member(tf, "paper_result.json"))
+            phases = {workload_name(p): p for p in result["phases"] if p.get("workload")}
+            many = phases["sweep-read-c64"]
             if key == "distributed":
                 out["read_c1_mean_micros"] = float(raw_line(tf, "read-c1")["mean_latency_micros"])
+                out["read_c64_calls_per_second"] = many["calls_per_second"]
             else:
-                many = next(p for p in result["phases"]
-                            if p.get("workload") and workload_name(p) == "sweep-read-c64")
                 out["single_read_c64_device_reads_per_value"] = (
                     many["device_read_ops"] / int(raw_line(tf, "sweep-read-c64")["keys"]))
                 out["single_read_c64_calls_per_second"] = many["calls_per_second"]
