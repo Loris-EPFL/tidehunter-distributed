@@ -557,7 +557,11 @@ memory, one local SSD of 14{,}000~GiB, up to 32~Gbit/s of egress bandwidth per m
 zone and placement block, with Rocky Linux 9.8 and a CIQ kernel 5.14.0-687. The
 distributed configuration used one coordinator and five owners connected over
 Google Cloud's RDMA network (Falcon transport, irdma driver), so six machines and
-five data SSDs; single-node TideHunter used one machine and one SSD. Owners ran a
+five data SSDs; single-node TideHunter used one machine and one SSD. The read, write, mix
+and batch experiments ran the coordinator and the five owners on six different
+physical servers. The in-capsule experiment placed the coordinator and one owner
+on the same server. The restore placed two owners on one server and the
+coordinator on a server of its own. Owners ran a
 patched target module: the stock file backend can return a short non-blocking
 read, and the patch retries it in the blocking path.\caveat{Owners ran a patched
 nvmet module, not the stock kernel target.}
@@ -664,7 +668,7 @@ which we attribute to the round trip, and faster for large values at enough load
 \centering
 \includegraphics{figures/eval-write-setting.pdf}
 \caption{Distributed overwrites with an in-capsule size of 16~KiB and with the
-target's default of 4~KiB, at 4~KiB (top) and 16~KiB (bottom) values. The gain
+target's default of 4~KiB, at 4~KiB (top) and 16~KiB (bottom) values. The difference
 appears where a frame fits in the larger capsule: 4~KiB with few callers.}
 \label{fig:setting}
 \end{figure*}
@@ -751,10 +755,11 @@ Section~\ref{sec:write-flow}.
 \paragraph{Data with the command.} \ifsmallfigures Figure~\ref{fig:setting} compares\else We compare\fi{} overwrites
 with an in-capsule size of 16~KiB and with the target's default of 4~KiB. At
 4~KiB values, the RDMA READs per written value fell from
-\val{reads.d.4k.write-c1} to \val{reads.c.4k.write-c1} with one writer; its median
-latency fell from \val{d.4k.write-c1.p50} to \val{c.4k.write-c1.p50}~\us, and
-throughput changed by \val{chg.4k.write-c1}\% with one writer and
-\val{chg.4k.write-c16}\% with 16. With 64 callers and with batches, frames exceed
+\val{reads.d.4k.write-c1} to \val{reads.c.4k.write-c1} with one writer. Its median
+latency was \val{c.4k.write-c1.p50}~\us{} against \val{d.4k.write-c1.p50}~\us{} in
+the baseline, and throughput differed by \val{chg.4k.write-c1}\% with one writer
+and \val{chg.4k.write-c16}\% with 16.\caveat{One of five owners shared a physical
+server with the coordinator; the baseline used six servers.} With 64 callers and with batches, frames exceed
 16~KiB, the owner still issued about one READ per value
 (\val{reads.c.4k.sweep-write-c64} with 64 callers) and throughput stayed equal.
 At 1~KiB the default capsule already covers part of a single writer's writes
@@ -858,13 +863,15 @@ We compare Distributed and single-node TideHunter with Valkey over RDMA and over
 TCP, Garnet, Kvrocks, Cassandra, TiKV and FoundationDB. Each of these other stores
 keeps one copy of each value on five storage hosts; single-node TideHunter runs on
 one machine. Single-node TideHunter has no network hop, while Distributed
-TideHunter and all the other stores do. In a batched read, single-node TideHunter
+TideHunter and all the other stores do. The six virtual
+machines of the new distributed runs were on one physical server.\caveat{All six
+virtual machines of the new TideHunter runs shared one physical server.} In a batched read, single-node TideHunter
 reads the 32 keys one after the other. One client program drove every store with 4{,}096 keys, which
 fit in memory, chosen uniformly, and with 16 callers. A run made 8{,}192 point
 reads, 4{,}096 overwrites or 2{,}048 reads of 32 keys, and most runs took less
 than one second; we report the median over the runs of a case.
 \ifx\cmpsinglebatch\cmpnorows\else Each TideHunter case ran
-\val{cmp.new.runs} times.\fi Values range from
+\val{cmp.new.runs} times.\fi{} Values range from
 64~B to 64~KiB, so a data set is at most 256~MiB, and page caches were not
 dropped. Reads can therefore be served from memory; these runs show neither SSD
 reads nor a sustained write rate, and their numbers are not comparable with those
