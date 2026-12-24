@@ -1955,18 +1955,20 @@ def _stage(store, state, receipt, wheels=None):
     return package, None
 
 
-def admit_placement(fleet, placements, *, owners_apart):
+def admit_placement(fleet, placements, *, owners_per_server):
     """Refuse a fleet whose network path would stay inside one physical server.
 
-    The coordinator (the first host) may share no server with an owner; with
-    `owners_apart` no two owners may share one either.
+    The coordinator (the first host) may share no server with an owner, and no
+    server may hold more than `owners_per_server` owners (None: any number).
     """
     servers = [placements.get(host['name'], {}).get('physical_host') for host in fleet]
     listing = ', '.join(f"{host['name']}={server}" for host, server in zip(fleet, servers))
     if None in servers:
         raise ValueError('placement refused, a physical host is unknown: ' + listing)
     coordinator, owners = servers[0], servers[1:]
-    if coordinator in owners or (owners_apart and len(set(owners)) != len(owners)):
+    crowded = owners_per_server is not None and any(
+        owners.count(server) > owners_per_server for server in owners)
+    if coordinator in owners or crowded:
         raise ValueError('placement refused, hosts share a physical server: ' + listing)
 
 
@@ -3319,8 +3321,11 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
             placements = fleet_state['placement_instances']
             (out / 'placement.json').write_bytes(_json(placements))
             # Before any preparation: a refused fleet is deleted by the cleanup.
-            admit_placement(fleet, placements, owners_apart=selection.startswith(
-                ('fair_store_', 'fair_scaling_')))
+            # Scaling compares owner counts, so each owner needs its own server;
+            # two store owners may share one, as the receipt then shows.
+            admit_placement(fleet, placements, owners_per_server=(
+                1 if selection.startswith('fair_scaling_')
+                else 2 if selection.startswith('fair_store_') else None))
         image = {'path': base_image, 'id': str(base_image_id)}
         await _admit_boot_images(fleet_compute, fleet_state, image)
         pair_hosts = fleet[:2]
