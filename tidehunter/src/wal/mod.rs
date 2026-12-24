@@ -14,7 +14,6 @@ pub(crate) mod test_position;
 pub(crate) mod tracker;
 pub(crate) mod tracking_mmap;
 
-#[cfg(feature = "experimental-distributed")]
 use crate::background_health::BackgroundHealth;
 use crate::context::ReadType;
 use crate::crc::{CrcFrame, CrcReadError, IntoBytesFixed};
@@ -71,7 +70,6 @@ pub struct Wal {
     layout: WalLayout,
     maps: Arc<ArcSwap<WalMaps>>,
     metrics: Arc<Metrics>,
-    #[cfg(feature = "experimental-distributed")]
     background_health: Arc<BackgroundHealth>,
     #[cfg(feature = "experimental-distributed")]
     retained: bool,
@@ -459,23 +457,9 @@ impl Wal {
         layout: WalLayout,
         metrics: Arc<Metrics>,
     ) -> io::Result<Arc<Self>> {
-        Self::open_inner(
-            base_path,
-            layout,
-            metrics,
-            true,
-            #[cfg(feature = "experimental-distributed")]
-            Arc::new(BackgroundHealth::inactive()),
-            #[cfg(feature = "experimental-distributed")]
-            false,
-            #[cfg(feature = "experimental-distributed")]
-            false,
-            #[cfg(feature = "experimental-distributed")]
-            false,
-        )
+        Self::open_with_background_health(base_path, layout, metrics, Arc::default())
     }
 
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn open_with_background_health(
         base_path: &Path,
         layout: WalLayout,
@@ -528,7 +512,7 @@ impl Wal {
         layout: WalLayout,
         metrics: Arc<Metrics>,
         populate_maps: bool,
-        #[cfg(feature = "experimental-distributed")] background_health: Arc<BackgroundHealth>,
+        background_health: Arc<BackgroundHealth>,
         #[cfg(feature = "experimental-distributed")] prewrite: bool,
         #[cfg(feature = "experimental-distributed")] pin_reads: bool,
         #[cfg(feature = "experimental-distributed")] live_owner: bool,
@@ -583,7 +567,6 @@ impl Wal {
             layout,
             maps: Default::default(),
             metrics,
-            #[cfg(feature = "experimental-distributed")]
             background_health,
             #[cfg(feature = "experimental-distributed")]
             retained: false,
@@ -614,7 +597,6 @@ impl Wal {
             layout,
             maps: Default::default(),
             metrics,
-            #[cfg(feature = "experimental-distributed")]
             background_health: Arc::default(),
             retained: true,
             #[cfg(feature = "experimental-distributed")]
@@ -1752,7 +1734,6 @@ impl WalIterator {
         let syncer = WalSyncer::start(
             self.wal.metrics.clone(),
             self.wal.layout.label.clone(),
-            #[cfg(feature = "experimental-distributed")]
             self.wal.background_health.clone(),
         );
         self.wal.maps.store(Arc::new(self.maps));
@@ -1769,7 +1750,6 @@ impl WalIterator {
             mapper,
             LastProcessed::new(position),
             self.wal.metrics.clone(),
-            #[cfg(feature = "experimental-distributed")]
             self.wal.background_health.clone(),
             last_processed,
         );

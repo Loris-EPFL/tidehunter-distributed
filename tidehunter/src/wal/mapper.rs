@@ -4,7 +4,6 @@ use super::layout::WalLayout;
 use super::position::{MapId, WalFileId};
 use super::tracking_mmap::TrackingMMapMut;
 use super::{Map, Wal, WalFiles};
-#[cfg(feature = "experimental-distributed")]
 use crate::background_health::{BackgroundHealth, BackgroundThread};
 use crate::metrics::{MetricIntCounter, MetricIntGauge, Metrics, TimerExt};
 use crate::wal::syncer::WalSyncer;
@@ -167,7 +166,7 @@ impl UnlinkWorker {
     fn start(
         metrics: Arc<Metrics>,
         label: String,
-        #[cfg(feature = "experimental-distributed")] health: Arc<BackgroundHealth>,
+        health: Arc<BackgroundHealth>,
     ) -> Self {
         let (sender, receiver) = mpsc::channel::<UnlinkMessage>();
         let time_mcs = metrics
@@ -185,7 +184,6 @@ impl UnlinkWorker {
                 }
             }
         };
-        #[cfg(feature = "experimental-distributed")]
         let run = move || health.run(BackgroundThread::WalUnlinker, run);
         let jh = thread::Builder::new()
             .name(format!("{label}-unlinker"))
@@ -297,6 +295,7 @@ impl WalMapper {
         let unlinker = Some(UnlinkWorker::start(
             wal.metrics.clone(),
             wal.layout.label.clone(),
+            wal.background_health.clone(),
         ));
         let mapper_thread_name = format!("{}-mapper", wal.layout.label);
         let this = WalMapperThread {
@@ -316,12 +315,6 @@ impl WalMapper {
             #[cfg(all(test, feature = "experimental-distributed"))]
             map_pause: None,
         };
-        #[cfg(not(feature = "experimental-distributed"))]
-        let run = move || {
-            // `make_map` panics on failure in this build, as upstream does.
-            this.run();
-        };
-        #[cfg(feature = "experimental-distributed")]
         let run = {
             let health = wal.background_health.clone();
             move || {
@@ -460,21 +453,8 @@ impl Drop for WalMapper {
 }
 
 impl WalMapperThread {
-    #[cfg(feature = "experimental-distributed")]
     pub fn run(self) -> std::io::Result<()> {
         self.run_loop()
-    }
-
-    /// Upstream `make_map` panics on a failed file create or extend, so a
-    /// native build has no error to return.
-    #[cfg(not(feature = "experimental-distributed"))]
-    #[allow(
-        clippy::expect_used,
-        reason = "the native loop cannot fail: make_map panics on create or extend"
-    )]
-    pub fn run(self) {
-        self.run_loop()
-            .expect("the native WAL mapper loop has no fallible step");
     }
 
     fn run_loop(mut self) -> std::io::Result<()> {
@@ -770,13 +750,6 @@ impl WalMapperThread {
             assert_eq!(file_id, WalFileId(files.current_file_id().0 + 1));
             let new_file_path = self.layout.wal_file_name(&files.base_path, file_id);
             let opened = Wal::open_file(&new_file_path, &self.layout);
-            #[cfg(not(feature = "experimental-distributed"))]
-            #[allow(
-                clippy::expect_used,
-                reason = "upstream make_map panics when the WAL file cannot be created"
-            )]
-            let new_file = opened.expect("Failed to create new wal file");
-            #[cfg(feature = "experimental-distributed")]
             let new_file = opened?;
             let new_wal_files = files.with_file(file_id, Arc::new(new_file));
             self.files.store(Arc::new(new_wal_files));
@@ -792,13 +765,6 @@ impl WalMapperThread {
         }
         let file = files.get(file_id);
         let extended = Wal::extend_to_map_id(&self.layout, file, map_id);
-        #[cfg(not(feature = "experimental-distributed"))]
-        #[allow(
-            clippy::expect_used,
-            reason = "upstream make_map panics when the WAL file cannot be extended"
-        )]
-        extended.expect("Failed to extend wal file");
-        #[cfg(feature = "experimental-distributed")]
         extended?;
         self.maps.map(
             file,

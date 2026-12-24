@@ -1,6 +1,5 @@
 use super::Map;
 use super::tracking_mmap::TrackingMMapMut;
-#[cfg(feature = "experimental-distributed")]
 use crate::background_health::{BackgroundHealth, BackgroundThread};
 use crate::metrics::Metrics;
 use std::sync::{Arc, mpsc};
@@ -27,7 +26,7 @@ impl WalSyncer {
     pub fn start(
         metrics: Arc<Metrics>,
         label: String,
-        #[cfg(feature = "experimental-distributed")] health: Arc<BackgroundHealth>,
+        health: Arc<BackgroundHealth>,
     ) -> Self {
         let (sender, receiver) = mpsc::channel();
         let thread_name = format!("{label}-syncer");
@@ -37,7 +36,6 @@ impl WalSyncer {
             label,
         };
         let run = move || syncer_thread.run();
-        #[cfg(feature = "experimental-distributed")]
         let run = move || health.run(BackgroundThread::WalSyncer, run);
         let jh = thread::Builder::new().name(thread_name).spawn(run).unwrap();
         let sender = Some(sender);

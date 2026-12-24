@@ -1,11 +1,9 @@
-#[cfg(feature = "experimental-distributed")]
 use crate::background_health::BackgroundHealth;
 use crate::cell::{CellId, CellIdBytesContainer};
 use crate::config::Config;
 use crate::container::LargeTableContainer;
 use crate::context::{KsContext, LookupResult, LookupSource, ReadType, WalEntryKind};
 use crate::control::RelocateFiles;
-#[cfg(feature = "experimental-distributed")]
 use crate::db::{DbError, DbResult};
 use crate::flusher::{FlushKind, IndexFlushCommand, IndexFlusher, RelocationFlush, handle_command};
 use crate::index::index_format::{Direction, IndexFormat, IndexIterCaches};
@@ -115,9 +113,8 @@ pub struct LargeTable<P: IndexPosition = WalPosition> {
     /// while blobs it already wrote are not yet referenced by the cell's
     /// levels; see [`Self::wait_for_relocation_flushes`].
     relocation_flushes: RwLock<()>,
-    /// The distributed coordinator's background-worker latch. `None` on a
-    /// native database, which keeps upstream's waits without a latch.
-    #[cfg(feature = "experimental-distributed")]
+    /// The database's background-worker latch, so an intermittent wait ends
+    /// with the recorded failure. `None` only in tables built without one.
     background_health: Option<Arc<BackgroundHealth>>,
 }
 
@@ -787,20 +784,17 @@ impl<P: IndexPosition> LargeTable<P> {
             #[cfg(any(test, feature = "experimental-distributed"))]
             memory_stats_state: parking_lot::Mutex::new(MemoryStatsState::default()),
             relocation_flushes: RwLock::new(()),
-            #[cfg(feature = "experimental-distributed")]
             background_health: None,
         }
     }
 
-    /// Attaches the distributed coordinator's background-worker latch so its
+    /// Attaches the owning database's background-worker latch so its
     /// intermittent waits end with the recorded failure instead of waiting
     /// forever for a flush that can never complete.
-    #[cfg(feature = "experimental-distributed")]
     pub(crate) fn attach_background_health(&mut self, health: Arc<BackgroundHealth>) {
         self.background_health = Some(health);
     }
 
-    #[cfg(feature = "experimental-distributed")]
     fn check_background_health(&self) -> DbResult<()> {
         match &self.background_health {
             Some(health) => health.check(),
@@ -1621,9 +1615,16 @@ impl<P: IndexPosition> LargeTable<P> {
     ///
     /// This is not suitable for frequent user-facing operations as it blocks current thread
     /// via sleep while it waits for pending flush to finish.
-    fn lock_cell_waiting_for_flush(&self, context: &KsContext, cell: &CellId) -> RowGuard<'_, P> {
-        self.lock_cell_waiting_for_flush_with(context, cell, || ())
-            .1
+    /// Fails with the recorded background failure instead of waiting for a
+    /// flush that a failed worker can never complete.
+    fn lock_cell_waiting_for_flush(
+        &self,
+        context: &KsContext,
+        cell: &CellId,
+    ) -> DbResult<RowGuard<'_, P>> {
+        Ok(self
+            .lock_cell_waiting_for_flush_with(context, cell, || ())?
+            .1)
     }
 
     /// Like `lock_cell_waiting_for_flush`, but also holds `relocation_flushes`
@@ -1636,37 +1637,8 @@ impl<P: IndexPosition> LargeTable<P> {
         &self,
         context: &KsContext,
         cell: &CellId,
-    ) -> (RwLockReadGuard<'_, ()>, RowGuard<'_, P>) {
+    ) -> DbResult<(RwLockReadGuard<'_, ()>, RowGuard<'_, P>)> {
         self.lock_cell_waiting_for_flush_with(context, cell, || self.relocation_flushes.read())
-    }
-
-    /// Like `lock_cell_waiting_for_flush`, but returns the recorded background
-    /// error when a distributed index save failed. Native callers keep the
-    /// upstream wait unchanged.
-    #[cfg(feature = "experimental-distributed")]
-    fn lock_cell_waiting_for_flush_checked(
-        &self,
-        context: &KsContext,
-        cell: &CellId,
-    ) -> DbResult<RowGuard<'_, P>> {
-        let mutex = context.ks_config.mutex_for_cell(cell);
-        let ks_table = self.ks_rows(&context.ks_config);
-
-        loop {
-            self.check_background_health()?;
-            let mut row = ks_table.lock(mutex, &context.large_table_contention);
-
-            if let Some(entry) = row.try_entry_mut(cell)
-                && entry.pending_last_processed.is_some()
-            {
-                drop(row);
-                self.fp.fp_waiting_for_flush();
-                thread::sleep(Duration::from_millis(50));
-                continue;
-            }
-
-            return Ok(row);
-        }
     }
 
     /// Takes `before_lock()` and then the cell's row lock, until the cell has
@@ -1676,11 +1648,13 @@ impl<P: IndexPosition> LargeTable<P> {
         context: &KsContext,
         cell: &CellId,
         before_lock: impl Fn() -> G,
-    ) -> (G, RowGuard<'_, P>) {
+    ) -> DbResult<(G, RowGuard<'_, P>)> {
         let mutex = context.ks_config.mutex_for_cell(cell);
         let ks_table = self.ks_rows(&context.ks_config);
 
         loop {
+            // A failed flusher cannot clear its pending marker.
+            self.check_background_health()?;
             let guard = before_lock();
             let mut row = ks_table.lock(mutex, &context.large_table_contention);
 
@@ -1695,7 +1669,7 @@ impl<P: IndexPosition> LargeTable<P> {
                 continue;
             }
 
-            return (guard, row);
+            return Ok((guard, row));
         }
     }
 
@@ -1798,12 +1772,15 @@ impl<P: IndexPosition> LargeTable<P> {
         cell_id: &CellId,
         loader: &L,
         relocation: RelocationFlush<P>,
-    ) -> Result<LevelPositions, L::Error> {
+    ) -> Result<LevelPositions, L::Error>
+    where
+        L::Error: From<DbError>,
+    {
         // `in_flight` is held from before the flush starts, so a
         // control-region rebuild either waits for the flush or reads the
         // index writer's position before it, below every blob the flush
         // writes.
-        let (in_flight, mut row) = self.lock_cell_for_relocation_flush(context, cell_id);
+        let (in_flight, mut row) = self.lock_cell_for_relocation_flush(context, cell_id)?;
 
         let entry = match row.try_entry_mut(cell_id) {
             Some(entry) => entry,
@@ -1936,7 +1913,7 @@ impl<P: IndexPosition> LargeTable<P> {
         B: FnOnce(Option<&IndexTable<P>>, &IndexLevels) -> Result<D, L::Error>,
     {
         let mut row = self
-            .lock_cell_waiting_for_flush_checked(context, cell)
+            .lock_cell_waiting_for_flush(context, cell)
             .map_err(CellUpdateError::Background)?;
         let Some(entry) = row.try_entry_mut(cell) else {
             return Ok(None);
@@ -2436,7 +2413,7 @@ impl<P: IndexPosition> LargeTable<P> {
         let mut current_cell = Some(from_cell.clone());
 
         while let Some(cell) = current_cell.as_ref() {
-            let mut row = self.lock_cell_waiting_for_flush_checked(context, cell)?;
+            let mut row = self.lock_cell_waiting_for_flush(context, cell)?;
             if let Some(entry) = row.try_entry_mut(cell) {
                 let discarded = entry.pending_data.discard_finished();
                 if discarded > 0 {
@@ -2474,12 +2451,12 @@ impl<P: IndexPosition> LargeTable<P> {
         context: &KsContext,
         from_cell: &CellId,
         to_cell: &CellId,
-    ) {
+    ) -> DbResult<()> {
         self.fp.fp_drop_cells_before_lock();
         let mut current_cell = Some(from_cell.clone());
 
         while let Some(cell) = current_cell.as_ref() {
-            let mut row = self.lock_cell_waiting_for_flush(context, cell);
+            let mut row = self.lock_cell_waiting_for_flush(context, cell)?;
             row.remove_entry(cell);
 
             if cell == to_cell {
@@ -2488,12 +2465,13 @@ impl<P: IndexPosition> LargeTable<P> {
 
             current_cell = self.next_cell(context, cell, false);
 
-            if let Some(ref next) = current_cell
+            if let Some(next) = &current_cell
                 && next > to_cell
             {
                 break;
             }
         }
+        Ok(())
     }
 
     /// Clears every cell of a keyspace. Used by `Db::destroy_key_space`
@@ -2501,10 +2479,11 @@ impl<P: IndexPosition> LargeTable<P> {
     /// (no user handle exists), so only internal machinery can touch it
     /// concurrently; any pending async flush per row is waited out before
     /// clearing, mirroring `drop_cells_in_range`.
-    pub(crate) fn drop_all_cells(&self, context: &KsContext) {
+    pub(crate) fn drop_all_cells(&self, context: &KsContext) -> DbResult<()> {
         let ks_table = self.ks_table(&context.ks_config);
         for mutex in ks_table.rows.mutexes() {
             loop {
+                self.check_background_health()?;
                 let mut row = mutex.lock();
                 if row
                     .entries
@@ -2512,6 +2491,7 @@ impl<P: IndexPosition> LargeTable<P> {
                     .any(|entry| entry.pending_last_processed.is_some())
                 {
                     drop(row);
+                    self.fp.fp_waiting_for_flush();
                     thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -2523,6 +2503,7 @@ impl<P: IndexPosition> LargeTable<P> {
         // but a destroyed keyspace is never iterated again — release the
         // memory.
         ks_table.cell_index.write().clear();
+        Ok(())
     }
 
     /// True when the database's metrics handles exist and the memory-gauge

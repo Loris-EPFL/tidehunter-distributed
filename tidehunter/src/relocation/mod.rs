@@ -1,7 +1,6 @@
 use crate::WalPosition;
 use crate::batch::RelocatedWriteBatch;
 use crate::cell::CellId;
-#[cfg(feature = "experimental-distributed")]
 use crate::db::BackgroundThread;
 use crate::db::{Db, DbResult, WalEntry};
 use crate::flusher::RelocationFlush;
@@ -332,7 +331,6 @@ impl RelocationDriver {
         receiver: mpsc::Receiver<RelocationCommand>,
         metrics: Arc<Metrics>,
     ) -> JoinHandle<()> {
-        #[cfg(feature = "experimental-distributed")]
         let health = Arc::clone(
             &db.upgrade()
                 .expect("opener keeps the database alive")
@@ -344,12 +342,9 @@ impl RelocationDriver {
             receiver,
             metrics,
         };
-        let run = move || driver.run();
-        #[cfg(feature = "experimental-distributed")]
-        let run = move || health.run(BackgroundThread::Relocator, run);
         std::thread::Builder::new()
             .name("relocator".to_string())
-            .spawn(run)
+            .spawn(move || health.run(BackgroundThread::Relocator, || driver.run()))
             .unwrap()
     }
 

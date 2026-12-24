@@ -112,6 +112,8 @@ pub(crate) struct ReplaySpillStats {
 pub(crate) enum ReplayError<S, I = S> {
     Source(S),
     Index(I),
+    /// A background worker failed while replay applied an entry.
+    Background(DbError),
 }
 
 impl<S, I> ReplayError<S, I> {
@@ -126,6 +128,7 @@ impl<S, I> ReplayError<S, I> {
         match self {
             Self::Source(error) => error.into(),
             Self::Index(error) => error.into(),
+            Self::Background(error) => error,
         }
     }
 }
@@ -135,6 +138,7 @@ impl<S: std::fmt::Display, I: std::fmt::Display> std::fmt::Display for ReplayErr
         match self {
             Self::Source(error) => write!(f, "replay source failed: {error}"),
             Self::Index(error) => write!(f, "applying a replayed entry failed: {error}"),
+            Self::Background(error) => write!(f, "replay apply failed: {error:?}"),
         }
     }
 }
@@ -507,7 +511,9 @@ pub(crate) fn replay_wal<
                 // cells exist as Unloaded entries from a CR snapshot loaded
                 // at replay start).
                 buffer.drop_cells_in_range::<SPILL>(ks, &from_cell, &to_cell);
-                large_table.drop_cells_in_range(context, &from_cell, &to_cell);
+                large_table
+                    .drop_cells_in_range(context, &from_cell, &to_cell)
+                    .map_err(ReplayError::Background)?;
             }
             entry @ WalEntry::CompressedBatch(..) => {
                 // A compressed batch is one durable WAL frame — either it
