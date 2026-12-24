@@ -4,7 +4,8 @@ settings, fill it once, run its cells with `kv-research`, check them, remove it.
 The controller runs on the application host. Before the first measured row the
 server settings are compared with the plan and, during the fill, the fill rate
 and the traffic on the data network are judged; after each cell its errors, rate
-and client load are. A difference stops the case.
+and client CPU are. A difference stops the case. A cell whose callers were not
+mostly inside calls is only marked as limited by the client.
 """
 import hashlib
 import json
@@ -152,9 +153,12 @@ def filled_keys(metrics):
 class Watch:
     """The stop rules applied while the client runs."""
 
-    def __init__(self, job, kind, floors, result, sample_network, clock=time.monotonic):
+    def __init__(self, job, kind, floors, result, sample_network, fill_checks=list,
+                 clock=time.monotonic):
+        """`fill_checks()` lists what else must hold once the fill is judged."""
         self.job, self.kind, self.floors, self.result = job, kind, floors, result
         self.sample_network, self.clock = sample_network, clock
+        self.fill_checks = fill_checks
         self.network_before = sample_network()
         self.launched = clock()
         self.first = None
@@ -197,7 +201,7 @@ class Watch:
             problem = None
         self.fill = {"keys_done": keys, "keys_per_second": rate, "traffic": moved}
         print(f"store-trial {self.job['case_id']}: fill {json.dumps(self.fill)}", flush=True)
-        problems = [problem] if problem else []
+        problems = ([problem] if problem else []) + self.fill_checks()
         if rate < self.floors["fill_keys_per_second"]:
             problems.append(f"the fill runs at {rate:.0f} keys/s, below "
                             f"{self.floors['fill_keys_per_second']}")
@@ -318,11 +322,9 @@ def run_case(controller, job, api_module):
             options = controller.prepare_tide(job, directory)
         else:
             options = start_servers(hosts, store)
-        watch = Watch(job, kind, floors, directory / "result",
-                      lambda: hosts.call(-1, "net"))
         geometry = []
 
-        def tick():
+        def observe_queues():
             # Local rehearsals have no NVMe-oF controller to read.
             if kind == "tidehunter" and not geometry and controller.local_mode is None:
                 controllers, wrong = queue_geometry_problems(job)
@@ -330,6 +332,24 @@ def run_case(controller, job, api_module):
                     raise RuntimeError("NVMe queues differ from the plan: " + "; ".join(wrong))
                 if controllers >= SERVER_HOSTS:
                     geometry.append(controllers)
+
+        def fill_checks():
+            """What must hold before the first measured row, beside the network
+            and the rate: the queues were seen, or the blob files are as planned."""
+            if kind == "tidehunter":
+                observe_queues()
+                seen = geometry or controller.local_mode is not None
+                return [] if seen else ["the NVMe queue settings were never observed"]
+            receipt["blob_bytes_at_fill"] = blobs = [
+                row["blob_bytes"] for row in hosts.servers_call("blobs")]
+            problem = store_trial.blob_problem(store, blobs)
+            return [problem] if problem else []
+
+        watch = Watch(job, kind, floors, directory / "result",
+                      lambda: hosts.call(-1, "net"), fill_checks)
+
+        def tick():
+            observe_queues()
             watch()
 
         deadline_seconds = fill_deadline_seconds(job)
@@ -342,16 +362,15 @@ def run_case(controller, job, api_module):
         receipt["fill"] = watch.fill
         receipt["time_inside_calls"] = {cell["name"]: store_trial.time_inside_calls(cell)
                                         for cell in cells if cell.get("exposure_ns")}
+        receipt["client_limited"] = {cell["name"]: share for cell in cells
+                                     if (share := store_trial.client_limited(cell, floors)) is not None}
         problems = []
         missing = [cell["name"] for cell in job["cells"] if cell["name"] not in receipt["time_inside_calls"]]
         if missing:
             problems.append("cells without a result: " + ", ".join(missing))
         if watch.fill is None:
             problems.append("the fill was never judged")
-        if kind == "tidehunter":
-            if not geometry and controller.local_mode is None:
-                problems.append("the NVMe queue settings were never observed")
-        else:
+        if kind != "tidehunter":
             blobs = [row["blob_bytes"] for row in hosts.servers_call("blobs")]
             receipt["blob_bytes"] = blobs
             problem = store_trial.blob_problem(store, blobs)

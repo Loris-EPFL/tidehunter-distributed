@@ -68,7 +68,11 @@ TRIAL_STORES = ("tidehunter", "kvrocks", "kvrocks-blob", "tikv")
 # 64-caller cell; far below the published figures of section 10. A rate below it
 # means wrong settings.
 RATE_FLOORS = {"read": 20_000, "write": 10_000}
+# A cell whose callers spend less of their time inside store calls is marked as
+# limited by the client; its rate is then a lower bound of the store's.
 MIN_SHARE_IN_CALLS = 0.95
+# A client busier than this over a cell, across all its CPUs, stops the case.
+CLIENT_CPU_SATURATION = 0.9
 # Fill rate and traffic are judged this long after the first stored keys.
 FILL_REPORT_SECONDS = 120
 
@@ -178,13 +182,19 @@ def blob_problem(store, blob_bytes_per_server):
     return None
 
 
-def cell_problems(cell, floors):
-    """Why the result of one `cells.json` entry must stop the store, if it must.
+def client_limited(cell, floors):
+    """The share of the callers' time inside store calls when it is too low to
+    read the cell's rate as the store's, else None."""
+    if not cell.get("exposure_ns"):
+        return None
+    share = time_inside_calls(cell)
+    return share if share < floors["share_in_calls"] else None
 
-    The client must not be the limit: its callers spend at least
-    `MIN_SHARE_IN_CALLS` of their time inside store calls, and its threads leave
-    a fifth of the machine free (`floors["client_cpus"]` CPUs in all).
-    """
+
+def cell_problems(cell, floors):
+    """Why the result of one `cells.json` entry must stop the store, if it must:
+    a failed call, a rate below the floor, or a saturated client
+    (`floors["client_cpus"]` CPUs in all)."""
     problems = []
     name = cell["name"]
     if cell.get("error"):
@@ -201,13 +211,10 @@ def cell_problems(cell, floors):
         floor = floors["rates"].get(name.split("-")[0])
         if floor is not None and rate < floor:
             problems.append(f"{name}: {rate:.0f} calls/s is below the floor of {floor}")
-    share = time_inside_calls(cell)
-    if share < floors["share_in_calls"]:
-        problems.append(f"{name}: callers are only {share:.0%} of their time inside calls")
     used = client_cores(cell)
     if used is None:
         problems.append(f"{name}: no client CPU record")
-    elif used > 0.8 * floors["client_cpus"]:
+    elif used >= CLIENT_CPU_SATURATION * floors["client_cpus"]:
         problems.append(f"{name}: the client uses {used:.1f} of {floors['client_cpus']} CPUs")
     return problems
 

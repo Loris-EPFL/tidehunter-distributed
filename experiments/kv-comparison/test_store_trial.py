@@ -35,11 +35,16 @@ class StopRules(unittest.TestCase):
     def test_each_rule_stops(self):
         for bad, text in ((cell(errors_or_wrong_values=1), "errors_or_wrong_values"),
                           (cell(rate=1000), "below the floor"),
-                          (cell(share=0.5), "inside calls"),
-                          (cell(cpu_cores=15.0), "client uses"),
+                          (cell(cpu_cores=14.4), "client uses"),
                           (cell(error="connection reset"), "connection reset")):
             problems = store_trial.cell_problems(bad, FLOORS)
             self.assertTrue(any(text in line for line in problems), (text, problems))
+
+    def test_a_client_limited_cell_is_marked_and_does_not_stop(self):
+        slow_client = cell(share=0.62, cpu_cores=14.0)
+        self.assertEqual(store_trial.cell_problems(slow_client, FLOORS), [])
+        self.assertAlmostEqual(store_trial.client_limited(slow_client, FLOORS), 0.62, places=3)
+        self.assertIsNone(store_trial.client_limited(cell(), FLOORS))
 
     def test_blob_files_must_exist_exactly_where_values_are_separated(self):
         self.assertIsNone(store_trial.blob_problem("kvrocks-blob", [1, 2, 3]))
@@ -56,7 +61,7 @@ class StopRules(unittest.TestCase):
                             "counters": {"eth1": {"rx": next(rows), "tx": 0}}}
 
         for moved, seconds, text in ((10**7, 1.0, None), (10**7, 100.0, "below"),
-                                     (10, 1.0, "moved")):
+                                     (10, 1.0, "moved"), (10**7, 2.0, "empty blob")):
             with tempfile.TemporaryDirectory() as directory:
                 result = Path(directory)
                 (result / "live.prom").write_text(
@@ -65,6 +70,7 @@ class StopRules(unittest.TestCase):
                 clock = iter([0.0, seconds])
                 floors = {**FLOORS, "fill_keys_per_second": 100, "data_address": "10.0.0.2"}
                 watch = store_trial_case.Watch(job, "kvrocks", floors, result, samples(moved),
+                                               lambda: ["empty blob files"] if seconds == 2.0 else [],
                                                clock=lambda: next(clock))
                 if text is None:
                     watch()

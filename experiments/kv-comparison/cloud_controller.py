@@ -8862,9 +8862,11 @@ class Controller:
                                 fatal = "the engine returned wrong data: " + failure
                             elif self.case_attempt == 2 and "storage provider" in failure:
                                 fatal = "an owner cannot start: " + failure
-                            # A restore runs once: hours on six hosts, same outcome.
+                            # A restore runs once: hours on six hosts, same outcome. So
+                            # does a store case: its stop rules would fire again after
+                            # another long fill.
                             retry = (fatal is None and self.case_attempt == 1
-                                     and job.get("case_kind") != "sui_restore")
+                                     and job.get("case_kind") not in ("sui_restore", "store_trial"))
                         # The report row is bound before the checkpoint so the
                         # archive carries it and no later report re-reads samples.
                         if not retry:
