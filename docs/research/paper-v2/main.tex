@@ -830,7 +830,7 @@ each.}
 \includegraphics{figures/eval-compare-read.pdf}
 \caption{Point reads with 16 callers over the value size, every store, on a data
 set of 4{,}096 values. A ring marks a rate that the client, not the store,
-limited.}
+limited. Single-node TideHunter (dashed) is a reference: an in-process call.}
 \label{fig:cmp-read}
 \end{figure*}
 
@@ -865,7 +865,9 @@ We compare Distributed and single-node TideHunter with Valkey over RDMA and over
 TCP, Garnet, Kvrocks, Cassandra, TiKV and FoundationDB. Each of these other stores
 keeps one copy of each value on five storage hosts; single-node TideHunter runs on
 one machine. Single-node TideHunter has no network hop, while Distributed
-TideHunter and all the other stores do. In a batched read, single-node TideHunter
+TideHunter and all the other stores do. We therefore draw single-node
+TideHunter as a reference line, the latency of an in-process call at low load, and
+do not rank it against the networked stores. In a batched read, single-node TideHunter
 reads the 32 keys one after the other. One client program drove every store with 4{,}096 keys, which
 fit in memory, chosen uniformly, and with 16 callers. A run made 8{,}192 point
 reads, 4{,}096 overwrites or 2{,}048 reads of 32 keys, and most runs took less
@@ -879,12 +881,14 @@ of the 350~GB runs above. Figures~\ref{fig:cmp-read}, \ref{fig:cmp-write}
 and~\ref{fig:cmp-batch} show point reads, overwrites and batched reads, latency
 first. A ring in the throughput panels marks a point where
 the client kept fewer than 14 of its 16 calls in flight on average. There the
-client bounded the rate, and the latency was measured at that lower load.
+client bounded the rate, and the latency was measured at that lower load, so a
+ringed point has, if anything, a latency that favours its store.
 Neither version of the client kept up with the fastest systems. TideHunter was measured with a later, faster version of the same
 client.\caveat{TideHunter was measured with a newer, faster version of the same
 client.}
 \ifx\cmpsinglebatch\cmpnorows\else Single-node TideHunter had only
-\val{cmp.single.inflight.min} to \val{cmp.single.inflight.max} calls in flight.\fi{}\caveat{The
+\val{cmp.single.inflight.min} to \val{cmp.single.inflight.max} of its 16 calls in
+flight, and no network hop.\fi{}\caveat{The
 other stores were measured in November, in short runs, most below one second, and
 on other fleets than TideHunter.}\caveat{The TideHunter rows are not yet in these figures.}
 

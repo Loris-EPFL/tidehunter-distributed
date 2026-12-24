@@ -58,7 +58,8 @@ OPERATIONS = [("Reads", READ_NAMES), ("Writes", WRITE_NAMES), ("50/50 mix", MIX_
 TIDEHUNTER = ("distributed", "single-node")
 STORES = {
     "distributed": ("Distributed TideHunter", COLORS["distributed"], "o", COLORS["distributed"]),
-    "single-node": ("Single-node TideHunter", COLORS["single-node"], "s", "white"),
+    "single-node": ("Single-node TideHunter (reference)", COLORS["single-node"], "s",
+                    "white"),
     "valkey_rdma": ("Valkey (RDMA)", "#009E73", "^", "#009E73"),
     "valkey_tcp": ("Valkey (TCP)", "#009E73", "<", "white"),
     "garnet": ("Garnet", "#8B0000", "v", "white"),
@@ -394,6 +395,9 @@ CLIENT_LIMITED = {"linestyle": "none", "marker": "o", "markersize": 10.0,
 
 
 def store_width(store: str) -> dict:
+    if store == "single-node":
+        # A reference, not a ranked store: an in-process call with no network hop.
+        return {"linewidth": 2.2, "markersize": 6.0, "zorder": 3, "linestyle": "--"}
     if store in TIDEHUNTER:
         return {"linewidth": 2.6, "markersize": 6.0, "zorder": 3}
     return {"linewidth": 1.0, "markersize": 4.0, "zorder": 2}
