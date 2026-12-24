@@ -344,8 +344,10 @@ def paper_values(case):
         row["memory_owner"] = None if native or not rss else max(rss) / 2**20
         io = io or {}
         if written:
-            parts = ["local_wal_write_bytes"] + ([] if native else ["fabric_write_bytes"])
-            row["engine_bytes"] = _ratio(_sum([io.get(part) for part in parts]), written)
+            # The distributed adapter counts the logical record bytes under the
+            # local WAL counter; only the fabric bytes are written.
+            part = "local_wal_write_bytes" if native else "fabric_write_bytes"
+            row["engine_bytes"] = _ratio(io.get(part), written)
         else:
             row["engine_bytes"] = None
         if native:
