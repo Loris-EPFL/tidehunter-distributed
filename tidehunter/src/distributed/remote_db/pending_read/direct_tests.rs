@@ -621,6 +621,30 @@ fn a_cold_page_asks_once_per_file() {
     );
 }
 
+/// A resolve that finds the pins or the pool full sends its reader to wait.
+/// A wake that arrives after the answer ends the wait at once, and the answer
+/// itself wakes nobody: blocked readers must not wake each other.
+#[test]
+fn a_wake_after_a_blocked_resolve_is_not_lost() {
+    let case = MultiOwnerCase::new(2, 1);
+    case.reads
+        .direct
+        .arm_resolve_error_for_test(0, io::ErrorKind::WouldBlock);
+    case.reads.direct.wake_before_next_blocked_wait_for_test();
+    let generation = case.reads.direct.wake_generation_for_test(0);
+    let resolves = case.reads.direct.resolves_sent_for_test();
+    case.reads
+        .read_members_before(&case.positions[..1], Instant::now() + WAIT, None)
+        .expect("the second resolve attaches the file");
+    assert_eq!(case.reads.direct.resolves_sent_for_test(), resolves + 2);
+    assert_eq!(case.reads.direct.slept_blocked_waits_for_test(), 0);
+    // The injected wake and the answer that attached the file.
+    assert_eq!(
+        case.reads.direct.wake_generation_for_test(0),
+        generation + 2
+    );
+}
+
 #[test]
 fn a_full_mailbox_is_blamed_and_holds_no_other_owner_back() {
     let case = MultiOwnerCase::with_timeout(2, 1, BLAME_TIMEOUT);
@@ -638,6 +662,22 @@ fn a_full_mailbox_is_blamed_and_holds_no_other_owner_back() {
     case.reads
         .read_members_before(&case.positions[1..], Instant::now() + BLAME_TIMEOUT, None)
         .expect("the second owner's file was attached");
+}
+
+#[test]
+fn a_full_mailbox_behind_a_silent_owner_is_blamed_too() {
+    let case = MultiOwnerCase::with_timeout(2, 1, BLAME_TIMEOUT);
+    let stalled = [
+        case.reads.direct.stall_control_for_test(0),
+        case.reads.direct.stall_control_for_test(1),
+    ];
+    case.reads.direct.fill_mailbox_for_test(1);
+    let error = case
+        .reads
+        .read_members_before(&case.positions, Instant::now() + BLAME_TIMEOUT, None)
+        .expect_err("no owner answers");
+    assert_eq!(error.late_owners(), [0, 1], "both owners are silent");
+    drop(stalled);
 }
 
 #[test]

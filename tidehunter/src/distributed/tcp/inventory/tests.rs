@@ -3,6 +3,31 @@ use crate::distributed::storage::live_append::append_frame;
 use crate::distributed::tcp::progress_wait_tests::live_fixture;
 use crate::distributed::tcp::tests::{config, metrics};
 
+impl NodeInventory {
+    /// Fence an exclusively owned inventory. A live inventory needs its target
+    /// registry: use `fence` with the lifecycle gate instead.
+    pub(crate) fn fence_to(&mut self, epoch: u64) -> Result<NodeStatus, TcpError> {
+        let mut inventory = self;
+        Self::fence(
+            &mut inventory,
+            &mut LifecycleSlot::default(),
+            epoch,
+            &[],
+            false,
+            |_| Ok(()),
+        )
+    }
+
+    /// Seal an exclusively owned inventory. A live inventory needs its target
+    /// registry: use `seal_epoch` with the lifecycle gate instead.
+    pub(crate) fn seal(&mut self, epoch: u64) -> Result<(), TcpError> {
+        let mut inventory = self;
+        Self::seal_epoch(&mut inventory, &mut LifecycleSlot::default(), epoch, |_| {
+            Ok(())
+        })
+    }
+}
+
 /// An inventory with the journal-only live target under `root`.
 fn open_live_inventory(config: &mut NodeConfig, root: &Path) -> Result<NodeInventory, TcpError> {
     let configfs = live_fixture(config, root);

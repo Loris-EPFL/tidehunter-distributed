@@ -289,9 +289,8 @@ impl Fixture {
 /// promotes that successor: with lease-ahead the closing extent's close runs
 /// asynchronously while the first frame of the next extent is already written.
 /// The strict batch boundary keeps returning `NeedsPersistence` until that
-/// close promotes the successor. The production live read resolves the
-/// preleased extent directly (`resolve_live_record`), synchronizing its file
-/// on the synchronous tier, so the oracle uses that path for this window
+/// close promotes the successor. A live read resolves the preleased extent
+/// directly, so the oracle does the same (`resolve_live_record`) for this window
 /// instead of requiring an adoption the owner cannot perform yet.
 pub(crate) fn owner_read(
     fixture: &Fixture,
@@ -299,6 +298,11 @@ pub(crate) fn owner_read(
 ) -> Vec<crate::distributed::codec::Mutation> {
     use crate::distributed::storage::StorageError;
     let log = fixture.node.log_for_test(1);
+    // Capture this before validation: a close may promote the preleased
+    // successor between the strict failure and the fallback check, and the
+    // acknowledged frame must remain servable through `resolve_live_record`
+    // before and after that promotion.
+    let preleased = log.preleased_record_extent_contains_for_test(reference.batch_address);
     if let Err(error) = log.validate_durable_record_reference(reference) {
         assert!(
             matches!(error, StorageError::NeedsPersistence),
@@ -326,9 +330,7 @@ pub(crate) fn owner_read(
             log.read_record(reference)
                 .expect("the owner reads its record"),
         ],
-        Err(StorageError::NeedsPersistence)
-            if log.preleased_record_extent_contains_for_test(reference.batch_address) =>
-        {
+        Err(StorageError::NeedsPersistence) if preleased => {
             let lease = log.resolve_live_record(reference).unwrap_or_else(|error| {
                 panic!(
                     "the owner cannot resolve live record {}: {error}",
@@ -803,7 +805,7 @@ fn leased_coordinator_crash_recovers_acknowledged_prefix_and_drops_torn_tail() {
             fixture.config.partition.group_limits,
         )
         .unwrap();
-        crate::distributed::nvmeof::live_storage::LiveGroupDescriptor::from_group(
+        crate::distributed::storage::live_append::LiveGroupDescriptor::from_group(
             &group, &stream, offset,
         )
         .unwrap()
@@ -1214,7 +1216,7 @@ fn leased_frame_bytes_equal_the_descriptor_path() {
         fixture.config.partition.group_limits,
     )
     .unwrap();
-    let (_, expected) = crate::distributed::nvmeof::live_storage::LiveGroupDescriptor::from_group(
+    let (_, expected) = crate::distributed::storage::live_append::LiveGroupDescriptor::from_group(
         &group, &stream, offset,
     )
     .unwrap();

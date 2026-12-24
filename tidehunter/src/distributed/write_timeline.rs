@@ -14,10 +14,7 @@ mod distributed_sample_tests;
 #[cfg(test)]
 mod tests;
 
-pub use counters::{
-    WriteBlockBucket, WriteOwnerDiagnostics, WriteOwnerQueueBucket, WriteWaitMetrics,
-    WriteWaitWindowMetrics,
-};
+pub use counters::{WriteBlockBucket, WriteOwnerDiagnostics, WriteWaitMetrics};
 pub(crate) use counters::{WriteBlockStage, WriteOwnerQueue, WriteWait};
 
 use counters::*;

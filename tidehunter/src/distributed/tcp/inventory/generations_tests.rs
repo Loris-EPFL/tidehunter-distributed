@@ -439,7 +439,7 @@ fn trim_live_fixture(root: &Path) -> (NodeConfig, PathBuf) {
 
 fn trim_live_gap(next_fragment: bool) {
     use crate::distributed::group::CompleteGroup;
-    use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
+    use crate::distributed::storage::live_append::LiveGroupDescriptor;
     use crate::distributed::storage::member_address_of_reference;
     use std::os::unix::fs::FileExt;
 
