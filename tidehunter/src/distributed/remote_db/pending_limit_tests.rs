@@ -87,7 +87,11 @@ fn a_crash_with_every_restore_batch_unconfirmed_loses_none() {
     let fixture = fixture();
     let db = fixture.open();
     // No batch publishes, so every one stays pending with its charge.
-    db.core.test_hooks.lock().hold_publication_above = Some(0);
+    {
+        let mut hooks = db.core.test_hooks.lock();
+        hooks.hold_publication = Some(0);
+        hooks.hold_publication_above = Some(0);
+    }
     let value = Bytes::from(vec![7u8; 32]);
     thread::scope(|scope| {
         let writers: Vec<_> = (0..WRITERS)
@@ -110,7 +114,7 @@ fn a_crash_with_every_restore_batch_unconfirmed_loses_none() {
         // A writer that waited for admission would never get a sequence: the
         // others return their bytes only when they publish.
         let deadline = Instant::now() + fixture.config.timeout;
-        while (1..=u64::from(WRITERS)).any(|sequence| db.core.durable_receipt(sequence).is_none()) {
+        while (0..u64::from(WRITERS)).any(|sequence| db.core.durable_receipt(sequence).is_none()) {
             assert!(
                 Instant::now() < deadline,
                 "a batch is not durable: {:?}",
@@ -136,10 +140,7 @@ fn a_crash_with_every_restore_batch_unconfirmed_loses_none() {
     });
     fail_stop_without_checkpoint(db);
     let mut reopened = fixture.open();
-    assert_eq!(
-        reopened.recovery_stats().tail_batches,
-        u64::from(WRITERS)
-    );
+    assert_eq!(reopened.recovery_stats().tail_batches, u64::from(WRITERS));
     for id in 0..WRITERS * RECORDS {
         assert_eq!(
             reopened
