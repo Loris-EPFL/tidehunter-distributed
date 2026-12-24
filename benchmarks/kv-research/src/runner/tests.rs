@@ -2562,6 +2562,65 @@ fn capacity_step_verdict_reports_each_reason_code() {
 }
 
 #[tokio::test]
+async fn cells_measure_one_prepared_dataset_in_order_without_raw_rows() {
+    let guard = result_directory("cells");
+    let output = guard.path().join("result");
+    let cell = |name: &str, read, put| crate::config::CellConfig {
+        name: name.to_owned(),
+        concurrency: 2,
+        seconds: 1,
+        mix: crate::config::OperationMix {
+            read,
+            put,
+            ..crate::config::OperationMix::default()
+        },
+        batch_size: None,
+    };
+    let mut config = read_test_config();
+    config.phases.preload = true;
+    config.phases.cells = vec![cell("read-c2", 1, 0), cell("overwrite-c2", 0, 1)];
+    config.dataset.keys = 8;
+    config.execution.concurrency = 1;
+    config.execution.queue_capacity = 4;
+    config.phases.measurement_operations = 1_000_000;
+    config.limits.max_operations = 3_000_000;
+    config.raw_samples = false;
+    let backend = InterferenceBackend {
+        inner: Arc::new(MemoryBackend::new(false, false)),
+        read_delay: Duration::from_millis(2),
+        put_delay: Duration::from_millis(2),
+        active: Arc::new(AtomicUsize::new(0)),
+    };
+    run(backend, config, &output, prometheus::Registry::new())
+        .await
+        .unwrap();
+    let cells: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(output.join("cells.json")).unwrap()).unwrap();
+    assert_eq!(cells.len(), 2);
+    for (cell, (name, operation)) in cells
+        .iter()
+        .zip([("read-c2", "read"), ("overwrite-c2", "put")])
+    {
+        assert_eq!(cell["name"], name);
+        assert_eq!(cell["errors_or_wrong_values"], 0);
+        assert!(cell["succeeded"].as_u64().unwrap() > 0);
+        let api = &cell["distributions"][format!("{operation}.api.success")];
+        assert_eq!(api["count"], cell["succeeded"]);
+        assert!(api["p99_upper_bound_ns"].as_u64().unwrap() >= 2_000_000);
+        assert!(cell["exposure_ns"].as_u64().unwrap() >= 1_000_000_000);
+        assert!(output.join(format!("rate-trace-{name}.csv")).exists());
+    }
+    // A cell's populations leave the run summary, and no raw row is written.
+    assert_eq!(
+        std::fs::read_to_string(output.join("samples.csv"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn measurement_seconds_bounds_a_closed_loop_phase_by_wall_time() {
     let guard = result_directory("measurement-seconds-bound");
     let output = guard.path().join("result");

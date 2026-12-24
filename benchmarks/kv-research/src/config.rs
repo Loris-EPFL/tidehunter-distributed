@@ -275,6 +275,11 @@ pub struct PhaseConfig {
     /// the hard ceiling and must exceed the calls the window can offer.
     #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub measurement_seconds: u64,
+    /// Timed closed-loop cells measured in this order after one preparation.
+    /// Each cell uses its own callers and mix; `measurement_operations` is the
+    /// call ceiling of each cell. Empty: the run has one measured phase.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<CellConfig>,
     /// Request one relocation pass after the measurement boundary and before
     /// the completion gate. The worker publishes no non-test completion
     /// signal, so the gate is the bound and the driver releases it only after
@@ -380,6 +385,11 @@ pub const RELOCATION_FUEL_RETRY_SECONDS: std::ops::RangeInclusive<u32> = 1..=600
 
 fn default_true() -> bool {
     true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -493,6 +503,24 @@ pub struct RunConfig {
     #[serde(default)]
     pub diagnostics: DiagnosticsConfig,
     pub limits: LimitsConfig,
+    /// `false` writes no `samples.csv` row: the histograms in the summary are
+    /// then the only latency record. A long cell on a large dataset would
+    /// otherwise write tens of millions of rows.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub raw_samples: bool,
+}
+
+/// One timed cell of a run that measures several cells on one filled dataset.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CellConfig {
+    pub name: String,
+    pub concurrency: usize,
+    pub seconds: u64,
+    pub mix: OperationMix,
+    /// Keys of one batched call; absent: `workload.batch_size`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<usize>,
 }
 
 impl RunConfig {
@@ -528,6 +556,67 @@ impl RunConfig {
             .get("external_remote_config")
             .and_then(|remote| remote.get(key))
             .cloned())
+    }
+
+    /// The configuration of one timed cell: this run with the cell's callers,
+    /// mix, batch size and time bound, and no further cells.
+    #[must_use]
+    pub fn cell_config(&self, cell: &CellConfig) -> Self {
+        let mut one = self.clone();
+        one.phases.cells = Vec::new();
+        one.phases.measurement_seconds = cell.seconds;
+        one.execution.concurrency = cell.concurrency;
+        one.execution.client_shards = self
+            .execution
+            .client_shards
+            .map(|shards| shards.min(cell.concurrency));
+        one.workload.mix = cell.mix.clone();
+        one.workload.batch_size = cell.batch_size.unwrap_or(self.workload.batch_size);
+        one
+    }
+
+    /// Cells share the dataset of one preparation, so they cannot delete keys,
+    /// and each one is a plain timed closed loop that validates on its own.
+    fn validate_cells(&self) -> BackendResult<()> {
+        let cells = &self.phases.cells;
+        if cells.is_empty() {
+            return Ok(());
+        }
+        let invalid = |message: &str| -> BackendResult<()> {
+            Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message.to_owned()).into())
+        };
+        if !self.phases.preload
+            || self.qualification_only
+            || self.execution.mode != ExecutionMode::ClosedLoop
+            || self.execution.caller_dispatch
+            || self.phases.measurement_seconds != 0
+            || self.phases.measurement_key_sweep
+            || self.phases.relocation.requested()
+        {
+            return invalid(
+                "phases.cells requires a preloaded closed-loop run without measurement_seconds, key sweep, caller dispatch or relocation",
+            );
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for cell in cells {
+            let name_is_plain = !cell.name.is_empty()
+                && cell
+                    .name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte));
+            if !name_is_plain
+                || !names.insert(cell.name.as_str())
+                || cell.seconds == 0
+                || cell.mix.delete != 0
+                || cell.mix.missing_read != 0
+            {
+                return invalid(
+                    "each phases.cells entry needs a distinct file-safe name, positive seconds and a mix without deletes or missing reads",
+                );
+            }
+            self.cell_config(cell).validate()?;
+        }
+        Ok(())
     }
 
     // Keep all admission bounds together so their cross-field constraints remain visible.
@@ -984,11 +1073,16 @@ impl RunConfig {
                 "open-loop warmup_seconds requires warmup_operations to exceed the calls the window offers",
             );
         }
+        self.validate_cells()?;
+        let measured = self
+            .phases
+            .measurement_operations
+            .checked_mul(self.phases.cells.len().max(1) as u64);
         let operations = self
             .phases
             .warmup_operations
             .checked_add(self.phases.aging_operations)
-            .and_then(|count| count.checked_add(self.phases.measurement_operations))
+            .and_then(|count| count.checked_add(measured?))
             .and_then(|count| {
                 count.checked_add(
                     if self.phases.preload || self.phases.verify_existing_dataset {

@@ -108,27 +108,50 @@ pub struct DistributionSummary {
     pub quantile_method: &'static str,
 }
 
-struct LatencyAccumulator {
+/// The histogram of a whole population: a bucket is at most 1/128 of its value.
+type LatencyAccumulator = Histogram<7>;
+/// The histogram of one second of the rate trace: one bucket per power of two,
+/// so an hour of seconds stays small.
+type SecondHistogram = Histogram<0>;
+
+/// Log-linear histogram with `2^S` buckets per power of two. Values below
+/// `2^(S+1)` have a bucket of their own. `bins` grows to the largest value seen.
+#[derive(Default)]
+struct Histogram<const S: u32> {
     count: u64,
     sum_ns: u64,
     min_ns: u64,
     max_ns: u64,
-    bins: [u64; 64],
+    bins: Vec<u64>,
 }
 
-impl Default for LatencyAccumulator {
-    fn default() -> Self {
-        Self {
-            count: 0,
-            sum_ns: 0,
-            min_ns: 0,
-            max_ns: 0,
-            bins: [0; 64],
+impl<const S: u32> Histogram<S> {
+    fn index(value: u64) -> usize {
+        let exponent = u64::BITS - value.max(1).leading_zeros() - 1;
+        if exponent <= S {
+            value as usize
+        } else {
+            let shift = exponent - S;
+            ((shift as usize) << S) + (value >> shift) as usize
         }
     }
-}
 
-impl LatencyAccumulator {
+    /// The largest value of bucket `index`.
+    fn upper_bound(index: usize) -> u64 {
+        if index < 2 << S {
+            return index as u64;
+        }
+        let shift = (index >> S) - 1;
+        let base = (index - (shift << S)) as u128;
+        u64::try_from(((base + 1) << shift) - 1).unwrap_or(u64::MAX)
+    }
+
+    fn grow(&mut self, len: usize) {
+        if self.bins.len() < len {
+            self.bins.resize(len, 0);
+        }
+    }
+
     fn merge(&mut self, other: Self) {
         if other.count == 0 {
             return;
@@ -142,6 +165,7 @@ impl LatencyAccumulator {
         }
         self.count += other.count;
         self.sum_ns = self.sum_ns.saturating_add(other.sum_ns);
+        self.grow(other.bins.len());
         for (bin, count) in self.bins.iter_mut().zip(other.bins) {
             *bin += count;
         }
@@ -157,8 +181,9 @@ impl LatencyAccumulator {
         }
         self.count += 1;
         self.sum_ns = self.sum_ns.saturating_add(value);
-        let index = (u64::BITS - value.max(1).leading_zeros() - 1) as usize;
-        self.bins[index.min(63)] += 1;
+        let index = Self::index(value);
+        self.grow(index + 1);
+        self.bins[index] += 1;
     }
 
     fn quantile_upper_bound(&self, numerator: u64, denominator: u64) -> Option<u64> {
@@ -171,12 +196,7 @@ impl LatencyAccumulator {
         for (index, count) in self.bins.iter().enumerate() {
             cumulative += count;
             if cumulative >= target.max(1) {
-                let upper = if index == 63 {
-                    u64::MAX
-                } else {
-                    (1_u64 << (index + 1)) - 1
-                };
-                return Some(upper);
+                return Some(Self::upper_bound(index));
             }
         }
         Some(self.max_ns)
@@ -192,7 +212,7 @@ impl LatencyAccumulator {
             p90_upper_bound_ns: self.quantile_upper_bound(90, 100),
             p99_upper_bound_ns: self.quantile_upper_bound(99, 100),
             p999_upper_bound_ns: self.quantile_upper_bound(999, 1000),
-            quantile_method: "upper bound from fixed base-2 nanosecond histogram; samples.csv is authoritative",
+            quantile_method: "upper bound of a log-linear nanosecond histogram bucket, at most 1/128 above the value",
         }
     }
 }
@@ -381,8 +401,8 @@ struct SecondBucket {
     timeout: u64,
     error: u64,
     rejected: u64,
-    api: LatencyAccumulator,
-    response: LatencyAccumulator,
+    api: SecondHistogram,
+    response: SecondHistogram,
 }
 
 impl SecondBucket {
@@ -611,6 +631,7 @@ pub struct Reporter {
     samples: Option<mpsc::Sender<WriterMessage>>,
     sample_writer: Option<JoinHandle<std::io::Result<()>>>,
     client_shard: bool,
+    raw_samples: bool,
     registry: Registry,
     pub backend_label: String,
     status: IntGauge,
@@ -819,6 +840,7 @@ impl Reporter {
             samples: Some(sample_sender),
             sample_writer: Some(sample_writer),
             client_shard: false,
+            raw_samples: true,
             registry,
             backend_label,
             status,
@@ -867,6 +889,7 @@ impl Reporter {
             samples: self.samples.clone(),
             sample_writer: None,
             client_shard: true,
+            raw_samples: self.raw_samples,
             registry: self.registry.clone(),
             backend_label: self.backend_label.clone(),
             status: self.status.clone(),
@@ -947,6 +970,53 @@ impl Reporter {
                 None => self.rate_trace = Some(trace),
             }
         }
+    }
+
+    /// Keep no raw row; the histograms stay. Call before the first client fork.
+    pub(crate) fn disable_raw_samples(&mut self) {
+        self.raw_samples = false;
+    }
+
+    /// Close one timed cell: its populations, its outcome counts and its
+    /// per-second trace, which then leave the run-wide measurement state.
+    pub(crate) fn end_cell(&mut self, name: &str) -> BackendResult<serde_json::Value> {
+        let mut distributions = serde_json::Map::new();
+        self.distributions
+            .retain(|(phase, _, operation, metric, outcome), values| {
+                if *phase == "measurement" {
+                    distributions.insert(
+                        format!("{operation}.{metric}.{outcome}"),
+                        serde_json::json!(values.summary()),
+                    );
+                }
+                *phase != "measurement"
+            });
+        let totals = self.phase_totals.remove("measurement").unwrap_or_default();
+        let trace = self.rate_trace.take();
+        if let Some(trace) = &trace {
+            self.write_rate_trace(trace, &format!("rate-trace-{name}.csv"))?;
+        }
+        Ok(serde_json::json!({
+            "offered": totals.offered,
+            "completed": totals.completed,
+            "succeeded": totals.succeeded,
+            "rejected": totals.rejected,
+            "timeouts_or_unknown_mutations": totals.timeout,
+            "errors_or_wrong_values": totals.error,
+            "distributions": distributions,
+            "steady_state": trace.as_ref().and_then(RateTrace::steady_state),
+        }))
+    }
+
+    fn write_rate_trace(&self, trace: &RateTrace, file: &str) -> BackendResult<()> {
+        let mut rows = Vec::with_capacity(64 * 1024);
+        rows.extend_from_slice(RATE_TRACE_HEADER.as_bytes());
+        rows.push(b'\n');
+        for row in trace.rows() {
+            row.write(&mut rows)?;
+        }
+        atomic_write(&self.output.join(file), &rows)?;
+        Ok(())
     }
 
     pub fn set_phase(&self, phase: &str) {
@@ -1242,6 +1312,9 @@ impl Reporter {
         sample: Sample,
         identity: Option<ReplayIdentity>,
     ) -> BackendResult<()> {
+        if !self.raw_samples {
+            return Ok(());
+        }
         let sender = self.samples.as_ref().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -1340,13 +1413,7 @@ impl Reporter {
         let mut encoded = Vec::new();
         TextEncoder::new().encode(&self.registry.gather(), &mut encoded)?;
         if let Some(trace) = &self.rate_trace {
-            let mut rows = Vec::with_capacity(64 * 1024);
-            rows.extend_from_slice(RATE_TRACE_HEADER.as_bytes());
-            rows.push(b'\n');
-            for row in trace.rows() {
-                row.write(&mut rows)?;
-            }
-            atomic_write(&self.output.join("rate-trace.csv"), &rows)?;
+            self.write_rate_trace(trace, "rate-trace.csv")?;
         }
         let mut summary_value = serde_json::to_value(summary)?;
         summary_value["status"] = serde_json::json!(if failed { "failed" } else { "completed" });

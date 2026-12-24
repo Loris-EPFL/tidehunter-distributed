@@ -66,6 +66,9 @@ pub async fn run<B: KvBackend>(
     let started = Instant::now();
     let deadline = started + Duration::from_secs(config.limits.deadline_seconds);
     let mut reporter = Reporter::create(output, registry, info.name.clone())?;
+    if !config.raw_samples {
+        reporter.disable_raw_samples();
+    }
     reporter.set_phase("qualification");
     reporter.snapshot()?;
 
@@ -106,9 +109,21 @@ pub async fn run<B: KvBackend>(
         config.dataset.keys,
         config.workload.mix.delete > 0
             || config.workload.mix.put > 0
-            || config.workload.mix.put_batch > 0,
+            || config.workload.mix.put_batch > 0
+            || config
+                .phases
+                .cells
+                .iter()
+                .any(|cell| cell.mix.put > 0 || cell.mix.put_batch > 0),
     )?);
-    oracle.ensure_capacity(config.execution.concurrency)?;
+    oracle.ensure_capacity(
+        config
+            .phases
+            .cells
+            .iter()
+            .map(|cell| cell.concurrency)
+            .fold(config.execution.concurrency, usize::max),
+    )?;
     // A run without preload has no write to record a fingerprint from. Fill the table once
     // here, so every read compares one word and never regenerates a payload.
     if !config.qualification_only
@@ -365,6 +380,18 @@ pub async fn run<B: KvBackend>(
                 } else {
                     phase_result
                 }
+            } else if !config.phases.cells.is_empty() {
+                run_cells(
+                    &backend,
+                    &config,
+                    &namespace,
+                    started,
+                    deadline,
+                    &oracle,
+                    &mut reporter,
+                    output,
+                )
+                .await
             } else {
                 let result = run_phase(
                     &backend,
@@ -3047,6 +3074,12 @@ fn export_write_wait_metrics(
 }
 
 fn client_generators(config: &RunConfig) -> Vec<WorkloadGenerator> {
+    client_stream(config, 0)
+}
+
+/// The generators of one key stream. Stream 0 is the run's own; each timed cell
+/// draws another one, so no cell reads the keys of the cell before it again.
+fn client_stream(config: &RunConfig, stream: u64) -> Vec<WorkloadGenerator> {
     // Reserve new-key IDs across every client and phase. This atomic allocates IDs
     // only; oracle tracking is separate. K=1 retains the original seed and stream.
     let next_put_index = Arc::new(AtomicU64::new(0));
@@ -3054,7 +3087,8 @@ fn client_generators(config: &RunConfig) -> Vec<WorkloadGenerator> {
         .map(|shard| {
             WorkloadGenerator::new(
                 (config.seed ^ 0x6b76_7265_7365_6172)
-                    .wrapping_add((shard as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+                    .wrapping_add((shard as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                    .wrapping_add(stream.wrapping_mul(0xbf58_476d_1ce4_e5b9)),
                 config.dataset.keys,
                 config.workload.mix.clone(),
                 config.workload.batch_size,
@@ -4451,6 +4485,67 @@ fn hardware_identity() -> serde_json::Value {
 }
 fn invalid(message: &str) -> Box<dyn std::error::Error + Send + Sync> {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_owned()).into()
+}
+
+/// Measure `phases.cells` in order on the one prepared dataset. `cells.json`
+/// is rewritten after each cell, so a later failure keeps the finished ones.
+#[allow(clippy::too_many_arguments)]
+async fn run_cells<B: KvBackend>(
+    backend: &Arc<B>,
+    config: &RunConfig,
+    namespace: &[u8; 16],
+    origin: Instant,
+    deadline: Instant,
+    oracle: &Arc<KeyOracle>,
+    reporter: &mut Reporter,
+    output: &Path,
+) -> BackendResult<()> {
+    let mut cells = Vec::with_capacity(config.phases.cells.len());
+    for (stream, cell) in (1_u64..).zip(&config.phases.cells) {
+        let one = config.cell_config(cell);
+        let mut generators = client_stream(&one, stream);
+        let thread_cpu = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
+        thread_cpu.open();
+        let phase = run_phase(
+            backend,
+            &one,
+            namespace,
+            &mut generators,
+            "measurement",
+            one.phases.measurement_operations,
+            cell.seconds,
+            origin,
+            deadline,
+            oracle,
+            reporter,
+            &thread_cpu,
+        )
+        .await;
+        let client_cpu = thread_cpu.close();
+        let mut result = reporter.end_cell(&cell.name)?;
+        result["name"] = serde_json::json!(cell.name);
+        result["concurrency"] = serde_json::json!(cell.concurrency);
+        result["seconds"] = serde_json::json!(cell.seconds);
+        result["batch_size"] = serde_json::json!(one.workload.batch_size);
+        result["mix"] = serde_json::to_value(&cell.mix)?;
+        result["client_cpu"] = client_cpu;
+        match &phase {
+            Ok(outcome) => {
+                result["end"] = serde_json::json!(outcome.end.as_str());
+                result["exposure_ns"] = serde_json::json!(outcome.exposure_ns);
+                result["drain_seconds"] = serde_json::json!(outcome.drain_seconds);
+            }
+            Err(error) => result["error"] = serde_json::json!(error.to_string()),
+        }
+        cells.push(result);
+        write_json_artifact(
+            &output.join("cells.json"),
+            &serde_json::Value::Array(cells.clone()),
+        )?;
+        reporter.snapshot()?;
+        phase?;
+    }
+    Ok(())
 }
 
 /// Write one evidence artifact; serialization of a value the runner built
