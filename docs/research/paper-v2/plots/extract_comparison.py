@@ -6,8 +6,9 @@ Sources:
             logs synced (or a stronger acknowledgement), 3 to 7 November.
   --memory  cross-figure-manifest-v3.json: overwrites confirmed from memory by
             Kvrocks and Valkey, 17 November.
-  --new     merged file of the new Distributed TideHunter runs; only its rows
-            with set=new and label=th_distributed are taken. Optional.
+  --new     merged file of the new runs of both TideHunter systems; only its
+            rows with set=new, a label in NEW_LABELS and a memory
+            acknowledgement are taken, at least three runs per case. Optional.
 
 No row of an older TideHunter engine is taken. A case is the median over its
 runs. The output names every source with its SHA-256.
@@ -33,6 +34,9 @@ OTHER_STORES = ("valkey_rdma", "valkey_tcp", "garnet", "kvrocks", "cassandra", "
 # Case profile -> operation; all three run 16 callers.
 PROFILES = {"read-concurrent": "read", "write-concurrent": "write", "read-many32": "read-batch"}
 CALLERS = 16
+# Label in the merged file -> store name of the figures.
+NEW_LABELS = {"th_distributed": "distributed", "th_single": "single-node"}
+MIN_NEW_RUNS = 3
 MEMORY_ARMS = {("kvrocks", "page_cache"), ("valkey_rdma", "os_buffered")}
 METRICS = (("calls_per_second", "case_success_calls_per_second"),
            ("p50_micros", "api_p50_us"), ("p99_micros", "api_p99_us"))
@@ -80,22 +84,22 @@ def memory_rows(path: Path) -> list:
 def new_rows(path: Path) -> list:
     with path.open(newline="") as handle:
         records = [r for r in csv.DictReader(handle)
-                   if r["set"] == "new" and r["label"] == "th_distributed"
+                   if r["set"] == "new" and r["label"] in NEW_LABELS
                    and r["profile"] in PROFILES]
-    if not records:
-        raise ValueError(f"{path} has no new Distributed TideHunter rows")
-
-    def key(r: dict) -> tuple:
-        ack = r["acknowledgement"].split(":", 1)[0]
-        if ack not in ("memory", "synced"):
+    for r in records:
+        if r["acknowledgement"].split(":", 1)[0] not in ("memory", "synced"):
             raise ValueError(f"unknown acknowledgement: {r['acknowledgement']}")
-        operation = PROFILES[r["profile"]]
-        # A read does not acknowledge a write: draw it once.
-        return ("distributed", operation, ack if operation == "write" else "memory",
-                int(r["size_bytes"]))
-
-    return [row(store, operation, ack, size, runs)
-            for (store, operation, ack, size), runs in sorted(grouped(records, key).items())]
+    records = [r for r in records if r["acknowledgement"].startswith("memory:")]
+    missing = sorted(set(NEW_LABELS) - {r["label"] for r in records})
+    if missing:
+        raise ValueError(f"{path} has no memory-confirmed rows of {missing}")
+    groups = grouped(records, lambda r: (NEW_LABELS[r["label"]], PROFILES[r["profile"]],
+                                         int(r["size_bytes"])))
+    short = sorted(key for key, runs in groups.items() if len(runs) < MIN_NEW_RUNS)
+    if short:
+        raise ValueError(f"cases with fewer than {MIN_NEW_RUNS} runs: {short}")
+    return [row(store, operation, "memory", size, runs)
+            for (store, operation, size), runs in sorted(groups.items())]
 
 
 def main() -> int:

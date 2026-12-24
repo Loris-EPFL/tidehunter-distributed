@@ -53,14 +53,17 @@ MIX_NAMES = ["mix50-c8", "mix50-c16"]
 OPERATIONS = [("Reads", READ_NAMES), ("Writes", WRITE_NAMES), ("50/50 mix", MIX_NAMES)]
 
 # Comparison with other stores: a colour and a marker of its own for each, so the
-# lines stay apart without colour. Distributed TideHunter keeps its own.
+# lines stay apart without colour. The two TideHunter systems keep the paper's
+# colours and are drawn thicker; no other store uses a blue, orange or yellow.
+TIDEHUNTER = ("distributed", "single-node")
 STORES = {
     "distributed": ("Distributed TideHunter", COLORS["distributed"], "o", COLORS["distributed"]),
+    "single-node": ("Single-node TideHunter", COLORS["single-node"], "s", "white"),
     "valkey_rdma": ("Valkey (RDMA)", "#009E73", "^", "#009E73"),
     "valkey_tcp": ("Valkey (TCP)", "#009E73", "<", "white"),
-    "garnet": ("Garnet", "#D55E00", "v", "white"),
+    "garnet": ("Garnet", "#8B0000", "v", "white"),
     "kvrocks": ("Kvrocks", "#CC79A7", "D", "#CC79A7"),
-    "cassandra": ("Cassandra", "#56B4E9", "P", "white"),
+    "cassandra": ("Cassandra", "#7B3294", "P", "white"),
     "tikv": ("TiKV", "#000000", "X", "#000000"),
     "foundationdb": ("FoundationDB", "#777777", "*", "white"),
 }
@@ -384,6 +387,12 @@ def size_tick(value_size: int) -> str:
     return f"{value_size // 1024}Ki" if value_size >= 1024 else str(value_size)
 
 
+def store_width(store: str) -> dict:
+    if store in TIDEHUNTER:
+        return {"linewidth": 2.6, "markersize": 6.0, "zorder": 3}
+    return {"linewidth": 1.0, "markersize": 4.0, "zorder": 2}
+
+
 def compare_row(fig, axes, rows: dict, operation: str, ack: str | None, keys_per_call: int):
     """Throughput, p50 and p99 of one operation over the value size."""
     columns = [("calls_per_second", "kkeys/s (log)" if keys_per_call > 1 else "kops/s (log)",
@@ -396,7 +405,8 @@ def compare_row(fig, axes, rows: dict, operation: str, ack: str | None, keys_per
             points = sorted((size, row[metric] * scale) for (s, o, a, size), row in rows.items()
                             if s == store and o == operation and (ack is None or a == ack))
             if points:
-                ax.plot(*zip(*points), color=color, marker=marker, markerfacecolor=face)
+                ax.plot(*zip(*points), color=color, marker=marker, markerfacecolor=face,
+                        **store_width(store))
         ax.set_xscale("log", base=2)
         ax.set_xticks(ticks)
         ax.set_xticklabels([size_tick(t) for t in ticks])
@@ -418,7 +428,8 @@ def plot_comparison(data: dict):
         if key in rows:
             raise ValueError(f"duplicate comparison row: {key}")
         rows[key] = row
-    handles = [Line2D([0], [0], color=color, marker=marker, markerfacecolor=face, label=label)
+    handles = [Line2D([0], [0], color=color, marker=marker, markerfacecolor=face, label=label,
+                      **store_width(store))
                for store, (label, color, marker, face) in STORES.items()
                if any(k[0] == store for k in rows)]
     for operation, name, keys in (("read", "read", 1), ("read-batch", "batch", 32)):
@@ -432,6 +443,9 @@ def plot_comparison(data: dict):
                                 ("Confirmed from memory", "Confirmed after a log sync or commit")):
         axes = part.subplots(1, 3)
         part.suptitle(title, fontsize=8.5)
+        # TideHunter writes are confirmed from memory: never in the synced row.
+        if ack == "synced" and any(k[0] in TIDEHUNTER and k[1:3] == ("write", ack) for k in rows):
+            raise ValueError("TideHunter rows among the synced writes")
         compare_row(part, axes, rows, "write", ack, 1)
     figure_legend(fig, handles, 4)
     save(fig, "eval-compare-write.pdf")

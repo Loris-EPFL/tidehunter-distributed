@@ -822,7 +822,8 @@ set of 4{,}096 values.}
 \centering
 \includegraphics{figures/eval-compare-write.pdf}
 \caption{Short runs of overwrites with 16 callers over the value size, confirmed
-from memory (top) and confirmed after a log sync or commit (bottom).}
+from memory (top) and confirmed after a log sync or commit (bottom). TideHunter,
+whose writes do not wait for a log sync, belongs to the top row only.}
 \label{fig:cmp-write}
 \end{figure*}
 
@@ -830,14 +831,18 @@ from memory (top) and confirmed after a log sync or commit (bottom).}
 \centering
 \includegraphics{figures/eval-compare-batch.pdf}
 \caption{Reads of 32 keys per call with 16 callers over the value size, on a data
-set of 4{,}096 values.}
+set of 4{,}096 values. Single-node TideHunter reads the keys of a batch one after
+the other.}
 \label{fig:cmp-batch}
 \end{figure*}
 
 \subsection{Comparison with Other Stores (Q7)}\label{sec:eval-compare}
-We compare Distributed TideHunter with Valkey over RDMA and over TCP, Garnet,
-Kvrocks, Cassandra, TiKV and FoundationDB, each keeping one copy of each value on
-five storage hosts. One client program drove every store with 4{,}096 keys, which
+We compare Distributed and single-node TideHunter with Valkey over RDMA and over
+TCP, Garnet, Kvrocks, Cassandra, TiKV and FoundationDB. Each of these other stores
+keeps one copy of each value on five storage hosts; single-node TideHunter runs on
+one machine. Single-node TideHunter has no network hop, while Distributed
+TideHunter and all the other stores do. In a batched read, single-node TideHunter
+reads the 32 keys one after the other. One client program drove every store with 4{,}096 keys, which
 fit in memory, chosen uniformly, and with 16 callers. A run made 8{,}192 point
 reads, 4{,}096 overwrites or 2{,}048 reads of 32 keys, and most runs took less
 than one second; we report the median over the runs of a case. Values range from
@@ -847,8 +852,7 @@ reads nor a sustained write rate, and their numbers are not comparable with thos
 of the 350~GB runs above. Figures~\ref{fig:cmp-read}, \ref{fig:cmp-write}
 and~\ref{fig:cmp-batch} show point reads, overwrites and batched reads.\caveat{The
 other stores were measured in November, in short runs, most below one second, and
-on other fleets than TideHunter.}\caveat{Distributed TideHunter rows are not yet
-in these figures.}
+on other fleets than TideHunter.}\caveat{The TideHunter rows are not yet in these figures.}
 
 \paragraph{Acknowledgement.} The other stores ran from 3 to 7 November with their
 logs synced, two to six runs per case: Valkey synced its append-only file on every
@@ -856,8 +860,8 @@ write, Kvrocks synced the RocksDB log, Garnet replied after its log commit, TiKV
 after the Raft log write and FoundationDB after the transaction commit; Cassandra
 replied after a quorum write to its commit log, whose persistence on the device we
 did not verify. Kvrocks and Valkey over RDMA were also run on 17 November with
-replies from memory, without a log sync, one or two runs per case. TideHunter
-replies once a value is in a page cache of an owner.\caveat{Most writes of the
+replies from memory, without a log sync, one or two runs per case. Both TideHunter systems reply
+once a value is in a page cache, of the one machine or of an owner.\caveat{Most writes of the
 other stores wait for a synced log; TideHunter's do not.}
 \fi
 
