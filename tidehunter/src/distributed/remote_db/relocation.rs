@@ -340,9 +340,13 @@ impl ConcurrentRemoteDatabase {
     /// One production pass. Native panics its relocator on a pass error and
     /// its background health then fails every later operation; the leased
     /// pass fail-stops the authority the same way. A shutdown cancellation is
-    /// not a failure.
+    /// not a failure. Holds `shape_change` for the whole pass, including the
+    /// fail-stop decision, so destroy cannot tombstone a keyspace while this
+    /// pass checks cells, copies values or sends them to owners.
     pub(crate) fn background_relocation_pass(&self, cancel: &AtomicBool) {
-        if let Err(error) = self.relocation_pass(false, cancel) {
+        let core = self.write_core();
+        let _shape_change = core.shape_change.lock();
+        if let Err(error) = self.relocation_pass_locked(false, cancel) {
             // A pass whose copies did not become durable in time applied
             // nothing; it is retried, never a database failure. Counted, so a
             // persistently failing owner sync is visible.
@@ -363,6 +367,19 @@ impl ConcurrentRemoteDatabase {
     /// and value (test observation only; production keeps none). `cancel` is
     /// checked between merged batches and owner polls, before any copy.
     pub(crate) fn relocation_pass(
+        &self,
+        observe: bool,
+        cancel: &AtomicBool,
+    ) -> Result<RelocationReport, LocalDbError> {
+        let core = self.write_core();
+        let _shape_change = core.shape_change.lock();
+        self.relocation_pass_locked(observe, cancel)
+    }
+
+    /// The pass body; the caller holds `shape_change` for its whole run so a
+    /// destroy cannot change the shape between the keyspace check and a copy
+    /// or re-point, or while copies are in flight to the owners.
+    fn relocation_pass_locked(
         &self,
         observe: bool,
         cancel: &AtomicBool,

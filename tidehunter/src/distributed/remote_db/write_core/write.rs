@@ -47,6 +47,9 @@ struct Planned<'a> {
     bytes: usize,
     /// Inline for the scalar write: one key, no heap allocation on admission.
     keys: SmallVec<[Dependency; 2]>,
+    /// Distinct keyspaces named by this batch, rechecked under `shape_gate`
+    /// before allocation so a concurrent destroy rejects it before any frame.
+    shape_keys: SmallVec<[crate::key_shape::KeySpace; 1]>,
     /// A receipt already in the retry window: the window answers with the
     /// original version and no owner byte is appended.
     retry: Option<RecentReceipt>,
@@ -497,6 +500,13 @@ impl WriteCore {
                 .keys()
                 .map(|(keyspace, reduced_key)| (keyspace, DependencyKey::from_slice(reduced_key)))
                 .collect();
+            let mut shape_keys: SmallVec<[crate::key_shape::KeySpace; 1]> = SmallVec::new();
+            for mutation in validated.mutations() {
+                let keyspace = mutation.keyspace();
+                if !shape_keys.contains(&keyspace) {
+                    shape_keys.push(keyspace);
+                }
+            }
             let plan_index = plans.len();
             if let Some(ids) = &mut duplicate_inputs {
                 ids.insert(*operation, (plan_index, input_index));
@@ -509,6 +519,7 @@ impl WriteCore {
                 owner,
                 bytes: credit,
                 keys,
+                shape_keys,
                 retry: None,
                 in_flight: None,
                 allocation: None,
@@ -804,8 +815,26 @@ impl WriteCore {
                 .with_operations(&owned_operations, |in_flight| {
                     self.dependencies.with_shards(shards, |keys| {
                         OwnerQueue::with_owners(&owners, |owners| {
+                            let closing = self.shape_gate.read();
                             if let Err(error) = self.ensure_writable() {
                                 return Ok(AllocationResult::Closed(error));
+                            }
+                            // A retry of an admitted batch waits for its
+                            // original; only a new batch meets the close.
+                            for plan in plans.iter().filter(|plan| !plan.is_owned()) {
+                                for &keyspace in &plan.shape_keys {
+                                    if *closing == Some(keyspace)
+                                        || self.shape.ks(keyspace).destroyed_acquire()
+                                    {
+                                        return Ok(AllocationResult::Closed(
+                                            LocalDbError::component(
+                                                crate::distributed::codec::CodecError::DestroyedKeySpace(
+                                                    keyspace.0,
+                                                ),
+                                            ),
+                                        ));
+                                    }
+                                }
                             }
                             if range_allocation
                                 .as_ref()

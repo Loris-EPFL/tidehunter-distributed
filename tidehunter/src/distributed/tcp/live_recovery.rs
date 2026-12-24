@@ -788,7 +788,7 @@ impl Client {
                     LiveReadTiming::start(&self.live_counters, LiveTimingStage::Validation);
                 for (entry, frame) in page.entries[start..index].iter().zip(records) {
                     let payload = exact_frame_payload(&frame).map_err(TcpError::component)?;
-                    let batch = CompleteBatch::decode_owned(
+                    let batch = CompleteBatch::decode_owned_replay(
                         &self.shape,
                         payload.to_vec(),
                         self.expected.batch_limits,

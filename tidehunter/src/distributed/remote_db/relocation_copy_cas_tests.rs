@@ -5,7 +5,10 @@ use super::copy_durable_pass_tests::{
     COPY_WAIT, KIB, VALUE, WAIT, fill, fixture_with_batch_bytes, newest_cut, open, shape,
 };
 use super::*;
+use crate::Decision;
+use crate::distributed::remote_db::authority_lifecycle::{AuthorityStep, set_step_hook};
 use crate::distributed::sui::Db;
+use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use std::sync::atomic::AtomicBool;
 
 /// The indexed physical position of `key`: `(generation, offset)`.
@@ -100,6 +103,110 @@ fn a_rewrite_between_the_copy_and_the_re_point_keeps_the_newer_position() {
         value.as_ref(),
         vec![0xAB; VALUE].as_slice(),
         "the newer value survives the pass"
+    );
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// A destroy that starts while a relocation pass is parked between its durable
+/// copy and its re-point waits for the whole pass. Without the shared shape
+/// lock the pass resumes against a tombstoned keyspace, fails its next copy
+/// validation and fail-stops a healthy database.
+#[test]
+fn destroy_during_a_parked_relocation_copy_keeps_the_database_healthy() {
+    let mut fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
+    // A 24 KiB chunk makes the 12 survivors need several copy batches.
+    fixture.config.index.relocation_batch_max_bytes = Some(24 * KIB as usize);
+    let db = open(&fixture);
+    let ks = fill(&db);
+    db.wait_for_background_threads_to_finish().unwrap();
+
+    let mut retained_builder = KeyShapeBuilder::new();
+    retained_builder.add_key_space_config(
+        "s",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().with_relocation_filter(|_: &[u8], _: &[u8]| Decision::StopRelocation),
+    );
+    let retained = retained_builder.build();
+    let db = Db::open_remote_local_fixture(&fixture.authority(), retained, fixture.config.clone())
+        .expect("open with a retained");
+    let stop_ks = db.ks("s");
+    let (entered, paused) = mpsc::sync_channel(1);
+    let (release, resume) = mpsc::sync_channel(1);
+    db.remote_for_test()
+        .write_core()
+        .test_hooks
+        .lock()
+        .relocation_copy_pause = Some((entered, resume));
+    let (step_entered_tx, step_entered) = mpsc::sync_channel(1);
+    let (step_resume, step_resume_rx) = mpsc::sync_channel(1);
+    let step_resume_rx = std::sync::Mutex::new(step_resume_rx);
+    let (started_tx, started) = mpsc::sync_channel(1);
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let pass_db = Arc::clone(&db);
+        let pass = scope.spawn(move || {
+            pass_db
+                .remote_for_test()
+                .background_relocation_pass(&cancel);
+        });
+        let (paused_ks, paused_key) = paused
+            .recv_timeout(WAIT)
+            .expect("the pass parked after its first durable copy");
+        assert_eq!(paused_ks, ks, "premise: the parked keyspace is a");
+        assert!(
+            paused_key.is_some(),
+            "premise: the first chunk copied a survivor"
+        );
+        let destroy_db = Arc::clone(&db);
+        let destroy = scope.spawn(move || {
+            set_step_hook(Some(Arc::new(move |current| {
+                if current == AuthorityStep::DestroyAfterManifest {
+                    let _ = step_entered_tx.send(());
+                    let _ = step_resume_rx.lock().expect("step resume").recv();
+                }
+                Ok(())
+            })));
+            started_tx.send(()).expect("announce destroy start");
+            let result = destroy_db.destroy_key_space("a");
+            set_step_hook(None);
+            result
+        });
+        started.recv().expect("destroy thread starts");
+        let destroy_waited_for_the_pass = db
+            .remote_for_test()
+            .write_core()
+            .shape_change
+            .try_lock()
+            .is_none();
+        let step_reached_before_resume = if destroy_waited_for_the_pass {
+            false
+        } else {
+            step_entered
+                .recv_timeout(WAIT)
+                .expect("without the shape lock destroy reaches the manifest step");
+            true
+        };
+        release.send(()).expect("resume the parked pass");
+        pass.join().expect("relocation pass thread");
+        if !step_reached_before_resume {
+            step_entered
+                .recv_timeout(WAIT)
+                .expect("destroy reaches the manifest step after the pass");
+        }
+        step_resume.send(()).expect("resume destroy");
+        let result = destroy.join().expect("destroy thread");
+        assert!(result.is_ok(), "destroy must succeed: {result:?}");
+    });
+    db.remote_for_test()
+        .validate_cached_read()
+        .expect("destroy during a relocation pass keeps the database healthy");
+    assert!(
+        db.get(stop_ks, &super::copy_durable_pass_tests::key(1))
+            .expect("read the retained sibling")
+            .is_some(),
+        "the retained sibling keyspace still serves reads"
     );
     db.wait_for_background_threads_to_finish().unwrap();
 }

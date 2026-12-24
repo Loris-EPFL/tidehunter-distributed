@@ -1736,6 +1736,121 @@ impl RemoteDatabase {
         &self.keyspaces
     }
 
+    /// Destroy a retained keyspace. Native panics when the name is declared or
+    /// unknown; this backend returns typed `InvalidInput` or `NotFound` errors.
+    ///
+    /// The call first closes the keyspace to new writes and waits until every
+    /// sequence allocated before has published; if the wait fails, the
+    /// keyspace opens again unchanged. It then tombstones the keyspace,
+    /// persists the manifest tombstone, clears every tombstone of that name and
+    /// its read cache, and finally updates every owner to the tombstoned
+    /// canonical shape and `Ready`. A crash before the manifest commit leaves
+    /// the old shape. A crash after it leaves the tombstone; reopening
+    /// converges the owners before serving and ignores old cells. A failure
+    /// after the manifest commit fail-stops this process.
+    pub fn destroy_key_space(&self, name: &str) -> Result<(), LocalDbError> {
+        self.ensure_healthy()?;
+        let _shape_guard = self.core.shape_change.lock();
+        if self.keyspaces.contains_key(name) {
+            return Err(LocalDbError::with_kind(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Cannot destroy key space '{name}': it is declared in the current shape. \
+                     Remove it from the declared KeyShape (making it retained) first."
+                ),
+            ));
+        }
+        let Some(live) = self
+            .core
+            .shape
+            .iter_ks()
+            .find(|desc| desc.name() == name && !desc.destroyed_acquire())
+            .map(|desc| desc.id())
+        else {
+            if !self.core.shape.iter_ks().any(|desc| desc.name() == name) {
+                return Err(LocalDbError::with_kind(
+                    std::io::ErrorKind::NotFound,
+                    format!("Unknown key space '{name}'"),
+                ));
+            }
+            self.clear_destroyed_cells(name);
+            return Ok(());
+        };
+
+        // Close the keyspace to new writes and wait for every batch admitted
+        // before. Nothing sees the tombstone until that wait succeeds, so a
+        // failed wait leaves the keyspace as it was.
+        let next = {
+            let mut closing = self.core.shape_gate.write();
+            *closing = Some(live);
+            self.core.current_sequence()
+        };
+        let published = self.core.wait_published_before(next);
+        let desc = self.core.shape.ks(live);
+        let shape_yaml = {
+            let mut closing = self.core.shape_gate.write();
+            *closing = None;
+            published?;
+            desc.mark_destroyed();
+            self.core.shape.to_yaml().map_err(|error| {
+                desc.unmark_destroyed();
+                LocalDbError::component(error)
+            })?
+        };
+        let manifest = self
+            .core
+            .update_manifest(|manifest| {
+                manifest.shape_yaml = shape_yaml.clone();
+                manifest.lifecycle = Some(AuthorityLifecycle::Provisioning);
+            })
+            .map_err(|error| self.failed_shape_change(error))?;
+        authority_lifecycle::step(authority_lifecycle::AuthorityStep::DestroyAfterManifest)
+            .map_err(|error| self.failed_shape_change(error.into()))?;
+        self.clear_destroyed_cells(name);
+        authority_lifecycle::step(authority_lifecycle::AuthorityStep::DestroyAfterClear)
+            .map_err(|error| self.failed_shape_change(error.into()))?;
+        authority_lifecycle::provision_owners_for_destroy(
+            &self.core.config,
+            &manifest,
+            &shape_yaml,
+        )
+        .map_err(|error| self.failed_shape_change(error))?;
+        self.core
+            .update_manifest(|manifest| {
+                manifest.lifecycle = Some(AuthorityLifecycle::Ready);
+            })
+            .map_err(|error| self.failed_shape_change(error))?;
+        authority_lifecycle::step(authority_lifecycle::AuthorityStep::DestroyAfterReady)
+            .map_err(|error| self.failed_shape_change(error.into()))?;
+        Ok(())
+    }
+
+    fn clear_destroyed_cells(&self, name: &str) {
+        let ids: Vec<KeySpace> = self
+            .core
+            .shape
+            .iter_ks()
+            .filter(|desc| desc.name() == name && desc.destroyed_acquire())
+            .map(|desc| desc.id())
+            .collect();
+        for ks in ids {
+            self.core.table.drop_all_cells(ks);
+            self.core.read_cache.evict_dropped(
+                ks,
+                BatchVersion {
+                    epoch: u64::MAX,
+                    sequence: u64::MAX,
+                },
+            );
+        }
+    }
+
+    fn failed_shape_change(&self, error: LocalDbError) -> LocalDbError {
+        let cause = LocalDbError::with_kind(error.kind(), error.message());
+        self.core.fail(cause);
+        error
+    }
+
     pub fn live_nvmeof_stats(&self) -> Option<super::nvmeof::live_metrics::LiveNvmeStats> {
         self.core
             .live_metrics

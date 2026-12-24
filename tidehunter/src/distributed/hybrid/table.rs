@@ -676,6 +676,9 @@ impl TableInner {
         }
         for ((ks, cell), bytes) in stored {
             let context = self.contexts.ks_context(KeySpace(*ks));
+            if context.destroyed() {
+                continue;
+            }
             self.table.set_flushed_at(context, cell, *bytes);
         }
     }
@@ -770,6 +773,17 @@ impl TableInner {
             let _ = entered.send(());
             let _ = resume.recv_timeout(std::time::Duration::from_secs(120));
         }
+    }
+
+    /// Clears every cell of a destroyed keyspace after its manifest tombstone
+    /// is durable. Serializes with snapshot passes through `pass`; the native
+    /// `LargeTable::drop_all_cells` routine locks each row mutex and waits out
+    /// any pending flush for that row, serializing with promotion, flush and
+    /// relocation cell updates.
+    pub(crate) fn drop_all_cells(&self, ks: KeySpace) {
+        let _pass = self.pass.lock();
+        let context = self.contexts.ks_context(ks);
+        self.table.drop_all_cells(context);
     }
 
     /// The cut the stored region names.

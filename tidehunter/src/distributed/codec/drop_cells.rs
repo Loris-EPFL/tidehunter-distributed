@@ -29,6 +29,7 @@ pub(super) fn validate(
     keyspace: KeySpace,
     first: &CellId,
     last: &CellId,
+    allow_destroyed: bool,
 ) -> Result<(), CodecError> {
     let Some(descriptor) = shape
         .iter_ks()
@@ -36,7 +37,7 @@ pub(super) fn validate(
     else {
         return Err(CodecError::UnknownKeySpace(keyspace.0));
     };
-    if descriptor.destroyed() {
+    if descriptor.destroyed_acquire() && !allow_destroyed {
         return Err(CodecError::DestroyedKeySpace(keyspace.0));
     }
     let invalid = CodecError::InvalidDropCells {
@@ -120,7 +121,11 @@ pub(super) fn encode_member(
 }
 
 /// Checked decode of native member bytes; validates against the shape.
-pub(super) fn decode_native(shape: &KeyShape, native: &[u8]) -> Result<Mutation, CodecError> {
+pub(super) fn decode_native(
+    shape: &KeyShape,
+    native: &[u8],
+    allow_destroyed: bool,
+) -> Result<Mutation, CodecError> {
     let mut cursor = Cursor::new(native);
     if cursor.u8()? != TAG {
         return Err(CodecError::InvalidMutation);
@@ -131,7 +136,7 @@ pub(super) fn decode_native(shape: &KeyShape, native: &[u8]) -> Result<Mutation,
     if cursor.position != native.len() {
         return Err(CodecError::TrailingBytes);
     }
-    validate(shape, keyspace, &first_cell, &last_cell)?;
+    validate(shape, keyspace, &first_cell, &last_cell, allow_destroyed)?;
     Ok(Mutation::DropCells {
         keyspace,
         first_cell,

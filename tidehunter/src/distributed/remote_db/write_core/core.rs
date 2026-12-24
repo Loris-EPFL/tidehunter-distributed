@@ -2,11 +2,12 @@
 //! batches to the publication actor, which is the only writer of the
 //! publication state. Checkpoint persistence owns no foreground lock.
 
+use super::super::coordinator_io::CoordinatorIoCategory;
 use super::super::{
     AuthorityManifest, AuthorityWriteStats, ControlHandle, LocalDbError, LocalDbStats,
     MutationVersion, ReadCache, ReadService, RecentReceipt, RecoveryStats, RemoteDatabaseConfig,
     ShutdownStats, StaticInventory, StreamPosition, WriteProfileSnapshot, WriteTimeline,
-    concurrent, failure_context, record_first_failure,
+    concurrent, failure_context, persist_manifest, record_first_failure,
 };
 use super::dependencies::DependencyRegistry;
 use super::floor::{FloorWait, PublishedFloor};
@@ -17,7 +18,7 @@ use super::receipts::{ReceiptIndex, ReceiptWindow};
 use super::sequencer::{Resolution, Sequencer, TerminalTag};
 use crate::distributed::hybrid::table::HybridTable;
 use crate::key_shape::KeyShape;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, hash_map::RandomState};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -358,6 +359,16 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// relocation pass. It carries no state: the watermark is computed from the
     /// stored terms under this lock.
     pub(crate) retirement: Mutex<()>,
+    /// Serialises destroy-key-space shape changes with each other and with
+    /// relocation passes.
+    pub(crate) shape_change: Mutex<()>,
+    /// Orders the tombstone close and the sequence watermark captured with it
+    /// against allocation's destroyed-keyspace recheck. A writer holds the read
+    /// side only for its allocation transaction; destroy holds the write side
+    /// only while it closes the keyspace and snapshots the next sequence, and
+    /// again to tombstone it. The value is the keyspace closed to new writes
+    /// but not yet tombstoned.
+    pub(crate) shape_gate: RwLock<Option<crate::key_shape::KeySpace>>,
     /// Opt-in ordered R1 evidence stream; inert until enabled.
     pub(crate) r1_events: super::super::r1_events::R1EventSlot,
     pub stats: CoreCounters,
@@ -477,6 +488,8 @@ impl WriteCore {
             floor,
             range,
             retirement: Mutex::new(()),
+            shape_change: Mutex::new(()),
+            shape_gate: RwLock::new(None),
             r1_events: Default::default(),
             stats: CoreCounters::new(open.recovery),
             admission,
@@ -515,6 +528,33 @@ impl WriteCore {
             metrics.arm_write_stages(core.config.write_profile_limit as u64);
         }
         Ok(core)
+    }
+
+    pub(in crate::distributed::remote_db) fn manifest(
+        &self,
+    ) -> Result<AuthorityManifest, LocalDbError> {
+        self.publisher
+            .request(|reply| super::publisher_actor::ControlMsg::Manifest { reply })
+    }
+
+    /// Replace the authority manifest after a durable install. The caller must
+    /// hold `shape_change` when this is a shape transition; `retirement`
+    /// serializes it with callback-start adoption and retirement writers.
+    pub(in crate::distributed::remote_db) fn update_manifest(
+        &self,
+        update: impl FnOnce(&mut AuthorityManifest),
+    ) -> Result<AuthorityManifest, LocalDbError> {
+        let _writer = self.retirement.lock();
+        let mut manifest = self.manifest()?;
+        update(&mut manifest);
+        persist_manifest(&self.path, &manifest, CoordinatorIoCategory::ManifestAdopt)?;
+        self.publisher.request(
+            |reply| super::publisher_actor::ControlMsg::InstallManifest {
+                manifest: Box::new(manifest.clone()),
+                reply,
+            },
+        )?;
+        Ok(manifest)
     }
 
     pub(in crate::distributed::remote_db) fn ensure_writable(&self) -> Result<(), LocalDbError> {
@@ -671,6 +711,10 @@ impl WriteCore {
             .map_err(|error| self.with_first_failure_version(error))
     }
 
+    pub(in crate::distributed::remote_db) fn current_sequence(&self) -> u64 {
+        self.sequencer.next()
+    }
+
     /// Names the first causal failure's uncertain version on `error` unless
     /// it already names one. Every fail-stop error a waiter can observe
     /// (early health check or wait) must carry it.
@@ -684,11 +728,11 @@ impl WriteCore {
         error
     }
 
-    /// The old authority filled the post-publish read cache and installed the
-    /// outcome before any drain could return. Workers do that after dropping
-    /// writer → publisher, so after the published prefix covers `next` this
-    /// also waits, per slot, until each generation below `next` has its
-    /// outcome (installed after its read-cache fill) or has been reused.
+    /// Returns once no generation below `next` can still publish: after the
+    /// published prefix covers `next` it also waits, per slot, until each of
+    /// those generations has its outcome or has been reused. The publisher
+    /// fills the read cache after it installs the outcome, so that fill can
+    /// still be pending on return.
     fn wait_published_inner(&self, next: u64) -> Result<(), LocalDbError> {
         self.ensure_healthy()?;
         let deadline = std::time::Instant::now() + self.config.timeout;

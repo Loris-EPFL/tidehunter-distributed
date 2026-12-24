@@ -2620,7 +2620,7 @@ impl PartitionLog {
             return Err(StorageError::IncompleteLiveFrame);
         }
         let shape = self.shape.load();
-        let group = CompleteGroup::decode_owned(
+        let group = CompleteGroup::decode_owned_replay(
             shape.as_ref(),
             payload,
             self.config().batch_limits,
@@ -2647,6 +2647,16 @@ impl PartitionLog {
     // without state. Ordered publication rechecks token, lifecycle and cursor;
     // concurrent adopters cannot publish the same frame twice. The revoked-tail
     // seal scan below retains its existing single-frame locked read semantics.
+    //
+    // `decode_live_frame` accepts a destroyed keyspace because an extent can
+    // hold a frame written before the coordinator closed the table for writes
+    // and adopted this tombstone. Destroy rejects any batch not allocated
+    // before that close under `shape_gate`, waits for every allocated sequence
+    // to publish, and clears the coordinator cells before asking owners to
+    // adopt the tombstone. A frame still in the live extent is therefore an
+    // old pre-tombstone frame: adoption accepts it, and replay skips the
+    // destroyed keyspace. The RPC `append_group` path stays strict and refuses
+    // a destroyed keyspace in a new append.
     fn adopt_live_frame(
         &self,
         state: &mut State,
@@ -4052,7 +4062,7 @@ impl PartitionLog {
             self.wal.read(position).map_err(StorageError::Wal)?.1
         };
         let shape = self.shape.load();
-        let batch = CompleteBatch::decode(
+        let batch = CompleteBatch::decode_replay(
             shape.as_ref(),
             bytes.ok_or(StorageError::Invalid("authoritative value disappeared"))?,
             self.config().batch_limits,
@@ -4253,7 +4263,7 @@ impl PartitionLog {
     /// owners survive retirement. Retired addresses are never reused.
     pub fn read_record(&self, reference: &ValueRecordReference) -> Result<Mutation, StorageError> {
         let shape = self.shape.load();
-        Ok(CompleteBatch::decode_record(
+        Ok(CompleteBatch::decode_record_replay(
             shape.as_ref(),
             reference,
             self.read_record_encoded(reference)?,
@@ -4791,7 +4801,7 @@ impl PartitionLog {
         let wal_range_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let started = Instant::now();
         let shape = self.shape.load();
-        let mutation = CompleteBatch::decode_record(shape.as_ref(), reference, bytes)?;
+        let mutation = CompleteBatch::decode_record_replay(shape.as_ref(), reference, bytes)?;
         let verification_decode_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         Ok((
             mutation,

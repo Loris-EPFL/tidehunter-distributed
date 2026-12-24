@@ -301,6 +301,14 @@ impl KeySpaceDesc {
         self.inner.destroyed.load(Ordering::Relaxed)
     }
 
+    /// Distributed readers and publication use this to observe the tombstone
+    /// after [`Self::mark_destroyed`] closed validation. Native keeps its
+    /// existing relaxed accessor.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn destroyed_acquire(&self) -> bool {
+        self.inner.destroyed.load(Ordering::Acquire)
+    }
+
     /// Flips the tombstone flag, returning whether it was already set. The
     /// flag is shared through the `Arc`'d descriptor, so contexts holding a
     /// clone of this descriptor observe the destroy immediately.

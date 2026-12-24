@@ -399,19 +399,42 @@ impl CompleteBatch {
     ) -> Result<Self, CodecError> {
         check_encoded_len(encoded.len(), limits)?;
         let owned = encoded.as_ref().to_vec().into_boxed_slice();
-        Self::decode_canonical(shape, owned.into(), limits)
+        Self::decode_canonical(shape, owned.into(), limits, false)
     }
 
     /// Transfer an exclusively owned input buffer before parsing/hashing. Excess
     /// Vec capacity is released, so a short wire record cannot pin an oversized
     /// allocation. No second payload copy or cryptographic pass is required.
+    pub(crate) fn decode_replay(
+        shape: &KeyShape,
+        encoded: Bytes,
+        limits: BatchLimits,
+    ) -> Result<Self, CodecError> {
+        check_encoded_len(encoded.len(), limits)?;
+        let owned = encoded.as_ref().to_vec().into_boxed_slice();
+        Self::decode_canonical(shape, owned.into(), limits, true)
+    }
+
+    #[allow(
+        dead_code,
+        reason = "strict owned decode remains the codec test oracle"
+    )]
     pub fn decode_owned(
         shape: &KeyShape,
         encoded: Vec<u8>,
         limits: BatchLimits,
     ) -> Result<Self, CodecError> {
         check_encoded_len(encoded.len(), limits)?;
-        Self::decode_canonical(shape, encoded.into_boxed_slice().into(), limits)
+        Self::decode_canonical(shape, encoded.into_boxed_slice().into(), limits, false)
+    }
+
+    pub(crate) fn decode_owned_replay(
+        shape: &KeyShape,
+        encoded: Vec<u8>,
+        limits: BatchLimits,
+    ) -> Result<Self, CodecError> {
+        check_encoded_len(encoded.len(), limits)?;
+        Self::decode_canonical(shape, encoded.into_boxed_slice().into(), limits, true)
     }
 
     /// Decode a zero-copy window of an already owned immutable buffer (a group
@@ -424,7 +447,16 @@ impl CompleteBatch {
         limits: BatchLimits,
     ) -> Result<Self, CodecError> {
         check_encoded_len(encoded.len(), limits)?;
-        Self::decode_canonical(shape, encoded, limits)
+        Self::decode_canonical(shape, encoded, limits, false)
+    }
+
+    pub(crate) fn decode_shared_replay(
+        shape: &KeyShape,
+        encoded: Bytes,
+        limits: BatchLimits,
+    ) -> Result<Self, CodecError> {
+        check_encoded_len(encoded.len(), limits)?;
+        Self::decode_canonical(shape, encoded, limits, true)
     }
 
     // Only owned immutable payloads enter this parser. It does not call the
@@ -433,6 +465,7 @@ impl CompleteBatch {
         shape: &KeyShape,
         encoded: Bytes,
         limits: BatchLimits,
+        allow_destroyed: bool,
     ) -> Result<Self, CodecError> {
         limits.validate()?;
         if encoded.len() > limits.max_encoded_bytes {
@@ -480,7 +513,7 @@ impl CompleteBatch {
                 return Err(CodecError::TrailingBytes);
             }
             // Version 4 accepts only tag 6; version 3 rejects it below.
-            let mutation = drop_cells::decode_native(shape, native)?;
+            let mutation = drop_cells::decode_native(shape, native, allow_destroyed)?;
             let descriptor = RangeMemberDescriptor {
                 offset,
                 len: u32::try_from(MEMBER_HEADER_LEN + len).map_err(|_| CodecError::TooLarge)?,
@@ -515,7 +548,8 @@ impl CompleteBatch {
             let checksum = MemberChecksum(cursor.u32()?);
             let start = cursor.position;
             cursor.take(len)?;
-            let mutation = decode_native(shape, &encoded.slice(start..start + len))?;
+            let mutation =
+                decode_native(shape, &encoded.slice(start..start + len), allow_destroyed)?;
             let mut descriptor = describe_mutation(operation_index as u32, offset, &mutation)
                 .ok_or(CodecError::InvalidMutation)?;
             descriptor.checksum = checksum;
@@ -667,7 +701,15 @@ impl CompleteBatch {
         reference: &ValueRecordReference,
         encoded_member: Bytes,
     ) -> Result<Mutation, CodecError> {
-        decode_record_mutation(shape, reference, &encoded_member)
+        decode_record_mutation(shape, reference, &encoded_member, false)
+    }
+
+    pub(crate) fn decode_record_replay(
+        shape: &KeyShape,
+        reference: &ValueRecordReference,
+        encoded_member: Bytes,
+    ) -> Result<Mutation, CodecError> {
+        decode_record_mutation(shape, reference, &encoded_member, true)
     }
 
     /// Verify each independently addressed member. Every member receives the
@@ -683,7 +725,7 @@ impl CompleteBatch {
     ) -> Result<Vec<Mutation>, CodecError> {
         let mut mutations = Vec::with_capacity(records.len());
         for (reference, bytes) in records {
-            mutations.push(decode_record_mutation(shape, reference, bytes)?);
+            mutations.push(decode_record_mutation(shape, reference, bytes, false)?);
         }
         Ok(mutations)
     }
@@ -772,7 +814,11 @@ pub fn validate_reference_bounds(reference: &ValueRecordReference) -> Result<(),
     Ok(())
 }
 
-fn decode_native(shape: &KeyShape, encoded: &Bytes) -> Result<Mutation, CodecError> {
+fn decode_native(
+    shape: &KeyShape,
+    encoded: &Bytes,
+    allow_destroyed: bool,
+) -> Result<Mutation, CodecError> {
     let mut native = Cursor::new(encoded);
     let tag = native.u8()?;
     let keyspace = KeySpace(native.u8()?);
@@ -793,7 +839,7 @@ fn decode_native(shape: &KeyShape, encoded: &Bytes) -> Result<Mutation, CodecErr
         // No nested batches, relocations, control records or index entries.
         _ => return Err(CodecError::InvalidMutation),
     };
-    validate_mutation(shape, &mutation)?;
+    validate_mutation_with(shape, &mutation, allow_destroyed)?;
     Ok(mutation)
 }
 
@@ -822,6 +868,7 @@ fn decode_record_mutation(
     shape: &KeyShape,
     reference: &ValueRecordReference,
     encoded_member: &Bytes,
+    allow_destroyed: bool,
 ) -> Result<Mutation, CodecError> {
     let native = checked_record_native(reference, encoded_member)?;
     if reference.descriptor.checksum
@@ -835,7 +882,11 @@ fn decode_record_mutation(
         return Err(CodecError::ChecksumMismatch);
     }
     let descriptor = &reference.descriptor;
-    let mutation = decode_native(shape, &encoded_member.slice(MEMBER_HEADER_LEN..))?;
+    let mutation = decode_native(
+        shape,
+        &encoded_member.slice(MEMBER_HEADER_LEN..),
+        allow_destroyed,
+    )?;
     let mut expected = describe_mutation(
         descriptor.operation_index,
         descriptor.offset as usize,
@@ -929,13 +980,23 @@ fn check_drop_cells_singleton(mutations: &[Mutation]) -> Result<(), CodecError> 
 }
 
 fn validate_mutation(shape: &KeyShape, mutation: &Mutation) -> Result<(), CodecError> {
+    validate_mutation_with(shape, mutation, false)
+}
+
+fn validate_mutation_with(
+    shape: &KeyShape,
+    mutation: &Mutation,
+    allow_destroyed: bool,
+) -> Result<(), CodecError> {
     let key = match mutation {
         Mutation::Put { key, .. } | Mutation::Delete { key, .. } => key,
         Mutation::DropCells {
             keyspace,
             first_cell,
             last_cell,
-        } => return drop_cells::validate(shape, *keyspace, first_cell, last_cell),
+        } => {
+            return drop_cells::validate(shape, *keyspace, first_cell, last_cell, allow_destroyed);
+        }
     };
     let keyspace = mutation.keyspace();
     let Some(descriptor) = shape
@@ -944,7 +1005,7 @@ fn validate_mutation(shape: &KeyShape, mutation: &Mutation) -> Result<(), CodecE
     else {
         return Err(CodecError::UnknownKeySpace(keyspace.0));
     };
-    if descriptor.destroyed() {
+    if descriptor.destroyed_acquire() && !allow_destroyed {
         return Err(CodecError::DestroyedKeySpace(keyspace.0));
     }
     let len = key.len();

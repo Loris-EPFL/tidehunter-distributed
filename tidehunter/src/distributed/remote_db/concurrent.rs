@@ -1118,6 +1118,10 @@ impl ConcurrentRemoteDatabase {
         )
     }
 
+    pub(crate) fn destroy_key_space(&self, name: &str) -> Result<(), LocalDbError> {
+        self.database.destroy_key_space(name)
+    }
+
     /// Native `relocation_batch_max_bytes`, bounded by the admission byte budget
     /// so one chunk of copies never exceeds what the coordinator may hold.
     pub(crate) fn relocation_batch_max_bytes(&self) -> usize {

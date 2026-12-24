@@ -387,6 +387,15 @@ impl CompleteGroup {
         Self::decode_slice(shape, &encoded, batch_limits, limits)
     }
 
+    pub(crate) fn decode_replay(
+        shape: &KeyShape,
+        encoded: Bytes,
+        batch_limits: BatchLimits,
+        limits: GroupLimits,
+    ) -> Result<Self, GroupError> {
+        Self::decode_slice_replay(shape, &encoded, batch_limits, limits)
+    }
+
     /// Detach a borrowed payload once before validating its stable bytes.
     pub(crate) fn decode_slice(
         shape: &KeyShape,
@@ -394,22 +403,70 @@ impl CompleteGroup {
         batch_limits: BatchLimits,
         limits: GroupLimits,
     ) -> Result<Self, GroupError> {
+        Self::decode_slice_inner(shape, encoded, batch_limits, limits, false)
+    }
+
+    pub(crate) fn decode_slice_replay(
+        shape: &KeyShape,
+        encoded: &[u8],
+        batch_limits: BatchLimits,
+        limits: GroupLimits,
+    ) -> Result<Self, GroupError> {
+        Self::decode_slice_inner(shape, encoded, batch_limits, limits, true)
+    }
+
+    fn decode_slice_inner(
+        shape: &KeyShape,
+        encoded: &[u8],
+        batch_limits: BatchLimits,
+        limits: GroupLimits,
+        allow_destroyed: bool,
+    ) -> Result<Self, GroupError> {
         limits.validate()?;
         batch_limits.validate()?;
         if encoded.len() > limits.max_encoded_bytes.saturating_add(LIVE_BLOCK_SIZE - 1) {
             return Err(GroupError::TooLarge);
         }
-        Self::decode_owned(shape, Bytes::copy_from_slice(encoded), batch_limits, limits)
+        Self::decode_owned_inner(
+            shape,
+            Bytes::copy_from_slice(encoded),
+            batch_limits,
+            limits,
+            allow_destroyed,
+        )
     }
 
     /// Decode stable, owned bytes without a second whole-group copy. Every
     /// member decodes as a zero-copy slice of `encoded`; the caller keeps that
     /// owner alive for as long as the group (or anything sliced from it) lives.
+    #[allow(
+        dead_code,
+        reason = "strict owned group decode remains the group test oracle"
+    )]
     pub(crate) fn decode_owned(
         shape: &KeyShape,
         encoded: Bytes,
         batch_limits: BatchLimits,
         limits: GroupLimits,
+    ) -> Result<Self, GroupError> {
+        Self::decode_owned_inner(shape, encoded, batch_limits, limits, false)
+    }
+
+    pub(crate) fn decode_owned_replay(
+        shape: &KeyShape,
+        encoded: Bytes,
+        batch_limits: BatchLimits,
+        limits: GroupLimits,
+    ) -> Result<Self, GroupError> {
+        Self::decode_owned_inner(shape, encoded, batch_limits, limits, true)
+    }
+
+    fn decode_owned_inner(
+        shape: &KeyShape,
+        encoded: Bytes,
+        batch_limits: BatchLimits,
+        limits: GroupLimits,
+        allow_destroyed: bool,
     ) -> Result<Self, GroupError> {
         // The borrowed entry point checks these before detaching; a direct
         // owned call must not skip them just because it already owns the bytes.
@@ -458,11 +515,11 @@ impl CompleteGroup {
             batch_offsets.push(offset as u32);
             // `batch_bytes` already shares `encoded`'s owner, so the decoded
             // keys and values are slices of the same immutable payload.
-            batches.push(CompleteBatch::decode_shared(
-                shape,
-                batch_bytes,
-                batch_limits,
-            )?);
+            batches.push(if allow_destroyed {
+                CompleteBatch::decode_shared_replay(shape, batch_bytes, batch_limits)?
+            } else {
+                CompleteBatch::decode_shared(shape, batch_bytes, batch_limits)?
+            });
             offset = next;
         }
         if offset > limits.max_encoded_bytes {

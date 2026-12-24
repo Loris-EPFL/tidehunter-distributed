@@ -1,4 +1,5 @@
 use super::super::pipeline_tests::Fixture;
+use super::super::tests::fail_stop_without_checkpoint;
 use super::{AuthorityStep, drop_tx, read_authority_manifest, set_step_hook};
 use crate::Decision;
 use crate::db::DbError;
@@ -12,6 +13,8 @@ use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 fn shape(entries: &[(&str, KeyIndexing, usize)]) -> KeyShape {
     let mut builder = KeyShapeBuilder::new();
@@ -560,6 +563,621 @@ fn failed_shape_adopt_manifest_install_retries() {
         .expect("write the appended table after retry");
     assert_eq!(read_remote(&mut reopened, 1, 2), Some(22));
     reopened.shutdown().expect("close");
+}
+
+#[test]
+fn destroy_retained_keyspace_drops_data_and_redeclare_gets_new_id() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    let db = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open initial database");
+    db.write_batch(fixture.operation(0, 1), vec![put(0, 1, 11)])
+        .expect("write alpha");
+    db.write_batch(fixture.operation(1, 2), vec![put(1, 2, 22)])
+        .expect("write beta");
+    db.shutdown().expect("close initial database");
+    drop(db);
+
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let mut db = RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+        .expect("open with beta retained");
+    assert_eq!(db.exposed_keyspaces().len(), 1);
+    let declared = db
+        .destroy_key_space("alpha")
+        .expect_err("alpha is declared");
+    assert_eq!(declared.kind(), ErrorKind::InvalidInput);
+    assert!(
+        db.destroy_key_space("missing").is_err(),
+        "an unknown name is refused"
+    );
+    db.destroy_key_space("beta").expect("destroy retained beta");
+    db.destroy_key_space("beta").expect("destroy is idempotent");
+    assert_eq!(read_remote(&mut db, 0, 1), Some(11));
+    assert_eq!(db.exposed_keyspaces().len(), 1);
+    db.shutdown().expect("close after destroy");
+    drop(db);
+
+    let mut reopened =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("reopen after destroy");
+    assert_eq!(read_remote(&mut reopened, 0, 1), Some(11));
+    reopened.shutdown().expect("close reopened");
+    drop(reopened);
+
+    let mut redeclared =
+        RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+            .expect("redeclare beta");
+    let beta = redeclared.exposed_keyspaces()["beta"];
+    assert_eq!(
+        beta.as_usize(),
+        2,
+        "redeclared beta gets a fresh id after the tombstone"
+    );
+    assert_eq!(
+        redeclared
+            .get(beta, &2u32.to_be_bytes())
+            .expect("read fresh beta"),
+        None,
+        "the new beta never sees the old beta rows"
+    );
+    redeclared
+        .write_batch(fixture.operation(0, 3), vec![put(2, 3, 33)])
+        .expect("write fresh beta");
+    assert_eq!(read_remote(&mut redeclared, 2, 3), Some(33));
+    redeclared.shutdown().expect("close redeclared");
+    drop(redeclared);
+
+    let second_tombstone =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("open with two beta generations");
+    second_tombstone
+        .destroy_key_space("beta")
+        .expect("destroy the fresh beta generation");
+    second_tombstone
+        .shutdown()
+        .expect("close after second destroy");
+    drop(second_tombstone);
+
+    let mut third =
+        RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+            .expect("redeclare beta after two tombstones");
+    let beta = third.exposed_keyspaces()["beta"];
+    assert_eq!(
+        beta.as_usize(),
+        3,
+        "the third beta gets id 3 after two tombstones"
+    );
+    assert_eq!(
+        third
+            .get(beta, &3u32.to_be_bytes())
+            .expect("read third beta"),
+        None,
+        "all destroyed generations of the name are cleared"
+    );
+    third.shutdown().expect("close third beta");
+}
+
+#[test]
+fn destroy_recovers_from_a_crash_at_every_step() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let steps = [
+        AuthorityStep::DestroyAfterManifest,
+        AuthorityStep::DestroyBeforeOwner(0),
+        AuthorityStep::DestroyAfterOwner(0),
+        AuthorityStep::DestroyBeforeOwner(1),
+        AuthorityStep::DestroyAfterOwner(1),
+        AuthorityStep::DestroyAfterReady,
+        AuthorityStep::DestroyAfterClear,
+    ];
+    for step in steps {
+        let fixture = fixture(initial.clone());
+        let path = authority_path(&fixture);
+        let db = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+            .expect("open the initial database");
+        db.write_batch(fixture.operation(0, 1), vec![put(0, 1, 11)])
+            .expect("write alpha");
+        db.write_batch(fixture.operation(1, 2), vec![put(1, 2, 22)])
+            .expect("write beta");
+        db.shutdown().expect("close the initial database");
+        drop(db);
+
+        let db = RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("open with beta retained");
+        crash_at(step);
+        let error = db
+            .destroy_key_space("beta")
+            .expect_err("the injected crash stops destroy");
+        set_step_hook(None);
+        assert!(
+            error.to_string().contains("injected crash"),
+            "the destroy crash is reported at {step:?}: {error}"
+        );
+        fail_stop_without_checkpoint(db);
+
+        let mut reopened =
+            RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+                .expect("reopen after the destroy crash");
+        assert_eq!(
+            read_remote(&mut reopened, 0, 1),
+            Some(11),
+            "the retained table survives a destroy crash at {step:?}"
+        );
+        assert_eq!(reopened.exposed_keyspaces().len(), 1, "{step:?}");
+        reopened.shutdown().expect("close the reopened database");
+        drop(reopened);
+
+        let mut again =
+            RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+                .expect("reopen a second time after the destroy crash");
+        assert_eq!(read_remote(&mut again, 0, 1), Some(11), "{step:?}");
+        again.shutdown().expect("close the second reopen");
+    }
+}
+
+/// A session that reconnects or probes while the owners adopt the tombstone
+/// checks an owner that still shows the table live; the check must pass.
+#[test]
+fn destroy_keeps_status_checks_passing_until_the_owners_adopt_the_tombstone() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open the initial database")
+        .shutdown()
+        .expect("close the initial database");
+    let db = RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+        .expect("open with beta retained");
+    let core = Arc::clone(&db.core);
+    let (checked, status) = mpsc::sync_channel(1);
+    set_step_hook(Some(Arc::new(move |step| {
+        if step == AuthorityStep::DestroyBeforeOwner(0) {
+            let result = core
+                .control_owner(0, |client| client.status())
+                .map(drop)
+                .map_err(|error| error.to_string());
+            checked.send(result).expect("the test holds the receiver");
+        }
+        Ok(())
+    })));
+    let destroyed = db.destroy_key_space("beta");
+    set_step_hook(None);
+    assert_eq!(
+        status.try_recv().expect("the hook ran"),
+        Ok(()),
+        "a status check before the owner adopted the tombstone"
+    );
+    destroyed.expect("destroy retained beta");
+    db.shutdown().expect("close after destroy");
+}
+
+/// A destroy that times out leaves the table as it was: a batch admitted
+/// before the close and published during the wait keeps its rows.
+#[test]
+fn destroy_timeout_keeps_rows_published_during_the_wait() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let mut fixture = fixture(initial.clone());
+    fixture.config.timeout = Duration::from_secs(5);
+    let path = authority_path(&fixture);
+    RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open the initial database")
+        .shutdown()
+        .expect("close the initial database");
+    let mut db = RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+        .expect("open with beta retained");
+    let core = Arc::clone(&db.core);
+    // Parks one batch at its owner worker's publication hand-off.
+    let park = |operation, mutations| {
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+        core.test_hooks.lock().before_publish = Some((entered_tx, resume_rx));
+        let writer_core = Arc::clone(&core);
+        let writer = std::thread::spawn(move || writer_core.write(operation, mutations, None));
+        entered_rx
+            .recv_timeout(Duration::from_secs(120))
+            .expect("the batch parks before publication");
+        (resume_tx, writer)
+    };
+    let (resume_mixed, mixed) = park(fixture.operation(0, 1), vec![put(0, 3, 13), put(1, 3, 23)]);
+    let (resume_barrier, barrier) = park(fixture.operation(1, 2), vec![put(0, 4, 14)]);
+    let destroyed = std::thread::scope(|scope| {
+        let destroy = scope.spawn(|| db.destroy_key_space("beta"));
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while db.core.shape_gate.read().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "destroy must close beta before it waits for publication"
+            );
+            std::thread::yield_now();
+        }
+        resume_mixed.send(()).expect("resume the mixed write");
+        mixed
+            .join()
+            .expect("writer thread")
+            .expect("the mixed write publishes during the wait");
+        destroy.join().expect("destroy thread")
+    });
+    resume_barrier.send(()).expect("resume the barrier write");
+    barrier
+        .join()
+        .expect("writer thread")
+        .expect("the barrier write publishes");
+    assert!(
+        destroyed.is_err(),
+        "destroy times out while a batch admitted before the close is unpublished"
+    );
+    db.ensure_healthy().expect("the database stays healthy");
+    assert_eq!(read_remote(&mut db, 1, 3), Some(23));
+    assert_eq!(read_remote(&mut db, 0, 3), Some(13));
+    db.write_batch(fixture.operation(0, 5), vec![put(1, 5, 25)])
+        .expect("the table accepts writes again");
+    assert_eq!(read_remote(&mut db, 1, 5), Some(25));
+    db.shutdown().expect("close");
+}
+
+#[test]
+fn destroy_waits_for_a_pre_tombstone_write() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    let first = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open initial");
+    first
+        .write_batch(fixture.operation(0, 1), vec![put(0, 1, 11)])
+        .expect("write alpha");
+    first
+        .write_batch(fixture.operation(1, 2), vec![put(1, 2, 22)])
+        .expect("write beta");
+    first.shutdown().expect("close initial");
+    drop(first);
+
+    let mut db = RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+        .expect("open retained");
+    let core = Arc::clone(&db.core);
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+    core.test_hooks.lock().before_publish = Some((entered_tx, resume_rx));
+    let operation = fixture.operation(0, 3);
+    let retry_core = Arc::clone(&core);
+    let (retry_tx, retry_rx) = mpsc::sync_channel(1);
+    let (write_tx, write_rx) = mpsc::sync_channel(1);
+    let writer = std::thread::spawn(move || {
+        let result = core.write(operation, vec![put(0, 3, 13), put(1, 3, 23)], None);
+        let _ = write_tx.send(result);
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(120))
+        .expect("the mixed write parks before publication");
+    let (write_result, destroy_result) = std::thread::scope(|scope| {
+        let destroy = scope.spawn(|| db.destroy_key_space("beta"));
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while db.core.shape_gate.read().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "destroy must close beta before it waits for publication"
+            );
+            std::thread::yield_now();
+        }
+        scope.spawn(move || {
+            let mutations = vec![put(0, 3, 13), put(1, 3, 23)];
+            let _ = retry_tx.send(retry_core.write(operation, mutations, None));
+        });
+        // A refused retry returns at once; an accepted one cannot return while
+        // its original is parked.
+        let early = retry_rx.recv_timeout(Duration::from_secs(2));
+        resume_tx.send(()).expect("resume the parked write");
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "a retry of an admitted batch waits for its original: {early:?}"
+        );
+        let write_result = write_rx
+            .recv_timeout(Duration::from_secs(120))
+            .expect("the parked write resolves");
+        let destroy_result = destroy.join().expect("destroy thread");
+        (write_result, destroy_result)
+    });
+    writer.join().expect("writer thread");
+    assert!(
+        write_result.is_ok(),
+        "the pre-tombstone write publishes: {write_result:?}"
+    );
+    let retry_result = retry_rx
+        .recv_timeout(Duration::from_secs(120))
+        .expect("the retry resolves");
+    assert_eq!(
+        retry_result.as_ref().ok(),
+        write_result.as_ref().ok(),
+        "the retry resolves with its original: {retry_result:?}"
+    );
+    assert!(
+        destroy_result.is_ok(),
+        "destroy waits for the write and succeeds: {destroy_result:?}"
+    );
+    assert_eq!(
+        read_remote(&mut db, 0, 3),
+        Some(13),
+        "the mixed batch's live alpha member publishes"
+    );
+    assert_eq!(
+        db.exposed_keyspaces().len(),
+        1,
+        "beta stays destroyed after the mixed write"
+    );
+    db.ensure_healthy().expect("the database stays healthy");
+    db.shutdown().expect("close");
+    drop(db);
+
+    let mut reopened =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("reopen after the racing write");
+    assert_eq!(read_remote(&mut reopened, 0, 3), Some(13));
+    assert_eq!(reopened.exposed_keyspaces().len(), 1);
+    reopened.shutdown().expect("close reopened");
+}
+
+#[test]
+fn held_checkpoint_sees_no_destroyed_rows_and_keeps_its_pinned_alpha_value() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let fixture = fixture(initial.clone());
+    let db = open(&fixture, initial);
+    write(&db, db.ks("alpha"), 1, 11);
+    write(&db, db.ks("beta"), 2, 22);
+    close(db);
+
+    let db = open(&fixture, retained.clone());
+    let alpha = db.ks("alpha");
+    let checkpoint_alpha = db.checkpoint();
+    let checkpoint_beta = db.checkpoint();
+    write(&db, alpha, 1, 99);
+    db.destroy_key_space("beta").expect("destroy beta");
+    assert_eq!(read(&db, alpha, 1), Some(vec![99; 32]));
+    let destroyed_rows: Vec<_> = checkpoint_beta.iterator(KeySpace(1)).collect();
+    assert!(
+        destroyed_rows.is_empty(),
+        "a held checkpoint sees a destroyed table empty like native: {destroyed_rows:?}"
+    );
+    let mut pinned = checkpoint_alpha.iterator(alpha);
+    let (key, value) = pinned
+        .next()
+        .expect("the pinned checkpoint still has alpha")
+        .expect("read the pinned alpha row");
+    assert_eq!(key.as_ref(), 1u32.to_be_bytes(), "pinned alpha key");
+    assert_eq!(
+        value.as_ref(),
+        [11u8; 32],
+        "the pinned checkpoint keeps the value from before the overwrite"
+    );
+    drop(pinned);
+    close(db);
+
+    let db = open(&fixture, retained);
+    assert_eq!(read(&db, db.ks("alpha"), 1), Some(vec![99; 32]));
+    close(db);
+}
+
+#[test]
+fn archive_restore_with_rows_of_a_destroyed_table_keeps_retained_reads() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    let first = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open generation 1");
+    first
+        .write_batch(fixture.operation(0, 1), vec![put(0, 1, 11), put(1, 2, 22)])
+        .expect("write generation 1");
+    first.shutdown().expect("close generation 1");
+    drop(first);
+
+    let mut second =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("open generation 2");
+    assert_eq!(read_remote(&mut second, 0, 1), Some(11));
+    second.destroy_key_space("beta").expect("destroy beta");
+    second.shutdown().expect("close generation 2");
+    drop(second);
+
+    let mut third =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("open generation 3 with the old generation archived");
+    assert!(
+        third.live_nvmeof_stats().is_some(),
+        "the fixture uses the live archive routes"
+    );
+    assert_eq!(
+        read_remote(&mut third, 0, 1),
+        Some(11),
+        "alpha reads from the archived generation that also holds destroyed beta rows"
+    );
+    third
+        .write_batch(fixture.operation(0, 3), vec![put(0, 3, 13)])
+        .expect("write generation 3 alpha");
+    assert_eq!(read_remote(&mut third, 0, 3), Some(13));
+    third.shutdown().expect("close generation 3");
+    drop(third);
+
+    let mut fourth =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("open generation 4 after archive restore");
+    assert_eq!(read_remote(&mut fourth, 0, 1), Some(11));
+    assert_eq!(read_remote(&mut fourth, 0, 3), Some(13));
+    assert_eq!(fourth.exposed_keyspaces().len(), 1);
+    fourth.shutdown().expect("close generation 4");
+}
+
+#[test]
+fn destroy_recovers_after_between_streams_adoption_failure() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let mut fixture = fixture(initial.clone());
+    let path = authority_path(&fixture);
+    let database = fixture.config.storage.database;
+    let first = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open first generation");
+    first
+        .write_batch(fixture.operation(0, 1), vec![put(0, 1, 11)])
+        .expect("write alpha");
+    first
+        .write_batch(fixture.operation(1, 2), vec![put(1, 2, 22)])
+        .expect("write beta");
+    first.shutdown().expect("close first generation");
+    drop(first);
+
+    let second = RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+        .expect("open second generation");
+    let node = fixture.hosts[0]
+        .database(&database)
+        .expect("owner route after two generations");
+    assert!(
+        node.stream_count_for_test() >= 2,
+        "the owner holds a sealed stream and the new stream"
+    );
+    node.fail_next_shape_adopt_after_for_test(1);
+    let error = second
+        .destroy_key_space("beta")
+        .expect_err("the injected failure stops owner adoption between streams");
+    node.clear_shape_adopt_fail_for_test();
+    drop(node);
+    assert!(
+        error.to_string().contains("injected"),
+        "the adopted stream failure is reported: {error}"
+    );
+    assert!(
+        second.destroy_key_space("beta").is_err(),
+        "a failed destroy stops the database until reopen converges"
+    );
+    fail_stop_without_checkpoint(second);
+    fixture.stop_owners();
+    fixture
+        .restart_owners()
+        .expect("restart owners with mixed destroy registrations");
+
+    let mut reopened =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("reopen converges the mixed destroy registrations");
+    assert_eq!(read_remote(&mut reopened, 0, 1), Some(11));
+    reopened
+        .write_batch(fixture.operation(0, 3), vec![put(0, 3, 33)])
+        .expect("write the retained table after convergence");
+    assert_eq!(read_remote(&mut reopened, 0, 3), Some(33));
+    reopened.shutdown().expect("close the reopened database");
+    drop(reopened);
+
+    let mut again =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("reopen a second time after convergence");
+    assert_eq!(read_remote(&mut again, 0, 1), Some(11));
+    assert_eq!(read_remote(&mut again, 0, 3), Some(33));
+    again.shutdown().expect("close the second reopen");
+}
+
+#[cfg(feature = "test_methods")]
+fn tree_bytes(path: &std::path::Path) -> u64 {
+    let mut total: u64 = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+#[test]
+#[cfg(feature = "test_methods")]
+fn destroy_mixed_unsynced_tail_is_not_replayed_and_relocation_reclaims_it() {
+    let initial = shape(&[("alpha", fixed(), 1), ("beta", fixed(), 1)]);
+    let retained = shape(&[("alpha", fixed(), 1)]);
+    let mut fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("schema-mixed-tail").expect("temp dir"),
+        2,
+        128,
+        initial.clone(),
+        2,
+        |config| {
+            config.durable_cut = DurableCutConfig {
+                lag_ms: 3_600_000,
+                ..DurableCutConfig::default()
+            };
+            config.index.relocation_max_reclaim_pct = 100;
+        },
+        |_| {},
+    );
+    let path = authority_path(&fixture);
+    let first = RemoteDatabase::open_local_live_fixture(&path, &initial, fixture.config.clone())
+        .expect("open the initial database");
+    first.shutdown().expect("close the initial database");
+    drop(first);
+
+    let mut db = RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+        .expect("open the retained database");
+    db.write_batch(fixture.operation(0, 1), vec![put(0, 1, 11), put(1, 1, 21)])
+        .expect("write mixed owner 0 tail");
+    db.write_batch(fixture.operation(1, 2), vec![put(0, 2, 12), put(1, 2, 22)])
+        .expect("write mixed owner 1 tail");
+    for seed in 3..=402u64 {
+        db.write_batch(
+            fixture.operation((seed % 2) as u32, seed),
+            vec![put(1, seed as u32, 99)],
+        )
+        .expect("write the dead beta tail");
+    }
+    assert_eq!(read_remote(&mut db, 0, 1), Some(11));
+    assert_eq!(read_remote(&mut db, 1, 1), Some(21));
+    db.destroy_key_space("beta").expect("destroy beta");
+    assert_eq!(db.exposed_keyspaces().len(), 1);
+    fail_stop_without_checkpoint(db);
+    fixture.stop_owners();
+    fixture
+        .restart_owners()
+        .expect("restart owners with the mixed unsynced tail");
+
+    let db = Db::open_remote_local_fixture(&path, retained.clone(), fixture.config.clone())
+        .expect("open Sui after the destroy restart");
+    assert_eq!(db.try_ks("beta"), None, "destroyed beta is not exposed");
+    let alpha = db.ks("alpha");
+    assert_eq!(read(&db, alpha, 1), Some(vec![11; 16]));
+    assert_eq!(read(&db, alpha, 2), Some(vec![12; 16]));
+    db.flush()
+        .expect("flush the recovered tail before relocation");
+    write(&db, alpha, 3, 13);
+    let before: u64 = (0..2)
+        .map(|owner| tree_bytes(fixture.owner_database_root(owner)))
+        .sum();
+    db.start_relocation_for_test(std::time::Instant::now() + std::time::Duration::from_secs(120))
+        .expect("relocation pass");
+    let after: u64 = (0..2)
+        .map(|owner| tree_bytes(fixture.owner_database_root(owner)))
+        .sum();
+    assert!(
+        after < before,
+        "relocation reclaims destroyed beta bytes: before={before}, after={after}"
+    );
+    assert_eq!(read(&db, alpha, 1), Some(vec![11; 16]));
+    assert_eq!(read(&db, alpha, 2), Some(vec![12; 16]));
+    assert_eq!(read(&db, alpha, 3), Some(vec![13; 32]));
+    close(db);
+
+    let mut reopened =
+        RemoteDatabase::open_local_live_fixture(&path, &retained, fixture.config.clone())
+            .expect("reopen after relocation");
+    assert_eq!(read_remote(&mut reopened, 0, 1), Some(11));
+    assert_eq!(read_remote(&mut reopened, 0, 2), Some(12));
+    assert_eq!(read_remote(&mut reopened, 0, 3), Some(13));
+    reopened.shutdown().expect("close after relocation");
 }
 
 #[test]

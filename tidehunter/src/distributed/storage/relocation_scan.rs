@@ -139,6 +139,9 @@ impl PartitionLog {
                     let Mutation::Put { keyspace, key, .. } = mutation else {
                         continue;
                     };
+                    if shape.ks(*keyspace).destroyed() {
+                        continue;
+                    }
                     let descriptor = batch
                         .record_descriptors()
                         .get(index)
