@@ -834,8 +834,10 @@ We loaded the same data, \val{data.4k.gb}~GB of 4~KiB values or
 machine in an availability domain of its own, with a newer engine build and an
 in-capsule size of 16~KiB. One application machine drove all owners, with 64
 callers, or 16 with batches. Each workload ran three times for 60~seconds in turn;
-Figure~\ref{fig:scaling} shows the medians.\caveat{Five owners are not measured
-with 16~KiB values yet.} The five-owner rates here are below those of Q1, whose
+Figure~\ref{fig:scaling} shows the medians.\caveat{The read curves were measured
+with four NVMe-oF I/O queues (connections) per owner, which limit one owner's
+reads, not its SSD or processors (Figure~\ref{fig:queues}); new measurements with
+more connections will follow.} The five-owner rates here are below those of Q1, whose
 fleet had its machines close together and ran an older engine build; we have not
 measured which of the two makes the difference. The paragraphs below are about
 4~KiB values unless they say otherwise.
@@ -845,7 +847,7 @@ measured which of the two makes the difference. The paragraphs below are about
 \includegraphics{figures/eval-scaling.pdf}
 \caption{Keys per second over the number of owners with 4~KiB (top) and 16~KiB
 values (bottom): the median of three runs, short bars marking the runs, and linear
-growth from one owner (dotted). Five owners are measured with 4~KiB values only.}
+growth from one owner (dotted).}
 \label{fig:scaling}
 \end{figure}
 
@@ -884,9 +886,27 @@ to a third with five.
 \paragraph{One owner against one machine.} With 64 callers, one owner served
 \val{scale.read-c64.1.kops}{,}000 reads per second and single-node TideHunter
 \val{s.4k.sweep-read-c64.ops}, although it too read \val{scale.single.ssd}\% of its
-values from an SSD of the same type (measured). The SSD therefore does not bound
-the owner; we have not found what does.\caveat{Why one owner is far below one
-machine is open.}
+values from an SSD of the same type (measured). The runs of this section gave
+each owner four I/O queues, and these bound its rate: in a separate experiment
+with one owner and \val{queues.data.gb}~GB of 4~KiB values, reads with 64 callers
+grew from \val{queues.c64.4.first}{,}000 and \val{queues.c64.4.second}{,}000 per
+second with four queues to \val{queues.c64.8}{,}000 with eight and
+\val{queues.c64.16}{,}000 with sixteen, and batches of 16 with 16 callers from
+\val{queues.batch.4.first}{,}000 and \val{queues.batch.4.second}{,}000 values to
+\val{queues.batch.8}{,}000 and \val{queues.batch.16}{,}000, one run each with
+eight and sixteen queues (Figure~\ref{fig:queues}, measured). The same SSD and
+processors served the higher rates. We have not measured whether more queues close
+the rest of the gap to one machine.\caveat{More queues are measured with one owner
+only.}
+
+\begin{figure}[t]
+\centering
+\includegraphics{figures/eval-queues.pdf}
+\caption{Reads of 4~KiB values from one owner over its I/O queues: single keys with
+64 callers and batches of 16 with 16 callers. Short bars mark the two runs with
+four queues, crosses the single runs.}
+\label{fig:queues}
+\end{figure}
 
 \paragraph{Writes.} With 64 callers, writes grew from
 \val{scale.write-c64.1.kops}{,}000 to \val{scale.write-c64.3.kops}{,}000 and
@@ -903,17 +923,23 @@ owners, \val{scale.write-batch-k16-c16.gain35}\% more from three to five, at
 \val{scale.write-batch-k16-c16.5.gbit}~Gbit/s, close to that limit.
 
 \paragraph{16~KiB values.} Single reads grew from
-\val{scale16.read-c64.1.kops}{,}000 to \val{scale16.read-c64.3.kops}{,}000 per
-second, \val{scale16.read-c64.3.times} times from one to three owners, and batched
-reads from \val{scale16.read-batch-k16-c16.1.kops}{,}000 to
-\val{scale16.read-batch-k16-c16.3.kops}{,}000 values per second,
-\val{scale16.read-batch-k16-c16.3.times} times (measured). Writes grew
-\val{scale16.write-c64.3.times} times with single keys, to
-\val{scale16.write-c64.3.kops}{,}000 per second, and
-\val{scale16.write-batch-k16-c16.3.times} times in batches, to
-\val{scale16.write-batch-k16-c16.3.kops}{,}000 values per second. With three
-owners the coordinator then sent \val{scale16.write-c64.3.gbit} and
-\val{scale16.write-batch-k16-c16.3.gbit}~Gbit/s, close to the egress limit of
+\val{scale16.read-c64.1.kops}{,}000 per second with one owner to
+\val{scale16.read-c64.3.kops}{,}000 with three and
+\val{scale16.read-c64.5.kops}{,}000 with five, and batched reads from
+\val{scale16.read-batch-k16-c16.1.kops}{,}000 to
+\val{scale16.read-batch-k16-c16.3.kops}{,}000 and
+\val{scale16.read-batch-k16-c16.5.kops}{,}000 values per second (measured), three
+to five owners \val{scale16.read-c64.gain35}\% and
+\val{scale16.read-batch-k16-c16.gain35}\% more. Writes grew from
+\val{scale16.write-c64.1.kops}{,}000 to \val{scale16.write-c64.3.kops}{,}000 and
+\val{scale16.write-c64.5.kops}{,}000 per second, and batched writes from
+\val{scale16.write-batch-k16-c16.1.kops}{,}000 to
+\val{scale16.write-batch-k16-c16.3.kops}{,}000 and
+\val{scale16.write-batch-k16-c16.5.kops}{,}000 values per second, three to five
+owners \val{scale16.write-c64.gain35}\% and
+\val{scale16.write-batch-k16-c16.gain35}\% more. With five owners the coordinator
+sent \val{scale16.write-c64.5.gbit} and
+\val{scale16.write-batch-k16-c16.5.gbit}~Gbit/s, at the egress limit of
 32~Gbit/s, which is consistent with its link, not the owners, limiting these
 writes.
 
@@ -925,10 +951,12 @@ spent \val{scale.incall.writebatch.1}\% with one owner,
 \val{scale.incall.writebatch.5}\% with five (ringed in
 Figure~\ref{fig:scaling}), while the benchmark used at most \val{scale.cpu.max}\%
 of the coordinator's processors (measured). With 16~KiB values they spent at least
-\val{scale16.incall.other.min}\%, except in batched reads with three owners,
-\val{scale16.incall.readbatch.3}\% (also ringed). We have not isolated the causes;
-the batched writes with five owners also send close to the egress limit, so the
-client or the link may set that rate.
+\val{scale16.incall.single.min}\% with single keys, \val{scale16.incall.readbatch.3}\%
+and \val{scale16.incall.readbatch.5}\% in batched reads with three and five owners
+(also ringed), and \val{scale16.incall.writebatch.3}\% and
+\val{scale16.incall.writebatch.5}\% in batched writes. We have not isolated the
+causes; the 4~KiB batched writes with five owners also send close to the egress
+limit, so the client or the link may set that rate.
 
 \smallskip\noindent\textbf{Answer:} With 4~KiB values, from one to five owners
 single reads grew \val{scale.read-c64.5.times} times, batched reads
@@ -937,8 +965,12 @@ single reads grew \val{scale.read-c64.5.times} times, batched reads
 \val{scale.write-batch-k16-c16.5.times} times; from three to five owners, only
 \val{scale.read-c64.gain35}\%, \val{scale.read-batch-k16-c16.gain35}\%,
 \val{scale.write-c64.gain35}\% and \val{scale.write-batch-k16-c16.gain35}\% more,
-with one application machine driving all owners. One owner serves far fewer reads
-than a single machine, for a reason we have not found.
+with one application machine driving all owners. With 16~KiB values, reads grew
+\val{scale16.read-c64.5.times} and \val{scale16.read-batch-k16-c16.5.times} times
+and writes \val{scale16.write-c64.5.times} and
+\val{scale16.write-batch-k16-c16.5.times} times from one to five owners. One owner
+with four I/O queues serves far fewer reads than a single machine; with sixteen
+it served \val{queues.c64.16}{,}000 per second.
 
 \begin{figure*}[t]
 \centering

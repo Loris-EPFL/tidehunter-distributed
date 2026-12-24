@@ -417,26 +417,31 @@ def scaling_values(data: dict) -> dict:
     for owners in (1, 3, 5):
         values[f"scale.incall.writebatch.{owners}"] = (
             f"{100 * median_of(small, owners, 'write-batch-k16-c16', 'in_call'):.0f}")
-    cpu = max(r["client_cpu"] for f in small.values() for w in f["workloads"].values()
+    cpu = max(r["client_cpu"] for f in data["fleets"] for w in f["workloads"].values()
               for r in w["runs"])
-    check(cpu < 0.5, "the coordinator was far from busy with 4 KiB values")
+    check(cpu < 0.5, "the coordinator was far from busy")
     values["scale.cpu.max"] = f"{math.ceil(100 * cpu)}"
-    # The 16 KiB text: callers outside calls only in batched reads with three
-    # owners, and writes near the coordinator's egress limit.
+    # The 16 KiB text: callers often outside calls in batched reads with three
+    # and five owners, and writes at the coordinator's egress limit.
     big = by_size[16384]
-    values["scale16.incall.readbatch.3"] = (
-        f"{100 * median_of(big, 3, 'read-batch-k16-c16', 'in_call'):.0f}")
-    others = [r["in_call"] for o, f in big.items() for w, entry in f["workloads"].items()
-              if not (o == 3 and w == "read-batch-k16-c16") for r in entry["runs"]]
-    check(min(others) > 0.89 and median_of(big, 3, "read-batch-k16-c16", "in_call") < 0.85,
-          "16 KiB callers were outside calls mostly in batched reads with three owners")
-    values["scale16.incall.other.min"] = f"{math.floor(100 * min(others))}"
-    cpu = max(r["client_cpu"] for r in big[3]["workloads"]["read-batch-k16-c16"]["runs"])
-    check(cpu < 0.5, "the coordinator was far from busy in 16 KiB batched reads with three owners")
-    values["scale16.readbatch.cpu.3.max"] = f"{math.ceil(100 * cpu)}"
+    check({1, 3, 5} <= set(big), "one, three and five owners were measured at 16 KiB")
+    for owners in (3, 5):
+        for workload, name in (("read-batch-k16-c16", "readbatch"),
+                               ("write-batch-k16-c16", "writebatch")):
+            values[f"scale16.incall.{name}.{owners}"] = (
+                f"{100 * median_of(big, owners, workload, 'in_call'):.0f}")
+        check(median_of(big, owners, "read-batch-k16-c16", "in_call") < 0.85
+              <= median_of(big, owners, "write-batch-k16-c16", "in_call"),
+              f"only the 16 KiB batched reads ran often outside calls with {owners} owners")
+    check(float(values["scale16.incall.single.min"]) > 90,
+          "16 KiB single calls ran almost all the time")
     for workload in ("write-c64", "write-batch-k16-c16"):
-        check(median_of(big, 3, workload, "wire_bytes_per_second") * 8 > 25e9,
-              f"16 KiB {workload} traffic is near the egress limit with three owners")
+        check(median_of(big, 5, workload, "wire_bytes_per_second") * 8 > 30e9,
+              f"16 KiB {workload} traffic reaches the egress limit with five owners")
+    for workload in ("read-c64", "read-batch-k16-c16", "write-c64", "write-batch-k16-c16"):
+        gain = (median_of(big, 5, workload, "keys_per_second")
+                / median_of(big, 3, workload, "keys_per_second") - 1)
+        values[f"scale16.{workload}.gain35"] = f"{100 * gain:.0f}"
     # The claims below are about 4 KiB values.
     fleets = by_size[4096]
 
@@ -474,6 +479,25 @@ def scaling_values(data: dict) -> dict:
     return values
 
 
+def queue_values(data: dict) -> dict:
+    """One owner's read rate over its I/O queues, queues.*."""
+    by_key: dict = {}
+    for r in data["rows"]:
+        by_key.setdefault((r["workload"], r["io_queues"]), []).append(r["keys_per_second"])
+    values = {}
+    for workload, name in (("read-c64", "c64"), ("read-batch-k16-c16", "batch")):
+        four, sixteen = by_key[workload, 4], by_key[workload, 16]
+        if not (len(four) == 2 and len(by_key[workload, 8]) == len(sixteen) == 1
+                and max(four) < by_key[workload, 8][0] < sixteen[0]):
+            raise ValueError("the queue text no longer matches: rewrite Section Q7")
+        values[f"queues.{name}.4.first"] = f"{four[0] / 1000:.0f}"
+        values[f"queues.{name}.4.second"] = f"{four[1] / 1000:.0f}"
+        for queues in (8, 16):
+            values[f"queues.{name}.{queues}"] = f"{by_key[workload, queues][0] / 1000:.0f}"
+    values["queues.data.gb"] = f"{data['rows'][0]['data_bytes'] / 1e9:.0f}"
+    return values
+
+
 def main() -> int:
     rows = rows_by_key()
     cases = load("cases.json")
@@ -485,6 +509,7 @@ def main() -> int:
         values.update(part)
 
     values.update(scaling_values(load("scaling-rows.json")))
+    values.update(queue_values(load("queue-rows.json")))
 
     comparison = DATA / "comparison-rows.json"
     single_batch = "none"

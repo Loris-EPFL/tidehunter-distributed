@@ -9,8 +9,9 @@ Sources:
   --package   manifest.json of each package the fleets ran. Fleets may run
               different builds, but only from the same engine and benchmark
               sources and Cargo.lock; this checks it.
-  --overlap   <fleet folder>:<run>=<seconds>, a run that a live sample of that
-              length overlapped; it is kept and marked. Repeat per run.
+  --overlap   <fleet folder>:<value size>:<run>=<seconds>, a run that a live
+              sample of that length overlapped; it is kept and marked. Repeat
+              per run.
   --campaign  evidence folder of the 23/24 December 2026 campaign, for the single
               machine's rate and the share of values it read from its SSD with 64
               callers.
@@ -23,7 +24,7 @@ Run from the paper directory:
 
     python3 plots/extract_scaling.py --fleet <o1> --fleet <o3> --fleet <o5> \\
         --package <manifest.json> [--package <manifest.json>] \\
-        [--overlap <folder>:<run>=<seconds>] --campaign <evidence-2026-12-24>
+        [--overlap <folder>:<size>:<run>=<seconds>] --campaign <evidence-2026-12-24>
 """
 
 from __future__ import annotations
@@ -119,11 +120,11 @@ def read_fleet(folder: Path, overlaps: dict, sources: list) -> list:
         raise FileNotFoundError(f"no case archives in {folder}")
     sources.append({"file": f"{folder.name}/{placement.name}", "sha256": sha256(placement)})
     cases = [read_case(folder, archive, len(hosts), sources) for archive in archives]
-    for name, seconds in overlaps.get(folder.name, {}).items():
-        marked = [r for c in cases for w in c["workloads"].values() for r in w["runs"]
-                  if r["run"] == name]
+    for (size, name), seconds in overlaps.get(folder.name, {}).items():
+        marked = [r for c in cases if c["value_size"] == size
+                  for w in c["workloads"].values() for r in w["runs"] if r["run"] == name]
         if not marked:
-            raise ValueError(f"{folder}: no run {name} to mark")
+            raise ValueError(f"{folder}: no run {name} with {size}-byte values to mark")
         for run in marked:
             run["overlapped_by_live_sample_seconds"] = seconds
     return cases
@@ -206,9 +207,9 @@ def main() -> int:
     args = parser.parse_args()
     overlaps: dict = {}
     for spec in args.overlap:
-        folder, rest = spec.split(":", 1)
+        folder, size, rest = spec.split(":", 2)
         run, seconds = rest.split("=", 1)
-        overlaps.setdefault(folder, {})[run] = float(seconds)
+        overlaps.setdefault(folder, {})[int(size), run] = float(seconds)
     unused = sorted(set(overlaps) - {f.name for f in args.fleet})
     if unused:
         parser.error(f"--overlap names no --fleet folder: {unused}")

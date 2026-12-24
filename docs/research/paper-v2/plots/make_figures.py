@@ -288,6 +288,40 @@ def plot_owner_scaling(data: dict):
     save(fig, "eval-scaling.pdf")
 
 
+def plot_queues(data: dict):
+    """One owner's read rate over its I/O queues; crosses mark single runs."""
+    fig, ax = plt.subplots(figsize=(COLUMN, 1.8))
+    blue = COLORS["distributed"]
+    queues = sorted({r["io_queues"] for r in data["rows"]})
+    single = False
+    for label, workload, linestyle, face in (
+            ("batches, 16 callers", "read-batch-k16-c16", "-", blue),
+            ("single keys, 64 callers", "read-c64", "--", "white")):
+        runs = [[r["keys_per_second"] / 1000 for r in data["rows"]
+                 if r["workload"] == workload and r["io_queues"] == q] for q in queues]
+        ax.plot(queues, [float(np.median(v)) for v in runs], color=blue, marker="o",
+                markerfacecolor=face, linestyle=linestyle, label=label)
+        for at, values in zip(queues, runs):
+            if len(values) == 1:
+                ax.plot([at], values, linestyle="none", marker="x", color="0.15", zorder=3)
+                single = True
+            else:
+                ax.plot([at] * len(values), values, linestyle="none", marker="_",
+                        markersize=8, color="0.15", zorder=3)
+    ax.set_xticks(queues)
+    ax.set_xlim(2, 18)
+    ax.set_ylim(0, 1.12 * max(r["keys_per_second"] for r in data["rows"]) / 1000)
+    ax.set_xlabel("I/O queues per owner")
+    ax.set_ylabel("kkeys/s")
+    better(ax, HIGHER)
+    handles, _ = ax.get_legend_handles_labels()
+    if single:
+        handles.append(Line2D([0], [0], linestyle="none", marker="x", color="0.15",
+                              label="one run"))
+    figure_legend(fig, handles, 2)
+    save(fig, "eval-queues.pdf")
+
+
 def plot_after_write(rows_of: dict):
     fig, axes = plt.subplots(1, 3, figsize=(FULL, 2.0))
     columns = [("calls_per_second", "kops/s", 1000, HIGHER),
@@ -575,6 +609,7 @@ def main() -> int:
     plot_fabric(dist)
     plot_sui_restore(load("restores.json"))
     plot_owner_scaling(load("scaling-rows.json"))
+    plot_queues(load("queue-rows.json"))
     comparison = DATA / "comparison-rows.json"
     if comparison.exists():
         plot_comparison(load(comparison.name))

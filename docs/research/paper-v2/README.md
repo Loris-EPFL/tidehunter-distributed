@@ -83,8 +83,8 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
            --fleet out-scale2-o3b --fleet out-scale2-o5b \
            --package packages/manifest-cd601303.json \
            --package packages/manifest-1c92af72.json \
-           --overlap out-scale2-o5b:read-batch-k16-c16-r2=3 \
-           --overlap out-scale2-o5b:read-c64-r3=3 \
+           --overlap out-scale2-o5b:4096:read-batch-k16-c16-r2=3 \
+           --overlap out-scale2-o5b:4096:read-c64-r3=3 \
            --campaign <evidence-2026-12-24>
 
    It writes `data/scaling-rows.json`, every run kept, with the SHA-256 of every
@@ -96,6 +96,17 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    kept and marked. The script stops if fleets are not spread over availability
    domains, differ in in-capsule size or WAL preallocation, or in data size
    within a value size, or if a value size has one owner count only.
+
+6. Reads over the I/O queues per owner, from the same folder:
+
+       python3 plots/extract_queues.py --run out-queues --run out-queues16b \
+           --package packages/manifest-8a6bbe55.json \
+           --like packages/manifest-cd601303.json
+
+   It writes `data/queue-rows.json`. The queue experiments (one owner, 48 GB of
+   4 KiB values) ran package `8a6bbe55`, with the same engine and benchmark
+   sources as the scaling fleets; attempts, unfinished cases and diagnostic rows
+   are left out.
 
 ## Page limit
 
