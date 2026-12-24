@@ -1078,7 +1078,7 @@ def reservation_seconds(spec):
     if type(hours) is int and reviewed_hours == 1 and hours == 1:
         # One explicitly reviewed one-hour window: the parallel rehearsal.
         return 3600
-    if type(hours) is int and hours == 1 and spec.get('selection') == 'fair_store_rerun':
+    if type(hours) is int and hours == 1 and spec.get('selection') in ('fair_store_rerun', 'fair_scaling_queues'):
         # The distributed store cells alone take a fraction of an hour.
         return 3600
     if type(hours) is not int or not 2 <= hours <= 6:

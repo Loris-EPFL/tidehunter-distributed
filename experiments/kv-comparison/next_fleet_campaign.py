@@ -109,10 +109,16 @@ SCALING_FLEETS = tuple(
      "label": f"scaling-o{owners}", "group": f"SCALE{owners}", "hosts": owners + 1,
      "owners": owners, "window": 7 + rank, "fills": ((4096, False), (16384, False))}
     for rank, (owners, selection) in enumerate(zip(SCALING_OWNERS, SCALING), start=1))
+# One owner: does it read faster with more NVMe-oF I/O queues?
+QUEUE_TEST = "fair_scaling_queues"
+QUEUE_TEST_FLEET = {
+    **DIST_BASE, "key": "queues", "selection": QUEUE_TEST, "label": "queue-test",
+    "group": "QUEUE", "hosts": 2, "owners": 1, "window": 11, "fills": ((4096, False),),
+}
 # Launched by selection, outside the launch order of the six windows.
-ALONE = ("store", *(fleet["key"] for fleet in SCALING_FLEETS))
+ALONE = ("store", "queues", *(fleet["key"] for fleet in SCALING_FLEETS))
 FLEETS = (SUI_FLEET, DIST_FLEET, W1B_FLEET, NATIVE_FLEET, W3B_FLEET,
-          SUI_NATIVE_FLEET, STORE_FLEET, *SCALING_FLEETS)
+          SUI_NATIVE_FLEET, STORE_FLEET, QUEUE_TEST_FLEET, *SCALING_FLEETS)
 FLEET_BY_KEY = {fleet["key"]: fleet for fleet in FLEETS}
 FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS}
 FILL_RATES = device_tier.DEVICE_FILL_RATES
@@ -299,7 +305,7 @@ def _paper_cell(fleet, value_size, workloads, label, data_bytes=None):
         job["coordinator_read_memory_allowance_bytes"] = _read_allowance(fleet["owners"])
         # The engine default; the controller's own default is off.
         job["owner_wal_prewrite"] = True
-    if fleet["selection"] in SCALING:
+    if fleet["selection"] in (*SCALING, QUEUE_TEST):
         job["owner_count"] = fleet["owners"]
     return job
 
@@ -339,6 +345,29 @@ def _inflight_jobs(fleet):
                                           "target_inflight": target}
         job["extra"] = True
         jobs.append(job)
+    return jobs
+
+
+# Live I/O queues per owner, one cell each, the base count again third to
+# show a drift of the fleet; a cut window loses only the last. Each cell fills anew: more than the owner's page
+# cache, little enough to fill in minutes.
+QUEUE_TEST_QUEUES = (4, 16, 4, 8)
+QUEUE_TEST_DATA_BYTES = 48 * 10**9
+QUEUE_TEST_GAP_SECONDS = 5
+
+
+def _queue_jobs(fleet):
+    jobs = []
+    for index, queues in enumerate(QUEUE_TEST_QUEUES):
+        workloads = [paper_campaign._parallel_workload("read", 64),
+                     paper_campaign._device_batch_workload("read", 16, 16)]
+        job = _paper_cell(fleet, 4096, workloads, f"paper-queues{queues}-{index}",
+                          QUEUE_TEST_DATA_BYTES)
+        job["paper"]["gap_seconds"] = QUEUE_TEST_GAP_SECONDS
+        # The archive read controller takes this count too.
+        job["live_io_queues"] = queues
+        jobs.append(job)
+    jobs[0]["check_case"] = True
     return jobs
 
 
@@ -383,7 +412,9 @@ def fleet_cells(selection):
     if fleet is None:
         raise ValueError("not a next-fleet selection: " + str(selection))
     if selection not in _CACHE:
-        if fleet["key"] == "store":
+        if fleet["key"] == "queues":
+            jobs = _queue_jobs(fleet)
+        elif fleet["key"] == "store":
             jobs = _store_jobs(fleet)
         elif fleet["key"] in ("w2", "w2n"):
             jobs = _sui_jobs(fleet)
@@ -480,7 +511,7 @@ def matrix(profile_name=None):
 
 
 def _model_fleet_key(fleet):
-    if fleet["selection"] in SCALING:
+    if fleet["selection"] in (*SCALING, QUEUE_TEST):
         return "w1"
     return fleet["key"][:2] if fleet["key"].startswith(("w1", "w3")) else fleet["key"]
 
@@ -490,7 +521,7 @@ def selection_profile(selection):
         return SUI_PROFILE
     if selection == STORE:
         return STORE_PROFILE
-    if selection in SCALING:
+    if selection in (*SCALING, QUEUE_TEST):
         return SCALING_PROFILE
     if selection in PAPER_SELECTIONS:
         return PROFILE
@@ -550,8 +581,9 @@ def modeled_case_seconds(selection, value_size, workloads=None):
 def _modeled_seconds(fleet, cells):
     if fleet["key"] in ("w2", "w2n"):
         return W2_MODELED_SECONDS
-    if fleet["key"] == "store":
-        return STORE_RESERVATION_HOURS * 3600
+    if fleet["key"] in ("store", "queues"):
+        # A fixed hour, priced whole.
+        return 3600
     return sum(PLAN_PROBE_SECONDS if cell.get("probe") else
                modeled_case_seconds(fleet["selection"], cell["value_size"],
                                     cell["paper"]["workloads"])
@@ -563,6 +595,8 @@ def _reservation_hours(fleet, cells):
         return W2_RESERVATION_HOURS
     if fleet["key"] == "store":
         return STORE_RESERVATION_HOURS
+    if fleet["key"] == "queues":
+        return 1
     if fleet["selection"] in SCALING:
         return SCALING_RESERVATION_HOURS
     modeled_hours = (_modeled_seconds(fleet, cells) + PLAN_FLEET_SECONDS) / 3600
@@ -579,7 +613,7 @@ def _case_deadline_seconds(selection, cells):
     fleet = FLEET_BY_SELECTION[selection]
     if fleet["key"] in ("w2", "w2n"):
         return W2_DEADLINE_SECONDS
-    if fleet["key"] == "store":
+    if fleet["key"] in ("store", "queues"):
         return STORE_CASE_DEADLINE_SECONDS
     modeled = max(modeled_case_seconds(selection, cell["value_size"],
                                        cell["paper"]["workloads"])
@@ -650,7 +684,7 @@ def _window(fleet, drops=()):
     modeled = _modeled_seconds(fleet, cells)
     hours = _reservation_hours(fleet, cells)
     spec = cloud_spec(fleet["selection"], drops)
-    overhead = 0 if fleet["key"] in ("w2", "w2n", "store") else PLAN_FLEET_SECONDS
+    overhead = 0 if fleet["key"] in ("w2", "w2n", "store", "queues") else PLAN_FLEET_SECONDS
     window = {
         "fleet": fleet["selection"], "window": fleet["window"],
         "machine": fleet["machine"], "hosts": fleet["hosts"],
@@ -686,7 +720,8 @@ def _quote(window):
 
 def _estimated_cents(window, campaign):
     seconds = window["modeled_seconds"] + (
-        0 if window["spec"].get("selection") in (W2, W2N, STORE) else PLAN_FLEET_SECONDS)
+        0 if window["spec"].get("selection") in (W2, W2N, STORE, QUEUE_TEST)
+        else PLAN_FLEET_SECONDS)
     return parallel_campaign._price_cents(
         seconds, window["hosts"], window["machine"], campaign)
 

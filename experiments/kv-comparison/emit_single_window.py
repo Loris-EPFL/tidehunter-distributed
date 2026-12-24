@@ -30,7 +30,7 @@ import next_fleet_preflight as checks
 def emit(selection, repo, package, launch, output, spent_usd):
     repo, package = Path(repo).resolve(strict=True), Path(package).resolve(strict=True)
     launch, output = Path(launch).resolve(), Path(output).resolve()
-    if selection not in (campaign.STORE, *campaign.SCALING):
+    if selection not in (campaign.STORE, campaign.QUEUE_TEST, *campaign.SCALING):
         raise ValueError("not a window that launches alone: " + str(selection))
     source = json.loads((package / "package/source.json").read_text())
     receipt = json.loads((package / "package-receipt.json").read_text())
