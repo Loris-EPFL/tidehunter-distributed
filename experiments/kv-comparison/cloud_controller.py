@@ -8715,6 +8715,7 @@ class Controller:
                     dump(directory / ("host-%d.json" % (index + 1)), result)
             active_block = None
             ordered_repeats = set()
+            repeat_began, longest_repeat = None, 0.0
             queue = deque((position, job, 1) for position, job in enumerate(jobs))
             while queue:
                 position, job, self.case_attempt = queue.popleft()
@@ -8726,9 +8727,14 @@ class Controller:
                     continue
                 if job["repeat"] not in ordered_repeats:
                     estimate = job.get("repeat_estimate_seconds")
+                    if repeat_began is not None:
+                        longest_repeat = max(longest_repeat, self.clock() - repeat_began)
                     if estimate is not None:
                         if type(estimate) is not int or estimate <= 0:
                             raise ValueError("repeat_estimate_seconds must be a positive integer")
+                        # A slower fleet than planned raises the estimate, with
+                        # 15 percent to spare over the longest finished repeat.
+                        estimate = max(estimate, math.ceil(longest_repeat * 1.15))
                         try:
                             remaining = self.remaining()
                         except DeadlineError as exc:
@@ -8743,6 +8749,7 @@ class Controller:
                 self.client_runtime_seconds(self.config["spec"]["case_deadline_seconds"])
                 if job["repeat"] not in ordered_repeats:
                     ordered_repeats.add(job["repeat"])
+                    repeat_began = self.clock()
                     if job["repeat"] not in self.repeats_started:
                         self.repeats_started.append(job["repeat"])
                 if not self.monitoring_complete:
@@ -8795,7 +8802,7 @@ class Controller:
                         if failure is not None:
                             # The probe and wrong data stop the window; any other
                             # first failure runs once more on this fleet.
-                            if job.get("probe"):
+                            if job.get("probe") or job.get("check_case"):
                                 fatal = "check case failed: " + failure
                             elif reports_wrong_data(self.root / "cases" / job["case_id"]):
                                 fatal = "the engine returned wrong data: " + failure

@@ -91,7 +91,10 @@ STORE_FLEET = {
     "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
     "backend": "tidehunter_nvme_rdma", "backends": ("tidehunter_nvme_rdma", "native"),
     "client_backend": None, "mode": "standard-with-live-nvmeof", "group": "STORE",
-    "window": 7, "host_setup": dict(device_tier._DIST_HOST_SETUP),
+    "window": 7,
+    # No host setup and no memory settings: the old runs had none, and the data
+    # is at most 256 MiB.
+    "host_setup": None,
     "fills": (),
 }
 FLEETS = (SUI_FLEET, DIST_FLEET, W1B_FLEET, NATIVE_FLEET, W3B_FLEET,
@@ -134,9 +137,9 @@ W2_MODELED_SECONDS = (45 + 65) * 60
 # while its measured estimate fits, so the whole reservation is priced.
 STORE_RESERVATION_HOURS = 2
 STORE_CASE_DEADLINE_SECONDS = 1800
-# Wall seconds of one 38-case repeat, measured in the rehearsal. It is stamped on
-# the first job of each repeat; None launches nothing.
-STORE_REPEAT_ESTIMATE_SECONDS = None
+# Wall seconds expected of one 38-case repeat, stamped on the first job of each
+# repeat. Later repeats use the longest finished one when that is longer.
+STORE_REPEAT_ESTIMATE_SECONDS = 720
 W2_RESERVATION_HOURS = 4
 W2_DEADLINE_SECONDS = 4 * 3600
 W2_SUI_TOOL_SHA256 = "df4df0d577686005bfcfafc76ed0146975df8252a44e63ce0dc89e10cb640894"
@@ -296,6 +299,9 @@ def _store_jobs(fleet):
         # still runs on the coordinator alone.
         job.update(selection=fleet["selection"], owner_count=fleet["owners"],
                    value_cache_size=0)
+    # The first pair proves both engines on the fleet: its failure ends the run.
+    for job in jobs[:2]:
+        job["check_case"] = True
     return jobs
 
 
@@ -524,16 +530,15 @@ def cloud_spec(selection, drops=()):
         # infrastructure error, a failed check case or wrong data.
         "continue_on_case_failure": True, "max_failed_cases": len(cells),
         "case_telemetry": True,
-        "host_setup": {"apply": True,
-                       "dirty_bytes": 2 * fair_campaign.GIB,
-                       "dirty_background_bytes": 512 * 1024**2,
-                       **fleet["host_setup"]},
     }
-    if not fleet["native"]:
-        spec["fleet_memory_mib"] = device_tier.DIST_FLEET_MEMORY_MIB
-    else:
-        spec["fleet_memory_mib"] = device_tier.NATIVE_FLEET_MEMORY_MIB
-    spec["client_memory_mib"] = device_tier.CLIENT_FLEET_MEMORY_MIB
+    if fleet["host_setup"] is not None:
+        spec["host_setup"] = {"apply": True,
+                              "dirty_bytes": 2 * fair_campaign.GIB,
+                              "dirty_background_bytes": 512 * 1024**2,
+                              **fleet["host_setup"]}
+        spec["fleet_memory_mib"] = (device_tier.NATIVE_FLEET_MEMORY_MIB if fleet["native"]
+                                    else device_tier.DIST_FLEET_MEMORY_MIB)
+        spec["client_memory_mib"] = device_tier.CLIENT_FLEET_MEMORY_MIB
     if fleet["native"]:
         spec["topology"] = cloud_campaign.NATIVE_TWIN_TOPOLOGY
         spec["native_twin"] = {"native_wal_geometry": cloud_campaign.NATIVE_TWIN_WAL_GEOMETRY}
@@ -573,7 +578,7 @@ def _window(fleet, drops=()):
         "skip_case_ids": [], "case_count": len(cells),
         "workloads": sum(len(cell.get("paper", {}).get("workloads", ())) for cell in cells)
                       if fleet["key"] not in ("w2", "w2n") else 1,
-        "host_setup": spec["host_setup"], "modeled_seconds": modeled,
+        "host_setup": spec.get("host_setup"), "modeled_seconds": modeled,
         "modeled_hours": modeled / 3600,
         "modeled_hours_with_overhead": (modeled + overhead) / 3600,
         "reservation_margin": hours / ((modeled + overhead) / 3600),

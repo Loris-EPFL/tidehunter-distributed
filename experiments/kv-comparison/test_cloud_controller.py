@@ -126,6 +126,37 @@ class DeadlineBoundaryTests(unittest.TestCase):
         self.assertEqual(outcome["repeat_stop"], {
             "repeat": 1, "repeat_estimate_seconds": 60, "remaining_seconds": 30.0})
 
+    def test_repeat_boundary_guard_uses_a_slower_finished_repeat(self):
+        config = config_fixture()
+        now = [100]
+        runtime = controller.Controller(config, clients_fixture(config), clock=lambda: now[0])
+        runtime.bootstrap = Mock()
+
+        def run_case(job):
+            now[0] += 100
+            return {"status": "completed"}
+
+        runtime.run_case = Mock(side_effect=run_case)
+        runtime.stop_tide = Mock()
+        runtime.stop_backend = Mock()
+        runtime.export = Mock(return_value={"complete": False})
+        runtime.terminate = Mock(return_value={})
+        # 110 s remain after the first repeat: enough for the stated 60 s, not
+        # for 1.15 times the 100 s it took.
+        runtime.work_end = 310
+        jobs = [{"case_id": "r%d-case" % repeat, "backend": "native", "repeat": repeat,
+                 "repeat_estimate_seconds": 60} for repeat in (0, 1)]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(controller, "controller_matrix", return_value=jobs), \
+                patch.object(controller, "platform_module", return_value=None):
+            runtime.root = Path(tmp)
+            runtime.persist = lambda name, value: controller.dump(runtime.root / name, value)
+            runtime.run()
+            outcome = json.loads((runtime.root / "campaign-outcome.json").read_text())
+        runtime.run_case.assert_called_once_with(jobs[0])
+        self.assertEqual(outcome["repeat_stop"], {
+            "repeat": 1, "repeat_estimate_seconds": 115, "remaining_seconds": 110.0})
+
     def test_repeat_boundary_stop_keeps_export_reserve(self):
         config = config_fixture()
         runtime = controller.Controller(config, clients_fixture(config), clock=lambda: 100)
