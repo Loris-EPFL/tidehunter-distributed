@@ -281,31 +281,58 @@ def _scaling_workloads():
     return workloads
 
 
+def _paper_cell(fleet, value_size, workloads, label, data_bytes=None):
+    kind = "native" if fleet["native"] else "dist"
+    packing = "pack" if not fleet["native"] else "off"
+    job = paper_campaign.parallel_job(
+        fleet["selection"], kind,
+        backend=fleet["backend"], value_size=value_size,
+        client_backend=fleet["client_backend"], group=fleet["group"],
+        label=label, workloads=workloads, frame_packing=packing,
+        fill_rate=FILL_RATES[(kind, value_size, packing)], data_bytes=data_bytes,
+        coordinator_cache_bytes=(device_tier.COORDINATOR_READ_CACHE_BYTES
+                                 if not fleet["native"] else None),
+        fair_question="next-fleet", device_read_evidence=True,
+        batch_limits=(dict(device_tier.DEVICE_BATCH_LIMITS)
+                      if not fleet["native"] else None))
+    if not fleet["native"]:
+        job["coordinator_read_memory_allowance_bytes"] = _read_allowance(fleet["owners"])
+        # The engine default; the controller's own default is off.
+        job["owner_wal_prewrite"] = True
+    if fleet["selection"] in SCALING:
+        job["owner_count"] = fleet["owners"]
+    return job
+
+
 def _device_jobs(fleet):
     jobs = []
     for value_size, wide in fleet["fills"]:
-        kind = "native" if fleet["native"] else "dist"
-        packing = "pack" if not fleet["native"] else "off"
         workloads = (_scaling_workloads() if fleet["selection"] in SCALING
                      else _case_workloads(fleet, value_size, wide))
-        job = paper_campaign.parallel_job(
-            fleet["selection"], kind,
-            backend=fleet["backend"], value_size=value_size,
-            client_backend=fleet["client_backend"], group=fleet["group"],
-            label=f"paper-{fleet['label']}-{value_size}",
-            workloads=workloads, frame_packing=packing,
-            fill_rate=FILL_RATES[(kind, value_size, packing)],
-            coordinator_cache_bytes=(device_tier.COORDINATOR_READ_CACHE_BYTES
-                                     if not fleet["native"] else None),
-            fair_question="next-fleet", device_read_evidence=True,
-            batch_limits=(dict(device_tier.DEVICE_BATCH_LIMITS)
-                          if not fleet["native"] else None))
-        if not fleet["native"]:
-            job["coordinator_read_memory_allowance_bytes"] = _read_allowance(fleet["owners"])
-            # The engine default; the controller's own default is off.
-            job["owner_wal_prewrite"] = True
-        if fleet["selection"] in SCALING:
-            job["owner_count"] = fleet["owners"]
+        jobs.append(_paper_cell(fleet, value_size, workloads,
+                                f"paper-{fleet['label']}-{value_size}"))
+    return jobs
+
+
+# Packed page writes in flight (engine default 2) against one, on the five-owner
+# fleet after its planned cells. Each cell has its own small fill; the order
+# cancels a drift of the fleet. They are extra: the window ends without them when
+# its time does not reach them.
+INFLIGHT_ORDER = (2, 1, 1, 2)
+INFLIGHT_DATA_BYTES = 48 * 10**9
+
+
+def _inflight_jobs(fleet):
+    jobs = []
+    for index, target in enumerate(INFLIGHT_ORDER):
+        workloads = [paper_campaign._parallel_workload("write", callers)
+                     for callers in (1, 16, 64)]
+        workloads.append(paper_campaign._device_batch_workload("write", 16, 16))
+        job = _paper_cell(fleet, 4096, workloads,
+                          f"paper-inflight{target}-{index}", INFLIGHT_DATA_BYTES)
+        job["remote_config_overrides"] = {**job["remote_config_overrides"],
+                                          "target_inflight": target}
+        job["extra"] = True
         jobs.append(job)
     return jobs
 
@@ -357,6 +384,8 @@ def fleet_cells(selection):
             jobs = _sui_jobs(fleet)
         else:
             jobs = _device_jobs(fleet)
+        if selection == SCALING[-1]:
+            jobs.extend(_inflight_jobs(fleet))
         if selection in (W1A, W1B):
             jobs.insert(0, _probe_job(jobs[0]))
         if selection in SCALING:
@@ -521,7 +550,7 @@ def _modeled_seconds(fleet, cells):
     return sum(PLAN_PROBE_SECONDS if cell.get("probe") else
                modeled_case_seconds(fleet["selection"], cell["value_size"],
                                     cell["paper"]["workloads"])
-               for cell in cells)
+               for cell in cells if not cell.get("extra"))
 
 
 def _reservation_hours(fleet, cells):
