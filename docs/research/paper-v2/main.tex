@@ -56,8 +56,11 @@ writer is slower (\val{d.4k.write-c1.p50} against \val{s.4k.write-c1.p50}~\us),
 but 16 callers writing batches of 16 reach
 \val{times.4k.write-batch-k16-c16} times the single-node rate at 4~KiB. Restoring a Sui
 mainnet snapshot takes \val{restore.d.minutes} minutes, against
-\val{restore.s.minutes} on one machine; with data in memory, its median latency is
-near Valkey's.\caveat{The comparison uses six machines
+\val{restore.s.minutes} on one machine. With data in memory, a median 1~KiB read takes
+\val{cmp.read.distributed.1024.p50}~\us{} and a 4~KiB write
+\val{cmp.write.distributed.4096.p50}~\us, against
+\val{cmp.read.valkey_rdma.1024.p50} and \val{cmp.write.valkey_rdma.4096.p50}~\us{}
+for Valkey over RDMA.\caveat{The comparison with one machine uses six machines
 with five data disks against one machine with one disk.}
 \end{abstract}
 
@@ -108,9 +111,9 @@ same machine type. At 4~KiB with one caller, the network round trip adds about
 \val{netcost.4k}~\us{} to the median of a
 point read and makes a single writer slower. Under heavy write load, five owners
 write faster than one machine: at 16~KiB with 16 callers, the distributed store
-writes \val{times.16k.write-c16} times as fast. Against other key-value stores,
-with data in memory, its median latency is near Valkey's
-(Section~\ref{sec:eval-compare}).
+writes \val{times.16k.write-c16} times as fast. With data in memory, its
+median latency for small values is above that of Valkey over RDMA and below
+that of the disk-based stores we measured (Section~\ref{sec:eval-compare}).
 
 This paper makes three contributions:
 \begin{itemize}
@@ -869,7 +872,8 @@ caches. Runs were short, and we report the median over the runs of a case,
 other machines. The distributed system's machines were in six availability
 domains. Single-node TideHunter is a reference without a network hop; it spreads
 the 32 keys of a batch over reader threads. Each distributed TideHunter case used
-the same client scheduling as the rows it is compared with.
+the same client scheduling as the rows it is compared with, in a newer build of
+the client; single-node TideHunter always used the later, faster scheduling.
 
 In Figure~\ref{fig:cmp-write}, the top row replies from memory (both TideHunter
 systems, Valkey over RDMA and Kvrocks) and the bottom row after a log sync or
@@ -919,10 +923,11 @@ batched read took \val{cmp.read-batch.distributed.1024.p50}~\us, against
 other stores. Valkey over TCP stalled at 8~KiB, with a 99th percentile of
 \val{cmp.read-batch.valkey_tcp.8192.p99}~\us.
 
-\smallskip\noindent\textbf{Answer:} For values that fit in memory, Distributed
-TideHunter reads and writes single values with median latencies near Valkey's and
-below those of the disk-based stores measured here; Valkey over RDMA reads batches
-faster. Larger data sets were not compared.\caveat{The other stores were measured
+\smallskip\noindent\textbf{Answer:} For data sets that fit in memory and values up to
+8~KiB, Valkey over RDMA has lower median latencies than Distributed TideHunter:
+by a few microseconds for most point reads, and by a larger factor for writes and
+batched reads. The disk-based stores measured here have higher ones. Larger data
+sets were not compared.\caveat{The other stores were measured
 on other dates and machines.}\caveat{Most runs took less than one
 second.}\caveat{Most writes of the other stores wait for a synced log;
 TideHunter's do not.}
