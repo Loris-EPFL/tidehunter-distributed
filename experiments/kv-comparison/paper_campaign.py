@@ -1547,6 +1547,8 @@ def _client_argv(binary, paper, phase, *, db_path, config_document=None,
             argv += ["--write-batch-size", str(mixed["write_batch_size"])]
         if mixed.get("read_batch_size") is not None:
             argv += ["--read-batch-size", str(mixed["read_batch_size"])]
+        if mixed.get("native_read_width") is not None:
+            argv += ["--native-read-width", str(mixed["native_read_width"])]
     if measure_open:
         # H3: open-only evidence at the case's dataset. The client exits after
         # reporting the open, so the following workloads keep their --reuse.
@@ -2551,7 +2553,8 @@ def _mixed_arguments(paper, workload):
             "callers": workload.get("callers", paper["threads"]),
             "overwrite_ratio": workload.get("overwrite_ratio"),
             "write_batch_size": workload.get("write_batch_size"),
-            "read_batch_size": workload.get("read_batch_size")}
+            "read_batch_size": workload.get("read_batch_size"),
+            "native_read_width": workload.get("native_read_width")}
 
 
 def _measurement_columns(phase, workload, paper):

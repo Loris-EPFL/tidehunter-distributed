@@ -44,6 +44,9 @@ DIST_BASE = {
     "mode": "standard-with-live-nvmeof", "group": "NXW1",
     "host_setup": dict(device_tier._DIST_HOST_SETUP),
 }
+# This run's branch only: the W3-a window runs the single node's batched reads,
+# sequential and parallel, at all three value sizes.
+NATIVE_BATCH_READS = True
 NATIVE_BASE = {
     "label": "next-w3", "hosts": 1, "owners": 0,
     "machine": "z4m-highmem-16", "local_ssds": 1, "native": True,
@@ -61,7 +64,7 @@ W1B_FLEET = {
 }
 NATIVE_FLEET = {
     "key": "w3a", "selection": W3A, "window": 5,
-    "fills": ((4096, True), (16384, False)), **NATIVE_BASE,
+    "fills": ((4096, True), (16384, False), (1024, True)), **NATIVE_BASE,
 }
 W3B_FLEET = {
     "key": "w3b", "selection": W3B, "window": 6,
@@ -187,6 +190,8 @@ def _case_workloads(fleet, value_size, wide):
     adds one polled single-caller read, a transport option the single node has
     not; it changes no state.
     """
+    if NATIVE_BATCH_READS and fleet["selection"] == W3A:
+        return _native_batch_read_workloads()
     workloads = [paper_campaign._parallel_workload("read", 1)]
     if wide and not fleet["native"]:
         polled = _named("read", 1, "sweep-read-c1-polled")
@@ -226,6 +231,19 @@ def _case_workloads(fleet, value_size, wide):
             if type(k) is not int or k <= 0 or k > bound:
                 raise ValueError(
                     f"{workload['name']} batch size {k} exceeds {bound} at {value_size}")
+    return workloads
+
+
+def _native_batch_read_workloads():
+    """The single node's batched reads, sequential (as on 23 December) and with
+    the keys of a batch read by 4 and 16 threads; a single read as control."""
+    workloads = [paper_campaign._parallel_workload("read", 1)]
+    for callers in (16, 1):
+        sequential = paper_campaign._device_batch_workload("read", callers, 16)
+        workloads.append(sequential)
+        for width in (4, 16):
+            workloads.append({**sequential, "native_read_width": width,
+                              "name": f"{sequential['name']}-w{width}"})
     return workloads
 
 

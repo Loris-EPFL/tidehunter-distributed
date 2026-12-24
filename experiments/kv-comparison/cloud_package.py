@@ -140,7 +140,9 @@ ENGINE_COMPILED_PATHS = (
     "tidehunter-sync-core",
     "third-party/minibytes",
 )
-HARNESS_REVISION_PREFIXES = ("experiments/",)
+# This run's branch only: the paper benchmark changes beside the harness. The
+# engine code identity (ENGINE_COMPILED_PATHS) has no benchmark file.
+HARNESS_REVISION_PREFIXES = ("experiments/", "benchmarks/")
 
 
 def embedded_tidehunter_revision(path):

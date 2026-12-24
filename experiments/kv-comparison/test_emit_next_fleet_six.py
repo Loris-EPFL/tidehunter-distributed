@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+import next_fleet_campaign
 from pathlib import Path
 from unittest import mock
 
@@ -64,6 +65,17 @@ def _package_fixture(directory, revision):
         "manifest_sha256": "2" * 64, "binary_sha256": "3" * 64,
         "source_sha256": "4" * 64, "sui_tool_engine": engine}) + "\n")
     return root, engine
+
+
+def setUpModule():
+    # The run's single-node batch reads are off here: these tests hold the
+    # six-window set, whose two arms run the same rows.
+    for patch in (mock.patch.object(next_fleet_campaign, "NATIVE_BATCH_READS", False),
+                  mock.patch.dict(next_fleet_campaign.NATIVE_FLEET,
+                                  {"fills": ((4096, True), (16384, False))}),
+                  mock.patch.dict(next_fleet_campaign._CACHE, clear=True)):
+        patch.start()
+        unittest.addModuleCleanup(patch.stop)
 
 
 class EmitNextFleetSixTest(unittest.TestCase):
@@ -194,12 +206,14 @@ class EmitNextFleetSixTest(unittest.TestCase):
             self.assertEqual(pair["launch_order"], [campaign.W3A, campaign.W1A])
             self.assertEqual(pair["receipt_pinning"]["from_round"], 1)
 
-    def test_a_repeat_of_one_arm_only_is_refused(self):
-        repeat = {"cells": [{"selection": campaign.W1A, "value_size": 4096,
-                             "phases": ["write-c8"]}]}
+    def test_a_repeat_of_one_arm_runs_alone(self):
+        repeat = {"cells": [{"selection": campaign.W3A, "value_size": 4096,
+                             "phases": ["read-c1"]}]}
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(ValueError, "same cells"):
-                self._emit(tmp, round_number=2, repeat=repeat)
+            _, result = self._emit(tmp, round_number=3, repeat=repeat)
+            self.assertEqual(
+                [json.loads(Path(path).read_text())["arguments"]["spec"]["selection"]
+                 for path in result["go"]], [campaign.W3A])
 
     def test_rejected_when_readmitted_engine_identity_differs_from_the_package(self):
         with tempfile.TemporaryDirectory() as tmp:

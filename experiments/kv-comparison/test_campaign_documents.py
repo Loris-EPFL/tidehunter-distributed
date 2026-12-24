@@ -14,6 +14,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import next_fleet_campaign
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 for extra in (HERE / "observability", HERE.parent / "gcp-rdma",
@@ -105,6 +107,17 @@ def _sample_remote(profile, owners=1):
         },
         "index": index,
     }
+
+
+def setUpModule():
+    # The run's single-node batch reads are off here: these tests hold the
+    # six-window set, whose two arms run the same rows.
+    for patch in (mock.patch.object(next_fleet_campaign, "NATIVE_BATCH_READS", False),
+                  mock.patch.dict(next_fleet_campaign.NATIVE_FLEET,
+                                  {"fills": ((4096, True), (16384, False))}),
+                  mock.patch.dict(next_fleet_campaign._CACHE, clear=True)):
+        patch.start()
+        unittest.addModuleCleanup(patch.stop)
 
 
 class _FakePrepareController:

@@ -511,6 +511,11 @@ def _compare_all_settings(records):
                      for name in distributed.get("transport_rows", ())}
         d_paths = [item["path"] for item in distributed["effective_settings"]
                    if item["path"] not in transport]
+        # This run's single node has other rows: compare the ones both arms ran.
+        common = set(n_paths) & set(d_paths)
+        if campaign.NATIVE_BATCH_READS and common:
+            n_paths = [path for path in n_paths if path in common]
+            d_paths = [path for path in d_paths if path in common]
         if n_paths != d_paths:
             raise matched_settings.MatchedSettingsError(
                 f"rehearsal evidence paths differ for {kind} {size}: "

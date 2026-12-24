@@ -137,6 +137,9 @@ def _check_arms(campaign, rows):
     import matched_settings
 
     for distributed, native in ((campaign.W1A, campaign.W3A), (campaign.W1B, campaign.W3B)):
+        # A run of one arm alone has nothing to match here.
+        if rows is not None and (distributed not in rows or native not in rows):
+            continue
         arms = [{cell["value_size"]: cell
                  for cell in campaign.cells_for(sel, () if rows is None else rows[sel])}
                 if rows is None or sel in rows else {}

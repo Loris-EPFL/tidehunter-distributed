@@ -2,6 +2,7 @@ import copy
 import json
 import tempfile
 import unittest
+import next_fleet_campaign
 from pathlib import Path
 from unittest import mock
 
@@ -40,6 +41,17 @@ def _package_fixture(directory):
         json.dumps({"files": {name: {"sha256": "0" * 64} for name in files}}))
     (root / "package-receipt.json").write_text("{}\n")
     return str(root)
+
+
+def setUpModule():
+    # The run's single-node batch reads are off here: these tests hold the
+    # six-window set, whose two arms run the same rows.
+    for patch in (mock.patch.object(next_fleet_campaign, "NATIVE_BATCH_READS", False),
+                  mock.patch.dict(next_fleet_campaign.NATIVE_FLEET,
+                                  {"fills": ((4096, True), (16384, False))}),
+                  mock.patch.dict(next_fleet_campaign._CACHE, clear=True)):
+        patch.start()
+        unittest.addModuleCleanup(patch.stop)
 
 
 class NextFleetCampaignTest(unittest.TestCase):
@@ -388,6 +400,19 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(live["queue_geometry"]["poll_queues"], 1)
         self.assertTrue(live["polled_writes"])
         self.assertNotIn("read_lanes", calls[-1][1]["external_remote_config"])
+
+
+class NativeBatchReadTest(unittest.TestCase):
+    def test_the_run_reads_each_batch_sequentially_and_in_parallel(self):
+        with mock.patch.object(next_fleet_campaign, "NATIVE_BATCH_READS", True), \
+             mock.patch.dict(next_fleet_campaign._CACHE, clear=True):
+            cell = next_fleet_campaign.fleet_cells(next_fleet_campaign.W3A)[0]
+        rows = {row["name"]: row.get("native_read_width")
+                for row in cell["paper"]["workloads"]}
+        self.assertEqual(rows["read-batch-k16-c16"], None)
+        self.assertEqual((rows["read-batch-k16-c16-w4"], rows["read-batch-k16-c1-w16"]),
+                         (4, 16))
+        self.assertEqual(len(rows), 7)
 
 
 if __name__ == "__main__":
