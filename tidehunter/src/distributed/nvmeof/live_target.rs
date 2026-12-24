@@ -172,7 +172,8 @@ pub struct LiveTargetManager {
     pins: HashMap<(String, u32), File>,
     /// Subsystems whose port links are gone and whose teardown is pending.
     unpublished: BTreeSet<String>,
-    poisoned: bool,
+    /// Set by the first failed change: no further configfs change is made.
+    poisoned: Option<String>,
     fixture: bool,
     stats: LiveTargetStats,
     commissioning: Option<LiveConnectionRegistry>,
@@ -538,7 +539,7 @@ impl LiveTargetManager {
             exports: Vec::new(),
             unpublished: BTreeSet::new(),
             pins: HashMap::new(),
-            poisoned: false,
+            poisoned: None,
             fixture,
             stats: LiveTargetStats {
                 fixture_only: fixture,
@@ -786,6 +787,16 @@ impl LiveTargetManager {
         Ok(())
     }
 
+    /// Stops all further changes. The first cause is logged, once: later calls
+    /// only say that the manager is quarantined.
+    fn quarantine(&mut self, operation: &str, object: impl std::fmt::Display, error: &io::Error) {
+        if self.poisoned.is_none() {
+            let cause = format!("{operation} {object}: {error}");
+            eprintln!("live target quarantined: {cause}");
+            self.poisoned = Some(cause);
+        }
+    }
+
     fn file(&self, identity: &LiveFileIdentity) -> io::Result<File> {
         if identity.bytes == 0
             || identity.block_size < 512
@@ -839,7 +850,7 @@ impl LiveTargetManager {
         file: LiveFileIdentity,
         readonly: bool,
     ) -> io::Result<LiveTargetBinding> {
-        if self.poisoned {
+        if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
         self.revoke_unpublished_file(&file.path)?;
@@ -863,8 +874,12 @@ impl LiveTargetManager {
             return Err(invalid("fenced WAL cannot be exported writable again"));
         }
         let result = self.export_named(&name.nqn, name.uuid, name.nsid, file, readonly);
-        if result.is_err() {
-            self.poisoned = true;
+        if let Err(error) = &result {
+            self.quarantine(
+                "export",
+                format_args!("{} nsid {}", name.nqn, name.nsid),
+                error,
+            );
             self.stats.errors = self.stats.errors.saturating_add(1);
         }
         result
@@ -957,15 +972,15 @@ impl LiveTargetManager {
         nqn: &str,
         items: &[(super::live_storage::WalExportName, LiveFileIdentity)],
     ) -> io::Result<Vec<LiveTargetBinding>> {
-        if self.poisoned {
+        if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
         if items.is_empty() || items.len() > super::live_storage::FILES_PER_SUBSYSTEM as usize {
             return Err(invalid("archive shard namespace count is invalid"));
         }
         let result = self.export_archive_shard_inner(nqn, items);
-        if result.is_err() {
-            self.poisoned = true;
+        if let Err(error) = &result {
+            self.quarantine("export archive shard", nqn, error);
             self.stats.errors = self.stats.errors.saturating_add(1);
         }
         result
@@ -978,7 +993,7 @@ impl LiveTargetManager {
         nqn: &str,
         items: &[(super::live_storage::WalExportName, LiveFileIdentity)],
     ) -> io::Result<Vec<LiveTargetBinding>> {
-        if self.poisoned {
+        if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
         if items.is_empty() || items.len() > super::live_storage::FILES_PER_SUBSYSTEM as usize {
@@ -1073,7 +1088,7 @@ impl LiveTargetManager {
         nqn: &str,
         items: &[(super::live_storage::WalExportName, LiveFileIdentity)],
     ) -> io::Result<Option<Vec<LiveTargetBinding>>> {
-        if self.poisoned {
+        if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
         let sub = PathBuf::from("subsystems").join(nqn);
@@ -1225,12 +1240,12 @@ impl LiveTargetManager {
         if bindings.is_empty() {
             return Ok(());
         }
-        if self.poisoned {
+        if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
         let result = self.write_protect_inner(bindings);
-        if result.is_err() {
-            self.poisoned = true;
+        if let Err(error) = &result {
+            self.quarantine("write-protect", &bindings[0].nqn, error);
             self.stats.errors = self.stats.errors.saturating_add(1);
         }
         result
@@ -1338,7 +1353,7 @@ impl LiveTargetManager {
         if bindings.is_empty() {
             return Ok(());
         }
-        if self.poisoned {
+        if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
         let files: HashMap<(&str, u32), &Export> = self
@@ -1359,8 +1374,8 @@ impl LiveTargetManager {
             .and_then(|marked| self.write_sealed_all(marked))
             .and_then(|()| self.sealed_directory.sync_all());
         drop(files);
-        if result.is_err() {
-            self.poisoned = true;
+        if let Err(error) = &result {
+            self.quarantine("mark sealed", &bindings[0].nqn, error);
             self.stats.errors = self.stats.errors.saturating_add(1);
         }
         result
@@ -1372,7 +1387,7 @@ impl LiveTargetManager {
     /// arrive later and stays on the namespace across the toggle, so after
     /// `write_protect` and this call no write can reach the files any more.
     pub fn drain(&mut self, bindings: &[LiveTargetBinding]) -> io::Result<()> {
-        if self.poisoned {
+        if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
         let result = bindings.iter().try_for_each(|binding| {
@@ -1386,8 +1401,8 @@ impl LiveTargetManager {
             self.put(&enable, "0")?;
             self.put(&enable, "1")
         });
-        if result.is_err() {
-            self.poisoned = true;
+        if let Err(error) = &result {
+            self.quarantine("drain", &bindings[0].nqn, error);
             self.stats.errors = self.stats.errors.saturating_add(1);
         }
         result
@@ -1396,7 +1411,7 @@ impl LiveTargetManager {
     /// Publish one fully staged archive shard: add the public host and port
     /// links once.
     pub fn publish_archive_shard(&mut self, nqn: &str) -> io::Result<()> {
-        if self.poisoned {
+        if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
         let sub = PathBuf::from("subsystems").join(nqn);
@@ -1415,8 +1430,8 @@ impl LiveTargetManager {
             self.link_if_absent(&host_link, &host)?;
             self.link_if_absent(&public_link, &sub)
         })();
-        if result.is_err() {
-            self.poisoned = true;
+        if let Err(error) = &result {
+            self.quarantine("publish archive shard", nqn, error);
             self.stats.errors = self.stats.errors.saturating_add(1);
         }
         result
@@ -1425,7 +1440,7 @@ impl LiveTargetManager {
     /// Delete an empty archive shard subsystem and its links. The coordinator
     /// disconnects the shard controller before calling this.
     pub fn delete_archive_shard(&mut self, nqn: &str) -> io::Result<()> {
-        if self.poisoned {
+        if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
         if self.exports.iter().any(|export| export.binding.nqn == nqn) {
@@ -1456,8 +1471,8 @@ impl LiveTargetManager {
             }
             Ok(())
         })();
-        if result.is_err() {
-            self.poisoned = true;
+        if let Err(error) = &result {
+            self.quarantine("delete archive shard", nqn, error);
             self.stats.errors = self.stats.errors.saturating_add(1);
         }
         result
@@ -1547,7 +1562,7 @@ impl LiveTargetManager {
     }
 
     fn check_owned(&self, nqns: &[String]) -> io::Result<()> {
-        if self.poisoned {
+        if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
         let prefix = format!("{}sub-", self.scope);
@@ -1681,7 +1696,7 @@ impl LiveTargetManager {
         if bindings.is_empty() {
             return Ok(());
         }
-        if self.poisoned {
+        if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
         if bindings
@@ -1691,8 +1706,8 @@ impl LiveTargetManager {
             return Err(invalid("unknown target binding"));
         }
         let result = self.revoke_all_inner(bindings, true);
-        if result.is_err() {
-            self.poisoned = true;
+        if let Err(error) = &result {
+            self.quarantine("revoke", &bindings[0].nqn, error);
             self.stats.errors = self.stats.errors.saturating_add(1);
         }
         result
@@ -1702,15 +1717,19 @@ impl LiveTargetManager {
     /// disconnect the shard controller before `DeleteArchiveShard` removes the
     /// subsystem.
     pub fn revoke_namespace_only(&mut self, binding: &LiveTargetBinding) -> io::Result<()> {
-        if self.poisoned {
+        if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
         if !self.exports.iter().any(|e| e.binding == *binding) {
             return Err(invalid("unknown target binding"));
         }
         let result = self.revoke_all_inner(&[binding], false);
-        if result.is_err() {
-            self.poisoned = true;
+        if let Err(error) = &result {
+            self.quarantine(
+                "revoke namespace",
+                format_args!("{} nsid {}", binding.nqn, binding.nsid),
+                error,
+            );
             self.stats.errors = self.stats.errors.saturating_add(1);
         }
         result
@@ -2015,7 +2034,7 @@ impl LiveTargetManager {
     /// it, release the inode tombstone. The directory sync precedes the durable
     /// tombstone update, so a crash cannot resurrect an untracked old file.
     pub fn retire_deleted_file(&mut self, file: &LiveFileIdentity) -> io::Result<()> {
-        if self.poisoned {
+        if self.poisoned.is_some() {
             return Err(invalid("target manager is quarantined"));
         }
         self.revoke_unpublished_file(&file.path)?;
@@ -2048,8 +2067,8 @@ impl LiveTargetManager {
             .configfs_step()
             .and_then(|()| fs::remove_file(marker))
             .and_then(|()| self.sealed_directory.sync_all());
-        if result.is_err() {
-            self.poisoned = true;
+        if let Err(error) = &result {
+            self.quarantine("retire deleted file", file.path.display(), error);
         }
         result
     }
@@ -2067,7 +2086,15 @@ impl LiveTargetManager {
             }
             self.reconcile()
         })();
-        self.poisoned = true;
+        match &result {
+            Ok(()) => {
+                self.poisoned.get_or_insert_with(|| "shut down".to_owned());
+            }
+            Err(error) => {
+                let scope = self.scope.clone();
+                self.quarantine("shut down", scope, error);
+            }
+        }
         if result.is_err() {
             self.stats.errors = self.stats.errors.saturating_add(1);
         }

@@ -446,6 +446,29 @@ fn rdma_port_comes_up_when_the_kernel_has_no_inline_data_size() {
 }
 
 #[test]
+fn the_first_cause_of_a_quarantine_is_kept() {
+    let f = Fixture::new();
+    let mut manager = f.open().unwrap();
+    manager.set_configfs_hook(Box::new(|_| Err(io::Error::other("disk on fire"))));
+    let name = f.name(0);
+    manager
+        .export_permanent(&name, f.file.clone(), false)
+        .unwrap_err();
+    let cause = manager.poisoned.clone().unwrap();
+    assert_eq!(
+        cause,
+        format!("export {} nsid {}: disk on fire", name.nqn, name.nsid)
+    );
+    // Every later call is refused, and a later failure does not replace it.
+    let refused = manager
+        .export_permanent(&name, f.file.clone(), false)
+        .unwrap_err();
+    assert!(refused.to_string().contains("quarantined"), "{refused}");
+    manager.shutdown().unwrap_err();
+    assert_eq!(manager.poisoned, Some(cause));
+}
+
+#[test]
 fn missing_configfs_attribute_reports_operation_and_exact_path() {
     let f = Fixture::new();
     let mut manager = f.open().unwrap();
@@ -1099,7 +1122,10 @@ fn write_protect_fails_when_the_device_did_not_apply_the_policy() {
         ],
         "the failed fence still proves identity, sets the feature once, and reads back"
     );
-    assert!(manager.poisoned, "a failed fence quarantines the manager");
+    assert!(
+        manager.poisoned.is_some(),
+        "a failed fence quarantines the manager"
+    );
     assert_eq!(
         manager.sealed_file(&f.file.path).unwrap(),
         None,
@@ -1696,7 +1722,7 @@ fn revoke_except_subsystems_removes_orphaned_owned_subsystem() {
         !port_link.exists(),
         "an orphaned port link must be removed by the sweep"
     );
-    assert!(!manager.poisoned);
+    assert!(manager.poisoned.is_none());
     manager.shutdown().unwrap();
 }
 
@@ -1719,7 +1745,7 @@ fn failed_sweep_does_not_poison_and_retries() {
         "the injected failure must reach the sweep"
     );
     assert!(
-        !manager.poisoned,
+        manager.poisoned.is_none(),
         "a failed sweep must not quarantine the target"
     );
     manager.set_configfs_hook(Box::new(|_| Ok(())));
@@ -1766,7 +1792,7 @@ fn sweep_uses_recorded_identity_for_a_trimmed_sealed_file() {
         .unwrap();
     manager.revoke_except_subsystems(&[]).unwrap();
     assert!(!f.configfs.join("subsystems").join(&items[0].0.nqn).exists());
-    assert!(!manager.poisoned);
+    assert!(manager.poisoned.is_none());
     manager.shutdown().unwrap();
 }
 
@@ -1791,7 +1817,7 @@ fn sweep_refuses_a_repointed_export_namespace() {
         error.to_string().contains("namespace identity changed"),
         "a repointed UUID must be refused: {error}"
     );
-    assert!(!manager.poisoned);
+    assert!(manager.poisoned.is_none());
     fs::write(ns.join("device_uuid"), original_uuid).unwrap();
     let original_path = fs::read_to_string(ns.join("device_path")).unwrap();
     fs::write(ns.join("device_path"), "/tmp/other-wal").unwrap();
@@ -1800,7 +1826,7 @@ fn sweep_refuses_a_repointed_export_namespace() {
         error.to_string().contains("namespace identity changed"),
         "a repointed path must be refused: {error}"
     );
-    assert!(!manager.poisoned);
+    assert!(manager.poisoned.is_none());
     assert!(f.configfs.join("subsystems").join(&items[0].0.nqn).exists());
     fs::write(ns.join("device_path"), original_path).unwrap();
     manager.revoke_except_subsystems(&[]).unwrap();
@@ -1938,7 +1964,7 @@ fn crash_at_every_configfs_step_of_archive_replacement_recovers() {
             .revoke_except_subsystems(std::slice::from_ref(&next[0].0.nqn))
             .unwrap();
         assert!(
-            !manager.poisoned,
+            manager.poisoned.is_none(),
             "step {step}: failed sweep poisoned the target"
         );
         assert!(
@@ -2132,7 +2158,7 @@ fn crash_at_every_configfs_step_of_archive_staging_recovers() {
             "step {step} did not reach the injected crash"
         );
         assert!(
-            !manager.poisoned,
+            manager.poisoned.is_none(),
             "step {step}: a staging failure must not quarantine the target"
         );
         drop(manager);
