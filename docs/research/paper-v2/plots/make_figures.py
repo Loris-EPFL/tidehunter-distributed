@@ -387,6 +387,12 @@ def size_tick(value_size: int) -> str:
     return f"{value_size // 1024}Ki" if value_size >= 1024 else str(value_size)
 
 
+CLIENT_LIMITED = {"linestyle": "none", "marker": "o", "markersize": 10.0,
+                  "markerfacecolor": "none", "markeredgecolor": "0.15",
+                  "markeredgewidth": 0.8, "zorder": 4,
+                  "clip_on": False}
+
+
 def store_width(store: str) -> dict:
     if store in TIDEHUNTER:
         return {"linewidth": 2.6, "markersize": 6.0, "zorder": 3}
@@ -394,11 +400,12 @@ def store_width(store: str) -> dict:
 
 
 def compare_row(fig, axes, rows: dict, operation: str, ack: str | None, keys_per_call: int):
-    """Throughput, p50 and p99 of one operation over the value size."""
-    columns = [("calls_per_second", "kkeys/s (log)" if keys_per_call > 1 else "kops/s (log)",
-                keys_per_call / 1000, HIGHER),
-               ("p50_micros", "p50, µs (log)", 1, LOWER),
-               ("p99_micros", "p99, µs (log)", 1, LOWER)]
+    """p50 and p99 latency, then throughput, of one operation over the value size.
+    A ring marks a throughput point where the client, not the store, set the rate."""
+    columns = [("p50_micros", "p50, µs (log)", 1, LOWER),
+               ("p99_micros", "p99, µs (log)", 1, LOWER),
+               ("calls_per_second", "kkeys/s (log)" if keys_per_call > 1 else "kops/s (log)",
+                keys_per_call / 1000, HIGHER)]
     ticks = [64, 256, 1024, 4096, 16384, 65536]
     for ax, (metric, ylabel, scale, note) in zip(axes, columns):
         for store, (_, color, marker, face) in STORES.items():
@@ -407,6 +414,11 @@ def compare_row(fig, axes, rows: dict, operation: str, ack: str | None, keys_per
             if points:
                 ax.plot(*zip(*points), color=color, marker=marker, markerfacecolor=face,
                         **store_width(store))
+            limited = [(size, row[metric] * scale) for (s, o, a, size), row in rows.items()
+                       if metric == "calls_per_second" and s == store and o == operation
+                       and (ack is None or a == ack) and row.get("client_limited")]
+            if limited:
+                ax.plot(*zip(*limited), **CLIENT_LIMITED)
         ax.set_xscale("log", base=2)
         ax.set_xticks(ticks)
         ax.set_xticklabels([size_tick(t) for t in ticks])
@@ -432,6 +444,8 @@ def plot_comparison(data: dict):
                       **store_width(store))
                for store, (label, color, marker, face) in STORES.items()
                if any(k[0] == store for k in rows)]
+    if any(row.get("client_limited") for row in rows.values()):
+        handles.append(Line2D([0], [0], label="client-limited rate", **CLIENT_LIMITED))
     for operation, name, keys in (("read", "read", 1), ("read-batch", "batch", 32)):
         fig, axes = plt.subplots(1, 3, figsize=(FULL, 2.4))
         compare_row(fig, axes, rows, operation, None, keys)

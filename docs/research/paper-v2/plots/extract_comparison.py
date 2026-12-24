@@ -10,13 +10,18 @@ Sources:
             rows with set=new, a label in NEW_LABELS and a memory
             acknowledgement are taken, at least two runs per case. Optional.
 
+  --limits  client-limit.csv: the mean number of calls in flight of every case and
+            whether the client, not the store, limited its rate. Every row taken
+            above must be in it.
+
 No row of an older TideHunter engine is taken. A case is the median over its
 runs. The output names every source with its SHA-256.
 
 Run from the paper directory:
 
     python3 plots/extract_comparison.py --nov10 <curve-runs.csv> \\
-        --memory <cross-figure-manifest-v3.json> [--new <merged.csv>]
+        --memory <cross-figure-manifest-v3.json> --limits <client-limit.csv> \\
+        [--new <merged.csv>]
 """
 
 from __future__ import annotations
@@ -112,11 +117,31 @@ def new_rows(path: Path) -> tuple[list, str]:
              for (store, operation, size), runs in sorted(groups.items())], batch.pop())
 
 
+def mark_client_limits(rows: list, path: Path) -> None:
+    """Add to every row the calls the client kept in flight and its mark."""
+    with path.open(newline="") as handle:
+        marks = {(r["store"], r["operation"], r["ack"], int(r["value_size"])): r
+                 for r in csv.DictReader(handle)}
+    for row in rows:
+        key = (row["store"], row["operation"], row["ack"], row["value_size"])
+        mark = marks.get(key)
+        if mark is None:
+            raise ValueError(f"no client-limit mark for {key}")
+        # The same runs give the same median: a different rate is a wrong join.
+        if abs(float(mark["calls_per_second"]) / row["calls_per_second"] - 1) > 0.01:
+            raise ValueError(f"client-limit mark of {key} is for another run set")
+        if mark["client_limited"] not in ("yes", "no"):
+            raise ValueError(f"unknown client-limit mark: {mark['client_limited']}")
+        row["inflight"] = float(mark["mean_inflight"])
+        row["client_limited"] = mark["client_limited"] == "yes"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--nov10", type=Path, required=True)
     parser.add_argument("--memory", type=Path, required=True)
     parser.add_argument("--new", type=Path)
+    parser.add_argument("--limits", type=Path, required=True)
     args = parser.parse_args()
     rows = nov10_rows(args.nov10) + memory_rows(args.memory)
     sources = [args.nov10, args.memory]
@@ -125,6 +150,8 @@ def main() -> int:
         new, single_batch = new_rows(args.new)
         rows += new
         sources.append(args.new)
+    mark_client_limits(rows, args.limits)
+    sources.append(args.limits)
     OUTPUT.write_text(json.dumps({
         "sources": [{"file": p.name, "path": str(p.resolve()),
                      "sha256": hashlib.sha256(p.read_bytes()).hexdigest()} for p in sources],

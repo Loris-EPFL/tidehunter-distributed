@@ -35,7 +35,8 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    the same type, one run per case. The batched-read text and figure describe
    this series; the build stops without it.
 4. Comparison with other stores: `plots/extract_comparison.py --nov10
-   <curve-runs.csv> --memory <cross-figure-manifest-v3.json> [--new <merged.csv>]`
+   <curve-runs.csv> --memory <cross-figure-manifest-v3.json>
+   --limits <client-limit.csv> [--new <merged.csv>]`
    writes `data/comparison-rows.json` with the SHA-256 of every source, and
    `make_figures.py` then draws `figures/eval-compare-{read,write,batch}.pdf`. The
    New rows carry `set=new` and the labels `th_distributed`, `th_single` and, for

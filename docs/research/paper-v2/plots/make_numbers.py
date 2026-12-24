@@ -235,6 +235,10 @@ def main() -> int:
         single_batch = data["single_node_batch"]
         runs = sorted({r["runs"] for r in data["rows"]
                        if r["store"] in ("distributed", "single-node")})
+        inflight = [r["inflight"] for r in data["rows"] if r["store"] == "single-node"]
+        if inflight:
+            values["cmp.single.inflight.min"] = f"{min(inflight):.1f}"
+            values["cmp.single.inflight.max"] = f"{max(inflight):.1f}"
         if runs:
             values["cmp.new.runs"] = str(runs[0]) if len(runs) == 1 else f"{runs[0]} to {runs[-1]}"
     macros = [
