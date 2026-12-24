@@ -363,8 +363,10 @@ def _queue_jobs(fleet):
         workloads = [paper_campaign._parallel_workload("read", 64),
                      paper_campaign._device_batch_workload("read", 16, 16)]
         if index == 2:
-            # A row for a short kernel trace; it is not a measurement.
-            workloads.append(_named("read", 64, "read-c64-diagnostic"))
+            # Rows for a short kernel trace each; they are not measurements.
+            batch = paper_campaign._device_batch_workload("read", 16, 16)
+            batch["name"] += "-diagnostic"
+            workloads += [_named("read", 64, "read-c64-diagnostic"), batch]
         job = _paper_cell(fleet, 4096, workloads, f"paper-queues{queues}-{index}",
                           QUEUE_TEST_DATA_BYTES)
         job["paper"]["gap_seconds"] = QUEUE_TEST_GAP_SECONDS
