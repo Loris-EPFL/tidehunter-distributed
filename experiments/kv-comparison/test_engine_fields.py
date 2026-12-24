@@ -65,7 +65,8 @@ HARNESS_KEYS = frozenset((
     "device_write_ops", "disk_bytes", "live_max_inflight_requests",
     "owner_anon_samples", "owner_cache_residency_bytes", "owner_cache_served_bytes",
     "owner_disk_total_bytes", "owner_write_bytes", "page_cache_residency_bytes",
-    "read_ops", "ref_download_bytes", "rss_anon_bytes", "system_cpu_softirq_ns",
+    "read_ops", "ref_download_bytes", "requested_max_pending_bytes", "rss_anon_bytes",
+    "system_cpu_softirq_ns",
     "system_cpu_sys_ns", "system_cpu_user_ns",
     # A counter of the archived binary of the Q0 route, not of this source.
     "payload_rpc_requests"))
