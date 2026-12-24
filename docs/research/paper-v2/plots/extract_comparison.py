@@ -9,7 +9,7 @@ Sources:
   --new     merged file of the new runs of both TideHunter systems; only its
             rows with set=new, a label in NEW_LABELS and a memory
             acknowledgement are taken: at least two runs per case for single-node
-            TideHunter, one or more for the distributed system. A distributed
+            TideHunter and for the distributed system. A distributed
             read at a size no November store ran is left out. Optional.
 
   --limits  client-limit.csv: the mean number of calls in flight of every case and
@@ -46,7 +46,7 @@ NEW_LABELS = {"th_distributed": "distributed", "th_single": "single-node",
               "native_parallel_get": "single-node"}
 # A batched read of single-node TideHunter names how it reads the keys.
 SINGLE_BATCH_LABELS = {"native_parallel_get": "parallel", "th_single": "sequential"}
-MIN_NEW_RUNS = {"distributed": 1, "single-node": 2}
+MIN_NEW_RUNS = {"distributed": 2, "single-node": 2}
 MEMORY_ARMS = {("kvrocks", "page_cache"), ("valkey_rdma", "os_buffered")}
 METRICS = (("calls_per_second", "case_success_calls_per_second"),
            ("p50_micros", "api_p50_us"), ("p99_micros", "api_p99_us"))
