@@ -35,9 +35,16 @@ class ReportTest(unittest.TestCase):
             jobs[(job["selection"], size)] = job
         cls.definitions = mock.patch.object(report, "definitions", lambda rehearsal: jobs)
         cls.definitions.start()
+        # It also ran the 8 MiB WAL files of its time.
+        cls.geometry = mock.patch.dict(
+            report.matched_settings.DESKTOP_REHEARSAL_VALUES,
+            wal_file_size=2 * (4 * 1024 * 1024 + 4096),
+            owner_wal_file_bytes=8 * 1024 * 1024)
+        cls.geometry.start()
 
     @classmethod
     def tearDownClass(cls):
+        cls.geometry.stop()
         cls.definitions.stop()
         cls.temp.cleanup()
 

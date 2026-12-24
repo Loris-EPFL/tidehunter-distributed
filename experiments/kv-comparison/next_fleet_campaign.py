@@ -121,8 +121,8 @@ MAX_RESERVATION_HOURS = device_tier.PLAN_MAX_RESERVATION_HOURS
 W2_MODELED_SECONDS = (45 + 65) * 60
 W2_RESERVATION_HOURS = 4
 W2_DEADLINE_SECONDS = 4 * 3600
-W2_SUI_TOOL_SHA256 = "cd289a867f6153df5b12becef5167b450e28865381fb58f794a9acd36c74047a"
-W2N_SUI_TOOL_SHA256 = "314248daabfbdf33f2b8a7369eaf5a025b9e6ac6db082009e106fd1123f6d8e8"
+W2_SUI_TOOL_SHA256 = "df4df0d577686005bfcfafc76ed0146975df8252a44e63ce0dc89e10cb640894"
+W2N_SUI_TOOL_SHA256 = "678bcad6bf7b9bb96ab7aee9a600a1beea6e3384c8c595770cb4f94a94e2020d"
 W2_JOB = {
     "case_kind": "sui_restore",
     "selection": W2,
@@ -246,6 +246,8 @@ def _device_jobs(fleet):
                           if not fleet["native"] else None))
         if not fleet["native"]:
             job["coordinator_read_memory_allowance_bytes"] = _read_allowance()
+            # The engine default; the controller's own default is off.
+            job["owner_wal_prewrite"] = True
         jobs.append(job)
     return jobs
 
@@ -278,6 +280,8 @@ def fleet_cells(selection):
     if selection not in _CACHE:
         jobs = (_sui_jobs(fleet) if fleet["key"] in ("w2", "w2n")
                 else _device_jobs(fleet))
+        if selection in (W1A, W1B):
+            jobs.insert(0, _probe_job(jobs[0]))
         ids = [job["case_id"] for job in jobs]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate next-fleet case ID")
@@ -301,6 +305,28 @@ def restrict(job, names):
     return reduced
 
 
+# Each distributed paper window first writes, reopens and reads a tiny dataset
+# on its own fleet: RDMA owners that cannot attach stop the window in minutes,
+# before the long fill. It is not a measurement.
+PROBE_ENTRIES = 1_200_000
+PROBE_ROWS = ("read-c1", "write-c1")
+PLAN_PROBE_SECONDS = 300
+
+
+def _probe_job(cell):
+    job = restrict(cell, PROBE_ROWS)
+    job["paper"].update(entries=PROBE_ENTRIES,
+                        writes_per_thread=PROBE_ENTRIES // job["paper"]["write_threads"],
+                        measurement_seconds=5, gap_seconds=0)
+    job.update(keys=PROBE_ENTRIES, probe=True, fair_label="paper-probe",
+               profile=f"{job['group']}-paper-probe-r0")
+    del job["case_id"]
+    identity = hashlib.sha256(json.dumps(
+        job, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:20]
+    job["case_id"] = f"{job['profile']}-{identity}"
+    return job
+
+
 def cells_for(selection, drops=()):
     """The cells of one window without the dropped `value_size:workload` rows.
 
@@ -316,13 +342,16 @@ def cells_for(selection, drops=()):
         raise ValueError(f"{selection}: drops are not sorted reviewed rows: {list(drops)}")
     reduced = []
     for cell in cells:
+        if cell.get("probe"):
+            reduced.append(cell)
+            continue
         names = [row["name"] for row in cell["paper"]["workloads"]
                  if f"{cell['value_size']}:{row['name']}" not in drops]
         if len(names) == len(cell["paper"]["workloads"]):
             reduced.append(cell)
         elif names:
             reduced.append(restrict(cell, names))
-    if not reduced:
+    if all(cell.get("probe") for cell in reduced):
         raise ValueError(f"{selection}: the drops leave no cell")
     return reduced
 
@@ -400,7 +429,8 @@ def modeled_case_seconds(selection, value_size, workloads=None):
 def _modeled_seconds(fleet, cells):
     if fleet["key"] in ("w2", "w2n"):
         return W2_MODELED_SECONDS
-    return sum(modeled_case_seconds(fleet["selection"], cell["value_size"],
+    return sum(PLAN_PROBE_SECONDS if cell.get("probe") else
+               modeled_case_seconds(fleet["selection"], cell["value_size"],
                                     cell["paper"]["workloads"])
                for cell in cells)
 
@@ -424,7 +454,7 @@ def _case_deadline_seconds(selection, cells):
         return W2_DEADLINE_SECONDS
     modeled = max(modeled_case_seconds(selection, cell["value_size"],
                                        cell["paper"]["workloads"])
-                  for cell in cells)
+                  for cell in cells if not cell.get("probe"))
     return max(7200, math.ceil(modeled * 1.05))
 
 
@@ -446,7 +476,9 @@ def cloud_spec(selection, drops=()):
         "export_reserve_seconds": fair_campaign.EXPORT_RESERVE_SECONDS,
         "max_extension_seconds": fair_campaign.MAX_EXTENSION_SECONDS,
         "reservation_hours": hours, "owner_hosts": fleet["owners"],
-        "continue_on_case_failure": True, "max_failed_cases": 0,
+        # A failed case is retried once and then listed; the window stops only on an
+        # infrastructure error, a failed check case or wrong data.
+        "continue_on_case_failure": True, "max_failed_cases": len(cells),
         "case_telemetry": True,
         "host_setup": {"apply": True,
                        "dirty_bytes": 2 * fair_campaign.GIB,

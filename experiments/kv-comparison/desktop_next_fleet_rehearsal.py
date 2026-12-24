@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
 import sys
 import time
@@ -53,12 +54,15 @@ REHEARSAL_ENTRIES = 1200
 REHEARSAL_SECONDS = 2
 REHEARSAL_WRITE_THREADS = 4
 REHEARSAL_MEMORY_MIB = 101 * 1024
+# The cloud units' `LimitNOFILE`. A container's soft limit of 2048 runs out once
+# the archive holds a few hundred sealed WAL files.
+UNIT_NOFILE = 524288
 PARAMETERS_NAME = "rehearsal-parameters.yaml"
 
 
 def _small_job(selection, value_size, entries, measurement_seconds):
     source = next(job for job in campaign.fleet_cells(selection)
-                  if job["value_size"] == value_size)
+                  if job["value_size"] == value_size and not job.get("probe"))
     job = copy.deepcopy(source)
     if entries % REHEARSAL_WRITE_THREADS:
         raise RuntimeError("rehearsal entries must divide by write threads")
@@ -76,7 +80,8 @@ def _small_job(selection, value_size, entries, measurement_seconds):
     if job["backend"] != "native":
         job["owner_count"] = 1
         job["owner_wal_geometry"] = "research"
-        job["owner_wal_file_bytes"] = 8 * 1024 * 1024
+        job["owner_wal_file_bytes"] = matched_settings.DESKTOP_REHEARSAL_VALUES[
+            "owner_wal_file_bytes"]
         job["coordinator_cache_bytes"] = 0
         job["coordinator_read_memory_allowance_bytes"] = (
             read_allowance.coordinator_read_allowance_bytes(
@@ -501,7 +506,11 @@ def _compare_all_settings(records):
                 f"rehearsal pair {kind} {size} has only {sorted(pair)}")
         native, distributed = pair["native"], pair["distributed"]
         n_paths = [item["path"] for item in native["effective_settings"]]
-        d_paths = [item["path"] for item in distributed["effective_settings"]]
+        # A row that tests a distributed transport option has no native twin.
+        transport = {f"workloads/{name}/effective-settings.json"
+                     for name in distributed.get("transport_rows", ())}
+        d_paths = [item["path"] for item in distributed["effective_settings"]
+                   if item["path"] not in transport]
         if n_paths != d_paths:
             raise matched_settings.MatchedSettingsError(
                 f"rehearsal evidence paths differ for {kind} {size}: "
@@ -534,6 +543,9 @@ def _rehearse(controller, job, inputs, work, evidence, parameters, errors):
         "backend": job["backend"], "value_size": job.get("value_size"),
         "archive": str(archive), "status": "failed",
     }
+    if not restore:
+        record["transport_rows"] = [row["name"] for row in job["paper"]["workloads"]
+                                    if row.get("live_poll_queues") is not None]
     try:
         if restore:
             record.update(_run_restore_case(job, inputs, scratch))
@@ -595,6 +607,9 @@ def main(argv=None):
         raise SystemExit(f"evidence directory exists: {evidence}")
     if work.exists():
         raise SystemExit(f"work directory exists: {work}")
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (
+        UNIT_NOFILE if hard == resource.RLIM_INFINITY else min(UNIT_NOFILE, hard), hard))
     jobs = rehearsal_jobs(args.entries, args.measurement_seconds)
     restores = [selection for selection, case_id in RESTORE_CASE_IDS.items()
                 if args.only is None or args.only in case_id]

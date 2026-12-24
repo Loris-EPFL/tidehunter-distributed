@@ -105,6 +105,58 @@ with mock.patch.object(p.manual_campaign, "offline_preflight",
                 env=dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}"))
             return result.returncode, result.stdout, launched.exists()
 
+    def test_an_earlier_rehearsal_counts_only_for_the_same_rust_tree(self):
+        for same, extra, passes in ((True, True, True), (False, True, False), (True, False, False)):
+            with self.subTest(same=same, extra=extra), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                self.build(root)
+
+                def git(*argv):
+                    return subprocess.run(["git", "-C", str(root), "-c", "user.name=t",
+                                           "-c", "user.email=t@t", *argv], check=True,
+                                          capture_output=True, text=True).stdout.strip()
+
+                git("init", "-q")
+                (root / "lib.rs").write_text("a")
+                git("add", "lib.rs")
+                git("commit", "-qm", "a")
+                first = git("rev-parse", "HEAD")
+                (root / ("notes.py" if same else "lib.rs")).write_text("b")
+                git("add", "-A", "--", "notes.py" if same else "lib.rs")
+                git("commit", "-qm", "b")
+                package = root / "package/package"
+                manifest = json.loads((package / "manifest.json").read_text())
+                manifest["revision"] = git("rev-parse", "HEAD")
+                (package / "manifest.json").write_text(json.dumps(manifest))
+                build = {key: "x" for key in ("builder_image", "rustc", "cargo", "codegen",
+                                              "features", "target")}
+                (package / "build.json").write_text(json.dumps(build))
+                earlier = root / "earlier/package"
+                earlier.mkdir(parents=True)
+                (earlier / "build.json").write_text(json.dumps(build))
+                (earlier / "manifest.json").write_text(json.dumps({"revision": first}))
+                full = root / "full.json"
+                full.write_text(json.dumps({
+                    "complete": True, "errors": [], "settings_check": [{"matched": True}],
+                    "owner_binary_sha256": "0", "paper_binary_sha256": "0",
+                    "package": str(earlier / "runtime")}))
+                run = root / "run.json"
+                run.write_text(json.dumps({
+                    "errors": [], "leak_check": {"work_state": "clean"},
+                    "owner_binary_sha256": digest(b"kv"), "paper_binary_sha256": digest(b"paper"),
+                    "cases": [{"case_id": "REH-NXW1-paper-probe-r0-a", "status": "completed"},
+                              {"case_id": "REH-NXW1-paper-next-w1-4096-r0-b", "status": "completed"},
+                              {"case_id": "REH-NXW3-paper-next-w3-4096-r0-c",
+                               "status": "completed" if extra else "failed"}]}))
+                args = mock.Mock(rehearsal=full, package_rehearsal=[run])
+                pair = preflight.Pair(self.gos)
+                pair.gos[0]["repo"] = str(root)
+                if passes:
+                    self.assertIn("bound by Rust tree", preflight.check_settings(pair, args))
+                else:
+                    with self.assertRaises(preflight.Miss):
+                        preflight.check_settings(pair, args)
+
     def test_every_item_passes_and_the_launch_runs(self):
         code, output, launched = self.run_checklist()
         self.assertEqual(code, 0, output)

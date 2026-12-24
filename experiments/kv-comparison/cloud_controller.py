@@ -16,6 +16,7 @@ is an internal exact-node SSM RPC; it is not a local qualification shortcut.
 """
 import argparse
 import base64
+from collections import deque
 import copy
 import csv
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
@@ -3491,6 +3492,28 @@ def local_kernel_transport(local_mode):
     return transport
 
 
+def capsule_key(config, case, index, attempt):
+    """An owner's deploy capsule; a retry uploads its own, since objects are immutable."""
+    retry = "attempt-2/" if attempt == 2 else ""
+    return f"{config['prefix']}/deploy/cells/{case}/{retry}storage-{index}.tar.gz"
+
+
+# The benchmark's own data checks. A case that trips one stops the window: the
+# engine returned wrong data and no retry or later case is meaningful.
+WRONG_DATA_MARKERS = (b"does not match expected value", b"RECOVERY CORRUPTION",
+                      b"Key should exist but was not found")
+
+
+def reports_wrong_data(directory):
+    """True when a log or failure record of the case carries a data check failure."""
+    for path in Path(directory).rglob("*"):
+        if path.is_file() and path.suffix in (".log", ".json", ".txt"):
+            with path.open("rb") as stream:
+                if any(marker in line for line in stream for marker in WRONG_DATA_MARKERS):
+                    return True
+    return False
+
+
 def guest_operation(config, request, clients, *, local_mode=None):
     action = request.get("action")
     if isinstance(action, str) and action.startswith("sui_restore_"):
@@ -4565,6 +4588,13 @@ def guest_operation(config, request, clients, *, local_mode=None):
     if action == "tide_slice_cleanup":
         return cleanup_owner_slice(config, case, physical_index)
     guest_root = guarded(root / "cells" / case, root)
+    if action == "case_reset":
+        # A retry starts from an empty case root and no failed unit of the first attempt.
+        removed = guest_root.exists()
+        if removed:
+            shutil.rmtree(guest_root)
+        command(["systemctl", "reset-failed"], timeout=30)
+        return {"removed": removed}
     capsule_root = guarded(guest_root / ("node-" + str(index)), root)
     if action == "live_spdk_snapshot":
         if index < 0 or not admitted_live_campaign(config, case):
@@ -4698,8 +4728,8 @@ def guest_operation(config, request, clients, *, local_mode=None):
         executable, binary_seal = resolve_case_binary(config, case_owner_job(config, case))
         if request.get("case_binary") != binary_seal:
             raise SafetyError("owner and coordinator binary seals differ")
-        expected_key = f"{config['prefix']}/deploy/cells/{case}/storage-{index}.tar.gz"
-        if request["key"] != expected_key:
+        expected_key = request["key"]
+        if expected_key not in (capsule_key(config, case, index, 1), capsule_key(config, case, index, 2)):
             raise SafetyError("unexpected capsule S3 path")
         archive = guarded(root / ("capsule-" + hashlib.sha256(case.encode()).hexdigest()[:16] + "-" + str(index) + ".tar.gz"), root)
         download_object(clients, config, expected_key, archive)
@@ -4890,6 +4920,9 @@ def write_block_sizes(config, directory, *, clients):
 
 
 class Controller:
+    # 2 while a failed case runs its one retry.
+    case_attempt = 1
+
     def __init__(self, config, clients, *, clock=time.monotonic, local_mode=None):
         self.local_mode = local_mode
         self.config = validate_config(config) if local_mode is None else local_mode.validate_config(config)
@@ -4949,6 +4982,7 @@ class Controller:
         self.failed_cases = []
         self.skipped_case_ids = []
         self.case_checkpoints = {}
+        self.retried_cases = []
 
     def _deadline_epoch(self, monotonic):
         return utc().timestamp() + (monotonic - self.clock())
@@ -5615,7 +5649,7 @@ class Controller:
         live_transport = {"tidehunter_nvme_tcp": "tcp", "tidehunter_nvme_rdma": "rdma"}.get(job["backend"])
         prep = external_prepare_input(self.config, job, guest_root,
                                       storage_batches=storage_batches, binary_seal=binary_seal)
-        receipts, nonces = {}, {}
+        receipts, nonces, prewrite = {}, {}, {}
         dump(directory / "prepare-input.json", prep)
         prepared = directory / "prepared"
         command([str(executable), "--prepare-external-case", directory / "prepare-input.json", "--output", prepared],
@@ -5674,6 +5708,7 @@ class Controller:
                     raise SafetyError("prepared live target is missing or differs from selected transport")
             elif "host" in launch or launch.get("node", {}).get("live_target") is not None:
                 raise SafetyError("unexpected live target in non-live campaign case")
+            prewrite[index] = cloud_campaign.owner_launch_config(launch)["wal_prewrite"]
             launch["launch_nonce"] = nonces[index] = secrets.token_hex(16)
             launch_path.write_text(yaml.safe_dump(launch, sort_keys=False))
             files = {"launch.yaml": launch_path}
@@ -5691,7 +5726,7 @@ class Controller:
             with tarfile.open(archive, "w:gz") as bundle:
                 for name, source in files.items():
                     bundle.add(source, arcname=name, recursive=False)
-            key = f"{self.config['prefix']}/deploy/cells/{case}/storage-{index}.tar.gz"
+            key = capsule_key(self.config, case, index, self.case_attempt)
             upload_object(self.clients, self.config, key, archive)
             # Mark before send; even an unknown response must be cleaned up.
             with self.sequence_lock:
@@ -5710,6 +5745,9 @@ class Controller:
             futures = [pool.submit(start, index) for index in range(owner_count)]
             for future in futures:
                 future.result()
+        # The owner settings the launch files carried, beside the evidence.
+        dump(directory / "owner-settings.json",
+             {"wal_prewrite": [prewrite[index] for index in range(owner_count)]})
         receipt_paths = []
         for index in range(owner_count):
             path = (directory / "owner-durability" / f"node-{index}.durability.json").absolute()
@@ -8257,10 +8295,24 @@ class Controller:
             # a case, and the checkpoint proceeds without the missing rows.
             pass
 
-    def checkpoint_case(self, job, receipt):
+    def set_aside_attempt(self, case):
+        """Keep a first attempt's evidence under its own name so the case can run again."""
+        cases = guarded(self.root / "cases", self.root)
+        name = case + ".attempt1"
+        os.replace(guarded(cases / case, self.root), cases / name)
+        # The dataset is not evidence and the retry needs its space.
+        shutil.rmtree(cases / name / "database", ignore_errors=True)
+        return name
+
+    def reset_case(self, case):
+        """Empty the case root on every host before a retry."""
+        for index in range(-1, len(self.config["fleet"]["nodes"])):
+            self.request(index, {"action": "case_reset", "case_id": case}, case=case, timeout=600)
+
+    def checkpoint_case(self, job, receipt, name=None):
         """Retain a finished or failed case independently of the final fleet archive."""
-        case = job["case_id"]
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", case):
+        case = name or job["case_id"]
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", case) or case.startswith("."):
             raise SafetyError("unsafe checkpoint case identity")
         directory = guarded(self.root / "cases" / case, self.root)
         if not directory.is_dir():
@@ -8623,7 +8675,9 @@ class Controller:
                     result = self.request(index, request, timeout=300)
                     dump(directory / ("host-%d.json" % (index + 1)), result)
             active_block = None
-            for position, job in enumerate(jobs):
+            queue = deque((position, job, 1) for position, job in enumerate(jobs))
+            while queue:
+                position, job, self.case_attempt = queue.popleft()
                 if (self.root / "campaign-stop").is_file():
                     raise CampaignStopRequested("campaign stop requested by the operator")
                 if job["case_id"] in skip_case_ids:
@@ -8651,20 +8705,20 @@ class Controller:
                         self.start_backend(desired, **({"ack_contract": contract} if contract != "synced" else {}))
                     active_block = block
                 self.snapshot_case_telemetry(job, "start")
-                case_failed = False
+                case_failed, failure, retry, fatal = False, None, False, None
                 try:
                     outcome = self.run_case(job)
                 except BaseException as exc:
                     case_failed = True
-                    if isinstance(exc, InfrastructureError) or not continue_on_case_failure:
+                    if (isinstance(exc, (CampaignTimeLimit, CampaignStopRequested))
+                            or not continue_on_case_failure):
                         raise
-                    self.failed_cases.append({"case_id": job["case_id"],
-                                              "error": type(exc).__name__ + ": " + str(exc)})
-                    if len(self.failed_cases) > max_failed_cases:
-                        raise
-                    # A failed case may leave its owners behind; the next case
-                    # stops and restarts the backend instead of sharing state.
-                    active_block = None
+                    if isinstance(exc, InfrastructureError):
+                        # A deadline or a failed guest action of one case is retried;
+                        # a lost host or a spent budget ends every case and raises.
+                        self.guard()
+                        self.remaining()
+                    failure = type(exc).__name__ + ": " + str(exc)
                 else:
                     status = outcome.get("status") if isinstance(outcome, dict) else None
                     if status == "completed" or not continue_on_case_failure:
@@ -8672,30 +8726,44 @@ class Controller:
                     else:
                         # run_case can return a failed receipt (a RuntimeError
                         # or ValueError workload failure) without raising.
-                        self.failed_cases.append({"case_id": job["case_id"],
-                                                  "error": str(outcome.get("error")
-                                                                or "case receipt did not complete")})
-                        if len(self.failed_cases) > max_failed_cases:
-                            raise SafetyError("failed cases exceed max_failed_cases at " + job["case_id"])
-                        active_block = None
+                        failure = str(outcome.get("error") or "case receipt did not complete")
                 finally:
                     try:
                         self.snapshot_case_telemetry(job, "end")
                         path = self.root / "cases" / job["case_id"] / "receipt.json"
                         receipt = json.loads(path.read_text()) if path.is_file() else {"status": "failed"}
+                        if failure is not None:
+                            # The probe and wrong data stop the window; any other
+                            # first failure runs once more on this fleet.
+                            if job.get("probe"):
+                                fatal = "check case failed: " + failure
+                            elif reports_wrong_data(self.root / "cases" / job["case_id"]):
+                                fatal = "the engine returned wrong data: " + failure
+                            elif self.case_attempt == 2 and "storage provider" in failure:
+                                fatal = "an owner cannot start: " + failure
+                            retry = fatal is None and self.case_attempt == 1
                         # The report row is bound before the checkpoint so the
                         # archive carries it and no later report re-reads samples.
-                        self.admit_case_summary(job, receipt)
+                        if not retry:
+                            self.admit_case_summary(job, receipt)
                         if (platform_module(self.config)
                                 and (case_failed or receipt.get("status") != "completed")):
                             try:
                                 self.collect_kernel_logs("case-failure", case=job["case_id"])
                             except BaseException:
                                 pass
-                        checkpoint = self.checkpoint_case(job, receipt) if platform_module(self.config) else None
+                        name = None
+                        if retry and (self.root / "cases" / job["case_id"]).is_dir():
+                            name = self.set_aside_attempt(job["case_id"])
+                        checkpoint = (self.checkpoint_case(job, receipt, name)
+                                      if platform_module(self.config) else None)
+                        if retry:
+                            self.retried_cases.append({"case_id": job["case_id"], "error": failure})
+                        elif failure is not None:
+                            self.failed_cases.append({"case_id": job["case_id"], "error": failure})
                         self.persist("progress.json", {"observed_utc": utc().isoformat(), "case_index": position,
                             "total_cases": len(jobs), "case_id": job["case_id"], "status": receipt["status"],
-                            "failed_cases": self.failed_cases,
+                            "failed_cases": self.failed_cases, "retried_cases": self.retried_cases,
                             "remaining_work_seconds": max(0, self.work_end - self.clock()), "checkpoint": checkpoint})
                         if (self.config["spec"].get("perf_diagnostics") is True
                                 and not case_failed and receipt["status"] == "completed"):
@@ -8715,6 +8783,26 @@ class Controller:
                         if not case_failed:
                             raise
                         case_finalization_error = type(exc).__name__ + ": " + str(exc)
+                if failure is not None:
+                    # A failed case may leave its owners behind; the next one
+                    # stops and restarts the backend instead of sharing state.
+                    active_block = None
+                if fatal is not None:
+                    raise SafetyError(job["case_id"] + ": " + fatal)
+                if len(self.failed_cases) > max_failed_cases:
+                    raise SafetyError("failed cases exceed max_failed_cases at " + job["case_id"])
+                if retry:
+                    print("case " + job["case_id"] + " failed, running it once more: " + failure[:500],
+                          flush=True)
+                    try:
+                        self.reset_case(job["case_id"])
+                    except CampaignTimeLimit:
+                        raise
+                    except Exception as exc:
+                        self.failed_cases.append({"case_id": job["case_id"], "error":
+                                                  failure + "; retry reset failed: " + repr(exc)[:300]})
+                    else:
+                        queue.appendleft((position, job, 2))
             if case_finalization_error:
                 # A checkpoint upload failure loses the failed case's evidence;
                 # a continued window must not end without it.

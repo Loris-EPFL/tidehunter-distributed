@@ -133,6 +133,26 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(document["case_count"], 2)
 
 
+class SettingsPairingTest(unittest.TestCase):
+    def record(self, backend, rows, **extra):
+        return {"kind": "paper", "value_size": 4096, "backend": backend, "archive": "/x",
+                "effective_settings": [{"path": f"workloads/{row}/effective-settings.json"}
+                                       for row in rows], **extra}
+
+    def test_only_a_named_transport_row_may_lack_a_native_twin(self):
+        native = self.record("native", ["read-c1"])
+        distributed = self.record("tidehunter_nvme_rdma", ["read-c1", "polled"],
+                                  transport_rows=["polled"])
+        with mock.patch.object(rehearsal.matched_settings, "compare_phase_files",
+                               return_value={"matched": True, "profile": "p"}):
+            compared = rehearsal._compare_all_settings([native, distributed])
+            self.assertEqual([row["evidence"] for row in compared],
+                             ["workloads/read-c1/effective-settings.json"])
+            with self.assertRaises(rehearsal.matched_settings.MatchedSettingsError):
+                rehearsal._compare_all_settings(
+                    [native, {**distributed, "transport_rows": []}])
+
+
 class PostcheckTest(unittest.TestCase):
     def receipt(self, **changes):
         job = {"case_id": "c", "selection": campaign.W2, "databases": ["a", "b"]}

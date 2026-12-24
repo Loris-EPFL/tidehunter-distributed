@@ -213,6 +213,8 @@ class ContinuedWindowTests(unittest.TestCase):
         runtime.export = Mock(return_value={"complete": False})
         runtime.terminate = Mock(return_value={})
         runtime.collect_kernel_logs = Mock()
+        runtime.reset_case = Mock()
+        runtime.guard = Mock()
         runtime.root = Path(tmp)
         runtime.persist = lambda name, value: controller.dump(runtime.root / name, value)
         return runtime
@@ -226,12 +228,13 @@ class ContinuedWindowTests(unittest.TestCase):
         config = self._continued_config()
         jobs = controller.controller_matrix(config["spec"])
         outcomes = [{"status": "completed"} for _ in jobs]
-        outcomes[1] = ValueError("injected workload failure")
+        outcomes[1:2] = [ValueError("injected workload failure")] * 2
         with tempfile.TemporaryDirectory() as tmp:
             runtime = self._runtime(config, tmp, outcomes)
             with patch.object(controller, "platform_module", return_value=None):
                 report = runtime.run()
-            self.assertEqual(runtime.run_case.call_count, len(jobs))
+            self.assertEqual(runtime.run_case.call_count, len(jobs) + 1)
+            runtime.reset_case.assert_called_once_with(jobs[1]["case_id"])
             self.assertEqual(report["failed_cases"],
                              [{"case_id": jobs[1]["case_id"],
                                "error": "ValueError: injected workload failure"}])
@@ -240,17 +243,106 @@ class ContinuedWindowTests(unittest.TestCase):
             self.assertEqual(progress["failed_cases"], report["failed_cases"])
             self.assertEqual(progress["case_id"], jobs[-1]["case_id"])
 
+    def test_failed_case_runs_again_on_the_same_fleet(self):
+        config = self._continued_config()
+        jobs = controller.controller_matrix(config["spec"])
+        for error in (TimeoutError("injected"),
+                      controller.DeadlineError("paper phase deadline reached"),
+                      controller.InfrastructureError("guest operation failed: injected")):
+            with self.subTest(error=error):
+                self._assert_retried(config, jobs, error)
+
+    def _assert_retried(self, config, jobs, error):
+        ran = []
+
+        def run_case(job):
+            ran.append(job["case_id"])
+            directory = Path(runtime.root) / "cases" / job["case_id"]
+            directory.mkdir(parents=True)
+            if ran.count(job["case_id"]) == 1 and job is jobs[1]:
+                (directory / "client.log").write_text("injected timeout\n")
+                raise error
+            return {"status": "completed"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = self._runtime(config, tmp, run_case)
+            with patch.object(controller, "platform_module", return_value=None), \
+                    patch.object(controller, "controller_matrix", return_value=jobs):
+                report = runtime.run()
+            case = jobs[1]["case_id"]
+            self.assertEqual(ran.count(case), 2)
+            self.assertEqual(ran[1:3], [case, case])
+            self.assertEqual(report["failed_cases"], [])
+            self.assertEqual(runtime.completed_case_ids, [job["case_id"] for job in jobs])
+            self.assertEqual([row["case_id"] for row in runtime.retried_cases], [case])
+            self.assertTrue((Path(tmp) / "cases" / (case + ".attempt1") / "client.log").is_file())
+            runtime.reset_case.assert_called_once_with(case)
+
+    def test_lost_host_and_owner_start_failure_stop_the_window(self):
+        for error, guard, runs in (
+                (controller.InfrastructureError("guest operation failed: x"),
+                 controller.InfrastructureError("host lost"), 1),
+                (controller.InfrastructureError("storage provider exited before readiness"), None, 2)):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as tmp:
+                config = self._continued_config()
+                runtime = self._runtime(config, tmp, [error] * 8)
+                runtime.guard.side_effect = guard
+                with patch.object(controller, "platform_module", return_value=None):
+                    with self.assertRaises(controller.InfrastructureError):
+                        runtime.run()
+                self.assertEqual(runtime.run_case.call_count, runs)
+
+    def test_case_reset_empties_only_the_case_root(self):
+        config = config_fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            config["fleet"]["data_root"] = tmp
+            case = Path(tmp) / "cells" / "CASE-1"
+            (case / "node-0").mkdir(parents=True)
+            (Path(tmp) / "cells" / "CASE-2").mkdir()
+            local_mode = Mock()
+            with patch.object(controller, "guarded", side_effect=lambda path, *_, **__: Path(path)), \
+                    patch.object(controller, "command") as command:
+                result = controller.guest_operation(
+                    config, {"action": "case_reset", "case_id": "CASE-1", "index": 0},
+                    {}, local_mode=local_mode)
+            self.assertEqual(result, {"removed": True})
+            self.assertFalse(case.exists())
+            self.assertTrue((Path(tmp) / "cells" / "CASE-2").is_dir())
+            command.assert_called_once_with(["systemctl", "reset-failed"], timeout=30)
+
+    def test_check_case_and_wrong_data_stop_the_window_without_a_retry(self):
+        for probe, line in ((True, "injected"), (False, "Found value does not match expected value")):
+            with self.subTest(probe=probe), tempfile.TemporaryDirectory() as tmp:
+                config = self._continued_config()
+                jobs = controller.controller_matrix(config["spec"])
+                if probe:
+                    jobs[0] = dict(jobs[0], probe=True)
+
+                def run_case(job):
+                    directory = Path(runtime.root) / "cases" / job["case_id"]
+                    directory.mkdir(parents=True)
+                    (directory / "client.log").write_text(line + "\n")
+                    raise ValueError("injected")
+
+                runtime = self._runtime(config, tmp, run_case)
+                with patch.object(controller, "platform_module", return_value=None), \
+                        patch.object(controller, "controller_matrix", return_value=jobs):
+                    with self.assertRaises(controller.InfrastructureError):
+                        runtime.run()
+                self.assertEqual(runtime.run_case.call_count, 1)
+                runtime.reset_case.assert_not_called()
+
     def test_continued_window_aborts_above_the_failure_bound(self):
         config = self._continued_config()
         config["spec"]["max_failed_cases"] = 1
         jobs = controller.controller_matrix(config["spec"])
-        outcomes = [ValueError("injected") for _ in jobs]
+        outcomes = [ValueError("injected") for _ in range(2 * len(jobs))]
         with tempfile.TemporaryDirectory() as tmp:
             runtime = self._runtime(config, tmp, outcomes)
             with patch.object(controller, "platform_module", return_value=None):
                 with self.assertRaises(controller.InfrastructureError):
                     runtime.run()
-            self.assertEqual(runtime.run_case.call_count, 2)
+            self.assertEqual(runtime.run_case.call_count, 4)
             progress = json.loads((Path(tmp) / "progress.json").read_text())
             self.assertEqual([row["case_id"] for row in progress["failed_cases"]],
                              [jobs[0]["case_id"], jobs[1]["case_id"]])
