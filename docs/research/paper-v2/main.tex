@@ -200,8 +200,7 @@ final position on an owner; a lookup costs one remote read; and the store keeps
 the guarantees of single-node TideHunter. The capacity for values can grow with
 the number of owners. Every write still passes through the coordinator, however,
 so its egress link bounds the write bandwidth. The index also stays on the
-coordinator, which therefore bounds the number of keys.\caveat{The number of owners was not varied,
-so scaling with owners is not shown.}
+coordinator, which therefore bounds the number of keys.
 
 The design builds on TideHunter. Inherited from it are the WAL as value store, the
 Large Table with its cells and overlay, lazy index flushing, the Control Region,
@@ -538,7 +537,7 @@ of callers.}
 \end{figure*}
 
 \section{Evaluation}\label{sec:evaluation}
-The evaluation answers seven questions:
+The evaluation answers eight questions:
 \begin{enumerate}
 \setlength{\itemsep}{0pt}
 \setlength{\parskip}{0pt}
@@ -550,7 +549,8 @@ The evaluation answers seven questions:
 \item[Q5] Do reads stay fast after heavy overwrites, and how long does reopening
   take?
 \item[Q6] How long does restoring a real blockchain state take?
-\item[Q7] How does it compare with other key-value stores?
+\item[Q7] How does throughput grow with the number of owners?
+\item[Q8] How does it compare with other key-value stores?
 \end{enumerate}
 
 \subsection{Experimental Setup}\label{sec:eval-setup}
@@ -590,7 +590,7 @@ At 16~KiB the runs stop at 16 callers; the runs with 64 and 256 callers used 1 a
 4~KiB. Each case ran once. Repeated reads within a case differed by at most
 \val{spread.reads}\% in throughput, writes were not repeated, and we treat
 differences below 10\% as equal.\caveat{One run per case.} We did not vary the % config
-number of owners. No relocation ran during these experiments, and we report no CPU
+number of owners, except in Q7. No relocation ran during these experiments, and we report no CPU
 use.\caveat{Relocation cost and CPU use are not evaluated.}
 
 \paragraph{What is compared.} In both systems a returned write is in a page cache,
@@ -629,8 +629,8 @@ single machine levelled off at \val{plateau.min}--\val{plateau.max}~GB of values
 per second at 4 and 16~KiB on its one SSD. The distributed store passed it at 64
 callers at 4~KiB (\val{times.4k.sweep-write-c64} times) and from eight callers at
 16~KiB (\val{times.16k.write-c16} times with 16 callers). We expect this comes
-from the five SSDs; we did not vary the number of owners.\caveat{Scaling with the
-number of owners is not shown.} At 1~KiB the
+from the five SSDs; Section~\ref{sec:eval-scaling} varies the number of owners.
+At 1~KiB the
 single-node engine stayed ahead at every number of callers.
 
 \smallskip\noindent\textbf{Answer:} A remote log costs a near-constant
@@ -826,6 +826,78 @@ on one machine in both configurations.
 on both configurations; the distributed one verifies faster.\caveat{One run of
 each.}
 
+\subsection{Throughput and the Number of Owners (Q7)}\label{sec:eval-scaling}
+We loaded the same \val{data.4k.gb}~GB of 4~KiB values onto one and three owners,
+each machine on its own physical server, with a newer engine build and an
+in-capsule size of 16~KiB. Each workload ran three times for 60~seconds in turn;
+Figure~\ref{fig:scaling} shows the medians.\caveat{Five owners are not measured
+yet.}
+
+\begin{figure}[t]
+\centering
+\includegraphics{figures/eval-scaling.pdf}
+\caption{Keys per second with 4~KiB values over the number of owners: the median
+of three runs, short bars marking the runs, and linear growth from one owner
+(dotted).}
+\label{fig:scaling}
+\end{figure}
+
+\paragraph{Single reads.} With 64 callers, reads grew from
+\val{scale.read-c64.1.kops}{,}000 per second with one owner to
+\val{scale.read-c64.3.kops}{,}000 with three, \val{scale.read-c64.3.times} times
+(measured). The rate is about the number of callers over the time of a read,
+\val{scale.read-c64.1.us}~\us{} on average with one owner and
+\val{scale.read-c64.3.us} with three. With five owners, a single reader needed
+\val{camp.d.read-c1.mean}~\us{} per read (measured in the run of Q1); a read takes
+no less time under load, so 64 callers cannot exceed
+\val{scale.read.bound.5}{,}000 reads per second there, less than five times the
+one-owner rate. The callers will bound that point. With three owners, the single
+reader of these runs gives a bound of \val{scale.read.bound.3}{,}000, above three
+times the one-owner rate, so the callers alone do not explain the gap. It is
+consistent with fewer reads outstanding at each owner,
+\val{scale.outstanding.1}, \val{scale.outstanding.3} and
+\val{scale.outstanding.5} at one, three and five owners.
+
+\paragraph{Batched reads.} With 16 callers reading batches of 16 keys, 256 reads
+are outstanding, and the rate grew from \val{scale.read-batch-k16-c16.1.kops}{,}000
+to \val{scale.read-batch-k16-c16.3.kops}{,}000 values per second,
+\val{scale.read-batch-k16-c16.3.times} times:
+\val{scale.batch.perowner.1}{,}000 and \val{scale.batch.perowner.3}{,}000 per
+owner (measured). Memory plays a small part: the owners' page cache held
+\val{scale.cache.1.gb} and \val{scale.cache.3.gb}~GB of the data, and they still
+read \val{scale.devr.1.min}--\val{scale.devr.1.max} and
+\val{scale.devr.3.min}--\val{scale.devr.3.max} values from SSD for every value
+returned (measured).
+
+\paragraph{One owner against one machine.} With 64 callers, one owner served
+\val{scale.read-c64.1.kops}{,}000 reads per second and single-node TideHunter
+\val{s.4k.sweep-read-c64.ops}, although it too read \val{scale.single.ssd}\% of its
+values from an SSD of the same type (measured). The SSD therefore does not bound
+the owner; we have not found what does.\caveat{Why one owner is far below one
+machine is open.}
+
+\paragraph{Writes.} With 64 callers, writes grew from
+\val{scale.write-c64.1.kops}{,}000 to \val{scale.write-c64.3.kops}{,}000 per
+second, \val{scale.write-c64.3.times} times. With more owners, each group of
+writes sent to an owner held fewer keys, \val{scale.frame.1} with one owner and
+\val{scale.frame.3} with three, and the coordinator sent
+\val{scale.write.requests.times} times as many write requests (measured). At
+three owners it sent \val{scale.write-c64.3.gbit}~Gbit/s, far below the egress
+limit of 32~Gbit/s, so the link is not the cause; we have not isolated it. Batched
+writes grew \val{scale.write-batch-k16-c16.3.times} times, to
+\val{scale.write-batch-k16-c16.3.gbit}~Gbit/s, close to that limit.
+
+\paragraph{The client.} The benchmark program was not the limit: its callers
+spent \val{scale.incall.single.min}--\val{scale.incall.single.max}\% of their time
+inside calls with single keys,
+\val{scale.incall.readbatch.min}--\val{scale.incall.readbatch.max}\% with read
+batches and \val{scale.incall.writebatch.min}--\val{scale.incall.writebatch.max}\%
+with write batches (measured).
+
+\smallskip\noindent\textbf{Answer:} From one to three owners, batched reads grow
+almost in step with the owners; single calls grow less. One owner serves far fewer
+reads than a single machine, for a reason we have not found.
+
 \begin{figure*}[t]
 \centering
 \includegraphics{figures/eval-compare-read.pdf}
@@ -854,7 +926,7 @@ reader threads. A ring marks a rate that the client, not the store, limited.}
 \label{fig:cmp-batch}
 \end{figure*}
 
-\subsection{Comparison with Other Stores (Q7)}\label{sec:eval-compare}
+\subsection{Comparison with Other Stores (Q8)}\label{sec:eval-compare}
 % How the batched-read sentence and the caption of fig:cmp-batch say single-node
 % TideHunter reads the keys; the rows name it in \cmpsinglebatch.
 \def\cmpbatchtext{parallel}
@@ -871,9 +943,16 @@ caches. Runs were short, and we report the median over the runs of a case,
 \val{cmp.runs.others.max} for the other stores, which were measured in November on
 other machines. The distributed system's machines were in six availability
 domains. Single-node TideHunter is a reference without a network hop; it spreads
-the 32 keys of a batch over reader threads. Each distributed TideHunter case used
-the same client scheduling as the rows it is compared with, in a newer build of
-the client; single-node TideHunter always used the later, faster scheduling.
+the 32 keys of a batch over reader threads. Distributed TideHunter used the client
+scheduling of the rows it is compared with, in a newer build of the client;
+single-node TideHunter always used the later, faster scheduling. At 512~B and
+4~KiB, Distributed TideHunter also ran with other engine settings, one I/O queue
+of depth 32 instead of four of depth 128 and log fragments of 128~MiB instead of
+4~MiB, so its write points at these sizes are drawn apart. A distributed write
+run lasted \val{cmp.write.run.ms.min}--\val{cmp.write.run.ms.max}~ms, so the 99th
+percentile of its \val{cmp.write.calls} writes rests on the slowest
+\val{cmp.write.tail}. With two runs, the median is their mean; where the runs of a
+point differ by more than a factor of two, a thin line shows their range.
 
 In Figure~\ref{fig:cmp-write}, the top row replies from memory (both TideHunter
 systems, Valkey over RDMA and Kvrocks) and the bottom row after a log sync or
@@ -894,8 +973,11 @@ Distributed TideHunter took \val{cmp.read.distributed.1024.p50}~\us, against
 \val{cmp.read.tikv.1024.p50} for TiKV and
 \val{cmp.read.foundationdb.1024.p50}~\us{} for FoundationDB. At 64~KiB it took
 \val{cmp.read.distributed.65536.p50}~\us, against
-\val{cmp.read.valkey_rdma.65536.p50} for the next store, Valkey over RDMA. At
-512~B and 4~KiB, TideHunter, Valkey and Kvrocks ran with the later client
+\val{cmp.read.valkey_rdma.65536.p50} for the next store, Valkey over RDMA, whose
+median rose from \val{cmp.read.valkey_rdma.8192.p50}~\us{} at 8~KiB with no
+stall (runs at 64~KiB:
+\val{cmp.read.valkey_rdma.65536.p50.min}--\val{cmp.read.valkey_rdma.65536.p50.max}~\us).
+At 512~B and 4~KiB, TideHunter, Valkey and Kvrocks ran with the later client
 scheduling, so these points are not drawn beside the others. At 4~KiB
 TideHunter's median was \val{cmp.read.distributed.4096.p50}~\us, against
 \val{cmp.read.valkey_rdma.4096.p50} for Valkey over RDMA and
@@ -926,8 +1008,20 @@ batched read took \val{cmp.read-batch.distributed.1024.p50}~\us, against
 \val{cmp.read-batch.valkey_rdma.1024.p50} and
 \val{cmp.read-batch.valkey_tcp.1024.p50}~\us{} for Valkey over RDMA and TCP and
 \val{cmp.batch.disk.1024.min} to \val{cmp.batch.disk.1024.max}~\us{} for the
-other stores. Valkey over TCP stalled at 8~KiB, with a 99th percentile of
-\val{cmp.read-batch.valkey_tcp.8192.p99}~\us.
+other stores. The 99th percentile of batched reads over TCP to Valkey was
+\val{cmp.stall.valkey_tcp.8192.min}--\val{cmp.stall.valkey_tcp.8192.max}~ms in
+all \val{cmp.stall.valkey_tcp.8192.runs} runs at 8~KiB and
+\val{cmp.stall.valkey_tcp.65536.min}--\val{cmp.stall.valkey_tcp.65536.max}~ms in
+all \val{cmp.stall.valkey_tcp.65536.runs} at 64~KiB. This is consistent with
+Linux TCP waiting its minimum retransmission timeout of \val{tcp.rto.min.ms}~ms
+after a lost packet when five servers answer one client at
+once~\cite{vasudevan2009retransmissions}; we did not record retransmissions. It
+is not particular to Valkey: Kvrocks and Cassandra reached
+\val{cmp.stall.kvrocks.65536.max} and \val{cmp.stall.cassandra.65536.max}~ms in
+one run each at 64~KiB. Valkey over RDMA took
+\val{cmp.stall.valkey_rdma.65536.min}--\val{cmp.stall.valkey_rdma.65536.max}~ms
+at 64~KiB in all \val{cmp.stall.valkey_rdma.65536.runs} runs, for a reason we do
+not know.
 
 \smallskip\noindent\textbf{Answer:} For data sets that fit in memory, Valkey over RDMA
 has lower median latencies than Distributed TideHunter: by a few microseconds for

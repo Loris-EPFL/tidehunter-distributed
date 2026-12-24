@@ -15,15 +15,20 @@ Sources:
   --limits  client-limit.csv: the mean number of calls in flight of every case and
             whether the client, not the store, limited its rate. Every row taken
             above must be in it.
+  --configs the controller.tar.gz of each new run. Its normalized-config.json
+            names the I/O queues and log fragment size of every distributed
+            case. Given with --new, once per run.
 
 No row of an older TideHunter engine is taken. A case is the median over its
-runs. The output names every source with its SHA-256.
+runs; every row keeps the smallest and largest run. The output names every
+source with its SHA-256.
 
 Run from the paper directory:
 
     python3 plots/extract_comparison.py --nov10 <curve-runs.csv> \\
         --memory <cross-figure-manifest-v3.json> --limits <client-limit.csv> \\
-        [--new <merged.csv>]
+        [--new <merged.csv> --configs <r6/results/controller.tar.gz> \\
+         --configs <r7/results/controller.tar.gz>]
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ import csv
 import hashlib
 import json
 import statistics
+import tarfile
 from pathlib import Path
 
 OUTPUT = Path(__file__).resolve().parents[1] / "data" / "comparison-rows.json"
@@ -56,7 +62,9 @@ def row(store: str, operation: str, ack: str, size: int, runs: list) -> dict:
     out = {"store": store, "operation": operation, "ack": ack, "value_size": size,
            "callers": CALLERS, "runs": len(runs)}
     for name, column in METRICS:
-        out[name] = statistics.median(float(r[column]) for r in runs)
+        values = [float(r[column]) for r in runs]
+        out[name] = statistics.median(values)
+        out[f"{name}_min"], out[f"{name}_max"] = min(values), max(values)
     return out
 
 
@@ -84,10 +92,15 @@ def memory_rows(path: Path) -> list:
             continue
         if point["c"] != CALLERS or point["operation"] != "put":
             raise ValueError(f"unexpected memory row: {point['case_id']}")
-        rows.append({"store": point["backend"], "operation": "write", "ack": "memory",
-                     "value_size": point["size"], "callers": CALLERS,
-                     "runs": point["repetition_count"], "calls_per_second": point["rate"],
-                     "p50_micros": point["p50"], "p99_micros": point["p99"]})
+        out = {"store": point["backend"], "operation": "write", "ack": "memory",
+               "value_size": point["size"], "callers": CALLERS,
+               "runs": point["repetition_count"]}
+        for name, key in (("calls_per_second", "rate"), ("p50_micros", "p50"),
+                          ("p99_micros", "p99")):
+            out[name] = point[key]
+            out[f"{name}_min"] = min(point[f"{key}_raw"])
+            out[f"{name}_max"] = max(point[f"{key}_raw"])
+        rows.append(out)
     return rows
 
 
@@ -133,8 +146,43 @@ def new_rows(path: Path) -> tuple[list, str]:
     short = sorted(key for key, runs in groups.items() if len(runs) < MIN_NEW_RUNS[key[0]])
     if short:
         raise ValueError(f"cases below {MIN_NEW_RUNS} runs: {short}")
-    return ([row(store, operation, "memory", size, runs)
-             for (store, operation, size), runs in sorted(groups.items())], batch.pop())
+    rows = []
+    for (store, operation, size), runs in sorted(groups.items()):
+        out = row(store, operation, "memory", size, runs)
+        calls = {int(r["successful_calls"]) for r in runs}
+        if len(calls) != 1:
+            raise ValueError(f"runs of {store} {operation} {size} differ in calls: {calls}")
+        out["calls_per_run"] = calls.pop()
+        seconds = [int(r["successful_calls"]) / float(r["case_success_calls_per_second"])
+                   for r in runs]
+        out["run_seconds_min"], out["run_seconds_max"] = min(seconds), max(seconds)
+        rows.append(out)
+    return rows, batch.pop()
+
+
+def engine_settings(paths: list) -> dict:
+    """(operation, value size) -> (I/O queues, queue depth, fragment bytes) of
+    the distributed cases; every run of a case must use the same settings."""
+    found: dict = {}
+    for path in paths:
+        with tarfile.open(path, "r:gz") as tf:
+            for name in tf.getnames():
+                if not (name.endswith("/normalized-config.json")
+                        and "tidehunter_nvme_rdma" in name):
+                    continue
+                config = json.load(tf.extractfile(name))
+                remote = config["backend"]["options"]["external_remote_config"]
+                queues = remote["live_nvme"]["queue_geometry"]
+                size, profile = name.split("tidehunter_nvme_rdma-")[1].split("-", 1)
+                profile = profile.rsplit("-r", 1)[0]
+                if profile not in PROFILES:
+                    continue
+                settings = (queues["io_queues"], queues["queue_size"],
+                            remote["storage"]["fragment_bytes"])
+                key = (PROFILES[profile], int(size))
+                if found.setdefault(key, settings) != settings:
+                    raise ValueError(f"{key} ran with {found[key]} and {settings}")
+    return found
 
 
 def mark_client_limits(rows: list, path: Path) -> None:
@@ -163,7 +211,10 @@ def main() -> int:
     parser.add_argument("--memory", type=Path, required=True)
     parser.add_argument("--new", type=Path)
     parser.add_argument("--limits", type=Path, required=True)
+    parser.add_argument("--configs", type=Path, action="append", default=[])
     args = parser.parse_args()
+    if bool(args.new) != bool(args.configs):
+        parser.error("--new and --configs go together")
     rows = nov10_rows(args.nov10) + memory_rows(args.memory)
     sources = [args.nov10, args.memory]
     single_batch = "none"
@@ -177,6 +228,12 @@ def main() -> int:
         rows += drawn
         left_out = [r for r in new if r not in drawn]
         sources.append(args.new)
+        settings = engine_settings(args.configs)
+        for r in new:
+            if r["store"] == "distributed":
+                key = (r["operation"], r["value_size"])
+                r["io_queues"], r["queue_depth"], r["fragment_bytes"] = settings[key]
+        sources.extend(args.configs)
     mark_client_limits(rows + left_out, args.limits)
     sources.append(args.limits)
     OUTPUT.write_text(json.dumps({

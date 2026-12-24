@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import statistics
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,7 +74,7 @@ def comparison_values(rows: list, text_rows: list) -> dict:
 
     def check(condition: bool, claim: str) -> None:
         if not condition:
-            raise ValueError(f"the data no longer says that {claim}: rewrite Section Q7")
+            raise ValueError(f"the data no longer says that {claim}: rewrite Section Q8")
 
     # Distributed cases used the client scheduling of the rows they are set
     # against.
@@ -143,6 +144,51 @@ def comparison_values(rows: list, text_rows: list) -> dict:
     theirs = [r["runs"] for r in rows if r["store"] in OTHER_STORES]
     values["cmp.runs.others.min"] = str(min(theirs))
     values["cmp.runs.others.max"] = str(max(theirs))
+    values.update(tail_values(get, check))
+    return values
+
+
+def tail_values(get, check) -> dict:
+    """The write run length and the long tails the comparison text names."""
+    values = {}
+    writes = [get("distributed", "write", size) for size in (64, 256, 512, 1024, 4096, 8192, 65536)]
+    values["cmp.write.run.ms.min"] = f"{1000 * min(r['run_seconds_min'] for r in writes):.0f}"
+    values["cmp.write.run.ms.max"] = f"{1000 * max(r['run_seconds_max'] for r in writes):.0f}"
+    calls = {r["calls_per_run"] for r in writes}
+    check(len(calls) == 1, "every distributed write run made the same number of calls")
+    calls = calls.pop()
+    values["cmp.write.calls"] = thousands(calls)
+    values["cmp.write.tail"] = str(math.ceil(calls / 100))
+
+    # A lost packet costs Linux TCP at least this long before it is sent again.
+    rto_ms = 200
+    values["tcp.rto.min.ms"] = str(rto_ms)
+
+    def ms(row, field):
+        return f"{row[field] / 1000:.0f}"
+
+    for size in (8192, 65536):
+        row = get("valkey_tcp", "read-batch", size)
+        check(row["p99_micros_min"] > 0.95 * rto_ms * 1000,
+              f"every Valkey TCP batched run at {size} had a 99th percentile near {rto_ms} ms")
+        values[f"cmp.stall.valkey_tcp.{size}.min"] = ms(row, "p99_micros_min")
+        values[f"cmp.stall.valkey_tcp.{size}.max"] = ms(row, "p99_micros_max")
+        values[f"cmp.stall.valkey_tcp.{size}.runs"] = str(row["runs"])
+    for store in ("kvrocks", "cassandra"):
+        row = get(store, "read-batch", 65536)
+        check(row["p99_micros_max"] > 0.95 * rto_ms * 1000 and row["p99_micros_min"] < 100_000,
+              f"{store} had such a 99th percentile in one run at 64 KiB")
+        values[f"cmp.stall.{store}.65536.max"] = ms(row, "p99_micros_max")
+    rdma = get("valkey_rdma", "read-batch", 65536)
+    check(rdma["p99_micros_min"] > 30_000 and rdma["p99_micros_max"] < 60_000,
+          "Valkey over RDMA had tens of milliseconds in every batched run at 64 KiB")
+    for field, name in (("p99_micros_min", "min"), ("p99_micros_max", "max")):
+        values[f"cmp.stall.valkey_rdma.65536.{name}"] = ms(rdma, field)
+    values["cmp.stall.valkey_rdma.65536.runs"] = str(rdma["runs"])
+    point = get("valkey_rdma", "read", 65536)
+    check(point["p99_micros_max"] < 1000, "Valkey over RDMA point reads had no stall at 64 KiB")
+    values["cmp.read.valkey_rdma.65536.p50.min"] = f"{point['p50_micros_min']:.0f}"
+    values["cmp.read.valkey_rdma.65536.p50.max"] = f"{point['p50_micros_max']:.0f}"
     return values
 
 
@@ -313,6 +359,69 @@ def restore_values(restores: list) -> dict:
     return values
 
 
+def scaling_values(data: dict) -> dict:
+    """Numbers of the scaling text. The text's claims are checked here: a change
+    in the data stops the build."""
+    values = {}
+    fleets = {f["owners"]: f for f in data["fleets"]}
+
+    def median(owners: int, workload: str, field: str) -> float:
+        return statistics.median(r[field] for r in fleets[owners]["workloads"][workload]["runs"])
+
+    def check(condition: bool, claim: str) -> None:
+        if not condition:
+            raise ValueError(f"the data no longer says that {claim}: rewrite Section Q7")
+
+    check({1, 3} <= set(fleets), "one and three owners were measured")
+    for owners, fleet in fleets.items():
+        for workload, entry in fleet["workloads"].items():
+            key = f"scale.{workload}.{owners}"
+            values[f"{key}.kops"] = f"{median(owners, workload, 'keys_per_second') / 1000:.0f}"
+            values[f"{key}.us"] = f"{median(owners, workload, 'mean_micros'):.0f}"
+            values[f"{key}.times"] = (f"{median(owners, workload, 'keys_per_second') / median(1, workload, 'keys_per_second'):.1f}")
+        reads = [r for w in ("read-c64", "read-batch-k16-c16") for r in fleet["workloads"][w]["runs"]]
+        values[f"scale.devr.{owners}.min"] = f"{min(r['device_reads_per_value'] for r in reads):.2f}"
+        values[f"scale.devr.{owners}.max"] = f"{max(r['device_reads_per_value'] for r in reads):.2f}"
+        values[f"scale.cache.{owners}.gb"] = f"{statistics.median(r['owner_cache_bytes'] for r in reads) / 1e9:.0f}"
+        values[f"scale.batch.perowner.{owners}"] = (
+            f"{median(owners, 'read-batch-k16-c16', 'keys_per_second') / owners / 1000:.0f}")
+        values[f"scale.frame.{owners}"] = f"{median(owners, 'write-c64', 'keys_per_frame'):.0f}"
+        for workload in ("write-c64", "write-batch-k16-c16"):
+            values[f"scale.{workload}.{owners}.gbit"] = (
+                f"{median(owners, workload, 'wire_bytes_per_second') * 8 / 1e9:.0f}")
+    values["scale.write.requests.times"] = (
+        f"{median(3, 'write-c64', 'write_requests_per_second') / median(1, 'write-c64', 'write_requests_per_second'):.1f}")
+    # Five owners share 64 callers as well; the owner count is the only input.
+    for owners in (1, 3, 5):
+        values[f"scale.outstanding.{owners}"] = f"{64 / owners:.0f}"
+
+    campaign = data["campaign"]
+    one = median(1, "read-c64", "keys_per_second")
+    bound5 = 64 / (campaign["read_c1_mean_micros"] * 1e-6)
+    bound3 = 64 / (median(3, "read-c1", "mean_micros") * 1e-6)
+    check(bound5 < 5 * one, "the callers bound the five-owner point")
+    check(bound3 > 3 * one and median(3, "read-c64", "keys_per_second") < 3 * one,
+          "the callers alone do not explain the gap at three owners")
+    single = campaign["single_read_c64_calls_per_second"]
+    check(one < 0.3 * single and campaign["single_read_c64_device_reads_per_value"] > 0.8,
+          "one owner is far below one machine that reads from its SSD")
+    check(all(float(values[f"scale.devr.{o}.min"]) > 0.8 for o in fleets),
+          "owners read most values from their SSD")
+    values["scale.read.bound.3"] = f"{bound3 / 1000:.0f}"
+    values["scale.read.bound.5"] = f"{bound5 / 1000:.0f}"
+    values["camp.d.read-c1.mean"] = f"{campaign['read_c1_mean_micros']:.1f}"
+    values["camp.d.read-c64.kops"] = f"{campaign['read_c64_calls_per_second'] / 1000:.0f}"
+    values["scale.single.ssd"] = f"{100 * campaign['single_read_c64_device_reads_per_value']:.0f}"
+    for kind, workloads in (("single", ("read-c64", "write-c64")),
+                            ("readbatch", ("read-batch-k16-c16",)),
+                            ("writebatch", ("write-batch-k16-c16",))):
+        shares = [r["in_call"] for f in fleets.values() for w in workloads for r in f["workloads"][w]["runs"]]
+        check(min(shares) > 0.85, f"callers waited in {kind} calls almost all the time")
+        values[f"scale.incall.{kind}.min"] = f"{math.floor(100 * min(shares))}"
+        values[f"scale.incall.{kind}.max"] = f"{math.floor(100 * max(shares))}"
+    return values
+
+
 def main() -> int:
     rows = rows_by_key()
     cases = load("cases.json")
@@ -322,6 +431,8 @@ def main() -> int:
                  factor_values(rows), parallel_batch_values(rows), case_values(cases),
                  restore_values(restores)):
         values.update(part)
+
+    values.update(scaling_values(load("scaling-rows.json")))
 
     comparison = DATA / "comparison-rows.json"
     single_batch = "none"

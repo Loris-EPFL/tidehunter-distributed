@@ -25,7 +25,8 @@ import numpy as np
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
-from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter, NullLocator
+from matplotlib.ticker import (FuncFormatter, LogLocator, MaxNLocator, NullFormatter,
+                               NullLocator)
 
 import make_numbers
 
@@ -232,6 +233,44 @@ def plot_batches(rows_of: dict, single_batch_reads: list):
     save(fig, "eval-batches.pdf")
 
 
+def plot_owner_scaling(data: dict):
+    """Keys per second over the number of owners; dots are the repeats, the line
+    their median, the dotted line linear growth from one owner."""
+    fig, axes = plt.subplots(1, 2, figsize=(COLUMN, 1.75))
+    owners = [1, 3, 5]
+    blue = COLORS["distributed"]
+    fleets = sorted(data["fleets"], key=lambda f: f["owners"])
+    series = [("batches, 16 callers", "batch-k16-c16", "-", blue),
+              ("single keys, 64 callers", "c64", "--", "white")]
+    for ax, (title, kind) in zip(axes, (("Reads", "read"), ("Writes", "write"))):
+        for _, suffix, linestyle, face in series:
+            name = f"{kind}-{suffix}"
+            x = [f["owners"] for f in fleets]
+            runs = [[r["keys_per_second"] / 1000 for r in f["workloads"][name]["runs"]]
+                    for f in fleets]
+            medians = [float(np.median(r)) for r in runs]
+            ax.plot(x, medians, color=blue, marker="o", markerfacecolor=face, linestyle=linestyle)
+            for at, values in zip(x, runs):
+                ax.plot([at] * len(values), values, linestyle="none", marker="_",
+                        markersize=8, color="0.15", zorder=3)
+            ax.plot(owners, [medians[0] * n for n in owners], color="0.55", linestyle=":",
+                    linewidth=1.0)
+        ax.set_title(title, pad=11)
+        ax.set_xticks(owners)
+        ax.set_xlim(0.6, 5.4)
+        ax.set_ylim(bottom=0)
+        ax.yaxis.set_major_locator(MaxNLocator(5))
+        ax.set_xlabel("Owners")
+        better(ax, HIGHER)
+    axes[0].set_ylabel("kkeys/s")
+    figure_legend(fig, [Line2D([0], [0], color=blue, marker="o", markerfacecolor=face,
+                               linestyle=linestyle, label=label)
+                        for label, _, linestyle, face in series]
+                  + [Line2D([0], [0], color="0.55", linestyle=":", label="linear from one owner")],
+                  2)
+    save(fig, "eval-scaling.pdf")
+
+
 def plot_after_write(rows_of: dict):
     fig, axes = plt.subplots(1, 3, figsize=(FULL, 2.0))
     columns = [("calls_per_second", "kops/s", 1000, HIGHER),
@@ -374,7 +413,8 @@ def plot_sui_restore(runs: list):
             ax.plot([p[0] for p in points], [p[1] for p in points],
                     markersize=3.0, **arm_style(run["arm"]))
         ax.set_xlim(0, 42)
-        ax.set_ylim(bottom=0)
+        # Room above the highest point, so its marker is not cut.
+        ax.set_ylim(0, 1.12 * max(p[1] for run in runs for p in series(run)))
         ax.set_ylabel(ylabel)
         if note:
             better(ax, note)
@@ -403,9 +443,31 @@ def store_width(store: str) -> dict:
     return {"linewidth": 1.0, "markersize": 4.0, "zorder": 2}
 
 
+# Runs of a point that differ by more than this are drawn as a range.
+WIDE_RANGE = 2.0
+# A distributed point measured with other engine settings than the line's: not
+# joined to it.
+OTHER_SETTINGS = {"linestyle": "none", "marker": "o", "markersize": 6.0,
+                  "markerfacecolor": "white", "markeredgecolor": COLORS["distributed"],
+                  "markeredgewidth": 1.4, "zorder": 3}
+
+
+def other_settings(rows: dict) -> set:
+    """Keys of the distributed rows whose engine settings differ from most."""
+    settings = {k: (r["io_queues"], r["queue_depth"], r["fragment_bytes"])
+                for k, r in rows.items() if k[0] == "distributed" and "io_queues" in r}
+    if not settings:
+        return set()
+    values = list(settings.values())
+    usual = max(set(values), key=values.count)
+    return {k for k, v in settings.items() if v != usual}
+
+
 def compare_row(fig, axes, rows: dict, operation: str, ack: str | None, keys_per_call: int):
     """p50 and p99 latency, then throughput, of one operation over the value size.
-    A ring marks a throughput point where the client, not the store, set the rate."""
+    A ring marks a throughput point where the client, not the store, set the rate.
+    A thin vertical line shows the range of runs that differ by more than 2x."""
+    apart = other_settings(rows)
     columns = [("p50_micros", "p50, µs (log)", 1, LOWER),
                ("p99_micros", "p99, µs (log)", 1, LOWER),
                ("calls_per_second", "kkeys/s (log)" if keys_per_call > 1 else "kops/s (log)",
@@ -413,11 +475,20 @@ def compare_row(fig, axes, rows: dict, operation: str, ack: str | None, keys_per
     ticks = [64, 256, 1024, 4096, 16384, 65536]
     for ax, (metric, ylabel, scale, note) in zip(axes, columns):
         for store, (_, color, marker, face) in STORES.items():
-            points = sorted((size, row[metric] * scale) for (s, o, a, size), row in rows.items()
-                            if s == store and o == operation and (ack is None or a == ack))
+            mine = {k: row for k, row in rows.items()
+                    if k[0] == store and k[1] == operation and (ack is None or k[2] == ack)}
+            points = sorted((k[3], row[metric] * scale) for k, row in mine.items() if k not in apart)
             if points:
                 ax.plot(*zip(*points), color=color, marker=marker, markerfacecolor=face,
                         **store_width(store))
+            alone = [(k[3], row[metric] * scale) for k, row in mine.items() if k in apart]
+            if alone:
+                ax.plot(*zip(*alone), **OTHER_SETTINGS)
+            for k, row in mine.items():
+                low, high = row[f"{metric}_min"], row[f"{metric}_max"]
+                if high > WIDE_RANGE * low:
+                    ax.plot([k[3], k[3]], [low * scale, high * scale], color=color,
+                            linewidth=0.8, marker="_", markersize=5.0, zorder=2)
             limited = [(size, row[metric] * scale) for (s, o, a, size), row in rows.items()
                        if metric == "calls_per_second" and s == store and o == operation
                        and (ack is None or a == ack) and row.get("client_limited")]
@@ -455,6 +526,9 @@ def plot_comparison(data: dict):
         compare_row(fig, axes, rows, operation, None, keys)
         figure_legend(fig, handles, 4)
         save(fig, f"eval-compare-{name}.pdf")
+    # Only the write lines carry points measured with other engine settings.
+    if any(k[1] == "write" for k in other_settings(rows)):
+        handles.append(Line2D([0], [0], label="other engine settings", **OTHER_SETTINGS))
     fig = plt.figure(figsize=(FULL, 4.3))
     parts = fig.subfigures(2, 1)
     for part, ack, title in zip(parts, ("memory", "synced"),
@@ -483,6 +557,7 @@ def main() -> int:
     plot_write_setting(dist, setting)
     plot_fabric(dist)
     plot_sui_restore(load("restores.json"))
+    plot_owner_scaling(load("scaling-rows.json"))
     comparison = DATA / "comparison-rows.json"
     if comparison.exists():
         plot_comparison(load(comparison.name))
