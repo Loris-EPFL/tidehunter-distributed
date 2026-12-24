@@ -587,7 +587,10 @@ disk.} Both systems limited dirty pages to 2~GiB, with background writeback % co
 from 512~MiB. The coordinator's read cache, the value caches and Bloom filters % config
 were off.
 
-\paragraph{Workloads.} Each configuration was filled with about 350~GB of values % config
+\paragraph{Workloads.} The workloads described here are those of Q1 to Q5 and,
+where they apply, of Q7; the comparison of Section~\ref{sec:eval-compare} and the
+queue runs of Figure~\ref{fig:queues} state their own data and run lengths.
+Each configuration was filled with about 350~GB of values % config
 (\val{data.4k.gb}~GB at 4~KiB) under 32-byte keys, several times the page cache
 and a small part of one SSD. Each workload then ran in a new process that reopened
 the database and measured for 60~seconds. Keys were uniform, writes overwrote % config
@@ -906,7 +909,7 @@ to a third with five.
 \val{s.4k.sweep-read-c64.ops}, although it too read \val{scale.single.ssd}\% of its
 values from an SSD of the same type (measured). The runs of this section gave
 each owner four I/O queues, and these bound its rate: in a separate experiment
-with one owner and \val{queues.data.gb}~GB of 4~KiB values, reads with 64 callers
+with one owner, \val{queues.data.gb}~GB of 4~KiB values and runs of 60~seconds, reads with 64 callers
 grew from \val{queues.c64.4.first}{,}000 and \val{queues.c64.4.second}{,}000 per
 second with four queues to \val{queues.c64.8}{,}000 with eight and
 \val{queues.c64.16}{,}000 with sixteen, and batches of 16 with 16 callers from
