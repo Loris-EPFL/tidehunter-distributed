@@ -116,6 +116,21 @@ def publish_export(store, state, status='incomplete'):
     return package
 
 
+class StalledCoordinatorTest(unittest.TestCase):
+    def test_only_a_stale_heartbeat_ends_the_case(self):
+        state = {'run_id': 'bench-0123456789abcdef', 'source_sha256': 'a' * 64}
+        for age, stalled in ((30, False), (301, True), (None, False)):
+            with self.subTest(age=age), patch(
+                    'gcp_poweroff.heartbeat_epoch',
+                    return_value=None if age is None else time.time() - age):
+                check = manual._refuse_stalled_coordinator(object(), state, [{'id': '1'}])
+                if stalled:
+                    with self.assertRaisesRegex(RuntimeError, 'coordinator stalled'):
+                        asyncio.run(check)
+                else:
+                    asyncio.run(check)
+
+
 class CampaignLedgerGate(unittest.TestCase):
     def test_resume_requires_a_matching_passed_suite(self):
         receipt = dict(manifest_sha256='a' * 64, source_sha256='b' * 64)
