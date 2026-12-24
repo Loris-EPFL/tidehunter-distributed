@@ -62,7 +62,7 @@ _COUNTER_SUFFIX = re.compile(
 HARNESS_KEYS = frozenset((
     "checkpoint_compressed_bytes", "compressed_bytes", "control_requests", "device_read_bytes",
     "device_read_ops", "device_recovery_read_bytes", "device_write_bytes",
-    "device_write_ops", "disk_bytes", "live_max_inflight_requests",
+    "device_write_ops", "disk_bytes", "live_max_inflight_requests", "max_batch_bytes",
     "owner_anon_samples", "owner_cache_residency_bytes", "owner_cache_served_bytes",
     "owner_disk_total_bytes", "owner_write_bytes", "page_cache_residency_bytes",
     "read_ops", "ref_download_bytes", "requested_max_pending_bytes", "rss_anon_bytes",
