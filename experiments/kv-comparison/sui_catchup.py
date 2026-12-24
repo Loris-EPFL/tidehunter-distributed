@@ -7,6 +7,10 @@ The range after the warm-up is cut into equal parts; the same parts are
 compared between the distributed and the native arm.
 
 Job field `catch_up`: `warmup_checkpoints`, `ranges`, `range_checkpoints`.
+The desktop rehearsal also sets `restarts`, a list of `[signal, checkpoint]`
+that stops the node (`TERM` or `KILL`) and starts it again, `audit`, the state
+auditor that hashes both stores after the node ended, and `sample_seconds` and
+`env`, to slow a short replay down until it can be interrupted.
 Job field `sui_node_sha256`: digest of the sealed `runtime/bin/sui-node`, the
 one binary of both arms.
 """
@@ -152,6 +156,62 @@ def parts(samples, warmup, ends):
     return rows
 
 
+def audit(binary, restore_root, store_path, schema_root, directory):
+    """Row hashes of the two stores, read after the node ended."""
+    document = json.loads(Path(store_path).read_text())
+    result = {}
+    for name in OWNER_STORES:
+        relative = name[len("live/"):]
+        shape = Path(schema_root) / name / "shape.json"
+        rows = Path(directory) / "rows" / relative.replace("/", "-")
+        rows.mkdir(parents=True)
+        database = Path(restore_root) / name
+        argv = [str(binary)] + (
+            ["remote", str(database), str(shape), str(store_path), name]
+            if document["databases"] else ["native", str(database), str(shape)])
+        done = subprocess.run([*argv, f"--rows={rows}"], capture_output=True, text=True,
+                              timeout=900)
+        if done.returncode != 0:
+            raise CatchUpError(f"audit of {name}: {done.stderr[-2000:]}")
+        result[relative] = json.loads(done.stdout)["tables"]
+    (Path(directory) / "audit.json").write_text(json.dumps(result, indent=2, sort_keys=True))
+
+
+def table_rows(directory, store, name):
+    data = (Path(directory) / "rows" / store.replace("/", "-") / f"{name}.rows").read_bytes()
+    return {data[at:at + 32] for at in range(0, len(data), 32)}
+
+
+def compare_audits(first, second):
+    """Differences of the two arms' `audit.json`, and those that fail the proof.
+
+    The arms may differ in rows written ahead of the last executed checkpoint and
+    in superseded object versions; executed effects and the newest version of
+    every object may not.
+    """
+    audits = [json.loads((Path(path) / "audit.json").read_text()) for path in (first, second)]
+    differences, failures = [], []
+    for store in sorted(set(audits[0]) | set(audits[1])):
+        tables = [audit.get(store, {}) for audit in audits]
+        for table in sorted(set(tables[0]) | set(tables[1])):
+            if table not in tables[0] or table not in tables[1]:
+                failures.append(f"{store} {table}: only one arm has the table")
+                continue
+            names = [table] + (["objects.latest"] if table == "objects" else [])
+            for name in names:
+                if name == table and tables[0][table] == tables[1][table]:
+                    continue
+                rows = [table_rows(path, store, name) for path in (first, second)]
+                row = dict(store=store, table=name, rows=[len(part) for part in rows],
+                           only_first=len(rows[0] - rows[1]), only_second=len(rows[1] - rows[0]))
+                differences.append(row)
+                if name in ("executed_effects", "objects.latest") and (
+                        row["only_first"] or row["only_second"]):
+                    failures.append(f"{store} {name}: {row['only_first']} rows only in the "
+                                    f"first arm, {row['only_second']} only in the second")
+    return dict(differences=differences, failures=failures)
+
+
 def run(controller, job, case_id, directory, workspace, restore_root, input_root,
         deploy_root, deadline, monitor, stop_event, watchdog_event, phase_state,
         events, owner_hosts, digest_of):
@@ -176,17 +236,27 @@ def run(controller, job, case_id, directory, workspace, restore_root, input_root
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("SUI_SHARDED_WAL_", "SUI_PROTOCOL_CONFIG", "TH_"))}
     env.update(SUI_SHARDED_WAL_CONFIG=str(store_path), RUST_LOG="warn", RUST_BACKTRACE="1")
+    if job.get("chain_override"):
+        env["SUI_PROTOCOL_CONFIG_CHAIN_OVERRIDE"] = str(job["chain_override"])
+    env.update(job["catch_up"].get("env", {}))
+    sample_seconds = float(job["catch_up"].get("sample_seconds", SAMPLE_SECONDS))
     runtime_lib = package_root / "runtime/lib"
     if runtime_lib.is_dir():
         env["LD_LIBRARY_PATH"] = str(runtime_lib)
     argv = [str(binary), "--config-path", str(yaml_path),
             "--run-with-range-checkpoint", str(end)]
     memory_max = job.get("sui_tool_memory_max_mib")
-    if memory_max:
-        argv = ["systemd-run", "--scope", "--quiet", "--collect",
+
+    def command():
+        if not memory_max:
+            return argv
+        return ["systemd-run", "--scope", "--quiet", "--collect",
                 f"--unit=sui-catchup-{os.getpid()}-{time.monotonic_ns()}",
                 f"--property=MemoryMax={int(memory_max)}M", "--property=MemorySwapMax=0", "--",
                 "prlimit", "--nofile=524288:524288", *argv]
+
+    restarts = [(signal.Signals[f"SIG{name}"], int(at))
+                for name, at in job["catch_up"].get("restarts", [])]
 
     out = Path(directory) / "catch-up"
     out.mkdir(parents=True, exist_ok=True)
@@ -196,9 +266,15 @@ def run(controller, job, case_id, directory, workspace, restore_root, input_root
     began = time.monotonic()
     phase_state["phase"] = "catch_up"
     with log_path.open("wb") as log:
-        process = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, env=env,
-                                   cwd=workspace, start_new_session=True)
-        monitor.sui_pid = process.pid
+
+        def start():
+            node = subprocess.Popen(command(), stdout=log, stderr=subprocess.STDOUT, env=env,
+                                    cwd=workspace, start_new_session=True)
+            monitor.sui_pid = node.pid
+            return node
+
+        process = start()
+        resumed_at = None
         try:
             highest, highest_at = epoch_last, began
             owner_due = began
@@ -218,6 +294,10 @@ def run(controller, job, case_id, directory, workspace, restore_root, input_root
                         break
                 text = scrape()
                 value = None if text is None else metric(text, "last_executed_checkpoint")
+                if value is not None and resumed_at is None and value > 0:
+                    resumed_at = int(value)
+                    events.append(dict(name=f"PHASE_CATCHUP process executing from "
+                                            f"checkpoint={resumed_at}", seconds=now - began))
                 if value is not None:
                     if value > highest:
                         highest, highest_at = int(value), now
@@ -228,6 +308,20 @@ def run(controller, job, case_id, directory, workspace, restore_root, input_root
                         (out / f"boundary-{reached}.prom").write_text(text)
                         reached += 1
                     phase_state["checkpoint"] = int(value)
+                # Only interrupt a process that has executed checkpoints of its
+                # own, so that a restart is never hit while it is still opening.
+                if (restarts and resumed_at is not None and value is not None
+                        and value > resumed_at and highest >= restarts[0][1]
+                        and highest < end):
+                    how, at = restarts.pop(0)
+                    os.killpg(process.pid, how)
+                    code = process.wait(timeout=120)
+                    events.append(dict(name=f"PHASE_CATCHUP restart signal={how.name} "
+                                            f"checkpoint={highest} requested={at} exit={code}",
+                                       seconds=now - began))
+                    process = start()
+                    resumed_at = None
+                    highest_at = time.monotonic()
                 if now >= owner_due:
                     owner_due = now + OWNER_SAMPLE_SECONDS
                     events.append(dict(name=f"PHASE_CATCHUP checkpoint={highest} t={int(time.time())}",
@@ -237,7 +331,7 @@ def run(controller, job, case_id, directory, workspace, restore_root, input_root
                             index, {"action": "sui_restore_sample", "case_id": case_id,
                                     "host_index": index}, case=case_id, timeout=30)
                         owner_samples.append(dict(t=now - began, host_index=index, sample=row))
-                time.sleep(SAMPLE_SECONDS)
+                time.sleep(sample_seconds)
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -249,10 +343,18 @@ def run(controller, job, case_id, directory, workspace, restore_root, input_root
             (out / "samples.json").write_text(json.dumps(samples))
             (out / "owner-samples.json").write_text(json.dumps(owner_samples))
     highest = max((row["checkpoint"] for row in samples), default=epoch_last)
+    # A node that ends by itself with exit 0 has executed the bound of its range;
+    # it may stop serving metrics before the last scrape sees it.
+    if process.returncode == 0 and highest < end:
+        samples.append(dict(t=time.monotonic() - began, checkpoint=end, node=None))
+        highest = end
     result = dict(first=epoch_last + 1, warmup_last=warmup, last=end, reached=highest,
                   exit_code=process.returncode, wall_seconds=time.monotonic() - began,
                   parts=parts(samples, warmup, ends), directory="catch-up")
-    if highest < end:
+    if highest < end or process.returncode != 0 or restarts:
         tail = log_path.read_bytes()[-2000:].decode("utf-8", "replace")
-        raise CatchUpError(f"node ended at {highest} of {end}, exit {process.returncode}: {tail}")
+        raise CatchUpError(f"node ended at {highest} of {end}, exit {process.returncode}, "
+                           f"restarts left {len(restarts)}: {tail}")
+    if job["catch_up"].get("audit"):
+        audit(job["catch_up"]["audit"], restore_root, store_path, job["catch_up"]["schema_dir"], out)
     return result

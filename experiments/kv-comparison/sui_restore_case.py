@@ -139,7 +139,9 @@ def _collect_effective_settings(job, restore_root, directory, receipt,
         )
         database_dir = next((path for path in candidates if path.is_dir()), None)
         if namespace in unused:
-            if database_dir is not None:
+            # The catch-up node creates its own local epoch stores; that the
+            # owners saw no request for them is still checked below.
+            if database_dir is not None and "catch_up" not in job:
                 errors.append(f"{namespace}: declared unused, but the restore created it")
             errors.extend(_unused_store_errors(namespace, receipt, owner_hosts))
             continue
@@ -566,7 +568,7 @@ def _prepare_deploy(config, job, workspace, restore_root, schema, shape_yamls):
         shape_yamls=shape_yamls, hosts=hosts, port=int(job.get("port", 25000)),
         transport=transport, coordinator_cache=0, shard_cache=0,
         guest_root=deploy_root, owners=len(hosts),
-        owner_wal="paper", live_transport=live_transport,
+        owner_wal=job.get("owner_wal", "paper"), live_transport=live_transport,
         live_addresses=live_hosts,
         memory_gauge_interval_secs=job.get("memory_gauge_interval_secs"),
         max_pending_bytes=job.get("max_pending_bytes"))
@@ -1115,7 +1117,7 @@ def _restore_command(config, job, deploy_root, input_root, restore_root):
         raise ValueError("sealed sui-tool sha256 differs from the reviewed job")
     epoch = int(job["epoch"])
     network = job.get("network", "mainnet")
-    if network not in ("mainnet", "testnet", "devnet", "localnet"):
+    if network not in ("mainnet", "testnet", "devnet", "localnet", "unknown"):
         raise ValueError("unsupported Sui network")
     argv = [str(binary), "download-formal-snapshot",
             "--epoch", str(epoch),
@@ -1128,6 +1130,9 @@ def _restore_command(config, job, deploy_root, input_root, restore_root):
             "--num-parallel-downloads", str(int(job.get("num_parallel_downloads", 32))),
             "--num-parallel-chunks", str(int(job.get("num_parallel_chunks", 8))),
             "--metrics-port", str(int(job.get("metrics_port", 19189)))]
+    if network == "unknown":
+        # A local chain has no default bucket, and a file snapshot needs a name.
+        argv += ["--snapshot-bucket", "local"]
     if job.get("num_verify_threads") is not None:
         value = job["num_verify_threads"]
         if type(value) is not int or value <= 0:
