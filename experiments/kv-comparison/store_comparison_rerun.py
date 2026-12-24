@@ -102,6 +102,18 @@ def _cell_order():
     return cells
 
 
+def client_shards(size, profile):
+    """The client scheduling loops of the cell's old partner row.
+
+    The point and batched reads at 64, 256, 1024, 8192 and 65536 bytes are set
+    against the 3-7 November matrix, whose client ran one loop. Every other cell
+    ran 16: the F2 and F2b rows (reads at 512 and 4096, memory writes at 512,
+    1024, 4096 and 65536). Writes at 64, 256 and 8192 have no memory-write
+    partner and keep 16.
+    """
+    return 1 if profile != "write-concurrent" and size in OLD_SIZES else 16
+
+
 def _normalise_new(job):
     job = copy.deepcopy(job)
     backend = job["backend"]
@@ -150,6 +162,7 @@ def make_new_jobs(repeats, repeat_estimate_seconds=None, engines=RERUN_ENGINES):
                 if backend not in engines:
                     continue
                 job = _normalise_new(job)
+                job["client_shards"] = client_shards(size, profile)
                 job["case_id"] = (
                     f"S{repeat:02d}-{index:02d}-{position}-{backend}-{size}-{profile}-r{repeat}"
                 )
@@ -352,7 +365,7 @@ def preflight(jobs, labels, diffs, repeats, repeat_estimate_seconds=None):
             continue
         changed = {item["field"] for item in d["changed_fields"]}
         allowed = {"case_id", "durability_tier", "native_durability", "native_read_width",
-                   "read_lanes", "repeat_estimate_seconds"}
+                   "read_lanes", "repeat_estimate_seconds", "client_shards"}
         # repeat_estimate_seconds is the reviewed repeat-boundary guard field;
         # selection/owner_count/value_cache_size are added by the launch
         # selection after this matrix builder and are reported separately.
