@@ -17,9 +17,11 @@ import base64
 import hashlib
 import http.client
 import io
+import gzip
 import json
 import math
 import os
+import queue
 import fabric_counters
 import matched_settings
 from pathlib import Path
@@ -1443,8 +1445,8 @@ def _parse_adapter_metrics(text):
     return {"totals": totals, "namespaces": namespaces}
 
 
-def _scrape_adapter_metrics(port, *, timeout=ADAPTER_METRICS_TIMEOUT_SECONDS):
-    """Read the local Sui tool Prometheus endpoint once; missing means unavailable."""
+def _fetch_metrics(port, timeout):
+    """The local Sui tool `/metrics` page, or None when it is not served."""
     try:
         connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
         try:
@@ -1452,11 +1454,105 @@ def _scrape_adapter_metrics(port, *, timeout=ADAPTER_METRICS_TIMEOUT_SECONDS):
             response = connection.getresponse()
             if response.status != 200:
                 return None
-            body = response.read(8 * 1024 * 1024)
+            return response.read(8 * 1024 * 1024)
         finally:
             connection.close()
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+
+
+# sui-tool dumps jemalloc heap profiles when SUI_TOOL_HEAP_DIR is set.
+HEAP_DIAGNOSTIC_ENV = {
+    "_RJEM_MALLOC_CONF": "prof:true,prof_active:true,lg_prof_sample:21",
+    "TH_MEMORY_GAUGE_INTERVAL_SECS": "10",
+}
+HEAP_SCRAPE_SECONDS = 10
+HEAP_STATS_EVERY = 6
+
+
+class _HeapDiagnostics:
+    """Upload heap dumps, allocator statistics and `/metrics` while sui-tool runs.
+
+    The run can end at the memory limit, so each file goes to the bucket as soon
+    as it exists. An upload failure is recorded and never ends the case."""
+
+    def __init__(self, controller, case_id, directory, metrics_port, phase_state, api_module):
+        self.controller = controller
+        self.prefix = controller.config["prefix"] + "/results/heap/" + case_id + "/"
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.metrics_port = metrics_port
+        self.phase_state = phase_state
+        self.api = api_module
+        self.uploaded = set()
+        self.dumps = queue.Queue()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def env(self):
+        return {"SUI_TOOL_HEAP_DIR": str(self.directory), **HEAP_DIAGNOSTIC_ENV}
+
+    def line(self, line):
+        if line.startswith("HEAP_DUMP "):
+            self.dumps.put(Path(line[len("HEAP_DUMP "):].strip()))
+
+    def close(self):
+        self.dumps.put(None)
+        self.thread.join(timeout=600)
+        for path in sorted(self.directory.iterdir()):
+            self._upload(path)
+
+    def _loop(self):
+        tick = 0
+        next_tick = time.monotonic()
+        while True:
+            try:
+                dump = self.dumps.get(timeout=max(0.0, next_tick - time.monotonic()))
+            except queue.Empty:
+                self._tick(tick)
+                tick += 1
+                next_tick = time.monotonic() + HEAP_SCRAPE_SECONDS
+                continue
+            if dump is None:
+                return
+            for path in sorted(dump.parent.glob(dump.stem + ".*")):
+                self._upload(path)
+
+    def _tick(self, tick):
+        try:
+            body = _fetch_metrics(self.metrics_port, ADAPTER_METRICS_TIMEOUT_SECONDS)
+            if body is not None:
+                path = self.directory / f"metrics-{tick:05d}.txt.gz"
+                path.write_bytes(gzip.compress(body, compresslevel=1))
+                self._upload(path)
+            stats = self.directory / "stats.tsv"
+            if tick % HEAP_STATS_EVERY == 0 and stats.is_file():
+                path = self.directory / f"stats-{tick:05d}.tsv"
+                shutil.copyfile(stats, path)
+                self._upload(path)
+        except OSError as error:
+            self.phase_state["heap_upload_error"] = repr(error)[:256]
+
+    def _upload(self, path):
+        if path.name in self.uploaded or not path.is_file():
+            return
+        try:
+            self.api.upload_object(self.controller.clients, self.controller.config,
+                                   self.prefix + path.name, path)
+        except Exception as error:
+            self.phase_state["heap_upload_error"] = repr(error)[:256]
+            return
+        self.uploaded.add(path.name)
+
+
+def _scrape_adapter_metrics(port, *, timeout=ADAPTER_METRICS_TIMEOUT_SECONDS):
+    """Read the local Sui tool Prometheus endpoint once; missing means unavailable."""
+    body = _fetch_metrics(port, timeout)
+    if body is None:
+        return None
+    try:
         text = body.decode("utf-8")
-    except (OSError, ValueError, UnicodeError, http.client.HTTPException):
+    except UnicodeError:
         return None
     parsed = _parse_adapter_metrics(text)
     engine_memory = _parse_engine_memory(text)
@@ -1729,9 +1825,15 @@ def _oom_killed(pid, kernel_log):
 
 def _run_restore_process(controller, job, workspace, deploy_root, input_root,
                         restore_root, phase_state, stop_event, watchdog_event,
-                        watchdog_reason, receipt, deadline, monitor, *, events=None):
+                        watchdog_reason, receipt, deadline, monitor, *, events=None,
+                        api_module=None):
     binary, argv, env = _restore_command(controller.config, job, deploy_root,
                                          input_root, restore_root)
+    heap = None
+    if job.get("heap_diagnostics"):
+        heap = _HeapDiagnostics(controller, job["case_id"], workspace / "heap",
+                                job.get("metrics_port", 19189), phase_state, api_module)
+        env.update(heap.env())
     receipt["effective_environment"] = matched_settings.capture_environment(env)
     log_path = workspace / "logs" / "sui-tool.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1816,6 +1918,8 @@ def _run_restore_process(controller, job, workspace, deploy_root, input_root,
                         while b"\n" in buffer:
                             raw, buffer = buffer.split(b"\n", 1)
                             line = raw.decode("utf-8", "replace")
+                            if heap is not None:
+                                heap.line(line)
                             event = _parse_restore_line(line, time.monotonic() - began)
                             if event is not None:
                                 events.append(event)
@@ -1871,6 +1975,8 @@ def _run_restore_process(controller, job, workspace, deploy_root, input_root,
             except Exception:
                 pass
             time.sleep(0.5)
+            if heap is not None:
+                heap.close()
     phase_state["phase_seconds"] = round(time.monotonic() - began, 3)
     if (rc == -signal.SIGKILL and job.get("sui_tool_memory_max_mib")
             and not (timed_out or watchdog_triggered or throughput_triggered
@@ -2099,7 +2205,8 @@ def run_case(controller, job, api_module):
         rc, restore_monitor, events, counters = _run_restore_process(
             controller, job, workspace, deploy_root, input_root, restore_root,
             phase_state, stop_event, watchdog_event, watchdog_reason,
-            receipt, restore_deadline, restore_monitor, events=events)
+            receipt, restore_deadline, restore_monitor, events=events,
+            api_module=api_module)
         receipt["between_phase"]["after"] = _between_phase_sample(
             controller, case_id, owner_hosts)
         restore_info = receipt.get("restore") or {}
@@ -2115,6 +2222,9 @@ def run_case(controller, job, api_module):
             if "memory_limit_kill_mib" in receipt:
                 raise RuntimeError("memory limit: the kernel killed sui-tool at MemoryMax "
                                    f"{receipt['memory_limit_kill_mib']} MiB")
+            if watchdog_event.is_set():
+                raise RuntimeError("memory limit: the guest watchdog stopped sui-tool: "
+                                   + "; ".join(watchdog_reason))
             guard = ((restore_info.get("strict_verify") or {}).get("guard") or {})
             if guard.get("triggered"):
                 raise RuntimeError(

@@ -151,10 +151,11 @@ W2_JOB = {
     "num_parallel_ingest": 14,
     "sample_interval_seconds": 60,
     "memory_reserve_gib": 8,
-    # sui-tool's cgroup limit in both arms. A z4m-highmem-16 has 119.4 GiB; 110 GiB
-    # leaves the host 9.4 GiB and the native arm's 71.5 GiB peak 38 GiB of page
-    # cache before reclaim starts.
-    "sui_tool_memory_max_mib": 110 * 1024,
+    # sui-tool's cgroup limit in both arms. A z4m-highmem-16 has 119.4 GiB; 108 GiB
+    # leaves the host 11.4 GiB, more than the 8 GiB the watchdog keeps free.
+    "sui_tool_memory_max_mib": 108 * 1024,
+    # Heap profiles, allocator statistics and /metrics, uploaded while it runs.
+    "heap_diagnostics": True,
     "expected_objects": 772600000,
     "sui_tool_sha256": W2_SUI_TOOL_SHA256,
 }

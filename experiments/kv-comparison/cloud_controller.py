@@ -8750,7 +8750,9 @@ class Controller:
                                 fatal = "the engine returned wrong data: " + failure
                             elif self.case_attempt == 2 and "storage provider" in failure:
                                 fatal = "an owner cannot start: " + failure
-                            retry = fatal is None and self.case_attempt == 1
+                            # A second run would only reach the memory limit again.
+                            retry = (fatal is None and self.case_attempt == 1
+                                     and "memory limit:" not in failure)
                         # The report row is bound before the checkpoint so the
                         # archive carries it and no later report re-reads samples.
                         if not retry:
