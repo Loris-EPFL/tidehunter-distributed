@@ -29,10 +29,13 @@ W1B = "fair_nextfleet_w1b"
 W3A = "fair_nextfleet_w3a"
 W3B = "fair_nextfleet_w3b"
 W2N = "fair_sui_restore_native"
+# The old store-comparison cases on both engines; launched alone, so it is in no pair.
+STORE = "fair_store_rerun"
 PAPER_SELECTIONS = (W1A, W1B, W3A, W3B)
 SELECTIONS = (W2, W1A, W1B, W3A, W3B, W2N)
 PROFILE = "next-fleet"
 SUI_PROFILE = "sui-restore"
+STORE_PROFILE = "store-rerun"
 LAUNCH_ORDER = ("w2", "w2n", "w1a", "w1b", "w3a", "w3b")
 PINNED_IMAGE_RECEIPT = {W1B: W1A, W3A: W1A, W3B: W1A}
 RESTORE_PINNED_IMAGE_RECEIPT = {W2N: W2}
@@ -83,8 +86,16 @@ SUI_NATIVE_FLEET = {
     "window": 2, "host_setup": dict(device_tier._NATIVE_HOST_SETUP),
     "fills": (),
 }
+STORE_FLEET = {
+    "key": "store", "selection": STORE, "label": "store-rerun", "hosts": 6, "owners": 5,
+    "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
+    "backend": "tidehunter_nvme_rdma", "backends": ("tidehunter_nvme_rdma", "native"),
+    "client_backend": None, "mode": "standard-with-live-nvmeof", "group": "STORE",
+    "window": 7, "host_setup": dict(device_tier._DIST_HOST_SETUP),
+    "fills": (),
+}
 FLEETS = (SUI_FLEET, DIST_FLEET, W1B_FLEET, NATIVE_FLEET, W3B_FLEET,
-          SUI_NATIVE_FLEET)
+          SUI_NATIVE_FLEET, STORE_FLEET)
 FLEET_BY_KEY = {fleet["key"]: fleet for fleet in FLEETS}
 FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS}
 FILL_RATES = device_tier.DEVICE_FILL_RATES
@@ -119,6 +130,13 @@ PLAN_MARGIN = device_tier.PLAN_RESERVATION_MARGIN
 MIN_RESERVATION_HOURS = device_tier.PLAN_MIN_RESERVATION_HOURS
 MAX_RESERVATION_HOURS = device_tier.PLAN_MAX_RESERVATION_HOURS
 W2_MODELED_SECONDS = (45 + 65) * 60
+# The store window is a fixed two hours: the controller starts a repeat only
+# while its measured estimate fits, so the whole reservation is priced.
+STORE_RESERVATION_HOURS = 2
+STORE_CASE_DEADLINE_SECONDS = 1800
+# Wall seconds of one 38-case repeat, measured in the rehearsal. It is stamped on
+# the first job of each repeat; None launches nothing.
+STORE_REPEAT_ESTIMATE_SECONDS = None
 W2_RESERVATION_HOURS = 4
 W2_DEADLINE_SECONDS = 4 * 3600
 W2_SUI_TOOL_SHA256 = "df4df0d577686005bfcfafc76ed0146975df8252a44e63ce0dc89e10cb640894"
@@ -269,6 +287,18 @@ def _sui_jobs(fleet):
     return [job]
 
 
+def _store_jobs(fleet):
+    import store_comparison_rerun
+    jobs = store_comparison_rerun.make_new_jobs(store_comparison_rerun.MAX_REPEATS,
+                                                STORE_REPEAT_ESTIMATE_SECONDS)
+    for job in jobs:
+        # What a fair cell on a five-owner fleet must state; the native engine
+        # still runs on the coordinator alone.
+        job.update(selection=fleet["selection"], owner_count=fleet["owners"],
+                   value_cache_size=0)
+    return jobs
+
+
 _CACHE = {}
 
 
@@ -277,8 +307,12 @@ def fleet_cells(selection):
     if fleet is None:
         raise ValueError("not a next-fleet selection: " + str(selection))
     if selection not in _CACHE:
-        jobs = (_sui_jobs(fleet) if fleet["key"] in ("w2", "w2n")
-                else _device_jobs(fleet))
+        if fleet["key"] == "store":
+            jobs = _store_jobs(fleet)
+        elif fleet["key"] in ("w2", "w2n"):
+            jobs = _sui_jobs(fleet)
+        else:
+            jobs = _device_jobs(fleet)
         if selection in (W1A, W1B):
             jobs.insert(0, _probe_job(jobs[0]))
         ids = [job["case_id"] for job in jobs]
@@ -371,6 +405,8 @@ def _model_fleet_key(fleet):
 def selection_profile(selection):
     if selection in (W2, W2N):
         return SUI_PROFILE
+    if selection == STORE:
+        return STORE_PROFILE
     if selection in PAPER_SELECTIONS:
         return PROFILE
     raise ValueError("not a next-fleet selection: " + str(selection))
@@ -428,6 +464,8 @@ def modeled_case_seconds(selection, value_size, workloads=None):
 def _modeled_seconds(fleet, cells):
     if fleet["key"] in ("w2", "w2n"):
         return W2_MODELED_SECONDS
+    if fleet["key"] == "store":
+        return STORE_RESERVATION_HOURS * 3600
     return sum(PLAN_PROBE_SECONDS if cell.get("probe") else
                modeled_case_seconds(fleet["selection"], cell["value_size"],
                                     cell["paper"]["workloads"])
@@ -437,6 +475,8 @@ def _modeled_seconds(fleet, cells):
 def _reservation_hours(fleet, cells):
     if fleet["key"] in ("w2", "w2n"):
         return W2_RESERVATION_HOURS
+    if fleet["key"] == "store":
+        return STORE_RESERVATION_HOURS
     modeled_hours = (_modeled_seconds(fleet, cells) + PLAN_FLEET_SECONDS) / 3600
     hours = max(MIN_RESERVATION_HOURS, math.ceil(modeled_hours * PLAN_MARGIN))
     if hours + 1e-9 < modeled_hours * PLAN_MARGIN:
@@ -451,6 +491,8 @@ def _case_deadline_seconds(selection, cells):
     fleet = FLEET_BY_SELECTION[selection]
     if fleet["key"] in ("w2", "w2n"):
         return W2_DEADLINE_SECONDS
+    if fleet["key"] == "store":
+        return STORE_CASE_DEADLINE_SECONDS
     modeled = max(modeled_case_seconds(selection, cell["value_size"],
                                        cell["paper"]["workloads"])
                   for cell in cells if not cell.get("probe"))
@@ -467,13 +509,16 @@ def cloud_spec(selection, drops=()):
         "schema_version": 1, "suite": "kv", "mode": fleet["mode"],
         "selection": selection, "matrix_sha256": fair_campaign._canonical(cells),
         "drops": list(drops), "job_count": len(cells), "max_cases": len(cells),
-        "seed": 1775, "repeats": 1, "backends": [fleet["backend"]],
+        "seed": 1775, "repeats": 1,
+        "backends": list(fleet.get("backends", (fleet["backend"],))),
         "keys": 4096, "direct_control_arm": True,
         "machine_type": fleet["machine"],
         "case_deadline_seconds": _case_deadline_seconds(selection, cells),
         "hard_deadline_seconds": hours * 3600,
         "export_reserve_seconds": fair_campaign.EXPORT_RESERVE_SECONDS,
-        "max_extension_seconds": fair_campaign.MAX_EXTENSION_SECONDS,
+        # The store window has a fixed money limit, so it is never extended.
+        "max_extension_seconds": (0 if fleet["key"] == "store"
+                                  else fair_campaign.MAX_EXTENSION_SECONDS),
         "reservation_hours": hours, "owner_hosts": fleet["owners"],
         # A failed case is retried once and then listed; the window stops only on an
         # infrastructure error, a failed check case or wrong data.
@@ -516,7 +561,7 @@ def _window(fleet, drops=()):
     modeled = _modeled_seconds(fleet, cells)
     hours = _reservation_hours(fleet, cells)
     spec = cloud_spec(fleet["selection"], drops)
-    overhead = 0 if fleet["key"] in ("w2", "w2n") else PLAN_FLEET_SECONDS
+    overhead = 0 if fleet["key"] in ("w2", "w2n", "store") else PLAN_FLEET_SECONDS
     window = {
         "fleet": fleet["selection"], "window": fleet["window"],
         "machine": fleet["machine"], "hosts": fleet["hosts"],
@@ -552,7 +597,7 @@ def _quote(window):
 
 def _estimated_cents(window, campaign):
     seconds = window["modeled_seconds"] + (
-        0 if window["spec"].get("selection") in (W2, W2N) else PLAN_FLEET_SECONDS)
+        0 if window["spec"].get("selection") in (W2, W2N, STORE) else PLAN_FLEET_SECONDS)
     return parallel_campaign._price_cents(
         seconds, window["hosts"], window["machine"], campaign)
 
@@ -640,8 +685,9 @@ def plan(*, value=None, spent_cents=0, rows=None):
     campaign = fair_campaign.fair_budget_document(
         value, selection=FLEET_BY_KEY[LAUNCH_ORDER[0]]["selection"])["campaign"]
     planned, spent = [], spent_cents
-    order = [key for key in LAUNCH_ORDER
-             if rows is None or FLEET_BY_KEY[key]["selection"] in rows]
+    order = (list(LAUNCH_ORDER) if rows is None else
+             [key for key in (*LAUNCH_ORDER, "store")
+              if FLEET_BY_KEY[key]["selection"] in rows])
     for rank, key in enumerate(order, start=1):
         fleet = FLEET_BY_KEY[key]
         window = _window(fleet, () if rows is None else rows[fleet["selection"]])
