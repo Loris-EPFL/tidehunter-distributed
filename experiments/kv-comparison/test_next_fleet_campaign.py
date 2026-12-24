@@ -363,5 +363,31 @@ class NextFleetCampaignTest(unittest.TestCase):
         self.assertEqual(campaign.fleet_cells(campaign.W2N)[0]["sui_tool_sha256"],
                          campaign.W2N_SUI_TOOL_SHA256)
 
+class SuiNodeWindowTest(unittest.TestCase):
+    PINS = {"sui_node_sha256": "a" * 64, "node_memory_max_mib": 65536,
+            "chain": {"input_uri": "gs://b/chain", "manifest_sha256": "b" * 64,
+                      "stop_checkpoint": 100}}
+
+    def test_a_node_window_is_built_only_with_pins(self):
+        with self.assertRaisesRegex(ValueError, "not pinned"):
+            campaign.cloud_spec(campaign.SUI_VALIDATOR)
+        with mock.patch.object(campaign, "SUI_NODE_PINS", self.PINS):
+            for selection, hosts, ceiling_limit in ((campaign.SUI_VALIDATOR, 4, 8000),):
+                with self.subTest(selection):
+                    spec = fair_campaign.cloud_spec(selection)
+                    self.assertEqual(spec, fair_campaign.admit_guest_spec(spec) and spec)
+                    self.assertEqual((spec["owner_hosts"] + 1, spec["reservation_hours"]),
+                                     (hosts, 3))
+                    window = campaign.plan(rows={selection: ()})["windows"]
+                    self.assertEqual([row["launchable"] for row in window], [True])
+                    self.assertLess(window[0]["budget"]["ceiling_cents"], ceiling_limit)
+                    job = campaign.fleet_cells(selection)[0]
+                    self.assertEqual((job["owner_count"], job["chain"]["stop_checkpoint"]),
+                                     (2, 100))
+
+    def test_the_six_window_set_does_not_change(self):
+        self.assertEqual(len(campaign.plan()["windows"]), 6)
+
+
 if __name__ == "__main__":
     unittest.main()

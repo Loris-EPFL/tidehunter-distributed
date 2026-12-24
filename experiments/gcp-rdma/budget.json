@@ -18,6 +18,10 @@
     "ceiling_numer": 14500,
     "ceiling_denom": 11834,
     "selection_caps": {
+      "fair_sui_node_validator": {
+        "cap_usd": 2700.0,
+        "watch_stop_usd": 2700.0
+      },
       "fair_sui_restore": {
         "cap_usd": 2700.0,
         "watch_stop_usd": 2700.0
