@@ -150,9 +150,9 @@ pub(crate) fn local_address_to(peer: (&str, u16)) -> Option<IpAddr> {
 
 const DEVICE_ROOT: &str = "/sys/class/infiniband";
 
-/// The devices under `root` with a GID of `address`. RoCE and InfiniBand list
-/// the addresses of their interfaces as GIDs; iWARP does not, and then none is
-/// named. An unreadable entry names nothing.
+/// The devices under `root` with a GID of `address`. RoCE lists the addresses
+/// of its interfaces as GIDs; InfiniBand GIDs name ports and iWARP GIDs MAC
+/// addresses, so on them none is named. An unreadable entry names nothing.
 pub(crate) fn devices_serving(root: &Path, address: IpAddr) -> Vec<String> {
     let wanted = match address {
         IpAddr::V4(address) => address.to_ipv6_mapped(),
