@@ -421,6 +421,13 @@ def scaling_values(data: dict) -> dict:
     check(min(others) > 0.89 and median_of(big, 3, "read-batch-k16-c16", "in_call") < 0.85,
           "16 KiB callers were outside calls mostly in batched reads with three owners")
     values["scale16.incall.other.min"] = f"{math.floor(100 * min(others))}"
+    reads = [r for w in ("read-c64", "read-batch-k16-c16") for r in big[3]["workloads"][w]["runs"]]
+    rates = [r["keys_per_second"] * 16384 * 8 / 1e9 for r in reads]
+    check(min(rates) > 45 and max(r["client_cpu"] for r in reads) < 0.5,
+          "16 KiB reads with three owners reached about 50 Gbit/s on an idle coordinator")
+    values["scale16.read.gbit.3.min"] = f"{min(rates):.0f}"
+    values["scale16.read.gbit.3.max"] = f"{max(rates):.0f}"
+    values["scale16.read.cpu.3.max"] = f"{math.ceil(100 * max(r['client_cpu'] for r in reads))}"
     for workload in ("write-c64", "write-batch-k16-c16"):
         check(median_of(big, 3, workload, "wire_bytes_per_second") * 8 > 25e9,
               f"16 KiB {workload} traffic is near the egress limit with three owners")

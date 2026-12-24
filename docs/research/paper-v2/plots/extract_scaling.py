@@ -78,6 +78,8 @@ def run_row(tf: tarfile.TarFile, phase: dict) -> dict:
         "mean_micros": mean_us,
         # Share of the measured time the callers spent inside calls.
         "in_call": float(raw["calls_per_second"]) * mean_us / 1e6 / callers,
+        # Share of the coordinator's processors the benchmark process used.
+        "client_cpu": phase["client_cpu_utilisation"],
     }
     if name.startswith("read"):
         row["device_reads_per_value"] = phase["device_read_ops"] / keys

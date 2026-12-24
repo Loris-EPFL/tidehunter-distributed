@@ -244,6 +244,7 @@ def plot_owner_scaling(data: dict):
     blue = COLORS["distributed"]
     series = [("batches, 16 callers", "batch-k16-c16", "-", blue),
               ("single keys, 64 callers", "c64", "--", "white")]
+    ringed = False
     for row, (axes, size) in enumerate(zip(grid, sizes)):
         fleets = sorted((f for f in data["fleets"] if f["value_size"] == size),
                         key=lambda f: f["owners"])
@@ -259,6 +260,12 @@ def plot_owner_scaling(data: dict):
                 for at, values in zip(x, runs):
                     ax.plot([at] * len(values), values, linestyle="none", marker="_",
                             markersize=8, color="0.15", zorder=3)
+                # Ringed where the callers were often outside calls: the client,
+                # not the owners, may set the rate there.
+                for at, median, f in zip(x, medians, fleets):
+                    if np.median([r["in_call"] for r in f["workloads"][name]["runs"]]) < 0.85:
+                        ax.plot([at], [median], **CLIENT_LIMITED)
+                        ringed = True
                 ax.plot(owners, [medians[0] * n for n in owners], color="0.55",
                         linestyle=":", linewidth=1.0)
             if row == 0:
@@ -271,11 +278,13 @@ def plot_owner_scaling(data: dict):
             ax.yaxis.set_major_locator(MaxNLocator(5))
             better(ax, HIGHER)
         axes[0].set_ylabel(f"{size_label(size)}\nkkeys/s")
-    figure_legend(fig, [Line2D([0], [0], color=blue, marker="o", markerfacecolor=face,
-                               linestyle=linestyle, label=label)
-                        for label, _, linestyle, face in series]
-                  + [Line2D([0], [0], color="0.55", linestyle=":", label="linear from one owner")],
-                  2)
+    handles = [Line2D([0], [0], color=blue, marker="o", markerfacecolor=face,
+                      linestyle=linestyle, label=label)
+               for label, _, linestyle, face in series]
+    handles.append(Line2D([0], [0], color="0.55", linestyle=":", label="linear from one owner"))
+    if ringed:
+        handles.append(Line2D([0], [0], label="client-limited rate", **CLIENT_LIMITED))
+    figure_legend(fig, handles, 2)
     save(fig, "eval-scaling.pdf")
 
 
