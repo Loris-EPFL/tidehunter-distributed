@@ -117,7 +117,7 @@ CASE_ID = re.compile(r"[A-Za-z0-9_-]{1,160}")
 # The local route keeps the five-owner fleet, but a cell may address one or two
 # logical owners inside it. The reviewed fleet path still admits only exact
 # reviewed cases; see TH_LOCAL_UNREVIEWED_CELLS.
-LOCAL_OWNER_COUNTS = (1, 2, OWNER_COUNT)
+LOCAL_OWNER_COUNTS = (1, 2, 3, OWNER_COUNT)
 TAG = re.compile(r"[a-z0-9][a-z0-9-]{0,11}")
 
 
@@ -359,7 +359,7 @@ def rehearsal_owner_count(job):
         raise RehearsalError(
             "a cell with a non-default owner count needs TH_LOCAL_UNREVIEWED_CELLS=1")
     if count not in LOCAL_OWNER_COUNTS:
-        raise RehearsalError("the local rehearsal admits 1, 2 or 5 owners")
+        raise RehearsalError("the local rehearsal admits 1, 2, 3 or 5 owners")
     return count
 
 
@@ -2337,6 +2337,10 @@ def qualification_cell(job):
     small["measurement_seconds"] = None
     small["warmup_seconds"] = None
     small["offered_ops_per_second"] = None
+    # A paper cell states its load inside its paper block, not on the job.
+    small.pop("paper", None)
+    small.setdefault("distribution", "uniform")
+    small.setdefault("concurrency", 1)
     return small
 
 
@@ -2763,6 +2767,11 @@ def driver_argv(*, image, engine, binary, libs, tag, inner, extra_mounts=()):
                 "TH_REHEARSAL_COORDINATOR_CPUS", "TH_LOCAL_UNREVIEWED_CELLS"):
         if os.environ.get(key):
             forwarded += ["-e", f"{key}={os.environ[key]}"]
+    # The image has no systemd; a paper client scope runs through a shim.
+    shims = os.environ.get("TH_REHEARSAL_SHIMS")
+    if shims:
+        forwarded += ["-v", f"{shims}:{shims}:ro", "-e",
+                      f"PATH={shims}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
     argv = ["docker", "run", "--rm", "-i", "--name", name,
             "--privileged", "--network", "host", "--pid", "host", "--cgroupns", "host",
             *limits, *forwarded,

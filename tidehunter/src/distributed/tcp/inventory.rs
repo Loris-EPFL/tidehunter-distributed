@@ -987,19 +987,6 @@ impl NodeInventory {
             .max(1);
         u32::try_from(shards).map_err(|_| TcpError::new("current controller count exceeds u32"))
     }
-    /// Fence an exclusively owned inventory. A live inventory needs its target
-    /// registry: use `fence` with the lifecycle gate instead.
-    pub fn fence_to(&mut self, epoch: u64) -> Result<NodeStatus, TcpError> {
-        let mut inventory = self;
-        Self::fence(
-            &mut inventory,
-            &mut LifecycleSlot::default(),
-            epoch,
-            &[],
-            false,
-            |_| Ok(()),
-        )
-    }
     /// Live recovery fence after a recoverable live failure. Same gate contract
     /// as `fence`.
     pub(super) fn fence_recoverable_live<H: InventoryAccess>(
@@ -1622,15 +1609,6 @@ impl NodeInventory {
             events.pin("pin_released", "record", token, files, "release");
         }
         Ok(())
-    }
-
-    /// Seal an exclusively owned inventory. A live inventory needs its target
-    /// registry: use `seal_epoch` with the lifecycle gate instead.
-    pub fn seal(&mut self, epoch: u64) -> Result<(), TcpError> {
-        let mut inventory = self;
-        Self::seal_epoch(&mut inventory, &mut LifecycleSlot::default(), epoch, |_| {
-            Ok(())
-        })
     }
 
     /// Whether `epoch` is already sealed or abandoned in the manifest.

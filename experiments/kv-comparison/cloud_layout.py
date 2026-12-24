@@ -55,7 +55,7 @@ def validate_fleet(fleet):
     if (not isinstance(nodes, list) or len(nodes) not in ((0,) if native_twin else OWNER_HOST_COUNTS)
             or any(not isinstance(x, dict) or type(x.get("index")) is not int for x in nodes)
             or [x["index"] for x in nodes] != list(range(len(nodes)))):
-        raise ValueError("zero, one or five ordered owner node indices starting at 0 required")
+        raise ValueError("zero to five ordered owner node indices starting at 0 required")
     if native_twin and (fleet.get("provider") != "gcp" or nodes):
         raise ValueError("native twin requires the one-host GCP layout without owner nodes")
     hosts = [fleet.get("coordinator", {})] + nodes

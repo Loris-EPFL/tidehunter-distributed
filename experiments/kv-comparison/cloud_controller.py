@@ -265,6 +265,36 @@ def admit_case_setup(config, job):
             raise ValueError(name + " must be a nonnegative integer")
 
 
+# The case runners that replace the standard path, and how a refusal names them.
+CASE_HANDLERS = {"tool": ("fleet_tools", "F9 tool selection"),
+                 "paper": ("paper_campaign", "paper selection"),
+                 "sui_restore": ("sui_restore_case", "Sui restore selection"),
+                 "store_trial": ("store_trial_case", "store-comparison selection")}
+
+
+def case_route(job):
+    """The runner of one case: a key of CASE_HANDLERS, or "standard"."""
+    if job.get("selection") in cloud_campaign.TOOL_SELECTIONS:
+        return "tool"
+    # The parallel fair windows run the same paper client; their replay cells
+    # carry another case kind and keep the normal replay path.
+    if (job.get("case_kind") == "paper_case"
+            and cloud_campaign.requires_paper_client(job.get("selection"))):
+        return "paper"
+    if job.get("case_kind") in ("sui_restore", "store_trial"):
+        return job["case_kind"]
+    return "standard"
+
+
+def admit_case_dispatch(job):
+    """Refuse, before any host exists, a case no runner can set up."""
+    if case_route(job) == "standard":
+        if job.get("case_kind") == "paper_case":
+            raise ValueError("no runner admits the paper case of selection "
+                             + str(job.get("selection")))
+        admit_case_setup({}, job)
+
+
 def admit_case_fleet(config, job):
     """Admit a case's physical fleet size and logical owner layout.
 
@@ -7202,27 +7232,12 @@ class Controller:
 
 
     def run_case(self, job):
-        if job.get("selection") in cloud_campaign.TOOL_SELECTIONS:
-            import fleet_tools
+        route = case_route(job)
+        if route != "standard":
+            module, name = CASE_HANDLERS[route]
             if self.config["spec"].get("selection") != job["selection"]:
-                raise SafetyError("F9 tool selection differs from admitted fleet")
-            return fleet_tools.run_case(self, job, sys.modules[__name__])
-        if (job.get("case_kind") == "paper_case"
-                and cloud_campaign.requires_paper_client(job.get("selection"))):
-            # The parallel fair windows run the same paper client; their replay
-            # cells carry another case kind and keep the normal replay path.
-            import paper_campaign
-            if self.config["spec"].get("selection") != job["selection"]:
-                raise SafetyError("paper selection differs from admitted fleet")
-            return paper_campaign.run_case(self, job, sys.modules[__name__])
-        if job.get("case_kind") == "store_trial":
-            import store_trial_case
-            return store_trial_case.run_case(self, job, sys.modules[__name__])
-        if job.get("case_kind") == "sui_restore":
-            import sui_restore_case
-            if self.config["spec"].get("selection") != job["selection"]:
-                raise SafetyError("Sui restore selection differs from admitted fleet")
-            return sui_restore_case.run_case(self, job, sys.modules[__name__])
+                raise SafetyError(name + " differs from admitted fleet")
+            return importlib.import_module(module).run_case(self, job, sys.modules[__name__])
         admit_case_setup(self.config, job)
         host_count = len(self.config["fleet"]["nodes"])
         owner_count = job.get("owner_count", host_count)

@@ -13,9 +13,6 @@
 //! fail stop on a receipt mismatch or adopted-prefix shortfall.
 //! Alignment is not a power-fail atomicity guarantee.
 
-use crate::distributed::frame::Stream;
-use crate::distributed::group::{CompleteGroup, GroupError};
-use crate::distributed::types::{BatchId, BatchVersion};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -172,55 +169,6 @@ pub fn wal_export_name(
         ),
         nsid: (file_index % files_per_subsystem) as u32 + 1,
         uuid: digest(b"tidehunter-live-wal-v1", file_index),
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LiveBatchSummary {
-    pub id: BatchId,
-    pub version: BatchVersion,
-    pub encoded_len: u32,
-    pub descriptor_count: u32,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LiveGroupDescriptor {
-    /// Complete native outer CRC frame size, including canonical padding.
-    pub frame_len: u32,
-    /// Outer frame CRC over the padded group payload.
-    pub frame_crc: u32,
-    pub batches: Vec<LiveBatchSummary>,
-}
-
-impl LiveGroupDescriptor {
-    /// Construct metadata and exact bytes together so their CRC cannot diverge.
-    pub fn from_group(
-        group: &CompleteGroup,
-        stream: &Stream,
-        offset: u64,
-    ) -> Result<(Self, Vec<u8>), GroupError> {
-        let mut frame = vec![0; group.len()];
-        group.encode_into(stream, offset, &mut frame)?;
-        let batches = group
-            .batches()
-            .iter()
-            .map(|batch| {
-                Ok(LiveBatchSummary {
-                    id: batch.id(),
-                    version: batch.version(),
-                    encoded_len: u32::try_from(batch.encoded().len())
-                        .map_err(|_| GroupError::TooLarge)?,
-                    descriptor_count: u32::try_from(batch.record_descriptors().len())
-                        .map_err(|_| GroupError::TooLarge)?,
-                })
-            })
-            .collect::<Result<Vec<_>, GroupError>>()?;
-        let descriptor = Self {
-            frame_len: u32::try_from(frame.len()).map_err(|_| GroupError::TooLarge)?,
-            frame_crc: crate::distributed::frame::header_crc(&frame),
-            batches,
-        };
-        Ok((descriptor, frame))
     }
 }
 

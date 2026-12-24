@@ -1397,7 +1397,17 @@ impl RemoteDatabase {
 
     /// A failed snapshot pass is fail-stop, as native's `expect` on its pass
     /// is: the exact cause becomes the engine's first recorded failure.
+    ///
+    /// A close is the exception: it stops the publisher and the write workers
+    /// under a running pass, which then fails. The close's own pass reports a
+    /// real failure to store.
     pub(crate) fn record_snapshot_failure(&self, error: &LocalDbError) {
+        // Acquire pairs with the close's AcqRel swap. The close sets the flag
+        // before it stops anything, so a pass that saw a stop sees it here.
+        if self.core.closing.load(std::sync::atomic::Ordering::Acquire) {
+            eprintln!("warning: snapshot pass failed during close: {error}");
+            return;
+        }
         self.poison(error);
     }
 
@@ -3145,13 +3155,6 @@ impl RemoteDatabase {
         }
     }
 
-    /// One native snapshot pass: flushes the cells that are stale by value-byte
-    /// distance and stores one control region when the flush frontier advanced.
-    /// The pass outcome ([`StoredSnapshot`]) is crate-internal; callers outside
-    /// the crate only need to know the pass succeeded.
-    pub fn flush_index(&self) -> Result<(), LocalDbError> {
-        self.core.flush_index().map(|_| ())
-    }
     pub fn recovery_stats(&self) -> RecoveryStats {
         self.core.stats.recovery()
     }

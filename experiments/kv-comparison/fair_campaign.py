@@ -288,6 +288,16 @@ PROFILES = {
         "selection_prefix": "fair_store_",
         "windows": {"default": None},
     },
+    # Distributed TideHunter with one, three and five owners.
+    "owner-scaling": {
+        "name": "owner-scaling",
+        "launchable": True,
+        "repeats": 1,
+        "owners": (1, 3, 5),
+        "builder": "owner-scaling",
+        "selection_prefix": "fair_scaling_",
+        "windows": {"default": None},
+    },
     # W2 Sui mainnet restore window.
     "sui-restore": {
         "name": "sui-restore",
@@ -1502,7 +1512,8 @@ def matrix(profile_name, *, include_pack=True):
     if profile_name == "device-ra":
         import device_ra_campaign
         return device_ra_campaign.matrix()
-    if profile_name in ("next-fleet", "sui-restore", "store-rerun"):
+    if profile_name in ("next-fleet", "sui-restore", "store-rerun",
+                        "owner-scaling"):
         import next_fleet_campaign
         return next_fleet_campaign.matrix(profile_name)
     profile = profile_for(profile_name)
@@ -1534,7 +1545,8 @@ def validate_matrix(profile_name, jobs=None):
     profile = profile_for(profile_name)
     jobs = matrix(profile_name) if jobs is None else jobs
     if profile_name in ("device-tier", "device-ra", "next-fleet", "sui-restore",
-                        "store-rerun"):
+                        "store-rerun",
+                        "owner-scaling"):
         if not jobs:
             raise ValueError("fair matrix is empty")
         ids = [job["case_id"] for job in jobs]
@@ -2142,7 +2154,8 @@ def fleet_cells(selection, drops=()):
             raise ValueError("the device-ra profile has no drop order")
         import device_ra_campaign
         return device_ra_campaign.fleet_cells(selection)
-    if profile_name in ("next-fleet", "sui-restore", "store-rerun"):
+    if profile_name in ("next-fleet", "sui-restore", "store-rerun",
+                        "owner-scaling"):
         import next_fleet_campaign
         return next_fleet_campaign.cells_for(selection, drops)
     if drops:
@@ -2223,6 +2236,8 @@ def admit_guest_spec(spec):
     import cloud_campaign
     import cloud_controller
     jobs = cloud_controller.controller_matrix(spec)
+    for job in jobs:
+        cloud_controller.admit_case_dispatch(job)
     if spec.get("job_count") is not None and len(jobs) != spec["job_count"]:
         raise ValueError("guest matrix length differs from spec.job_count")
     if (spec.get("matrix_sha256") is not None
@@ -2312,7 +2327,8 @@ def cloud_spec(selection):
     if selection_profile(selection) == "device-ra":
         import device_ra_campaign
         return device_ra_campaign.cloud_spec(selection)
-    if selection_profile(selection) in ("next-fleet", "sui-restore", "store-rerun"):
+    if selection_profile(selection) in ("next-fleet", "sui-restore", "store-rerun",
+                        "owner-scaling"):
         import next_fleet_campaign
         return next_fleet_campaign.cloud_spec(selection)
     cells = fleet_cells(selection)
@@ -2373,7 +2389,8 @@ def admit_spec(spec):
     if selection_profile(selection) == "device-ra":
         import device_ra_campaign
         return device_ra_campaign.admit_spec(spec)
-    if selection_profile(selection) in ("next-fleet", "sui-restore", "store-rerun"):
+    if selection_profile(selection) in ("next-fleet", "sui-restore", "store-rerun",
+                        "owner-scaling"):
         import next_fleet_campaign
         return next_fleet_campaign.admit_spec(spec)
     base = cloud_spec(selection)
@@ -2743,13 +2760,15 @@ def admit_window_budget(spec, skip_case_ids=(), budget_value=None, watch_stop_us
     # A forced-drop emission plans with the drops its spec records; plan()
     # refuses a drop name it does not review, so this cannot widen admission.
     forced = tuple(spec.get("drops") or ())
-    if profile in ("next-fleet", "sui-restore", "store-rerun"):
+    if profile in ("next-fleet", "sui-restore", "store-rerun",
+                        "owner-scaling"):
         # A next-fleet repeat drops the rows it does not run again.
         import next_fleet_campaign
         # The store window is in no launch order: it is planned by its selection.
         planned_windows = next_fleet_campaign.plan(
             rows={spec["selection"]: forced}
-            if forced or profile == "store-rerun" else None)
+            if forced or profile in ("store-rerun", "owner-scaling")
+            else None)
     else:
         planned_windows = plan(profile, forced_drops=forced)
     windows = [window for window in planned_windows["windows"]
@@ -2917,7 +2936,8 @@ def plan(profile_name="cloud", *, value=None, include_pack=True,
         import device_ra_campaign
         return device_ra_campaign.plan(
             value=value, spent_cents=spent_cents)
-    if profile_name in ("next-fleet", "sui-restore", "store-rerun"):
+    if profile_name in ("next-fleet", "sui-restore", "store-rerun",
+                        "owner-scaling"):
         if forced_drops:
             raise ValueError("the next-fleet set has no drop order")
         import next_fleet_campaign
@@ -3049,7 +3069,8 @@ def format_plan(document):
     if document.get("profile") == "device-ra":
         import device_ra_campaign
         return device_ra_campaign.format_plan(document)
-    if document.get("profile") in ("next-fleet", "sui-restore", "store-rerun"):
+    if document.get("profile") in ("next-fleet", "sui-restore", "store-rerun",
+                        "owner-scaling"):
         import next_fleet_campaign
         return next_fleet_campaign.format_plan(document)
     lines = [f"fair campaign plan: profile {document['profile']}, "

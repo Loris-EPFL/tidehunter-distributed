@@ -50,6 +50,12 @@ impl RemoteDatabase {
         self.exists_at_cut(ks, key, self.core.table.live_cut())
     }
 
+    /// One native snapshot pass: flushes the cells that are stale by value-byte
+    /// distance and stores one control region when the flush frontier advanced.
+    pub(crate) fn flush_index(&self) -> Result<(), LocalDbError> {
+        self.core.flush_index().map(|_| ())
+    }
+
     pub(crate) fn pipeline_stats(&self) -> PipelineStats {
         self.core.pipeline_stats()
     }

@@ -1433,8 +1433,9 @@ fn a_power_cut_at_each_store_boundary_leaves_a_prefix_of_the_writes_made_during_
 
 /// The store waits for a version fixed at capture, on its own thread: with
 /// writers running the whole time every store stores, none defers, its cut
-/// reaches every write published before it began, and the writers progress
-/// while it is parked.
+/// covers every write the publication tracker had passed when it began, and the
+/// writers progress while it is parked. A write returns before the tracker
+/// passes it, so the cut has no fixed distance to the next sequence.
 #[test]
 fn stores_under_constant_writes_complete_without_holding_the_writer() {
     struct Stop<'a>(&'a AtomicBool);
@@ -1473,12 +1474,17 @@ fn stores_under_constant_writes_complete_without_holding_the_writer() {
             });
         }
         let core = db.remote_for_test().write_core();
-        let (mut stored_count, mut max_lag) = (0, 0);
+        let mut stored_count = 0;
         let mut waited = Duration::ZERO;
         for _ in 0..STORES {
             wait_for_writes();
             let (entered, resume) = core.table.pause_next_pass();
-            let begun = core.next_sequence();
+            // The tracker advances the applied prefix, which the pass names,
+            // before it advances this floor.
+            let passed = BatchVersion {
+                epoch: core.epoch,
+                sequence: core.published_floor(),
+            };
             let pass = scope.spawn(|| core.snapshot_table().expect("store"));
             entered.recv_timeout(WAIT).expect("the store parked");
             wait_for_writes();
@@ -1487,16 +1493,18 @@ fn stores_under_constant_writes_complete_without_holding_the_writer() {
             let stored = pass.join().expect("store thread");
             waited += resumed.elapsed();
             stored_count += u64::from(stored.stored);
-            max_lag = max_lag.max(begun.saturating_sub(stored.cut.sequence));
+            assert!(
+                stored.cut >= passed,
+                "the stored cut {:?} misses writes below {passed:?}",
+                stored.cut
+            );
         }
         let deferred = core.store_deferrals.load(Ordering::Relaxed);
         eprintln!(
-            "stores: {stored_count}/{STORES} stored, {deferred} deferred, max lag of the cut \
-             behind the sequence at the start {max_lag}, mean store time {:?}",
+            "stores: {stored_count}/{STORES} stored, {deferred} deferred, mean store time {:?}",
             waited / STORES as u32
         );
         assert_eq!((stored_count, deferred), (STORES, 0));
-        assert!(max_lag <= WRITERS, "the cut lags by {max_lag} versions");
     });
     db.wait_for_background_threads_to_finish().unwrap();
 }

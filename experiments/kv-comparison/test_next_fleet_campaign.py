@@ -10,6 +10,7 @@ import fair_campaign
 import gcp_qualify_bootstrap
 import manual_campaign
 import matched_settings
+import cloud_controller
 import next_fleet_campaign as campaign
 
 
@@ -362,6 +363,32 @@ class NextFleetCampaignTest(unittest.TestCase):
                          campaign.W2_SUI_TOOL_SHA256)
         self.assertEqual(campaign.fleet_cells(campaign.W2N)[0]["sui_tool_sha256"],
                          campaign.W2N_SUI_TOOL_SHA256)
+
+
+class CaseDispatchTests(unittest.TestCase):
+    def test_every_case_of_every_selection_reaches_a_runner(self):
+        for selection in (*campaign.SELECTIONS, campaign.STORE, *campaign.SCALING):
+            for job in campaign.fleet_cells(selection):
+                with self.subTest(case=job["case_id"]):
+                    cloud_controller.admit_case_dispatch(job)
+                    if job.get("case_kind") == "paper_case":
+                        self.assertEqual(cloud_controller.case_route(job), "paper")
+
+    def test_a_paper_case_without_a_runner_is_refused(self):
+        job = campaign.fleet_cells(campaign.W1A)[0]
+        with self.assertRaisesRegex(ValueError, "no runner"):
+            cloud_controller.admit_case_dispatch({**job, "selection": "fair_unknown"})
+
+
+class InflightCellTests(unittest.TestCase):
+    def test_the_extra_cells_follow_the_planned_ones_and_set_the_engine_field(self):
+        cells = campaign.fleet_cells(campaign.SCALING[-1])
+        extra = [cell for cell in cells if cell.get("extra")]
+        self.assertEqual(cells[-len(extra):], extra)
+        self.assertEqual([cell["remote_config_overrides"]["target_inflight"] for cell in extra],
+                         [2, 1, 1, 2])
+        self.assertEqual(len({cell["case_id"] for cell in cells}), len(cells))
+        self.assertTrue(all(cell["keys"] < cells[0]["keys"] // 5 for cell in extra))
 
 if __name__ == "__main__":
     unittest.main()

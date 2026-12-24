@@ -85,6 +85,9 @@ def is_parallel_selection(selection):
     if selection.startswith("fair_nextfleet_"):
         import next_fleet_campaign
         return selection in next_fleet_campaign.PAPER_SELECTIONS
+    if selection.startswith("fair_scaling_"):
+        import next_fleet_campaign
+        return selection in (*next_fleet_campaign.SCALING, next_fleet_campaign.QUEUE_TEST)
     if not selection.startswith("fair_parallel_"):
         return False
     import parallel_campaign
@@ -1674,6 +1677,10 @@ def selection_owner_hosts(selection):
         return 0
     if selection == "fair_store_trial":
         return 3
+    if selection == "fair_scaling_queues":
+        return 1
+    if selection.startswith("fair_scaling_o"):
+        return int(selection.removeprefix("fair_scaling_o"))
     if selection in ("fair_sui_restore", "fair_store_rerun"):
         return 5
     if selection == "fair_sui_restore_native":

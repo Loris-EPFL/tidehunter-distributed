@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Emit and preflight the one GO of the store-comparison rerun window.
+"""Emit and preflight the one GO of a window launched alone.
 
-    emit_store_rerun.py --repo R --package P --launch L --output O --spent-usd N
+    emit_single_window.py --selection S --repo R --package P --launch L --output O \\
+        --spent-usd N
 
 writes the DRAFT GO, its budget document and spec under L, then checks the
 package, the budget, the login, the bucket and the quota. After `--` it runs the
 launch command only when every check holds:
 
-    emit_store_rerun.py --go L/go.json -- <launch command>
+    emit_single_window.py --go L/go.json -- <launch command>
 """
 import argparse
 import json
@@ -26,17 +27,16 @@ import next_fleet_campaign as campaign
 import next_fleet_preflight as checks
 
 
-def emit(repo, package, launch, output, spent_usd):
+def emit(selection, repo, package, launch, output, spent_usd):
     repo, package = Path(repo).resolve(strict=True), Path(package).resolve(strict=True)
     launch, output = Path(launch).resolve(), Path(output).resolve()
-    if campaign.STORE_REPEAT_ESTIMATE_SECONDS is None:
-        raise ValueError("the store window has no measured repeat estimate")
+    if selection not in (campaign.STORE, campaign.QUEUE_TEST, campaign.TRIAL, *campaign.SCALING):
+        raise ValueError("not a window that launches alone: " + str(selection))
     source = json.loads((package / "package/source.json").read_text())
     receipt = json.loads((package / "package-receipt.json").read_text())
     revision = source.get("revision")
     if source.get("dirty") or receipt.get("source_revision") != revision:
         raise ValueError("package source is dirty or its revision metadata differs")
-    selection = campaign.STORE
     spec = fair_campaign.cloud_spec(selection)
     fair_campaign.admit_guest_spec(spec)
     budget = {**fair_campaign.fair_budget_document(selection=selection)["campaign"],
@@ -133,13 +133,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--go", type=Path, help="preflight an emitted GO")
+    parser.add_argument("--selection")
     for name in ("repo", "package", "launch", "output"):
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--spent-usd", type=float)
     args = parser.parse_args(argv)
     go = args.go
     if go is None:
-        result = emit(args.repo, args.package, args.launch, args.output, args.spent_usd)
+        result = emit(args.selection, args.repo, args.package, args.launch, args.output, args.spent_usd)
         print(json.dumps(result, sort_keys=True))
         go = Path(result["go"])
     if preflight(go):

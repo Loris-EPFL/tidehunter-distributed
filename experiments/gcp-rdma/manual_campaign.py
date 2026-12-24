@@ -1078,7 +1078,7 @@ def reservation_seconds(spec):
     if type(hours) is int and reviewed_hours == 1 and hours == 1:
         # One explicitly reviewed one-hour window: the parallel rehearsal.
         return 3600
-    if type(hours) is int and hours == 1 and spec.get('selection') == 'fair_store_rerun':
+    if type(hours) is int and hours == 1 and spec.get('selection') in ('fair_store_rerun', 'fair_scaling_queues'):
         # The distributed store cells alone take a fraction of an hour.
         return 3600
     if type(hours) is not int or not 2 <= hours <= 6:
@@ -1518,7 +1518,7 @@ def dry_run(spec=None, *, machine='z4m-highmem-16'):
     if (isinstance(submitted, dict)
             and isinstance(submitted.get('selection'), str)
             and (submitted['selection'].startswith('fair_nextfleet_')
-                 or submitted['selection'].startswith(('fair_sui_restore', 'fair_store_')))):
+                 or submitted['selection'].startswith(('fair_sui_restore', 'fair_store_', 'fair_scaling_')))):
         import next_fleet_campaign
         return next_fleet_campaign.dry_run(submitted)
     if (isinstance(submitted, dict)

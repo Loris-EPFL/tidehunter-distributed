@@ -263,14 +263,6 @@ impl R1EventLog {
         })
     }
 
-    pub fn role(&self) -> &str {
-        &self.inner.role
-    }
-
-    pub fn incarnation(&self) -> &str {
-        &self.inner.incarnation
-    }
-
     /// Publish one transition that has already happened. Returns its ID, or
     /// `None` when the event was counted as lost. Never blocks on the writer.
     pub fn emit(
@@ -321,11 +313,6 @@ impl R1EventLog {
                 None
             }
         }
-    }
-
-    /// Events counted as lost so far.
-    pub fn lost(&self) -> u64 {
-        self.inner.state.lock().lost
     }
 
     /// Write the terminal line, sync, rename to `.jsonl` and sync the

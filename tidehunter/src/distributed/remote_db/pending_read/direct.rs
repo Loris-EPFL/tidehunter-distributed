@@ -197,7 +197,21 @@ impl std::ops::Deref for SlotRef<'_> {
     }
 }
 
-type ResolveReply = Result<Option<Arc<FileSlot>>, TcpError>;
+/// What a resolve found.
+enum Resolved {
+    Slot(Arc<FileSlot>),
+    /// The pins or the pool are full. `seen`: the owner's wake generation when
+    /// the actor answered.
+    ///
+    /// Only the control actor notifies, and it reads `seen` after the last
+    /// notification of its command, so only a later notification moves the
+    /// generation past `seen`. The reader compares and starts to wait under the
+    /// generation's mutex, so none is lost, however long the answer took.
+    Full {
+        seen: u64,
+    },
+}
+type ResolveReply = Result<Resolved, TcpError>;
 type EvictReply = Result<bool, TcpError>;
 type FailureReply = Result<(), TcpError>;
 type QuiesceReply = Result<(), TcpError>;
@@ -283,6 +297,10 @@ impl Mailbox {
         )
     }
 
+    fn is_full(&self) -> bool {
+        self.state.lock().queue.len() >= self.capacity
+    }
+
     fn send(&self, command: ControlCommand, deadline: Instant) -> Result<(), ControlSendError> {
         loop {
             let mut state = self.state.lock();
@@ -354,11 +372,15 @@ impl WaitNotify {
         self.changed.notify_all();
     }
 
-    fn wait_changed(&self, observed: u64, deadline: Instant) {
+    /// Waits until the generation leaves `observed`; `true` when `deadline`
+    /// passed first.
+    fn wait_changed(&self, observed: u64, deadline: Instant) -> bool {
         let mut generation = self.generation.lock();
-        if *generation == observed {
-            self.changed.wait_until(&mut generation, deadline);
-        }
+        *generation == observed
+            && self
+                .changed
+                .wait_until(&mut generation, deadline)
+                .timed_out()
     }
 }
 
@@ -437,6 +459,12 @@ struct RingSlab {
     /// Resolve questions sent to the control actors.
     #[cfg(test)]
     resolves_sent: std::sync::atomic::AtomicUsize,
+    /// Wake the owner's waiters between the next blocked answer and its wait.
+    #[cfg(test)]
+    wake_before_blocked_wait: AtomicBool,
+    /// Blocked waits that no wake ended before their slice.
+    #[cfg(test)]
+    slept_blocked_waits: std::sync::atomic::AtomicUsize,
     /// One-shot pause of a read after its submission.
     #[cfg(test)]
     submitted_pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<bool>)>>,
@@ -475,6 +503,10 @@ impl RingSlab {
             next_resolve_cold: AtomicBool::new(false),
             #[cfg(test)]
             resolves_sent: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            wake_before_blocked_wait: AtomicBool::new(false),
+            #[cfg(test)]
+            slept_blocked_waits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1142,14 +1174,22 @@ impl DirectReads {
                 return Err(deadline_error("remote read deadline expired"));
             }
             match responses.recv_timeout(remaining) {
-                Ok(Ok(Some(slot))) => {
+                Ok(Ok(Resolved::Slot(slot))) => {
                     if !slot.is_retiring() && !slot.controller_lost() {
                         return Ok(slot);
                     }
                 }
-                Ok(Ok(None)) => {
+                Ok(Ok(Resolved::Full { seen })) => {
                     // `ask` checked the index.
-                    self.wait_owner_wake(&self.owners[node], deadline)?;
+                    #[cfg(test)]
+                    if self
+                        .slab
+                        .wake_before_blocked_wait
+                        .swap(false, Ordering::SeqCst)
+                    {
+                        self.owners[node].wait.notify_all();
+                    }
+                    self.wait_owner_wake(&self.owners[node], seen, deadline)?;
                 }
                 Ok(Err(error)) => {
                     if !(error.kind() == io::ErrorKind::ConnectionAborted
@@ -1237,10 +1277,15 @@ impl DirectReads {
                     let mut late = SmallVec::<[usize; 4]>::new();
                     late.push(*node);
                     for ((other, _), question) in files[slots.len() + 1..].iter().zip(asked) {
-                        if let Asked::Reply(responses) = question
-                            && matches!(responses.try_recv(), Err(mpsc::TryRecvError::Empty))
-                            && !late.contains(other)
-                        {
+                        let silent = match question {
+                            Asked::Reply(responses) => {
+                                matches!(responses.try_recv(), Err(mpsc::TryRecvError::Empty))
+                            }
+                            // Never asked: late if it still takes no question.
+                            Asked::Full => self.owners[*other].mailbox.is_full(),
+                            Asked::Attached(_) => false,
+                        };
+                        if silent && !late.contains(other) {
                             late.push(*other);
                         }
                     }
@@ -1256,14 +1301,26 @@ impl DirectReads {
     /// publication, bounded by the call deadline and one recheck slice for
     /// the pin-full path where a reader's plain release does not notify the
     /// control actor.
-    fn wait_owner_wake(&self, owner: &OwnerControl, deadline: Instant) -> Result<(), LocalDbError> {
+    fn wait_owner_wake(
+        &self,
+        owner: &OwnerControl,
+        seen: u64,
+        deadline: Instant,
+    ) -> Result<(), LocalDbError> {
         let now = Instant::now();
         if now >= deadline {
             return Err(deadline_error("remote read deadline expired"));
         }
         let until = deadline.min(now + OWNER_WAKE_SLICE);
-        let observed = owner.wait.generation();
-        owner.wait.wait_changed(observed, until);
+        let slept = owner.wait.wait_changed(seen, until);
+        #[cfg(test)]
+        if slept {
+            self.slab
+                .slept_blocked_waits
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        #[cfg(not(test))]
+        let _ = slept;
         Ok(())
     }
 
@@ -1936,6 +1993,24 @@ impl DirectReads {
         while owner.send(ControlCommand::Noop, Instant::now()).is_ok() {}
     }
 
+    /// Make the next blocked answer of an owner meet a wake before it waits.
+    #[cfg(test)]
+    pub(super) fn wake_before_next_blocked_wait_for_test(&self) {
+        self.slab
+            .wake_before_blocked_wait
+            .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn slept_blocked_waits_for_test(&self) -> usize {
+        self.slab.slept_blocked_waits.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn wake_generation_for_test(&self, node: usize) -> u64 {
+        self.owners[node].wait.generation()
+    }
+
     #[cfg(test)]
     pub(super) fn resolves_sent_for_test(&self) -> usize {
         self.slab.resolves_sent.load(Ordering::Relaxed)
@@ -2380,6 +2455,8 @@ fn run_owner_control(
                 }
                 let mut client_guard = client.lock();
                 let mut response = Ok(None);
+                // Whether this command freed pins or slots for other readers.
+                let mut freed = false;
                 for round in 0..MAX_RESOLVE_ROUNDS {
                     let result = cache.resolve_direct(
                         &mut client_guard,
@@ -2402,13 +2479,14 @@ fn run_owner_control(
                                 let _ = cache.release_pins(&mut client_guard);
                                 progressed = true;
                             }
+                            freed |= progressed;
                             if !progressed || round + 1 == MAX_RESOLVE_ROUNDS {
                                 response = Ok(None);
                                 break;
                             }
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            let _ = cache.finish_pending_retire();
+                            freed |= cache.finish_pending_retire();
                             response = Ok(None);
                             break;
                         }
@@ -2434,9 +2512,18 @@ fn run_owner_control(
                     );
                     unpublished = 0;
                 }
-                wait.notify_all();
+                // A "full" answer that freed nothing wakes nobody: blocked
+                // readers would otherwise wake each other and ask without pause.
+                if freed || !matches!(response, Ok(None)) {
+                    wait.notify_all();
+                }
                 drop(client_guard);
-                let _ = reply.try_send(response);
+                let _ = reply.try_send(response.map(|slot| match slot {
+                    Some(slot) => Resolved::Slot(slot),
+                    None => Resolved::Full {
+                        seen: wait.generation(),
+                    },
+                }));
             }
             ControlCommand::EvictRetirement {
                 generation,
