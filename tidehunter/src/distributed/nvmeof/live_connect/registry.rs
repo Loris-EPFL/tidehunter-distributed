@@ -74,6 +74,8 @@ pub(super) struct RegistryInner {
     /// The keep-alive every connect through this registry requests.
     pub(super) keep_alive_tmo: u32,
     pub(super) _lock: File,
+    /// Subsystems limited to the default in-capsule size, see [`InlineGate`].
+    pub(super) write_capped: Arc<Mutex<std::collections::HashSet<String>>>,
     pub(super) admission: Mutex<()>,
     pub(super) uncertain: AtomicBool,
     /// Controllers retired whose durable intent predates this registry
@@ -221,6 +223,7 @@ impl LiveConnectionRegistry {
                 mode,
                 keep_alive_tmo,
                 _lock: lock,
+                write_capped: Arc::default(),
                 admission: Mutex::new(()),
                 uncertain: AtomicBool::new(false),
                 retired_leftover_controllers: std::sync::atomic::AtomicU64::new(0),
@@ -985,6 +988,7 @@ impl LiveConnectionRegistry {
                 test_binding_file: None,
                 keep_alive_tmo: self.inner.keep_alive_tmo,
                 disks: Mutex::default(),
+                inline: InlineGate::new(self.inner.write_capped.clone()),
             }),
             instance: m.instance,
             deletion,
@@ -1288,6 +1292,17 @@ impl LiveConnectionRegistry {
             deadline,
         )
     }
+    /// Whether the next controller of the subsystem is to be capped: its last
+    /// one died in the in-capsule probe.
+    pub(super) fn write_capped(&self, nqn: &str) -> io::Result<bool> {
+        Ok(self
+            .inner
+            .write_capped
+            .lock()
+            .map_err(|_| io::Error::other("in-capsule probe state poisoned"))?
+            .contains(nqn))
+    }
+
     /// Connect and verify the controller alone, for admin-only users such as
     /// the commissioning write-protect path.
     pub(crate) fn connect_controller(

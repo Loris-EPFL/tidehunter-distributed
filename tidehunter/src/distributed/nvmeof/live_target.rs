@@ -41,6 +41,13 @@ mod retirement;
 mod teardown;
 
 const CONFIGFS: &str = "/sys/kernel/config/nvmet";
+/// In-capsule limit of the RDMA port, the kernel's maximum. A write up to this
+/// size travels with its command, so the target needs no RDMA READ. It costs
+/// three more receive pages per I/O queue slot than the default of one page.
+/// TCP ports keep the kernel default, which is 16 KiB already. The kernel
+/// shares one size per card between all ports, so the writer proves what its
+/// controller takes before its first write (`live_connect/inline.rs`).
+const RDMA_INLINE_DATA_SIZE: &str = "16384";
 /// Threads that wait side by side in `in_parallel`.
 const TARGET_WORKERS: usize = 8;
 /// Name prefix of a sealed marker that is staged and not yet named.
@@ -759,8 +766,26 @@ impl LiveTargetManager {
                 self.put(&p.join(key), value)?;
             }
         }
+        if matches!(self.config.transport, NvmeofTransport::Rdma) {
+            self.raise_inline_data_size(&public_port)?;
+        }
         Ok(())
     }
+
+    /// The port must not be enabled yet. A kernel that refuses the value keeps
+    /// its default and the port still comes up.
+    fn raise_inline_data_size(&self, port: &Path) -> io::Result<()> {
+        let path = self.full(&port.join("param_inline_data_size"))?;
+        self.configfs_step()?;
+        if let Err(error) = write_attribute(&path, RDMA_INLINE_DATA_SIZE) {
+            eprintln!(
+                "nvmet rdma port {}: keeps the default in-capsule size: {error}",
+                self.config.port_id
+            );
+        }
+        Ok(())
+    }
+
     fn file(&self, identity: &LiveFileIdentity) -> io::Result<File> {
         if identity.bytes == 0
             || identity.block_size < 512
@@ -2061,6 +2086,7 @@ impl LiveTargetManager {
             for name in ["addr_trtype", "addr_adrfam", "addr_traddr", "addr_trsvcid"] {
                 fs::write(p.join(name), "")?;
             }
+            fs::write(p.join("param_inline_data_size"), "-1")?;
         } else if parts.len() == 2 && parts[0] == "subsystems" {
             fs::create_dir(p.join("namespaces"))?;
             fs::create_dir(p.join("allowed_hosts"))?;
