@@ -15,6 +15,16 @@ import paper_campaign
 
 
 class InlineWriteProofTest(unittest.TestCase):
+    def test_only_a_tcp_controller_may_lack_an_rdma_port(self):
+        controller = mock.Mock(spec=["request"])
+        controller.request.return_value = {"nvmet_ports": []}
+        job = {"case_id": "case", "owner_count": 2}
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "no nvmet RDMA port"):
+                paper_campaign._require_owner_inline_writes(controller, job, Path(tmp), mock.Mock())
+            controller.probes_inline_writes = False
+            paper_campaign._require_owner_inline_writes(controller, job, Path(tmp), mock.Mock())
+
     def test_only_a_yes_proof_for_every_owner_passes(self):
         yes = "nvme0: in-capsule writes of 16384 bytes proven (16 KiB: yes)\n"
         no = "nvme1: in-capsule writes of 4096 bytes proven (16 KiB: no)\n"
