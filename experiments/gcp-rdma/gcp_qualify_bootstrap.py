@@ -22,6 +22,20 @@ import traceback
 import gcp_bootstrap
 import gcp_runtime
 
+# Runtime files the `full` image qualification starts from the sealed package:
+# the benchmark binary plus the RDMA Valkey server and CLI it packages.
+FULL_PROFILE_RUNTIME_FILES = ('runtime/bin/kv-research',
+                              'runtime/bin/valkey-server',
+                              'runtime/bin/valkey-cli')
+
+
+def missing_full_profile_files(manifest):
+    """Full-profile runtime files the sealed manifest does not carry."""
+    files = manifest.get('files') if isinstance(manifest, dict) else None
+    if not isinstance(files, dict):
+        raise ValueError('package manifest lacks a file inventory')
+    return [name for name in FULL_PROFILE_RUNTIME_FILES if name not in files]
+
 # Retained whole-bootstrap maximum: 133.906s (focused qualification).
 # Double it, add 180s for log export/status, then round up to one minute.
 M3_PAIR_SECONDS = 480
@@ -31,20 +45,59 @@ WRITE_ENGINE_FLEETS = ('nvmeof_p9_write_engine', 'nvmeof_p13_write_engine', 'nvm
                        'nvmeof_q0')
 M3_FLEETS = ('nvmeof_m3_t1', 'nvmeof_m3_t2_2', 'nvmeof_m3_t2_5',
              'nvmeof_p9_small_put', *WRITE_ENGINE_FLEETS)
+# Reservation hours are capped at 6 and max_extension_seconds at 6 by
+# manual_campaign; the guest-side startup bound accepts that configured
+# lifetime, with a hard upper maximum independent of any single window.
+MAX_FLEET_LIFETIME_SECONDS = 12 * 3600
+_STARTUP_BOUNDS = {'bake': 900, 'pair': 1200}
 
 
-def _script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256, mode, **fields):
+def startup_bound_seconds(mode, lifetime_seconds=None):
+    """Return and validate the guest startup admission bound for one mode."""
+    if mode == 'fleet':
+        if (type(lifetime_seconds) is not int
+                or lifetime_seconds <= 0
+                or lifetime_seconds > MAX_FLEET_LIFETIME_SECONDS):
+            raise ValueError(
+                'fleet lifetime_seconds must be an integer from 1 to '
+                f'{MAX_FLEET_LIFETIME_SECONDS} seconds')
+        return lifetime_seconds
+    if mode not in _STARTUP_BOUNDS:
+        raise ValueError('unknown qualification mode: ' + str(mode))
+    if lifetime_seconds is not None:
+        raise ValueError('lifetime_seconds is only valid for fleet startup')
+    return _STARTUP_BOUNDS[mode]
+
+
+def admit_fleet_startup(deadline_utc, lifetime_seconds, now=None):
+    """Run the guest startup admission check locally for one fleet lifetime."""
+    bound = startup_bound_seconds('fleet', lifetime_seconds)
+    deadline = gcp_runtime._deadline(deadline_utc)
+    current = time.time() if now is None else now
+    remaining = deadline - current
+    if remaining <= 0:
+        raise TimeoutError('startup expired')
+    if remaining > bound:
+        raise ValueError('qualification lifetime exceeds bound')
+    return remaining
+
+
+def _script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256, mode, *,
+            lifetime_seconds=None, **fields):
     gcp_runtime._sha(manifest_sha256)
+    bound = startup_bound_seconds(mode, lifetime_seconds)
     deadline_setup = (
         "import signal\n"
         "remaining_startup = deadline - time.time()\n"
         "if remaining_startup <= 0: raise TimeoutError('startup expired')\n"
-        "if remaining_startup > " + str(21600 if mode == 'fleet' else 900 if mode == 'bake' else 1200) + ": raise ValueError('qualification lifetime exceeds bound')\n"
+        "if remaining_startup > " + str(bound) + ": raise ValueError('qualification lifetime exceeds bound')\n"
         "def startup_expired(signum, frame): raise TimeoutError('qualification absolute deadline expired')\n"
         "signal.signal(signal.SIGALRM, startup_expired)\n"
         "signal.setitimer(signal.ITIMER_REAL, remaining_startup)\n")
     fetch = gcp_bootstrap._fetch_program()
     if mode == 'fleet':
+        # Qualify first: the suite writes the full runtime after admitting the
+        # receipt, and the worker start below waits for that document.
         fetch = fetch.replace(
             "runtime, package = wait(base + 'runtime.json'), wait(base + 'package.json')",
             "package = wait(base + 'package.json')\nruntime = {**c, 'package': package}")
@@ -52,6 +105,8 @@ def _script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256, mode, 
     arguments = dict(bucket=bucket, run_id=run_id, source_sha256=source_sha256,
                      deadline_utc=deadline_utc, manifest_sha256=manifest_sha256,
                      mode=mode, **fields)
+    if mode == 'fleet':
+        arguments['lifetime_seconds'] = bound
     body = (prefix + "\nargs = " + repr(json.dumps(arguments, sort_keys=True)) + "\n"
             "module = target / 'source/experiments/gcp-rdma/gcp_qualify_bootstrap.py'\n"
             "subprocess.run(['mount', '--bind', str(target), str(target)], check=True, timeout=30)\n"
@@ -84,6 +139,16 @@ subprocess.run(['/usr/bin/systemd-run', '--unit=tidehunter-worker-' + c['run_id'
                 '--property=LimitMEMLOCK=infinity', '--property=RuntimeMaxSec=' + str(remaining),
                 '--property=TimeoutStopSec=1', c['guest_python'], str(worker), str(config_path)],
                check=True, timeout=30)
+guard = target / 'source/experiments/gcp-rdma/gcp_poweroff.py'
+guard_remaining = int(deadline - time.time())
+if guard_remaining <= 0: raise TimeoutError('idle guard startup expired')
+subprocess.run(['/usr/bin/systemd-run', '--collect', '--unit=tidehunter-idle-' + c['run_id'],
+                '--setenv=PATH=' + c['guest_path'],
+                '--property=Restart=on-failure', '--property=RestartSec=3',
+                '--property=KillMode=control-group',
+                '--property=RuntimeMaxSec=' + str(guard_remaining),
+                '--property=TimeoutStopSec=1',
+                c['guest_python'], str(guard), 'serve-idle', str(config_path), '--mode', 'fleet'], check=True, timeout=30)
 """ if mode == 'fleet' else '') +
             "signal.setitimer(signal.ITIMER_REAL, 0)\n")
     recovery = """
@@ -158,13 +223,20 @@ def pair_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_sh
 
 def fleet_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256,
                          preparation_sha256, *, members, rdma_device, machine_type,
-                         live_transports=(), live_spdk=False, qualification_profile='full', selection=None):
+                         lifetime_seconds, live_transports=(), live_spdk=False,
+                         qualification_profile='full', selection=None):
     """Prepare and qualify the admitted fleet before starting its ordinary worker."""
     gcp_runtime._sha(preparation_sha256)
+    startup_bound_seconds('fleet', lifetime_seconds)
     if qualification_profile not in ('full', 'focused'):
         raise ValueError('unknown qualification profile')
-    if not isinstance(members, (list, tuple)) or len(members) - 1 not in gcp_runtime.owner_host_counts():
+    if not isinstance(members, (list, tuple)):
+        raise ValueError('fleet members must be a list')
+    solo = len(members) == 1
+    if len(members) - 1 not in gcp_runtime.owner_host_counts() and not solo:
         raise ValueError('fleet must have one or five owner hosts')
+    if solo and qualification_profile != 'full':
+        raise ValueError('a one-host fleet admits only the full qualification profile')
     if selection in WRITE_ENGINE_FLEETS and len(members) != 3:
         raise ValueError('write-engine fleet requires one coordinator and two owner hosts')
     if qualification_profile == 'focused' and (live_transports or live_spdk):
@@ -188,12 +260,14 @@ def fleet_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_s
     for key in ('name', 'id', 'rdma_ip'):
         if len({member[key] for member in normalized}) != len(normalized):
             raise ValueError('fleet members must have distinct identities and RDMA addresses')
-    pair_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256,
-                        normalized[1]['name'], normalized[1]['rdma_ip'], rdma_device,
-                        peer_instance_id=normalized[1]['id'], machine_type=machine_type,
-                        live_transports=live_transports, live_spdk=live_spdk)
+    if not solo:
+        pair_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256,
+                            normalized[1]['name'], normalized[1]['rdma_ip'], rdma_device,
+                            peer_instance_id=normalized[1]['id'], machine_type=machine_type,
+                            live_transports=live_transports, live_spdk=live_spdk)
     extra = {'qualification_profile': 'focused', 'selection': selection} if qualification_profile == 'focused' else {}
     return _script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256, 'fleet',
+                   lifetime_seconds=lifetime_seconds,
                    preparation_sha256=preparation_sha256, members=normalized,
                    rdma_device=rdma_device, machine_type=machine_type,
                    live_transports=list(live_transports), live_spdk=live_spdk, **extra)
@@ -355,7 +429,8 @@ def bake_proof(package, run_id):
     sys.path.insert(0, str(root))
     data_root = Path('/mnt/tidehunter-qualification')
     data_root.mkdir(parents=True, exist_ok=True)
-    unit_config = {'prefix': run_id, 'repository_root': str(package / 'source'),
+    # No backends: the bake host is no RDMA owner; each fleet host is admitted with its spec.
+    unit_config = {'prefix': run_id, 'repository_root': str(package / 'source'), 'spec': {'backends': []},
                    'platform': {'name': 'gcp'}, 'fdb_library_dir': str(package / 'runtime/lib'),
                    'fleet': {'client_cpus': 1, 'server_cpus': 1,
                    'client_memory_mib': 256, 'server_memory_mib': 256, 'data_root': str(data_root)}}
@@ -403,8 +478,8 @@ def _pair(package, cfg, deadline, store, own, identity):
         if profile == 'full' or focused_valkey:
             log = open('/tmp/tidehunter-qualify-valkey.log', 'w+')
             logs.append(log)
-            processes.append(subprocess.Popen([str(package / 'runtime/bin/valkey-server'), '--bind', '127.0.0.1', '--port', '16380', '--protected-mode', 'no', '--rdma-bind', address, '--rdma-port', '6380', '--save', '', '--appendonly', 'no'], stdout=log, stderr=subprocess.STDOUT, start_new_session=True))
-            cli = package / 'runtime/bin/valkey-cli'
+            processes.append(subprocess.Popen([str(package / FULL_PROFILE_RUNTIME_FILES[1]), '--bind', '127.0.0.1', '--port', '16380', '--protected-mode', 'no', '--rdma-bind', address, '--rdma-port', '6380', '--save', '', '--appendonly', 'no'], stdout=log, stderr=subprocess.STDOUT, start_new_session=True))
+            cli = package / FULL_PROFILE_RUNTIME_FILES[2]
         _wait_servers(processes, cli, cfg['rdma_device'], deadline)
         _put(store, prefix + own + '/ready.json', identity)
         _wait(store, prefix + cfg['peer_instance'] + '/ready.json', deadline, identity)
@@ -423,16 +498,14 @@ def _pair(package, cfg, deadline, store, own, identity):
             result['live_nvmeof'] = {}
             for transport in cfg['live_transports']:
                 result['live_nvmeof'][transport] = {}
-                for tier in ('native', 'synchronous'):
-                    live = gcp_live_qualification.run(package, cfg, deadline, store, own, own_id, identity, api, info, zone, transport, tier)
-                    if live is not None:
-                        result['live_nvmeof'][transport][tier] = live
+                live = gcp_live_qualification.run(package, cfg, deadline, store, own, own_id, identity, api, info, zone, transport, 'native')
+                if live is not None:
+                    result['live_nvmeof'][transport]['native'] = live
             if cfg.get('live_spdk'):
                 result['live_spdk_rdma'] = {}
-                for tier in ('native', 'synchronous'):
-                    live = gcp_live_qualification.run(package, {**cfg, 'qualification_target': 'spdk'}, deadline, store, own, own_id, identity, api, info, zone, 'rdma', tier)
-                    if live is not None:
-                        result['live_spdk_rdma'][tier] = live
+                live = gcp_live_qualification.run(package, {**cfg, 'qualification_target': 'spdk'}, deadline, store, own, own_id, identity, api, info, zone, 'rdma', 'native')
+                if live is not None:
+                    result['live_spdk_rdma']['native'] = live
         _put(store, prefix + own + '/diagnostic.json', result)
         _put(store, prefix + own + '/done.json', identity)
         _wait(store, prefix + cfg['peer_instance'] + '/done.json', deadline, identity)
@@ -488,16 +561,15 @@ def _fleet_phase(deadline, seconds, operation):
 def _fleet_cleanup(run_id):
     import shutil
     gcp_runtime._run(run_id)
-    root = Path('/mnt/tidehunter-kv-comparison') / run_id
+    root = Path(gcp_runtime.RUN_DATA_ROOT) / run_id
     if root.is_symlink():
         raise ValueError('qualification data root is a symlink')
     for target in ('live-tcp', 'live-rdma', 'live-rdma-spdk'):
-        for tier in ('native', 'synchronous'):
-            path = root / f'{target}-{tier}'
-            if path.is_symlink():
-                raise ValueError('qualification data directory is a symlink')
-            if path.exists():
-                shutil.rmtree(path)
+        path = root / f'{target}-native'
+        if path.is_symlink():
+            raise ValueError('qualification data directory is a symlink')
+        if path.exists():
+            shutil.rmtree(path)
 
 
 def _fleet_pair(package, cfg, deadline):
@@ -566,14 +638,15 @@ def _fleet_guest(cfg, package, deadline, store, own, identity, metadata):
     if nvmet_fix is not None:
         proof['nvmet_fix'] = nvmet_fix
     _put(store, prefix + 'preparation.json', {**host_identity, 'complete': True, 'proof': proof})
-    if index < 2:
+    paired = len(cfg["members"]) > 1 and index < 2
+    if paired:
         peer = cfg["members"][1 - index]
         pair_cfg = {**cfg, "peer_instance": peer["name"], "peer_instance_id": peer["id"],
                     "peer_ip": peer["rdma_ip"], "own_instance": own, "own_instance_id": own_id}
         _fleet_pair(package, pair_cfg, deadline)
     _fleet_cleanup(cfg['run_id'])
     _put(store, prefix + 'status.json', {**host_identity, 'complete': True,
-                                         'cleanup_complete': True, 'pair': index < 2})
+                                         'cleanup_complete': True, 'pair': paired})
     return proof
 
 

@@ -30,6 +30,12 @@
 //! lock for every WAL record). Per-cell entries are sorted, deduped, and
 //! converted to the flat buffer format in one shot.
 //!
+//! A WAL larger than the host's memory cannot be buffered whole, so the
+//! driver also drains the buffer mid-stream: [`Self::num_entries`] crosses
+//! the budget the live write path allows its dirty cells, and the driver
+//! spills the buffer into the cells (see `wal_replay`) instead of growing
+//! without bound.
+//!
 //! `P` is the value position (native: [`WalPosition`]): the same accumulator
 //! serves native replay over WAL offsets and a batch-version replay over
 //! version positions, with no other change.
@@ -58,6 +64,9 @@ enum KsReplayBuffer<P: IndexPosition = WalPosition> {
 /// storage dispatches on key shape (Uniform → Vec, PrefixedUniform → HashMap).
 pub(crate) struct ReplayBuffer<P: IndexPosition = WalPosition> {
     by_ks: Vec<KsReplayBuffer<P>>,
+    /// Entries held across every keyspace, maintained incrementally so the
+    /// driver's budget check does not walk the per-cell slots per frame.
+    num_entries: usize,
 }
 
 impl<P: IndexPosition> ReplayBuffer<P> {
@@ -74,20 +83,47 @@ impl<P: IndexPosition> ReplayBuffer<P> {
                 KeyType::PrefixedUniform(_) => KsReplayBuffer::Bytes(HashMap::new()),
             })
             .collect();
-        Self { by_ks }
+        Self {
+            by_ks,
+            num_entries: 0,
+        }
     }
 
-    pub(crate) fn insert(&mut self, ks: KeySpace, cell: CellId, key: Bytes, position: P) {
+    pub(crate) fn insert<const COUNT: bool>(
+        &mut self,
+        ks: KeySpace,
+        cell: CellId,
+        key: Bytes,
+        position: P,
+    ) {
         // Detach: a zero-copy slice would pin its backing buffer (a
         // multi-MB decompressed `CompressedBatch` body, or a WAL mmap
         // region) for the rest of replay.
         self.cell_mut(ks, cell)
             .push((key.into_owned(), P::tag(position, IndexEntryKind::Modified)));
+        if COUNT {
+            self.num_entries += 1;
+        }
     }
 
-    pub(crate) fn remove(&mut self, ks: KeySpace, cell: CellId, key: Bytes, position: P) {
+    pub(crate) fn remove<const COUNT: bool>(
+        &mut self,
+        ks: KeySpace,
+        cell: CellId,
+        key: Bytes,
+        position: P,
+    ) {
         self.cell_mut(ks, cell)
             .push((key.into_owned(), P::tag(position, IndexEntryKind::Removed)));
+        if COUNT {
+            self.num_entries += 1;
+        }
+    }
+
+    /// Entries held across every keyspace: what the driver's spill budget
+    /// bounds.
+    pub(crate) fn num_entries(&self) -> usize {
+        self.num_entries
     }
 
     fn cell_mut(&mut self, ks: KeySpace, cell: CellId) -> &mut CellReplayBuffer<P> {
@@ -103,7 +139,7 @@ impl<P: IndexPosition> ReplayBuffer<P> {
     /// writes sitting in the buffer would otherwise be applied to
     /// `large_table` after `drop_cells_in_range` had already cleared the
     /// cells, resurrecting the dropped data.
-    pub(crate) fn drop_cells_in_range(
+    pub(crate) fn drop_cells_in_range<const COUNT: bool>(
         &mut self,
         ks: KeySpace,
         from_cell: &CellId,
@@ -113,34 +149,47 @@ impl<P: IndexPosition> ReplayBuffer<P> {
             (KsReplayBuffer::Integer(vec), CellId::Integer(from), CellId::Integer(to)) => {
                 let end = (*to).min(vec.len().saturating_sub(1));
                 for slot in vec[*from..=end].iter_mut() {
+                    if COUNT {
+                        self.num_entries -= slot.len();
+                    }
                     slot.clear();
                 }
             }
             (KsReplayBuffer::Bytes(map), CellId::Bytes(_), CellId::Bytes(_)) => {
-                map.retain(|cell, _| !(cell >= from_cell && cell <= to_cell));
+                map.retain(|cell, buf| {
+                    let drop = cell >= from_cell && cell <= to_cell;
+                    if drop && COUNT {
+                        self.num_entries -= buf.len();
+                    }
+                    !drop
+                });
             }
             _ => panic!("CellId variant does not match per-keyspace storage type"),
         }
     }
 
-    /// Drain this buffer's cells for the given keyspace index. Empty cells
-    /// are filtered out so the apply path doesn't take a row lock just to
-    /// discover there's no work. Returns a flat `Vec<(CellId, CellReplayBuffer)>`
-    /// regardless of underlying storage variant — apply code can group by
-    /// mutex shard uniformly.
-    pub(crate) fn take_ks(&mut self, ks_idx: usize) -> Vec<(CellId, CellReplayBuffer<P>)> {
-        // Replace the variant with an empty Bytes-style placeholder; subsequent
-        // accesses for this ks are not expected (apply drains each ks once).
-        let placeholder = KsReplayBuffer::Bytes(HashMap::new());
-        match std::mem::replace(&mut self.by_ks[ks_idx], placeholder) {
+    /// Take this keyspace's cells, leaving its storage empty but usable for a
+    /// later spill. Empty cells are filtered out so the apply path doesn't
+    /// take a row lock just to discover there's no work. Returns a flat
+    /// `Vec<(CellId, CellReplayBuffer)>` regardless of underlying storage
+    /// variant — apply code can group by mutex shard uniformly.
+    pub(crate) fn take_ks<const COUNT: bool>(
+        &mut self,
+        ks_idx: usize,
+    ) -> Vec<(CellId, CellReplayBuffer<P>)> {
+        let taken: Vec<(CellId, CellReplayBuffer<P>)> = match &mut self.by_ks[ks_idx] {
             KsReplayBuffer::Integer(vec) => vec
-                .into_iter()
+                .iter_mut()
                 .enumerate()
                 .filter(|(_, buf)| !buf.is_empty())
-                .map(|(idx, buf)| (CellId::Integer(idx), buf))
+                .map(|(idx, buf)| (CellId::Integer(idx), std::mem::take(buf)))
                 .collect(),
-            KsReplayBuffer::Bytes(map) => map.into_iter().collect(),
+            KsReplayBuffer::Bytes(map) => std::mem::take(map).into_iter().collect(),
+        };
+        if COUNT {
+            self.num_entries -= taken.iter().map(|(_, buf)| buf.len()).sum::<usize>();
         }
+        taken
     }
 
     pub(crate) fn num_keyspaces(&self) -> usize {

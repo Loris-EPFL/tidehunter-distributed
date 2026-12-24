@@ -112,8 +112,22 @@ fn write_plans(seed: u64, round: usize) -> Vec<Vec<Edit>> {
 fn fresh_phase(seed: u64, schedule: usize) -> Phase {
     let all = keys();
     let generation = 1000 + schedule as u64;
+    // Schedule 0 has no earlier schedules' records behind it. Warm enough
+    // whole-domain dead passes that every owner's dead prefix ahead of the
+    // fresh live block spans an 8 KiB owner WAL file, regardless of how many
+    // concurrent round writes landed in that owner.
+    let dead_passes = if schedule == 0 { 8 } else { 0 };
     let mut batches: Vec<Vec<Edit>> =
-        Vec::with_capacity(all.len().div_ceil(4) * 2 + FRESH_DELETES.div_ceil(4));
+        Vec::with_capacity(all.len().div_ceil(4) * (2 + dead_passes) + FRESH_DELETES.div_ceil(4));
+    for pass in 0..dead_passes {
+        let dead_generation = 500 + pass as u64;
+        batches.extend(all.chunks(4).map(|chunk| {
+            chunk
+                .iter()
+                .map(|key| Edit::Put(key.clone(), value(seed, key, dead_generation)))
+                .collect()
+        }));
+    }
     for pass in [generation, generation + 1] {
         batches.extend(all.chunks(4).map(|chunk| {
             chunk

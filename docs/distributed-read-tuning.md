@@ -1,0 +1,115 @@
+# Distributed read tuning
+
+Every calling thread reads on a private `io_uring` ring from a bounded pool.
+A call takes one ring for one read or one page of a multi-key read. There are
+no read threads. Paths are under `tidehunter/src/distributed/`.
+
+## 1. Settings
+
+| Setting | Default | Controls |
+| --- | --- | --- |
+| `max_pending_reads` | 256 | Number of read rings |
+| `max_pending_read_bytes` | 64 MiB | Bytes of read blocks in flight |
+| `read_memory_allowance_bytes` | 512 MiB | Limit checked at open for rings, grants, pins, value cache and read bytes |
+| `read_grants_per_owner` | 32 | Cached file grants per owner; raised at open when the database needs more, taken from the value cache if the allowance is full |
+| `read_cache_bytes` | 8 MiB | Coordinator value cache |
+| `live_nvme.queue_geometry.io_queues` | 4 | I/O queues of the current controller, 1 to 16 |
+| `live_nvme.queue_geometry.queue_size` | 128 | Queue size, 2 to 128 |
+| `live_nvme.archive_io_queues` | `io_queues` | I/O queues of the archive controller |
+| `live_nvme.archive_queue_size` | 128 | Archive queue size |
+| `live_nvme.archive_read_io_cap` | none | Cap on the archive I/O queues |
+
+Sources: `remote_db.rs`, `nvmeof/mod.rs`, `tcp/live_client.rs`.
+
+The open charges each ring 32 KiB plus 2 x 64 KiB, 40 MiB for 256 rings. An
+open above the allowance fails.
+
+## 2. Admission
+
+`remote_db/pending_read/admission.rs`, `tidehunter-sync-core/src/admission.rs`:
+
+- Each ring holds up to 64 KiB of blocks without asking (less when the budget
+  is small). A call with more takes the rest from a byte gate before it takes a
+  ring. The gate holds what the rings do not.
+- The gate grants in arrival order. A read larger than the gate runs alone.
+  With two or more owners, an owner that already holds bytes takes more only up
+  to half the gate; a waiter held back by this rule can be passed by waiters of
+  other owners.
+- With two or more owners, each owner keeps `max_pending_reads / (4 x owners)`
+  rings of its own (at least one when there are two rings per owner); the rest
+  are shared. A page of several owners that finds no shared ring is split.
+- A call that reaches its deadline leaves its ring with a reaper until the
+  device completes, at most 30 s; then the process aborts.
+
+So one slow or dead owner can hold the shared rings, its own rings and large
+reads for that long, but not the other owners' own rings.
+
+## 3. Rules
+
+- `max_pending_reads` should cover the threads that read at once. More rings
+  only hold memory; fewer make callers wait until their deadline.
+- Keep the queue geometry unless a measurement shows queue slots are the limit.
+
+## 4. Find the limit
+
+- Network: keys/s x value size against the NIC rate.
+- Coordinator CPU near 100 %: use fewer callers or more CPUs.
+- Owner device: NVMe IOPS and latency.
+- RDMA budget, below.
+
+## 5. RDMA budget
+
+A controller with `q` I/O queues, `p` poll queues and queue size `s` costs
+`q + p + 1` QPs and `(q + p + 1) x s` MRs. The open charges, for each owner,
+its current controllers plus one spare and one archive controller per 1,024
+archived files; and one reconnect controller (`tcp/live_archive.rs`,
+`nvmeof/target_accounting.rs`). The controllers of the previous open are
+deleted before the plan. The coordinator and each RDMA owner read `max_mr` and
+`max_qp` from `ibv_devinfo -v` of the device with a GID of their address (the
+weakest device when none names it, as on iWARP), and keep one QP back. An RDMA
+owner that cannot read them does not start. On irdma the limits are 16,383 MRs
+and 2,044 QPs. A TCP owner checks no budget.
+
+When the plan does not fit, the open shrinks the queues only as far as needed:
+fewer archive I/O queues, then shallower archive queues down to 16, then fewer
+and shallower queues of the current controllers. It logs `live archive budget
+gate reduced the queues`. It fails only when one queue of 16 for every
+controller does not fit.
+
+### Writes per open under an RDMA budget
+
+The writer keeps a controller for every subsystem (1,024 WAL files) it writes
+until the next open. The open shares the controllers left after its own needs
+equally among the owners, and an owner's stream ends where its share does. A
+write that no owner has room for is refused before it gets a version; the
+database stays open and readable. The error is `StorageFull`:
+
+    every owner WAL stream is at the RDMA controller limit of this device; a
+    reopen starts new streams, larger wal_file_bytes or fewer owners per device
+    raise the limit
+
+On irdma (16383 MR, 2043 QP), no archive and the default 4 queues of 128
+(640 MR per controller), each owner can write this much per open:
+
+| `wal_file_bytes` | 1 owner | 5 owners | 10 owners |
+| --- | --- | --- | --- |
+| 256 MiB | 4 TiB (file limit) | 1 TiB | 512 GiB |
+| 1 GiB | 16 TiB (file limit) | 4 TiB | 2 TiB |
+| 10 GiB | no limit below 32 TiB | no limit below 32 TiB | 20 TiB |
+
+An owner also holds at most 16,384 unretired WAL files. With one owner that
+limit comes before the controller limit; relocation frees files, and the error
+is then `every owner WAL stream is full; relocation frees files, a reopen starts
+new streams`.
+
+The refusal starts one write reserve, `4 x (max_pending_bytes +
+fragment_bytes)`, before these sizes. Archived data takes controllers from the
+same budget, so the limit falls as the archive grows. To raise it, use a larger
+`wal_file_bytes` or fewer owners per RDMA device. TCP has no such limit.
+
+Each open also bounds the writers so that the next open fits with everything
+they write archived: what an open accepted can always be opened again. As the
+archive fills the device, the limit falls to zero; the database then opens and
+reads, and every write is refused, relocation and cell drops too, so nothing
+in the database shrinks the archive. Only a device with more MRs, or fewer
+owners per device, raises the limit again.

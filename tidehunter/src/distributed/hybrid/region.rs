@@ -1,4 +1,4 @@
-//! Control-region V4 and the byte-cadence arithmetic of the hybrid index.
+//! Control-region V9 and the byte-cadence arithmetic of the hybrid index.
 //!
 //! Native Tidehunter stores a [`ControlRegion`] (sentinel, version, bincode)
 //! whose cut is a local WAL offset. The hybrid control region stores the same
@@ -7,9 +7,9 @@
 //! I2b):
 //!
 //! * `streams` — the per-owner replay table
-//!   `[(partition, generation, replay_from)]`. A single cut cannot address N
-//!   independent offset spaces, so recovery replays each stream from its own
-//!   offset and merges by version.
+//!   `[(partition, generation, replay_from, synced_end)]`. A single cut cannot
+//!   address N independent offset spaces, so recovery replays each stream from
+//!   its own offset and merges by version.
 //! * `cell_bytes` — each cell's `flushed_at`, a value-byte position. Native's
 //!   cadence thresholds are byte distances (`snapshot_written_bytes`,
 //!   `snapshot_unload_threshold`); a version cut cannot be compared to a byte
@@ -18,12 +18,14 @@
 //!   durable.
 //!
 //! The file uses the native layout — 8-byte sentinel `u64::MAX`, 4-byte
-//! little-endian version, then the bincode payload — with version 4 from
+//! little-endian version, then the bincode payload — with version 8 from
 //! [`IndexCut::CONTROL_REGION_VERSION`]. The native V3 reader refuses it and
-//! this reader refuses V1/V2/V3 (plan invariant I9): a hybrid directory is
-//! never silently reinterpreted as a native one, whose 12-byte positions would
-//! be read as 48-byte positions.
+//! this reader refuses every other version (plan invariant I9): a hybrid
+//! directory is never silently reinterpreted as a native one, whose 12-byte
+//! positions would be read as 48-byte positions, and a V9 binary refuses older
+//! regions instead of migrating their semantics.
 
+use super::location::{LocationTable, LocationTableBuilder, MAX_LOCATIONS, StreamLocation};
 use crate::cell::CellId;
 use crate::container::LargeTableContainer;
 use crate::control::ControlRegion;
@@ -35,50 +37,55 @@ use crate::wal::position::IndexCut;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Size of the native sentinel + version header.
 const HEADER_LEN: usize = 12;
 /// Native sentinel ("this is a versioned control region, not V1 bincode").
 const SENTINEL: u64 = u64::MAX;
 
-/// Upper bound on a V4 control-region file. A native snapshot of Sui's
-/// keyspaces is kilobytes; the bound only stops a corrupt length from driving a
-/// large allocation before deserialization fails.
-const MAX_CONTROL_REGION_BYTES: u64 = 64 * 1024 * 1024;
-
 /// Upper bound on the owner streams one control region (and the coordinator's
 /// position and callback-start tables) may name.
 ///
 /// A stream is one `(owner partition, fencing generation)` pair the database
-/// still references. There is no static cap on the owner count and the retained
-/// generations are bounded only by what is still referenced, so this fixed
-/// number is the failure boundary, not a derived quota. The open's invariant is
-/// `owners × (retained generations + 1) <= 4096`, enforced at the generation
-/// reservation before anything is persisted: 2,047 retained generations per
-/// owner at 2 owners (the retired `max_epochs` limit was 1,024 per database),
-/// 255 at 16 owners (the one regression against that limit; it applies only if
-/// that many generations stay referenced, and each holds at least one unretired
-/// file). Size at the bound: a stored `StreamFront` is 4 + 8 + 8 = 20 B, so the
-/// region part is about 80 KiB, and the in-memory position and callback-start
-/// maps are about 48 B + 24 B per stream, 0.3 MiB: trivial against the 8 GiB
-/// snapshot window. A store refuses a region over the bound and a publication
-/// fails closed; nothing is ever truncated, because dropping a stream would drop
-/// its replay start. At 75 % the open reports pressure (gauge and a priority
-/// relocation request) long before the hard bound.
-pub(crate) const MAX_REGION_STREAMS: usize = 4096;
+/// still references. A generation that holds data stays until relocation has
+/// passed it, so without relocation every open that writes keeps one, and this
+/// fixed number is the failure boundary. The open's invariant is
+/// `owners × (retained generations + 1) <= bound`, enforced at the generation
+/// reservation before anything is persisted: with the production bound of
+/// 65,536, 4,095 retained generations at 16 owners and 2,047 at 32. Size at
+/// that bound: a stored `StreamFront` is 4 + 8 + 8 = 20 B, so the region part
+/// is about 1.3 MiB, and the authority manifest stays below its metadata limit.
+/// A store refuses a region over the bound and a publication fails closed;
+/// nothing is ever truncated, because dropping a stream would drop its replay
+/// start. At 75 % the open warns, raises the pressure gauge and asks for a
+/// priority relocation. Unit tests use a smaller bound, so that opens at the
+/// bound stay fast.
+pub(crate) const MAX_REGION_STREAMS: usize = if cfg!(test) {
+    4096
+} else {
+    PRODUCTION_REGION_STREAMS
+};
+/// [`MAX_REGION_STREAMS`] outside unit tests.
+pub(crate) const PRODUCTION_REGION_STREAMS: usize = 65_536;
 
 /// One owner stream's replay start, persisted with the snapshot.
 ///
 /// `replay_from` is inclusive: replay batches with version `>= replay_from`'s
 /// owner offset. It is the lowest offset of a published batch above the flush
 /// target, or the stream tail when there is none (I4).
+///
+/// `synced_end` is the end of the last frame the owner had reported synced
+/// when the region was stored (0 when it reported none). A recovery scan that
+/// stops below it has lost synced data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StreamFront {
     pub(crate) partition: u32,
     pub(crate) generation: u64,
     pub(crate) replay_from: u64,
+    pub(crate) synced_end: u64,
 }
 
 /// A retained older fencing generation of one owner, as the coordinator knows
@@ -136,20 +143,46 @@ pub(crate) struct HybridControlRegion {
     pub(crate) region: ControlRegion<BatchVersion>,
     pub(crate) streams: Vec<StreamFront>,
     pub(crate) cell_bytes: BTreeMap<(u8, CellId), u64>,
+    /// Append-only location table: ID `i` names `locations[i]`. Never truncated
+    /// or reused, so an old index row can never resolve to another stream.
+    pub(crate) locations: Vec<StreamLocation>,
+    /// Live value-byte counter at this store. Reopen restarts the counter here.
+    pub(crate) byte_counter: u64,
+    /// Exclusive published floor read immediately before `byte_counter` at this
+    /// store. Replay adds only bytes of batches at or above this version.
+    pub(crate) published_floor: BatchVersion,
+    /// The highest version any stored region named through (its head, the
+    /// `DropCells` floor, the captured cell frontiers and the relocation
+    /// copies), never lowered; `{0, 0}` with no region. Open compares it with
+    /// the recovered state cut and refuses a stored index above the recovered
+    /// end.
+    pub(crate) stored_head: BatchVersion,
 }
 
 impl HybridControlRegion {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "constructor mirrors the persisted control-region fields"
+    )]
     pub(crate) fn new(
         snapshot: LargeTableContainer<SnapshotEntryData<BatchVersion>>,
         cut: BatchVersion,
         key_shape: &KeyShape,
         streams: Vec<StreamFront>,
         cell_bytes: BTreeMap<(u8, CellId), u64>,
+        locations: Vec<StreamLocation>,
+        byte_counter: u64,
+        published_floor: BatchVersion,
+        stored_head: BatchVersion,
     ) -> Self {
         Self {
-            region: ControlRegion::new(snapshot, cut, key_shape),
+            region: ControlRegion::new(snapshot, cut, key_shape, None),
             streams,
             cell_bytes,
+            locations,
+            byte_counter,
+            published_floor,
+            stored_head,
         }
     }
 
@@ -202,13 +235,19 @@ impl HybridControlRegion {
                 self.cell_bytes.len()
             )));
         }
+        if self.locations.len() > MAX_LOCATIONS {
+            return Err(LocalDbError::new(format!(
+                "control region names {} locations; the 19-bit bound is {MAX_LOCATIONS}",
+                self.locations.len()
+            )));
+        }
         Ok(())
     }
 }
 
 /// The most cells `shape` can name in a control region: the exact count of
 /// every uniform keyspace. A prefix-addressed keyspace has a data-dependent
-/// cell set, bounded only by the region file limit, so it adds no static bound.
+/// cell set, so it adds no static bound.
 pub(crate) fn max_region_cells(shape: &KeyShape) -> usize {
     shape
         .iter_ks()
@@ -218,11 +257,15 @@ pub(crate) fn max_region_cells(shape: &KeyShape) -> usize {
         })
 }
 
-/// The V4 control-region file of one hybrid database.
+/// The V9 control-region file of one hybrid database.
 pub(crate) struct HybridRegionStore {
     path: PathBuf,
     last_position: BatchVersion,
+    stored_head: BatchVersion,
     streams: Vec<StreamFront>,
+    /// The stored location table; a store must extend it by an append-only
+    /// prefix and never remove, change or reorder an entry.
+    locations: Vec<StreamLocation>,
     /// Test hook run after the rename and before the directory sync, the same
     /// crash boundary the native store exposes.
     #[cfg(test)]
@@ -244,34 +287,46 @@ impl HybridRegionStore {
         Self {
             path,
             last_position: <BatchVersion as IndexCut>::NONE,
+            stored_head: <BatchVersion as IndexCut>::NONE,
             streams: Vec::new(),
+            locations: Vec::new(),
             #[cfg(test)]
             after_rename_hook: None,
         }
     }
 
-    /// Reads an existing region and prepares it for open: the native shape
-    /// check plus the snapshot extension for newly declared keyspaces
-    /// (Amendment 20). A fresh directory returns `None` without a check.
-    ///
-    /// The caller **MUST** also call [`HybridControlRegion::validate_bounds`]
-    /// with the configured stream count and the shape's cell count before
-    /// trusting the replay table or `cell_bytes`.
+    /// [`Self::loaded`] over the region stored at `path`.
+    #[cfg(test)]
     pub(crate) fn open(
         path: PathBuf,
         key_shape: &KeyShape,
     ) -> Result<(Self, Option<HybridControlRegion>), LocalDbError> {
-        let mut store = Self::new(path.clone());
-        let region = match Self::read(&path)? {
-            Some(mut region) => {
-                region.prepare_for_open(key_shape);
-                store.last_position = region.last_position();
-                store.streams = region.streams.clone();
-                Some(region)
-            }
-            None => None,
-        };
-        Ok((store, region))
+        let region = Self::read(&path)?;
+        Ok(Self::loaded(path, key_shape, region))
+    }
+
+    /// Prepares the region the caller read from `path` for open: the native
+    /// shape check plus the snapshot extension for newly declared keyspaces
+    /// (Amendment 20). A fresh directory has none and passes without a check.
+    ///
+    /// The caller **MUST** also call [`HybridControlRegion::validate_bounds`]
+    /// with the configured stream count and the shape's cell count before
+    /// trusting the replay table or `cell_bytes`.
+    pub(crate) fn loaded(
+        path: PathBuf,
+        key_shape: &KeyShape,
+        region: Option<HybridControlRegion>,
+    ) -> (Self, Option<HybridControlRegion>) {
+        let mut store = Self::new(path);
+        let region = region.map(|mut region| {
+            region.prepare_for_open(key_shape);
+            store.last_position = region.last_position();
+            store.stored_head = region.stored_head;
+            store.streams = region.streams.clone();
+            store.locations = region.locations.clone();
+            region
+        });
+        (store, region)
     }
 
     /// Low-level read and header/format validation.
@@ -280,44 +335,17 @@ impl HybridRegionStore {
     /// (native `verify_shape` plus the snapshot extension for newly declared
     /// keyspaces) before trusting the snapshot; [`Self::open`] does it.
     pub(crate) fn read(path: &Path) -> Result<Option<HybridControlRegion>, LocalDbError> {
-        let mut file = match fs::File::open(path) {
-            Ok(file) => file,
+        // No size limit, as native: the file is one this engine stored.
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(LocalDbError::new(format!(
-                    "failed to open control region {}: {error}",
+                    "failed to read control region {}: {error}",
                     path.display()
                 )));
             }
         };
-        let len = file
-            .metadata()
-            .map_err(|error| {
-                LocalDbError::new(format!(
-                    "failed to stat control region {}: {error}",
-                    path.display()
-                ))
-            })?
-            .len();
-        if len > MAX_CONTROL_REGION_BYTES {
-            return Err(LocalDbError::new(format!(
-                "control region {} is {len} bytes, above the {MAX_CONTROL_REGION_BYTES}-byte limit",
-                path.display()
-            )));
-        }
-        let capacity = usize::try_from(len).map_err(|_| {
-            LocalDbError::new(format!(
-                "control region {} length {len} does not fit in memory",
-                path.display()
-            ))
-        })?;
-        let mut bytes = Vec::with_capacity(capacity);
-        file.read_to_end(&mut bytes).map_err(|error| {
-            LocalDbError::new(format!(
-                "failed to read control region {}: {error}",
-                path.display()
-            ))
-        })?;
         if bytes.len() < HEADER_LEN {
             return Err(LocalDbError::new(format!(
                 "control region {} is {} bytes, shorter than the {HEADER_LEN}-byte header",
@@ -336,9 +364,16 @@ impl HybridRegionStore {
         let found = read_u32(&bytes, 8);
         let expected = <BatchVersion as IndexCut>::CONTROL_REGION_VERSION;
         if found != expected {
+            let reason = if matches!(found, 5..=8) {
+                "an older hybrid format is refused without migration; load the database \
+                 again into a new directory"
+            } else {
+                "a native version-3 or Exact directory is also refused; load the \
+                 database again into a new directory"
+            };
             return Err(LocalDbError::new(format!(
                 "control region {} has version {found}; the hybrid index requires \
-                 version {expected} (a native version-3 or Exact directory is refused)",
+                 version {expected} ({reason})",
                 path.display(),
             )));
         }
@@ -350,6 +385,11 @@ impl HybridRegionStore {
                     path.display()
                 ))
             })
+    }
+
+    /// The `stored_head` of the loaded region (`{0, 0}` with no region).
+    pub(crate) fn stored_head(&self) -> BatchVersion {
+        self.stored_head
     }
 
     /// Durably replaces the control region. When this returns, a crash reopens
@@ -364,6 +404,12 @@ impl HybridRegionStore {
                 region.streams.len()
             )));
         }
+        if region.locations.len() > MAX_LOCATIONS {
+            return Err(LocalDbError::new(format!(
+                "control region would name {} locations; the 19-bit bound is {MAX_LOCATIONS}",
+                region.locations.len()
+            )));
+        }
         let new_position = region.last_position();
         if new_position < self.last_position {
             return Err(LocalDbError::new(format!(
@@ -371,7 +417,28 @@ impl HybridRegionStore {
                 self.last_position
             )));
         }
+        if region.stored_head < self.stored_head {
+            return Err(LocalDbError::new(format!(
+                "control region stored_head regressed: new={:?} < old={:?}",
+                region.stored_head, self.stored_head
+            )));
+        }
+        // The location table is append-only and never reused: a new region may
+        // extend the stored table but may not remove, change or reorder an
+        // entry, or an old index row would resolve to another stream.
+        if region.locations.len() < self.locations.len()
+            || region.locations[..self.locations.len()] != self.locations[..]
+        {
+            return Err(LocalDbError::new(format!(
+                "control region location table is not an append-only prefix of the stored \
+                 table (new {} entries, stored {})",
+                region.locations.len(),
+                self.locations.len()
+            )));
+        }
         let streams = region.streams.clone();
+        let locations = region.locations.clone();
+        let stored_head = region.stored_head;
         let mut serialized = Vec::with_capacity(HEADER_LEN + 64 * 1024);
         serialized.extend_from_slice(&SENTINEL.to_le_bytes());
         serialized
@@ -383,7 +450,7 @@ impl HybridRegionStore {
             ))
         })?;
 
-        let temp = self.path.with_extension("v4.tmp");
+        let temp = self.path.with_extension("v7.tmp");
         let write = || -> std::io::Result<()> {
             let mut file = fs::File::create(&temp)?;
             file.write_all(&serialized)?;
@@ -424,8 +491,39 @@ impl HybridRegionStore {
                 ))
             })?;
         self.last_position = new_position;
+        self.stored_head = stored_head;
         self.streams = streams;
+        self.locations = locations;
         Ok(())
+    }
+
+    /// Appends the retained manifest streams and the serving generation to the
+    /// stored location table and freezes the result for the open lifetime.
+    ///
+    /// The stored table is updated in memory so the next region store persists
+    /// the new rows. A crash before that store leaves the previous region
+    /// authoritative; its table names only the streams its own blobs reference.
+    pub(crate) fn allocate_locations(
+        &mut self,
+        retained: &[(u32, u64)],
+        serving_epoch: u64,
+        partitions: &[u32],
+    ) -> Result<Arc<LocationTable>, LocalDbError> {
+        let mut builder = LocationTableBuilder::new(self.locations.clone())?;
+        for &(partition, generation) in retained {
+            builder.allocate(partition, generation)?;
+        }
+        for &partition in partitions {
+            builder.allocate(partition, serving_epoch)?;
+        }
+        let table = builder.freeze(partitions)?;
+        self.locations = table.stored();
+        Ok(table)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn locations(&self) -> &[StreamLocation] {
+        &self.locations
     }
 
     pub(crate) fn last_position(&self) -> BatchVersion {
@@ -468,12 +566,6 @@ pub(crate) fn snapshot_due(current: u64, stored: u64, snapshot_written_bytes: u6
 /// Native staleness threshold: `current - snapshot_unload_threshold`.
 pub(crate) fn stale_threshold(current: u64, snapshot_unload_threshold: u64) -> u64 {
     current.saturating_sub(snapshot_unload_threshold)
-}
-
-/// Highest per-cell byte position, used to seed `current` on open so a cell
-/// whose `flushed_at` is above the replayed tails can never wrap.
-pub(crate) fn max_flushed_at(cell_bytes: &BTreeMap<(u8, CellId), u64>) -> u64 {
-    cell_bytes.values().copied().max().unwrap_or(0)
 }
 
 #[cfg(test)]

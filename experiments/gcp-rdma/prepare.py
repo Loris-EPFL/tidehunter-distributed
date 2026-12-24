@@ -1,5 +1,23 @@
 #!/usr/bin/env python3
-"""Build and qualify a sealed engine checkout without cloud credentials."""
+"""Build and qualify a sealed engine checkout without cloud credentials.
+
+Campaign reseal (the Sui fleet package). Every campaign guest must load the
+pinned nvmet module; a package without it cannot pass the S1-0 admission cells,
+because a short `IOCB_NOWAIT` read on the buffered target can return
+`-EREMOTEIO` on the stock module. The reviewed reseal command is:
+
+    python3 experiments/gcp-rdma/prepare.py \
+        --engine <clean checkout> --output <package-dir> --revision <full sha> \
+        --spec checkpoint-work/cluster-campaign-2026-11-25/package-spec.json \
+        --build-container <rocky9 build image> \
+        --nvmet-fix-prefix checkpoint-work/benchmark-results/pinned-artifacts/nvmet-fix
+
+`--nvmet-fix-prefix` is admitted statically: exactly the four reviewed files,
+the pinned patch, and `nvmet.ko` with SHA-256 `5ba7b96c...`
+(`experiments/nvmeof/kernel_fix.MODULE_SHA`). `mailbox_exec.publish` refuses a
+Sui campaign package whose receipt carries no nvmet fix, so a reseal that omits
+the flag stops before a host is rented.
+"""
 import argparse
 import json
 import os
@@ -12,6 +30,9 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
+# The pinned campaign module (experiments/nvmeof/kernel_fix.MODULE_SHA). A
+# campaign package that stages another nvmet.ko is not this review's module.
+NVMET_FIX_MODULE_SHA256 = '5ba7b96c3b232e7fc0d1200b674d6210324d87ed406f8b51f4b323609ccc233a'
 sys.path.insert(0, str(ROOT / 'experiments/kv-comparison'))
 import cloud_package
 import ci_prepare
@@ -53,11 +74,25 @@ def admit_selected_features(spec, manifest):
     if not artifacts <= set(manifest.get('files', {})):
         raise ValueError('runtime omits selected leased or native Valkey artifacts')
 
+def valkey_source_required(spec, focused):
+    """The full-profile guest qualification starts Valkey for every standard package."""
+    if not focused:
+        return True
+    return ("valkey_rdma" in spec["backends"]
+            or ("valkey_tcp" in spec["backends"]
+                and spec.get("diagnostics", {}).get("valkey_profile_limit", 0) != 0))
+
+
 def admit_rocky9_abi(abi):
     for family, maximum in (('GLIBC', (2, 34)), ('GLIBCXX', (3, 4, 29))):
         for version in abi['version_requirements'][family]:
             if cloud_package.version_tuple(version) > maximum:
                 raise ValueError(f'Rocky 9 build requires unsupported {family}_{version}')
+
+
+def admit_sui_tool_abi(path):
+    admit_rocky9_abi(cloud_package.abi_requirements(
+        [cloud_package.elf_identity(Path(path).resolve(strict=True))]))
 
 def qualification_backend_arguments(focused, admitted):
     """`--backends` for the packaged qualification run.
@@ -91,7 +126,7 @@ def remove_build_container(name, owner):
         raise RuntimeError(f'build container cleanup failed: {removed.stderr}')
 
 
-def container_build(engine, output, image_name, timeout, deadline, with_valkey, *, focused=False, focused_valkey=False, admission_options=False):
+def container_build(engine, output, image_name, timeout, deadline, with_valkey, *, focused=False, focused_valkey=False, admission_options=False, paper_client=False):
     image = cloud_package.command(['docker', 'image', 'inspect', '--format', '{{.Id}}', image_name])
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', image):
         raise ValueError('Docker did not resolve the build image to an immutable image ID')
@@ -118,6 +153,15 @@ def container_build(engine, output, image_name, timeout, deadline, with_valkey, 
         argv.append('2' if focused_valkey else ('1' if focused else '0'))
     if admission_options:
         argv.append('1')
+    if paper_client:
+        # paper_client is positional argument 7 of build-container.sh; positions
+        # 5 and 6 must be present for it to align, so fill them when the earlier
+        # flags are off.
+        if not (focused or focused_valkey or admission_options):
+            argv.append('0')
+        if not admission_options:
+            argv.append('0')
+        argv.append('1')
     try:
         ci_prepare.bounded(argv, deadline - 1200)
     finally:
@@ -127,12 +171,34 @@ def container_build(engine, output, image_name, timeout, deadline, with_valkey, 
 
 
 
-def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, build_container=None,
-            manual_allow_dirty=False, nvmet_fix_prefix=None):
+def wants_paper_client(spec, paper_client=None):
+    """Whether this build stages the paper stress client.
+
+    An explicit driver decision wins (a seal can serve several windows); else
+    every paper window, campaign-B or parallel-regime, states it.
+    """
+    if paper_client is not None:
+        if type(paper_client) is not bool:
+            raise ValueError('paper_client must be a boolean')
+        return paper_client
+    import cloud_campaign
+    return cloud_campaign.requires_paper_client(spec.get('selection'))
+
+
+def prepare(engine, output, revision, deadline_seconds, spec_path=None, build_container=None,
+            manual_allow_dirty=False, nvmet_fix_prefix=None, paper_client=None, sui_tool=None,
+            sui_tool_native=None):
     engine = Path(engine).resolve(strict=True)
     if engine != ROOT:
         raise ValueError('preparer must execute from the selected engine checkout')
     checkout(engine, revision, allow_dirty=manual_allow_dirty)
+    sui_tool_paths = {}
+    if sui_tool is not None:
+        sui_tool_paths["sui-tool"] = Path(sui_tool).resolve(strict=True)
+    if sui_tool_native is not None:
+        sui_tool_paths["sui-tool-native"] = Path(sui_tool_native).resolve(strict=True)
+    sui_tool_engine = (cloud_package.admit_sui_tool_engines(sui_tool_paths, revision, engine)
+                       if sui_tool_paths else None)
     frozen_inventory = cloud_package.inventory(engine)
     if manual_allow_dirty:
         import manual_campaign
@@ -149,7 +215,15 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
     admission_options = spec.get('selection') == 'nvmeof_f9_tools'
     if admission_options and not build_container:
         raise ValueError('F9 admission-options requires --build-container for guest-compatible glibc')
-    build_args = {'admission_options': True} if admission_options else {}
+    # A seal builds one package for several windows from a non-paper build
+    # spec, so its driver states the paper client explicitly. The parallel fair
+    # windows run the same client and need the same staged binary.
+    paper_client = wants_paper_client(spec, paper_client)
+    build_args = {}
+    if admission_options:
+        build_args['admission_options'] = True
+    if paper_client:
+        build_args['paper_client'] = True
     profile_args = {'focused_valkey': True} if focused_valkey else ({'focused': True} if focused else {})
     if focused:
         import manual_campaign
@@ -159,18 +233,11 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
     output = Path(output).absolute()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     deadline = time.monotonic() + deadline_seconds
-    if build_container:
-        if fabric is not None:
-            raise ValueError('--fabric-prefix cannot be combined with --build-container')
-        fabric = output / 'fabric'
-    else:
-        fabric = Path(fabric).resolve(strict=True)
     valkey_source = None
     spec = None
     if spec_path is not None:
         spec = json.loads(Path(spec_path).read_text())
-        if ('valkey_rdma' in spec['backends'] or
-                ('valkey_tcp' in spec['backends'] and spec.get('diagnostics', {}).get('valkey_profile_limit', 0))):
+        if valkey_source_required(spec, focused):
             if focused_valkey:
                 valkey_source = engine.parent / 'checkpoint-work/gcp-manual-qualified-b35a62e24b47faaf/valkey-source'
                 cloud_package.valkey_source_identity(valkey_source)
@@ -197,31 +264,39 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
         container_build(engine, output, build_container, remaining, deadline, valkey_source is not None,
                         **profile_args, **build_args)
     else:
-        cloud_package.build(snapshot, build, fdb, fabric, timeout=remaining, valkey_source=valkey_source,
+        cloud_package.build(snapshot, build, fdb, timeout=remaining, valkey_source=valkey_source,
                             **profile_args, **build_args)
     if build_container:
         built = json.loads((build / 'build.json').read_text())
         admit_rocky9_abi(cloud_package.abi_requirements(
-            ([built['binary'], built['fabric_build']] if focused else
-             [built['binary'], built['fdb']['elf'], built['fabric_build']]) +
+            ([built['binary']] if focused else [built['binary'], built['fdb']['elf']]) +
             ([built['valkey_rdma']['server_elf'], built['valkey_rdma']['cli_elf'],
               built['valkey_rdma']['benchmark_elf']] if valkey_source else []) +
-            ([built['admission_options']['binary']] if admission_options else [])))
+            ([built['admission_options']['binary']] if admission_options else []) +
+            ([built['paper_client']['binary']] if paper_client else [])))
+    if sui_tool is not None:
+        admit_sui_tool_abi(sui_tool)
+    if sui_tool_native is not None:
+        admit_sui_tool_abi(sui_tool_native)
     package = output / 'package'
     cloud_package.stage(engine, snapshot, build, fdb, package,
                         valkey_source=valkey_source, nvmet_fix_prefix=nvmet_fix_prefix,
-                        **profile_args)
+                        sui_tool=sui_tool, sui_tool_native=sui_tool_native, **profile_args)
+    if nvmet_fix_prefix is not None:
+        staged = json.loads((package / 'manifest.json').read_text()).get('nvmet_fix') or {}
+        if staged.get('module_sha256') != NVMET_FIX_MODULE_SHA256:
+            raise ValueError(
+                'the staged nvmet fix is not the pinned module '
+                + NVMET_FIX_MODULE_SHA256)
     if (package / 'bundle.tar.gz').stat().st_size > 512 << 20:
         raise ValueError('compressed KV runtime exceeds guest download limit')
     env = cloud_package.clean_environment()
     if focused:
         for key in ('FDB_CLIENT_LIB_DIR', 'FDB_CLIENT_LIB_PATH', 'LIBRARY_PATH'):
             env.pop(key, None)
-        env.update({'LD_LIBRARY_PATH': str(fabric / 'lib'), 'FI_PROVIDER': 'tcp;ofi_rxm'})
     else:
-        shutil.copy2((fabric / 'lib/libfabric.so.1').resolve(strict=True), fdb / 'lib/libfabric.so.1')
         env.update({'FDB_CLIENT_LIB_DIR': str(fdb / 'lib'), 'FDB_CLIENT_LIB_PATH': str(fdb / 'lib'),
-                    'LD_LIBRARY_PATH': f'{fdb}/lib:{fabric}/lib', 'FI_PROVIDER': 'tcp;ofi_rxm'})
+                    'LD_LIBRARY_PATH': str(fdb / 'lib')})
     raw = output / 'qualification-raw'
     qualification_command = [sys.executable, engine / 'experiments/kv-comparison/campaign.py', '--manifest',
                              engine / 'experiments/kv-comparison/ci.json', '--binary', package / 'runtime/bin/kv-research',
@@ -264,6 +339,8 @@ def prepare(engine, output, revision, fabric, deadline_seconds, spec_path=None, 
                'manifest_sha256': verified['manifest_sha256'], 'abi': verified['abi']}
     if 'nvmet_fix' in verified:
         receipt['nvmet_fix'] = verified['nvmet_fix']
+    if sui_tool_engine is not None:
+        receipt['sui_tool_engine'] = sui_tool_engine
     cloud_package.dump(output / 'package-receipt.json', receipt)
     return receipt
 
@@ -302,11 +379,18 @@ def main():
     parser.add_argument('--engine', type=Path, default=ROOT)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--revision', required=True)
-    parser.add_argument('--fabric-prefix', type=Path)
-    parser.add_argument('--build-container', help='local Rocky 9 build image; builds fabric and Valkey inside it')
+    parser.add_argument('--build-container', help='local Rocky 9 build image; builds the package and Valkey inside it')
     parser.add_argument('--deadline', type=int, default=10800)
     parser.add_argument('--spec', type=Path)
-    parser.add_argument('--nvmet-fix-prefix', type=Path, help='statically admitted nvmet kernel fix prefix')
+    parser.add_argument('--sui-tool', type=Path,
+                        help='optional Sui fork sui-tool binary to seal at runtime/bin/sui-tool')
+    parser.add_argument('--sui-tool-native', type=Path,
+                        help='optional native single-host Sui tool to seal at runtime/bin/sui-tool-native')
+    parser.add_argument(
+        '--nvmet-fix-prefix', type=Path,
+        help='statically admitted nvmet kernel fix prefix; the campaign reseal uses '
+             'checkpoint-work/benchmark-results/pinned-artifacts/nvmet-fix (nvmet.ko '
+             'SHA-256 5ba7b96c...) and a campaign package without it is refused')
     parser.add_argument('--admit-transfer', action='store_true')
     parser.add_argument('--manual-allow-dirty', action='store_true',
                         help='allow a frozen dirty checkout only for the reviewed manual KV campaign')
@@ -318,11 +402,10 @@ def main():
     if args.admit_transfer:
         result = admit_transfer(args.output, args.revision)
     else:
-        if bool(args.fabric_prefix) == bool(args.build_container):
-            parser.error('KV preparation requires exactly one of --fabric-prefix and --build-container')
-        result = prepare(args.engine, args.output, args.revision, args.fabric_prefix, args.deadline, args.spec,
+        result = prepare(args.engine, args.output, args.revision, args.deadline, args.spec,
                          args.build_container, manual_allow_dirty=args.manual_allow_dirty,
-                         nvmet_fix_prefix=args.nvmet_fix_prefix)
+                         nvmet_fix_prefix=args.nvmet_fix_prefix, sui_tool=args.sui_tool,
+                         sui_tool_native=args.sui_tool_native)
     print(json.dumps(result, sort_keys=True))
 
 

@@ -1,0 +1,269 @@
+{
+  "coordinator_read_cache_bytes": 0,
+  "durability_tier": "native",
+  "evidence": "/var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/read-evidence",
+  "external_owner_durability_receipts": [
+    "/var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/owner-durability/node-0.durability.json",
+    "/var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/owner-durability/node-1.durability.json",
+    "/var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/owner-durability/node-2.durability.json",
+    "/var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/owner-durability/node-3.durability.json",
+    "/var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/owner-durability/node-4.durability.json"
+  ],
+  "external_remote_config": {
+    "coordinator_lease_ms": 5000,
+    "endpoints": [
+      {
+        "address": "198.18.0.11:9400",
+        "partition": 0,
+        "server_name": "tidehunter-node-0"
+      },
+      {
+        "address": "198.18.0.12:9400",
+        "partition": 1,
+        "server_name": "tidehunter-node-1"
+      },
+      {
+        "address": "198.18.0.13:9400",
+        "partition": 2,
+        "server_name": "tidehunter-node-2"
+      },
+      {
+        "address": "198.18.0.14:9400",
+        "partition": 3,
+        "server_name": "tidehunter-node-3"
+      },
+      {
+        "address": "198.18.0.15:9400",
+        "partition": 4,
+        "server_name": "tidehunter-node-4"
+      }
+    ],
+    "index": {
+      "batch_codec": null,
+      "compressed_batch_cache_bytes": null,
+      "direct_io": false,
+      "frag_size": 1073741824,
+      "index_auto_shard_threshold": null,
+      "index_blob_cache_bytes": null,
+      "index_blob_cache_min_bytes": 67108864,
+      "index_min_occupancy_pct": 15,
+      "l0_max_entries": null,
+      "max_dirty_keys": 1024,
+      "max_index_maps": 3,
+      "max_maps": 8,
+      "metrics_enabled": true,
+      "num_flusher_threads": 4,
+      "num_pending_promotion_threads": 4,
+      "open_lock_retry_timeout": {
+        "nanos": 0,
+        "secs": 5
+      },
+      "relocation_batch_max_bytes": null,
+      "relocation_max_reclaim_pct": 100,
+      "relocation_strategy": "WalBased",
+      "snapshot_unload_threshold": 8053063680,
+      "snapshot_written_bytes": 8589934592,
+      "sync_flush": false,
+      "unload_jitter_pct": 30,
+      "wal_file_size": 10737418240
+    },
+    "live_nvme": {
+      "connect_timeout_ms": 30000,
+      "host_id": [
+        189,
+        191,
+        21,
+        117,
+        113,
+        251,
+        69,
+        143,
+        149,
+        113,
+        197,
+        61,
+        6,
+        52,
+        190,
+        33
+      ],
+      "host_nqn": "nqn.2014-08.org.nvmexpress:uuid:bdbf1575-71fb-458f-9571-c53d0634be21",
+      "inline_reads": true,
+      "io_timeout_ms": 30000,
+      "lease_ahead": true,
+      "leased_durability": "native",
+      "leased_flush_min_frame_bytes": 65536,
+      "leased_sync": "group_flush",
+      "leased_write_window": null,
+      "max_inflight_bytes": 16777216,
+      "max_inflight_requests": 32,
+      "owner_identities": {
+        "0": {
+          "host_id": [
+            189,
+            191,
+            21,
+            117,
+            113,
+            251,
+            69,
+            143,
+            149,
+            113,
+            197,
+            61,
+            6,
+            52,
+            190,
+            33
+          ],
+          "host_nqn": "nqn.2014-08.org.nvmexpress:uuid:bdbf1575-71fb-458f-9571-c53d0634be21"
+        },
+        "1": {
+          "host_id": [
+            198,
+            0,
+            216,
+            197,
+            91,
+            118,
+            66,
+            115,
+            143,
+            140,
+            104,
+            25,
+            216,
+            153,
+            47,
+            208
+          ],
+          "host_nqn": "nqn.2014-08.org.nvmexpress:uuid:c600d8c5-5b76-4273-8f8c-6819d8992fd0"
+        },
+        "2": {
+          "host_id": [
+            58,
+            202,
+            214,
+            10,
+            235,
+            38,
+            65,
+            77,
+            128,
+            208,
+            145,
+            218,
+            164,
+            117,
+            154,
+            210
+          ],
+          "host_nqn": "nqn.2014-08.org.nvmexpress:uuid:3acad60a-eb26-414d-80d0-91daa4759ad2"
+        },
+        "3": {
+          "host_id": [
+            117,
+            253,
+            244,
+            61,
+            130,
+            41,
+            67,
+            104,
+            143,
+            212,
+            23,
+            112,
+            203,
+            46,
+            188,
+            14
+          ],
+          "host_nqn": "nqn.2014-08.org.nvmexpress:uuid:75fdf43d-8229-4368-8fd4-1770cb2ebc0e"
+        },
+        "4": {
+          "host_id": [
+            58,
+            28,
+            47,
+            229,
+            198,
+            112,
+            67,
+            50,
+            159,
+            102,
+            29,
+            170,
+            61,
+            80,
+            157,
+            157
+          ],
+          "host_nqn": "nqn.2014-08.org.nvmexpress:uuid:3a1c2fe5-c670-4332-9f66-1daa3d509d9d"
+        }
+      },
+      "polled_writes": false,
+      "queue_geometry": {
+        "io_queues": 4,
+        "poll_queues": 0,
+        "queue_size": 128
+      }
+    },
+    "max_admitted_batches": 1000000,
+    "max_inline_reads_per_lane": 8,
+    "max_pending_batches": 128,
+    "max_pending_bytes": 67108864,
+    "max_pending_read_bytes": 67108864,
+    "max_pending_reads": 256,
+    "owner_append_occupancy": 8,
+    "pin_read_lanes": false,
+    "pipelined_writes": true,
+    "read_cache_bytes": 0,
+    "read_memory_allowance_bytes": 3422552064,
+    "resume_transient_writes": true,
+    "storage": {
+      "batch_limits": {
+        "max_encoded_bytes": 3145728,
+        "max_operations": 32
+      },
+      "fragment_bytes": 1073737728,
+      "group_limits": {
+        "max_batches": 32,
+        "max_encoded_bytes": 4194296
+      },
+      "max_batches_per_partition": 796096,
+      "max_reference_metadata_bytes": 67108864,
+      "partitions": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "wal_file_bytes": 2147475456
+    },
+    "timeout": {
+      "nanos": 0,
+      "secs": 10
+    },
+    "tls": {
+      "ca": "/var/lib/th-reh/paper-e3/reh-papere3/fixture/cells/reh-papere3-paper-dist-native/tls/ca.der",
+      "cert": "/var/lib/th-reh/paper-e3/reh-papere3/fixture/cells/reh-papere3-paper-dist-native/tls/tidehunter-authority.der",
+      "key": "/var/lib/th-reh/paper-e3/reh-papere3/fixture/cells/reh-papere3-paper-dist-native/tls/tidehunter-authority.pk8",
+      "server_name": "unused-client-template",
+      "transport": {
+        "kind": "tcp"
+      }
+    },
+    "write_profile_limit": 0
+  },
+  "key_count": 3960000,
+  "max_batches_per_partition": 796096,
+  "owners": 5,
+  "path": "/var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/database",
+  "transport": {
+    "kind": "tcp"
+  }
+}

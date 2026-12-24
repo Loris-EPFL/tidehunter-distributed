@@ -9,8 +9,6 @@ use std::process::Command;
 
 #[path = "reactor_tests.rs"]
 pub(in crate::distributed::tcp) mod multiplexed;
-#[path = "position_tests.rs"]
-mod position_tests;
 #[path = "wal_replay_tests.rs"]
 mod wal_replay;
 
@@ -34,87 +32,30 @@ pub(super) fn live_fixture_target_config(
     }
 }
 
-#[cfg(feature = "experimental-fabric")]
-pub(super) fn software_transport(security: FabricSecurity) -> Transport {
-    Transport::ofi(FabricBackend::SoftwareTcp, security)
-}
-
 #[test]
 fn default_owner_limits_admit_an_automatic_coordinator_and_its_reopen() {
     use crate::distributed::remote_db::RemoteDatabaseConfig;
     let limits = TcpLimits::default();
     limits.validate().unwrap();
-    // A coordinator that omits `read_lanes` sizes its lanes from the host up to the cap;
-    // default owner limits must admit two such session sets.
+    // Default owner limits admit two session sets with one pin-control session.
     assert!(
-        limits.max_connections
-            >= RemoteDatabaseConfig::generated_owner_connection_limit(None).unwrap()
+        limits.max_connections >= RemoteDatabaseConfig::generated_owner_connection_limit().unwrap()
     );
 }
 
 #[test]
-fn structured_transport_identity_ignores_local_selectors_only() {
-    let left = Transport::Ofi {
-        fabric: FabricConfig {
-            backend: FabricBackend::Verbs,
-            domain: Some("mlx5_0".to_owned()),
-            source_address: Some("10.1.0.1".parse().unwrap()),
-            slots: None,
-        },
-        security: FabricSecurity::MutualTls,
-    };
-    let right_fabric = FabricConfig {
-        backend: FabricBackend::Verbs,
-        domain: Some("mlx5_1".to_owned()),
-        source_address: Some("10.1.0.2".parse().unwrap()),
-        slots: Some(8),
-    };
-    let right = Transport::Ofi {
-        fabric: right_fabric.clone(),
-        security: FabricSecurity::MutualTls,
-    };
-    assert!(left.same_protocol(&right));
-    assert!(!left.same_protocol(&Transport::ofi(
-        FabricBackend::SoftwareTcp,
-        FabricSecurity::MutualTls,
-    )));
-    assert!(!left.same_protocol(&Transport::Ofi {
-        fabric: right_fabric.clone(),
-        security: FabricSecurity::Trusted,
-    }));
-    assert!(!Transport::Tcp.same_protocol(&Transport::TcpTrusted));
-    assert!(Transport::TcpTrusted.same_protocol(&Transport::TcpTrusted));
-    assert_eq!(Transport::default(), Transport::Tcp);
+fn removed_backends_are_rejected_and_their_mode_ids_stay_retired() {
     assert_eq!(
         serde_json::to_value(Transport::Tcp).unwrap(),
         serde_json::json!({"kind": "tcp"}),
     );
-    assert!(serde_json::from_value::<Transport>(serde_json::json!({"kind": "efa"})).is_err());
-}
-
-#[test]
-fn removed_efa_backends_are_rejected_and_their_mode_ids_stay_retired() {
-    let ofi = |backend: &str| {
-        serde_json::from_value::<Transport>(serde_json::json!({
-            "kind": "ofi",
-            "fabric": {"backend": backend},
-            "security": "mutual-tls",
-        }))
-    };
-    assert!(ofi("verbs").is_ok());
-    assert!(ofi("efa").is_err());
-    assert!(ofi("efa-direct").is_err());
-    let mut ids = vec![
-        transport_mode_id(&Transport::Tcp),
-        transport_mode_id(&Transport::TcpTrusted),
-    ];
-    for backend in [FabricBackend::Verbs, FabricBackend::SoftwareTcp] {
-        for security in [FabricSecurity::MutualTls, FabricSecurity::Trusted] {
-            ids.push(transport_mode_id(&Transport::ofi(backend, security)));
-        }
+    for removed in ["ofi", "efa"] {
+        let kind = serde_json::json!({"kind": removed});
+        assert!(serde_json::from_value::<Transport>(kind).is_err());
     }
-    ids.sort_unstable();
-    assert_eq!(ids, [1, 6, 7, 8, 9, 10]);
+    // Ids 2-9 belonged to the removed OFI backends.
+    assert_eq!(transport_mode_id(&Transport::Tcp), 1);
+    assert_eq!(transport_mode_id(&Transport::TcpTrusted), 10);
 }
 fn shape() -> KeyShape {
     KeyShape::new_single(4, 1, KeyType::uniform(1))
@@ -148,9 +89,9 @@ pub(super) fn config(root: &Path) -> NodeConfig {
             max_reference_metadata_bytes: 1024 * 1024,
         },
         wal_member_read_policy: Default::default(),
-        // Shared fixture keeps fallocated, unwritten WAL extents; prewrite tests opt in.
+        // Shared fixture allocates WAL extents lazily in the background
+        // preparer; `wal_prewrite` opts into early file allocation at open.
         wal_prewrite: false,
-        max_device_reads_per_status: default_device_reads(),
         live_target: None,
     }
 }
@@ -159,13 +100,11 @@ fn static_node_validation_opens_no_runtime_resources() {
     let temp = tempdir::TempDir::new("static-node-config").unwrap();
     let mut config = config(&temp.path().join("absent-node-root"));
     assert!(config.validate().is_ok());
-    for fault in 0..5 {
+    for fault in 0..3 {
         let mut invalid = config.clone();
         match fault {
-            0 => invalid.max_device_reads_per_status = 0,
-            1 => invalid.partition.inventory.epoch = 2,
-            2 => invalid.partition.inventory.segment_generation = 2,
-            3 => invalid.max_device_reads_per_status = 4097,
+            0 => invalid.partition.inventory.epoch = 2,
+            1 => invalid.partition.inventory.segment_generation = 2,
             _ => invalid.shape_yaml = "invalid shape".into(),
         }
         assert!(invalid.validate().is_err());
@@ -245,23 +184,13 @@ fn native_node_has_no_live_target_shutdown_evidence() {
     assert!(node.finish_live_target_shutdown().unwrap().is_none());
 }
 pub(super) fn batch(config: &NodeConfig, epoch: u64, sequence: u64) -> CompleteBatch {
-    let id = (sequence * 1024..)
-        .map(|n| {
-            let mut operation = [0; 16];
-            operation[..8].copy_from_slice(&n.to_be_bytes());
-            operation[8..].copy_from_slice(&epoch.to_be_bytes());
-            BatchId {
-                database: config.partition.inventory.database,
-                operation,
-            }
-        })
-        .find(|id| {
-            config.partition.inventory.partition_for(*id).unwrap() == config.partition.partition
-        })
-        .unwrap();
+    let id = BatchId::of_version(
+        config.partition.inventory.database,
+        BatchVersion { epoch, sequence },
+    );
     CompleteBatch::new(
         &shape(),
-        id,
+        id.database,
         BatchVersion { epoch, sequence },
         vec![Mutation::Put {
             keyspace: KeySpace(0),
@@ -491,32 +420,15 @@ pub(super) fn certificates(root: &Path) -> TlsFiles {
 }
 #[test]
 fn mtls_roundtrip_authentication_and_fencing() {
-    authenticated_roundtrip(Transport::Tcp);
-}
-
-#[cfg(feature = "experimental-fabric")]
-#[test]
-#[ignore = "requires libfabric tcp;ofi_rxm software provider"]
-fn fabric_mtls_authentication_and_fencing() {
-    authenticated_roundtrip(Transport::ofi(
-        FabricBackend::SoftwareTcp,
-        FabricSecurity::MutualTls,
-    ));
-}
-
-fn authenticated_roundtrip(transport: Transport) {
     let temp = tempdir::TempDir::new("tcp-mtls").unwrap();
-    let mut tls = certificates(temp.path());
-    tls.transport = transport.clone();
+    let tls = certificates(temp.path());
     let config = config(&temp.path().join("node"));
     let node = StorageNode::open(config.clone(), metrics()).unwrap();
-    node.set_durability(crate::distributed::durability::DurabilityConfig::with_tier(
-        crate::distributed::durability::DurabilityTier::Synchronous,
-    ))
-    .unwrap();
+    node.set_durability(crate::distributed::durability::DurabilityConfig::default())
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(ServeShutdown::new().unwrap());
     let stop = shutdown.clone();
     let server = node.clone();
     let server_tls = tls.clone();
@@ -572,7 +484,6 @@ fn authenticated_roundtrip(transport: Transport) {
     );
     let alien = tempdir::TempDir::new("tcp-alien-ca").unwrap();
     let mut alien_tls = certificates(alien.path());
-    alien_tls.transport = transport.clone();
     alien_tls.ca = tls.ca.clone(); // Trust server, but client certificate is from an untrusted CA.
     assert!(
         Client::connect(
@@ -586,26 +497,7 @@ fn authenticated_roundtrip(transport: Transport) {
     );
     let mut client =
         Client::connect(&endpoint, &tls, timeout, config.partition.clone(), &shape()).unwrap();
-    #[cfg(feature = "experimental-fabric")]
-    assert_eq!(
-        client.stream.sock.fabric.is_some(),
-        transport != Transport::Tcp
-    );
-    if transport.is_fabric() {
-        let mut fallback = tls.clone();
-        fallback.transport = Transport::Tcp;
-        assert!(
-            Client::connect(
-                &endpoint,
-                &fallback,
-                timeout,
-                config.partition.clone(),
-                &shape(),
-            )
-            .is_err()
-        );
-    }
-    client.fence_to(1).unwrap();
+    client.fence_to(1, Vec::new()).unwrap();
     assert_eq!(client.connection_profile(true, true).unwrap().requests, 0);
     assert_eq!(client.status().unwrap().active_epoch, Some(1));
     #[cfg(all(target_os = "linux", feature = "test-utils"))]
@@ -622,12 +514,12 @@ fn authenticated_roundtrip(transport: Transport) {
         let evidence = client.read_evidence_for_benchmark(1, true).unwrap();
         assert!(evidence.file_bytes > 0 && evidence.resident_bytes <= evidence.file_bytes);
     }
-    client.fence_to(2).unwrap();
+    client.fence_to(2, Vec::new()).unwrap();
     assert_eq!(client.status().unwrap().active_epoch, Some(2));
     client.seal(2).unwrap();
-    assert!(client.fence_to(2).is_err());
+    assert!(client.fence_to(2, Vec::new()).is_err());
     drop(client);
-    shutdown.store(true, Ordering::Release);
+    shutdown.stop();
     worker.join().unwrap();
 }
 
@@ -647,8 +539,15 @@ fn node_yaml_rejects_removed_cache_and_resident_settings() {
         "read_max_inflight_requests: 32",
         "read_max_inflight_bytes: 4096",
         "resident_reads: {}",
+        "max_device_reads_per_status: 128",
     ] {
-        assert!(serde_yaml::from_str::<NodeConfig>(&format!("{yaml}\n{field}\n")).is_err());
+        let error = serde_yaml::from_str::<NodeConfig>(&format!("{yaml}\n{field}\n"))
+            .expect_err("a removed config key must fail to parse");
+        let field = field.split(':').next().expect("key name");
+        assert!(
+            error.to_string().contains(field),
+            "the error must name the removed key {field}: {error}"
+        );
     }
     let tls_yaml = serde_yaml::to_string(&TlsFiles {
         transport: Transport::Tcp,

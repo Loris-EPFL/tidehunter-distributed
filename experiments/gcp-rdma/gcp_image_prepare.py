@@ -82,8 +82,6 @@ BASE_IMAGE = 'projects/rocky-linux-cloud/global/images/rocky-linux-10-optimized-
 BASE_IMAGE_ID = '5989205676800505323'
 HPC_BASE_IMAGE = 'projects/cloud-hpc-image-public/global/images/hpc-rocky-linux-9-v20260930'
 HPC_BASE_IMAGE_ID = '3102614992461399694'
-FABRIC_URL = 'https://github.com/ofiwg/libfabric/releases/download/v2.6.0/libfabric-2.6.0.tar.bz2'
-FABRIC_SHA512 = '4aa70dfad7d38c142c6758ce00a23fc0f2f919cb3a4acf9ea294c6bc1db182fc402e4e6578148b34a37b9bd0dad09045cf0284d118c6a5e47eea8b766c051c37'
 
 
 def metadata(path):
@@ -235,9 +233,6 @@ def finish_install(expected_sha, kernel_release, containers, python='/usr/bin/py
     openssl = run(['openssl', 'version'])
     if not openssl.startswith('OpenSSL 3.'):
         raise ValueError('OpenSSL 3 is required')
-    fabric_version = run(['fi_info', '--version'])
-    if not re.search(r'\b2\.6\.0\b', fabric_version):
-        raise ValueError('libfabric 2.6.0 is required')
     for tool in ('nvme', 'rdma', 'ibv_devinfo', 'ib_read_lat', 'ib_send_lat', 'ldd', 'gcc', 'make', 'fio', 'protoc'):
         run(['which', tool])
     for reference in containers:
@@ -254,7 +249,7 @@ def finish_install(expected_sha, kernel_release, containers, python='/usr/bin/py
     return {'manifest_sha256': expected_sha, 'kernel_release': os.uname().release,
             'installed_rpms': installed, 'python': python_version, 'openssl': openssl,
             'trace_boot_arg': trace_boot_arg,
-            'libfabric_version': fabric_version, 'docker_compose': compose_version, 'modules': module_evidence,
+            'docker_compose': compose_version, 'modules': module_evidence,
             'container_references': sorted(containers)}
 
 
@@ -314,50 +309,10 @@ def _hpc_inputs(manifest_path, manifest):
     references = [x['reference'] for x in containers]
     if any(not isinstance(x, str) for x in references) or len(set(references)) != len(references) or set(references) != gcp_image.required_containers():
         raise ValueError('image inventory differs from reviewed pins')
-    fabric_archive = payload(manifest_path.parent, manifest['fabric_archive']) if manifest.get('fabric_archive') is not None else None
-    if fabric_archive:
-        digest = hashlib.sha512()
-        with fabric_archive.open('rb') as src:
-            for chunk in iter(lambda: src.read(1024 * 1024), b''):
-                digest.update(chunk)
-        if digest.hexdigest() != FABRIC_SHA512:
-            raise ValueError('libfabric archive differs from official release SHA-512')
     wheel = payload(manifest_path.parent, manifest['pyyaml_wheel']) if manifest.get('pyyaml_wheel') is not None else None
     if wheel is not None and (not wheel.name.endswith('.whl') or not wheel.name.lower().startswith('pyyaml-')):
         raise ValueError('PyYAML input must be a reviewed wheel')
-    return packages, keys, checked_repos, references, fabric_archive, wheel
-
-
-def _build_fabric(archive):
-    if archive is None:
-        raise ValueError('preinstalled libfabric is not 2.6.0 with required providers; reviewed official source archive required')
-    with tempfile.TemporaryDirectory(prefix='tidehunter-libfabric-') as temporary:
-        root = Path(temporary)
-        run(['tar', '-xjf', str(archive), '-C', str(root)], timeout=120)
-        source = root / 'libfabric-2.6.0'
-        if not (source / 'configure').is_file():
-            raise ValueError('official libfabric archive has unexpected layout')
-        configure = ['./configure', '--prefix=/usr/local', '--libdir=/usr/local/lib',
-                     '--enable-only', '--enable-verbs', '--enable-tcp', '--enable-rxm', '--disable-static']
-        for argv, timeout in ((configure, 600), (['make', '-j2'], 1800), (['make', 'install'], 600)):
-            subprocess.check_output(argv, cwd=source, text=True, stderr=subprocess.STDOUT, timeout=timeout)
-    Path('/etc/ld.so.conf.d/tidehunter-libfabric.conf').write_text('/usr/local/lib\n')
-    run(['ldconfig'], timeout=60)
-    return {'source_url': FABRIC_URL, 'sha512': FABRIC_SHA512, 'sha256': sha(archive),
-            'configure': configure}
-
-
-def _fabric_ready():
-    try:
-        version = run(['fi_info', '--version'])
-        if not re.search(r'\b2\.6\.0\b', version):
-            return False
-        for provider in ('verbs;ofi_rxm', 'tcp;ofi_rxm'):
-            if provider not in run(['fi_info', '-p', provider]):
-                return False
-        return True
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        return False
+    return packages, keys, checked_repos, references, wheel
 
 
 
@@ -375,7 +330,7 @@ def install_hpc(manifest_path, expected_sha, activate, allow_registry_pull, allo
         raise ValueError('manifest does not match reviewed SHA-256')
     manifest = json.loads(manifest_path.read_text())
     check_base_image(HPC_BASE_IMAGE, HPC_BASE_IMAGE_ID)
-    packages, keys, repositories, containers, archive, wheel = _hpc_inputs(manifest_path, manifest)
+    packages, keys, repositories, containers, wheel = _hpc_inputs(manifest_path, manifest)
     if packages and not allow_repo_network:
         raise ValueError('package installation requires explicit --allow-repo-network')
     kernel = manifest['kernel_release']
@@ -420,11 +375,6 @@ def install_hpc(manifest_path, expected_sha, activate, allow_registry_pull, allo
     if wheel:
         run([python, '-m', 'pip', 'install', '--no-index', '--no-deps', str(wheel)], timeout=120)
     run([python, '-c', 'import sys,yaml; assert sys.version_info >= (3,11); assert yaml.__version__ == \"6.0.2\"'])
-    fabric_build = None
-    if not _fabric_ready():
-        fabric_build = _build_fabric(archive)
-    if not _fabric_ready():
-        raise ValueError('libfabric 2.6.0 verbs/RxM and TCP/RxM providers unavailable')
     Path('/etc/sysctl.d/99-tidehunter-io-uring.conf').write_text('kernel.io_uring_disabled = 0\n')
     run(['sysctl', '-w', 'kernel.io_uring_disabled=0'])
     if Path('/proc/sys/kernel/io_uring_disabled').read_text().strip() != '0':
@@ -432,7 +382,7 @@ def install_hpc(manifest_path, expected_sha, activate, allow_registry_pull, allo
     result = finish_install(expected_sha, kernel, containers, python=python, allow_loaded_kabi=allow_loaded_kabi)
     result.update({'base_image': HPC_BASE_IMAGE, 'base_image_id': HPC_BASE_IMAGE_ID, 'preinstalled_driver': driver,
                    'repositories': [{'id': name, 'baseurl': url, 'key_sha256': sha(key)} for name, url, key in repositories],
-                   'signing_fingerprints': sorted(keys), 'fabric_build': fabric_build, 'downloaded_rpms': downloaded_rpms,
+                   'signing_fingerprints': sorted(keys), 'downloaded_rpms': downloaded_rpms,
                    'pyyaml_wheel_sha256': sha(wheel) if wheel else None, 'io_uring_disabled': 0})
     return result
 

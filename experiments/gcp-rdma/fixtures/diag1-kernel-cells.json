@@ -1,0 +1,212 @@
+{
+  "jobs": [
+    {
+      "backend": "tidehunter_nvme_rdma",
+      "batch_size": 32,
+      "case_id": "fair_diag1_mem_1-q1-kernel-trace-read-r0-53eb8606c37dc977a067",
+      "case_kind": "nvmeof_stage_trace",
+      "cohort": "q1",
+      "concurrency": 1,
+      "coordinator_cache_bytes": 0,
+      "device_counters": true,
+      "distribution": "uniform",
+      "drop_os_caches": false,
+      "fair_family": "mem",
+      "fair_label": "kernel-trace-read",
+      "fair_question": "q1",
+      "fair_role": "source",
+      "group": "fair_diag1_mem_1",
+      "history_persistence": "wal_replay",
+      "keys": 4096,
+      "live_lease_ahead": true,
+      "live_polled_writes": false,
+      "measurement_operations": 0,
+      "measurement_seconds": 0,
+      "mix": {
+        "delete": 0,
+        "get_many": 0,
+        "missing_read": 0,
+        "put": 0,
+        "put_batch": 0,
+        "read": 100
+      },
+      "nvmeof_route": "live",
+      "nvmeof_target": "kernel",
+      "offered_ops_per_second": null,
+      "owner_count": 1,
+      "owner_index": 0,
+      "profile": "fair_diag1_mem_1-q1-kernel-trace-read-tidehunter_nvme_rdma-r0",
+      "queue_geometry": {
+        "io_queues": 4,
+        "queue_size": 128
+      },
+      "repeat": 0,
+      "roles": [
+        "coordinator",
+        "owner"
+      ],
+      "selection": "fair_diag1_mem_1",
+      "thread_cpu_sampling": true,
+      "timeout_s": 300,
+      "trace": {
+        "buffer_kb": 16384,
+        "clock": "mono",
+        "events": [
+          "nvme_setup_cmd",
+          "nvme_complete_rq",
+          "nvmet_req_init",
+          "nvmet_req_complete"
+        ],
+        "window_s": 10
+      },
+      "transport": "rdma",
+      "value_cache_size": 0,
+      "value_size": 1024,
+      "warmup_operations": 0,
+      "warmup_seconds": 0,
+      "workload": {
+        "bs": 4096,
+        "iodepth": 1,
+        "numjobs": 1,
+        "operations": 20000,
+        "rw": "read"
+      }
+    },
+    {
+      "backend": "tidehunter_nvme_rdma",
+      "batch_size": 32,
+      "case_id": "fair_diag1_mem_1-q1-kernel-floor-read-r0-0c4778ab4cf78a5d66e8",
+      "case_kind": "nvmeof_floor",
+      "cohort": "q1",
+      "concurrency": 1,
+      "coordinator_cache_bytes": 0,
+      "device_counters": true,
+      "distribution": "uniform",
+      "drop_os_caches": false,
+      "fair_family": "mem",
+      "fair_label": "kernel-floor-read",
+      "fair_question": "q1",
+      "fair_role": "source",
+      "group": "fair_diag1_mem_1",
+      "history_persistence": "wal_replay",
+      "keys": 4096,
+      "live_lease_ahead": true,
+      "live_polled_writes": false,
+      "measurement_operations": 0,
+      "measurement_seconds": 0,
+      "mix": {
+        "delete": 0,
+        "get_many": 0,
+        "missing_read": 0,
+        "put": 0,
+        "put_batch": 0,
+        "read": 100
+      },
+      "nvmeof_route": "live",
+      "nvmeof_target": "kernel",
+      "offered_ops_per_second": null,
+      "owner_count": 1,
+      "owner_index": 0,
+      "profile": "fair_diag1_mem_1-q1-kernel-floor-read-tidehunter_nvme_rdma-r0",
+      "queue_geometry": {
+        "io_queues": 4,
+        "queue_size": 128
+      },
+      "repeat": 0,
+      "selection": "fair_diag1_mem_1",
+      "thread_cpu_sampling": true,
+      "timeout_s": 180,
+      "transport": "rdma",
+      "value_cache_size": 0,
+      "value_size": 1024,
+      "warm": {
+        "namespace_bytes": 67108864
+      },
+      "warmup_operations": 0,
+      "warmup_seconds": 0,
+      "workload": {
+        "bs": 4096,
+        "direct": true,
+        "iodepth": [
+          1,
+          4,
+          16
+        ],
+        "numjobs": 1,
+        "ramp_s": 5,
+        "runtime_s": 30,
+        "rw": "read"
+      }
+    },
+    {
+      "backend": "tidehunter_nvme_rdma",
+      "batch_size": 32,
+      "case_id": "fair_diag1_mem_1-q1-kernel-floor-write-r0-ca1095077e30a5027cf7",
+      "case_kind": "nvmeof_floor",
+      "cohort": "q1",
+      "concurrency": 1,
+      "coordinator_cache_bytes": 0,
+      "device_counters": true,
+      "distribution": "uniform",
+      "drop_os_caches": false,
+      "fair_family": "mem",
+      "fair_label": "kernel-floor-write",
+      "fair_question": "q1",
+      "fair_role": "source",
+      "group": "fair_diag1_mem_1",
+      "history_persistence": "wal_replay",
+      "keys": 4096,
+      "live_lease_ahead": true,
+      "live_polled_writes": false,
+      "measurement_operations": 0,
+      "measurement_seconds": 0,
+      "mix": {
+        "delete": 0,
+        "get_many": 0,
+        "missing_read": 0,
+        "put": 0,
+        "put_batch": 0,
+        "read": 100
+      },
+      "nvmeof_route": "live",
+      "nvmeof_target": "kernel",
+      "offered_ops_per_second": null,
+      "owner_count": 1,
+      "owner_index": 0,
+      "profile": "fair_diag1_mem_1-q1-kernel-floor-write-tidehunter_nvme_rdma-r0",
+      "queue_geometry": {
+        "io_queues": 4,
+        "queue_size": 128
+      },
+      "repeat": 0,
+      "selection": "fair_diag1_mem_1",
+      "thread_cpu_sampling": true,
+      "timeout_s": 180,
+      "transport": "rdma",
+      "value_cache_size": 0,
+      "value_size": 1024,
+      "warm": {
+        "namespace_bytes": 67108864
+      },
+      "warmup_operations": 0,
+      "warmup_seconds": 0,
+      "workload": {
+        "bs": 4096,
+        "direct": true,
+        "iodepth": [
+          1,
+          4,
+          16
+        ],
+        "numjobs": 1,
+        "ramp_s": 5,
+        "runtime_s": 30,
+        "rw": "write"
+      }
+    }
+  ],
+  "summary": {
+    "kernel_cells": 3,
+    "source": "scratch/W4/fair-cloud/diag1-cells.json"
+  }
+}

@@ -1,6 +1,6 @@
 # Local, Codex Cloud and GitHub test environments
 
-This guide separates software correctness from real verbs-hardware validation.
+This guide separates software correctness from real RDMA-hardware validation.
 The shared entry points do not launch cloud resources, use cloud credentials,
 run the large benchmark campaign or change production transport selection.
 
@@ -9,28 +9,25 @@ run the large benchmark campaign or change production transport selection.
 | Environment / suite | What it exercises | What it does not establish |
 |---|---|---|
 | Native and distributed Rust tests | WAL/recovery/publication rules, TCP/mTLS, cache and adapter behavior | Independent-device scaling or datacenter latency |
-| Fabric native unit tests | Actual packet/window/CQ state fixtures, CRC/order/credits, EAGAIN and registered-slot ownership | A real verbs NIC or provider data path |
-| Libfabric `tcp;ofi_rxm` loopback | Real software-provider calls, stream transfer, partial buffers and completion progress | RDMA or verbs hardware traffic |
 | GCP campaign (`experiments/gcp-rdma`) | Distributed-KV comparison — native, TCP, portable verbs, Valkey TCP/RDMA, Garnet and Kvrocks — on separate hosts, with activity and state proofs | Anything not explicitly measured in that campaign; Sui replay; cluster latency |
 | Offline Python harness tests | Source/config identity, result validation, supervisor lifecycle and cleanup decisions without cloud calls | Actual allocation, device access or cluster shutdown |
 
 
-No verbs device is assumed in a Codex Cloud container or standard GitHub runner.
+No RDMA device is assumed in a Codex Cloud container or standard GitHub runner.
 A Cloud task can orchestrate an explicitly authorized external hardware campaign,
-but the verbs peers must execute on the suitable hosts. An Internet/VPN connection
-does not turn the Cloud container into a verbs peer.
+but the RDMA peers must execute on the suitable hosts. An Internet/VPN connection
+does not turn the Cloud container into an RDMA peer.
 
 Do not run every ignored test in Cloud. Hardware absence must not be hidden by a
-software/TCP fallback or reported as a passing hardware test.
+TCP fallback or reported as a passing hardware test.
 
 ## Kernel NVMe/TCP recovery in GitHub Actions
 
 The kernel job uses one binary and a real loopback NVMe/TCP target. Its gating
 single-owner qualification runs the same four-epoch sequence as the cloud
-qualifier: a coordinator child exits without dropping the database or
-checkpointing, then the parent reopens it. It covers WAL-replay history, each
-with native and synchronous durability. The
-four-owner admission and second-open proof is gating. The `--wal-prewrite`
+qualifier: an initial open, a graceful reopen, a coordinator child that exits
+without dropping the database or checkpointing, then a recovery open by the
+parent. The four-owner admission and second-open proof is gating. The `--wal-prewrite`
 pass is also gating.
 CI uses 8 MiB WAL members with 4 MiB fragments to keep the real member and
 fragment crossings small. Cloud qualification keeps its 1 GiB members.
@@ -52,30 +49,20 @@ python3 .github/scripts/checks.py distributed
 python3 .github/scripts/checks.py harness
 ```
 
-Prepare native fabric build dependencies before requesting fabric profiles:
-
-```sh
-bash .github/scripts/setup.sh fabric
-python3 .github/scripts/checks.py fabric
-python3 .github/scripts/checks.py software-fabric
-```
-
 Profiles:
 
 | Profile | Requested coverage |
 |---|---|
 | `format` | Repository Rust formatting check |
-| `lint` | Strict default/distributed engine lint plus the feature-disabled fabric crate |
+| `lint` | Strict default/distributed engine lint |
 | `native` | Native/default Rust tests |
 | `distributed` | Experimental distributed engine tests with TCP and existing local fixtures |
-| `fabric` | Strict native-fabric/engine-fabric lint, fabric/engine unit tests and default missing-provider rejection integration |
-| `software-fabric` | Explicit selected ignored software-provider stream cases (`SOFTWARE_STREAM_TESTS`); not the real-verbs test |
 | `harness` | Existing offline kv-comparison and GCP harness/analysis unit suites |
-| `all` | The shared check set, including the explicitly requested software-provider coverage |
+| `all` | The shared check set |
 
-Preparation is explicit. Ordinary checks must not install packages, rewrite a
-lockfile or silently download/build a missing provider. A requested profile fails
-when its dependencies, selected tests or software provider are unavailable.
+Preparation is explicit. Ordinary checks must not install packages or rewrite a
+lockfile. A requested profile fails when its dependencies or selected tests are
+unavailable.
 A reduced environment may intentionally request a smaller profile set, but must
 report exactly that coverage rather than claim `all` passed.
 
@@ -105,32 +92,11 @@ existing test decorators; their skipped counts are not executed coverage. The
 offline profile rejects `TH_TEST_SYSTEMD=1` rather than touching a real service.
 
 Cargo checks use `--locked --offline`. Dependency fetching and toolchain preparation
-belong to `setup.sh`, not a timed test or hidden fallback. The software installer
-verifies the official [libfabric 2.6.0 release](https://github.com/ofiwg/libfabric/releases/tag/v2.6.0)
-archive against its published SHA-512 and installs only TCP/RXM into an owned
-prefix.
-An unrelated `LD_LIBRARY_PATH` is retained without preventing prepared-provider
-discovery; explicit incompatible/missing prefixes still fail.
+belong to `setup.sh`, not a timed test or hidden fallback.
 
 Formatting and strict linting can reveal unrelated pre-existing work in a dirty
 checkout. Do not format or relax inherited runtime code merely to hide a failure;
 identify and report it, and keep the scope of any fix explicit.
-
-### Preparing an independent local libfabric
-
-Prepare the software provider in its owned cache, outside every source checkout:
-
-```sh
-bash .github/scripts/setup.sh fabric
-python3 .github/scripts/checks.py software-fabric
-```
-
-The default prefix is
-`${XDG_CACHE_HOME:-$HOME/.cache}/tidehunter/libfabric-2.6.0`.
-An explicit `TIDEHUNTER_LIBFABRIC_PREFIX` still selects another prepared prefix.
-No middleware checkout or archived build output is searched. Do not export the
-software-provider selection into a cloud verbs benchmark shell or replace its pinned
-hardware installation. Software setup does not install or qualify a verbs NIC driver.
 
 ## Codex Cloud setup
 
@@ -138,13 +104,12 @@ hardware installation. Software setup does not install or qualify a verbs NIC dr
    validate uncommitted laptop files or implicitly read sibling repositories.
 2. Connect/select `Loris-EPFL/tidehunter-distributed` and the intended branch/commit.
 3. Create a Cloud environment and configure its install step to run
-   `bash .github/scripts/setup.sh fabric` from the engine checkout root.
+   `bash .github/scripts/setup.sh core` from the engine checkout root.
 4. Permit dependency downloads during preparation. Publish the tested environment.
    In the current Cloud UI, use the prepared Install script; the legacy GitHub
    integration environment calls this a setup script.
 5. Start a fresh task against the intended commit and run the desired shared
-   profiles. Loopback software-provider/TCP cases require permission to create
-   local sockets. If that is prohibited, report the requested suite failure;
+   profiles. Loopback TCP cases require permission to create local sockets. If that is prohibited, report the requested suite failure;
    do not call skipped integration work a pass.
 6. Keep cloud credentials and paid-cluster permission out of this correctness
    environment. Native Codex GitHub code review is enabled separately in account/
@@ -180,7 +145,6 @@ must not redefine them. Enter literal values without shell quotes or `export`.
 | `LIBCLANG_PATH` | `/usr/lib/llvm-19/lib` |
 | `PROTOC` | `/workspace/cloud-setup/native-tools/bin/protoc` |
 | `BINDGEN_EXTRA_CLANG_ARGS` | `-resource-dir=/workspace/cloud-setup/sysroot/usr/lib/llvm-19/lib/clang/19` |
-| `TIDEHUNTER_LIBFABRIC_PREFIX` | `/workspace/cloud-setup/libfabric-2.6.0` |
 
 The complete `PROTOC` and `BINDGEN_EXTRA_CLANG_ARGS` values above must be present,
 even when the UI truncates their display. Keep `sh.rustup.rs` allowed for a fresh
@@ -200,7 +164,6 @@ set -euo pipefail
 
 : "${CARGO_HOME:?Set CARGO_HOME in the Cloud UI}"
 : "${RUSTUP_HOME:?Set RUSTUP_HOME in the Cloud UI}"
-: "${TIDEHUNTER_LIBFABRIC_PREFIX:?Set TIDEHUNTER_LIBFABRIC_PREFIX in the Cloud UI}"
 export PATH="$CARGO_HOME/bin:$PATH"
 
 mkdir -p /workspace/cloud-setup
@@ -250,10 +213,7 @@ done
 cat > /workspace/cloud-setup/env.sh <<'ENV'
 : "${CARGO_HOME:?Set CARGO_HOME in the Cloud UI}"
 : "${RUSTUP_HOME:?Set RUSTUP_HOME in the Cloud UI}"
-: "${TIDEHUNTER_LIBFABRIC_PREFIX:?Set TIDEHUNTER_LIBFABRIC_PREFIX in the Cloud UI}"
 export PATH="$CARGO_HOME/bin:/workspace/cloud-setup/native-tools/bin:$PATH"
-export PKG_CONFIG_PATH="$TIDEHUNTER_LIBFABRIC_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-export LD_LIBRARY_PATH="$TIDEHUNTER_LIBFABRIC_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ENV
 
 . /workspace/cloud-setup/env.sh
@@ -263,11 +223,11 @@ command -v gcc g++ make pkg-config cmake ninja protoc
 
 cd /workspace/tidehunter-distributed
 
-# Reuse the native prerequisites above. This adds rustfmt/clippy,
-# fetches locked engine dependencies and builds software libfabric.
-TIDEHUNTER_SETUP_SKIP_APT=1 bash .github/scripts/setup.sh fabric
+# Reuse the native prerequisites above. This adds rustfmt/clippy and
+# fetches locked engine dependencies.
+TIDEHUNTER_SETUP_SKIP_APT=1 bash .github/scripts/setup.sh core
 
-# Engine readiness includes distributed and software-provider coverage.
+# Engine readiness includes distributed coverage.
 python3 .github/scripts/checks.py all
 
 cd /workspace/sui-tidehunter-distributed
@@ -278,8 +238,6 @@ USE_TIDEHUNTER=1 SUI_SKIP_SIMTESTS=1 \
 ```
 
 The exact interpreter used by the shared runner must be Python 3.11 or newer.
-The prepared libfabric contains TCP/RXM software providers, not verbs hardware. Do not
-export this software library selection into a cloud hardware benchmark shell.
 The install script does not launch cloud resources, start a validator or alter project
 manifests/lockfiles. A missing native prerequisite must be reported rather than
 hidden by skipping a requested check.
@@ -307,11 +265,10 @@ changes and follow the applicable AGENTS.md instructions.
 For Tidehunter, run the shared check runner from its checkout root:
   python3 .github/scripts/checks.py PROFILE
 
-Profiles are format, lint, native, distributed, fabric,
-software-fabric, harness and all. Run the profiles relevant to the
-change. Run all before claiming full engine readiness. These checks
-use locked, offline Cargo dependencies. Do not run every ignored test:
-the software-fabric profile selects the supported software cases.
+Profiles are format, lint, native, distributed, harness and all. Run
+the profiles relevant to the change. Run all before claiming full
+engine readiness. These checks use locked, offline Cargo dependencies.
+Do not run every ignored test.
 
 For the native Sui storage baseline, run from the Sui checkout:
   USE_TIDEHUNTER=1 SUI_SKIP_SIMTESTS=1 cargo test --locked \
@@ -329,8 +286,8 @@ Use the environment Install script if dependencies need refreshing.
 Do not alter manifests or lockfiles merely to make preparation pass.
 Do not rerun the full installation at every task startup.
 
-Cloud software-provider tests do not prove verbs/RDMA hardware behavior
-or cluster performance. Use the GCP campaign pipeline
+Cloud software tests do not prove RDMA hardware behavior or cluster
+performance. Use the GCP campaign pipeline
 (`experiments/gcp-rdma`) for those measurements, subject to user authorization.
 Do not launch GCP
 resources as part of environment setup. Full validator, frontend
@@ -352,41 +309,23 @@ cargo tree --locked --offline \
   -p typed-store --features tidehunter --depth 1
 ```
 
-The current Sui `typed-store` manifest pins `Loris-EPFL/tidehunter-distributed`
-at `6dffd324294670ac2e4cb5403ca8c774ef960423`; it does not use a sibling path.
 The native `tidehunter` feature alone does not select remote shard storage.
 Remote storage needs `sharded-wal` and its exact namespace configuration.
 The checkpoint builder stages an explicit local-engine override in owned source
 copies and records the resolved revisions. Do not alter the Cloud installation's
 manifests or lockfiles merely to make a checkout layout fit.
 
-#### Distributed Sui cache-metrics cardinality
-
-In `sui/crates/typed-store/src/tidehunter_util.rs`, `AdapterCollector` registers
-gauges only for declared canonical keyspaces, while the cache snapshot contains
-all 256 possible keyspace IDs. Collection bounds the borrowed counter slice to
-the registered gauge count before `zip_debug_eq`; unused IDs are not an error.
-This preserves the gauge labels, counter values and equality check. It adds no
-lock or allocation and changes no storage, durability or cache policy.
-
-Local validation passed 34 Tidehunter-enabled `typed-store` library tests.
-A temporary exercise ran the production loop with 0, 1, 57 and 256 registered
-keyspaces over two successive snapshots and checked all exported series/values.
-The exercise source was removed. These checks are not a new checkpoint replay
-or RDMA validation; the existing AWS campaign used the pre-fix Sui revision.
-
 Save and republish the environment, then start a new task. Existing tasks retain
 their old environment. The copied install script requires validation in that
-Cloud environment: local shell-syntax checks and earlier component results below
-are not proof that this complete Cloud installation has succeeded.
+Cloud environment: local shell-syntax checks are not proof that this complete
+Cloud installation has succeeded.
 
 ## GitHub Actions
 
 The maintained workflows use the same commands, not a second test implementation.
 CI correctness jobs use ordinary Linux runners, bounded execution and read-only
 repository permissions. They do not receive AWS credentials or execute privileged
-untrusted-PR checkouts. Fabric preparation supplies the optional native library;
-software-provider integration is named separately from hardware validation.
+untrusted-PR checkouts.
 
 The existing large native benchmark workflow is a manual operation, separate from
 required PR CI. Configure the `benchmarks` GitHub environment with the required
@@ -399,10 +338,8 @@ Benchmarks use run-owned data directories and retain result artifacts; they do
 not delete a shared `/opt/sui/db` dataset. A cancelled correctness job is safe to
 replace with a newer revision; cancellation is not a cluster termination policy.
 
-The dispatch choice `random_access` was removed because the inherited workflow
-never executed it; its unchanged standalone program hardcodes a shared path and
-generates 2 TB. The supported manual choices are `all`, `read_window`, `index`
-and `benchmark`. Read-window now executes its existing bounded in-memory program.
+The supported manual choices are `all`, `read_window`, `index` and `benchmark`.
+`read_window` runs a bounded in-memory program.
 The large index/general datasets remain manual-only and require adequate space.
 
 References: [GitHub self-hosted runner security](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)
@@ -410,22 +347,17 @@ and [environment approval controls](https://docs.github.com/en/actions/reference
 
 ## Preserve local and cloud validation
 
-The historical Sui replay campaign record is
-[`experiments/sui-checkpoint/README.md`](../../experiments/sui-checkpoint/README.md)
-(archived material; only the README remains). The cloud campaign lives in
-[`experiments/gcp-rdma`](../../experiments/gcp-rdma/)
+The cloud campaign lives in [`experiments/gcp-rdma`](../../experiments/gcp-rdma/)
 ([minimum access](GCP_RDMA_MINIMUM_ACCESS.md)), activated only through the
-protected `bench/gcp-rdma` branch with `GCP_BENCH_ENABLED=true`. Local replay
-and the cloud campaign need no archived middleware repository. Historical
-bundles retain their original source layouts.
+protected `bench/gcp-rdma` branch with `GCP_BENCH_ENABLED=true`.
 
 For the next explicitly authorized hardware campaign:
 
 - Rebuild and hash-bind the current engine, native/remote Sui and audit/transport
   binaries. Verify their source/config/provider identities on the target hosts.
-- Use separate storage hosts/NVMe devices and the actual verbs provider.
+- Use separate storage hosts/NVMe devices and real RDMA NICs.
   Preserve positive per-host hardware activity proof and complete replay/state
-  audits. A software-provider result cannot replace either proof.
+  audits. A software result cannot replace either proof.
 - Keep native controls, durability guarantees, cache modes and clean/profiled
   populations matched. The shared laptop SSD and Cloud container timings are
   not independent-NVMe or hardware-RDMA performance measurements.
@@ -439,100 +371,3 @@ The correctness profiles above do not launch cloud resources or change the
 runtime transport, wire protocol or WAL format. Scoped guidance is in
 `.github/AGENTS.md`; the pre-existing root guidance is retained.
 
-## Historical record: local verification of CI setup before middleware retirement
-
-The two sections below are pre-refactor validation records. The AWS EFA
-benchmark workflow and `experiments/aws-sharded-wal` they name are removed
-designs (tag `archive/multi-design-*`); the counts remain as history.
-
-## Local verification of CI setup before middleware retirement
-
-The setup and shared profiles were exercised on the shared-SSD laptop, with
-Rust 1.90, two Cargo build jobs and two Rust test threads. A fresh owned prefix
-was built from the checksum-verified upstream libfabric release; it contained
-TCP/RXM only, not EFA. Existing system libraries and the old local prefix were
-not replaced. Python SDK dependencies used an isolated environment; the apt
-installation branch was not executed on the laptop.
-
-| Executed suite | Result |
-|---|---|
-| Formatting and default/distributed/fabric strict Clippy | Passed |
-| Native engine unit suite | 383 passed, 6 ignored; existing doctest ignored |
-| Distributed engine unit suite | 775 passed, 7 ignored; existing doctest ignored |
-| Fabric crate unit suite | 43 passed, 1 ignored |
-| Engine with fabric features | 775 passed, 13 ignored |
-| Default fabric integration | Missing-provider rejection passed; 8 explicitly ignored cases |
-| Explicit software-provider/direct/TLS cases | 14 selected cases passed |
-| Offline AWS harness | 197 passed, 3 skipped: two opt-in systemd cases and one optional MCP-SDK case |
-| Sui harness/analysis | 80 passed |
-| Existing concurrency program, reduced local workload | 2,048 operations, 25 restarts, 9 control-region rebuilds; both keyspace audits passed |
-
-Counts are per feature/suite invocation, not a sum of unique tests. The reduced
-concurrency run does not claim the full default CI stress workload, relocation
-coverage or distributed performance. No observed swap was present in the before/
-after host snapshots; those snapshots are not a continuous memory trace.
-
-Failure-path checks also rejected an invalid requested prefix, zero selected
-tests, real-systemd opt-in in the offline profile, and real-EFA discovery against
-the software-only installation. Ambient unrelated library paths were retained
-while resolving the prepared libfabric. The actual benchmark preparation/cleanup
-shell steps preserved result files and unrelated data, and did not execute an
-input containing shell substitution text.
-
-Expanded lint coverage exposed an inherited benchmark parity-check lint; it now
-uses `is_multiple_of(2)` with unchanged behavior. The upstream libfabric 2.6.0
-configure script printed a `unary operator expected` warning in its disabled-verbs
-probe; configuration, build and the exercised software suites succeeded. That
-upstream warning remains visible rather than being suppressed.
-
-Both pre-existing root `AGENTS.md` hashes were unchanged. The workflow YAML and
-shell/runner syntax and admission conditions were checked locally; `actionlint`
-was not installed. No live GitHub job, Codex Cloud task, large native benchmark,
-real Sui replay or AWS hardware campaign was launched in this validation. Publish
-the current source and environment before claiming a successful Cloud/Actions run.
-No installed project skill files were available to update; this guide and the
-scoped agent guidance describe the new build/test requirements.
-
-## Middleware retirement verification
-
-The active checkpoint harness now owns `checkpoint_support.py`; preparation,
-build admission, local replay and AWS source admission require it as an ordinary
-hash-bound engine source. Only the Sui and active-engine source trees are admitted.
-The `--legacy-tools` option, external helper inventory and middleware imports are
-removed. Historical bundles are unchanged and retain their matching frozen runners;
-they must not be relabeled or passed off as new self-contained builds.
-
-The legacy checkout was renamed to `project:archive/middleware-legacy/`, preserving
-HEAD `1969983bdd1244ef940686da824f48c35442b72f`, its branch, complete dirty state
-and all 443 tracked/nonignored source checksums. The candidate directory moved to
-`project:archive/middleware-fabric-candidate/`. Both retained their directory inode
-identities in same-filesystem renames; no source, Git history or benchmark data was
-deleted. The fork's root guidance changed only its paper location to `../papers/`.
-
-The active portable fixture is
-`project:checkpoint-fixtures/sui-genesis-1775/fixture/`. Its export archive hash
-and all 1,305 input-file checksums were verified. All three configurations load
-through the extracted helper with relative DB paths, embedded genesis and the
-retained 0..1775 metadata. The original fixture stays unchanged in the archive.
-
-| Executed retirement check | Result |
-|---|---|
-| Offline AWS harness | 199 passed, 3 skipped: two opt-in systemd cases and one optional MCP-SDK case |
-| Sui checkpoint/support/analysis harness | 102 passed |
-| Software-provider/direct/TLS cases | 14 selected cases passed against independent libfabric 2.6.0 |
-| Actual preparation CLI with temporary minimal workspaces | All three offline Cargo metadata invocations completed; only Sui/engine sources archived; changed frozen helper rejected |
-
-Software libfabric was prepared under
-`${XDG_CACHE_HOME:-$HOME/.cache}/tidehunter/libfabric-2.6.0`, outside the archived
-repositories. The checks ran after both old top-level directories were absent.
-No permanent probe scripts or temporary workspace copies remain. This verifies
-tooling independence, not a rebuilt full Sui node, real checkpoint replay,
-hardware EFA performance or a live AWS campaign. No commit or push was performed.
-
-## Removed: AWS benchmark branch
-
-The protected `bench/aws-efa` branch, its workflow, budget ledger and
-one-time account setup described the removed AWS EFA campaign. They are
-archived at tag `archive/multi-design-*`. The current cloud campaign is GCP
-only: [`experiments/gcp-rdma`](../../experiments/gcp-rdma/) and
-[GCP RDMA minimum access](GCP_RDMA_MINIMUM_ACCESS.md).

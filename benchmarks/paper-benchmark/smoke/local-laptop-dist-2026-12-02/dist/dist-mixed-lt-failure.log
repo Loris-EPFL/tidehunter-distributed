@@ -1,0 +1,80 @@
+[1796195073152] BENCHMARK_START
+[1796195073152] Loading default configs from /var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/paper-config.yml
+[1796195073152] DB parameters: Config {
+    frag_size: 1073741824,
+    max_maps: 64,
+    max_index_maps: None,
+    max_dirty_keys: 1024,
+    l0_max_entries: None,
+    snapshot_written_bytes: 128000000000,
+    snapshot_unload_threshold: 64000000000,
+    unload_jitter_pct: 30,
+    direct_io: false,
+    num_flusher_threads: 12,
+    sync_flush: false,
+    wal_file_size: 10737418240,
+    relocation_strategy: WalBased,
+    relocation_max_reclaim_pct: 5,
+    relocation_batch_max_bytes: None,
+    relocation_stripe_bytes: 68719476736,
+    index_min_occupancy_pct: 15,
+    metrics_enabled: true,
+    commit_pool_size: 0,
+    num_pending_promotion_threads: 4,
+    open_lock_retry_timeout: 5s,
+    index_auto_shard_threshold: None,
+    batch_codec: None,
+    compressed_batch_cache_bytes: None,
+    index_blob_cache_bytes: None,
+    index_blob_cache_min_bytes: 67108864,
+}
+Stress client parameters: StressClientParameters {
+    mixed_threads: 36,
+    write_threads: 36,
+    write_size: 1024,
+    key_len: 32,
+    writes: 110000,
+    mixed_duration_secs: 30,
+    pause_between_phases_secs: 5,
+    background_writes: 0,
+    no_snapshot: false,
+    path: None,
+    report: false,
+    key_layout: Uniform,
+    tldr: "",
+    preserve: false,
+    reuse: Some(
+        "/var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/database",
+    ),
+    db_path: None,
+    read_mode: Lt(
+        1,
+    ),
+    backend: Dist,
+    distributed_config: Some(
+        "/var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/config.json",
+    ),
+    read_percentage: 50,
+    zipf_exponent: 0.0,
+    relocation: None,
+    overwrite_ratio: 0.0,
+    delete_ratio: 0.0,
+    bloom_filter_rate: None,
+    bloom_filter_count: None,
+    cells_per_mutex: None,
+    num_mutexes: None,
+    measure_open: false,
+    first_read_samples: 0,
+    crash_after_secs: None,
+    clean_after_measure: false,
+    epoch_budget_bytes: None,
+    epoch_filter_mode: Stop,
+}
+[1796195073152] Hostname: pop-os
+[1796195073152] Path to storage: /var/lib/th-reh/paper-e3/reh-papere3/fixture/results/cases/reh-papere3-paper-dist-native/database
+[1796195073152] Using Uniform key layout
+[1796195073152] Using Lt(1) read mode
+[1796195073153] Num mutexes: **131072**
+[1796195073153] Cells per mutex: **1**
+[1796195073153] Periodic snapshot **enabled** (coordinator snapshot_written_bytes=128000000000)
+distributed open: Tidehunter error: Io(Custom { kind: Other, error: "remote operation deadline expired" })

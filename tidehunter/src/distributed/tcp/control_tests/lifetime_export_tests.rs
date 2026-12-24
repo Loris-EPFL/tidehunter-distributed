@@ -6,10 +6,8 @@ use crate::distributed::nvmeof::{LiveTargetConfig, NvmeofTransport};
 #[test]
 fn seal_keeps_writable_bindings_read_only() {
     let temp = tempdir::TempDir::new("seal-keeps-bindings").unwrap();
-    let (_, node) = open_live(temp.path(), DurabilityTier::Native);
-    let Response::LiveLeased(leased) =
-        extent_exchange(&node, Request::LeaseLiveExtent { epoch: 1 })
-    else {
+    let (_, node) = open_live(temp.path());
+    let Response::LiveLeased(leased) = extent_exchange(&node, Request::lease(1)) else {
         panic!("expected lease")
     };
     assert!(matches!(
@@ -38,7 +36,7 @@ fn seal_keeps_writable_bindings_read_only() {
 #[test]
 fn sealed_member_resolution_reuses_the_binding_without_an_export() {
     let temp = tempdir::TempDir::new("sealed-member-resolve").unwrap();
-    let (config, node) = open_live(temp.path(), DurabilityTier::Native);
+    let (config, node) = open_live(temp.path());
     leased_history(&node, &config, 1);
     let log = node.source_log_for_test(2, 1);
     let address = log.receipt_page(0, 1).unwrap()[0].address();

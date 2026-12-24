@@ -2,6 +2,7 @@
 """Offline correctness checks. No profile proves RDMA hardware or performance."""
 
 import argparse
+import collections
 import os
 from pathlib import Path
 import re
@@ -11,13 +12,11 @@ import sys
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "experiments"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from resident_config import software_fabric_environment
 from shard_tests import run_shard
 TOOLCHAIN = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
-PROFILES = ("format", "lint", "native", "distributed", "fabric", "software-fabric", "harness",
-            "test-layout", "lint-backends", "all")
+PROFILES = ("format", "lint", "native", "distributed", "harness", "test-layout",
+            "lint-backends", "all")
 # Needs hosted-runner system packages; never part of `all` on a developer machine.
 ALL_PROFILES = tuple(profile for profile in PROFILES[:-1] if profile != "lint-backends")
 # Every feature-gated kv-research backend, grouped as a hosted runner can build it.
@@ -30,22 +29,9 @@ BACKEND_FEATURE_SETS = (
     "valkey-tcp",
     "rocksdb",
 )
-SOFTWARE_STREAM_TESTS = (
-    "software_provider_preserves_stream_bytes_across_reused_buffers",
-    "software_provider_timeout_poison_and_teardown_preserve_buffer_lifetimes",
-    "software_provider_pipelines_vectored_chunks_and_wraps_both_rings",
-    "software_provider_nonblocking_multiple_sends_own_copies_and_wrap_rings",
-    "software_provider_nonblocking_backpressure_resumes_without_replaying_unposted_bytes",
-    "software_provider_nonblocking_close_keeps_pending_dma_slots_owned",
-    "software_provider_explicit_sweeps_transfer_without_repolling",
-    "software_provider_idle_wait_wakes_once_and_transfers_both_ways",
-    "software_provider_pending_send_disables_idle_cq_wait",
-    "software_provider_buffered_receive_disables_idle_cq_wait",
-    "software_provider_records_effective_geometry_and_rxm_parameters",
-    "software_provider_transfers_with_a_larger_slot_count",
-)
-
-
+# The campaign benchmark with its local five-owner fixture, and its generator.
+PAPER_BENCHMARK = ("-p", "paper-benchmark", "-p", "paper-benchmark-generator",
+                   "--features", "paper-benchmark/local-fixture")
 def run(command, env, capture=False):
     print("+ " + shlex.join(map(str, command)), flush=True)
     result = subprocess.run(command, cwd=ROOT, env=env, text=True,
@@ -68,56 +54,11 @@ def cargo_test(env, target, shard):
     if shard is None:
         return cargo(env, "test", *target)
     prefix = ["cargo", f"+{TOOLCHAIN}", "test", "--locked", "--offline"]
-    return run_shard(prefix, list(target), shard[0], shard[1], env, ROOT)
-
-
-def fabric_environment(env):
-    env = env.copy()
-    explicit = env.get("TIDEHUNTER_LIBFABRIC_PREFIX")
-    cache = Path(env.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
-    candidates = [Path(explicit).expanduser().resolve()] if explicit else [
-        cache / "tidehunter/libfabric-2.6.0",
-    ]
-    # Ambient paths may name CUDA or another package, not libfabric. Preserve
-    # compatible caller discovery; otherwise add the prepared prefix without
-    # discarding the unrelated paths. Explicit prefixes still fail closed.
-    caller_fabric = False
-    if not explicit and any(env.get(key) for key in ("PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "LD_LIBRARY_PATH")):
-        caller_fabric = subprocess.run(
-            ["pkg-config", "--atleast-version=2.6.0", "libfabric"], env=env,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        ).returncode == 0
-    if caller_fabric:
-        print("Using compatible caller-provided libfabric discovery environment", flush=True)
-    else:
-        prefix = next((path for path in candidates if any(
-            (path / lib / "pkgconfig/libfabric.pc").is_file() for lib in ("lib", "lib64"))), None)
-        if prefix is None and explicit:
-            raise RuntimeError(f"No libfabric.pc under requested prefix: {explicit}")
-        if prefix:
-            libraries = [prefix / lib for lib in ("lib", "lib64") if (prefix / lib).is_dir()]
-            for key, paths in (("PKG_CONFIG_PATH", [p / "pkgconfig" for p in libraries]),
-                               ("LD_LIBRARY_PATH", libraries)):
-                existing = env.get(key)
-                env[key] = os.pathsep.join([*(str(p) for p in paths), *([existing] if existing else [])])
-            print(f"Using libfabric prefix: {prefix}", flush=True)
-    run(["pkg-config", "--atleast-version=2.6.0", "libfabric"], env)
-    run(["pkg-config", "--modversion", "libfabric"], env)
-    return env
-
-
-def selected_ignored(env, target, selector, expected):
-    """List first, then run exact names; never sweep all ignored hardware tests."""
-    output = cargo(env, "test", *target, selector, "--", "--ignored", "--list", capture=True)
-    names = [line.removesuffix(": test") for line in output.splitlines() if line.endswith(": test")]
-    short_names = [name.rsplit("::", 1)[-1] for name in names]
-    if not names or len(names) != len(expected) or set(short_names) != set(expected):
-        raise RuntimeError(f"Ignored-test selection {selector!r} changed: expected {expected}, found {names}")
-    for name in names:
-        output = cargo(env, "test", *target, name, "--", "--ignored", "--exact",
-                       "--nocapture", "--test-threads=1", capture=True)
-        if not re.search(r"test result: ok\. 1 passed; 0 failed; 0 ignored;", output):
-            raise RuntimeError(f"Selected test did not execute exactly once: {name}")
+    code = run_shard(prefix, list(target), shard[0], shard[1], env, ROOT)
+    if code != 0:
+        raise RuntimeError(
+            f"shard {shard[0]}/{shard[1]} of {' '.join(target)} failed with exit code {code}")
+    return ""
 
 
 RATCHET_ROOTS = (
@@ -125,7 +66,7 @@ RATCHET_ROOTS = (
     "tidehunter/examples/support",
     "tidehunter/benches",
     "benchmarks/kv-research/src",
-    "tidehunter-fabric/src",
+    "tidehunter-sync-core/src",
 )
 TEST_LAYOUT_BASELINE = ROOT / ".github/scripts/test-layout-baseline.txt"
 TEST_LAYOUT_ATTRIBUTE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
@@ -297,14 +238,22 @@ def check(profile, env, shard=None):
     elif profile == "test-layout":
         check_test_layout()
     elif profile == "lint":
-        for features in ((), ("--features", "experimental-distributed,test-utils")):
+        # The middle pass finds code that only `test-utils` paths still use.
+        for features in ((), ("--features", "experimental-distributed"),
+                         ("--features", "experimental-distributed,test-utils")):
             cargo(env, "clippy", "-p", "tidehunter", "--all-targets", *features, "--", "-D", "warnings")
-        cargo(env, "clippy", "-p", "tidehunter-fabric", "--all-targets", "--", "-D", "warnings")
         cargo(env, "clippy", "-p", "kv-research", "--all-targets", "--", "-D", "warnings")
         # op_replay is cfg(test-utils, linux). The default-feature pass above
         # never compiles it, and only a feature-gated job would see a warning.
         cargo(env, "clippy", "-p", "kv-research", "--all-targets", "--features", "test-utils",
               "--", "-D", "warnings")
+        cargo(env, "clippy", *PAPER_BENCHMARK, "--all-targets", "--", "-D", "warnings")
+        # The sync core is built by tidehunter without the model feature; the
+        # shuttle and loom passes compile the models and the model-typed core.
+        cargo(env, "clippy", "-p", "tidehunter-sync-core", "--all-targets", "--", "-D", "warnings")
+        for model in ("shuttle", "loom"):
+            cargo(env, "clippy", "-p", "tidehunter-sync-core", "--all-targets",
+                  "--features", model, "--", "-D", "warnings")
         # The -p clippy runs above do not build every workspace member, for
         # example benchmarks/index_benchmark. The vendored third-party/minibytes
         # bench needs nightly #![feature(test)], so exclude it on stable.
@@ -323,36 +272,27 @@ def check(profile, env, shard=None):
         cargo_test(env, ("-p", "tidehunter", "--features",
                          "experimental-distributed,test-utils,test_methods"), shard)
         cargo_test(env, ("-p", "kv-research", "--features", "test-utils"), shard)
-    elif profile == "fabric":
-        fabric = fabric_environment(env)
-        cargo(fabric, "clippy", "-p", "tidehunter", "--all-targets", "--features",
-              "experimental-distributed,experimental-fabric", "--", "-D", "warnings")
-        cargo(fabric, "clippy", "-p", "kv-research", "--all-targets", "--features",
-              "fabric", "--", "-D", "warnings")
-        for package, features in (("tidehunter-fabric", "native"),
-                                  ("tidehunter", "experimental-distributed,experimental-fabric,test-utils"),
-                                  ("kv-research", "fabric,test-utils")):
-            cargo(fabric, "clippy", "-p", package, "--all-targets", "--features", features,
-                  "--", "-D", "warnings")
-            cargo_test(fabric, ("-p", package, "--features", features), shard)
-    elif profile == "software-fabric":
-        fabric = software_fabric_environment(fabric_environment(env), software=True)
-        stream = ("-p", "tidehunter-fabric", "--features", "native", "--test", "software_provider")
-        selected_ignored(fabric, stream, "software_provider_", SOFTWARE_STREAM_TESTS)
+        cargo_test(env, PAPER_BENCHMARK, shard)
+        # Shuttle and Loom models run in seconds and do not need the service build.
+        cargo_test(env, ("-p", "tidehunter-sync-core", "--features", "shuttle"), None)
+        cargo_test(env, ("-p", "tidehunter-sync-core", "--features", "loom"), None)
+        # The ordinary unit coverage (`slots`, `floor`, `committer`) is gated
+        # off both model features, so the model passes above never run it.
+        cargo_test(env, ("-p", "tidehunter-sync-core"), None)
     elif profile == "harness":
         for directory in ("experiments/kv-comparison", "experiments/kv-comparison/observability",
-                          "experiments/gcp-rdma"):
+                          "experiments/gcp-rdma", "experiments/gcp-rdma/seal", "experiments/nvmeof",
+                          "experiments/sui-checkpoint", "experiments/sui-tps",
+                          "experiments/valkey-infiniband"):
             run([sys.executable, "-B", "-m", "unittest", "discover", "-s", directory,
                  "-p", "test_*.py", "-v"], env)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
-        "Prepare once: bash .github/scripts/setup.sh core|fabric. Checks never download dependencies; "
-        "Cargo uses --locked --offline and rust-toolchain.toml. Set TIDEHUNTER_LIBFABRIC_PREFIX for a "
-        "custom provider install; existing PKG_CONFIG_*/LD_LIBRARY_PATH and Cargo/Rust controls are retained. "
+        "Prepare once: bash .github/scripts/setup.sh. Checks never download dependencies; "
+        "Cargo uses --locked --offline and rust-toolchain.toml. Cargo/Rust controls are retained. "
         "Tests default to two parallel cases; an explicit RUST_TEST_THREADS is retained. "
-        "all includes software-fabric and fails if tcp;ofi_rxm cannot execute. "
         "lint-backends runs only on a GitHub-hosted runner (see kv-comparison.yaml) and is not part of all."))
     parser.add_argument("profile", choices=PROFILES)
     parser.add_argument("--shards", type=int, default=1,

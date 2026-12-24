@@ -13,6 +13,7 @@ pub(crate) fn validate_owner_occupancy(occupancy: usize) -> Result<(), &'static 
 
 /// Charge of active plus worker-local queued groups. The session reactor also
 /// checks retained-output credit; this bound reserves headroom for controls.
+/// A group above the bound goes alone.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AppendByteBudget {
     append_limit: usize,
@@ -27,11 +28,12 @@ impl AppendByteBudget {
         let append_limit = transport_bytes
             .checked_sub(control_reserve)
             .ok_or("control reserve exceeds transport byte limit")?;
-        if control_reserve == 0 || largest_group_charge == 0 || largest_group_charge > append_limit
-        {
-            return Err("append byte budget cannot fit a complete group and control reserve");
+        if control_reserve == 0 || largest_group_charge == 0 {
+            return Err("append byte budget needs a control reserve and a group");
         }
-        Ok(Self { append_limit })
+        Ok(Self {
+            append_limit: append_limit.max(largest_group_charge),
+        })
     }
 
     /// Match TcpClient::submit_append_many: 64 bytes per command and per batch,
@@ -47,29 +49,4 @@ impl AppendByteBudget {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn byte_budget_counts_queued_groups_and_keeps_control_headroom() {
-        let group = [800, 800]
-            .into_iter()
-            .try_fold(64usize, AppendByteBudget::add_batch_charge)
-            .unwrap();
-        let reserve = 128;
-        let budget = AppendByteBudget::new(group * 2 + reserve, reserve, group).unwrap();
-        assert!(budget.admits(group, group));
-        assert!(!budget.admits(group * 2, group));
-        assert!(!budget.admits(usize::MAX, group));
-        assert!(AppendByteBudget::new(group, 1, group).is_err());
-        assert!(AppendByteBudget::new(group * 2, 0, group).is_err());
-        assert!(AppendByteBudget::add_batch_charge(64, usize::MAX).is_none());
-    }
-
-    #[test]
-    fn control_slot_is_reserved_for_every_valid_setting() {
-        assert!(validate_owner_occupancy(0).is_err());
-        assert!(validate_owner_occupancy(APPEND_COMMAND_WINDOW + 1).is_err());
-        assert!(validate_owner_occupancy(APPEND_COMMAND_WINDOW).is_ok());
-    }
-}
+mod tests;

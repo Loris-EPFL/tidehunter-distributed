@@ -1,3 +1,4 @@
+#[cfg(feature = "experimental-distributed")]
 mod background_health;
 pub mod batch;
 mod cell;
@@ -19,6 +20,7 @@ pub mod distributed;
 mod failpoints;
 pub mod file_reader;
 mod flusher;
+mod gen_watermark;
 pub mod index;
 mod index_blob_cache;
 pub mod iterators;
@@ -26,9 +28,12 @@ pub mod key_shape;
 #[doc(hidden)] // Used by tools/tideconsole for control region inspection
 pub mod large_table;
 mod lock;
+#[cfg(feature = "experimental-distributed")]
+pub(crate) mod lock_metrics;
 pub mod lookup;
 mod math;
 pub mod metrics;
+#[cfg(feature = "experimental-distributed")]
 pub mod parallelism;
 mod position_cache;
 mod primitives;
@@ -80,10 +85,20 @@ pub mod wal_allocator {
 #[cfg(feature = "test-utils")]
 pub mod test_utils {
     pub use crate::db::WalEntry;
+    #[cfg(feature = "experimental-distributed")]
+    pub use crate::distributed::hybrid::location::{LocationEntry, LocationTable, StreamLocation};
+    #[cfg(feature = "experimental-distributed")]
+    pub use crate::distributed::hybrid::position::{TaggedVersionPosition, VersionPosition};
+    #[cfg(feature = "experimental-distributed")]
+    pub use crate::distributed::remote_db::read_cache::{ReadCache, ShardedPreparation};
     pub use crate::index::index_format::IndexFormat;
     pub use crate::index::index_table::IndexTable;
     pub use crate::metrics::Metrics;
+    pub use crate::primitives::sharded_mutex::ShardedMutex;
     pub use crate::wal::files::list_wal_files_with_sizes;
     pub use crate::wal::layout::WalLayout;
+    #[cfg(feature = "experimental-distributed")]
+    pub use crate::wal::position::CadenceEntryExtra;
+    pub use crate::wal::position::{IndexCut, IndexEntryKind, IndexPosition, RowMutex};
     pub use crate::wal::{Wal, WalError, WalIterator};
 }

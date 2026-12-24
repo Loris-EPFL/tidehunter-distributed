@@ -1,7 +1,9 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -107,6 +109,48 @@ class ImageAdmissionTests(unittest.TestCase):
         self.assertNotEqual(gcp_image.canonical_image_digest('other/cassandra@sha256:' + digest),
                             gcp_image.canonical_image_digest('cassandra@sha256:' + digest))
 
+    def test_solo_rehearsal_receipt_carries_no_physical_evidence(self):
+        receipt = gcp_image_receipt.make_solo_rehearsal_receipt(
+            image={'path': self.config['image'], 'id': '123'},
+            runtime_sha256='a' * 64, reason='one-host rehearsal',
+            nvmet_srcversion='ABC', run_id='bench-' + 'b' * 16)
+        api = self.put_receipt(receipt)
+        self.config['qualification_profile'] = 'rehearsal-solo'
+        previous = os.environ.get(gcp_image.gcp_api.REHEARSAL_API) if hasattr(gcp_image, 'gcp_api') else None
+        os.environ['TIDEHUNTER_REHEARSAL_API'] = 'http://127.0.0.1:1'
+        try:
+            admitted = gcp_image.admit_image(api, self.config, self.image)
+            self.assertEqual(admitted['_records'], [])
+            self.assertEqual(admitted['qualification_profile'], 'rehearsal-solo')
+            gcp_image.admit_abi(admitted, {'needed': ['libc.so.6'],
+                                           'version_requirements': {'CXXABI': [], 'GLIBC': [],
+                                                                    'GLIBCXX': [], 'OPENSSL': []}})
+            with self.assertRaisesRegex(ValueError, 'validated image guest records'):
+                gcp_image.admit_nvme_transports(admitted, ['tidehunter_nvme_rdma'])
+            with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+                gcp_image.admit_image(api, {**self.config,
+                                            'qualification_profile': 'full'}, self.image)
+        finally:
+            if previous is None:
+                os.environ.pop('TIDEHUNTER_REHEARSAL_API', None)
+            else:
+                os.environ['TIDEHUNTER_REHEARSAL_API'] = previous
+
+    def test_solo_rehearsal_receipt_refuses_without_the_endpoint(self):
+        receipt = gcp_image_receipt.make_solo_rehearsal_receipt(
+            image={'path': self.config['image'], 'id': '123'},
+            runtime_sha256='a' * 64, reason='one-host rehearsal',
+            nvmet_srcversion='ABC', run_id='bench-' + 'b' * 16)
+        api = self.put_receipt(receipt)
+        previous = os.environ.pop('TIDEHUNTER_REHEARSAL_API', None)
+        try:
+            with self.assertRaisesRegex(ValueError, 'requires TIDEHUNTER_REHEARSAL_API'):
+                gcp_image.admit_image(api, {**self.config, 'qualification_profile': 'rehearsal-solo'},
+                                      self.image)
+        finally:
+            if previous is not None:
+                os.environ['TIDEHUNTER_REHEARSAL_API'] = previous
+
     def test_selected_nvme_image_modules_are_required_on_both_guests(self):
         modules = {'nvmet': 'modinfo', 'nvme_fabrics': 'modinfo', 'rdma_cm': 'modinfo',
                    'nvme_rdma': 'modinfo', 'nvmet_rdma': 'modinfo'}
@@ -144,11 +188,10 @@ class ImageAdmissionTests(unittest.TestCase):
         def record(instance, peer):
             value = 'f' * 32
             local_ip, peer_ip = (('10.20.0.1', '10.20.0.2') if instance == '101' else ('10.20.0.2', '10.20.0.1'))
-            fabric = '/lib/libfabric.so.1'
             defs = {'GLIBC': ['2.34'], 'GLIBCXX': [], 'CXXABI': [], 'OPENSSL': []}
-            resolved = {fabric: {'identity': {'sha256': 'a' * 64}, 'soname': 'libfabric.so.1', 'version_definitions': defs},
+            resolved = {'/lib/libibverbs.so.1': {'identity': {'sha256': 'a' * 64}, 'soname': 'libibverbs.so.1', 'version_definitions': defs},
                         '/lib/libfdb_c.so': {'identity': {'sha256': 'a' * 64}, 'soname': 'libfdb_c.so', 'version_definitions': defs}}
-            linkage = {'ldd': 'libfabric.so.1 => /lib/libfabric.so.1', 'resolved': resolved}
+            linkage = {'ldd': 'libibverbs.so.1 => /lib/libibverbs.so.1', 'resolved': resolved}
             latency = 'rdma_cm QPs : ON\n#bytes #iterations t_min t_max t_typical t_avg t_stdev p99 p999\n1024 1000 7.65 11.12 7.72 7.75 0.12 8.00 11.12'
             return {'kind': 'guest-diagnostic', 'image': identity, 'recipes': recipes,
                     'instance_id': instance, 'peer_instance_id': peer,
@@ -162,15 +205,11 @@ class ImageAdmissionTests(unittest.TestCase):
                                 'io_uring_workload': {'jobs': [{'error': 0, 'read': {'io_bytes': 4096}}]},
                                 'nvme_ioctl': {'local-ssd-0': 'NVMe Identify Controller'},
                                 'package': {'manifest_sha256': runtime, 'runtime_checked': True,
-                                            'abi': {'needed': ['libfabric.so.1'], 'version_requirements': defs},
-                                            'fabric_library': fabric, 'linkage': linkage,
+                                            'abi': {'needed': ['libibverbs.so.1'], 'version_requirements': defs},
+                                            'linkage': linkage,
                                             'valkey_runtime_linkage': {'valkey-server': linkage, 'valkey-cli': linkage, 'valkey-benchmark': linkage}},
-                                'libfabric_sha256': 'a' * 64, 'fi_info_fabric': fabric,
-                                'fi_info_ldd': 'libfabric.so.1 => /lib/libfabric.so.1',
-                                'libfabric_api_version': 65541, 'kernel': '6.12',
+                                'kernel': '6.12',
                                 'installed_rpms': ['kmod-idpf-irdma-0:1-1.x86_64'],
-                                'libfabric_version': 'fi_info: 2.6.0',
-                                'providers': {'verbs': 'provider: verbs;ofi_rxm', 'tcp': 'provider: tcp;ofi_rxm'},
                                 'rdma_links': 'link irdma0/1 state ACTIVE',
                                 'nvme_modules': {x: 'filename: module' for x in ('irdma', 'idpf', 'rdma_cm', 'nvme', 'nvmet', 'nvme_fabrics', 'nvme_rdma', 'nvmet_rdma')},
                                 'openssl': 'OpenSSL 3.2', 'python': '3.12.0',
@@ -207,7 +246,7 @@ class ImageAdmissionTests(unittest.TestCase):
                 del item['outputs']['package']['linkage']['resolved']['/lib/libfdb_c.so']
             gcp_image.validate_pair(focused, identity, runtime, self.config['service_account'],
                                     qualification_profile='focused')
-            gcp_image.admit_abi({'_records': focused}, {'needed': ['libfabric.so.1'],
+            gcp_image.admit_abi({'_records': focused}, {'needed': ['libibverbs.so.1'],
                 'version_requirements': {'GLIBC': ['2.34'], 'GLIBCXX': [], 'CXXABI': [], 'OPENSSL': []}})
             with self.assertRaisesRegex(ValueError, 'focused proof'):
                 gcp_image.validate_pair(focused, identity, runtime, self.config['service_account'])
@@ -323,13 +362,13 @@ class ImageAdmissionTests(unittest.TestCase):
                 guest[field] = original
             qualification = {'_records': records}
             versions = {'GLIBC': ['2.34'], 'GLIBCXX': [], 'CXXABI': [], 'OPENSSL': []}
-            gcp_image.admit_abi(qualification, {'needed': ['libfabric.so.1'], 'version_requirements': versions})
+            gcp_image.admit_abi(qualification, {'needed': ['libibverbs.so.1'], 'version_requirements': versions})
             with self.assertRaisesRegex(ValueError, 'SONAME'):
                 gcp_image.admit_abi(qualification, {'needed': ['libmissing.so'], 'version_requirements': versions})
             with self.assertRaisesRegex(ValueError, 'GLIBC versions'):
-                gcp_image.admit_abi(qualification, {'needed': ['libfabric.so.1'], 'version_requirements': {**versions, 'GLIBC': ['2.35']}})
+                gcp_image.admit_abi(qualification, {'needed': ['libibverbs.so.1'], 'version_requirements': {**versions, 'GLIBC': ['2.35']}})
             with self.assertRaisesRegex(ValueError, 'families'):
-                gcp_image.admit_abi(qualification, {'needed': ['libfabric.so.1'], 'version_requirements': {**versions, 'OTHER': []}})
+                gcp_image.admit_abi(qualification, {'needed': ['libibverbs.so.1'], 'version_requirements': {**versions, 'OTHER': []}})
             records[1]['peer_instance_id'] = '103'
             with self.assertRaisesRegex(ValueError, 'reciprocal'):
                 gcp_image.validate_pair(records, identity, runtime, self.config['service_account'])
@@ -347,11 +386,91 @@ class ImageAdmissionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'linkage'):
                 gcp_image.validate_pair(records, identity, runtime, self.config['service_account'])
             records[0]['outputs']['package']['linkage'] = records[1]['outputs']['package']['linkage']
-            records[0]['outputs']['fi_info_fabric'] = '/wrong/libfabric.so.1'
-            with self.assertRaisesRegex(ValueError, 'fi_info'):
-                gcp_image.validate_pair(records, identity, runtime, self.config['service_account'])
 
 
+
+class QualificationCliTests(unittest.TestCase):
+    """The direct two-guest qualification and the receipt-to-config step."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.image = {'path': 'projects/mysten-research/global/images/bench-image', 'id': '1937849582956621267'}
+
+    def receipt(self, **changes):
+        value = {'schema_version': 1, 'image': self.image, 'recipes': gcp_image.recipe_hashes(),
+                 'runtime_sha256': 'a' * 64,
+                 'evidence': [{'bucket': 'artifacts', 'object': 'one', 'generation': '1', 'sha256': 'b' * 64},
+                              {'bucket': 'artifacts', 'object': 'two', 'generation': '2', 'sha256': 'c' * 64}],
+                 'qualification_profile': 'focused',
+                 'qualification_proofs': list(gcp_image.FOCUSED_PROOFS)}
+        return {**value, **changes}
+
+    def config(self, **changes):
+        value = {'version': 1, 'project_id': 'mysten-research', 'bucket': 'artifacts',
+                 'service_account': 'bench-guest@mysten-research.iam.gserviceaccount.com',
+                 'machine_type': 'z4m-highmem-16', 'image': '', 'image_qualification': None,
+                 'max_distance': 3, 'candidates': [{'zone': 'us-central1-a'}]}
+        path = self.root / 'config.json'
+        path.write_text(json.dumps({**value, **changes}))
+        return path
+
+    def test_qualification_profile_reaches_the_guest(self):
+        seen = {}
+
+        def guest(package, peer, peer_instance, device, manifest, **kwargs):
+            seen.update({'package': package, 'peer': peer, 'peer_instance': peer_instance,
+                         'device': device, 'manifest': manifest, **kwargs})
+            return {'kind': 'guest-diagnostic'}
+        output = self.root / 'diagnostic.json'
+        with patch.object(gcp_image_qualify, 'guest', side_effect=guest):
+            argv = ['--package', '/pkg', '--manifest-sha256', 'a' * 64, '--peer', '10.20.0.3',
+                    '--peer-instance', 'bench-1', '--rdma-device', 'irdma0', '--output', str(output),
+                    '--qualification-profile', 'focused']
+            with patch.object(sys, 'argv', ['gcp_image_qualify.py', *argv]):
+                gcp_image_qualify.main()
+        self.assertEqual(seen['qualification_profile'], 'focused')
+        self.assertEqual(seen['peer'], '10.20.0.3')
+        self.assertEqual(json.loads(output.read_text()), {'kind': 'guest-diagnostic'})
+        output.unlink()
+        with patch.object(gcp_image_qualify, 'guest', side_effect=guest):
+            with patch.object(sys, 'argv', ['gcp_image_qualify.py', *[a for a in argv
+                                                                     if a != 'focused'][:-1]]):
+                gcp_image_qualify.main()
+        self.assertEqual(seen['qualification_profile'], 'full')
+
+    def test_apply_config_writes_the_pinned_entries(self):
+        path = self.config()
+        digest = 'd' * 64
+        reference = gcp_image_receipt.apply_config(
+            path, self.receipt(), bucket='artifacts', object_name='runs/bench-1/qualification/image-receipt.json',
+            generation='1795640685113402', sha256=digest)
+        self.assertEqual(reference, {'bucket': 'artifacts', 'object': 'runs/bench-1/qualification/image-receipt.json',
+                                     'generation': '1795640685113402', 'sha256': digest})
+        stored = json.loads(path.read_text())
+        self.assertEqual(stored['image'], self.image['path'])
+        self.assertEqual(stored['image_qualification'], reference)
+        self.assertEqual(stored['qualification_profile'], 'focused')
+        self.assertEqual(stored['machine_type'], 'z4m-highmem-16')
+
+    def test_apply_config_refuses_stale_or_foreign_receipts(self):
+        path = self.config()
+        arguments = {'bucket': 'artifacts', 'object_name': 'runs/bench-1/qualification/image-receipt.json',
+                     'generation': '7', 'sha256': 'd' * 64}
+        with self.assertRaisesRegex(ValueError, 'recipe hashes'):
+            gcp_image_receipt.apply_config(path, self.receipt(recipes={'prepare_sha256': 'e' * 64}), **arguments)
+        with self.assertRaisesRegex(ValueError, 'proof list'):
+            gcp_image_receipt.apply_config(path, self.receipt(qualification_proofs=['valkey']), **arguments)
+        with self.assertRaisesRegex(ValueError, 'configured bucket'):
+            gcp_image_receipt.apply_config(path, self.receipt(), **{**arguments, 'bucket': 'other'})
+        with self.assertRaisesRegex(ValueError, 'already pins'):
+            gcp_image_receipt.apply_config(self.config(image='projects/mysten-research/global/images/other'),
+                                           self.receipt(), **arguments)
+        for generation in ('0', 'latest', ''):
+            with self.assertRaisesRegex(ValueError, 'generation'):
+                gcp_image_receipt.apply_config(path, self.receipt(), **{**arguments, 'generation': generation})
+        self.assertIsNone(json.loads(path.read_text())['image_qualification'])
 
 
 if __name__ == '__main__':

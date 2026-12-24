@@ -11,6 +11,7 @@
 //! call site and the observation count stays 0 in the caller's registry.
 
 use super::pipeline_tests::Fixture;
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
 use crate::distributed::codec::Mutation;
 use crate::key_shape::KeySpace;
@@ -43,6 +44,7 @@ fn the_coordinator_index_metrics_go_to_the_callers_registry() {
         None,
         None,
         None,
+        None,
         Some(false),
     )
     .expect("open with the caller's metrics");
@@ -52,15 +54,13 @@ fn the_coordinator_index_metrics_go_to_the_callers_registry() {
         "an open observes no index size before the first write",
     );
 
-    let operation = fixture.operation(0, 7);
-    db.write_batch(
-        operation,
-        vec![Mutation::Put {
+    on_owner(0, || {
+        db.write_batch(vec![Mutation::Put {
             keyspace: KeySpace(0),
             key: 0u32.to_be_bytes().to_vec().into(),
             value: vec![7; 32].into(),
-        }],
-    )
+        }])
+    })
     .expect("write one key");
     assert!(
         histogram_count(&registry, "index_size") > 0,

@@ -13,11 +13,44 @@ pub(crate) enum RegistryMode {
     Adopt,
 }
 
+/// Retirement outcome of one fresh recovery identity.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RecoveryRetirements {
+    /// Controllers retired from intents that predate this registry process.
+    pub retired: usize,
+    /// Of those, controllers the pre-existing Adopt path would have adopted:
+    /// the intent's target is compatible with the caller's and the controller
+    /// was live, identity-verified and queue-geometry-verified.
+    pub adoptable: usize,
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Intent {
     pub(super) target: LiveConnectTarget,
     pub(super) host_nqn: String,
     pub(super) host_id: [u8; 16],
+    /// Owner incarnation the controller was created against. `None` means the
+    /// intent predates this field (or an admin/fixture connect); a recovery
+    /// treats it as unknown and never adopts.
+    #[serde(default)]
+    pub(super) owner_incarnation: Option<[u8; 16]>,
+}
+
+/// Test-only gate that holds a connect worker before it creates a controller,
+/// so a caller can time out while the worker is still alive.
+#[cfg(test)]
+pub(super) struct WorkerPause {
+    entered: std::sync::mpsc::SyncSender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+    /// The released worker reports a controller instead of a timeout.
+    succeeds: bool,
+}
+
+/// A pre-existing intent kept by `enforce_adopt_budget` with the resources
+/// its live controller consumes until the pool adopts or retires it.
+struct KeptAdoptIntent {
+    intent: Intent,
+    resources: (u64, u64),
 }
 
 /// One controller whose sysfs identity matches an intent, read through a
@@ -38,9 +71,47 @@ pub(super) struct RegistryInner {
     /// systemd-udevd queue path; injectable for fixture tests.
     pub(super) udev_queue: PathBuf,
     pub(super) mode: RegistryMode,
+    /// The keep-alive every connect through this registry requests.
+    pub(super) keep_alive_tmo: u32,
     pub(super) _lock: File,
+    /// Subsystems limited to the default in-capsule size, see [`InlineGate`].
+    pub(super) write_capped: Arc<Mutex<std::collections::HashSet<String>>>,
     pub(super) admission: Mutex<()>,
     pub(super) uncertain: AtomicBool,
+    /// Controllers retired whose durable intent predates this registry
+    /// process. The recovery evidence exposes it, so a reopen proves it
+    /// removed the controller the previous incarnation left; an intent this
+    /// process created and then failed does not count.
+    pub(super) retired_leftover_controllers: std::sync::atomic::AtomicU64,
+    /// Of the retired pre-existing controllers, those the Adopt path would
+    /// have adopted. Only this count proves the reopen avoided the bug.
+    pub(super) retired_adoptable_leftovers: std::sync::atomic::AtomicU64,
+    /// Intent paths this registry instance published. `retire_identity` uses
+    /// it to keep its own failed connects out of the pre-restart count.
+    /// Lock order: `admission`, then this set.
+    own_intents: Mutex<std::collections::HashSet<PathBuf>>,
+    /// Pre-existing intents this process adopted. Clean close retires only
+    /// intents that were neither published nor adopted here.
+    adopted_intents: Mutex<std::collections::HashSet<PathBuf>>,
+    /// Pre-existing intents kept by `enforce_adopt_budget` whose live
+    /// controllers are not yet adopted into the pool. Their resources count
+    /// against the pool's RDMA budget until adopted or retired.
+    kept_adopt_intents: Mutex<std::collections::HashMap<PathBuf, KeptAdoptIntent>>,
+    /// Test only: the next fabrics connect write returns ECONNRESET before it
+    /// touches the kernel, with its intent already durable.
+    #[cfg(test)]
+    pub(super) connect_rejected: std::sync::atomic::AtomicU32,
+    /// Test only: the next connects fail after writing their durable intent,
+    /// exactly as a `create` whose verify finds the new controller stopped
+    /// does. The intent is left for reconciliation.
+    #[cfg(test)]
+    pub(super) after_reserve_lost: std::sync::atomic::AtomicU32,
+    /// Test only: connect workers to hold before they create a controller.
+    #[cfg(test)]
+    pub(super) worker_pauses: Mutex<std::collections::VecDeque<WorkerPause>>,
+    /// Test only: clock used by the connect deadline checks.
+    #[cfg(test)]
+    pub(super) connect_clock: Mutex<Option<Arc<dyn Fn() -> Instant + Send + Sync>>>,
 }
 
 #[derive(Clone)]
@@ -66,6 +137,16 @@ enum AdoptionPlan {
     },
 }
 
+/// A `flock` belongs to the open file description, which a forked child shares
+/// until it execs; closing our descriptor would leave the lock held in that
+/// window. `LOCK_UN` releases it on the shared description (the same rule
+/// `NamespaceGuard::HeldLocks` applies to directory locks).
+impl Drop for RegistryInner {
+    fn drop(&mut self) {
+        let _ = self._lock.unlock();
+    }
+}
+
 impl LiveConnectionRegistry {
     /// Takes exclusive ownership of a private persistent directory and
     /// reconciles its durable intents before returning: `Retire` deletes every
@@ -76,12 +157,34 @@ impl LiveConnectionRegistry {
     /// The mode is a required argument: an admin-only registry must never adopt
     /// a controller it does not own.
     pub(crate) fn open(directory: &Path, mode: RegistryMode) -> io::Result<Self> {
+        Self::open_with_keep_alive(
+            directory,
+            mode,
+            crate::distributed::nvmeof::live_connect::KEEP_ALIVE_TMO_SECS,
+        )
+    }
+
+    /// Opens a registry whose connects request `keep_alive_tmo`, derived from
+    /// the configured resume budget.
+    pub(crate) fn open_with_keep_alive(
+        directory: &Path,
+        mode: RegistryMode,
+        keep_alive_tmo: u32,
+    ) -> io::Result<Self> {
         Self::open_at(
             directory,
             Path::new("/sys/class/nvme"),
             Path::new("/run/udev/queue"),
             mode,
+            keep_alive_tmo,
         )
+    }
+
+    /// Test only: a second descriptor on the registry lock's open file
+    /// description, standing in for the copy a forked child inherits.
+    #[cfg(test)]
+    pub(super) fn lock_handle_for_test(&self) -> io::Result<File> {
+        self.inner._lock.try_clone()
     }
 
     /// Testable constructor with the controller sysfs root and udev queue
@@ -91,6 +194,7 @@ impl LiveConnectionRegistry {
         controller_root: &Path,
         udev_queue: &Path,
         mode: RegistryMode,
+        keep_alive_tmo: u32,
     ) -> io::Result<Self> {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -117,9 +221,24 @@ impl LiveConnectionRegistry {
                 controller_root: controller_root.to_owned(),
                 udev_queue: udev_queue.to_owned(),
                 mode,
+                keep_alive_tmo,
                 _lock: lock,
+                write_capped: Arc::default(),
                 admission: Mutex::new(()),
                 uncertain: AtomicBool::new(false),
+                retired_leftover_controllers: std::sync::atomic::AtomicU64::new(0),
+                retired_adoptable_leftovers: std::sync::atomic::AtomicU64::new(0),
+                own_intents: Mutex::new(std::collections::HashSet::new()),
+                adopted_intents: Mutex::new(std::collections::HashSet::new()),
+                kept_adopt_intents: Mutex::new(std::collections::HashMap::new()),
+                #[cfg(test)]
+                after_reserve_lost: std::sync::atomic::AtomicU32::new(0),
+                #[cfg(test)]
+                connect_rejected: std::sync::atomic::AtomicU32::new(0),
+                #[cfg(test)]
+                worker_pauses: Mutex::new(std::collections::VecDeque::new()),
+                #[cfg(test)]
+                connect_clock: Mutex::new(None),
             }),
         };
         registry.reconcile()?;
@@ -157,14 +276,24 @@ impl LiveConnectionRegistry {
 
     /// Retire one intent's matching controllers and remove the intent. Shared
     /// by the whole-registry reconcile and the `-EALREADY` bounded reconcile.
+    ///
+    /// With `classify`, each controller is classified on the same pinned
+    /// `ControllerMatch` it is retired from: live, queue-geometry-verified and
+    /// the intent target compatible with the caller. The adoptable count rises
+    /// only after that controller's retirement succeeds, so it can never name
+    /// a controller the retirement did not process.
     fn reconcile_retire_intent(
         &self,
         intent_path: &Path,
         intent: &Intent,
         deadline: Instant,
-    ) -> io::Result<()> {
+        classify: bool,
+        compatible: bool,
+    ) -> io::Result<RecoveryRetirements> {
+        let mut counts = RecoveryRetirements::default();
         for controller in self.matching_controllers(intent)? {
             remaining(deadline)?;
+            let live = controller.state == "live";
             let mut owned = self.controller_from_match(
                 intent.target.clone(),
                 &intent.host_nqn,
@@ -173,20 +302,26 @@ impl LiveConnectionRegistry {
                 intent_path.to_owned(),
             );
             owned.verify()?;
+            let adoptable = classify && compatible && live && owned.verify_queue_geometry().is_ok();
             let state = attr(&owned.pinned().join("state"))?;
             if matches!(state.as_str(), "deleting" | "deleting (no IO)" | "dead") {
                 owned.deletion = DeletionState::Initiated;
             }
             owned.retire(deadline)?;
+            counts.retired += 1;
+            if adoptable {
+                counts.adoptable += 1;
+            }
         }
-        self.remove_intent(intent_path)
+        self.remove_intent(intent_path)?;
+        Ok(counts)
     }
 
     fn reconcile_retire(&self) -> io::Result<()> {
         let deadline = Instant::now() + CLEANUP_TIMEOUT;
         for (path, intent) in self.intents()? {
             remaining(deadline)?;
-            self.reconcile_retire_intent(&path, &intent, deadline)?;
+            self.reconcile_retire_intent(&path, &intent, deadline, false, false)?;
         }
         Ok(())
     }
@@ -197,7 +332,197 @@ impl LiveConnectionRegistry {
         let deadline = Instant::now() + CLEANUP_TIMEOUT;
         for (path, intent) in self.intents()? {
             remaining(deadline)?;
-            self.keep_one_matching_controller(&path, &intent, deadline)?;
+            let _ = self.keep_one_matching_controller(&path, &intent, deadline)?;
+        }
+        Ok(())
+    }
+
+    /// Keep at most `capacity` adopted intents and only while their controller
+    /// resources fit `budget`. Excess or over-budget intents are retired with
+    /// their matching controllers before any new connect can use the pool.
+    /// Kept intents are reported through `adopt_reserved_resources` so their
+    /// live controllers count against the pool budget before adoption.
+    pub(crate) fn enforce_adopt_budget(
+        &self,
+        budget: Option<crate::distributed::nvmeof::live_pool::ControllerResourceBudget>,
+        capacity: usize,
+    ) -> io::Result<()> {
+        if self.inner.mode != RegistryMode::Adopt {
+            return Ok(());
+        }
+        let deadline = Instant::now() + CLEANUP_TIMEOUT;
+        let own = self
+            .inner
+            .own_intents
+            .lock()
+            .map_err(|_| invalid("registry lock poisoned"))?
+            .clone();
+        let adopted = self
+            .inner
+            .adopted_intents
+            .lock()
+            .map_err(|_| invalid("registry lock poisoned"))?
+            .clone();
+        let mut kept = std::collections::HashMap::new();
+        let mut used = (0u64, 0u64);
+        let mut kept_count = 0usize;
+        for (path, intent) in self.intents()? {
+            remaining(deadline)?;
+            // Intents this process published or adopted are already accounted
+            // by the pool's own entries; never retire or double-count them.
+            if own.contains(&path) || adopted.contains(&path) {
+                continue;
+            }
+            let resources =
+                crate::distributed::nvmeof::live_pool::controller_resources(intent.target.geometry);
+            let fits = kept_count < capacity
+                && budget.is_none_or(|budget| {
+                    used.0.saturating_add(resources.0) <= budget.max_mr
+                        && used.1.saturating_add(resources.1) <= budget.max_qp
+                });
+            if !fits {
+                self.reconcile_retire_intent(&path, &intent, deadline, false, false)?;
+                continue;
+            }
+            if self.keep_one_matching_controller(&path, &intent, deadline)? {
+                kept_count += 1;
+                used = (
+                    used.0.saturating_add(resources.0),
+                    used.1.saturating_add(resources.1),
+                );
+                kept.insert(path, KeptAdoptIntent { intent, resources });
+            }
+        }
+        let mut current = self
+            .inner
+            .kept_adopt_intents
+            .lock()
+            .map_err(|_| invalid("registry lock poisoned"))?;
+        current.clear();
+        for (path, entry) in kept {
+            // An adoption racing this scan may have taken the intent after it
+            // was read; its own forget call removes it once we release the lock.
+            if !self.own_intent(&path) && !self.adopted_intent(&path) {
+                current.insert(path, entry);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resources of pre-existing intents kept for adoption whose controllers
+    /// are not yet in the pool.
+    pub(crate) fn adopt_reserved_resources(&self) -> io::Result<(u64, u64)> {
+        let kept = self
+            .inner
+            .kept_adopt_intents
+            .lock()
+            .map_err(|_| invalid("registry lock poisoned"))?;
+        Ok(kept.values().fold((0u64, 0u64), |(mr, qp), entry| {
+            (
+                mr.saturating_add(entry.resources.0),
+                qp.saturating_add(entry.resources.1),
+            )
+        }))
+    }
+
+    /// Resources of kept pre-existing intents matching one controller identity.
+    pub(crate) fn adopt_reserved_for_identity(
+        &self,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+    ) -> io::Result<(u64, u64)> {
+        let kept = self
+            .inner
+            .kept_adopt_intents
+            .lock()
+            .map_err(|_| invalid("registry lock poisoned"))?;
+        Ok(kept
+            .values()
+            .filter(|entry| {
+                entry.intent.target.nqn == target.nqn
+                    && entry.intent.host_nqn == host_nqn
+                    && entry.intent.host_id == host_id
+            })
+            .fold((0u64, 0u64), |(mr, qp), entry| {
+                (
+                    mr.saturating_add(entry.resources.0),
+                    qp.saturating_add(entry.resources.1),
+                )
+            }))
+    }
+
+    /// Remove and return the kept reservations matching one identity once the
+    /// pool takes ownership of that identity's entry.
+    pub(crate) fn take_adopt_reserved_for_identity(
+        &self,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+    ) -> io::Result<(u64, u64)> {
+        let mut kept = self
+            .inner
+            .kept_adopt_intents
+            .lock()
+            .map_err(|_| invalid("registry lock poisoned"))?;
+        let mut taken = (0u64, 0u64);
+        kept.retain(|_, entry| {
+            let matches = entry.intent.target.nqn == target.nqn
+                && entry.intent.host_nqn == host_nqn
+                && entry.intent.host_id == host_id;
+            if matches {
+                taken = (
+                    taken.0.saturating_add(entry.resources.0),
+                    taken.1.saturating_add(entry.resources.1),
+                );
+            }
+            !matches
+        });
+        Ok(taken)
+    }
+
+    /// Retire every durable intent whose target NQN matches `predicate` and
+    /// its matching controllers, regardless of whether this process published
+    /// or adopted the intent. Used at open to disconnect previous-epoch
+    /// archive controllers that the owner has already removed.
+    pub(crate) fn retire_intents_where(&self, predicate: impl Fn(&str) -> bool) -> io::Result<()> {
+        let deadline = Instant::now() + CLEANUP_TIMEOUT;
+        for (path, intent) in self.intents()? {
+            if !predicate(&intent.target.nqn) {
+                continue;
+            }
+            remaining(deadline)?;
+            self.reconcile_retire_intent(&path, &intent, deadline, false, false)?;
+        }
+        Ok(())
+    }
+
+    /// Clean-close cleanup: retire durable intents and controllers left by
+    /// earlier processes that this process never adopted. Intents this process
+    /// published or adopted stay owned by the normal disconnect path.
+    pub(crate) fn retire_unowned_intents(&self) -> io::Result<()> {
+        if self.inner.mode != RegistryMode::Adopt {
+            return Ok(());
+        }
+        let own = self
+            .inner
+            .own_intents
+            .lock()
+            .map_err(|_| invalid("registry lock poisoned"))?
+            .clone();
+        let adopted = self
+            .inner
+            .adopted_intents
+            .lock()
+            .map_err(|_| invalid("registry lock poisoned"))?
+            .clone();
+        let deadline = Instant::now() + CLEANUP_TIMEOUT;
+        for (path, intent) in self.intents()? {
+            if own.contains(&path) || adopted.contains(&path) {
+                continue;
+            }
+            remaining(deadline)?;
+            self.reconcile_retire_intent(&path, &intent, deadline, false, false)?;
         }
         Ok(())
     }
@@ -207,7 +532,7 @@ impl LiveConnectionRegistry {
         intent_path: &Path,
         intent: &Intent,
         deadline: Instant,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let matches = self.matching_controllers(intent)?;
         let mut kept = false;
         for candidate in matches {
@@ -232,10 +557,29 @@ impl LiveConnectionRegistry {
             controller.retire(deadline)?;
         }
         if kept {
-            Ok(())
+            Ok(true)
         } else {
-            self.remove_intent(intent_path)
+            self.remove_intent(intent_path)?;
+            Ok(false)
         }
+    }
+
+    /// Every intent recorded for one controller identity.
+    fn identity_intents(
+        &self,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+    ) -> io::Result<Vec<(PathBuf, Intent)>> {
+        Ok(self
+            .intents()?
+            .into_iter()
+            .filter(|(_, intent)| {
+                intent.target.nqn == target.nqn
+                    && intent.host_nqn == host_nqn
+                    && intent.host_id == host_id
+            })
+            .collect())
     }
 
     /// Keep or remove only the intents of one identity. The `-EALREADY`
@@ -248,24 +592,264 @@ impl LiveConnectionRegistry {
         host_id: [u8; 16],
         deadline: Instant,
     ) -> io::Result<()> {
-        for (path, intent) in self.intents()? {
+        for (path, intent) in self.identity_intents(target, host_nqn, host_id)? {
             remaining(deadline)?;
-            if intent.target.nqn != target.nqn
-                || intent.host_nqn != host_nqn
-                || intent.host_id != host_id
-            {
-                continue;
-            }
             match self.inner.mode {
                 RegistryMode::Retire => {
-                    self.reconcile_retire_intent(&path, &intent, deadline)?;
+                    self.reconcile_retire_intent(&path, &intent, deadline, false, false)?;
                 }
                 RegistryMode::Adopt => {
-                    self.keep_one_matching_controller(&path, &intent, deadline)?;
+                    let _ = self.keep_one_matching_controller(&path, &intent, deadline)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Retire the intent and every controller of one identity before a fresh
+    /// connect. A recovery that may not adopt must not reuse a controller an
+    /// earlier owner incarnation left behind, and the durable intent would
+    /// otherwise block `reserve`. Returns the controllers retired from intents that
+    /// predate this registry process; an intent this process published is
+    /// recovery of its own failed connect and is not counted.
+    pub(super) fn retire_identity(
+        &self,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+        deadline: Instant,
+    ) -> io::Result<RecoveryRetirements> {
+        let mut outcome = RecoveryRetirements::default();
+        for (path, intent) in self.identity_intents(target, host_nqn, host_id)? {
+            remaining(deadline)?;
+            // An intent this process published belongs to a connect attempt of
+            // this open. Retiring it is recovery of our own failure, not
+            // evidence that a previous incarnation left a controller behind.
+            let own = self.own_intent(&path);
+            let compatible = intent.target.nqn == target.nqn
+                && intent.target.address == target.address
+                && intent.target.service == target.service
+                && intent.target.transport == target.transport
+                && intent.target.geometry == target.geometry;
+            let counts =
+                self.reconcile_retire_intent(&path, &intent, deadline, !own, compatible)?;
+            if !own {
+                outcome.retired += counts.retired;
+                outcome.adoptable += counts.adoptable;
+            }
+        }
+        if outcome.retired > 0 {
+            self.inner
+                .retired_leftover_controllers
+                .fetch_add(outcome.retired as u64, Ordering::Relaxed);
+        }
+        if outcome.adoptable > 0 {
+            self.inner
+                .retired_adoptable_leftovers
+                .fetch_add(outcome.adoptable as u64, Ordering::Relaxed);
+        }
+        Ok(outcome)
+    }
+
+    /// Whether this identity's durable intent records the owner incarnation
+    /// the caller now sees. A different or unknown one returns false.
+    pub(super) fn intent_matches_owner(
+        &self,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+        current: Option<[u8; 16]>,
+    ) -> io::Result<bool> {
+        let recorded = self
+            .identity_intents(target, host_nqn, host_id)?
+            .into_iter()
+            .next()
+            .and_then(|(_, intent)| intent.owner_incarnation);
+        Ok(matches!((recorded, current), (Some(recorded), Some(current)) if recorded == current))
+    }
+
+    /// Whether this registry instance published `path`.
+    fn own_intent(&self, path: &Path) -> bool {
+        self.inner
+            .own_intents
+            .lock()
+            .is_ok_and(|own| own.contains(path))
+    }
+
+    fn remember_own_intent(&self, path: &Path) {
+        if let Ok(mut own) = self.inner.own_intents.lock() {
+            own.insert(path.to_owned());
+        }
+    }
+
+    fn forget_own_intent(&self, path: &Path) {
+        if let Ok(mut own) = self.inner.own_intents.lock() {
+            own.remove(path);
+        }
+    }
+
+    fn remember_adopted_intent(&self, path: &Path) {
+        if let Ok(mut adopted) = self.inner.adopted_intents.lock() {
+            adopted.insert(path.to_owned());
+        }
+    }
+
+    fn forget_adopted_intent(&self, path: &Path) {
+        if let Ok(mut adopted) = self.inner.adopted_intents.lock() {
+            adopted.remove(path);
+        }
+    }
+
+    fn adopted_intent(&self, path: &Path) -> bool {
+        self.inner
+            .adopted_intents
+            .lock()
+            .is_ok_and(|adopted| adopted.contains(path))
+    }
+
+    fn forget_kept_adopt_intent(&self, path: &Path) {
+        if let Ok(mut kept) = self.inner.kept_adopt_intents.lock() {
+            kept.remove(path);
+        }
+    }
+
+    /// Controllers a fresh recovery acquisition retired from intents that
+    /// predate this registry process.
+    pub(crate) fn retired_leftover_controllers(&self) -> u64 {
+        self.inner
+            .retired_leftover_controllers
+            .load(Ordering::Relaxed)
+    }
+
+    /// Of those retired controllers, how many the Adopt path would have adopted.
+    pub(crate) fn retired_adoptable_leftovers(&self) -> u64 {
+        self.inner
+            .retired_adoptable_leftovers
+            .load(Ordering::Relaxed)
+    }
+
+    /// Test only: the next fabrics connect write returns ECONNRESET.
+    #[cfg(test)]
+    pub(crate) fn fail_next_connect_rejected(&self) {
+        self.inner.connect_rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Test only: consume one armed definitive connect rejection.
+    #[cfg(test)]
+    pub(super) fn take_connect_rejected_for_test(&self) -> bool {
+        self.inner
+            .connect_rejected
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |armed| {
+                armed.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    /// Test only: the next connect fails after its durable intent is written,
+    /// leaving the intent behind like a `create` verify loss.
+    #[cfg(test)]
+    pub(crate) fn fail_next_after_reserve_loss(&self) {
+        self.inner
+            .after_reserve_lost
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Test only: hold the next connect worker before it creates a
+    /// controller. Returns the entry signal and the release sender; the
+    /// released worker reports a typed worker-uncertain error and never opens
+    /// a fabrics device.
+    #[cfg(test)]
+    pub(crate) fn block_next_connect_worker(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        self.push_worker_pause(false)
+    }
+
+    /// As [`Self::block_next_connect_worker`], but the released worker reports
+    /// a controller, as a connect that succeeded late does.
+    #[cfg(test)]
+    pub(crate) fn block_next_connect_worker_that_succeeds(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        self.push_worker_pause(true)
+    }
+
+    #[cfg(test)]
+    fn push_worker_pause(
+        &self,
+        succeeds: bool,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release) = std::sync::mpsc::sync_channel(1);
+        self.inner
+            .worker_pauses
+            .lock()
+            .expect("worker pause lock")
+            .push_back(WorkerPause {
+                entered,
+                release,
+                succeeds,
+            });
+        (entered_rx, release_tx)
+    }
+
+    /// Test only: hold a connect worker if a pause is armed.
+    #[cfg(test)]
+    pub(super) fn pause_worker(&self) -> io::Result<bool> {
+        let pause = self
+            .inner
+            .worker_pauses
+            .lock()
+            .map_err(|_| invalid("worker pause poisoned"))?
+            .pop_front();
+        let Some(pause) = pause else {
+            return Ok(false);
+        };
+        let _ = pause.entered.send(());
+        let _ = pause.release.recv();
+        if pause.succeeds {
+            return Ok(true);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "test: the released connect worker fails",
+        ))
+    }
+
+    /// Test only: replace the clock used by connect deadline checks.
+    #[cfg(test)]
+    pub(crate) fn set_connect_clock_for_test(&self, clock: Arc<dyn Fn() -> Instant + Send + Sync>) {
+        *self.inner.connect_clock.lock().expect("connect clock lock") = Some(clock);
+    }
+
+    /// Test only: the injected connect clock, if armed.
+    #[cfg(test)]
+    pub(super) fn connect_clock_for_test(&self) -> Option<Arc<dyn Fn() -> Instant + Send + Sync>> {
+        self.inner
+            .connect_clock
+            .lock()
+            .ok()
+            .and_then(|clock| clock.clone())
+    }
+
+    /// Test only: one armed after-reserve loss, if any.
+    #[cfg(test)]
+    pub(super) fn take_after_reserve_loss(&self) -> bool {
+        self.inner
+            .after_reserve_lost
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |armed| {
+                armed.checked_sub(1)
+            })
+            .is_ok()
     }
 
     /// Whether a controller with this subsystem and host identity remains in
@@ -281,6 +865,8 @@ impl LiveConnectionRegistry {
             target: target.clone(),
             host_nqn: host_nqn.to_owned(),
             host_id,
+            // Identity matching only; this probe owns no intent.
+            owner_incarnation: None,
         };
         Ok(self
             .matching_controllers(&intent)?
@@ -395,13 +981,26 @@ impl LiveConnectionRegistry {
                 device: m.device,
                 queue: OnceLock::new(),
                 controller_root: self.inner.controller_root.clone(),
+                block_root: PathBuf::from("/sys/class/block"),
                 udev_queue: self.inner.udev_queue.clone(),
+                namespace_watch: None,
+                #[cfg(test)]
+                test_binding_file: None,
+                keep_alive_tmo: self.inner.keep_alive_tmo,
+                disks: Mutex::default(),
+                inline: InlineGate::new(self.inner.write_capped.clone()),
             }),
             instance: m.instance,
             deletion,
             registry: self.clone(),
             intent_path,
             teardown_locks: Vec::new(),
+            #[cfg(test)]
+            disconnect_hook: None,
+            #[cfg(test)]
+            keep_alive_hook: Some(Arc::new(|_, _| {})),
+            #[cfg(test)]
+            after_keep_alive_hook: None,
         }
     }
 
@@ -517,13 +1116,15 @@ impl LiveConnectionRegistry {
             AdoptionPlan::Adopt {
                 controller,
                 retire,
-                intent_path: _kept_intent,
+                intent_path,
             } => {
                 // Retire duplicate matches before any I/O on the adopted
                 // controller, so the one-controller invariant holds.
                 for mut controller in retire {
                     controller.retire(deadline)?;
                 }
+                self.remember_adopted_intent(&intent_path);
+                self.forget_kept_adopt_intent(&intent_path);
                 Ok(Some(*controller))
             }
             AdoptionPlan::Declined {
@@ -545,16 +1146,51 @@ impl LiveConnectionRegistry {
             .admission
             .lock()
             .map_err(|_| invalid("registry lock poisoned"))?;
+        self.remove_intent_locked(path)
+    }
+
+    fn remove_intent_locked(&self, path: &Path) -> io::Result<()> {
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        self.forget_own_intent(path);
+        self.forget_adopted_intent(path);
+        self.forget_kept_adopt_intent(path);
         if let Err(error) = File::open(&self.inner.directory).and_then(|dir| dir.sync_all()) {
             self.inner.uncertain.store(true, Ordering::Release);
             return Err(error);
         }
         Ok(())
+    }
+
+    /// A fabrics connect write failed definitively: when sysfs proves no
+    /// controller exists for this subsystem and host identity, resolve the
+    /// durable intent to absent so the pool clears its entry and the caller
+    /// may retry. Any matching controller, unreadable sysfs or a registry
+    /// problem is ambiguous: the intent stays quarantined.
+    pub(super) fn resolve_definitive_connect_failure(
+        &self,
+        target: &LiveConnectTarget,
+        host_nqn: &str,
+        host_id: [u8; 16],
+    ) -> io::Result<bool> {
+        let _guard = self
+            .inner
+            .admission
+            .lock()
+            .map_err(|_| invalid("registry lock poisoned"))?;
+        if self.inner.uncertain.load(Ordering::Acquire) {
+            return Err(invalid("registry durability is uncertain"));
+        }
+        if self.has_identity_controller(target, host_nqn, host_id)? {
+            return Ok(false);
+        }
+        for (path, _) in self.identity_intents(target, host_nqn, host_id)? {
+            self.remove_intent_locked(&path)?;
+        }
+        Ok(true)
     }
     pub(super) fn reserve(&self, intent: &Intent) -> io::Result<PathBuf> {
         let _guard = self
@@ -579,6 +1215,14 @@ impl LiveConnectionRegistry {
                 ));
             }
         }
+        let path = self.write_intent(intent)?;
+        self.remember_own_intent(&path);
+        Ok(path)
+    }
+
+    /// Publish one complete intent atomically. Recovery ignores abandoned
+    /// temporary files.
+    fn write_intent(&self, intent: &Intent) -> io::Result<PathBuf> {
         let mut nonce = [0u8; 16];
         File::open("/dev/urandom")?.read_exact(&mut nonce)?;
         let nonce = uuid_string(nonce);
@@ -591,12 +1235,16 @@ impl LiveConnectionRegistry {
             .open(&temporary)?;
         serde_json::to_writer(&mut file, intent).map_err(io::Error::other)?;
         file.sync_all()?;
-        // Publish a complete record atomically without replacing an existing
-        // intent. Recovery ignores abandoned temporary files.
         std::fs::hard_link(&temporary, &path)?;
         std::fs::remove_file(&temporary)?;
         File::open(&self.inner.directory)?.sync_all()?;
         Ok(path)
+    }
+
+    /// Test only: publish an intent as if a previous process had left it.
+    #[cfg(test)]
+    pub(super) fn seed_intent(&self, intent: &Intent) -> io::Result<PathBuf> {
+        self.write_intent(intent)
     }
     pub(crate) fn has_intent(&self, nqn: &str, host_nqn: &str) -> io::Result<bool> {
         let _guard = self
@@ -620,16 +1268,41 @@ impl LiveConnectionRegistry {
         }
         Ok(false)
     }
-    pub fn connect(
+    /// The keep-alive every connect through this registry requests.
+    pub(crate) fn keep_alive_tmo(&self) -> u32 {
+        self.inner.keep_alive_tmo
+    }
+
+    pub(crate) fn connect(
         &self,
         target: &LiveConnectTarget,
         host_nqn: &str,
         host_id: [u8; 16],
         access: LiveNamespaceAccess,
+        owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
     ) -> io::Result<(LiveController, LiveNamespaceBinding)> {
-        LiveController::connect(self, target, host_nqn, host_id, access, deadline)
+        LiveController::connect(
+            self,
+            target,
+            host_nqn,
+            host_id,
+            access,
+            owner_incarnation,
+            deadline,
+        )
     }
+    /// Whether the next controller of the subsystem is to be capped: its last
+    /// one died in the in-capsule probe.
+    pub(super) fn write_capped(&self, nqn: &str) -> io::Result<bool> {
+        Ok(self
+            .inner
+            .write_capped
+            .lock()
+            .map_err(|_| io::Error::other("in-capsule probe state poisoned"))?
+            .contains(nqn))
+    }
+
     /// Connect and verify the controller alone, for admin-only users such as
     /// the commissioning write-protect path.
     pub(crate) fn connect_controller(
@@ -637,8 +1310,16 @@ impl LiveConnectionRegistry {
         target: &LiveConnectTarget,
         host_nqn: &str,
         host_id: [u8; 16],
+        owner_incarnation: Option<[u8; 16]>,
         deadline: Instant,
     ) -> io::Result<LiveController> {
-        LiveController::connect_controller(self, target, host_nqn, host_id, deadline)
+        LiveController::connect_controller(
+            self,
+            target,
+            host_nqn,
+            host_id,
+            owner_incarnation,
+            deadline,
+        )
     }
 }

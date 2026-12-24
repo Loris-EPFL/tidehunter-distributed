@@ -14,7 +14,6 @@ from unittest.mock import MagicMock, patch
 import analyze
 import cloud_campaign
 import cloud_package
-import nvmeof_path
 import cloud_controller
 import fleet_tools
 import focused_analysis
@@ -461,7 +460,7 @@ class FleetToolsTests(unittest.TestCase):
         command = ['cargo', '--config', 'build.rustflags=["-C","target-cpu=x86-64"]',
                    'build', '--release', '--frozen', '--target', cloud_package.TARGET,
                    '-p', 'kv-research', '--bin', 'kv-research', '--no-default-features',
-                   '--features', 'fabric,test-utils']
+                   '--features', 'test-utils']
         expected = command[:command.index('-p')] + ['-p', 'tidehunter', '--example',
                                                     'admission_options', '--no-default-features']
         self.assertEqual(cloud_package.admission_options_command(command), expected)
@@ -476,23 +475,13 @@ class FleetToolsTests(unittest.TestCase):
                 self.assertEqual(cloud_package.admit_admission_options(receipt, command, path), elf)
                 with self.assertRaisesRegex(ValueError, 'unbound'):
                     cloud_package.admit_admission_options(None, command, path)
-                bad = copy.deepcopy(receipt); bad['build_command'] += ['--features', 'fabric']
+                bad = copy.deepcopy(receipt); bad['build_command'] += ['--features', 'test-utils']
                 with self.assertRaises(ValueError):
                     cloud_package.admit_admission_options(bad, command, path)
-                bad = copy.deepcopy(elf); bad['needed'] += ['libfabric.so.1']
+                bad = copy.deepcopy(elf); bad['needed'] += ['libfdb_c.so']
                 with patch.object(cloud_package, 'elf_identity', return_value=bad):
                     with self.assertRaises(ValueError):
                         cloud_package.admit_admission_options(dict(build_command=expected, binary=bad), command, path)
-
-    def test_multi_owner_measurement_groups_reach_analysis(self):
-        source = cloud_campaign.make_focused_matrix('nvmeof_f8')[0]
-        jobs = [dict(copy.deepcopy(source), group=group, case_id=group + '-test')
-                for group in ('G33W', 'G33R', 'G33M')]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp); matrix = root / 'matrix.json'
-            matrix.write_text(json.dumps({'jobs': jobs}))
-            rows = nvmeof_path.generate(matrix=matrix, output=root / 'analysis', settings_only=True)
-            self.assertEqual(len(rows), 3)
 
     def test_fio_completed_archive_analysis_and_pinning_tamper(self):
         job = self.jobs('nvmeof_write_ceiling')[0]

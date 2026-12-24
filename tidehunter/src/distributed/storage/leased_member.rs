@@ -27,22 +27,8 @@ use super::*;
 #[derive(Clone)]
 pub(crate) struct RecordReadPlan {
     pub(crate) member: crate::wal::WalMemberReadPlan,
-    // Descriptor authority survives cache eviction through completion retirement.
-    // `None` when the plan was built from a hybrid member address: the index
-    // carries the position and the payload CRC, so there is no descriptor
-    // authority to keep alive.
-    pub(super) _authority: Option<Arc<RegisteredBatch>>,
-    // Holds both immutable segment ownership and the directory authority lock.
+    // Holds the log: its WAL files and database lock.
     pub(crate) _log: Arc<PartitionLog>,
-}
-
-impl RecordReadPlan {
-    #[cfg(test)]
-    pub(crate) fn authority_bytes(&self) -> usize {
-        self._authority
-            .as_ref()
-            .map_or(0, |authority| authority.authority_bytes())
-    }
 }
 
 impl StorageError {
@@ -58,6 +44,7 @@ impl StorageError {
         match self {
             Self::Io(error) => error.kind(),
             Self::Invalid(_) => io::ErrorKind::InvalidData,
+            Self::CurrentFileCapExhausted(_) => io::ErrorKind::OutOfMemory,
             _ => io::ErrorKind::Other,
         }
     }
@@ -137,7 +124,7 @@ impl PartitionLog {
         address: PhysicalValueAddress,
     ) -> Result<crate::distributed::nvmeof::live_storage::LiveRecordLease, StorageError> {
         if self.live_stream
-            && let Some(lease) = self.resolve_leased_member(address, None)?
+            && let Some(lease) = self.resolve_leased_member(address)?
         {
             return Ok(lease);
         }
@@ -175,33 +162,21 @@ impl PartitionLog {
             )))?;
         Ok(RecordReadPlan {
             member,
-            _authority: None,
             _log: self.clone(),
         })
     }
 }
 
-/// The member frame address a validated reference descriptor names.
+/// The record address a validated reference descriptor names.
 ///
-/// `reference.batch_address` is the batch frame (its offset includes the batch's
-/// own native CRC header); the batch payload starts 8 bytes later, and
-/// `descriptor.offset`/`len` are relative to that payload and include the
-/// member's own 8-byte header. The result is therefore the exact bytes a hybrid
-/// position names, so both read paths transfer the same range.
+/// `reference.batch_address` is the batch: its header and records.
+/// `descriptor.offset`/`len` are relative to it and include the record's own
+/// 8-byte header. The result is therefore the exact bytes a hybrid position
+/// names, so both read paths transfer the same range.
+#[cfg(test)]
 pub(crate) fn member_address_of_reference(
     reference: &ValueRecordReference,
 ) -> Result<PhysicalValueAddress, StorageError> {
-    // The native frame header is 8 bytes; the batch and descriptor lengths are
-    // `u32`, so the constant is narrowed once instead of at every use.
-    let header = crate::crc::CrcFrame::CRC_HEADER_LENGTH as u32;
-    let payload_len =
-        reference
-            .batch_address
-            .len
-            .checked_sub(header)
-            .ok_or(StorageError::Invalid(
-                "batch address is shorter than a frame header",
-            ))?;
     let end = reference
         .descriptor
         .offset
@@ -210,13 +185,12 @@ pub(crate) fn member_address_of_reference(
     let offset = reference
         .batch_address
         .offset
-        .checked_add(u64::from(header))
-        .and_then(|start| start.checked_add(u64::from(reference.descriptor.offset)))
+        .checked_add(u64::from(reference.descriptor.offset))
         .ok_or(StorageError::Invalid("member address overflow"))?;
-    if reference.descriptor.len < header || end > payload_len {
-        return Err(StorageError::Invalid(
-            "member lies outside its batch payload",
-        ));
+    if reference.descriptor.len < crate::crc::CrcFrame::CRC_HEADER_LENGTH as u32
+        || end > reference.batch_address.len
+    {
+        return Err(StorageError::Invalid("member lies outside its batch"));
     }
     Ok(PhysicalValueAddress {
         partition: reference.batch_address.partition,

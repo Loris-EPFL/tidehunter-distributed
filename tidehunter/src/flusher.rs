@@ -2,7 +2,9 @@
 // with the two-pass snapshot mechanism.
 use crate::cell::CellId;
 use crate::context::KsContext;
-use crate::db::{BackgroundThread, Db};
+#[cfg(feature = "experimental-distributed")]
+use crate::db::BackgroundThread;
+use crate::db::Db;
 use crate::index::index_format::IndexFormat;
 use crate::index::index_table::IndexTable;
 use crate::index::levels::{IndexLevels, IndexShard};
@@ -53,6 +55,7 @@ pub(crate) trait FlusherHost<P: IndexPosition>:
     /// large-table failpoint; a host without failpoints keeps it a no-op.
     fn before_flush_completion(&self) {}
 
+    #[cfg(feature = "experimental-distributed")]
     fn background_health(&self) -> Arc<crate::background_health::BackgroundHealth>;
 }
 
@@ -128,7 +131,7 @@ pub enum FlushKind<P: IndexPosition = WalPosition> {
         current_levels: IndexLevels,
         loaded: bool,
         relocate_positions: HashSet<WalPosition>,
-        cut: P::Cut,
+        cut: P::RequestCut,
     },
     /// Re-write a clean entry's on-disk blobs that live in low-occupancy
     /// WAL files so those files become GC-eligible.
@@ -171,14 +174,19 @@ impl<P: IndexPosition> IndexFlusher<P> {
                     metrics.clone(),
                     thread_id,
                 );
-                let health = db
-                    .upgrade()
-                    .expect("opener keeps the database alive")
-                    .background_health();
+                let run = move || flusher_thread.run();
+                #[cfg(feature = "experimental-distributed")]
+                let run = {
+                    let health = db
+                        .upgrade()
+                        .expect("opener keeps the database alive")
+                        .background_health();
+                    move || health.run(BackgroundThread::Flusher, run)
+                };
 
                 thread::Builder::new()
                     .name(format!("flusher-{thread_id}"))
-                    .spawn(move || health.run(BackgroundThread::Flusher, || flusher_thread.run()))
+                    .spawn(run)
                     .unwrap()
             })
             .collect()
@@ -243,7 +251,9 @@ pub enum RelocationFlush<P: IndexPosition = WalPosition> {
     /// a clean cell too.
     None,
     /// Re-point the positions relocation copied: each update is a
-    /// compare-and-set on the key's latest position below the frontier.
+    /// compare-and-set on the key's latest position, which must be below
+    /// the frontier or, for the copy of a side-WAL record, exactly the
+    /// position the copy was made from.
     Updates(RelocationUpdates<P>),
     /// Drop the L0 and overlay entries below this position: relocation-filter
     /// key spaces reclaim their values instead of copying them, and deeper
@@ -279,7 +289,6 @@ impl<P: IndexPosition, H: FlusherHost<P>> IndexFlusherThread<P, H> {
                     let Some(db) = self.db.upgrade() else {
                         return;
                     };
-
                     let ks_context = db.ks_context(command.ks);
                     let is_relocation =
                         matches!(command.flush_kind, FlushKind::ForceRelocate { .. });
@@ -301,7 +310,6 @@ impl<P: IndexPosition, H: FlusherHost<P>> IndexFlusherThread<P, H> {
                             );
                         }
                     }
-
                     self.metrics
                         .flush_time_mcs
                         .with_label_values(&[&self.thread_id.to_string()])
@@ -404,10 +412,12 @@ pub(crate) fn handle_command<P: IndexPosition, L: Loader<Position = P>>(
     // Unprocessed entries may still be read by an in-flight checkpoint, so
     // don't merge them to disk; keep them in the in-memory overlay.
     //
-    // The filter uses the cut captured at request time (`FlushKind::Flush::cut`),
-    // the one completion will commit and unmerge below, not the loader's live
-    // frontier. A `ForceRelocate` merge holds no overlay (disk-derived entries
-    // live in `flat`), so the filter is a no-op there and is skipped.
+    // The filter uses the cut captured at request time (`FlushKind::Flush::cut`)
+    // only when the frontier can fall while the flush is queued (a
+    // version-carrying position). Native reads the loader's live frontier at
+    // execution, as upstream does, because the native frontier only grows.
+    // A `ForceRelocate` merge holds no overlay (disk-derived entries live in
+    // `flat`), so the filter is a no-op there and is skipped.
     //
     // Ordering: this frontier filter must run before
     // `RelocationUpdates::apply` below. `apply` lifts re-pointed
@@ -415,7 +425,12 @@ pub(crate) fn handle_command<P: IndexPosition, L: Loader<Position = P>>(
     // >= the frontier) into `data`, where this offset predicate would
     // misread them as unprocessed in-flight writes and drop them.
     if let FlushKind::Flush { cut, .. } = &command.flush_kind {
-        merged_l0.retain_processed(*cut);
+        let filter_cut = if P::REQUEST_CUT {
+            P::unpack_request_cut(*cut)
+        } else {
+            loader.last_processed()
+        };
+        merged_l0.retain_processed(filter_cut);
     }
 
     // `RelocationUpdates::apply` uses compare-and-set semantics — it can
@@ -460,16 +475,22 @@ pub(crate) fn handle_command<P: IndexPosition, L: Loader<Position = P>>(
     };
     let existing_l1 = current_levels.l1();
 
+    // Both `cutoff` and `loader.min_position()` are main-WAL (G0) offsets,
+    // always below the generation flag bit, so flagged entries (relocated
+    // side-WAL copies) pass through retained by construction — a G0 cutoff
+    // cannot obsolete data that is durable outside the main WAL. See
+    // `IndexTable::retain_above_position`.
+    let keep_tombstones = ctx.has_promoted();
     match cutoff {
         Some(cutoff) => {
-            let length = merged_l0.len();
-            merged_l0.retain_above_position(cutoff);
-            if merged_l0.len() == length {
+            if !merged_l0.retain_above_position(cutoff, keep_tombstones) {
                 return None;
             }
         }
         // TODO: Used only if relocation doesn't call sync flush. Remove if no such implementation is needed anymore
-        None => merged_l0.retain_above_position(loader.min_position()),
+        None => {
+            let _: bool = merged_l0.retain_above_position(loader.min_position(), keep_tombstones);
+        }
     }
 
     // Decide: write as a new L0 on top of the existing L1, or promote by
@@ -681,14 +702,14 @@ fn apply_relocation_updates_sharded<P: IndexPosition, L: Loader<Position = P>>(
     let frontier = updates.last_processed();
     let mut local = RelocationUpdates::new(frontier);
     let mut by_shard: BTreeMap<&[u8], RelocationUpdates<P>> = BTreeMap::new();
-    for (key, position) in updates.into_entries() {
-        if merged_l0.contains_key(&key) {
-            local.add(key, position);
-        } else if let Some((min_key, _)) = levels.shard_entry_for(&key) {
+    for update in updates.into_updates() {
+        if merged_l0.contains_key(update.reduced_key()) {
+            local.push(update);
+        } else if let Some((min_key, _)) = levels.shard_entry_for(update.reduced_key()) {
             by_shard
                 .entry(min_key.as_slice())
                 .or_insert_with(|| RelocationUpdates::new(frontier))
-                .add(key, position);
+                .push(update);
         }
     }
     local.apply(merged_l0);
@@ -713,12 +734,30 @@ fn apply_relocation_updates_sharded<P: IndexPosition, L: Loader<Position = P>>(
     IndexLevels::sharded(new_shards)
 }
 
+/// Prepares a table that is about to be written as the deepest level for
+/// its key range (a promoted L1, or one shard of a sharded promote).
+///
+/// Entries below the WAL floor are dropped first: their data was already
+/// reclaimed, e.g. records a relocation filter removed, so they can never
+/// be read again. A promote rewrites the whole blob anyway, which makes it
+/// the cheap place to reclaim that index space - the relocation cutoff pass
+/// only sees the in-memory/L0 overlay, so without this the entries stay
+/// forever. Tombstones are stripped last because nothing below this level
+/// remains to be shadowed; in a key space with promoted records the floor
+/// keeps them and turns the values below it into tombstones, so
+/// `clean_self` drops each together with the flat entry it shadows (see
+/// `IndexTable::retain_above_position`).
 fn process_l1_blob<P: IndexPosition, L: Loader<Position = P>>(
     loader: &L,
     ctx: &KsContext,
     table: &mut IndexTable<P>,
 ) {
-    table.retain_above_position(loader.min_position());
+    let floor = loader.min_position();
+    let filtered = ctx.ks_config.relocation_filter().is_some();
+    let _: bool = table.retain_positions(
+        |position| position.at_or_above_cut(floor) && !(filtered && loader.reclaimed(position)),
+        ctx.has_promoted(),
+    );
     run_compactor(ctx, table);
     table.clean_self();
 }
@@ -1179,7 +1218,7 @@ mod tests {
                 current_levels: current,
                 loaded: true,
                 relocate_positions: HashSet::new(),
-                cut: LastProcessed::new(u64::MAX / 2),
+                cut: (),
             },
         )
     }
@@ -1200,7 +1239,7 @@ mod tests {
                 current_levels: current,
                 loaded: true,
                 relocate_positions: relocate_positions.into_iter().collect(),
-                cut: LastProcessed::new(u64::MAX / 2),
+                cut: (),
             },
         )
     }
@@ -1558,6 +1597,88 @@ mod tests {
         let b_keys = shard_entries(&loader, new_b.position);
         assert_eq!(b_keys.first(), Some(&100));
         assert_eq!(b_keys.last(), Some(&200));
+    }
+
+    /// Serializes `table` with the key space's index format, rewrites the
+    /// length word of every tombstone (offset `u64::MAX`) to `len_word`, and
+    /// deserializes the result: a blob as builds between `de06024` and
+    /// `1866101` wrote tombstones.
+    fn with_sentinel_offset_tombstones(
+        ks: &crate::key_shape::KeySpaceDesc,
+        table: &IndexTable,
+        len_word: u32,
+    ) -> IndexTable {
+        let mut bytes = ks.index_format().serialize_index(table, ks).to_vec();
+        let mut found = 0;
+        let mut i = 0;
+        while i + WalPosition::LENGTH <= bytes.len() {
+            if bytes[i..i + 8] == u64::MAX.to_be_bytes() {
+                bytes[i + 8..i + WalPosition::LENGTH].copy_from_slice(&len_word.to_be_bytes());
+                found += 1;
+                i += WalPosition::LENGTH;
+            } else {
+                i += 1;
+            }
+        }
+        assert!(found > 0, "the blob holds a tombstone");
+        ks.index_format().deserialize_index(ks, Bytes::from(bytes))
+    }
+
+    /// A shard left holding only sentinel-offset tombstones after its real
+    /// keys are deleted is dropped, like a shard whose keys are all gone.
+    #[test]
+    fn case_b_shard_with_only_sentinel_offset_tombstones_left_is_dropped() {
+        for len_word in [0, 0x3FFF_FFFF] {
+            let ctx = make_ctx(true, 1024 * 1024);
+            let loader = RecordingLoader::new();
+            let (current_levels, positions) = seed_sharded_cell(&loader, &[(1, 4), (100, 200)]);
+            let mut shard_a = build_table(3);
+            shard_a.remove(
+                Bytes::from(4u64.to_be_bytes().to_vec()),
+                WalPosition::test_value(4),
+            );
+            let shard_a = with_sentinel_offset_tombstones(&ctx.ks_config, &shard_a, len_word);
+            loader.seed(positions[0], shard_a);
+
+            let mut dirty_entries: Vec<(u64, Option<u64>)> = vec![(1, None), (2, None), (3, None)];
+            for k in 101..=163u64 {
+                dirty_entries.push((k, Some(k + 50_000)));
+            }
+            let cmd = flush_command(ctx.id(), build_dirty(&dirty_entries), current_levels);
+            let (_orig, new_levels) =
+                handle_command(&loader, &cmd, &ctx, RelocationFlush::None).unwrap();
+            assert!(new_levels.is_sharded(), "{len_word:#x}");
+            assert_eq!(new_levels.shards().len(), 1, "{len_word:#x}");
+            assert!(new_levels.shards().contains_key(&shard_key(100)));
+        }
+    }
+
+    /// A user compactor never sees a sentinel-offset tombstone, so it
+    /// cannot drop it and bring back the value it shadows in a deeper level.
+    #[test]
+    fn compactor_keeps_sentinel_offset_tombstones() {
+        let ctx = make_ctx(false, 1024 * 1024);
+        for len_word in [0, 0x3FFF_FFFF] {
+            let mut table = build_table(2);
+            table.remove(
+                Bytes::from(3u64.to_be_bytes().to_vec()),
+                WalPosition::test_value(3),
+            );
+            let mut table = with_sentinel_offset_tombstones(&ctx.ks_config, &table, len_word);
+            let mut shown: Vec<Bytes> = Vec::new();
+            table.compact_with(|keys| {
+                shown.extend(keys.cloned());
+                HashSet::new()
+            });
+            assert_eq!(shown.len(), 2, "{len_word:#x}");
+            assert_eq!(
+                table.get(&3u64.to_be_bytes()),
+                Some(WalPosition::INVALID),
+                "{len_word:#x}"
+            );
+            table.clean_self();
+            assert!(table.is_empty(), "{len_word:#x}");
+        }
     }
 
     #[test]
@@ -1995,6 +2116,143 @@ mod tests {
             0,
             "cutoff cleanup must not rewrite L1 eagerly"
         );
+    }
+
+    #[test]
+    fn sharded_relocation_updates_repoint_keys_in_their_shard() {
+        // Shards A [1, 100] and B [200, 300] (position == key); the dirty
+        // overlay holds 50 (also in A) and 400 (in no shard). Updates for 10
+        // (A only), 50 (overlay shadows A), 250 (B only) and 400 (overlay
+        // only): the overlay keys re-point in the new L0, the shard-only keys
+        // in their shard, and the shadowed shard copy of 50 is left alone.
+        let ctx = make_ctx(true, 1024 * 1024);
+        let (loader, positions, new_levels) = sharded_relocation_flush(
+            &ctx,
+            &[(50, Some(5_000)), (400, Some(5_001))],
+            relocation_updates(
+                LastProcessed::new(6_000),
+                &[(10, 10_010), (50, 10_050), (250, 10_250), (400, 10_400)],
+            ),
+        );
+
+        assert!(new_levels.is_sharded());
+        assert_eq!(
+            index_entries(&loader, new_levels.l0().expect("new L0 written")),
+            vec![(50, 10_050), (400, 10_400)]
+        );
+        let a = new_levels.shards().get(&shard_key(1)).unwrap();
+        assert_ne!(a.position, positions[0], "shard A rewritten");
+        assert_eq!(a.max_key, shard_key(100), "shard A bounds unchanged");
+        let a_entries = index_entries(&loader, a.position);
+        assert_eq!(a_entries.len(), 100);
+        assert!(a_entries.contains(&(10, 10_010)));
+        assert!(
+            a_entries.contains(&(50, 50)),
+            "shadowed shard copy untouched"
+        );
+        let b = new_levels.shards().get(&shard_key(200)).unwrap();
+        assert_ne!(b.position, positions[1], "shard B rewritten");
+        let b_entries = index_entries(&loader, b.position);
+        assert_eq!(b_entries.len(), 101);
+        assert!(b_entries.contains(&(250, 10_250)));
+        assert!(b_entries.contains(&(200, 200)));
+        // Shard A, shard B, the new L0.
+        assert_eq!(loader.flush_count(), 3);
+    }
+
+    #[test]
+    fn sharded_relocation_updates_leave_other_shards_in_place() {
+        // Only shard A owns a re-pointed key; B keeps its blob. The update for
+        // 150 sits in the gap between the shards: no level holds it, so it is
+        // dropped.
+        let ctx = make_ctx(true, 1024 * 1024);
+        let (loader, positions, new_levels) = sharded_relocation_flush(
+            &ctx,
+            &[(400, Some(5_001))],
+            relocation_updates(LastProcessed::new(6_000), &[(10, 10_010), (150, 10_150)]),
+        );
+
+        assert_eq!(new_levels.shards().len(), 2);
+        let a = new_levels.shards().get(&shard_key(1)).unwrap();
+        assert_ne!(a.position, positions[0], "shard A rewritten");
+        assert!(index_entries(&loader, a.position).contains(&(10, 10_010)));
+        let b = new_levels.shards().get(&shard_key(200)).unwrap();
+        assert_eq!(b.position, positions[1], "shard B untouched");
+        // Shard A and the new L0.
+        assert_eq!(loader.flush_count(), 2);
+        assert_eq!(
+            ctx.metrics
+                .l1_shard_rewritten_total
+                .with_label_values(&[ctx.name()])
+                .get(),
+            1,
+            "only shard A counts as rewritten"
+        );
+    }
+
+    #[test]
+    fn sharded_relocation_updates_skip_keys_at_or_past_the_frontier() {
+        // The compare-and-set only re-points positions below the relocation
+        // frontier. With the frontier at 5, key 10 (position 10) stays put
+        // and its shard is not rewritten.
+        let ctx = make_ctx(true, 1024 * 1024);
+        let (loader, positions, new_levels) = sharded_relocation_flush(
+            &ctx,
+            &[(400, Some(5_001))],
+            relocation_updates(LastProcessed::new(5), &[(10, 10_010)]),
+        );
+
+        assert_eq!(
+            new_levels.shards().get(&shard_key(1)).unwrap().position,
+            positions[0]
+        );
+        assert_eq!(
+            new_levels.shards().get(&shard_key(200)).unwrap().position,
+            positions[1]
+        );
+        // Only the new L0.
+        assert_eq!(loader.flush_count(), 1);
+        assert_eq!(
+            ctx.metrics
+                .l1_shard_rewritten_total
+                .with_label_values(&[ctx.name()])
+                .get(),
+            0,
+            "a shard the compare-and-set leaves alone is not counted as rewritten"
+        );
+    }
+
+    #[test]
+    fn sharded_promote_applies_relocation_updates() {
+        // 65 dirty overwrites in A's range force a re-sharding promote. The
+        // update for key 1 hits its dirty copy; those for 70 (A, not dirty)
+        // and 250 (B) go to their shards before the promote folds the dirty
+        // keys into A.
+        let ctx = make_ctx(true, 1024 * 1024);
+        let dirty: Vec<(u64, Option<u64>)> = (1..=65u64).map(|k| (k, Some(k + 1_000))).collect();
+        let (loader, positions, new_levels) = sharded_relocation_flush(
+            &ctx,
+            &dirty,
+            relocation_updates(
+                LastProcessed::new(6_000),
+                &[(1, 20_001), (70, 20_070), (250, 20_250)],
+            ),
+        );
+
+        assert!(new_levels.is_sharded());
+        assert_eq!(new_levels.l0(), None, "promote leaves no L0");
+        let a = new_levels.shards().get(&shard_key(1)).unwrap();
+        let a_entries = index_entries(&loader, a.position);
+        assert_eq!(a_entries.len(), 100);
+        assert!(a_entries.contains(&(1, 20_001)), "dirty copy re-pointed");
+        assert!(a_entries.contains(&(2, 1_002)), "dirty copy kept");
+        assert!(a_entries.contains(&(70, 20_070)), "shard copy re-pointed");
+        assert!(a_entries.contains(&(80, 80)), "untouched shard copy kept");
+        let b = new_levels.shards().get(&shard_key(200)).unwrap();
+        assert_ne!(b.position, positions[1], "shard B rewritten");
+        let b_entries = index_entries(&loader, b.position);
+        assert_eq!(b_entries.len(), 101);
+        assert!(b_entries.contains(&(250, 20_250)));
     }
 
     #[test]

@@ -68,6 +68,27 @@ fn insertion_bypasses_after_bounded_clock_work() {
 }
 
 #[test]
+fn a_batch_fill_admits_every_member_across_shards() {
+    let cache = ReadCache::new(64 * 1024 * 1024);
+    assert!(cache.shards.len() > 1, "the batch must cross shards");
+    // 40 KiB members share a shard often enough that one hold ends at the
+    // copy bound; the last member takes the path that copies outside the lock.
+    let records: Vec<_> = (0..128)
+        .map(|version| record(version, &[version as u8; 40 * 1024]))
+        .chain([record(128, &[7; COPY_UNDER_LOCK_BYTES + 1])])
+        .collect();
+    cache.insert_batch(
+        records
+            .iter()
+            .map(|(key, value)| cache.prepare_post_publish(key.identity, key.keyspace, value))
+            .collect(),
+    );
+    for (key, value) in &records {
+        assert_eq!(cache.get(key.identity, key.keyspace).as_ref(), Some(value));
+    }
+}
+
+#[test]
 fn large_budget_metadata_is_predictable_without_allocating() {
     let budget = 4usize * 1024 * 1024 * 1024;
     let metadata = ReadCache::metadata_bytes(budget);
@@ -389,14 +410,12 @@ fn admission_preflight_skips_detachment_without_double_counting_cold_writes() {
     }
     let (reference, mutation) = record(100, b"new-value");
     let rejected = cache.prepare(reference.identity, reference.keyspace, &mutation);
-    assert!(matches!(rejected.preparation, InsertPreparation::Admission));
-    assert!(!cache.insert_prepared(rejected));
+    assert!(!cache.insert_prepared(rejected), "a cold write is refused");
     let accepted = cache.prepare(reference.identity, reference.keyspace, &mutation);
-    assert!(matches!(
-        accepted.preparation,
-        InsertPreparation::Prepared(_)
-    ));
-    assert!(cache.insert_prepared(accepted));
+    assert!(
+        cache.insert_prepared(accepted),
+        "its second write is admitted"
+    );
     assert_eq!(
         cache.get(reference.identity, reference.keyspace),
         Some(mutation)
@@ -687,7 +706,7 @@ fn finishes_within_deadline<R: Send + 'static>(work: impl FnOnce() -> R + Send +
 }
 
 #[test]
-fn disabled_cache_takes_no_lock_and_counts_with_atomics() {
+fn disabled_cache_takes_no_lock_and_records_no_counter() {
     let cache = Arc::new(ReadCache::new(0));
     assert!(!cache.is_enabled());
     assert_eq!(ReadCache::metadata_bytes(0), 0);
@@ -722,28 +741,30 @@ fn disabled_cache_takes_no_lock_and_counts_with_atomics() {
     drop(guards);
     for shard in cache.shards.iter() {
         assert_eq!(
-            shard.table.stats().acquisitions,
-            1,
-            "only the test itself locked the shard"
+            shard.locks.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the disabled cache locked a shard"
         );
     }
     let stats = cache.stats();
-    assert_eq!(stats.misses, operations);
-    assert_eq!(stats.bypass_disabled, 2 * operations);
+    assert_eq!(stats.misses, 0, "a disabled cache records no miss");
+    assert_eq!(
+        stats.bypass_disabled, 0,
+        "a disabled cache records no bypass"
+    );
     assert_eq!(stats.retained_bytes, 0);
     assert_eq!(
         cache.per_keyspace_stats()[0].misses,
-        operations,
-        "per-keyspace misses are summed across stripes"
+        0,
+        "a disabled cache touches no per-keyspace counter"
     );
-    // Disabled misses spread over several stripes, not one hot counter.
-    let loaded = cache
-        .shard_stats()
-        .shards
-        .iter()
-        .filter(|shard| shard.misses != 0)
-        .count();
-    assert!(loaded > 1);
+    assert!(
+        cache
+            .shards
+            .iter()
+            .all(|shard| load(&shard.counters.misses) == 0),
+        "a disabled cache touches no shard counter"
+    );
 }
 
 #[test]
@@ -782,13 +803,19 @@ fn shards_are_independent_and_statistics_sum_across_them() {
         assert!(cache.get(key.identity, key.keyspace).is_none());
         assert!(cache.insert_verified(*key, value));
     }
-    let load = cache.shard_stats();
-    assert_eq!(load.shards.len(), 4);
-    assert_eq!(load.shards[0].entries, 10);
-    assert_eq!(
-        load.shards.iter().map(|shard| shard.entries).sum::<usize>(),
-        40
-    );
+    let entries: Vec<usize> = cache
+        .shards
+        .iter()
+        .map(|shard| {
+            shard
+                .counters
+                .entries
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+        .collect();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0], 10);
+    assert_eq!(entries.iter().sum::<usize>(), 40);
     let stats = cache.stats();
     assert_eq!(stats.entries, 40);
     assert_eq!(stats.inserts, 40);
@@ -831,6 +858,8 @@ fn shard_count_follows_budget_and_small_budgets_stay_single_table() {
     // The pure routing rule: no allocation of multi-gigabyte tables here.
     assert_eq!(ReadCache::shard_count_for(64 * 1024), 1);
     assert_eq!(ReadCache::shard_count_for(MIN_SHARD_BYTES), 1);
+    // The default 8 MiB budget spreads its readers over several locks.
+    assert_eq!(ReadCache::shard_count_for(8 * 1024 * 1024), 8);
     assert_eq!(ReadCache::shard_count_for(3 * MIN_SHARD_BYTES), 2);
     assert_eq!(ReadCache::shard_count_for(64 * MIN_SHARD_BYTES), MAX_SHARDS);
     assert_eq!(ReadCache::shard_count_for(1usize << 40), MAX_SHARDS);
@@ -876,4 +905,34 @@ fn block_backed_fills_never_pin_their_block_and_budget_bounds_retained_memory() 
     // Retained payload is exactly the charged exact-size copies, far below
     // `entries * BLOCK`.
     assert!(stats.retained_bytes - stats.metadata_bytes < stats.entries * 2 * 1024);
+}
+
+#[test]
+fn a_small_value_takes_its_shard_lock_once_and_a_large_one_twice() {
+    let cache = ReadCache::new(1024 * 1024);
+    assert_eq!(
+        cache.shards.len(),
+        1,
+        "premise: one shard counts every lock"
+    );
+    let locks = |cache: &ReadCache| {
+        cache.shards[0]
+            .locks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    for (version, len, expected) in [(1, 1024, 1), (2, COPY_UNDER_LOCK_BYTES + 1, 2)] {
+        let (reference, _) = record(version, b"value");
+        let value = Bytes::from(vec![7; len]);
+        let before = locks(&cache);
+        let prepared = cache.prepare(reference.identity, reference.keyspace, &value);
+        assert!(
+            cache.insert_prepared(prepared),
+            "{len}-byte value is admitted"
+        );
+        assert_eq!(locks(&cache) - before, expected, "locks for {len} bytes");
+        assert_eq!(
+            cache.get(reference.identity, reference.keyspace),
+            Some(value),
+        );
+    }
 }

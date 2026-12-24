@@ -145,3 +145,7 @@ mod tests {
         cell.write_into_bytes(&mut buf); // Should panic
     }
 }
+
+#[cfg(test)]
+#[path = "cell_tests.rs"]
+mod cell_tests;

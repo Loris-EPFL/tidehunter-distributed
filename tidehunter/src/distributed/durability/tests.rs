@@ -1,12 +1,10 @@
-//! Behavioral tests of the shared frontier/syncer and of both tier contracts, plus a
+//! Behavioral tests of the shared frontier/syncer and the native contract, plus a
 //! seeded crash model of the recovery invariant (checkpoints reference only synced
 //! positions). Every wait follows a signal (a channel, a frontier counter, or a
 //! test-only barrier of the frontier) up to `PROGRESS_CAP`; no check relies on a sleep.
 
-use super::frontier::{
-    FlushTarget, Frontier, FrontierConfig, FrontierError, SyncPolicy, Syncer, flush_all,
-};
-use super::{DurabilityConfig, DurabilityTier, ReceiptDurability, native};
+use super::DurabilityConfig;
+use super::frontier::{FlushTarget, Frontier, FrontierConfig, FrontierError, Syncer, flush_all};
 use crate::distributed::test_bounds::PROGRESS_CAP;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,15 +31,12 @@ fn soon() -> Option<Instant> {
     Some(Instant::now() + LIMIT)
 }
 
-/// Syncs only on demand (flush, synchronous wait, stop).
+/// Syncs only on demand (flush, stop).
 fn lazy(start: u64, max_pending: usize) -> FrontierConfig {
     FrontierConfig {
         start,
         max_pending,
-        policy: SyncPolicy {
-            fragment_bytes: u64::MAX,
-            max_unsynced_age_ms: None,
-        },
+        fragment_bytes: u64::MAX,
     }
 }
 
@@ -61,7 +56,7 @@ fn stalled(frontier: &Arc<Frontier>) -> Stalled {
         entered_tx.send(end).ok();
         // A dropped `release` sender lets shutdown proceed.
         release_rx.recv().ok();
-        Ok(())
+        Ok(end)
     })
     .unwrap();
     Stalled {
@@ -76,7 +71,7 @@ fn recording(frontier: &Arc<Frontier>) -> (Syncer, Arc<Mutex<Vec<u64>>>) {
     let sink = Arc::clone(&calls);
     let syncer = Syncer::spawn("test-syncer", Arc::clone(frontier), move |end| {
         sink.lock().unwrap().push(end);
-        Ok(())
+        Ok(end)
     })
     .unwrap();
     (syncer, calls)
@@ -151,7 +146,7 @@ fn invalid_frontier_config_is_rejected() {
         Some(FrontierError::InvalidConfig)
     );
     let mut config = lazy(0, 1);
-    config.policy.fragment_bytes = 0;
+    config.fragment_bytes = 0;
     assert_eq!(
         Frontier::with_config(config).err(),
         Some(FrontierError::InvalidConfig)
@@ -159,126 +154,22 @@ fn invalid_frontier_config_is_rejected() {
 }
 
 #[test]
-fn synchronous_ack_never_precedes_the_covering_fsync() {
-    let f = Frontier::with_config(lazy(0, 8)).unwrap();
-    let stall = stalled(&f);
-    f.complete(0, 100, 1).unwrap();
-
-    let (done_tx, done) = mpsc::channel();
-    let waiter = {
-        let f = Arc::clone(&f);
-        thread::spawn(move || {
-            done_tx
-                .send(DurabilityTier::Synchronous.acknowledge(&f, 100, soon()))
-                .unwrap();
-        })
-    };
-    // The waiter alone started the fsync (lazy policy), and the fsync covers the batch.
-    assert_eq!(stall.entered.recv_timeout(LIMIT), Ok(100));
-    // The waiter raised the demand and parked under one lock hold before the syncer
-    // could start the fsync. Hold the fsync and assert at the point where the waiter is
-    // provably parked: it cannot have returned.
-    f.wait_parked_synced_waits(1, soon_instant());
-    assert!(
-        matches!(done.try_recv(), Err(TryRecvError::Empty)),
-        "ack returned during the fsync"
-    );
-    assert_eq!(f.synced(), 0);
-
-    stall.release.send(()).unwrap();
-    assert_eq!(
-        done.recv_timeout(LIMIT).unwrap(),
-        Ok(ReceiptDurability::Synced)
-    );
-    assert_eq!(f.synced(), 100);
-    waiter.join().unwrap();
-}
-
-#[test]
-fn synchronous_ack_waits_for_earlier_batches_to_complete() {
-    // Position 50..100 is complete, 0..50 is not: nothing is appended, so nothing is synced.
-    let f = Frontier::with_config(lazy(0, 8)).unwrap();
-    let (syncer, calls) = recording(&f);
-    f.complete(50, 100, 1).unwrap();
-    assert_eq!(
-        DurabilityTier::Synchronous.acknowledge(&f, 100, expired()),
-        Err(FrontierError::Timeout)
-    );
-    // Nothing is appended, so the syncer has no capture to take: the frontier state is
-    // the proof. The final call list shows no earlier fsync of a holed range.
-    assert_eq!((f.appended(), f.synced()), (0, 0), "hole held the frontier");
-    f.complete(0, 50, 1).unwrap();
-    assert_eq!(
-        DurabilityTier::Synchronous.acknowledge(&f, 100, soon()),
-        Ok(ReceiptDurability::Synced)
-    );
-    assert_eq!(*calls.lock().unwrap(), vec![100]);
-    syncer.shutdown().unwrap();
-}
-
-#[test]
-fn native_ack_does_not_wait_for_fsync() {
-    let f = Frontier::with_config(lazy(0, 8)).unwrap();
-    let stall = stalled(&f);
-
-    // No fsync is due at all (lazy cadence): the ack is still immediate.
-    f.complete(0, 100, 1).unwrap();
-    assert_eq!(
-        DurabilityTier::Native.acknowledge(&f, 100, Some(Instant::now())),
-        Ok(ReceiptDurability::Appended)
-    );
-    assert_eq!(f.synced(), 0);
-
-    // An fsync is stalled in flight: the next ack is still immediate.
-    f.request_sync().unwrap();
-    assert_eq!(stall.entered.recv_timeout(LIMIT), Ok(100));
-    f.complete(100, 200, 1).unwrap();
-    assert_eq!(
-        DurabilityTier::Native.acknowledge(&f, 200, Some(Instant::now())),
-        Ok(ReceiptDurability::Appended)
-    );
-    assert_eq!(f.synced(), 0);
-    assert_eq!(f.stats().synced_waits, 0);
-
-    // An earlier position still unfinished: the native ack waits for it (contiguity).
-    f.complete(300, 400, 1).unwrap();
-    assert_eq!(
-        DurabilityTier::Native.acknowledge(&f, 400, expired()),
-        Err(FrontierError::Timeout)
-    );
-    f.complete(200, 300, 1).unwrap();
-    assert_eq!(
-        DurabilityTier::Native.acknowledge(&f, 400, Some(Instant::now())),
-        Ok(ReceiptDurability::Appended)
-    );
-    drop(stall.release);
-}
-
-#[test]
 fn flush_waits_for_everything_appended_before_it() {
     let f = Frontier::with_config(lazy(0, 8)).unwrap();
     let stall = stalled(&f);
     f.complete(0, 10, 1).unwrap();
-    assert_eq!(
-        DurabilityTier::Native.acknowledge(&f, 10, soon()),
-        Ok(ReceiptDurability::Appended)
-    );
 
     let first = {
         let f = Arc::clone(&f);
-        thread::spawn(move || native::flush(&f, soon()))
+        thread::spawn(move || f.finish_flush(f.begin_flush()?, soon()))
     };
     assert_eq!(stall.entered.recv_timeout(LIMIT), Ok(10));
     // `flush_waits` counts only waits that blocked. The first flusher may still be between
     // `begin_flush` and its wait; release the fsync only once it is parked.
     f.wait_parked_flush_waits(1, soon_instant());
 
-    // Acknowledged after the first flush began, before the second one begins.
+    // Appended after the first flush began, before the second one begins.
     f.complete(10, 20, 1).unwrap();
-    assert_eq!(
-        DurabilityTier::Native.acknowledge(&f, 20, soon()),
-        Ok(ReceiptDurability::Appended)
-    );
     let ticket = f.begin_flush().unwrap();
     assert_eq!(ticket, 20);
 
@@ -310,7 +201,8 @@ fn flush_waits_for_everything_appended_before_it() {
 fn flush_of_a_synced_owner_returns_without_waiting() {
     let f = Frontier::with_config(lazy(500, 8)).unwrap();
     let (syncer, calls) = recording(&f);
-    assert_eq!(native::flush(&f, Some(Instant::now())), Ok(500));
+    let now = Some(Instant::now());
+    assert_eq!(f.finish_flush(f.begin_flush().unwrap(), now), Ok(500));
     assert!(calls.lock().unwrap().is_empty());
     syncer.shutdown().unwrap();
 }
@@ -318,35 +210,22 @@ fn flush_of_a_synced_owner_returns_without_waiting() {
 #[test]
 fn only_waits_that_park_are_counted() {
     let f = Frontier::with_config(lazy(0, 8)).unwrap();
-    // Already reached: every kind returns from its lock-free check.
-    assert_eq!(f.wait_appended(0, soon()), Ok(()));
-    assert_eq!(f.wait_synced(0, soon()), Ok(()));
+    // Already reached: the wait returns from its lock-free check.
     assert_eq!(f.wait_flush(0, soon()), Ok(0));
-
-    // Not reached: the wait parks until its deadline and is counted.
-    assert_eq!(f.wait_appended(10, expired()), Err(FrontierError::Timeout));
 
     // Not reached, but the frontier already failed: the locked path returns before it
     // parks, so these calls did not block and are not counted.
     f.complete(0, 10, 1).unwrap();
     f.fail("test failure");
-    assert_eq!(f.wait_appended(20, soon()), Err(FrontierError::Failed));
-    assert_eq!(f.wait_synced(10, soon()), Err(FrontierError::Failed));
+    assert_eq!(f.wait_flush(10, soon()), Err(FrontierError::Failed));
     assert_eq!(f.wait_flush(10, soon()), Err(FrontierError::Failed));
 
     let stats = f.stats();
+    assert_eq!(stats.flush_waits, 0);
     assert_eq!(
-        (stats.appended_waits, stats.synced_waits, stats.flush_waits),
-        (1, 0, 0)
-    );
-    assert!(stats.appended_wait_ns > 0);
-    assert_eq!(
-        (
-            stats.synced_wait_ns,
-            stats.flush_wait_ns,
-            stats.flush_wait_max_ns
-        ),
-        (0, 0, 0)
+        (stats.flush_wait_ns, stats.flush_wait_max_ns),
+        (0, 0),
+        "unparked flush waits are not counted"
     );
 }
 
@@ -374,7 +253,6 @@ fn one_fsync_covers_everything_completed_meanwhile() {
     assert_eq!(stats.fsync_batches, 10);
     assert_eq!(stats.fsync_bytes, 100);
     assert_eq!(stats.max_batches_per_fsync, 9);
-    assert!((stats.batches_per_fsync() - 5.0).abs() < f64::EPSILON);
     assert_eq!(
         stats.peak_lag_bytes, 90,
         "lag at the start of the second fsync"
@@ -404,13 +282,11 @@ fn lag_counters_report_unsynced_bytes_batches_and_age() {
 }
 
 #[test]
-fn native_cadence_syncs_when_a_fragment_is_finalized_and_has_no_age_bound() {
-    let policy = SyncPolicy::native(100);
-    assert_eq!(policy.max_unsynced_age(), None);
+fn native_cadence_syncs_when_a_fragment_is_finalized() {
     let f = Frontier::with_config(FrontierConfig {
         start: 0,
         max_pending: 8,
-        policy,
+        fragment_bytes: 100,
     })
     .unwrap();
     let (syncer, calls) = recording(&f);
@@ -428,35 +304,20 @@ fn native_cadence_syncs_when_a_fragment_is_finalized_and_has_no_age_bound() {
         0,
         "inside the first fragment nothing is due, however old"
     );
+    assert_eq!(
+        f.completion_wakes(),
+        0,
+        "an append inside a fragment wakes nothing"
+    );
     f.complete(50, 130, 1).unwrap();
     // The boundary at 100 was crossed. One fsync covers the whole appended frontier.
-    f.wait_synced_passive(130, soon_instant());
+    f.wait_synced_passive(130, soon_instant()).unwrap();
     assert_eq!(*calls.lock().unwrap(), vec![130]);
     let baseline = f.undue_rounds();
     f.complete(130, 190, 1).unwrap();
+    assert_eq!(f.completion_wakes(), 1, "only the boundary woke the syncer");
     f.wait_undue_rounds_above(baseline, soon_instant());
     assert_eq!(f.synced(), 130, "the open fragment stays unsynced");
-    syncer.shutdown().unwrap();
-}
-
-#[test]
-fn opt_in_age_bound_syncs_an_open_fragment() {
-    let f = Frontier::with_config(FrontierConfig {
-        start: 0,
-        max_pending: 8,
-        policy: SyncPolicy {
-            fragment_bytes: u64::MAX,
-            max_unsynced_age_ms: Some(20),
-        },
-    })
-    .unwrap();
-    let (syncer, calls) = recording(&f);
-    f.complete(0, 10, 1).unwrap();
-    // A positive "eventually": the 20 ms age bound makes the syncer run on its own, and
-    // the wait ends when it does. `LIMIT` is a hang guard far above that bound, so
-    // only a dead syncer reaches it, and the test never passes because time passed.
-    f.wait_synced_passive(10, soon_instant());
-    assert_eq!(*calls.lock().unwrap(), vec![10]);
     syncer.shutdown().unwrap();
 }
 
@@ -486,9 +347,9 @@ fn shutdown_drains_with_one_final_fsync() {
     assert_eq!(f.synced(), 64);
     assert_eq!(*calls.lock().unwrap(), vec![64]);
     assert_eq!(f.complete(64, 100, 1), Err(FrontierError::Stopped));
-    assert_eq!(f.wait_synced(64, Some(Instant::now())), Ok(()));
+    assert_eq!(f.wait_flush(64, Some(Instant::now())), Ok(64));
     assert_eq!(
-        f.wait_synced(100, Some(Instant::now())),
+        f.wait_flush(100, Some(Instant::now())),
         Err(FrontierError::Stopped)
     );
 }
@@ -507,7 +368,7 @@ fn dropping_the_syncer_drains_too() {
 fn a_frontier_accepts_one_syncer() {
     let f = Frontier::with_config(lazy(0, 8)).unwrap();
     let (syncer, _) = recording(&f);
-    let second = Syncer::spawn("second", Arc::clone(&f), |_| Ok(()));
+    let second = Syncer::spawn("second", Arc::clone(&f), Ok);
     assert_eq!(
         second.err().map(|e| e.kind()),
         Some(io::ErrorKind::AlreadyExists)
@@ -543,6 +404,24 @@ fn full_completion_buffer_blocks_non_head_writers_only() {
     let stats = f.stats();
     assert_eq!(stats.completion_full_waits, 1);
     assert_eq!(stats.peak_pending_completions, 2);
+}
+
+#[test]
+fn a_blocked_writer_wakes_when_the_frontier_reaches_its_start() {
+    let f = Frontier::with_config(lazy(0, 1)).unwrap();
+    f.complete(20, 30, 1).unwrap();
+    let (done_tx, done) = mpsc::channel();
+    let blocked = {
+        let f = Arc::clone(&f);
+        thread::spawn(move || done_tx.send(f.complete(10, 20, 1)).unwrap())
+    };
+    f.wait_full_waits(1, soon_instant());
+    // Advances to 10 and drains nothing: the buffer stays full, and the
+    // blocked writer now starts at the frontier.
+    f.complete(0, 10, 1).unwrap();
+    assert_eq!(done.recv_timeout(LIMIT).unwrap(), Ok(()));
+    blocked.join().unwrap();
+    assert_eq!(f.appended(), 30);
 }
 
 #[test]
@@ -583,10 +462,8 @@ fn failed_fsync_fails_every_waiter_and_never_advances_synced() {
     })
     .unwrap();
     f.complete(0, 10, 1).unwrap();
-    assert_eq!(
-        DurabilityTier::Synchronous.acknowledge(&f, 10, soon()),
-        Err(FrontierError::Failed)
-    );
+    let flushed = f.begin_flush().and_then(|end| f.finish_flush(end, soon()));
+    assert_eq!(flushed, Err(FrontierError::Failed));
     assert_eq!(f.synced(), 0);
     assert_eq!(f.complete(10, 20, 1), Err(FrontierError::Failed));
     assert_eq!(f.request_sync(), Err(FrontierError::Failed));
@@ -600,10 +477,8 @@ fn syncer_panic_fails_the_frontier() {
     let f = Frontier::with_config(lazy(0, 8)).unwrap();
     let syncer = Syncer::spawn("panicking", Arc::clone(&f), |_| panic!("injected")).unwrap();
     f.complete(0, 10, 1).unwrap();
-    assert_eq!(
-        DurabilityTier::Synchronous.acknowledge(&f, 10, soon()),
-        Err(FrontierError::Failed)
-    );
+    let flushed = f.begin_flush().and_then(|end| f.finish_flush(end, soon()));
+    assert_eq!(flushed, Err(FrontierError::Failed));
     assert_eq!(syncer.shutdown(), Err(FrontierError::Failed));
 }
 
@@ -612,10 +487,10 @@ fn synced_wait_times_out_while_the_fsync_is_stalled() {
     let f = Frontier::with_config(lazy(0, 8)).unwrap();
     let stall = stalled(&f);
     f.complete(0, 10, 1).unwrap();
-    assert_eq!(f.wait_synced(10, expired()), Err(FrontierError::Timeout));
+    assert_eq!(f.wait_flush(10, expired()), Err(FrontierError::Timeout));
     assert_eq!(stall.entered.recv_timeout(LIMIT), Ok(10));
     stall.release.send(()).unwrap();
-    assert_eq!(f.wait_synced(10, soon()), Ok(()));
+    assert_eq!(f.wait_flush(10, soon()), Ok(10));
 }
 
 #[test]
@@ -669,92 +544,26 @@ fn flush_all_reports_each_owner_and_waits_for_the_healthy_ones() {
 }
 
 #[test]
-fn tier_labels_cohorts_and_parsing_are_stable() {
-    assert_eq!(DurabilityTier::default(), DurabilityTier::Native);
-    assert_eq!(DurabilityTier::Native.as_str(), "native");
-    assert_eq!(DurabilityTier::Synchronous.as_str(), "synchronous");
-    assert_eq!(
-        DurabilityTier::Native.comparison_cohort(),
-        "native_pagecache"
-    );
-    assert_eq!(
-        DurabilityTier::Synchronous.comparison_cohort(),
-        "value_wal_barrier_and_valkey_appendfsync_always"
-    );
-    assert_eq!(ReceiptDurability::Appended.as_str(), "appended");
-    assert_eq!(ReceiptDurability::Synced.as_str(), "synced");
-    assert_eq!(
-        DurabilityTier::Native.receipt_durability(),
-        ReceiptDurability::Appended
-    );
-    assert!(DurabilityTier::Native.ack_after_append());
-    assert!(!DurabilityTier::Synchronous.ack_after_append());
-    assert_eq!(
-        "synchronous".parse::<DurabilityTier>(),
-        Ok(DurabilityTier::Synchronous)
-    );
-    assert!("Native".parse::<DurabilityTier>().is_err());
-    assert!("".parse::<DurabilityTier>().is_err());
-}
-
-#[test]
 fn config_defaults_to_native_and_parses_from_yaml() {
-    assert_eq!(DurabilityConfig::default().tier, DurabilityTier::Native);
     let empty: DurabilityConfig = serde_yaml::from_str("{}").unwrap();
     assert_eq!(empty, DurabilityConfig::default());
-    let parsed: DurabilityConfig = serde_yaml::from_str(
-        "tier: synchronous\nmax_unsynced_age_ms: 5\nmax_pending_completions: 16\n",
-    )
-    .unwrap();
-    assert_eq!(parsed.tier, DurabilityTier::Synchronous);
+    let parsed: DurabilityConfig = serde_yaml::from_str("max_pending_completions: 16\n").unwrap();
     let frontier = parsed.frontier_config(77, 4096);
     assert_eq!(
-        (frontier.start, frontier.max_pending, frontier.policy),
         (
-            77,
-            16,
-            SyncPolicy {
-                fragment_bytes: 4096,
-                max_unsynced_age_ms: Some(5)
-            }
-        )
+            frontier.start,
+            frontier.max_pending,
+            frontier.fragment_bytes
+        ),
+        (77, 16, 4096)
     );
-    // The default is native: fragment trigger only, no age bound.
-    assert_eq!(
-        DurabilityConfig::default().frontier_config(0, 4096).policy,
-        SyncPolicy::native(4096)
+    let removed = serde_yaml::from_str::<DurabilityConfig>("tier: native").unwrap_err();
+    assert!(
+        removed.to_string().contains("durability.tier was removed"),
+        "old tier key must name its removal: {removed}"
     );
     assert!(serde_yaml::from_str::<DurabilityConfig>("tier: fast").is_err());
     assert!(serde_yaml::from_str::<DurabilityConfig>("unknown: 1").is_err());
-}
-
-#[test]
-fn durable_cut_config_defaults_and_rejects_removed_recovery_modes() {
-    use super::DurableCutConfig;
-    let default = DurableCutConfig::default();
-    assert_eq!(
-        (default.lag_ms, default.lag_bytes),
-        (1000, 64 * 1024 * 1024)
-    );
-    assert!(default.is_default() && default.validate().is_ok());
-    let empty: DurableCutConfig = serde_yaml::from_str("{}").unwrap();
-    assert_eq!(empty, default);
-    let parsed: DurableCutConfig = serde_yaml::from_str("lag_ms: 5\nlag_bytes: 7\n").unwrap();
-    assert_eq!((parsed.lag_ms, parsed.lag_bytes), (5, 7));
-    assert!(!parsed.is_default());
-    for invalid in ["lag_ms: 0", "lag_bytes: 0", "lag_ms: 3600001"] {
-        let config: DurableCutConfig = serde_yaml::from_str(invalid).unwrap();
-        assert!(config.validate().is_err(), "{invalid}");
-    }
-    // The removed per-owner and strict modes are unknown keys now.
-    for removed in [
-        "recovery: per_owner",
-        "recovery: durable_prefix",
-        "cut: strict",
-    ] {
-        assert!(serde_yaml::from_str::<DurableCutConfig>(removed).is_err());
-    }
-    assert!(serde_yaml::from_str::<DurableCutConfig>("unknown: 1").is_err());
 }
 
 /// Threads write, complete out of order, and acknowledge under both tiers while a
@@ -767,10 +576,7 @@ fn concurrent_writers_keep_acknowledgements_and_checkpoints_behind_the_device() 
     let f = Frontier::with_config(FrontierConfig {
         start: 0,
         max_pending: 16,
-        policy: SyncPolicy {
-            fragment_bytes: 512,
-            max_unsynced_age_ms: Some(1),
-        },
+        fragment_bytes: 512,
     })
     .unwrap();
     let device = Arc::new(AtomicU64::new(0));
@@ -779,7 +585,7 @@ fn concurrent_writers_keep_acknowledgements_and_checkpoints_behind_the_device() 
         Syncer::spawn("device", Arc::clone(&f), move |end| {
             thread::yield_now();
             device.fetch_max(end, Ordering::SeqCst);
-            Ok(())
+            Ok(end)
         })
         .unwrap()
     };
@@ -802,7 +608,7 @@ fn concurrent_writers_keep_acknowledgements_and_checkpoints_behind_the_device() 
     };
     let writers: Vec<_> = (0..WRITERS)
         .map(|w| {
-            let (f, device, next) = (Arc::clone(&f), Arc::clone(&device), Arc::clone(&next));
+            let (f, _device, next) = (Arc::clone(&f), Arc::clone(&device), Arc::clone(&next));
             thread::spawn(move || {
                 for i in 0..PER_WRITER {
                     let len = 1 + (i * 7 + w) % 61;
@@ -811,23 +617,6 @@ fn concurrent_writers_keep_acknowledgements_and_checkpoints_behind_the_device() 
                         thread::yield_now(); // reorder completions
                     }
                     f.complete(start, start + len, 1).unwrap();
-                    match (w + i) % 3 {
-                        0 => {
-                            let tier = DurabilityTier::Synchronous;
-                            let ack = tier.acknowledge(&f, start + len, soon()).unwrap();
-                            assert_eq!(ack, ReceiptDurability::Synced);
-                            assert!(
-                                device.load(Ordering::SeqCst) >= start + len,
-                                "synchronous ack before the device held the batch"
-                            );
-                        }
-                        1 => {
-                            let tier = DurabilityTier::Native;
-                            tier.acknowledge(&f, start + len, soon()).unwrap();
-                            assert!(f.appended() >= start + len);
-                        }
-                        _ => {}
-                    }
                 }
             })
         })
@@ -837,7 +626,7 @@ fn concurrent_writers_keep_acknowledgements_and_checkpoints_behind_the_device() 
     }
     checkpoints.join().unwrap();
     let total = next.load(Ordering::SeqCst);
-    assert_eq!(native::flush(&f, soon()), Ok(total));
+    assert_eq!(f.finish_flush(f.begin_flush().unwrap(), soon()), Ok(total));
     assert_eq!(device.load(Ordering::SeqCst), total);
     let stats = f.stats();
     assert_eq!(stats.appended.batches, WRITERS * PER_WRITER);
@@ -911,7 +700,7 @@ fn seeded_crash_model_checkpoints_reference_only_synced_positions() {
                         && let Some(c) = capture.take()
                     {
                         device_durable = device_durable.max(c.end);
-                        f.finish_sync(&c);
+                        f.finish_sync(&c, c.end);
                     }
                 }
                 5 => {
@@ -953,5 +742,94 @@ fn seeded_crash_model_checkpoints_reference_only_synced_positions() {
     assert!(
         control_violations > 0,
         "the appended-frontier control never violated the invariant"
+    );
+}
+
+/// A barrier demand runs one round even with nothing appended above the synced
+/// frontier, that round consumes the demand, and a later flush round is an
+/// ordinary one.
+#[test]
+fn barrier_demand_runs_one_round_and_is_consumed() {
+    let frontier = Frontier::with_config(lazy(1000, 8)).unwrap();
+    let (rounds_tx, rounds) = mpsc::channel();
+    let worker = Arc::clone(&frontier);
+    let syncer = Syncer::spawn("barrier-demand", Arc::clone(&frontier), move |end| {
+        let barrier = worker.take_barrier_demand().is_some();
+        let _ = rounds_tx.send((end, barrier));
+        Ok(end)
+    })
+    .unwrap();
+    // Nothing is appended: the demand still runs one round, and that round is
+    // the barrier round.
+    assert_eq!(frontier.request_barrier_sync().unwrap(), (1000, 1));
+    let (end, barrier) = rounds.recv_timeout(LIMIT).expect("the barrier round ran");
+    assert_eq!(
+        (end, barrier),
+        (1000, true),
+        "the demand must select the barrier policy"
+    );
+    // The next round is an ordinary one: the demand was consumed, not re-raised.
+    frontier.publish_appended(1050, 1).unwrap();
+    assert_eq!(frontier.request_sync().unwrap(), 1050);
+    let (end, barrier) = rounds.recv_timeout(LIMIT).expect("the flush round ran");
+    assert_eq!(
+        (end, barrier),
+        (1050, false),
+        "one round consumes the demand"
+    );
+    drop(syncer);
+}
+
+/// A barrier raise carries an epoch, and the round that consumes the demand
+/// serves every raise up to its take. The served high-water only moves
+/// forward; a parked nudge waits for its own epoch to be served.
+#[test]
+fn barrier_epochs_track_raises_and_served_rounds() {
+    let frontier = Frontier::with_config(lazy(1000, 8)).unwrap();
+    assert_eq!(frontier.barriers_served(), 0);
+    // Two raises before any round: the flag carries one demand, the count
+    // carries both.
+    let (target, first) = frontier.request_barrier_sync().unwrap();
+    let (_, second) = frontier.request_barrier_sync().unwrap();
+    assert_eq!((target, first, second), (1000, 1, 2));
+    // The consuming round serves both raises: its take reads the count at
+    // consume time.
+    let epoch = frontier
+        .take_barrier_demand()
+        .expect("the demand is queued");
+    assert_eq!(epoch, 2);
+    frontier.note_barrier_served(epoch);
+    assert_eq!(frontier.barriers_served(), 2);
+    // A lower epoch never regresses the high-water.
+    frontier.note_barrier_served(1);
+    assert_eq!(frontier.barriers_served(), 2);
+    // A round with no queued demand serves nothing.
+    assert_eq!(frontier.take_barrier_demand(), None);
+    // An unraised epoch stays unserved: a waiter for it keeps waiting.
+    let (_, third) = frontier.request_barrier_sync().unwrap();
+    assert_eq!(third, 3);
+    assert!(frontier.barriers_served() < third);
+}
+
+/// A failed or ended syncer refuses a barrier demand instead of letting the
+/// caller wait for a round that can never run.
+#[test]
+fn barrier_demand_refuses_a_failed_or_ended_syncer() {
+    let failed = Frontier::with_config(lazy(0, 8)).unwrap();
+    failed.fail("injected");
+    assert_eq!(
+        failed.request_barrier_sync(),
+        Err(FrontierError::Failed),
+        "a failed frontier can never run a barrier round"
+    );
+
+    let ended = Frontier::with_config(lazy(0, 8)).unwrap();
+    let syncer = Syncer::spawn("ended-syncer", Arc::clone(&ended), Ok).unwrap();
+    syncer.shutdown().unwrap();
+    assert!(ended.syncer_exited(), "shutdown joins the syncer");
+    assert_eq!(
+        ended.request_barrier_sync(),
+        Err(FrontierError::Stopped),
+        "an ended syncer can never run a barrier round"
     );
 }

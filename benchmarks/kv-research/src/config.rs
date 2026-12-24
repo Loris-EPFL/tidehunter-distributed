@@ -3,11 +3,25 @@ use std::path::{Path, PathBuf};
 
 use crate::backend::BackendResult;
 
-/// Engine acknowledgement tier, re-used so the harness cannot drift from the engine. Comparisons
-/// never mix tiers: `Synchronous` matches native `value_wal_barrier`,
-/// `value_wal_group_barrier` and Valkey `appendfsync always`;
-/// `Native` matches only the native `page_cache` cohort.
-pub use tidehunter::distributed::durability::DurabilityTier;
+/// The only remaining acknowledgement tier: native Tidehunter.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DurabilityTier {
+    #[default]
+    Native,
+}
+
+impl DurabilityTier {
+    pub const fn as_str(self) -> &'static str {
+        "native"
+    }
+
+    pub const fn comparison_cohort(self) -> &'static str {
+        "native_pagecache"
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -77,6 +91,56 @@ pub enum SyntheticKind {
     Synthetic,
 }
 
+/// Presence rule for a read that returns no value.
+///
+/// `Strict` (the default) accepts absence only when a delete or put of the same
+/// key explains it. `Legacy` reproduces the historical rule for a delete-bearing
+/// mix: every absent read counts as success. A present value is always compared
+/// byte for byte in both rules.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OraclePresence {
+    #[default]
+    Strict,
+    Legacy,
+}
+
+impl OraclePresence {
+    /// Keeps a strict config byte-identical to a config written before this field existed.
+    fn is_strict(&self) -> bool {
+        *self == Self::Strict
+    }
+}
+
+/// Operation one capacity-ladder step drives.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityOperation {
+    Read,
+    Write,
+}
+
+impl CapacityOperation {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+}
+
+/// Explicit capacity-ladder step. A ladder offers an open-loop rate for a fixed
+/// window to find the highest sustained step, so one step's timeout and
+/// rejection outcomes are measurement data. The runner reports whether the step
+/// was sustained instead of failing the run; only error/wrong-value outcomes,
+/// missing evidence and harness faults fail it.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityStep {
+    pub operation: CapacityOperation,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkloadConfig {
@@ -87,6 +151,12 @@ pub struct WorkloadConfig {
     pub batch_size: usize,
     #[serde(default)]
     pub put_key_policy: PutKeyPolicy,
+    /// Absent reads are strict unless a cell opts into the legacy mixed rule.
+    #[serde(default, skip_serializing_if = "OraclePresence::is_strict")]
+    pub oracle_presence: OraclePresence,
+    /// Absent for every cell that is not a capacity-ladder step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_step: Option<CapacityStep>,
 }
 fn default_batch_size() -> usize {
     32
@@ -123,6 +193,13 @@ pub struct ExecutionConfig {
     /// Independent arrival rate for open-loop only; operations per second.
     #[serde(default)]
     pub offered_ops_per_second: Option<f64>,
+    /// Opt-in caller dispatch. When true, a closed-loop shard that holds one
+    /// in-flight call issues it on its own dispatch thread instead of handing
+    /// it to a worker, but only for an adapter that completes a call on its
+    /// caller. Default false keeps the worker hop in every earlier cell, so
+    /// old and new comparison results stay on the same dispatch path.
+    #[serde(default)]
+    pub caller_dispatch: bool,
 }
 
 impl ExecutionConfig {
@@ -177,6 +254,11 @@ pub struct PhaseConfig {
     pub evict_mapped_wal_before_measurement: bool,
     #[serde(default)]
     pub warmup_operations: u64,
+    /// Wall-clock bound of the warm-up phase. Zero keeps the phase count-bound.
+    /// The bound applies to the warm-up of either loop mode; `warmup_operations`
+    /// stays the hard ceiling and must exceed the calls the window can offer.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub warmup_seconds: u64,
     /// Visit the full unchanged working set during a labelled read-only warm-up.
     /// Measurement continues to use the configured random key distribution.
     #[serde(default)]
@@ -188,7 +270,114 @@ pub struct PhaseConfig {
     pub aging_operations: u64,
     /// Zero is allowed only when `qualification_only` is true.
     pub measurement_operations: u64,
+    /// Wall-clock bound of the measurement phase. Zero keeps the phase count-bound.
+    /// The bound applies to a closed-loop cell only; `measurement_operations` stays
+    /// the hard ceiling and must exceed the calls the window can offer.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub measurement_seconds: u64,
+    /// Request one relocation pass after the measurement boundary and before
+    /// the completion gate. The worker publishes no non-test completion
+    /// signal, so the gate is the bound and the driver releases it only after
+    /// it observes the owner-side retirement. `true` uses the default fuel
+    /// stream; an object sets its rate and bound. See [`RelocationPhase`].
+    #[serde(default)]
+    pub relocation: RelocationPhase,
 }
+
+/// Post-measurement relocation request and its fuel stream.
+///
+/// The pass freezes its scan cut at `min(Version B durable, index applied, held
+/// latch)`. A measurement that drained leaves that cut at the published tip, so
+/// a keyspace without a relocation filter reaches `EndOfWal` and the pass is
+/// `NoWork`: no copy, no callback start, no retirement. The fuel stream rewrites
+/// dataset keys while the pass runs, which keeps the cut behind the tip and
+/// allocates past the file the pass derives as its whole-file target.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum RelocationPhase {
+    /// `false` requests nothing; `true` requests one pass with the default fuel.
+    Enabled(bool),
+    /// Explicit fuel bounds; implies a request.
+    Fuel(RelocationFuelConfig),
+}
+
+impl Default for RelocationPhase {
+    fn default() -> Self {
+        Self::Enabled(false)
+    }
+}
+
+impl RelocationPhase {
+    /// Whether one pass is requested.
+    #[must_use]
+    pub fn requested(self) -> bool {
+        match self {
+            Self::Enabled(enabled) => enabled,
+            Self::Fuel(_) => true,
+        }
+    }
+
+    /// The fuel stream that must accompany the request, if one is requested.
+    #[must_use]
+    pub fn fuel(self) -> Option<RelocationFuelConfig> {
+        match self {
+            Self::Enabled(false) => None,
+            Self::Enabled(true) => Some(RelocationFuelConfig::default()),
+            Self::Fuel(config) => Some(config),
+        }
+    }
+}
+
+/// Bounds of the post-measurement rewrite stream.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RelocationFuelConfig {
+    /// Rewrites per second. The stream never exceeds this rate.
+    #[serde(default = "default_fuel_puts_per_second")]
+    pub puts_per_second: u32,
+    /// Wall-clock bound of the stream; the completion gate is the real bound.
+    #[serde(default = "default_fuel_max_seconds")]
+    pub max_seconds: u32,
+    /// Period of the repeated pass request, as Sui's periodic pruner does. A
+    /// request while a pass runs coalesces into one follow-up pass, so a
+    /// deferred pass or a freeze above the cut gets another pass.
+    #[serde(default = "default_fuel_retry_seconds")]
+    pub retry_seconds: u32,
+}
+
+impl Default for RelocationFuelConfig {
+    fn default() -> Self {
+        Self {
+            puts_per_second: default_fuel_puts_per_second(),
+            max_seconds: default_fuel_max_seconds(),
+            retry_seconds: default_fuel_retry_seconds(),
+        }
+    }
+}
+
+/// A few hundred rewrites per second keeps the cut behind the tip without
+/// approaching the measured write rate (thousands per second in these cells).
+fn default_fuel_puts_per_second() -> u32 {
+    300
+}
+
+/// Covers the longest completion gate (300 s).
+fn default_fuel_max_seconds() -> u32 {
+    300
+}
+
+/// Sui's pruner cadence, so a gated cell asks for the pass like a live system.
+fn default_fuel_retry_seconds() -> u32 {
+    10
+}
+
+/// The admitted fuel rate: nonzero, and far below a measurement rate.
+pub const RELOCATION_FUEL_PUTS_PER_SECOND: std::ops::RangeInclusive<u32> = 1..=4_096;
+/// The admitted fuel bound: nonzero, and no longer than a long cell.
+pub const RELOCATION_FUEL_MAX_SECONDS: std::ops::RangeInclusive<u32> = 1..=600;
+/// The admitted re-request period: nonzero, and no longer than a long cell.
+pub const RELOCATION_FUEL_RETRY_SECONDS: std::ops::RangeInclusive<u32> = 1..=600;
+
 fn default_true() -> bool {
     true
 }
@@ -252,6 +441,11 @@ pub struct DiagnosticsConfig {
 
 fn default_write_timeline_sample_every() -> usize {
     1
+}
+
+/// Keeps a config without a measurement bound byte-identical to an older one.
+fn u64_is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl Default for DiagnosticsConfig {
@@ -321,6 +515,21 @@ impl RunConfig {
         }
     }
 
+    /// The raw value of a mode key: the run option first, else the prepared
+    /// external config document. A prepared config is authoritative only for
+    /// keys the run does not override.
+    fn requested_mode(&self, key: &str) -> BackendResult<Option<serde_json::Value>> {
+        if let Some(value) = self.backend.options.get(key) {
+            return Ok(Some(value.clone()));
+        }
+        Ok(self
+            .backend
+            .options
+            .get("external_remote_config")
+            .and_then(|remote| remote.get(key))
+            .cloned())
+    }
+
     // Keep all admission bounds together so their cross-field constraints remain visible.
     #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> BackendResult<()> {
@@ -338,7 +547,17 @@ impl RunConfig {
         }
         if self.durability_tier().is_err() {
             return invalid(
-                "backend.options.durability_tier must be \"native\" or \"synchronous\"",
+                "backend.options.durability_tier was removed; the only durability is native",
+            );
+        }
+        if self.requested_mode("visibility")?.is_some() {
+            return invalid(
+                "backend.options.visibility was removed from the main line; the only visibility is native. Remove the key.",
+            );
+        }
+        if self.requested_mode("recovery")?.is_some() {
+            return invalid(
+                "backend.options.recovery was removed from the main line; the only recovery contract is native. Remove the key. The stronger contract is on feat/nvmeof-extras.",
             );
         }
         if let Some(namespace) = &self.key_namespace_hex
@@ -374,6 +593,22 @@ impl RunConfig {
             return invalid(
                 "mapped-WAL eviction requires Linux, test-utils, a native or tidehunter backend, and a measurement phase",
             );
+        }
+        if self.phases.relocation.requested() && self.measurement_completion_gate.is_none() {
+            return invalid(
+                "a relocation phase requires a measurement_completion_gate to bound the pass",
+            );
+        }
+        if let Some(fuel) = self.phases.relocation.fuel() {
+            if !RELOCATION_FUEL_PUTS_PER_SECOND.contains(&fuel.puts_per_second) {
+                return invalid("phases.relocation.puts_per_second must be in 1..=4096");
+            }
+            if !RELOCATION_FUEL_MAX_SECONDS.contains(&fuel.max_seconds) {
+                return invalid("phases.relocation.max_seconds must be in 1..=600");
+            }
+            if !RELOCATION_FUEL_RETRY_SECONDS.contains(&fuel.retry_seconds) {
+                return invalid("phases.relocation.retry_seconds must be in 1..=600");
+            }
         }
         for (gate, name) in [
             (&self.measurement_gate, "measurement_gate"),
@@ -462,10 +697,10 @@ impl RunConfig {
         }
         if !matches!(
             self.dataset.value_size,
-            64 | 256 | 512 | 1024 | 4096 | 8192 | 16_384 | 65_536
+            64 | 128 | 256 | 512 | 1024 | 4096 | 8192 | 16_384 | 65_536
         ) {
             return invalid(
-                "dataset.value_size must be 64, 256, 512, 1024, 4096, 8192, 16384, or 65536 bytes",
+                "dataset.value_size must be 64, 128, 256, 512, 1024, 4096, 8192, 16384, or 65536 bytes",
             );
         }
         if self.backend.kind == "tidehunter" {
@@ -544,6 +779,10 @@ impl RunConfig {
         }
         if self.workload.mix.total_weight() == 0 {
             return invalid("workload.mix must include an operation");
+        }
+        if self.workload.oracle_presence == OraclePresence::Legacy && self.workload.mix.delete == 0
+        {
+            return invalid("workload.oracle_presence=legacy requires a delete in workload.mix");
         }
         if self.workload.batch_size < 2 || self.workload.batch_size > 1024 {
             return invalid("workload.batch_size must be between 2 and 1024");
@@ -629,6 +868,9 @@ impl RunConfig {
         {
             return invalid("interference mode requires execution.client_shards=1");
         }
+        if self.execution.caller_dispatch && self.execution.mode != ExecutionMode::ClosedLoop {
+            return invalid("execution.caller_dispatch requires closed_loop mode");
+        }
         if self.execution.mode == ExecutionMode::Interference {
             let Some(interference) = &self.interference else {
                 return invalid("interference mode requires explicit interference settings");
@@ -649,6 +891,7 @@ impl RunConfig {
                 || self.qualification_only
                 || !(self.phases.preload || self.phases.verify_existing_dataset)
                 || self.phases.warmup_operations != 0
+                || self.phases.warmup_seconds != 0
                 || self.phases.aging_operations != 0
                 || self.phases.warmup_key_sweep
                 || self.phases.measurement_key_sweep
@@ -699,6 +942,48 @@ impl RunConfig {
                 "measurement_operations must be positive unless qualification_only is true",
             );
         }
+        if self.phases.measurement_seconds > 0
+            && (!matches!(
+                self.execution.mode,
+                ExecutionMode::ClosedLoop | ExecutionMode::OpenLoop
+            ) || self.qualification_only
+                || self.phases.measurement_seconds >= self.limits.deadline_seconds
+                || self.phases.measurement_seconds > 86_400)
+        {
+            return invalid(
+                "measurement_seconds requires a closed-loop or open-loop measured phase with a bound below the run deadline",
+            );
+        }
+        if self.phases.measurement_seconds > 0
+            && self.execution.mode == ExecutionMode::OpenLoop
+            && self.execution.offered_ops_per_second.is_some_and(|rate| {
+                rate * self.phases.measurement_seconds as f64
+                    >= self.phases.measurement_operations as f64
+            })
+        {
+            return invalid(
+                "open-loop measurement_seconds requires measurement_operations to exceed the calls the window offers",
+            );
+        }
+        if self.phases.warmup_seconds > 0
+            && (self.phases.warmup_operations == 0
+                || self.phases.warmup_seconds >= self.limits.deadline_seconds
+                || self.phases.warmup_seconds > 86_400)
+        {
+            return invalid(
+                "warmup_seconds requires a positive warm-up operation ceiling and a bound below the run deadline",
+            );
+        }
+        if self.phases.warmup_seconds > 0
+            && self.execution.mode == ExecutionMode::OpenLoop
+            && self.execution.offered_ops_per_second.is_some_and(|rate| {
+                rate * self.phases.warmup_seconds as f64 >= self.phases.warmup_operations as f64
+            })
+        {
+            return invalid(
+                "open-loop warmup_seconds requires warmup_operations to exceed the calls the window offers",
+            );
+        }
         let operations = self
             .phases
             .warmup_operations
@@ -741,632 +1026,4 @@ impl RunConfig {
     }
 }
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn client_shards_auto_size_and_are_bounded_by_callers() {
-        let valid = config();
-        let mut value = serde_json::to_value(&valid).unwrap();
-        value["execution"]
-            .as_object_mut()
-            .unwrap()
-            .remove("client_shards");
-        let decoded: RunConfig = serde_json::from_value(value).unwrap();
-        assert_eq!(decoded.execution.client_shards, None);
-        assert_eq!(
-            decoded.execution.effective_client_shards(),
-            decoded
-                .execution
-                .concurrency
-                .min(tidehunter::parallelism::available())
-        );
-        decoded.validate().unwrap();
-        for clients in [0, 3] {
-            let mut invalid = valid.clone();
-            invalid.execution.client_shards = Some(clients);
-            assert!(
-                invalid
-                    .validate()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("client_shards")
-            );
-        }
-        let mut sharded = valid;
-        sharded.execution.client_shards = Some(2);
-        assert_eq!(sharded.execution.effective_client_shards(), 2);
-        sharded.validate().unwrap();
-        sharded.execution.mode = ExecutionMode::Interference;
-        assert!(
-            sharded
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("client_shards=1")
-        );
-        sharded.execution.client_shards = None;
-        assert_eq!(sharded.execution.effective_client_shards(), 1);
-        sharded.execution.client_shards = Some(1);
-        assert_eq!(sharded.execution.effective_client_shards(), 1);
-    }
-
-    use super::*;
-
-    fn config() -> RunConfig {
-        RunConfig {
-            schema_version: 1,
-            case_id: None,
-            interference: None,
-            backend: BackendSpec {
-                kind: "native".to_owned(),
-                options: serde_json::json!({}),
-            },
-            seed: 1,
-            namespace: Some("test".to_owned()),
-            key_namespace_hex: None,
-            dataset: DatasetConfig {
-                keys: 100,
-                value_size: 256,
-                entropy: 1.0,
-            },
-            workload: WorkloadConfig {
-                kind: SyntheticKind::Synthetic,
-                distribution: KeyDistribution::Uniform,
-                mix: OperationMix {
-                    read: 1,
-                    ..OperationMix::default()
-                },
-                batch_size: 32,
-                put_key_policy: PutKeyPolicy::Overwrite,
-            },
-            execution: ExecutionConfig {
-                mode: ExecutionMode::ClosedLoop,
-                concurrency: 2,
-                client_shards: Some(1),
-                queue_capacity: 4,
-                request_timeout_ms: 1000,
-                offered_ops_per_second: None,
-            },
-            phases: PhaseConfig {
-                preload: true,
-                verify_existing_dataset: false,
-                evict_mapped_wal_before_measurement: false,
-                warmup_operations: 1,
-                warmup_key_sweep: false,
-                measurement_key_sweep: false,
-                aging_operations: 0,
-                measurement_operations: 2,
-            },
-            qualification_only: false,
-            source_revision: None,
-            measurement_gate: None,
-            measurement_completion_gate: None,
-            diagnostics: DiagnosticsConfig::default(),
-            limits: LimitsConfig {
-                max_keys: 100,
-                max_bytes: 25_600,
-                max_operations: 103,
-                deadline_seconds: 60,
-                shutdown_grace_seconds: 5,
-            },
-        }
-    }
-
-    #[test]
-    fn put_key_policy_defaults_to_overwrite_and_rejects_unknown_values() {
-        let mut json = serde_json::to_value(config()).unwrap();
-        json["workload"]
-            .as_object_mut()
-            .unwrap()
-            .remove("put_key_policy");
-        let c: RunConfig = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(c.workload.put_key_policy, PutKeyPolicy::Overwrite);
-        assert!(c.validate().is_ok());
-        for policy in ["overwrite", "new"] {
-            json["workload"]["put_key_policy"] = serde_json::json!(policy);
-            let c: RunConfig = serde_json::from_value(json.clone()).unwrap();
-            assert_eq!(
-                serde_json::to_value(c).unwrap()["workload"]["put_key_policy"],
-                policy
-            );
-        }
-        json["workload"]["put_key_policy"] = serde_json::json!("insert");
-        assert!(serde_json::from_value::<RunConfig>(json).is_err());
-    }
-
-    #[test]
-    fn new_put_keys_require_a_put_only_mix_without_measurement_sweep_or_interference() {
-        for (put, put_batch) in [(1, 0), (0, 1), (1, 1)] {
-            let mut c = config();
-            c.workload.put_key_policy = PutKeyPolicy::New;
-            c.workload.mix = OperationMix {
-                put,
-                put_batch,
-                ..OperationMix::default()
-            };
-            assert!(c.validate().is_ok());
-            for field in ["read", "get_many", "missing_read", "delete"] {
-                let mut json = serde_json::to_value(&c).unwrap();
-                json["workload"]["mix"][field] = serde_json::json!(1);
-                let bad: RunConfig = serde_json::from_value(json).unwrap();
-                assert!(
-                    bad.validate()
-                        .unwrap_err()
-                        .to_string()
-                        .contains("put_key_policy")
-                );
-            }
-            c.phases.measurement_key_sweep = true;
-            assert!(
-                c.validate()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("measurement_key_sweep")
-            );
-        }
-        let mut c = config();
-        c.workload.put_key_policy = PutKeyPolicy::New;
-        assert!(c.validate().is_err());
-        c.workload.mix = OperationMix::default();
-        assert!(c.validate().is_err());
-        let mut c = interference_config();
-        c.workload.put_key_policy = PutKeyPolicy::New;
-        assert!(
-            c.validate()
-                .unwrap_err()
-                .to_string()
-                .contains("interference")
-        );
-    }
-
-    #[test]
-    fn explicit_high_concurrency_capacity_preserves_existing_bounds() {
-        for concurrency in [64, 256] {
-            let mut c = config();
-            c.execution.concurrency = concurrency;
-            c.execution.queue_capacity = concurrency;
-            assert!(c.validate().is_ok());
-            c.execution.queue_capacity = concurrency - 1;
-            assert!(c.validate().is_err());
-            c.execution.queue_capacity = 65_537;
-            assert!(c.validate().is_err());
-            c.execution.queue_capacity = 65_536;
-            assert!(c.validate().is_ok());
-        }
-    }
-
-    fn interference_config() -> RunConfig {
-        let mut c = config();
-        c.case_id = Some("interference-test".into());
-        c.execution.mode = ExecutionMode::Interference;
-        c.execution.queue_capacity = 18;
-        c.phases.warmup_operations = 0;
-        c.phases.measurement_operations = 30_000;
-        c.limits.max_operations = 40_000;
-        c.limits.max_bytes = 20_000_000;
-        c.interference = Some(InterferenceConfig {
-            read_offered_per_second: 1000,
-            read_queue_capacity: 4096,
-            put_concurrency: 16,
-            duration_seconds: 20,
-            key_policy: InterferenceKeyPolicy::DisjointReadPut,
-        });
-        c
-    }
-
-    #[test]
-    fn interference_requires_explicit_consistent_bounded_settings() {
-        let c = interference_config();
-        assert!(c.validate().is_ok());
-        let mut bad = c.clone();
-        bad.interference = None;
-        assert!(bad.validate().is_err());
-        let mut bad = c.clone();
-        bad.execution.mode = ExecutionMode::ClosedLoop;
-        assert!(bad.validate().is_err());
-        for field in [
-            "read_offered_per_second",
-            "read_queue_capacity",
-            "put_concurrency",
-            "duration_seconds",
-        ] {
-            let mut json = serde_json::to_value(&c).unwrap();
-            json["interference"][field] = serde_json::json!(0);
-            let bad: RunConfig = serde_json::from_value(json).unwrap();
-            assert!(bad.validate().is_err(), "{field}");
-        }
-        for mutate in [
-            |c: &mut RunConfig| c.execution.queue_capacity = 17,
-            |c: &mut RunConfig| c.execution.queue_capacity = 65_537,
-            |c: &mut RunConfig| c.interference.as_mut().unwrap().read_queue_capacity = 1,
-            |c: &mut RunConfig| c.interference.as_mut().unwrap().read_queue_capacity = 65_537,
-            |c: &mut RunConfig| c.interference.as_mut().unwrap().put_concurrency = usize::MAX,
-            |c: &mut RunConfig| c.interference.as_mut().unwrap().read_offered_per_second = u64::MAX,
-            |c: &mut RunConfig| c.interference.as_mut().unwrap().duration_seconds = 60,
-            |c: &mut RunConfig| c.phases.measurement_operations = 20_000,
-            |c: &mut RunConfig| c.limits.max_bytes = 25_600,
-            |c: &mut RunConfig| c.phases.warmup_operations = 1,
-            |c: &mut RunConfig| c.phases.preload = false,
-            |c: &mut RunConfig| c.workload.mix.put = 1,
-            |c: &mut RunConfig| c.execution.offered_ops_per_second = Some(1000.0),
-            |c: &mut RunConfig| c.case_id = Some("../bad".into()),
-        ] {
-            let mut bad = c.clone();
-            mutate(&mut bad);
-            assert!(bad.validate().is_err());
-        }
-    }
-
-    #[test]
-    fn interference_serde_rejects_missing_unknown_and_noninteger_fields() {
-        let c = serde_json::to_value(interference_config()).unwrap();
-        for field in [
-            "read_offered_per_second",
-            "read_queue_capacity",
-            "put_concurrency",
-            "duration_seconds",
-            "key_policy",
-        ] {
-            let mut bad = c.clone();
-            bad["interference"].as_object_mut().unwrap().remove(field);
-            assert!(serde_json::from_value::<RunConfig>(bad).is_err());
-        }
-        for value in [
-            serde_json::json!(true),
-            serde_json::json!(1.5),
-            serde_json::json!(-1),
-        ] {
-            let mut bad = c.clone();
-            bad["interference"]["read_queue_capacity"] = value;
-            assert!(serde_json::from_value::<RunConfig>(bad).is_err());
-        }
-        let mut bad = c.clone();
-        bad["interference"]["extra"] = serde_json::json!(1);
-        assert!(serde_json::from_value::<RunConfig>(bad).is_err());
-        let mut bad = c;
-        bad["interference"]["key_policy"] = serde_json::json!("shared");
-        assert!(serde_json::from_value::<RunConfig>(bad).is_err());
-    }
-
-    #[test]
-    fn accepts_bounded_valid_configuration_and_counts_preload_operations() {
-        assert!(config().validate().is_ok());
-        let mut too_few = config();
-        too_few.limits.max_operations = 102;
-        assert!(too_few.validate().is_err());
-    }
-
-    #[test]
-    fn mapped_wal_eviction_is_opt_in_and_rejects_unsupported_backends() {
-        let mut c = config();
-        c.phases.evict_mapped_wal_before_measurement = true;
-        c.backend.kind = "valkey_tcp".into();
-        assert!(c.validate().is_err());
-        c.backend.kind = "native".into();
-        assert_eq!(
-            c.validate().is_ok(),
-            cfg!(all(target_os = "linux", feature = "test-utils"))
-        );
-        c.qualification_only = true;
-        assert!(c.validate().is_err());
-    }
-
-    #[test]
-    fn warmup_sweep_rejects_partial_or_mutating_working_sets() {
-        let mut config = config();
-        config.phases.warmup_key_sweep = true;
-        assert!(config.validate().is_err());
-        config.phases.warmup_operations = config.dataset.keys;
-        config.limits.max_operations = 1000;
-        assert!(config.validate().is_ok());
-        config.workload.mix.put = 1;
-        assert!(config.validate().is_err());
-        config.workload.mix.put = 0;
-        config.phases.preload = false;
-        assert!(config.validate().is_err());
-        config.phases.preload = true;
-        config.workload.mix.read = 0;
-        config.workload.mix.get_many = 1;
-        config.phases.warmup_operations = config.dataset.keys.div_ceil(32);
-        assert!(config.validate().is_ok());
-        config.phases.warmup_operations -= 1;
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn measurement_sweep_rejects_wrap_mutation_and_nonclosed_loop() {
-        let mut config = config();
-        config.phases.measurement_key_sweep = true;
-        assert!(config.validate().is_ok());
-        config.phases.measurement_operations = config.dataset.keys + 1;
-        config.limits.max_operations = 1000;
-        assert!(config.validate().is_err());
-        config.phases.measurement_operations = 2;
-        config.workload.mix.get_many = 1;
-        config.workload.batch_size = 64;
-        assert!(config.validate().is_err());
-        config.workload.batch_size = 32;
-        assert!(config.validate().is_ok());
-        config.workload.mix.put = 1;
-        assert!(config.validate().is_err());
-        config.workload.mix.put = 0;
-        config.phases.preload = false;
-        assert!(config.validate().is_err());
-        config.phases.preload = true;
-        config.execution.mode = ExecutionMode::OpenLoop;
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn reused_key_namespace_requires_full_preload_and_exact_hex_identity() {
-        let mut reused = config();
-        reused.key_namespace_hex = Some("00112233445566778899aabbccddeeff".to_owned());
-        assert!(reused.validate().is_ok());
-        reused.phases.preload = false;
-        assert!(reused.validate().is_err());
-        reused.phases.preload = true;
-        for malformed in [
-            "0",
-            "00112233445566778899aabbccddeeff00",
-            "00112233445566778899AABBCCDDEEFF",
-        ] {
-            reused.key_namespace_hex = Some(malformed.to_owned());
-            assert!(reused.validate().is_err());
-        }
-    }
-
-    #[test]
-    fn rejects_unbounded_or_invalid_execution_shapes() {
-        let mut invalid = config();
-        invalid.execution.queue_capacity = 1;
-        assert!(invalid.validate().is_err());
-        invalid = config();
-        invalid.execution.request_timeout_ms = 0;
-        assert!(invalid.validate().is_err());
-        invalid = config();
-        invalid.dataset.entropy = f64::NAN;
-        assert!(invalid.validate().is_err());
-    }
-
-    #[test]
-    fn open_loop_requires_finite_bounded_arrival_rate() {
-        let mut config = config();
-        config.execution.mode = ExecutionMode::OpenLoop;
-        config.execution.offered_ops_per_second = Some(100.0);
-        assert!(config.validate().is_ok());
-        config.execution.offered_ops_per_second = Some(f64::INFINITY);
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn tidehunter_durability_tier_defaults_to_native_and_rejects_other_values() {
-        let mut c = config();
-        assert_eq!(c.durability_tier().unwrap(), None);
-        c.backend.kind = "tidehunter".to_owned();
-        c.backend.options = serde_json::json!({});
-        assert_eq!(c.durability_tier().unwrap(), Some(DurabilityTier::Native));
-        c.backend.options = serde_json::json!({"durability_tier": "synchronous"});
-        assert_eq!(
-            c.durability_tier().unwrap(),
-            Some(DurabilityTier::Synchronous)
-        );
-        assert!(c.validate().is_ok());
-        for bad in [serde_json::json!("sync"), serde_json::json!(1)] {
-            c.backend.options = serde_json::json!({"durability_tier": bad});
-            assert!(c.validate().is_err());
-        }
-        assert_ne!(
-            DurabilityTier::Native.comparison_cohort(),
-            DurabilityTier::Synchronous.comparison_cohort()
-        );
-    }
-
-    #[test]
-    fn rejects_unknown_json_configuration_fields() {
-        let decoded =
-            serde_json::from_str::<BackendSpec>(r#"{"kind":"native","options":{},"secret":"x"}"#);
-        assert!(decoded.is_err());
-    }
-    #[test]
-    fn admits_only_value_sizes_and_tidehunter_batch_limits_that_fit() {
-        let mut config = config();
-        for size in [64, 512, 4096, 16_384, 65_536] {
-            config.dataset.value_size = size;
-            config.limits.max_bytes = config.dataset.keys * size as u64;
-            assert!(config.validate().is_ok(), "value size {size}");
-        }
-        config.dataset.value_size = 2048;
-        config.limits.max_bytes = config.dataset.keys * 2048;
-        assert!(config.validate().is_err());
-
-        config.backend.kind = "tidehunter".to_owned();
-        config.backend.options = serde_json::json!({});
-        config.dataset.value_size = 8192;
-        config.limits.max_bytes = config.dataset.keys * 8192;
-        config.workload.mix.put_batch = 1;
-        config.workload.batch_size = 32;
-        assert!(config.validate().is_ok());
-
-        config.dataset.value_size = 65_536;
-        config.limits.max_bytes = config.dataset.keys * 65_536;
-        config.workload.mix.put_batch = 0;
-        assert!(config.validate().is_ok());
-        config.workload.mix.put_batch = 1;
-        config.workload.batch_size = 32;
-        assert!(config.validate().is_err());
-        config.workload.batch_size = 4;
-        assert!(config.validate().is_ok());
-        config.backend.options = serde_json::json!({
-            "external_remote_config": {
-                "storage": {
-                    "batch_limits": {
-                        "max_operations": 3,
-                        "max_encoded_bytes": 320 * 1024
-                    }
-                }
-            }
-        });
-        assert!(config.validate().is_err());
-        config.workload.batch_size = 1;
-        config.backend.options["external_remote_config"]["storage"]["batch_limits"]["max_operations"] =
-            serde_json::json!(1);
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn read_profile_is_bounded_and_requires_distributed_tidehunter() {
-        let mut config = config();
-        assert_eq!(config.diagnostics.read_profile_limit, 0);
-        config.diagnostics.read_profile_limit = 1;
-        assert!(config.validate().is_err());
-        config.backend.kind = "tidehunter".to_owned();
-        assert!(config.validate().is_ok());
-        config.diagnostics.read_profile_limit = 65_536;
-        assert!(config.validate().is_ok());
-        config.diagnostics.read_profile_limit = 65_537;
-        assert!(config.validate().is_err());
-        assert_eq!(
-            serde_json::from_str::<DiagnosticsConfig>(r#"{"write_profile_limit":0}"#)
-                .unwrap()
-                .read_profile_limit,
-            0
-        );
-    }
-
-    #[test]
-    fn write_timeline_requires_tidehunter_and_is_bounded_independently() {
-        let mut config = config();
-        assert_eq!(config.diagnostics.write_timeline_limit, 0);
-        assert_eq!(config.diagnostics.write_timeline_sample_every, 1);
-        assert_eq!(
-            serde_json::from_str::<DiagnosticsConfig>("{}")
-                .unwrap()
-                .write_timeline_sample_every,
-            1
-        );
-        config.diagnostics.write_timeline_sample_every = 0;
-        assert!(config.validate().is_err());
-        config.diagnostics.write_timeline_sample_every = 1;
-        config.diagnostics.write_timeline_limit = 1;
-        assert!(config.validate().is_err());
-        config.backend.kind = "tidehunter".to_owned();
-        assert!(config.validate().is_ok());
-        config.diagnostics.write_timeline_limit = 65_536;
-        assert!(config.validate().is_ok());
-        config.diagnostics.write_timeline_limit = 65_537;
-        assert!(config.validate().is_err());
-        config.diagnostics.write_timeline_limit = 1;
-        config.diagnostics.write_profile_limit = 1;
-        assert!(config.validate().is_err());
-        assert_eq!(
-            serde_json::from_str::<DiagnosticsConfig>("{}")
-                .unwrap()
-                .write_timeline_limit,
-            0
-        );
-    }
-
-    #[test]
-    fn valkey_profile_requires_the_matched_client_and_bounded_records() {
-        let mut config = config();
-        config.diagnostics.valkey_profile_limit = 1;
-        assert!(config.validate().is_err());
-        config.backend.kind = "valkey_tcp".to_owned();
-        assert!(config.validate().is_err());
-        config.backend.options = serde_json::json!({"client": "libvalkey"});
-        assert!(config.validate().is_ok());
-        config.diagnostics.valkey_profile_limit = 65_536;
-        assert!(config.validate().is_ok());
-        config.diagnostics.valkey_profile_limit = 65_537;
-        assert!(config.validate().is_err());
-        config.backend.kind = "valkey_rdma".to_owned();
-        config.diagnostics.valkey_profile_limit = 1;
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn validates_optional_measurement_gate_paths_and_timeout() {
-        let mut config = config();
-        config.measurement_gate = Some(MeasurementGateConfig {
-            ready_file: PathBuf::from("/tmp/kv-ready"),
-            release_file: PathBuf::from("/tmp/kv-release"),
-            timeout_seconds: 60,
-        });
-        assert!(config.validate().is_ok());
-        config.measurement_completion_gate = config.measurement_gate.clone();
-        assert!(config.validate().is_err());
-        config
-            .measurement_completion_gate
-            .as_mut()
-            .unwrap()
-            .ready_file = PathBuf::from("/tmp/kv-completion-ready");
-        config
-            .measurement_completion_gate
-            .as_mut()
-            .unwrap()
-            .release_file = PathBuf::from("/tmp/kv-completion-release");
-        assert!(config.validate().is_ok());
-        for gate in [
-            config.measurement_gate.as_mut().unwrap(),
-            config.measurement_completion_gate.as_mut().unwrap(),
-        ] {
-            gate.timeout_seconds = 240;
-        }
-        assert!(config.validate().is_ok());
-        for completion in [false, true] {
-            for invalid in [0, 301] {
-                let gate = if completion {
-                    config.measurement_completion_gate.as_mut().unwrap()
-                } else {
-                    config.measurement_gate.as_mut().unwrap()
-                };
-                gate.timeout_seconds = invalid;
-                assert!(config.validate().is_err());
-            }
-            if completion {
-                config
-                    .measurement_completion_gate
-                    .as_mut()
-                    .unwrap()
-                    .timeout_seconds = 240;
-            } else {
-                config.measurement_gate.as_mut().unwrap().timeout_seconds = 240;
-            }
-        }
-        config
-            .measurement_completion_gate
-            .as_mut()
-            .unwrap()
-            .release_file = PathBuf::from("relative");
-        assert!(config.validate().is_err());
-        config
-            .measurement_completion_gate
-            .as_mut()
-            .unwrap()
-            .release_file = PathBuf::from("/tmp/kv-completion-release");
-        config.diagnostics.write_profile_limit = 65_537;
-        assert!(config.validate().is_err());
-    }
-    #[test]
-    fn existing_dataset_verification_requires_read_only_owned_namespace() {
-        let mut config = config();
-        config.phases.preload = false;
-        config.phases.verify_existing_dataset = true;
-        assert!(config.validate().is_err());
-        config.key_namespace_hex = Some("09090909090909090909090909090909".into());
-        assert!(config.validate().is_ok());
-        config.phases.preload = true;
-        assert!(config.validate().is_err());
-        config.phases.preload = false;
-        config.phases.aging_operations = 1;
-        assert!(config.validate().is_err());
-        config.phases.aging_operations = 0;
-        config.workload.mix.put = 1;
-        assert!(config.validate().is_err());
-        config.workload.mix.put = 0;
-        config.limits.max_operations = 102;
-        assert!(
-            config.validate().is_err(),
-            "existing-data checks consume the operation budget"
-        );
-    }
-}
+mod tests;

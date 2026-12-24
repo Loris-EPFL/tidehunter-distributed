@@ -1,50 +1,46 @@
-//! Shared write engine. Callers allocate/encode; owner workers publish durable
-//! batches. Checkpoint persistence owns no foreground or publication lock.
+//! Shared write engine. Callers allocate/encode; owner workers hand durable
+//! batches to the publication actor, which is the only writer of the
+//! publication state. Checkpoint persistence owns no foreground lock.
 
 use super::super::{
     AuthorityManifest, AuthorityWriteStats, ControlHandle, LocalDbError, LocalDbStats,
-    MutationVersion, ReadCache, ReadService, RecentReceipt, RecoveryStats, RemoteDatabaseConfig,
-    ShutdownStats, StaticInventory, StreamPosition, WriteProfileSnapshot, WriteTimeline,
-    concurrent, failure_context, record_first_failure,
+    MutationVersion, ReadCache, ReadService, RecoveryStats, RemoteDatabaseConfig, StreamPosition,
+    WriteProfileSnapshot, WriteTimeline, concurrent, failure_context, record_first_failure,
 };
-use super::dependencies::DependencyRegistry;
-use super::inflight::InFlight;
-use super::receipts::{ReceiptIndex, ReceiptWindow};
+use super::floor::{FloorWait, PublishedFloor};
+use super::publisher_actor::{ChargeToken, ColdWaiterGuard, PublisherHandle};
+use super::range::RangeGate;
 use super::sequencer::{Resolution, Sequencer};
 use crate::distributed::hybrid::table::HybridTable;
+use crate::distributed::remote_db::owner_sessions::OwnerConnections;
+use crate::distributed::remote_db::pending_read::PositionHashBuilder;
 use crate::key_shape::KeyShape;
-use parking_lot::{Condvar, Mutex};
-use std::collections::{BTreeMap, HashMap, hash_map::RandomState};
+use crate::lock_metrics::ShardedCounter;
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 #[cfg(test)]
 use std::sync::mpsc;
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
+use std::time::Duration;
+use tidehunter_sync_core::wake::WaitAt;
 
-/// The publisher-owned fields that the authority's open, relocation, trim and
-/// retirement code reads and updates under the publisher lock. Returning
-/// disjoint field references avoids cloning maps or exposing the clients and
-/// admission of the authority.
+/// Disjoint mutable references into the publication state. The actor builds one
+/// per update; nothing outside the actor thread ever holds it, so no lock
+/// guards these fields.
 pub(in crate::distributed::remote_db) struct PublisherCheckpoint<'a> {
     pub positions: &'a mut BTreeMap<(u32, u64), StreamPosition>,
-    /// Adopted R1 callback starts, keyed by `(partition, fencing_generation)`.
-    pub callback_starts: &'a mut BTreeMap<(u32, u64), u64>,
     pub latest: &'a mut Option<MutationVersion>,
     pub live_latest: &'a mut Option<MutationVersion>,
-    pub manifest: &'a mut AuthorityManifest,
-    pub retained_epochs: &'a mut Vec<Vec<u64>>,
     pub checkpoint_tail_batches: &'a mut usize,
     pub checkpoint_tail_bytes: &'a mut usize,
 }
 
 pub(in crate::distributed::remote_db) struct PublisherState {
-    /// The retry window: the last `WAL_REPLAY_WINDOW_BATCHES` published batches,
-    /// oldest first. Filled at publication and replaced by a persisted window at
-    /// open.
-    pub recent: ReceiptWindow,
     pub positions: BTreeMap<(u32, u64), StreamPosition>,
     /// Adopted R1 callback starts; they only rise.
     pub callback_starts: BTreeMap<(u32, u64), u64>,
@@ -57,25 +53,15 @@ pub(in crate::distributed::remote_db) struct PublisherState {
     /// Exclusive contiguous publication frontier, including an empty epoch 0.
     pub published_next: u64,
     pub upper: Option<MutationVersion>,
-    pub dependents: HashMap<u64, Vec<u64>>,
-    /// The one unresolved fresh `DropCells` slot, if any. While present no
-    /// sequence above it publishes; see `RangeBarrier`.
-    pub range_barrier: Option<RangeBarrier>,
 }
 
-/// Global publication barrier of one fresh `DropCells` slot. It never stops
-/// WAL admission, owner queues or durable completion of other sequences: it
-/// only defers publication of sequences above `sequence`. Lower sequences
-/// publish normally; the range publishes once `published_next == sequence`.
-/// Each deferred durable sequence is queued here exactly once and requeued
-/// in order when the range is published or aborted before READY.
-///
-/// Bound: `deferred_ready` holds distinct admitted sequences above
-/// `sequence`, so its length is below the sequencer window. Owner: the
-/// publisher mutex. Lifetime: the admitted slot, not the caller's timeout.
-pub(in crate::distributed::remote_db) struct RangeBarrier {
-    pub sequence: u64,
-    pub deferred_ready: Vec<u64>,
+/// One batch inserted into the index but not yet crossed by the published
+/// prefix: what the crossing still has to record.
+#[derive(Clone, Copy)]
+pub(in crate::distributed::remote_db) struct PendingExtent {
+    pub address: crate::distributed::types::PhysicalValueAddress,
+    /// Canonical encoded length, for `checkpoint_tail_bytes`.
+    pub encoded_len: usize,
 }
 
 impl PublisherState {
@@ -84,24 +70,79 @@ impl PublisherState {
     ) -> PublisherCheckpoint<'_> {
         PublisherCheckpoint {
             positions: &mut self.positions,
-            callback_starts: &mut self.callback_starts,
             latest: &mut self.latest,
             live_latest: &mut self.live_latest,
-            manifest: &mut self.manifest,
-            retained_epochs: &mut self.retained_epochs,
             checkpoint_tail_batches: &mut self.checkpoint_tail_batches,
             checkpoint_tail_bytes: &mut self.checkpoint_tail_bytes,
         }
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(in crate::distributed::remote_db) struct CoreStats {
-    pub recovery: RecoveryStats,
-    pub write: AuthorityWriteStats,
-    pub shutdown: ShutdownStats,
-    pub database: LocalDbStats,
-    pub pipeline: super::super::PipelineStats,
+/// The engine's runtime counters.
+///
+/// They are diagnostics: no ownership, payload, admission or ordering decision
+/// reads them, so every update is `Relaxed` and the put path never takes a lock
+/// for them. The counters that every write records are sharded per thread, so
+/// writers do not share a cache line. A snapshot sums the shards and loads the
+/// counters individually, so it is weakly consistent.
+pub(in crate::distributed::remote_db) struct CoreCounters {
+    /// Batches with a version. A batch is one window, so every reported count
+    /// of admitted batches or windows is this one.
+    pub admitted_batches: ShardedCounter,
+    pub published_batches: ShardedCounter,
+    // The times below are added only while a profile is armed.
+    pub storage_wait_ns: ShardedCounter,
+    /// Validation, routing and encoding of the batches.
+    pub prepare_ns: ShardedCounter,
+    pub authority_admit_ns: ShardedCounter,
+    /// The open's recovery outcome; immutable after construction.
+    recovery: RecoveryStats,
+}
+
+impl CoreCounters {
+    fn new(recovery: RecoveryStats) -> Self {
+        Self {
+            admitted_batches: ShardedCounter::new(),
+            published_batches: ShardedCounter::new(),
+            storage_wait_ns: ShardedCounter::new(),
+            prepare_ns: ShardedCounter::new(),
+            authority_admit_ns: ShardedCounter::new(),
+            recovery,
+        }
+    }
+
+    pub(in crate::distributed::remote_db) fn recovery(&self) -> RecoveryStats {
+        self.recovery.clone()
+    }
+
+    /// The stored `LocalDbStats` fields; the caller adds the read-side timers.
+    pub(in crate::distributed::remote_db) fn database(&self) -> LocalDbStats {
+        LocalDbStats {
+            admitted_batches: self.admitted_batches.load(Ordering::Relaxed),
+            published_batches: self.published_batches.load(Ordering::Relaxed),
+            validation_ns: self.prepare_ns.load(Ordering::Relaxed),
+            storage_wait_ns: self.storage_wait_ns.load(Ordering::Relaxed),
+            ..LocalDbStats::default()
+        }
+    }
+
+    pub(in crate::distributed::remote_db) fn write(&self) -> AuthorityWriteStats {
+        let database = self.database();
+        AuthorityWriteStats {
+            storage_wait_ns: database.storage_wait_ns,
+            authority_prepare_ns: database.validation_ns,
+            authority_admit_ns: self.authority_admit_ns.load(Ordering::Relaxed),
+            authority_windows: database.admitted_batches,
+            authority_batches: database.admitted_batches,
+        }
+    }
+
+    pub(in crate::distributed::remote_db) fn pipeline(&self) -> super::super::PipelineStats {
+        super::super::PipelineStats {
+            concurrent_admitted: self.admitted_batches.load(Ordering::Relaxed),
+            ..super::super::PipelineStats::default()
+        }
+    }
 }
 
 /// Recovered, validated ownership transferred once at the end of open.
@@ -113,17 +154,20 @@ pub(in crate::distributed::remote_db) struct OpenState {
     /// The native index stack (LargeTable + IndexFlusher + index WAL) and its
     /// loader. Publication inserts version-carrying positions here.
     pub table: Arc<HybridTable>,
-    pub partition_indexes: HashMap<u32, usize>,
-    pub inventory: StaticInventory,
+    pub partition_indexes: HashMap<u32, usize, PositionHashBuilder>,
     pub reads: Arc<ReadService>,
     pub read_cache: Arc<ReadCache>,
+    /// Stream bytes per owner that the RDMA controller budget can serve.
+    pub controller_end: u64,
     pub write_profile: Arc<Mutex<WriteProfileSnapshot>>,
     pub write_timeline: Arc<WriteTimeline>,
     pub clients: Vec<super::super::ClientWorker>,
     pub live_pool: Option<Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>>,
     pub live_metrics: Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics>>,
     pub publisher: PublisherState,
-    pub stats: CoreStats,
+    /// The open's recovery outcome. Immutable while the engine serves; the
+    /// runtime counters start at zero and the recovered frontier is the floor.
+    pub recovery: RecoveryStats,
     pub concurrent_failure: Arc<AtomicBool>,
     pub first_failure: Arc<OnceLock<super::super::FirstFailure>>,
 }
@@ -139,8 +183,11 @@ type RelocationCopyPause = (
 #[derive(Default)]
 pub(in crate::distributed::remote_db) struct TestHooks {
     pub after_grant: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// One-shot: between a segment's draws and its slot initialisation.
+    pub before_initialise: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub before_preparation: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
-    pub fail_prepared_operation: Option<[u8; 16]>,
+    /// One-shot: the encoding of this sequence fails.
+    pub fail_prepared_sequence: Option<u64>,
     pub concurrent_progress: Option<mpsc::SyncSender<super::super::PipelineStats>>,
     /// Sent once by the first drain, or acknowledged write, that is about to
     /// wait for the published prefix.
@@ -148,12 +195,69 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     pub panic_after_concurrent_admissions: Option<u64>,
     pub skip_shutdown_checkpoint: bool,
     pub before_publish: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Published batches whose read-cache warm, or `DropCells` eviction, is done.
+    pub warmed_batches: u64,
+    /// Parks the publication actor at the top of its service loop: it sends
+    /// once, then waits for the resume. Taken once, so the actor runs free
+    /// afterwards.
+    pub actor_pause: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     pub before_release: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Test-only pause after a caller observes its handoff and before it
+    /// consumes or claims the slot.
+    pub before_handoff_claim: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Test-only: panic in the caller wait after handoff is visible.
+    pub panic_before_handoff_claim: bool,
+    /// Test-only: pause with the post-insert slot guard held, before publish.
+    pub pause_before_published_check: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Test-only: pause after terminal capture, before its charge token drops.
+    pub before_terminal_drop: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Test-only: pause after READY/enqueue and before the owning wait.
+    pub before_wait: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Test-only: panic after Published install, before dependent dispatch.
+    pub panic_after_published: Option<u64>,
+    /// Test-only: leave this durable sequence unpublished until cleared.
+    pub hold_publication: Option<u64>,
+    /// Holds every sequence above this one back from publication.
+    pub hold_publication_above: Option<u64>,
     pub fail_publication: Option<u64>,
-    /// Replaces the configuration-derived bound of `await_copies_durable`.
-    pub copy_durable_timeout: Option<std::time::Duration>,
+    /// Test-only: panic while publishing this sequence, after its claim.
+    pub panic_publication: Option<u64>,
+    /// Test-only: panic under the slot guard immediately after the caller
+    /// claim wins, before the payload is taken. The armed ApplyGuard must
+    /// fail-stop after the slot guard drops.
+    pub panic_after_claim: Option<u64>,
+    /// Test-only: pause after a caller won its claim and before it inserts.
+    pub pause_after_claim: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
+    /// Test-only: fail cache warm after this sequence installed Published.
+    pub fail_warm_published: Option<u64>,
+    /// Test-only: panic after the Published CAS and before outcome install.
+    pub panic_after_published_transition: Option<u64>,
+    /// Test-only: panic with the terminal charge in its token, before drop.
+    pub panic_before_terminal_drop: Option<u64>,
+    /// Test-only: every terminal charge returned, as `(owner, batches)`.
+    pub(super) terminal_returns: Vec<(usize, usize)>,
+    /// Test-only: panic once between a sequence's allocation and its slot
+    /// metadata.
+    pub(super) panic_in_allocation: bool,
+    /// Test-only: the bound of a stop's waits, instead of `config.timeout`.
+    pub(super) stop_timeout: Option<std::time::Duration>,
+    /// Test-only: outcome waits of owning callers, entered and woken.
+    pub caller_parks: usize,
+    pub caller_wakes: usize,
+    /// Parallel publication: suppress the backlog wakes in `publish_sequence`
+    /// so the tracker sleeps. The write path's ring-occupancy pre-wake and
+    /// the cold-consumer wakes still fire — this proves slot reuse never
+    /// deadlocks on a sleeping tracker.
+    pub suppress_backlog_wakes: bool,
+    /// One-shot: the next caller's resolution deadline is already expired, so a
+    /// held resolution times that caller out on an observed event instead of
+    /// after a real delay.
+    pub expire_next_write_deadline: bool,
     /// Sends the keyspace and first reduced key, then parks before re-point.
     pub relocation_copy_pause: Option<RelocationCopyPause>,
+    /// Test-only: damage the first value of the next relocation chunk after its
+    /// source read verified it.
+    pub relocation_damage_copy: bool,
     /// Parks the shutdown snapshot: sends on the first, waits on the second.
     pub checkpoint_pause: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     /// Fails the shutdown snapshot before it stores anything.
@@ -162,52 +266,82 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// adoption, before any physical pruning: the crash boundary between the
     /// durable relocation capture and the owner-file retirement.
     pub relocation_prune_interruption: bool,
+    /// Fails a relocation pass after a completed stripe's retirement and before
+    /// the next stripe copies: the crash boundary between two completed
+    /// stripes.
+    pub relocation_stripe_interruption: bool,
+    /// Makes retirement treat every serving-stream inventory page as unstable.
+    pub retirement_unstable_inventory: bool,
+    /// Fails one kind of exchange of the maintenance sessions, or a relocation
+    /// copy write.
+    pub owner_fault: Option<Arc<crate::distributed::tcp::OwnerFault>>,
 }
 
-/// Lock order for the final engine: ascending key shards → owner order,
-/// release all, then publisher → slot data. Admission is never held with these
-/// locks. Transport I/O, encoding, index flush, checkpoint persistence and
-/// worker joins happen after all foreground/publication guards are dropped.
+/// Lock order for the final engine: fresh-range gate → owner order, then slot
+/// data with neither held. Admission is never held with these locks. A
+/// publication takes no caller allocation lock: it reads the range gate alone,
+/// then releases it before it touches an index, owner or slot lock. Transport
+/// I/O, encoding, index flush, checkpoint persistence and worker joins happen
+/// after all foreground guards are dropped.
 pub(in crate::distributed::remote_db) struct WriteCore {
     pub config: RemoteDatabaseConfig,
+    /// The caller's outcome, readable and retry deadline, fixed at open from
+    /// [`RemoteDatabaseConfig::effective_outcome_timeout`]: a caller must not
+    /// declare a write unknown while the live transport still owns it. No call
+    /// recomputes it.
+    pub outcome_timeout: Duration,
     pub shape: KeyShape,
     pub path: PathBuf,
     pub epoch: u64,
     /// Native index stack; publication inserts into it and the loader reads its
     /// frontiers. No Exact index writer exists any more.
     pub table: Arc<HybridTable>,
-    pub partition_indexes: HashMap<u32, usize>,
-    pub inventory: StaticInventory,
+    pub partition_indexes: HashMap<u32, usize, PositionHashBuilder>,
     pub reads: Arc<ReadService>,
     pub read_cache: Arc<ReadCache>,
     pub write_profile: Arc<Mutex<WriteProfileSnapshot>>,
     pub write_timeline: Arc<WriteTimeline>,
-    pub publisher: Mutex<PublisherState>,
-    pub floor_changed: Condvar,
-    /// Retirement gate and the relocation shadow witness kept between passes.
-    /// Serialises retirement with the callback-start adoption of a relocation
-    /// pass; the witness is never persisted (see `RetirementGate`).
-    pub(crate) retirement: Mutex<super::super::dead_wal_files::RetirementGate>,
+    /// The publication actor's owner side: receipt inboxes, the control
+    /// channel and the thread handle. The actor thread owns the publisher
+    /// state.
+    pub(in crate::distributed::remote_db) publisher: PublisherHandle,
+    /// The published watermark every caller tests before it parks. Stored with
+    /// `Release` by the actor after it advanced the index cut, loaded with
+    /// `Acquire` by a caller that asks whether its own batch is readable, so a
+    /// covering value also makes the cut it named visible. It never regresses:
+    /// only the actor advances it, and its value is monotone.
+    pub(super) floor: Arc<PublishedFloor>,
+    /// The fresh-`DropCells` publication barrier: owner of the deferred
+    /// publication suffix and the atomic install of a range's sequence.
+    pub(super) range: Arc<RangeGate>,
+    /// Serialises owner-file retirement with the callback-start adoption of a
+    /// relocation pass: the watermark is computed from the stored terms under
+    /// this lock. It holds only the owner sessions of the retries of left files.
+    pub(in crate::distributed::remote_db) retirement: Mutex<OwnerConnections>,
     /// Opt-in ordered R1 evidence stream; inert until enabled.
     pub(crate) r1_events: super::super::r1_events::R1EventSlot,
-    pub stats: Mutex<CoreStats>,
+    pub stats: CoreCounters,
     pub read_resolve_ns: AtomicU64,
-    /// Relocation passes that applied nothing because the durable cut did not
-    /// cover their copies in time. Diagnostic only (a persistent value means an
-    /// owner cannot sync): relaxed, nothing is ordered against it.
-    pub(crate) copy_deferrals: AtomicU64,
-    /// Retirement passes that refused every stream because a reader latch sat
-    /// below the stored cut (`dead_wal_files::take_snapshot`). Diagnostic only:
-    /// relaxed, nothing is ordered against it.
-    pub(crate) retirement_latch_caps: AtomicU64,
-    /// Retirement passes whose per-stream watermark a shadowed relocation
-    /// re-point capped (`dead_wal_files::take_snapshot`, from the retained
-    /// `RetirementGate` witness, not from one pass's copies). Diagnostic only:
-    /// relaxed, nothing is ordered against it.
-    pub(crate) retirement_pin_caps: AtomicU64,
-    /// Stream watermarks lowered by that cap, summed over passes. Diagnostic
-    /// only: relaxed, nothing is ordered against it.
-    pub(crate) retirement_pin_streams: AtomicU64,
+    /// Files below an adopted start that the last retirement left; while it is
+    /// not zero, the snapshot cadence, close and open retire again. Starts at
+    /// one: an earlier run may have left files. Relaxed: a count, the
+    /// `retirement` lock orders the retirements.
+    pub(crate) retirement_left: AtomicU64,
+    /// A failed retry of left files was logged since the last relocation run
+    /// started.
+    pub(crate) retirement_warned: AtomicBool,
+    /// Region stores deferred because a wait for the owners ended first.
+    /// Relaxed: a diagnostic count.
+    pub(crate) store_deferrals: AtomicU64,
+    /// Reasons of a deferred store already logged, one bit each. Relaxed: it
+    /// only limits the log.
+    pub(crate) store_deferrals_logged: AtomicU8,
+    /// True while a relocation pass runs. The snapshot cadence thread reads it
+    /// to turn off the byte trigger (native `Db::relocation_running`): the
+    /// pass's own copies advance the owner tails. The flag only selects the
+    /// cadence and orders no data; `Release` on set/clear pairs with the
+    /// thread's `Acquire` load.
+    pub(crate) relocation_running: AtomicBool,
     /// Seeded start streams that a retirement pass found with no row in the
     /// region this process stored (`dead_wal_files::take_snapshot`), summed
     /// over passes. Every store names every retained generation, so a
@@ -221,6 +355,8 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// untrimmed. Diagnostic only: relaxed, nothing is ordered against it.
     pub(crate) retirement_busy_replies: AtomicU64,
     pub value_read_ns: AtomicU64,
+    /// Stops new batches before an owner stream reaches its limits.
+    pub room: super::stream_room::StreamRoom,
     pub admission: Arc<concurrent::Admission>,
     pub concurrent_failure: Arc<AtomicBool>,
     pub first_failure: Arc<OnceLock<super::super::FirstFailure>>,
@@ -233,58 +369,92 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     pub durable_cut: OnceLock<super::super::durable_cut::DurableCut>,
     pub live_pool: Option<Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>>,
     pub live_metrics: Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeMetrics>>,
+    /// Evidence counters for the publication actor and the readable wait,
+    /// registered once on `live_metrics` so both the evidence JSON and the
+    /// Prometheus forwarder carry them. Inert when no registry was given.
+    pub(super) publication_counters:
+        Option<Arc<crate::distributed::nvmeof::live_metrics::LiveNvmeCounters>>,
     #[cfg(test)]
     pub test_hooks: Mutex<TestHooks>,
     owner_controls: Vec<(u32, ControlHandle)>,
     pub(super) sequencer: Sequencer,
-    pub(super) dependencies: DependencyRegistry,
-    /// Operation id → the one generation that owns it between allocation and
-    /// publication. Sharded; taken before the key shards.
-    pub(super) in_flight: InFlight,
-    /// The retry window's probe index, shared with `publisher.recent`. Read on
-    /// the write hot path, so it never takes the publisher lock.
-    pub(super) receipts: Arc<ReceiptIndex>,
 }
 
 impl WriteCore {
-    pub(in crate::distributed::remote_db) fn new(open: OpenState) -> Arc<Self> {
-        let parallelism = crate::parallelism::available();
+    pub(in crate::distributed::remote_db) fn new(
+        open: OpenState,
+    ) -> Result<Arc<Self>, LocalDbError> {
         let admission = concurrent::Admission::for_open(&open);
-        let hash = RandomState::new();
-        let in_flight = InFlight::new(parallelism, hash.clone());
-        let receipts = open.publisher.recent.probe();
-        let capacity = open.config.max_pending_batches;
+        // Admitted batches and the granted extents, with their padding. What
+        // is admitted is one budget, or one write larger than it, which fits a
+        // fragment; writers look for room again after their grant.
+        let room = super::stream_room::StreamRoom::new(
+            open.clients.len(),
+            open.config.storage.wal_file_bytes,
+            (open.config.max_pending_bytes as u64 + open.config.storage.fragment_bytes)
+                .saturating_mul(4),
+            open.controller_end,
+        );
+        // The actor re-stores this on every advance; a reopen starts from the
+        // recovered frontier (an empty epoch 0 before any publication).
+        let published_next = open.publisher.published_next;
+        let floor = Arc::new(PublishedFloor::new(published_next));
+        // The deferred suffix is one entry per admitted sequence above the
+        // range, so the sequencer window bounds it.
+        let bounds = admission.bounds();
+        let range = Arc::new(RangeGate::new(bounds.unfinished));
+        let capacity = bounds.ring;
         let owner_controls = open
             .clients
             .iter()
             .zip(&open.config.endpoints)
             .map(|(worker, endpoint)| (endpoint.partition, worker.control_handle()))
             .collect();
-        Arc::new(Self {
+        // Evidence-only registration; a refused producer leaves the counters
+        // absent and never fails the open.
+        let publication_counters = open
+            .live_metrics
+            .as_ref()
+            .and_then(|metrics| metrics.register().ok());
+        // The state moves into the actor thread as soon as the core exists.
+        let publisher_state = open.publisher;
+        let publisher = PublisherHandle::new(
+            &open.config,
+            publication_counters.clone(),
+            Arc::clone(&floor),
+            Arc::clone(&range),
+            publisher_state,
+        );
+        // Fixed once: every caller deadline below reads this field.
+        let outcome_timeout = open.config.effective_outcome_timeout();
+        let core = Arc::new(Self {
             config: open.config,
+            outcome_timeout,
             shape: open.shape,
             path: open.path,
             epoch: open.epoch,
             table: open.table,
             partition_indexes: open.partition_indexes,
-            inventory: open.inventory,
             reads: open.reads,
             read_cache: open.read_cache,
             write_profile: open.write_profile,
             write_timeline: open.write_timeline,
-            floor_changed: Condvar::new(),
-            retirement: Mutex::new(Default::default()),
+            floor,
+            range,
+            retirement: Default::default(),
             r1_events: Default::default(),
-            stats: Mutex::new(open.stats),
+            stats: CoreCounters::new(open.recovery),
             admission,
             read_resolve_ns: AtomicU64::new(0),
-            copy_deferrals: AtomicU64::new(0),
-            retirement_latch_caps: AtomicU64::new(0),
-            retirement_pin_caps: AtomicU64::new(0),
-            retirement_pin_streams: AtomicU64::new(0),
+            retirement_left: AtomicU64::new(1),
+            retirement_warned: AtomicBool::new(false),
+            store_deferrals: AtomicU64::new(0),
+            store_deferrals_logged: AtomicU8::new(0),
+            relocation_running: AtomicBool::new(false),
             retirement_missing_rows: AtomicU64::new(0),
             retirement_busy_replies: AtomicU64::new(0),
             value_read_ns: AtomicU64::new(0),
+            room,
             concurrent_failure: open.concurrent_failure,
             first_failure: open.first_failure,
             stopped: AtomicBool::new(false),
@@ -294,14 +464,23 @@ impl WriteCore {
             durable_cut: OnceLock::new(),
             live_pool: open.live_pool,
             live_metrics: open.live_metrics,
+            publication_counters,
             #[cfg(test)]
             test_hooks: Mutex::new(TestHooks::default()),
             sequencer: Sequencer::new(capacity),
-            dependencies: DependencyRegistry::new(parallelism, hash),
-            in_flight,
-            receipts,
-            publisher: Mutex::new(open.publisher),
-        })
+            publisher,
+        });
+        // The actor exists before open returns, so the first admitted write
+        // already has its publisher and the offline maintenance below can use
+        // the control path.
+        core.publisher.spawn(&core)?;
+        // The leased put stage sample budget follows the write profile: an open
+        // that arms the profile gets the stage split, and a zero limit leaves
+        // every stage timer disarmed (one relaxed load per check, no clock).
+        if let Some(metrics) = &core.live_metrics {
+            metrics.arm_write_stages(core.config.write_profile_limit as u64);
+        }
+        Ok(core)
     }
 
     pub(in crate::distributed::remote_db) fn ensure_writable(&self) -> Result<(), LocalDbError> {
@@ -334,8 +513,10 @@ impl WriteCore {
     }
 
     pub(in crate::distributed::remote_db) fn ensure_healthy(&self) -> Result<(), LocalDbError> {
-        // Acquire observes the first fail-stop transition before control work.
-        if self.concurrent_failure.load(Ordering::Acquire)
+        // SeqCst pairs a writer's draw and then this check with a fail-stop's
+        // flag store and then its sweep's read of the next sequence: a sweep
+        // that misses the draw is seen here. With Acquire both could miss.
+        if self.concurrent_failure.load(Ordering::SeqCst)
             || self.reads.failed()
             || self.stopped.load(Ordering::Acquire)
         {
@@ -348,10 +529,12 @@ impl WriteCore {
         }
     }
 
-    /// Returns whether the QueueReady hint was coalesced: `true` when the
-    /// bounded command channel was full (the worker already has pending
-    /// commands and rechecks its queue), `false` when a hint was sent.
-    pub(super) fn wake_owner(&self, owner: usize) -> Result<bool, LocalDbError> {
+    /// Wakes the owner's worker for a READY queue entry, without a channel
+    /// message or a lock: the entry is the message, published with `SeqCst`
+    /// before `OwnerQueue::ready` claims the place the worker waits at. The
+    /// wake is an unpark for a thread park or an eventfd write for an I/O wait;
+    /// both keep a wake that arrives before the wait.
+    pub(super) fn wake_owner(&self, owner: usize, at: WaitAt) -> Result<(), LocalDbError> {
         let handle = &self
             .owner_controls
             .get(owner)
@@ -360,84 +543,25 @@ impl WriteCore {
         let sender = handle
             .sender
             .upgrade()
+            .filter(|sender| !sender.stopped())
             .ok_or_else(|| LocalDbError::new("TCP worker stopped"))?;
-        let coalesced = match sender.try_send(super::super::Command::QueueReady) {
-            Ok(()) => false,
-            Err(std::sync::mpsc::TrySendError::Full(_)) => true,
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                return Err(LocalDbError::new("TCP worker stopped"));
+        match at {
+            WaitAt::Thread => {
+                sender.unpark_worker();
+                Ok(())
             }
-        };
-        handle.wake_worker()?;
-        Ok(coalesced)
+            WaitAt::Io => handle.wake_worker(),
+        }
     }
 
-    /// The published receipt of `operation`, when it is still in the retry
-    /// window. A hit returns the original version and spends no owner byte; a
-    /// miss allocates a fresh version and re-applies the write, which is the
-    /// owner-accepted behaviour outside the window. One index shard, never the
-    /// publisher lock.
-    pub(super) fn lookup_receipt(
-        &self,
-        operation: [u8; 16],
-    ) -> Result<Option<RecentReceipt>, LocalDbError> {
-        self.ensure_healthy()?;
-        Ok(self.receipts.get(&operation))
-    }
-
-    /// Admitted-but-unpublished operation ids (test observation).
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn active_identities(&self) -> usize {
-        self.in_flight.len()
-    }
-
-    /// Resident completed/in-flight write bookkeeping, excluding allocator
-    /// overhead and the separately reported index. Publisher, in-flight and key
-    /// shards are locked one at a time.
-    pub(in crate::distributed::remote_db) fn metadata_history_bytes(&self) -> usize {
-        let publisher = Self::publisher_resident_bytes(&self.publisher.lock());
-        publisher + self.in_flight.resident_bytes() + self.dependencies.resident_bytes()
-    }
-
-    /// Static upper bound of [`Self::metadata_history_bytes`] under the fixed
-    /// WAL-replay retry window (`WAL_REPLAY_WINDOW_BATCHES` receipts), from
-    /// configuration and entry sizes only. Live entries: the retry window is
-    /// bounded by its cap; one in-flight entry exists per unresolved admitted
-    /// generation, so at most `max_admitted_batches`; dependency keys belong to
-    /// admitted batches. A std `HashMap` holding at most `n` live entries never
-    /// keeps more than `4 * (n + 1) + 8` slots (it grows only when over half
-    /// full, and the registry shrinks a shard above four slots per entry), so the
-    /// shard sums add at most 12 slots per shard. A `VecDeque` at most doubles
-    /// past its peak length or its initial capacity.
-    #[cfg(test)]
-    pub(in crate::distributed::remote_db) fn metadata_history_bound(&self) -> usize {
-        let admitted = self.config.max_admitted_batches;
-        // Spilled key storage of one batch is below its encoded size; a
-        // spilled buffer at most doubles past its length.
-        let dependencies =
-            (4 * admitted * self.config.storage.batch_limits.max_operations as usize
-                + 12 * self.dependencies.shard_count())
-                * DependencyRegistry::entry_bytes()
-                + 2 * admitted * self.config.storage.batch_limits.max_encoded_bytes;
-        let in_flight =
-            (4 * admitted + 12 * self.in_flight.shard_count()) * InFlight::entry_bytes();
-        ReceiptWindow::resident_bound() + in_flight + dependencies
-    }
-
-    /// Metrics variant: contention on the publisher, on an in-flight shard or on
-    /// any key shard makes the value unavailable; sampling never blocks a
-    /// writer.
-    pub(in crate::distributed::remote_db) fn try_metadata_history_bytes(&self) -> Option<usize> {
-        let publisher = Self::publisher_resident_bytes(&*self.publisher.try_lock()?);
-        Some(
-            publisher
-                + self.in_flight.try_resident_bytes()?
-                + self.dependencies.try_resident_bytes()?,
-        )
-    }
-
-    fn publisher_resident_bytes(publisher: &PublisherState) -> usize {
-        publisher.recent.resident_bytes()
+    /// How long a stop waits for harvesters, handoffs and the publication
+    /// drain.
+    pub(super) fn stop_timeout(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(timeout) = self.test_hooks.lock().stop_timeout {
+            return timeout;
+        }
+        self.config.timeout
     }
 
     pub(super) fn release_sequence(&self, sequence: u64) -> Result<(), LocalDbError> {
@@ -479,7 +603,9 @@ impl WriteCore {
     /// outcome before any drain could return. Workers do that after dropping
     /// writer → publisher, so after the published prefix covers `next` this
     /// also waits, per slot, until each generation below `next` has its
-    /// outcome (installed after its read-cache fill) or has been reused.
+    /// outcome or has been reused. The outcome is installed before the
+    /// publication tail (dependency removal, cache warm), which
+    /// this does not wait for.
     fn wait_published_inner(&self, next: u64) -> Result<(), LocalDbError> {
         self.ensure_healthy()?;
         let deadline = std::time::Instant::now() + self.config.timeout;
@@ -491,7 +617,7 @@ impl WriteCore {
         // new generation, so a matching generation never shows a stale outcome.
         for sequence in (self.sequencer.reuse_next()..next).take(self.sequencer.capacity()) {
             let slot = self.sequencer.slot(sequence);
-            let mut data = slot.data.lock();
+            let mut data = slot.data.lock_parking();
             loop {
                 let current = self
                     .sequencer
@@ -513,63 +639,53 @@ impl WriteCore {
     }
 
     /// Waits until the published contiguous prefix covers every sequence below
-    /// `next`. The publisher sets the table's publication cut under the same
-    /// lock that advances `published_next`, so a read at `table.current()` sees
-    /// every batch below `next` once this returns. Holds no lock but the
-    /// publisher mutex, which the condvar releases while parked.
+    /// `next`. The actor sets the table's publication cut before it stores the
+    /// watermark, so a read at `table.current()` sees every batch below `next`
+    /// once this returns. A caller the floor already covers reads one atomic and
+    /// takes no lock; otherwise it parks on one floor shard, holds no other lock
+    /// and is woken by the crossing or by a failure.
     fn wait_floor_covers(
         &self,
         next: u64,
         deadline: std::time::Instant,
     ) -> Result<(), LocalDbError> {
-        let mut publisher = self.publisher.lock();
-        while publisher.published_next < next {
-            self.ensure_healthy()?;
-            if self
-                .floor_changed
-                .wait_until(&mut publisher, deadline)
-                .timed_out()
-                && publisher.published_next < next
-            {
-                return Err(LocalDbError::new("published prefix wait deadline expired"));
+        if self.floor.covers(next) {
+            return Ok(());
+        }
+        // The floor advances only on a tracker pass, and the pass wakes are
+        // batched behind the cursor backlog. This wait is a cold consumer of
+        // those passes: register as a waiter (harvesters then wake the tracker
+        // on every publish until the guard drops), wake on entry, and re-wake
+        // on each short park slice, so neither a wake whose pass ran before the
+        // caller's own frame published nor a coalesced-away wake can strand
+        // the wait. Covered callers return above and never reach this.
+        let _cold = ColdWaiterGuard::new(&self.publisher.shared);
+        loop {
+            let slice_end =
+                deadline.min(std::time::Instant::now() + std::time::Duration::from_millis(50));
+            let (outcome, _) = self.floor.wait_until(next, slice_end, || {
+                self.concurrent_failure.load(Ordering::Acquire)
+                    || self.reads.failed()
+                    || self.stopped.load(Ordering::Acquire)
+            });
+            match outcome {
+                FloorWait::Covered => return Ok(()),
+                FloorWait::Woken => self.ensure_healthy()?,
+                FloorWait::TimedOut => {
+                    if std::time::Instant::now() < deadline {
+                        // A slice ended, not the deadline: re-wake the tracker
+                        // and keep waiting; the guard's registration keeps
+                        // harvesters waking it on every publish meanwhile.
+                        self.publisher.wake();
+                        continue;
+                    }
+                    return Err(LocalDbError::new("published prefix wait deadline expired"));
+                }
             }
         }
-        Ok(())
     }
 
-    /// Returns `version` once a read can see it. Reads resolve at the published
-    /// prefix (paper 3.2; PARITY.md "Read visibility past an unresolved
-    /// prefix"), and a batch can publish beyond an unresolved earlier one, so
-    /// an acknowledged write waits here for the prefix to cover it: Ok means
-    /// readable, as in native, where the index insert precedes the return.
-    ///
-    /// The caller holds no slot, credit or lock here, and the earlier batches
-    /// resolve through the owners and the publisher, never through this caller,
-    /// so the wait has no cycle. The publisher crosses an aborted earlier slot.
-    /// When the prefix can never advance (fail-stop, fence, shutdown) or the
-    /// deadline passes, the error names `version` as uncertain: the batch is
-    /// durable at its owner and recovery replays it.
-    pub(super) fn wait_readable(
-        &self,
-        version: crate::distributed::types::BatchVersion,
-        deadline: std::time::Instant,
-    ) -> Result<crate::distributed::types::BatchVersion, LocalDbError> {
-        if version.epoch != self.epoch {
-            return Ok(version);
-        }
-        #[cfg(test)]
-        if self.publisher.lock().published_next <= version.sequence {
-            // The same signal a drain sends before it waits for the prefix.
-            let entered = self.test_hooks.lock().drain_wait_entered.take();
-            if let Some(entered) = entered {
-                let _ = entered.try_send(());
-            }
-        }
-        self.wait_floor_covers(version.sequence + 1, deadline)
-            .map(|()| version)
-            .map_err(|error| LocalDbError::unknown(version, error))
-    }
-
+    #[cfg(test)]
     pub(in crate::distributed::remote_db) fn control_owner<T: Send + 'static>(
         &self,
         owner: usize,
@@ -579,11 +695,25 @@ impl WriteCore {
         + Send
         + 'static,
     ) -> Result<T, LocalDbError> {
+        super::super::receive(self.start_owner_control(owner, operation)?)
+    }
+
+    /// [`Self::control_owner`] without the wait: a caller that asks every
+    /// owner queues all requests before it receives the first reply.
+    pub(in crate::distributed::remote_db) fn start_owner_control<T: Send + 'static>(
+        &self,
+        owner: usize,
+        operation: impl FnOnce(
+            &mut crate::distributed::tcp::Client,
+        ) -> Result<T, crate::distributed::tcp::TcpError>
+        + Send
+        + 'static,
+    ) -> Result<super::super::Pending<T>, LocalDbError> {
         self.owner_controls
             .get(owner)
             .ok_or_else(|| LocalDbError::new("unknown checkpoint owner"))?
             .1
-            .control(operation)
+            .start_control(operation)
     }
 
     /// Called before dropping publisher and slot guards on a publication failure.
@@ -599,12 +729,17 @@ impl WriteCore {
         );
         // Release fences all later reads/admissions before a partial native
         // index mutation can escape the publication critical section.
-        self.concurrent_failure.store(true, Ordering::Release);
+        self.concurrent_failure.store(true, Ordering::SeqCst);
         self.reads.begin_poison();
     }
 
-    /// Idempotent completion, called with no identity/key/owner/index/publisher
-    /// lock held. Each outcome is installed under its own condition predicate.
+    /// Idempotent completion. It may run from the publication actor, an inline
+    /// worker pass, or, under parallel publication, several harvesters at
+    /// once. That is safe: this path takes only slot, admission and floor leaf
+    /// paths, holds no identity/key/owner/index lock, and each outcome is
+    /// installed under the slot lock with its condition predicate (the
+    /// resolution CAS and `outcome.is_none()`), so concurrent callers converge
+    /// on one `Unknown` outcome and one recorded failure.
     pub(super) fn finish_failure(&self) {
         self.admission.close();
         self.reads.poison();
@@ -615,12 +750,19 @@ impl WriteCore {
             let Some(resolution) = self.sequencer.resolution(sequence) else {
                 continue;
             };
-            if resolution == Resolution::Aborted {
-                continue;
-            }
             if matches!(
                 resolution,
-                Resolution::Allocated | Resolution::Ready | Resolution::Durable
+                Resolution::Allocated
+                | Resolution::Ready
+                | Resolution::Durable
+                // Parallel publication: a generation that won the claim but
+                // whose harvester then failed must be sweepable, so it cannot
+                // stay Inserting and block the tracker cursor and slot reuse.
+                // A live mid-insert harvester races this CAS; the winner and
+                // the outcome `is_none` guard decide, and both paths end
+                // unknown. The record below is a no-op once the first failure
+                // is already set.
+                | Resolution::Inserting
             ) && let Err(error) =
                 self.sequencer
                     .transition(sequence, resolution, Resolution::Unknown)
@@ -635,6 +777,7 @@ impl WriteCore {
                     },
                     failure_context(&self.first_failure, "write outcome requires recovery"),
                 )));
+                slot.mark_outcome_installed();
                 debug_assert!(
                     data.outcome.as_ref().is_some_and(|outcome| outcome
                         .as_ref()
@@ -642,14 +785,17 @@ impl WriteCore {
                     "a fail-stop outcome must carry the uncertain version",
                 );
             }
+            let charge = data.capture_terminal();
             slot.done.notify_all();
+            drop(data);
+            if let Some(charge) = charge {
+                ChargeToken::new(self).add(charge);
+            }
         }
-        {
-            // Pair the failure wake with the floor waiter's predicate mutex,
-            // so failure between its health check and wait cannot be lost.
-            let _publisher = self.publisher.lock();
-            self.floor_changed.notify_all();
-        }
+        // Every floor shard is gated and notified, so a caller that registered
+        // in the failure window cannot park: it re-checks its health under the
+        // gate and returns the failure instead of waiting out its deadline.
+        self.floor.fail();
         for (_, owner) in &self.owner_controls {
             if let Some(sender) = owner.sender.upgrade() {
                 let _ = sender.try_send(super::super::Command::QueueReady);
@@ -658,10 +804,6 @@ impl WriteCore {
         }
     }
 
-    pub(in crate::distributed::remote_db) fn fail(&self, cause: LocalDbError) {
-        self.begin_failure(&cause);
-        self.finish_failure();
-    }
     /// The receipt of a live generation (DURABLE or PUBLISHED). None before
     /// its owner receipt arrives, or after its slot has been reused.
     pub(in crate::distributed::remote_db) fn durable_receipt(
@@ -682,8 +824,7 @@ impl WriteCore {
 #[cfg(test)]
 impl WriteCore {
     /// True when this epoch's version is published in its live slot, or has
-    /// left the ring below the published floor (aborts are not distinguished
-    /// after reuse; tests that abort inspect the slot before reuse).
+    /// left the ring below the published floor.
     pub(in crate::distributed::remote_db) fn is_published(
         &self,
         version: crate::distributed::types::BatchVersion,
@@ -694,29 +835,56 @@ impl WriteCore {
         if self.sequencer.generation(version.sequence) == Some(version.sequence) {
             return self.sequencer.resolution(version.sequence) == Some(Resolution::Published);
         }
-        version.sequence < self.sequencer.reuse_next()
-            && version.sequence < self.publisher.lock().published_next
+        version.sequence < self.sequencer.reuse_next() && version.sequence < self.floor.value()
     }
 
+    /// The actor's authoritative frontier. Tests compare it with
+    /// [`Self::published_floor`] to prove the two never diverge.
     pub(in crate::distributed::remote_db) fn published_next(&self) -> u64 {
-        self.publisher.lock().published_next
+        match self
+            .publisher
+            .request(|reply| super::publisher_actor::ControlMsg::PublishedNext { reply })
+        {
+            Ok(next) => next,
+            // A stopped actor: the floor is the frozen truth.
+            Err(_) => self.floor.value(),
+        }
+    }
+
+    /// The watermark a covered caller reads. Tests compare it with the
+    /// authoritative value after publication settled, which is the only time a
+    /// difference could matter.
+    pub(in crate::distributed::remote_db) fn published_floor(&self) -> u64 {
+        self.floor.value()
+    }
+
+    /// Runs `apply` on the actor's state and returns its result. Unknown to the
+    /// put path: only tests inspect published state this way.
+    #[cfg(test)]
+    pub(in crate::distributed::remote_db) fn with_publisher<T: Send + 'static>(
+        &self,
+        apply: impl FnOnce(&mut PublisherState) -> T + Send + 'static,
+    ) -> Result<T, LocalDbError> {
+        let slot = std::sync::Arc::new(Mutex::new(None));
+        let writer = std::sync::Arc::clone(&slot);
+        self.publisher
+            .request(|reply| super::publisher_actor::ControlMsg::Inspect {
+                apply: Box::new(move |state| {
+                    *writer.lock() = Some(apply(state));
+                }),
+                reply,
+            })?;
+        slot.lock()
+            .take()
+            .ok_or_else(|| LocalDbError::new("publication inspection returned no value"))
     }
 
     /// Allocated generations whose slot has not yet returned to the ring.
     pub(in crate::distributed::remote_db) fn retained_slots(&self) -> u64 {
-        self.sequencer.next() - self.sequencer.reuse_next()
+        self.sequencer.retained()
     }
 
-    pub(in crate::distributed::remote_db) fn pending_dependencies(&self) -> usize {
-        self.dependencies.len()
-    }
-
-    /// Total bucket capacity across every key shard.
-    pub(in crate::distributed::remote_db) fn dependency_capacity(&self) -> usize {
-        self.dependencies.capacity()
-    }
-
-    /// Retained generations that are neither PUBLISHED nor ABORTED.
+    /// Retained generations that are not yet PUBLISHED.
     pub(in crate::distributed::remote_db) fn unresolved_slots(&self) -> usize {
         (self.sequencer.reuse_next()..self.sequencer.next())
             .filter(|&sequence| !self.sequencer.resolved(sequence))
@@ -725,6 +893,9 @@ impl WriteCore {
 
     /// Canonical encoded length of a READY or DURABLE generation whose
     /// publication payload has not yet been consumed by the publisher.
+    /// Parallel publication consumes `publication` at the claim and carries
+    /// the length in the slot's `pending` extent until the tracker's
+    /// crossing consumes it, so both holders answer here.
     pub(in crate::distributed::remote_db) fn pending_encoded_len(
         &self,
         sequence: u64,
@@ -736,20 +907,20 @@ impl WriteCore {
         data.publication
             .as_ref()
             .map(|publication| publication.batch.encoded().len())
+            .or_else(|| data.pending.as_ref().map(|pending| pending.encoded_len))
     }
 
-    /// True once the owner worker has fully processed this generation under
-    /// writer→publisher: PUBLISHED or ABORTED, or DURABLE and parked behind an
-    /// unresolved predecessor. The publisher lock orders this observation
-    /// after the view install of the same publication pass.
+    /// True once a worker has done all it does for this generation: it is
+    /// PUBLISHED, or DURABLE and handed to its waiting caller, held behind a
+    /// `DropCells` range, or held by `hold_publication`.
     pub(in crate::distributed::remote_db) fn publication_settled(&self, sequence: u64) -> bool {
-        let publisher = self.publisher.lock();
-        self.sequencer.resolved(sequence)
-            || (self.sequencer.resolution(sequence) == Some(Resolution::Durable)
-                && publisher
-                    .dependents
-                    .values()
-                    .any(|dependents| dependents.contains(&sequence)))
+        if self.sequencer.resolved(sequence) {
+            return true;
+        }
+        self.sequencer.resolution(sequence) == Some(Resolution::Durable)
+            && (self.sequencer.slot(sequence).data.lock().handoff
+                || self.range.holds(sequence)
+                || self.test_hooks.lock().hold_publication == Some(sequence))
     }
 
     /// Wait until every allocated generation has returned its slot and every
@@ -757,23 +928,34 @@ impl WriteCore {
     /// Publication finalization runs after the published floor is notified, so
     /// a drain alone does not order these releases.
     pub(in crate::distributed::remote_db) fn wait_settled(&self) -> Result<(), LocalDbError> {
-        let settled = self.admission.wait_charges(
-            std::time::Instant::now() + self.config.timeout,
-            |charges| {
+        // The slot credits settle only through the tracker's cursor crossings,
+        // and the pass wakes are batched behind the cursor backlog. A settle
+        // wait is a cold consumer of those credits: register as a waiter
+        // (harvesters wake the tracker on every publish until the guard drops),
+        // wake on entry, and re-wake on each short park slice, so a single
+        // wake can never strand the wait.
+        let _cold = ColdWaiterGuard::new(&self.publisher.shared);
+        let deadline = std::time::Instant::now() + self.config.timeout;
+        loop {
+            let slice_end =
+                deadline.min(std::time::Instant::now() + std::time::Duration::from_millis(50));
+            let settled = self.admission.wait_charges(slice_end, |charges| {
                 self.sequencer.reuse_next() == self.sequencer.next()
                     && charges.requests == 0
                     && charges.bytes == 0
                     && charges.slots == 0
                     && charges.partition_batches == 0
                     && charges.partition_records == 0
-            },
-        );
-        if settled {
-            Ok(())
-        } else {
-            Err(LocalDbError::new(
-                "write core did not settle before deadline",
-            ))
+            });
+            if settled {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(LocalDbError::new(
+                    "write core did not settle before deadline",
+                ));
+            }
+            self.publisher.wake();
         }
     }
 }

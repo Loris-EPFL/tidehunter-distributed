@@ -60,19 +60,29 @@ pub struct HybridIndexConfig {
     pub unload_jitter_pct: usize,
     pub num_flusher_threads: usize,
     pub num_pending_promotion_threads: usize,
+    /// Native `Config::commit_pool_size`: threads for the per-shard groups of
+    /// one published batch (0 = apply groups sequentially on the caller).
+    pub commit_pool_size: usize,
     pub direct_io: bool,
     pub sync_flush: bool,
     pub wal_file_size: u64,
-    /// Which relocation pass the coordinator runs. `WalBased` (native's
-    /// default) walks the owner WALs; `IndexBased(t)` walks the coordinator
-    /// index at the frozen scan cut and copies every live value below `t`, the
-    /// per-stream byte limit, the way native's `index_based_relocation` does.
-    /// Sui leaves it at the default.
+    /// Accepted for configuration parity only: the hybrid runs the WAL-based
+    /// pass, so [`Self::validate`] refuses `IndexBased` instead of silently
+    /// substituting `WalBased`. Sui leaves it at the default.
     pub relocation_strategy: RelocationStrategy,
     pub relocation_max_reclaim_pct: u8,
+    /// WAL range one stripe of a relocation run covers, rounded down to whole
+    /// owner WAL files and at least one file (native
+    /// [`Config::relocation_stripe_bytes`]). The distributed pass shares one
+    /// stripe among all owner streams.
+    pub relocation_stripe_bytes: u64,
     pub relocation_batch_max_bytes: Option<usize>,
     pub index_min_occupancy_pct: u8,
     pub metrics_enabled: bool,
+    /// Seconds between cold memory-gauge walks. 0 disables the walk (and its
+    /// memory-gauge emission) without disabling the other metrics; default 0
+    /// (off). Set a positive interval to opt in to the walk.
+    pub memory_gauge_interval_secs: u64,
     /// Coordinator database-lock acquisition on the authority directory: how
     /// long the open waits for a previous generation of this process to close
     /// (native `open_lock_retry_timeout`).
@@ -89,6 +99,9 @@ pub struct HybridIndexConfig {
     /// Admission floor of the index blob cache, as native
     /// [`Config::index_blob_cache_min_bytes`].
     pub index_blob_cache_min_bytes: usize,
+    /// The distributed index uses only the main WAL. A configured value
+    /// other than 1 is refused by [`Self::validate`].
+    pub wal_generations: u8,
 }
 
 impl Default for HybridIndexConfig {
@@ -104,20 +117,24 @@ impl Default for HybridIndexConfig {
             unload_jitter_pct: 30,
             num_flusher_threads: 4,
             num_pending_promotion_threads: 4,
+            commit_pool_size: 0,
             direct_io: false,
             sync_flush: false,
             wal_file_size: 10 * 1024 * 1024 * 1024,
             relocation_strategy: RelocationStrategy::WalBased,
-            relocation_max_reclaim_pct: 100,
+            relocation_max_reclaim_pct: 5,
+            relocation_stripe_bytes: 64 * 1024 * 1024 * 1024,
             relocation_batch_max_bytes: None,
             index_min_occupancy_pct: 15,
             metrics_enabled: true,
+            memory_gauge_interval_secs: 0,
             open_lock_retry_timeout: Duration::from_secs(5),
             index_auto_shard_threshold: None,
             batch_codec: None,
             compressed_batch_cache_bytes: None,
             index_blob_cache_bytes: None,
             index_blob_cache_min_bytes: 64 * 1024 * 1024,
+            wal_generations: 1,
         }
     }
 }
@@ -136,6 +153,13 @@ impl HybridIndexConfig {
     /// error so a bad Sui configuration fails with a named message instead of
     /// a panic inside a background thread.
     pub(crate) fn validate(&self) -> Result<(), LocalDbError> {
+        if self.wal_generations != 1 {
+            return Err(LocalDbError::new(format!(
+                "distributed index requires wal_generations = 1 (promotion and side WALs are off), \
+                 given {}",
+                self.wal_generations
+            )));
+        }
         let invalid = |message: String| -> Result<(), LocalDbError> {
             Err(LocalDbError::with_kind(
                 io::ErrorKind::InvalidInput,
@@ -166,6 +190,17 @@ impl HybridIndexConfig {
         }
         if self.relocation_max_reclaim_pct > 100 {
             return invalid("index relocation_max_reclaim_pct must be in 0..=100".to_owned());
+        }
+        if matches!(self.relocation_strategy, RelocationStrategy::IndexBased(_)) {
+            // The coordinator runs one WAL-based pass over the owner streams;
+            // its index is a native `LargeTable` fed by that pass, not the
+            // single-node cell walk `IndexBased` names. Running `WalBased`
+            // instead would silently drop a requested native capability.
+            return invalid(
+                "index relocation_strategy IndexBased is not supported by the hybrid \
+                 coordinator: use WalBased"
+                    .to_owned(),
+            );
         }
         if let Some(cache_bytes) = self.index_blob_cache_bytes {
             // Same two invariants, and the same text, as native `Config::validate`.
@@ -211,9 +246,9 @@ impl HybridIndexConfig {
 
     /// The native index [`Config`] this hybrid configuration describes.
     ///
-    /// Value-route fields are neutralized: the commit pool and batch
-    /// compression belong to the owners' leased write path, not to the
-    /// coordinator's index.
+    /// Value-route fields are neutralized (batch compression belongs to the
+    /// owners' leased write path); `commit_pool_size` keeps native's meaning
+    /// for parallel staging of one published batch's shard groups.
     pub(crate) fn to_native_config(&self) -> Config {
         Config {
             frag_size: self.frag_size,
@@ -230,10 +265,13 @@ impl HybridIndexConfig {
             wal_file_size: self.wal_file_size,
             relocation_strategy: self.relocation_strategy,
             relocation_max_reclaim_pct: self.relocation_max_reclaim_pct,
+            relocation_stripe_bytes: self.relocation_stripe_bytes,
             relocation_batch_max_bytes: self.relocation_batch_max_bytes,
             index_min_occupancy_pct: self.index_min_occupancy_pct,
             metrics_enabled: self.metrics_enabled,
-            commit_pool_size: 0,
+            memory_gauge_interval_secs: self.memory_gauge_interval_secs,
+            replay_buffer_max_entries: None,
+            commit_pool_size: self.commit_pool_size,
             num_pending_promotion_threads: self.num_pending_promotion_threads,
             open_lock_retry_timeout: self.open_lock_retry_timeout,
             index_auto_shard_threshold: self.index_auto_shard_threshold,
@@ -241,10 +279,8 @@ impl HybridIndexConfig {
             compressed_batch_cache_bytes: None,
             index_blob_cache_bytes: self.index_blob_cache_bytes,
             index_blob_cache_min_bytes: self.index_blob_cache_min_bytes,
-            // Native striped relocation is the single-node `Db` path; the
-            // hybrid runs its own relocation pass, so the native value is
-            // never read.
-            relocation_stripe_bytes: 64 * 1024 * 1024 * 1024,
+            side_wal_min_occupancy_pct: Config::default().side_wal_min_occupancy_pct,
+            wal_generations: self.wal_generations,
         }
     }
 
@@ -253,6 +289,12 @@ impl HybridIndexConfig {
     /// `tidehunter_util::thdb_config`'s result and hands it to
     /// `RemoteDatabaseConfig::index`, so no native value is re-derived.
     pub fn from_native(config: &Config) -> Self {
+        assert_eq!(
+            config.wal_generations, 1,
+            "distributed index requires wal_generations = 1 (promotion and side WALs are off), \
+             given {}",
+            config.wal_generations
+        );
         Self {
             frag_size: config.frag_size,
             max_maps: config.max_maps,
@@ -264,20 +306,24 @@ impl HybridIndexConfig {
             unload_jitter_pct: config.unload_jitter_pct,
             num_flusher_threads: config.num_flusher_threads,
             num_pending_promotion_threads: config.num_pending_promotion_threads,
+            commit_pool_size: config.commit_pool_size,
             direct_io: config.direct_io,
             sync_flush: config.sync_flush,
             wal_file_size: config.wal_file_size,
             relocation_strategy: config.relocation_strategy,
             relocation_max_reclaim_pct: config.relocation_max_reclaim_pct,
+            relocation_stripe_bytes: config.relocation_stripe_bytes,
             relocation_batch_max_bytes: config.relocation_batch_max_bytes,
             index_min_occupancy_pct: config.index_min_occupancy_pct,
             metrics_enabled: config.metrics_enabled,
+            memory_gauge_interval_secs: config.memory_gauge_interval_secs,
             open_lock_retry_timeout: config.open_lock_retry_timeout,
             index_auto_shard_threshold: config.index_auto_shard_threshold,
             batch_codec: config.batch_codec,
             compressed_batch_cache_bytes: config.compressed_batch_cache_bytes,
             index_blob_cache_bytes: config.index_blob_cache_bytes,
             index_blob_cache_min_bytes: config.index_blob_cache_min_bytes,
+            wal_generations: config.wal_generations,
         }
     }
 
@@ -286,12 +332,15 @@ impl HybridIndexConfig {
         self.batch_codec.is_some() || self.compressed_batch_cache_bytes.is_some()
     }
 
-    /// The one-line warning the coordinator logs once at open, or `None`.
+    /// The one-line refusal for a distributed open that requests batch
+    /// compression, or `None`.
     pub(crate) fn unsupported_report(&self, database: &str) -> Option<String> {
         self.batch_compression_requested().then(|| {
             format!(
                 "unsupported: WAL batch compression requested for {database}; \
-                 the leased value route carries whole owner frames"
+                 the leased value route carries whole owner frames; \
+                 requested setting(s): index.batch_codec and/or \
+                 index.compressed_batch_cache_bytes; keep this database on the local disk"
             )
         })
     }

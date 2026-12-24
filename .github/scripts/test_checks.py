@@ -7,6 +7,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / ".github/scripts"))
@@ -242,6 +243,24 @@ class BaselineParsingTests(RatchetFixture):
             checks.read_baseline(self.baseline, 1)
 
 
+class RunnerTests(unittest.TestCase):
+    def test_failing_shard_fails_the_check(self):
+        with mock.patch.object(checks, "run_shard", return_value=101):
+            with self.assertRaisesRegex(RuntimeError, "shard 1/4 of -p tidehunter failed with exit code 101"):
+                checks.cargo_test({}, ("-p", "tidehunter"), (1, 4))
+
+    def test_missing_outcome_fails_the_check(self):
+        with mock.patch.object(checks, "run_shard",
+                               side_effect=RuntimeError("shard 1/4 has no outcome for 1 selected tests")):
+            with self.assertRaisesRegex(RuntimeError, "no outcome"):
+                checks.cargo_test({}, ("-p", "tidehunter"), (1, 4))
+
+    def test_passing_shard_passes(self):
+        with mock.patch.object(checks, "run_shard", return_value=0) as run_shard:
+            self.assertEqual(checks.cargo_test({}, ("-p", "tidehunter"), (1, 4)), "")
+        run_shard.assert_called_once()
+
+
 class ProfileTests(unittest.TestCase):
     def test_hosted_only_profile_is_not_part_of_all(self):
         self.assertIn("lint-backends", checks.PROFILES)
@@ -254,7 +273,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_every_gated_backend_is_linted(self):
         manifest = tomllib.loads((ROOT / "benchmarks/kv-research/Cargo.toml").read_text())
-        gated = set(manifest["features"]) - {"default", "fabric", "test-utils"}
+        gated = set(manifest["features"]) - {"default", "test-utils"}
         linted = {name for group in checks.BACKEND_FEATURE_SETS for name in group.split(",")}
         self.assertEqual(gated, linted)
 

@@ -1,0 +1,133 @@
+//! Recorded target RDMA queue accounting for the live controller budget.
+//!
+//! Every NVMe/RDMA queue owns one MR pool of `queue_size` entries, and every
+//! controller has one admin queue plus its I/O and poll queues. The target
+//! device limits are the hard, fail-fast gate for the archive open; CPU queue
+//! count is only a soft preference.
+
+use super::live_pool::{controller_resources, probe_rdma_budget};
+use super::{LiveQueueGeometry, NvmeofTransport};
+use std::fmt;
+use std::io;
+use std::net::IpAddr;
+
+/// Injectable owner archive budget: the target NIC limits and the device
+/// reserves.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ArchiveBudget {
+    pub max_mr: u64,
+    pub max_qp: u64,
+    pub reserve_mr: u64,
+    pub reserve_qp: u64,
+}
+
+impl ArchiveBudget {
+    const UNLIMITED: Self = Self {
+        max_mr: u64::MAX,
+        max_qp: u64::MAX,
+        reserve_mr: 0,
+        reserve_qp: 0,
+    };
+
+    /// The budget of an owner exporting over `transport` at `address`. TCP, and
+    /// an owner without a live export, have no MR/QP limit. An RDMA owner reads
+    /// the limits of its device and does not start without them: another card's
+    /// limits would refuse archives it takes, or take archives it refuses.
+    pub(crate) fn of_export(export: Option<(NvmeofTransport, &str)>) -> io::Result<Self> {
+        let Some((NvmeofTransport::Rdma, address)) = export else {
+            return Ok(Self::UNLIMITED);
+        };
+        let device = probe_rdma_budget(address.parse::<IpAddr>().ok())?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "RDMA owner export but no RDMA device to read its MR/QP limits",
+            )
+        })?;
+        Ok(Self {
+            max_mr: device.max_mr,
+            max_qp: device.max_qp,
+            reserve_mr: 0,
+            reserve_qp: 0,
+        })
+    }
+}
+
+/// Typed refusal when the owner archive geometry does not fit the target
+/// MR/QP budget. Returned before any archive configfs object is created.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ControllerBudgetExhausted {
+    pub geometry: LiveQueueGeometry,
+    pub used_mr: u64,
+    pub used_qp: u64,
+    pub requested_mr: u64,
+    pub requested_qp: u64,
+    pub max_mr: u64,
+    pub max_qp: u64,
+}
+
+impl fmt::Display for ControllerBudgetExhausted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "controller budget exhausted: archive geometry {io}/{size} needs \
+             {requested_mr} MRs and {requested_qp} QPs; owner uses {used_mr}/{used_qp}; \
+             bound is {max_mr} MRs and {max_qp} QPs",
+            io = self.geometry.io_queues,
+            size = self.geometry.queue_size,
+            requested_mr = self.requested_mr,
+            requested_qp = self.requested_qp,
+            used_mr = self.used_mr,
+            used_qp = self.used_qp,
+            max_mr = self.max_mr,
+            max_qp = self.max_qp,
+        )
+    }
+}
+
+impl std::error::Error for ControllerBudgetExhausted {}
+
+impl ArchiveBudget {
+    /// Validate the per-owner archive inequality before any archive configfs
+    /// object is created. `current_shards` is the current-generation shard
+    /// count at `write_geometry`; one extra current shard is reserved. The
+    /// reconnect reserve is one largest-geometry controller.
+    pub fn validate_archive(
+        self,
+        current_shards: u64,
+        write_geometry: LiveQueueGeometry,
+        archive_shards: u64,
+        archive_geometry: LiveQueueGeometry,
+    ) -> Result<(), ControllerBudgetExhausted> {
+        let (write_mr, write_qp) = controller_resources(write_geometry);
+        let (archive_mr, archive_qp) = controller_resources(archive_geometry);
+        let reconn_mr = write_mr.max(archive_mr);
+        let reconn_qp = write_qp.max(archive_qp);
+        let used_mr = current_shards
+            .saturating_add(1)
+            .saturating_mul(write_mr)
+            .saturating_add(archive_shards.saturating_mul(archive_mr))
+            .saturating_add(reconn_mr);
+        let used_qp = current_shards
+            .saturating_add(1)
+            .saturating_mul(write_qp)
+            .saturating_add(archive_shards.saturating_mul(archive_qp))
+            .saturating_add(reconn_qp);
+        let max_mr = self.max_mr.saturating_sub(self.reserve_mr);
+        let max_qp = self.max_qp.saturating_sub(self.reserve_qp);
+        if used_mr > max_mr || used_qp > max_qp {
+            return Err(ControllerBudgetExhausted {
+                geometry: archive_geometry,
+                used_mr,
+                used_qp,
+                requested_mr: archive_mr,
+                requested_qp: archive_qp,
+                max_mr,
+                max_qp,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

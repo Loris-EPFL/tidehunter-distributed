@@ -167,12 +167,10 @@ fn an_older_row_without_a_known_end_is_carried_counted_and_never_dropped() {
         "premise: generation {first} has a stored row: {opened:?}"
     );
     let core = db.remote_for_test().write_core();
+    let key = (partition(&db), first);
     let removed = core
-        .publisher
-        .lock()
-        .checkpoint_state()
-        .positions
-        .remove(&(partition(&db), first));
+        .with_publisher(move |state| state.positions.remove(&key))
+        .unwrap();
     assert!(
         removed.is_some(),
         "premise: the coordinator held a position for {first}"

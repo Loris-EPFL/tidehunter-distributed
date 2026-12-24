@@ -8,179 +8,10 @@ RocksDB. Every selected Tidehunter DB must export the same namespace/key shape
 and use the remote backend in the distributed run; a missing mapping or a native
 fallback fails the run.
 
-## 23 October local resident-read and comparison controls
+## Transports and metrics
 
-The active KV planner now preserves **both** 8-KiB/batch32 working sets:
-`load320` (10,240 keys, 80 MiB payload) and `load3200` (102,400 keys,
-800 MiB payload). They are distinct case namespaces, never a matched
-source-regression denominator. The targeted scope adds the smaller historical
-control and a 256-byte/batch32 control; the full paid matrix is not enlarged.
-Historical evidence and generated reports remain unchanged.
-
-`aws-sharded-wal/checkpoint_kv.py` exposes offline-only commands:
-
-```sh
-python3 experiments/aws-sharded-wal/checkpoint_kv.py plan --config CONTROLLER_CONFIG.json
-python3 experiments/aws-sharded-wal/checkpoint_kv.py identity RESULTS/CASE-tcp --config CONTROLLER_CONFIG.json --spec CASE_SPEC.json --mode tcp > CASE.identity.json
-python3 experiments/aws-sharded-wal/checkpoint_kv.py compare OLD.identity.json NEW.identity.json --compared implementation
-python3 experiments/aws-sharded-wal/checkpoint_kv.py compare TCP.identity.json FABRIC.identity.json --compared implementation transport
-python3 experiments/aws-sharded-wal/checkpoint_kv.py evidence RESULTS/CASE-tcp --mode tcp
-```
-
-`plan` prints the same prepare/native/remote argv used by the existing
-source-bound guest pipeline, but marks them planned, not observed. `identity`
-requires successful exact command/binary receipts, source-archive provenance,
-the observed load/read summary, query algorithm/order/seed, layout, preparation,
-budgets and polling policy, compilation features, OS/architecture, admitted
-region/AZ/instance/cluster profile, and observed coordinator CPU/NUMA allowed
-masks. Allowed masks are not proof of per-thread pinned cores. Existing closed
-campaign placement/provider verification remains necessary; the offline command
-does not make a fresh hardware query. Missing older metadata remains unqualified.
-`compare` exits 2 and forbids ratios for unqualified or mismatched controls.
-Implementation/source digests are retained as provenance, not required equal
-when implementation is the named A/B axis. Transport changes must also be
-named explicitly; they do not silently relax workload/cache/policy matching.
-
-Clean runs never enable detailed scalar/reopen/cold diagnostic clocks.
-Clean advisory-eviction evidence uses the original counter/residency/physical-I/O
-brackets; the obsolete separately profiled cold-certificate helper and its
-tests are removed. Historical raw evidence and generated reports are preserved.
-A fresh diagnostic twin replaces its scalar phase with profiled calls using the
-same complete random oracle, key order, cardinality and initial prepared state;
-it no longer samples a warmed sequential 256-key prefix. Diagnostic rows remain
-separate from clean latency. Grouped reads expose widths 4 and 32 independently.
-The targeted shard-cache-on cases explicitly fill a 256-key hot set with
-coordinator caching disabled. `cache_hot_before_scan` is hit-only only when its
-actual owner/frontend counter deltas prove it; enlarged uniform reads are not
-assumed resident or cache hits.
-
-Local software-fabric controls can opt in to bounded registered reads with
-`--backend tcp --transport fabric-tcp-native --tcp-read-cache-bytes 0`
-and explicit `--rma-source-bytes`, `--rma-source-regions`,
-`--rma-destination-bytes`, `--rma-destination-slots`, `--rma-max-read-bytes`,
-`--rma-max-handles`, `--rma-require-device-read false`. All-zero defaults
-disable RMA. These limits are charged beside the explicit application caches
-and in-flight allowances. Configure both owners and client before launch;
-existing external configurations reject CLI server-control overrides.
-`resident_reads.jsonl` retains actual grant acquisition, posts, successful CQ
-completions, verified hits, errors/fallback reasons and occupancy snapshots
-at each read boundary, with coordinator-local/per-owner-connection scope.
-It does not claim to sample remote source occupancy.
-
-For an explicit trusted-native resident experiment, `kv_suite.resident_reads`
-accepts the complete limits object, without adding cases to either matrix:
-
-```json
-{
-  "source_bytes": 4194304,
-  "source_regions": 512,
-  "destination_bytes": 20971520,
-  "destination_slots": 640,
-  "max_read_bytes": 32768,
-  "max_handles": 4096,
-  "require_device_read": false
-}
-```
-
-This opt-in applies only to explicitly trusted-native cases. In the usual
-TCP/EFA/EFA-direct/EFA-native matrix, TCP and TLS cases remain RPC controls;
-only EFA-native warm cases receive the distinct RMA-bound identity.
-Prepared owner and client YAML carry the exact limits,
-the case name binds their digest, and cold
-cases deliberately omit them. Hardware qualification must request
-`require_device_read: true` and retain the existing provider/hardware evidence;
-software-provider success is not hardware proof.
-
-After the integrated source-bound build, run these paired loopback controls
-with the **new bundle's** executable, not an older `target/release` binary.
-Both use the same 32-key control before the legacy full-oracle workloads:
-
-```sh
-BUILD_ROOT=/path/to/new/source-bound/build
-"$BUILD_ROOT/binaries/storage-node" --output logs/resident-native --backend native-sync --transport fabric-tcp-native --values 8192 --batch-sizes 32 --windows 1 --batches 320 --mixed 64 --reads 512 --read-window 32 --tcp-read-lanes 4 --native-read-cache-bytes 0 --tcp-read-cache-bytes 0 --tcp-shard-cache-bytes 0 --hot-read-pass true --read-resource-evidence true --bounded-hot-pass true
-"$BUILD_ROOT/binaries/storage-node" --output logs/resident-local --backend tcp --transport fabric-tcp-native --values 8192 --batch-sizes 32 --windows 1 --batches 320 --mixed 64 --reads 512 --read-window 32 --tcp-read-lanes 4 --native-read-cache-bytes 0 --tcp-read-cache-bytes 0 --tcp-shard-cache-bytes 0 --hot-read-pass true --read-resource-evidence true --bounded-hot-pass true --rma-source-bytes 4194304 --rma-source-regions 512 --rma-destination-bytes 20971520 --rma-destination-slots 640 --rma-max-read-bytes 32768 --rma-max-handles 4096 --rma-require-device-read false
-python3 experiments/aws-sharded-wal/checkpoint_kv.py evidence logs/resident-native --mode native-sync
-python3 experiments/aws-sharded-wal/checkpoint_kv.py evidence logs/resident-local --mode tcp
-```
-
-`--bounded-hot-pass` is off by default and automatic when RMA is enabled.
-Native receives no RMA arguments and invents no RMA counters. Inspect
-`bounded_hot.service_qualified` on both sides and
-`resident_reads.registered_controls.qualified` on the remote side. Native
-qualification requires actual zero accounted reads/major faults with observed
-WAL residency and its value cache disabled. Software fabric proves correctness,
-not EFA latency. Replace `--batches 320` with `3200` on **both** sides for the
-larger working set; never combine the two denominators.
-
-Source-bound pipeline identities support an explicit bounded-only comparison:
-`compare NATIVE.identity.json REMOTE.identity.json --population bounded-hot
---compared implementation transport`. The ordinary matcher remains strict.
-Standalone CLI population evidence does not invent missing campaign provenance.
-
-The destination budget is a coordinator-wide total partitioned across read
-lanes, not multiplied per connection. At 32-KiB maximum reads, 640 slots and
-20 MiB permit a width-32 result group on each of up to 20 lanes. Smaller totals
-remain legitimate pressure controls but can force grouped-read RPC fallback;
-they must not be presented as a supported resident grouped-hit population.
-The 4,096-handle total also leaves room for session-scoped references across
-read lanes; a fitting value set alone does not prove that the handle cache fits.
-The control uses exactly the first 32 loaded keys, independent of the
-320/3200-batch oracle, immediately after load and before other read populations.
-The deterministic scalar sequence is `mix64(sample) % 32`, with
-`min(512, max(32, reads))` calls; each grouped call uses all 32 distinct keys,
-with `ceil(scalar_calls / 32)` calls. Native, RPC and RMA run the same
-`2 * read_lanes + 1` complete scalar-then-group warm passes. RMA additionally
-requires `read_lanes` consecutive fully registered-hit passes after every lane
-of each active hot-set owner has verified hits; it does not stop preparation
-early. `bounded_hot_setup` is the common CSV setup phase.
-`bounded_hot_controls.jsonl` retains the shared policy and verified populations;
-`registered_hot_setup` remains the RMA-specific preparation record inside
-`registered_controls.jsonl`. Acquisition and setup time are not hit latency.
-
-`registered_controls.jsonl` retains raw before/after lane snapshots, every
-preparation pass, the key/order/cardinality policy and both measured populations.
-For a registered experiment, only fully verified, prepared populations with
-zero Read/ReadProfiled messages, new grant acquisitions, fallbacks or errors
-may retain `cache_hot_get` / `cache_hot_get_many` rather than `*_mixed` labels.
-Accepted FI_READ posts and successful completions must equal **every** intended returned element;
-eligible reads and verified hits count complete owner groups, not elements.
-A 32-member group can therefore have one group hit and 32 posts/completions.
-Group hits must equal grouped calls times the actual hot-set owner count;
-scalar hits must equal scalar calls. Positive partial populations cannot pass.
-The consumer recomputes lane coverage and deltas, checks per-owner aggregates,
-and binds the CSV sample/operation counts. Mixed or invalid populations use
-`*_mixed` timing labels and cannot qualify the registered probe, even if some
-RMA hits occurred. Successful RPC fallback with all-zero RMA counters is not
-qualification. Inspect `resident_reads.registered_controls.qualified` in the
-`evidence` output; ordinary process success is insufficient.
-
-The original full-oracle `point_get` / `point_get_hot` and grouped populations
-retain their original counts/order. They are **not** relabeled registered-hit-only
-because the small control qualified. No server-handler clocks apply to a
-registered hit, and neither software-provider results nor these API timings
-establish hardware-only or physical-NVMe latency. Active RMA identities require
-the observed preparation policy and qualified raw controls. Older binaries
-without that policy remain unqualified unless their observed, source-bound
-all-zero resident configuration proves this preparation did not run; that
-inactive state is matched without inventing unused historical hot-set metadata.
-
-Use fresh output roots for each native/TCP/software-fabric/cache-off/cache-on
-control. Keep the same value shape, cardinality, read count/order and
-preparation controls for intentional comparisons; label the transport/RMA axis.
-The example requires Linux `test-utils` and `experimental-fabric`; use the same
-libfabric ABI as the build. Detailed clocks remain off unless explicitly enabled.
-
-`read_path_evidence.csv` additionally records nullable authority-cache counters:
-resident hits/misses, contention, history loads, entries/capacity and charged
-table bytes. Each owner retains its before/after observations; absent older
-fields or unavailable samples remain null. Authority-history loads can be
-served by page cache and never establish physical NVMe I/O.
-
-The same rebuilt real-Sui fixture/replay pipeline remains the qualification
-gate: use its existing `--local-transport fabric-tcp-native` mode and complete
-namespace/value audit before any cloud allocation. No AWS operation is needed
-to inspect these commands or qualify source binding. Loopback correctness is
-not EFA hardware latency.
+The engine's libfabric transports are replaced: control runs over TCP (`tcp`
+with mutual TLS, or `tcp-trusted`) and data over Linux NVMe-oF (TCP or RDMA).
 
 The 2026-11 engine removed the per-owner `tidehunter_operational_read_io`,
 `tidehunter_shard_read{namespace,partition,stat}` and adapter `shard_*`
@@ -189,10 +20,10 @@ families. The harness now decodes two current sources instead:
 * `tidehunter_nvmeof_live_*` from
   `tidehunter/src/distributed/nvmeof/live_prometheus.rs`. The family is
   aggregate and unlabeled by design: namespace identities remain audit
-  evidence, never metric labels. `read_io_samples_total`, `read_io_seconds_total`,
-  `delivery_seconds_total`, completed read/write ops and bytes,
+  evidence, never metric labels. Completed read/write ops and bytes,
   `namespace_connects_total`, `errors_total` and `target_observed_partitions`
-  are retained. `read_io_seconds` includes queue, fabric, target and storage.
+  are retained. The engine exports no aggregate read or delivery time: read
+  stage times come from the sampled read trace.
 * The coordinator registry supplied through `Db::open_remote_with_metrics`:
   `db_op`, `lookup_mcs`, `large_table_contention`, `index_blob_cache_*`
   and the per-keyspace flush/promote counters. Lock-wait histograms sample
@@ -203,10 +34,21 @@ Neither source has a per-partition counter, a sample-generation counter, or a
 per-owner availability flag, and no value-cache hit counter exists. M2 therefore
 uses `owner_fetch_fraction`: aggregate owner read operations divided by
 coordinator `get` calls. It is a request ratio, not a hit rate or byte ratio.
+The denominator source is named. `db_op` get observations are preferred. When
+the family is absent or every series holds zero observations but the adapter
+recorded read calls, the summary states that typed fact and uses the adapter
+`read_calls` total instead. A remote final cut with zero `db_op` observations
+while the adapter shows served reads is a hard `db_op not recorded` defect, not
+an available zero-latency population and not a transient miss.
 The harness **does not expect, emit or fabricate** per-partition samples. The final cut needs one post-certified aggregate
-publication advance in remote mode and coordinator coverage of every audited
-live namespace. A missing family is transiently retried and then fails the
-run; it is never reported as zero. Application-cache hits, resident/page-cache
+publication advance over the last replay scrape in remote mode and coordinator
+coverage of every audited live namespace. A full replay finishes before
+certification, so the baseline is the last replay scrape below the certified
+tip, never the first post-certification scrape: a quiescent node publishes no
+later work to advance. A missing family is transiently retried and then fails
+the run; it is never reported as zero. A failed gate retains its bounded
+per-scrape record (`<mode>-freshness.json`), so a timeout states whether the
+cut population was unavailable or merely not advanced. Application-cache hits, resident/page-cache
 service, async submissions and positive process physical-I/O brackets remain
 distinct. Advisory eviction and async submission alone never prove physical
 NVMe reads, and process-I/O brackets never establish one device read per key.
@@ -221,7 +63,7 @@ the campaign controller aggregates per-cell rows in
 Parent integration checks (not run by the implementation worker):
 
 ```sh
-(cd experiments/sui-checkpoint && python3 -m unittest test_harness test_analysis test_checkpoint_support test_cloud_node test_disk_collector test_fault_inject)
+(cd experiments/sui-checkpoint && python3 -m unittest test_harness test_analysis test_checkpoint_support test_cloud_node test_disk_collector)
 ```
 
 Run the existing Rust example builds/checks and bounded native/TCP/software-
@@ -234,10 +76,12 @@ cleanup/termination semantics are unchanged.
 
 ## 16 October targeted metadata and residency experiment
 
-The integrated build now includes six source-bound executables: native and
-remote Sui nodes, the storage benchmark/server, both state auditors, and
-`transport-floor` (`sharded_wal_transport_bench`). All six are rebuilt by Cargo
-from the same frozen sources; old five-executable bundles are not admitted.
+The integrated build now includes five source-bound executables: native and
+remote Sui nodes, the `kv-research` owner/server binary, and both state auditors
+(`state-audit`, `rocksdb-audit`). All five are rebuilt by Cargo from the same
+frozen sources; old six-executable bundles are not admitted. The former
+`transport-floor` example (`sharded_wal_transport_bench`) was deleted by the
+NVMe-oF-only refactor and has no current equivalent.
 
 `CheckpointStore::get_checkpoint_by_sequence_number` uses a separate demand-read
 cache bounded by 1 MiB of canonical serialized bytes, without a separate row cap.
@@ -365,8 +209,7 @@ there is no external helper-directory argument or import from middleware.
 ## Freeze and build
 
 Requires Linux, Python 3 with PyYAML, OpenSSL, Rust/Cargo and the Sui build
-prerequisites; fabric builds additionally require the existing libfabric
-installation. Paths below are examples from the repository root. Use fresh
+prerequisites. Paths below are examples from the repository root. Use fresh
 output directories outside either source checkout and retain failed outputs.
 
 ```sh
@@ -379,7 +222,6 @@ python3 tidehunter-sharded-wal/experiments/sui-checkpoint/build.py build \
   --target /absolute/repository/sui/target --deadline 10800
 ```
 
-Add `--fabric` to `prepare` for `sharded-wal-fabric`/`experimental-fabric` builds.
 Preparation snapshots the exact tracked and nonignored untracked working files,
 including dirty edits and tracked deletions. It refuses escaping symlinks and
 source mutation during copying. Cargo metadata resolves the new local dependency
@@ -389,12 +231,13 @@ are archived before the build. Upstream checkouts are not modified.
 Builds run serially with bounded jobs/deadlines, `USE_TIDEHUNTER=1`, `--locked`,
 and `GIT_REVISION` set to the frozen Sui revision (Git metadata is not copied).
 The native Sui node and RocksDB auditor both enable `typed-store/tidehunter`;
-the remote node enables `sui-node/sharded-wal` (or `-fabric`). The storage
-executable is the existing
-`sharded_wal_bench` executable's real `--experimental-storage-node` mode; no
-benchmark workload runs in that mode. The new standalone `state-audit` uses the
-same adapter and the same engine sources. The existing strict
-`distributed_storage_local_audit` example is rebuilt from the same Sui sources.
+the remote node enables `sui-node/sharded-wal`. The storage
+executable is the `kv-research` binary
+(`-p kv-research --bin kv-research --features test-utils`) in its real
+`--experimental-storage-node` mode; no benchmark workload runs in that mode. The
+new standalone `state-audit` uses the same adapter and the same engine sources.
+The existing strict `distributed_storage_local_audit` example is rebuilt from
+the same Sui sources.
 
 `source-manifest.json`, `sources.tar.gz`, the exact commands/log hashes,
 `build-manifest.json`, resolved lockfiles and executable hashes bind every
@@ -408,8 +251,8 @@ Frozen Python imports disable bytecode writes so they cannot mutate the source
 inventory. `build-bundle.tar.gz` includes source archive, binaries and build
 evidence; `build-receipt.json` binds the bundle.
 `portability.json` records `readelf --version-info` and `ldd` for each executable.
-Before uploading to an existing Ubuntu/apt guest, compare its glibc/libstdc++ and
-libfabric against those requirements; do not assume AL2023 or portability from
+Before uploading to an existing Ubuntu/apt guest, compare its glibc/libstdc++
+against those requirements; do not assume AL2023 or portability from
 the laptop. Dynamic system libraries are not silently substituted or bundled.
 
 ## Paired local replay
@@ -430,8 +273,16 @@ python3 /absolute/owned/checkpoint-build/sources/tidehunter-sharded-wal/experime
 A fixture lock prevents concurrent use of its private ports. The producer opens
 an owned **copy** of the saved producer DB; neither replay writes the original
 producer. Both measured DB roots are new. Producer and measured configs are
-state-sync-only fullnodes bounded at tip+1, so they stay alive for final metrics
-at the frozen tip. Their certified completed tip must equal the producer.
+state-sync-only fullnodes. The producer is a checkpoint source and receives no
+`run-with-range` at all: its database already holds the frozen tip, so a range
+equal to the tip is met at startup, before Sui's executor shutdown receiver
+exists, and Sui panics. Only the measured native and remote nodes are bounded.
+A full-range cell uses `source_tip + 1`, which the frozen store never reaches,
+so the node stays alive at the tip for the final scrape and the live audit. A
+short cell (`--checkpoints N`) uses the inclusive `N-1`, so the node executes
+exactly N and exits 0; the runner requires that watermark, uses the last live
+scrape and then audits the stopped stores. Their certified completed tip must
+equal the producer.
 The producer alone receives `source_environment(prior)`: its original fragment
 size and durability policy, with historical defaults of 32 MiB and asynchronous
 writes. Measured durable settings must never reinterpret the producer's WAL.
@@ -448,15 +299,59 @@ Loopback is **one process per requested owner per selected DB**, not processes
 shared across unrelated DB identities. It is one laptop SSD/RAM pool, not a
 multi-NVMe or RDMA performance claim.
 
-Use `--local-transport fabric-tcp` (TLS) or `--local-transport fabric-tcp-native`
-(explicit trusted, no TLS) with a `--fabric` build for a complete paired replay
-through libfabric's loopback software provider. TCP/TLS remains the default.
-Both software-fabric modes reject non-loopback hosts and external guest roots;
-they validate correctness, not EFA hardware or RDMA speed.
-The runtime must find the same libfabric ABI used for the build.
-
-`TH_SYNC_WRITES=true` requests a real durable barrier for each native write/batch;
-remote whole-batch publication follows durable shard acknowledgments. Native
+The main line has one durability and recovery contract: native page-cache
+acknowledgement and native CRC-prefix recovery, matching Sui's production
+settings. The removed `durability_tier`, `leased_durability`, `TH_SYNC_WRITES`,
+`recovery`, `visibility` and publication-mode options are not written or
+accepted in generated documents.
+The runner sets the campaign knobs explicitly and refuses an
+inherited `TH_*` variable it does not manage; every effective value is recorded
+in `results.json:knobs` and `results.json:environment`:
+`--driver-concurrency` (`SUI_CHECKPOINT_EXECUTION_MAX_CONCURRENCY`, default 4),
+`--pacing-ms` (valid only with a `SUI_CHECKPOINT_EXECUTION_PACING_MS` hook in
+the frozen Sui executor, detected under `checkpoint_executor/` or in the built
+node's strings; refused otherwise rather than claimed), `--checkpoints N`
+(a short cell replays exactly N checkpoints 0..N-1: its inclusive bound is
+N-1, so Sui exits 0 at the bound; the runner accepts only that watermark from
+the last successful scrape's `last_executed_checkpoint` gauge (this fork logs
+only seq 0), keeps that scrape as final metrics and runs the state audit by
+reopening the stopped stores. A full-range cell uses the unreachable `source_tip + 1` bound so
+the node stays live for the final scrape and the live audit),
+`--value-cache-size` (`TH_VALUE_CACHE_SIZE`),
+`--default-value-cache-size` (`TH_DEFAULT_VALUE_CACHE_SIZE`, default 1000),
+`--max-dirty-keys` (`TH_DEFAULT_MAX_DIRTY_KEYS`, default 1024),
+`--snapshot-written-bytes` (`TH_SNAPSHOT_WRITTEN_BYTES`),
+`--max-maps` (`TH_MAX_MAPS`, replay/value WAL maps) and `--max-index-maps`
+(`TH_MAX_INDEX_MAPS`, index WAL maps; both default 3 and are refused below 3
+because the WAL mapper panics), `--index-blob-cache-min-bytes`
+(`TH_INDEX_BLOB_CACHE_MIN_BYTES`; omit it to keep the engine 64 MiB floor, and
+an explicit 0 is written and admits every qualifying blob) and
+`--index-blob-cache-mib` (`TH_INDEX_BLOB_CACHE_BYTES` in MiB; 0 keeps the
+engine's off default, which is an unset row, never a written 0 because the
+budget row panics on 0 and on a non-numeric value). A floor above the budget is
+refused at admission before a host is touched. Both rows are refused unless the
+frozen Sui turns them into `index_blob_cache_bytes` and
+`index_blob_cache_min_bytes` (the rows in
+`crates/typed-store/src/tidehunter_util.rs::thdb_config`, or both strings in a
+built `sui-node-*` binary); when they are present the runner sets the same
+values for both measured nodes and records MiB, bytes, the effective floor and
+each env row in `results.json:knobs`. `--lifecycle-checks` adds the clean-reopen checks of
+S1-1/S1-8 after the normal replay and first audit, with `--tail-checkpoints K`
+(default 64) bounding the tail sample: the restarted measured node must resume
+all ten RPC index pipelines from their persisted tip watermark, read the
+certified `getCheckpoint(tip)` digest, match the producer's last K digests, add
+no new live-target export, not extend the CRC-framed `durable-cut.v1` record,
+and pass the second audit. A resumed pipeline attempts no batch, so
+`rpc_store_indexer_total_committer_batches_attempted` stays zero; its
+committed-frontier gauge child is bound at zero when the committer starts and is
+not evidence of a commit, so a commit is judged by the attempt counter and by
+the frontier value, never by the gauge family's presence. The cell records the
+framework's `Ingestion range` (all ten pipelines from `tip + 1`) and the
+rpc-store bootstrap (`Resume` to `tip`) instead, and reads them again after the
+tail read-back to prove nothing committed in between. The forced map-pressure mechanism cell uses
+`--max-maps 3 --max-index-maps 3`: the lowest non-panicking value for both, so
+value-map pressure is maximal without touching the index minimum.
+Native
 fragment size is 8 MiB, mapped windows three (perpetual multiplies that in Sui),
 index maps three. Shard fragments are 16 MiB to contain the bounded 12 MiB group
 and framing; maximum encoded batch is 8 MiB. Remote pending memory is 128 MiB,
@@ -479,8 +374,13 @@ Use a separate fresh run with all three limits zero for clean comparisons.
 Do not pool runs with different read, remote-write or native-write budgets.
 OS page cache is neither flushed nor claimed cold.
 Analysis retains all `rocksdb_` wrapper and `db_op_` engine series, including
-epoch/perpetual labels without the word `checkpoint`. Wrapper means use
-histogram sum/count and are not p50 or disjoint wall-clock stages. The local RSS
+epoch/perpetual labels without the word `checkpoint`. The summary carries one
+per-op wrapper latency table per mode and one joined native/remote comparison
+table; rows keep their `cf_name`/`db_name` scope and are never pooled. Wrapper
+means use histogram sum/count and are not p50 or disjoint wall-clock stages.
+Percentiles are cumulative-histogram bucket intervals `[lower, upper]` with a
+null upper endpoint for the unbounded `+Inf` bucket; no lower bound is reported
+as a point percentile. The local RSS
 summary includes local shard processes; externally hosted shard RSS is separate.
 
 Node startup has a 30-second deadline, RPC startup a five-minute bound,
@@ -505,7 +405,15 @@ The remote node receives a JSON envelope with an absolute `root` and a
 `databases` map from exact relative namespaces to complete
 `RemoteDatabaseConfig` values. `deployment.py` writes the full engine serde
 structure from the native-exported `shape.json`; no hand-written partial
-configuration is needed. Names are **exact paths relative to root**, never
+configuration is needed. Every database also carries the required `live_nvme`
+section: the coordinator initiator identity, one identity per partition, bounded
+in-flight bytes and queue geometry. `storage` carries the
+geometry only; the provisioned database identity is never written into a remote
+document. Each owner launch uses the current `OwnerHost` shape (`host`,
+`live_target_pool`, `durability`, `launch_nonce`), not the pre-NVMe-oF `node`
+shape. `test_deployment.py` regenerates the transport/owner matrix and re-parses
+every document with `kv-research --experimental-validate-config`. Names are
+**exact paths relative to root**, never
 basename guesses. `SUI_SHARDED_WAL_SCHEMA_OUTPUT` exports
 `<namespace>/{shape.json,shape.yaml,manifest.json}`. `shape.yaml` is the engine's
 canonical serde-YAML-0.9 string, preserved byte-for-byte in node configuration
@@ -563,7 +471,7 @@ python3 /absolute/owned/checkpoint-build/sources/tidehunter-sharded-wal/experime
   --db-root /absolute/owned/cloud-run/remote/full_node_db/94970e38de08 \
   --guest-root /absolute/owned/unique-storage-run \
   --hosts 10.0.1.10,10.0.1.11 --owners 2 \
-  --transport efa --coordinator-cache-mib 8 --shard-cache-mib 0
+  --transport tcp --coordinator-cache-mib 8 --shard-cache-mib 0
 ```
 
 `external-manifest.json` contains every launch argv, ready/stop path, binary,
@@ -577,9 +485,8 @@ the paired runner with `--external-config .../config.json`,
 `--external-resources .../resources.json`, and
 `--external-stage-dir .../stages` (all three are required together).
 Endpoint identity/config/cache/source bindings must match the exact manifest.
-External transport supports `tcp`, `efa`, `efa-direct` and explicit trusted
-`efa-native`. Both software-provider modes are rejected because the native
-engine deliberately pins them to loopback.
+External transport supports `tcp` and `tcp-trusted` control (`--transport`),
+with NVMe-oF data (`--live-transport`).
 
 The runner atomically publishes `stage.json` and durable `<stage>.json` markers
 for `remote-starting` before remote execution, `remote-finished` after its node
@@ -646,31 +553,6 @@ Standalone inspection:
 python3 disk_collector.py --root /owned/remote --namespace live/perpetual \
   --namespace live/checkpoints --fragment-mib 1024 --output disk.json
 ```
-
-### W1 controller-loss injector
-
-`fault_inject.py` implements the S1-4/M7 fault. It selects exactly one verified
-host controller by NQN, transport, address and service, snapshots the last
-completed checkpoint, then deletes that controller through its own sysfs
-`delete_controller` file. It never disconnects globally and never signals an
-owner process. After deletion it waits for a new controller with the same
-identity, requires the checkpoint sequence to advance, re-reads the pre-fault
-checkpoint summary and requires byte-identical canonical JSON. With
-`--metrics-url` it also requires the aggregate live family to advance without
-new data-plane errors.
-
-```sh
-python3 fault_inject.py --nqn nqn.2026-01.campaign:owner-1 --transport rdma \
-  --address 10.0.1.11 --service 4420 --sui-rpc 127.0.0.1:9000 \
-  --metrics-url http://127.0.0.1:9000/metrics \
-  --owner-pid 4242 --timeout 30 --output faults.json
-```
-
-The record retains reconnect and write-progress seconds, checkpoint hashes,
-readback equality, live counter deltas and owned-process liveness. It exits
-nonzero when any verification fails, but still writes the record.
-`duplicate_count` is `null` with an explicit reason: no host-side duplicate
-counter exists; engine reconciliation is inspected from its own logs.
 
 ### Atomic six-host startup (no human SSM call)
 
@@ -784,97 +666,8 @@ confirmation; no human `ssm:DescribeInstanceInformation` permission is needed.
 
 ### Native/TCP/EFA matrix
 
-The cloud supervisor accepts `transports: ["tcp", "efa"]`, `repetitions: 4`,
-`read_profile_limits: [0, 4096, 4096, 0]`,
-`write_profile_limits: [0, 128, 128, 0]`, and
-`native_write_profile_limits: [0, 640, 640, 0]`. Each repetition's limits apply
-equally to its two remote transports. Order alternates TCP/EFA and EFA/TCP;
-**each cell includes its own native control**, which remains first to export the
-authoritative shape. The first and last repetitions measure speed without
-opt-in RPC profiling; the middle two collect bounded diagnostic spans.
-Each transport therefore has two clean and two diagnostic observations with
-both transport orders represented. Report their observed difference, not an
-exact causal overhead estimate from so few samples. Always-on adapter timing
-and existing scrape diagnostics remain enabled; profiling is not free.
-
-Every cell gets new namespace UUIDs, coordinator/storage roots, systemd units,
-config hashes, resource receipts and S3 prefixes. All cells use the same source,
-six executable hashes, frozen fixture, per-cell cache budgets and durability settings.
-The previous cell's exact units and PID/start-time identities must be stopped
-before the next cell. The original fleet deadline is never extended.
-
-Admission verifies six same-type hosts in the named run-owned **cluster**
-placement group and exact availability zone. EFA cells require attached EFA
-interfaces, the exact hardware `efa` `FI_EP_RDM` provider, and positive
-`send_bytes` **and** `recv_bytes` deltas from sysfs devices bound to the `efa`
-driver on the controller and all five storage hosts. Raw before/after snapshots
-are retained. These counters establish host-wide hardware activity, not pure
-wire latency or per-process traffic attribution. Software or TCP fallback
-cannot qualify as EFA.
-
-The bootstrap records verbose `fi_info -v` output (`prov_name: efa`); replay
-preflight records summary output (`provider: efa`). The shared admission check
-accepts both formats but requires every reported provider to be exactly `efa`
-and the endpoint type to include `FI_EP_RDM`. This does not replace the six-host
-hardware traffic proof or permit software/layered fallback.
-
-#### Explicit EFA-direct comparison
-
-The optional `transports: ["tcp", "efa", "efa-direct"]` matrix alternates the listed
-order and its reverse between repetitions. The two-transport default is unchanged.
-`prepare_external.py --transport efa-direct` generates separately labeled hardware
-deployments. Local `run.py` remains TCP or software-fabric only: it never presents
-loopback as EFA-direct. Rebuild all six executables with `--fabric` before use.
-
-`efa-direct` selects fabric **`efa-direct` under provider `efa`**, not provider
-`efa-direct` and not the ordinary EFA message protocol. The new path has its own
-MTU fragmentation, bounded ordering and peer-consumption credits beneath the
-existing authenticated TLS stream. See the
-[transport contract](../../tidehunter-fabric/DESIGN.md). It is a two-sided message
-transport, not one-sided WAL access or NVMe-oF, and has no production fallback.
-
-`efa-native` uses the same direct message adapter **without software TLS or
-application peer authentication**. It is not one-sided RMA or NVMe-oF.
-Its `ca`, `cert` and `key` paths must be empty; preparation generates and exports
-no certificates for these cells. Network isolation and trusted members are
-required. Default TCP and both older EFA modes retain TLS.
-
-The protected full CI configuration now requests
-`transports: ["tcp", "efa", "efa-direct", "efa-native"]`, with a separate native
-control in every cell. The manual schema's two-transport default is unchanged.
-Before paid allocation, CI must rebuild and complete a same-source real-checkpoint
-`fabric-tcp-native` local replay and full-state audit. This prerequisite is wired
-but is not a claim that a new Sui replay or hardware run occurred locally.
-
-See the [implemented native message contract](../../tidehunter-fabric/DESIGN.md#trusted-native-message-mode-21-october)
-and [one-sided WAL design](../../docs/distributed/ONE_SIDED_WAL_READS_2026-10-21.md).
-
-New cell payloads bind `fabric_preflight_transport` in expected evidence. Their
-preflight runs `fi_info -p efa -f <fabric> -t FI_EP_RDM`; `efa-native` selects
-fabric `efa-direct`, not a fabric named `efa-native`. Every provider/fabric/endpoint
-must match. Both direct modes always require exact proof and positive device
-traffic on all six hosts. Historical ordinary-EFA receipts are not rewritten.
-
-Analysis emits all available matched pairs among TCP, EFA, EFA-direct and
-EFA-native using generic reference/candidate transport fields. Each pair requires matching
-source, workload, budgets, profile limits and repetition; every remote cell has
-its own native control. Software protocol checks do not establish hardware
-availability, EFA-direct latency, or improvement over regular EFA.
-
-
-The controller role needs `ec2:DescribePlacementGroups` in addition to the
-existing exact-run EC2/SSM permissions. Storage partition `i` may read only
-`<prefix>/deploy/cells/*/storage-i.tar.gz` and read/write its own
-`<prefix>/results/cells/*/storage/i/*` output objects, plus the shared bootstrap
-input. It must not receive other partitions' private keys.
-
-The controller archive retains `results/cells/<cell-id>/` with each paired
-replay, full audit, cell receipt, resource evidence, raw logs and node archives.
-EFA cells also retain provider output and raw counter proofs. Top-level
-`campaign-receipt.json` lists every requested cell; `placement-proof.json` binds
-the raw placement inventory to the source. Missing cells or failed proofs make
-the whole matrix incomplete, while completed and partial cell evidence is still
-exported before the exact-owned fleet termination attempt.
+The October 2026 EFA matrix ran a control transport that the engine no longer
+has. Its recorded evidence stays readable with `analyze.py`.
 
 ## Metrics and interpretation
 
@@ -908,17 +701,24 @@ exported before the exact-owned fleet termination attempt.
   `/proc/PID/io` plus host swap/diskstats/meminfo. Host counters include desktop
   noise; OS read/write charges differ from logical WAL bytes and mapped reads.
 * Transport protocol is **9**, incompatible with prior endpoints. The current
-  experimental member format is batch v3 with CRC32/IEEE; whole-batch BLAKE2b,
+  experimental member format is batch v3 with CRC32/IEEE; whole-batch CRC32/IEEE,
   sealed-file retirement and separate inventory-witness counters remain.
   Response recheck wait/work/deferrals and output queue/submit/retire spans are monotonic
   local residence, may overlap existing timing and are not one-way network,
   hardware RTT or pure NVMe latency.
-* Always-on adapter stages expose cumulative `<stage>_ns`, `_calls` and
-  `_errors`: `write_gate_wait`, `scalar_read`, `bulk_read`, `write_commit`,
+* Adapter stages expose cumulative `<stage>_ns`, `_calls` and
+  `_errors`. `write_gate_wait` and the `write_commit` time record only while a
+  write profile or write timeline is armed; `write_commit_calls` counts every
+  remote commit and `write_commit_timed_calls` the commits whose time is in
+  `write_commit_ns`. The stages: `write_gate_wait`, `scalar_read`, `bulk_read`, `write_commit`,
   `read_submit`, `read_admission_wait`, `read_detached_wait` and `read_finish`.
+  `scalar_read` and `bulk_read` record only while the read profile selects
+  reads; `scalar_read_ns_available` and `bulk_read_ns_available` show that one
+  was requested.
   The old owner-wait fields were removed with the adapter owner mutex.
-  Ordinary remote writers hold a shared maintenance gate; maintenance takes it
-  exclusively. Native retains the exclusive durability gate.
+  Ordinary remote writers hold their thread's shard of a gate that only a
+  diagnostic arm or disarm takes whole; a flush stops no writer. Native retains
+  the exclusive durability gate.
   `remote_timing_available` distinguishes unsupported remote stages.
   Scalar/bulk/commit totals overlap nested work, not extra elapsed intervals.
   Bulk totals count bounded windows; API counts remain `read_calls/read_keys`.
@@ -953,33 +753,26 @@ exported before the exact-owned fleet termination attempt.
   waiting, not storage persistence. Append, file/namespace synchronization,
   checkpoint work and durable-but-unpublished waiting use separate counters.
   These nested/concurrent sums must not be added into a wall-time decomposition.
-* `read_profile_selected/completed/errors/returned` bind completed read groups and
-  actor-only returns. `read_profile_inline_completed/inline_ns` separate caller-owned
-  scalar progress; `read_profile_actor_completed` is the actor population.
-  Do not divide actor queue/service timing by combined inline/actor completions.
-  Successful-group count is completed minus errors; actor return uses returned
-  count. Server coverage uses `server_response_recheck_samples`. Dropped replies
-  need not have return samples. Server/codec spans nest within exchange/service.
-  All sums can overlap concurrent requests; do not add them to elapsed replay.
-  `read_rpcs` counts submitted groups; negotiated limits can split one group into
-  several wire requests. `read_profile_wire_requests` counts those wire requests
-  in successful sampled profiles, not in unsampled traffic.
-* `write_durable_batches` distinguishes storage progress from acknowledged
-  `write_concurrent_completed`. Admission, pending/queued/byte peaks and
-  `write_peak_inflight_nodes` expose whether application writes actually overlap.
+* `read_profile_selected/completed/errors` bind the sampled completed read
+  groups; `read_profile_inline_completed/inline_ns` separate caller-owned scalar
+  progress, and `read_profile_nvme_flight_ns/flight_count` the owner flight
+  time. All sums can overlap concurrent requests; do not add them to elapsed
+  replay. `read_rpcs` counts submitted groups; negotiated limits can split one
+  group into several owner requests, and no separate wire-request counter exists.
+* `write_append_requests` and `write_commit_calls` distinguish admission from
+  acknowledged durable commits. `write_concurrent_admitted`, pending/queued/byte
+  peaks expose whether application writes actually overlap; there is no separate
+  completed-concurrency or peak-inflight-node counter.
   These peaks are cumulative, and separately scraped counters are not atomic
   snapshots. The local implementation and remaining locks are documented in
   [the concurrency cutover](../../docs/distributed/CONCURRENT_AUTHORITY_AND_TRANSPORT_2026-10-13.md).
-* `read_profile_transport_*` covers connection progress sweeps with sampled
-  requests queued/active. It can include interleaved unprofiled work. Queue,
-  submit and retire spans have separate sample counts because frames can cross
-  the sample boundary. CQ clocks/counts describe local progress calls, not
-  per-RPC network RTT. Sampling turns these clocks off when sampled work ends.
-  The local monitor adds no diagnostic RPC or scrape-time owner/connection lock.
-  Availability flags distinguish absent server/progress data and TCP's absent
-  fabric CQ data; the analyzer masks unavailable timings instead of reporting
-  zero latency. Qualification requires successful profile/server/transport
-  coverage when enabled and actual timed CQ calls for fabric transports.
+* `read_profile_transport_*`/`read_profile_server_*` availability flags are
+  exported as capability zeros; the engine no longer exports read transport
+  stage clocks, so the analyzer masks them instead of reporting zero latency.
+  Qualification requires successful sampled completions when read profiling is
+  enabled. Write-profile servers/client/transport clocks stay conditional on a
+  selected write profile, and their availability flags distinguish absent data
+  from a measured zero.
 
 `experiment/results.json`, every raw log/metric/sample/schema/audit,
 `evidence.tar.gz` and its receipt are retained. Bulk DBs/WALs and private TLS
@@ -1075,3 +868,51 @@ not readiness. SSM `Online` alone does not prove that the runner is installed.
 The bundle-ready marker follows the storage agent restart, so controller probes
 cannot race extraction or that restart. Keep the original absolute expiry armed.
 
+
+## Campaign drivers (stages 1-3)
+
+Three drivers run the cluster campaign. They share one evidence layout, one
+campaign ledger and one `/proc` sampler.
+
+* `experiments/gcp-rdma/manual_sui.py` runs one Sui replay cell (stages 1 and 2).
+  It prepares the external NVMe-oF deployment, installs the owner archives,
+  starts and stops only its own owner process groups, runs the frozen `run.py`,
+  and answers the `resources-required` handshake with sampled `/proc` evidence.
+* `experiments/sui-checkpoint/stage3_campaign.py` runs the synthetic
+  `kv-research` cells (stage 3). `--mode cluster` runs arm A against the two
+  NVMe-oF owners and arm B in process on the owner host. `--mode rehearsal` runs
+  the single-host trusted-TCP ordinary-file fixture and labels every result
+  `rehearsal`. Phase A is one arm-B synchronous probe cell that measures the
+  per-write barrier rate; `--calibrate` runs the three phase-B point cells once
+  and freezes the per-family operation counts in `stage3/calibration.json`.
+  Both phases pass through the same ledger and upload rules as the grid.
+* `experiments/gcp-rdma/fault_cells.py` runs the crash, fence, lease, resume,
+  retirement and mechanism cells. The cells are M6 (`multi_get` width sweep
+  {1,4,8,26,256}), M9 (owner WAL roll by volume), M13 (`put_batch` frame above
+  65,536 B), S1-2S (coordinator `kill -9` and reopen), S1-3S (owner `kill -9`
+  and restart), S1-5S (two coordinators on one owner database: contend, lapse,
+  stale, sealed) and S1-6S (owner `kill -9` at a WAL unlink or a retirement root
+  rewrite). `--dry-run` prints the plan and touches no host.
+
+Every driver gives these flags the same meaning. `--bucket-prefix
+gs://mysten-research-bench-artifacts/<campaign-id>` selects the campaign prefix.
+A cell passes only after each object is uploaded with `ifGenerationMatch=0`,
+verified by stored size and SHA-256, `mark_passed(..., store=ObjectStoreLedger)`
+re-verifies every key, and `<prefix>/campaign-ledger.json` is written with a
+generation precondition and merged on 412. `--allow-local-ledger` is the only
+local-rehearsal escape and never uploads.
+
+The one layout is `<prefix>/<stage>/evidence/<cell>/attempt-<n>/<name>` for
+compact summaries and `<prefix>/<stage>/raw/<cell>/attempt-<n>/<name>` for
+per-sample files (`samples.csv`, `resources.csv`, `disk.csv`, `*.prom`,
+`*.jsonl`). `campaign_manifest.evidence_key` decides the split from the file
+name, so a bucket lifecycle rule on `raw/` expires samples after 90 days.
+`campaign_manifest.ledger_key` names the one ledger.
+
+Give each runner knob once, to the launcher. `manual_sui.py` forwards
+`--owners`, `--fragment-mib`, `--coordinator-cache-mib`,
+`--shard-cache-mib`, `--write-profile-limit` and `--resident-reads` to both
+`prepare_external.py` and `run.py`; do not repeat them after `--`.
+`--` carries only `run.py` arguments such as `--driver-concurrency`,
+`--disk-sample-seconds`, `--checkpoints`, `--index-blob-cache-mib`,
+`--lifecycle-checks` and `--tail-checkpoints`.

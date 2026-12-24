@@ -5,6 +5,7 @@
 //! every record the test asserts is accounted for by counted sheds.
 use super::super::pending_read::ReadTraceSnapshot;
 use super::super::pipeline_tests::Fixture;
+use super::super::write_core::write::owner_pin::on_owner;
 use super::*;
 
 fn put(key: u32, value: u8) -> Mutation {
@@ -37,6 +38,42 @@ fn event_names(snapshot: &ReadTraceSnapshot) -> Vec<&'static str> {
         .collect()
 }
 
+/// The sample takes the first `limit` reads from the owners, then the stage
+/// clocks stop; reads past the limit and reads before a new arm are not counted.
+#[test]
+fn read_profile_sample_stops_at_its_limit() {
+    let mut fixture = Fixture::new();
+    fixture.config.read_cache_bytes = 0;
+    let original = fixture.open();
+    on_owner(0, || original.write_batch(vec![put(0, 7)])).unwrap();
+    let db = ConcurrentRemoteDatabase::new(original).unwrap();
+    let sample = || {
+        let mut counters = std::collections::HashMap::new();
+        db.read_profile_monitor().visit(&mut |name, value| {
+            counters.insert(name, value);
+        });
+        (
+            counters["read_profile_selected"],
+            counters["read_profile_completed"],
+            db.read_profile_timing(),
+        )
+    };
+    let read = || {
+        let value = db.get(KeySpace(0), &0u32.to_be_bytes()).unwrap();
+        assert_eq!(value.as_deref(), Some(&[7; 32][..]));
+    };
+    db.set_read_profile_limit(2);
+    assert_eq!(sample(), (0, 0, true), "armed, nothing sampled");
+    for _ in 0..3 {
+        read();
+    }
+    assert_eq!(sample(), (2, 2, false), "spent after two owner reads");
+    db.set_read_profile_limit(5);
+    assert_eq!(sample(), (0, 0, true), "a new arm starts an empty sample");
+    read();
+    assert_eq!(sample(), (1, 1, true));
+}
+
 /// One traced bulk call over keys that live in two owners' value WALs, with a
 /// duplicate key: the call keeps its caller identity and member count, every
 /// member gets the value of its own key (so a duplicate is answered twice and
@@ -47,12 +84,8 @@ fn traced_bulk_call_preserves_caller_and_member_identity() {
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let original = fixture.open();
-    original
-        .write_batch(fixture.operation(0, 0), vec![put(0, 7)])
-        .unwrap();
-    original
-        .write_batch(fixture.operation(1, 1), vec![put(1, 8)])
-        .unwrap();
+    on_owner(0, || original.write_batch(vec![put(0, 7)])).unwrap();
+    on_owner(1, || original.write_batch(vec![put(1, 8)])).unwrap();
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     db.set_read_profile_limit(1);
     let trace = db.begin_read_trace(123, 3).unwrap();
@@ -129,9 +162,7 @@ fn traced_bulk_call_failure_marks_the_call_as_error() {
     let mut fixture = Fixture::new();
     fixture.config.read_cache_bytes = 0;
     let original = fixture.open();
-    original
-        .write_batch(fixture.operation(0, 0), vec![put(0, 7)])
-        .unwrap();
+    on_owner(0, || original.write_batch(vec![put(0, 7)])).unwrap();
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     db.set_read_profile_limit(1);
     let trace = db.begin_read_trace(124, 1).unwrap();

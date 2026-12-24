@@ -8,6 +8,19 @@ from unittest.mock import MagicMock, patch
 import cloud_controller as controller
 
 
+class NvmeDataCountersTest(unittest.TestCase):
+    def test_partitions_and_the_boot_device_are_excluded(self):
+        diskstats = "\n".join([
+            "259 0 nvme0n1 10 0 20 0 30 0 40 0",
+            "259 1 nvme0n1p1 1 0 2 0 3 0 4 0",
+            "259 2 nvme1n1 5 0 6 0 7 0 8 0",
+            "259 3 nvme1n1p1 1 0 1 0 1 0 1 0",
+            "259 4 nvme2n1 9 0 10 0 11 0 12 0",
+        ])
+        rows = controller.nvme_data_counters(diskstats, (259, 0))
+        self.assertEqual([row.split()[2] for row in rows], ["nvme1n1", "nvme2n1"])
+        self.assertEqual(len(controller.nvme_data_counters(diskstats)), 3)
+
 class MediaEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.row = {"owner_index": 0, "major": 259, "minor": 1, "read_ops": 100,
@@ -63,7 +76,7 @@ class MediaEvidenceTests(unittest.TestCase):
         with patch.object(controller.cloud_campaign, "make_focused_matrix", return_value=["focused"]) as focused, \
              patch.object(controller.cloud_campaign, "make_matrix", return_value=["legacy"]) as legacy:
             self.assertEqual(controller.controller_matrix({"mode": "focused", "selection": "full"}), ["focused"])
-            focused.assert_called_once_with("full")
+            focused.assert_called_once_with("full", ())
             self.assertEqual(controller.controller_matrix({"mode": "standard"}), ["legacy"])
             legacy.assert_called_once_with({"mode": "standard"})
 
@@ -91,7 +104,9 @@ class MediaEvidenceTests(unittest.TestCase):
     def test_fio_summary_uses_raw_io_and_depth(self):
         job = {"case_id": "case", "fio": {"location": "local_file", "block_bytes": 4096, "queue_depth": 16}}
         raw = {"jobs": [{"read": {"total_ios": 5, "io_bytes": 20480, "runtime": 1,
-                                   "clat_ns": {"percentile": {"50.000000": 1, "99.000000": 2, "99.900000": 3}}},
+                                   "clat_ns": {"percentile": {"50.000000": 1, "90.000000": 2,
+                                                              "99.000000": 2, "99.900000": 3},
+                                               "mean": 2, "bins": []}},
                          "write": {"total_ios": 0}, "elapsed": 10, "error": 0, "iodepth_level": {"16": 90.0}}]}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "fio.json"
@@ -156,7 +171,7 @@ class MediaEvidenceTests(unittest.TestCase):
             instance.request = MagicMock(return_value={"raw_base64": base64.b64encode(raw).decode(),
                 "argv": argv, "device_identity": "259:0", "scratch": {"size": 2**31},
                 "opened_read_only": True, "actual_direct": True})
-            with patch.object(controller.cloud_campaign, "validate_focused_job"):
+            with patch.object(controller.cloud_campaign, "validate_case_job"):
                 receipt = instance.run_fio_case(job)
             self.assertEqual(receipt["status"], "completed")
             self.assertEqual((Path(tmp) / "cases/case/fio_raw.json").read_bytes(), raw)
@@ -180,3 +195,25 @@ class MediaEvidenceTests(unittest.TestCase):
         self.assertIn("exit status 0", message)
         self.assertIn("tail-message", message)
         self.assertNotIn("z" * 1024, message)
+
+class ArchivedFioShapeTests(unittest.TestCase):
+    """Raw output from before the current floor schema stays admissible."""
+
+    def test_archived_raw_without_optional_latencies_is_not_a_failure(self):
+        job = {"case_id": "case", "fio": {"location": "local_file", "block_bytes": 4096,
+                                          "queue_depth": 1}}
+        raw = {"jobs": [{"read": {"total_ios": 5, "io_bytes": 20480,
+                                  "clat_ns": {"percentile": {"50.000000": 1, "99.000000": 2,
+                                                             "99.900000": 3}}},
+                         "write": {"total_ios": 0}, "elapsed": 10, "error": 0,
+                         "iodepth_level": {"1": 100}}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fio.json"
+            path.write_text(json.dumps(raw))
+            evidence = controller.fio_result_from_raw(
+                job, path, device_identity="259:0", namespace_uuid="scratch",
+                region_bytes=2**31, opened_read_only=True, actual_direct=True,
+                quiescent=True, target_buffered_io=None)
+            self.assertNotIn("p90", evidence["latency_ns"])
+            self.assertNotIn("mean", evidence["latency_ns"])
+            self.assertFalse(controller.analyze._verify_fio_raw(path.read_bytes(), evidence)[0])

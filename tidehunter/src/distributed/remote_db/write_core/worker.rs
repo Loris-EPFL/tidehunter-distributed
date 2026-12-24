@@ -3,6 +3,7 @@
 use super::super::*;
 use super::allocation::ExtentQueue;
 use crate::distributed::hybrid::loader::AllocationView;
+use tidehunter_sync_core::wake::WaitAt;
 
 /// Move every per-batch extent the leased writer allocated since the last call
 /// into this stream's allocation queue, in WAL offset order.
@@ -10,7 +11,7 @@ use crate::distributed::hybrid::loader::AllocationView;
 /// A frame is written contiguously by one worker, so reservation order is
 /// offset order. A frame whose reservation is not yet recorded only makes the
 /// next snapshot's `replay_from` over-wide (its `tail` is the end of the last
-/// recorded extent, which is where the unrecorded frame starts), never narrow;
+/// recorded extent, which is at or below the unrecorded frame), never narrow;
 /// a reservation is what lets the queue drop an extent the snapshot's stored
 /// cut already covers.
 ///
@@ -23,7 +24,13 @@ fn record_lease_reservations(
     accounting: &WorkerAccounting,
 ) {
     client.take_lease_reservations(|version, address| {
-        let end = address.offset.saturating_add(u64::from(address.len));
+        // The next member starts on the frame grid, so the tail rounded up to
+        // it skips no batch. A tail at the raw member end is below the sealed
+        // stream end and off the grid, which replays the whole fragment.
+        let end = address
+            .offset
+            .saturating_add(u64::from(address.len))
+            .next_multiple_of(8);
         queue.reserve(version, address.offset, end);
     });
     accounting.record_allocation_cap_hits(queue.cap_hits());
@@ -38,6 +45,29 @@ fn leased_failure_stage(client: &mut Client, stage: &'static str) -> &'static st
     } else {
         stage
     }
+}
+
+/// Records a failed wait for leased completion progress or receipt room and
+/// fail-stops this stream. One path for the room-gate waits and the generic
+/// completion wait so every early wake error names the same stage and version.
+fn note_leased_wait_failure(
+    client: &mut Client,
+    first_failure: &std::sync::OnceLock<FirstFailure>,
+    partition: u32,
+    deferred: Option<&LeasedMembers>,
+    failure: &std::sync::atomic::AtomicBool,
+    error: &crate::distributed::tcp::TcpError,
+) {
+    client.record_live_write_error();
+    let stage = leased_failure_stage(client, "live_group");
+    record_first_failure(
+        first_failure,
+        Some(partition),
+        first_unresolved_leased(client, deferred),
+        stage,
+        error,
+    );
+    failure.store(true, std::sync::atomic::Ordering::Release);
 }
 
 impl ClientWorker {
@@ -64,6 +94,8 @@ impl ClientWorker {
             first_failure,
             partition,
             policy,
+            #[cfg(test)]
+            before_submit,
         } = diagnostics;
         client.trace_controls(Arc::clone(&write_timeline), partition);
         let worker_wake = Arc::new(crate::distributed::sys::eventfd()?);
@@ -72,12 +104,14 @@ impl ClientWorker {
         // start); recording is opt-in so no other route retains an entry, and the
         // worker drains it after each submission.
         client.enable_lease_reservations();
+        let granted_end = client.granted_end();
         let thread_wake = Arc::clone(&worker_wake);
         let leased_write_window = client.leased_write_window();
         let client = Arc::new(Mutex::new(client));
         let worker_client = Arc::clone(&client);
-        let queue = Arc::new(OwnerQueue::new(policy.max_pending_batches));
+        let queue = Arc::new(OwnerQueue::new(policy.window));
         let (sender, receiver) = OwnerSender::channel(queue_capacity, Arc::clone(&queue), timeout);
+        sender.set_worker_wake(Arc::clone(&worker_wake));
         let worker_queue = Arc::clone(&queue);
         let accounting = Arc::new(WorkerAccounting::default());
         let worker_accounting = Arc::clone(&accounting);
@@ -90,7 +124,7 @@ impl ClientWorker {
         let thread = thread::Builder::new()
             .name("value-wal-tcp".into())
             .spawn(move || {
-                let _thread_wake = thread_wake;
+                let worker_wake_fd = std::os::fd::AsRawFd::as_raw_fd(&*thread_wake);
                 // The per-stream extent queue belongs to this thread alone (plan
                 // Amendment 14): it reserves on submission and drops extents only
                 // on a cold `DrainTo`, so it needs no lock.
@@ -111,15 +145,15 @@ impl ClientWorker {
                 let mut controls: VecDeque<OrderedCommand> =
                     VecDeque::with_capacity(queue_capacity);
                 let mut disconnected = false;
-                let mut leased_replies: VecDeque<(u64, LeasedMembers)> =
-                    VecDeque::with_capacity(leased_write_window);
-                let mut deferred: Option<(u64, Vec<CompleteBatch>, LeasedMembers)> = None;
+                let mut deferred: Option<(u64, FrameBatches, LeasedMembers)> = None;
+                // First turn a ready stage found no free flight below
+                // `K_target`. Read only when `max_wait_us` is non-zero.
+                let mut seal_wait_since: Option<Instant> = None;
                 let mut released = Vec::with_capacity(leased_write_window);
                 let prepare_leased_command =
                     |client: &mut Client,
                      command: &WorkerItem,
-                     released: &mut Vec<(u64, Vec<DurableBatch>)>,
-                     replies: &mut VecDeque<(u64, LeasedMembers)>| {
+                     released: &mut Vec<(u64, Receipts)>| {
                         if !client.live_nvme_configured() {
                             return true;
                         }
@@ -132,28 +166,39 @@ impl ClientWorker {
                         let result = match command {
                             WorkerItem::Control(Command::Seal(..))
                             | WorkerItem::Control(Command::Control(_)) => {
-                                client.close_leased_extent(released, Some(&write_timeline))
+                                // A checkpoint or lifecycle exchange settles the
+                                // leased route first and records what it waited
+                                // for a pending asynchronous adoption.
+                                client.close_leased_extent_for_control(
+                                    released,
+                                    Some(&write_timeline),
+                                )
                             }
-                            WorkerItem::Control(Command::Stats(_))
-                            | WorkerItem::Control(Command::ArmProfile(..))
+                            WorkerItem::Control(Command::ArmProfile(..))
                             | WorkerItem::Control(Command::OwnerTimelineArm(..))
-                            | WorkerItem::Control(Command::DrainTo(..))
                             | WorkerItem::Control(Command::FinishProfile(_)) => {
                                 client.wait_leased_control(released, Some(&write_timeline))
                             }
-                            WorkerItem::Append(..) | WorkerItem::Control(Command::QueueReady) => {
-                                Ok(())
-                            }
+                            // A save's drain needs only the reservations this
+                            // worker recorded at each submission: the frames in
+                            // flight and their adoption need no wait.
+                            WorkerItem::Append(..)
+                            | WorkerItem::Control(Command::QueueReady)
+                            | WorkerItem::Control(Command::DrainTo(..)) => Ok(()),
                         };
                         let result = result.and_then(|()| {
-                            release_leased_replies(released, replies, &write_timeline)
+                            release_leased_replies(
+                                released,
+                                client.drain_released_members(),
+                                &write_timeline,
+                            )
                         });
                         if let Err(error) = result {
                             client.record_live_write_error();
                             record_first_failure(
                                 &first_failure,
                                 Some(partition),
-                                first_unresolved_leased(replies, None),
+                                first_unresolved_leased(client, None),
                                 "leased_command",
                                 &error,
                             );
@@ -217,8 +262,8 @@ impl ClientWorker {
                                 queued.push_back(group);
                             }
                             Ok(GroupDrain::Empty) => {
-                                // Skipping ABORTED entries may have reached the
-                                // fence without forming another append group.
+                                // An empty drain may have reached the fence
+                                // without forming another append group.
                                 if controls.front().is_some_and(|control| {
                                     worker_queue.head() >= control.before_owner_seq
                                 }) {
@@ -261,24 +306,358 @@ impl ClientWorker {
                             client.record_live_write_error();
                             break;
                         }
-                        let mut leased_failure_stage = "live_group";
-                        let result = (|| {
-                            client.progress_leased_flights(&mut released, Some(&write_timeline))?;
-                            if let Err(error) = release_leased_replies(
-                                &mut released,
-                                &mut leased_replies,
-                                &write_timeline,
-                            ) {
-                                record_first_failure(
-                                    &first_failure,
-                                    Some(partition),
-                                    first_unresolved_leased(&leased_replies, None),
-                                    "leased_release_order",
-                                    &error,
-                                );
-                                return Err(error);
+                        // Reap completions first: a harvested flight is the slot
+                        // the next frame may use, and harvesting publishes
+                        // nothing.
+                        if let Err(error) =
+                            client.progress_leased_flights(&mut released, Some(&write_timeline))
+                        {
+                            client.record_live_write_error();
+                            // A failed write resume names its own stage, so the
+                            // runbook can tell a broken link from a broken frame.
+                            let stage = leased_failure_stage(&mut client, "live_group");
+                            // Every frame still in flight has an unknown outcome.
+                            record_first_failure(
+                                &first_failure,
+                                Some(partition),
+                                first_unresolved_leased(
+                                    &client,
+                                    deferred.as_ref().map(|(_, _, members)| members),
+                                ),
+                                stage,
+                                &error,
+                            );
+                            // Release publishes the fatal outcome to the authority.
+                            failure.store(true, std::sync::atomic::Ordering::Release);
+                            break;
+                        }
+                        // Submit the next READY frame before the harvested
+                        // receipts publish (F1a). Publication runs on this thread
+                        // and orders by `BatchVersion.sequence`, not by submit
+                        // order, so frame N+1 may reach the owner WAL while N is
+                        // still unpublished: the state any frame is in before its
+                        // own publication. The submit then overlaps N's
+                        // publication with N+1's remote wait instead of running
+                        // behind it. Bounds are unchanged: one frame per turn,
+                        // within the flight window, and nothing is retained past
+                        // the adopted prefix.
+                        //
+                        // A failure after N+1 is submitted still fail-stops: N+1
+                        // is already in the slot ring, so the teardown resolves it
+                        // as unknown and its frame is replayed after a restart.
+                        let mut submitted_frame = false;
+                        if deferred.is_none()
+                            && client.leased_flights_in_flight() < client.leased_write_window()
+                            // A sampled profile stops dispatch at its limit until
+                            // the capture below has closed it.
+                            && (!profile_enabled || profile_requests < write_profile_limit)
+                            && let Some(WorkerItem::Append(batches, _)) = queued.front()
+                        {
+                            let epoch = batches[0].version().epoch;
+                            #[cfg(test)]
+                            if let Some(action) = before_submit.as_ref().and_then(SubmitSeam::take)
+                            {
+                                // Test seam: a group the top-of-turn drain left
+                                // ALLOCATED becomes READY here, before the
+                                // re-drain below and before any submission, which
+                                // is the window that re-drain exists for.
+                                action();
                             }
-                            leased_failure_stage = "leased_adoption";
+                            if write_profile_limit > 0 && !profile_attempted {
+                                profile_attempted = true;
+                                if let Err(error) = settle_leased_for_control(
+                                    &mut client,
+                                    &mut released,
+                                    &write_timeline,
+                                ) {
+                                    client.record_live_write_error();
+                                    record_first_failure(
+                                        &first_failure,
+                                        Some(partition),
+                                        first_unresolved_leased(&client, None),
+                                        "leased_profile",
+                                        &error,
+                                    );
+                                    failure.store(true, std::sync::atomic::Ordering::Release);
+                                    break;
+                                }
+                                match client.connection_profile(true, false) {
+                                    Ok(_) => profile_enabled = true,
+                                    Err(_) => record_write_profile_error(&write_profile, true),
+                                }
+                            }
+                            if policy.leased_submit_redrain
+                                && !crate::distributed::storage::baseline_write_path()
+                            {
+                                // Last-moment merge: take groups that became READY
+                                // after this turn's drain. Re-poll first, as at the
+                                // top of the turn: the fresh allocation snapshot and
+                                // every control sent before it are captured
+                                // together, so a newer entry can never pass a
+                                // control. An empty or ALLOCATED head ends it at
+                                // once; a lone batch is never held back. Disabled,
+                                // the frame carries only the top-of-turn drain.
+                                let (fresh, closed) = receiver.poll(
+                                    &worker_queue,
+                                    queue_capacity.saturating_sub(queued.len() + controls.len()),
+                                    |ordered| {
+                                        if !matches!(ordered.command, Command::QueueReady) {
+                                            controls.push_back(ordered);
+                                        }
+                                    },
+                                );
+                                disconnected |= closed;
+                                let control =
+                                    controls.front().map(|control| control.before_owner_seq);
+                                for _ in 0..queue_capacity {
+                                    match take_ready_group(
+                                        &client,
+                                        &worker_queue,
+                                        control.unwrap_or(fresh),
+                                        control.is_some(),
+                                        &policy,
+                                        &worker_accounting,
+                                        &completion,
+                                    ) {
+                                        Ok(GroupDrain::Ready(group)) => {
+                                            trace_worker_dequeue(
+                                                &write_timeline,
+                                                partition,
+                                                &group,
+                                            );
+                                            queued.push_back(group);
+                                        }
+                                        Ok(GroupDrain::Empty | GroupDrain::CreditBlocked) => break,
+                                        Err(error) => {
+                                            record_first_failure(
+                                                &first_failure,
+                                                Some(partition),
+                                                None,
+                                                "owner_queue",
+                                                &error,
+                                            );
+                                            failure
+                                                .store(true, std::sync::atomic::Ordering::Release);
+                                            completion.failed(partition, &[], error);
+                                            break 'worker;
+                                        }
+                                    }
+                                }
+                            }
+                            let budget = client.live_group_budget();
+                            let mut take = 0usize;
+                            let mut count = 0usize;
+                            let mut frame_full = false;
+                            let mut payload =
+                                crate::distributed::tcp::LiveGroupBudget::EMPTY_PAYLOAD;
+                            for command in &queued {
+                                let WorkerItem::Append(batches, _) = command else {
+                                    break;
+                                };
+                                if batches[0].version().epoch != epoch {
+                                    break;
+                                }
+                                match budget.extend(count, payload, batches) {
+                                    Some((next_count, next_payload)) => {
+                                        count = next_count;
+                                        payload = next_payload;
+                                        take += 1;
+                                    }
+                                    // The first group is sent alone even if it
+                                    // exceeds the budget, so the owner reports the
+                                    // real limit error.
+                                    None if take == 0 => {
+                                        take = 1;
+                                        break;
+                                    }
+                                    None => {
+                                        frame_full = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            // A frame at its member cap cannot grow even when
+                            // no further group is queued to prove it.
+                            frame_full |= count >= budget.max_batches();
+                            // S6 adaptive seal (design note §5.5-§5.6).
+                            // `unresolved` counts this owner's READY groups
+                            // plus the members of every frame still in
+                            // flight: the caller occupancy the coalescing
+                            // bound divides by `p_min`. The bound is
+                            // structural, not a timer. Only the adaptive rule
+                            // reads it, so the default does not walk the
+                            // queue.
+                            let unresolved = match policy.seal.mode {
+                                LeasedSealMode::Adaptive => queued
+                                    .iter()
+                                    .map(|item| match item {
+                                        WorkerItem::Append(batches, _) => batches.len(),
+                                        WorkerItem::Control(_) => 0,
+                                    })
+                                    .sum::<usize>()
+                                    .saturating_add(client.leased_members_in_flight()),
+                                LeasedSealMode::WorkConserving => 0,
+                            };
+                            let k_target =
+                                policy.seal.k_target(unresolved, client.leased_seal_limit());
+                            // `max_wait_us == 0` keeps the default path free
+                            // of any clock read.
+                            let waited_us = if policy.seal.max_wait_us == 0 {
+                                0
+                            } else {
+                                seal_wait_since.map_or(0, |since| {
+                                    since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+                                })
+                            };
+                            let frame_len =
+                                payload.saturating_add(crate::distributed::group::FRAME_HEADER_LEN);
+                            let seal_now = take != 0
+                                && !client.leased_packed_seal_withheld(frame_len)
+                                && client.leased_seal_now(
+                                    k_target,
+                                    policy.seal.max_wait_us,
+                                    frame_full,
+                                    waited_us,
+                                );
+                            if seal_now {
+                                seal_wait_since = None;
+                            } else if take != 0 && policy.seal.max_wait_us != 0 {
+                                // The ready stage waits for a free flight, or
+                                // for an in-flight packed page to finish before
+                                // its seal gate admits it. The page write's own
+                                // deadline bounds the latter; this knob bounds
+                                // the flight wait.
+                                seal_wait_since.get_or_insert_with(Instant::now);
+                            } else if take == 0 {
+                                seal_wait_since = None;
+                            }
+                            if seal_now {
+                                let mut merged = FrameBatches::new();
+                                let mut members = LeasedMembers::with_capacity(take);
+                                for _ in 0..take {
+                                    let Some(WorkerItem::Append(batches, reply)) =
+                                        queued.pop_front()
+                                    else {
+                                        unreachable!("append queue front changed");
+                                    };
+                                    members.push((batches[0].version(), batches.len(), reply));
+                                    if merged.is_empty() {
+                                        // Transfer the first command's allocation
+                                        // with its batches.
+                                        merged = batches;
+                                    } else {
+                                        merged.extend(batches);
+                                    }
+                                }
+                                let first = members[0].0;
+                                // The cohort token of every put in this frame
+                                // rides its group completion, so a merge cannot
+                                // lose it.
+                                let sampled = members
+                                    .iter()
+                                    .any(|(_, _, completion)| completion.sampled());
+                                // READY entries before the first ordered control.
+                                let left = write_core::worker_group::ready_left(
+                                    &worker_queue,
+                                    controls
+                                        .front()
+                                        .map_or(u64::MAX, |control| control.before_owner_seq),
+                                    &policy,
+                                    &queued,
+                                );
+                                match client.submit_leased_group(
+                                    epoch,
+                                    merged,
+                                    &write_timeline,
+                                    partition,
+                                    queued.is_empty(),
+                                    sampled,
+                                ) {
+                                    Ok(crate::distributed::tcp::LeasedSubmit::Submitted(id)) => {
+                                        record_lease_reservations(
+                                            &mut client,
+                                            &mut allocations,
+                                            &worker_accounting,
+                                        );
+                                        if let Some(counters) = client.live_counters() {
+                                            counters.record_submit_ready_left(left, frame_full);
+                                        }
+                                        // One sampled request per frame, as one owner
+                                        // append request was before R3.
+                                        if profile_enabled {
+                                            profile_requests += 1;
+                                            write_profile.lock().sampled_requests += 1;
+                                        }
+                                        // The frame's caller handles live in its
+                                        // slot from here until the release walk
+                                        // exports them with its receipts.
+                                        if let Err(error) =
+                                            client.attach_leased_members(id, &mut members)
+                                        {
+                                            let message = error.to_string();
+                                            for (version, _, reply) in members {
+                                                let _ = reply.send(Err(LocalDbError::unknown(
+                                                    version, &message,
+                                                )));
+                                            }
+                                            client.record_live_write_error();
+                                            record_first_failure(
+                                                &first_failure,
+                                                Some(partition),
+                                                None,
+                                                "leased_slot",
+                                                &error,
+                                            );
+                                            failure
+                                                .store(true, std::sync::atomic::Ordering::Release);
+                                            break;
+                                        }
+                                        submitted_frame = true;
+                                    }
+                                    Ok(crate::distributed::tcp::LeasedSubmit::Deferred(
+                                        batches,
+                                    )) => {
+                                        deferred = Some((epoch, batches, members));
+                                    }
+                                    Err(error) => {
+                                        deferred = Some((epoch, FrameBatches::new(), members));
+                                        client.record_live_write_error();
+                                        let stage = leased_failure_stage(&mut client, "live_group");
+                                        record_first_failure(
+                                            &first_failure,
+                                            Some(partition),
+                                            Some(first),
+                                            stage,
+                                            &error,
+                                        );
+                                        failure.store(true, std::sync::atomic::Ordering::Release);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        // Publish the harvested receipts, after the submission
+                        // F1a moved in front of it.
+                        if let Err(error) = release_leased_replies(
+                            &mut released,
+                            client.drain_released_members(),
+                            &write_timeline,
+                        ) {
+                            record_first_failure(
+                                &first_failure,
+                                Some(partition),
+                                first_unresolved_leased(&client, None),
+                                "leased_release_order",
+                                &error,
+                            );
+                            client.record_live_write_error();
+                            failure.store(true, std::sync::atomic::Ordering::Release);
+                            break;
+                        }
+                        // Adoption follows publication. `written_end` advances
+                        // only on harvested completions, so a request never names
+                        // a frame whose write landed unobserved.
+                        let result = (|| {
                             if client.leased_adoption_pending() {
                                 client.progress_session()?;
                                 // A refusal here is the owner's verdict and
@@ -286,13 +665,15 @@ impl ClientWorker {
                                 // resumes inside the step.
                                 client.leased_step(
                                     crate::distributed::tcp::BreakKind::Session,
+                                    "harvest_adoption",
                                     |client| client.harvest_leased_adoption(),
                                 )?;
                             }
                             if matches!(queued.front(), Some(WorkerItem::Append(..)) | None) {
                                 client.leased_step(
                                     crate::distributed::tcp::BreakKind::Session,
-                                    |client| client.submit_leased_adoption(),
+                                    "submit_adoption",
+                                    |client| client.submit_leased_adoption(false),
                                 )?;
                             }
                             Ok::<(), crate::distributed::tcp::TcpError>(())
@@ -301,66 +682,90 @@ impl ClientWorker {
                             client.record_live_write_error();
                             // A failed write resume names its own stage, so the
                             // runbook can tell a broken link from a broken frame.
-                            let leased_failure_stage = if client.take_resume_failure() {
-                                "live_resume"
-                            } else {
-                                leased_failure_stage
-                            };
+                            let stage = leased_failure_stage(&mut client, "leased_adoption");
                             // Every frame still in flight has an unknown outcome.
                             record_first_failure(
                                 &first_failure,
                                 Some(partition),
                                 first_unresolved_leased(
-                                    &leased_replies,
+                                    &client,
                                     deferred.as_ref().map(|(_, _, members)| members),
                                 ),
-                                leased_failure_stage,
+                                stage,
                                 &error,
                             );
                             // Release publishes the fatal outcome to the authority.
                             failure.store(true, std::sync::atomic::Ordering::Release);
                             break;
                         }
+                        if submitted_frame {
+                            // This turn's frame is out and the harvested receipts
+                            // of its predecessor are published (F1a); the next
+                            // iteration harvests before submitting again, as one
+                            // frame per turn did before. A deferred frame falls
+                            // through to the wait below instead of spinning.
+                            continue;
+                        }
                         if client.leased_adoption_pending()
                             && client.leased_flights_in_flight() == 0
                             && !matches!(queued.front(), Some(WorkerItem::Append(..)))
                         {
-                            // The control slot progresses only on this thread. Do
-                            // not park forever on the command channel or spin on
-                            // an adoption: wake within 1 ms to drive its deadline.
+                            // The control slot progresses only on this thread:
+                            // wait for its reply or its deadline on the session
+                            // socket, and for a queue entry, a command or a
+                            // close on the eventfd they signal. The next turn
+                            // takes what woke it. The client stays locked: no
+                            // other exchange can start while the slot is taken.
                             // A guard regression would wait here with a frame in flight.
                             #[cfg(test)]
                             if client.leased_flights_in_flight() != 0 {
                                 client.leased_test_note_flight_adoption_wait();
                             }
-                            if !worker_queue.park() && !queue_credit_blocked {
+                            // With credit blocked a READY entry cannot be taken
+                            // either, so waiting without its wake is correct.
+                            if !worker_queue.park(WaitAt::Io) && !queue_credit_blocked {
                                 continue;
                             }
-                            drop(client);
                             if controls.len() == queue_capacity {
-                                // Receive no more controls while local metadata
-                                // is full, but keep the 1 ms cadence: no reply
-                                // wakes this thread, and this thread alone
-                                // drives and harvests the adoption and its
-                                // deadline.
-                                receiver.park_full_timeout(Duration::from_millis(1));
-                                worker_queue.unpark();
-                                continue;
+                                receiver.note_full_park();
+                            } else if !disconnected
+                                && queued.len() + controls.len() < queue_capacity
+                            {
+                                // A ring progress pass may have consumed the
+                                // signal of a command sent since this turn's
+                                // poll: look at the channel before sleeping.
+                                match receiver.try_recv() {
+                                    Ok(ordered) => {
+                                        if !matches!(ordered.command, Command::QueueReady) {
+                                            controls.push_back(ordered);
+                                        }
+                                        worker_queue.unpark();
+                                        continue;
+                                    }
+                                    Err(mpsc::TryRecvError::Empty) => {}
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        disconnected = true;
+                                        worker_queue.unpark();
+                                        continue;
+                                    }
+                                }
                             }
-                            if disconnected || queued.len() + controls.len() >= queue_capacity {
-                                // Keep the bounded FIFO intact while a command
-                                // waits for the adoption slot, without a CQ spin.
-                                thread::park_timeout(Duration::from_millis(1));
-                                worker_queue.unpark();
-                                continue;
-                            }
-                            match receiver.recv_timeout(Duration::from_millis(1)) {
-                                Ok(ordered) if matches!(ordered.command, Command::QueueReady) => {}
-                                Ok(ordered) => controls.push_back(ordered),
-                                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                                Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
-                            }
+                            // Nothing between the channel check and this wait
+                            // reads the eventfd.
+                            let waited = client.wait_session_reply_or_wake(worker_wake_fd);
                             worker_queue.unpark();
+                            if let Err(error) = waited {
+                                client.record_live_write_error();
+                                record_first_failure(
+                                    &first_failure,
+                                    Some(partition),
+                                    first_unresolved_leased(&client, None),
+                                    "leased_adoption_wait",
+                                    &error,
+                                );
+                                failure.store(true, std::sync::atomic::Ordering::Release);
+                                break;
+                            }
                             continue;
                         }
                     }
@@ -371,29 +776,73 @@ impl ClientWorker {
                         && client.leased_flights_in_flight() == 0
                         && deferred.is_none()
                     {
-                        if !worker_queue.park() {
+                        // Opt-in bounded inbox spin, before `park` stores the
+                        // parked flag: a producer that publishes READY inside
+                        // the window then finds no parked waiter and skips its
+                        // wake and unpark. The owner client is released first,
+                        // because the inline publication path takes that mutex
+                        // and a producer that publishes READY needs only the
+                        // queue. A control message arriving inside the window
+                        // waits at most the budget. Zero (the default) keeps
+                        // the original park order below, unchanged.
+                        if !policy.inbox_spin.is_zero() {
+                            let counters = client.live_counters().cloned();
+                            drop(client);
+                            if worker_queue.spin_ready(policy.inbox_spin) {
+                                if let Some(counters) = &counters {
+                                    counters.record_leased_inbox_spin_hit();
+                                }
+                                worker_queue.unpark();
+                                continue;
+                            }
+                            if let Some(counters) = &counters {
+                                counters.record_leased_inbox_spin_skip();
+                            }
+                            if !worker_queue.park(WaitAt::Thread) {
+                                continue;
+                            }
+                            if controls.len() == queue_capacity {
+                                receiver.park_full();
+                            } else {
+                                match receiver.park_recv() {
+                                    Ok(ordered)
+                                        if matches!(ordered.command, Command::QueueReady) => {}
+                                    Ok(ordered) => controls.push_back(ordered),
+                                    Err(mpsc::TryRecvError::Empty) => {}
+                                    Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
+                                }
+                            }
+                            worker_queue.unpark();
+                            continue;
+                        }
+                        if !worker_queue.park(WaitAt::Thread) {
                             continue;
                         }
                         drop(client);
                         if controls.len() == queue_capacity {
                             receiver.park_full();
                         } else {
-                            match receiver.recv() {
+                            match receiver.park_recv() {
                                 Ok(ordered) if matches!(ordered.command, Command::QueueReady) => {}
                                 Ok(ordered) => controls.push_back(ordered),
-                                Err(_) => disconnected = true,
+                                Err(mpsc::TryRecvError::Empty) => {}
+                                Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
                             }
                         }
                         worker_queue.unpark();
                         continue;
                     }
-                    if let Some((epoch, batches, members)) = deferred.take() {
+                    if let Some((epoch, batches, mut members)) = deferred.take() {
+                        let sampled = members
+                            .iter()
+                            .any(|(_, _, completion)| completion.sampled());
                         match client.submit_leased_group(
                             epoch,
                             batches,
                             &write_timeline,
                             partition,
                             queued.is_empty(),
+                            sampled,
                         ) {
                             Ok(crate::distributed::tcp::LeasedSubmit::Submitted(id)) => {
                                 record_lease_reservations(
@@ -408,14 +857,30 @@ impl ClientWorker {
                                     profile_requests += 1;
                                     write_profile.lock().sampled_requests += 1;
                                 }
-                                leased_replies.push_back((id, members));
+                                if let Err(error) = client.attach_leased_members(id, &mut members) {
+                                    let message = error.to_string();
+                                    for (version, _, reply) in members {
+                                        let _ = reply
+                                            .send(Err(LocalDbError::unknown(version, &message)));
+                                    }
+                                    client.record_live_write_error();
+                                    record_first_failure(
+                                        &first_failure,
+                                        Some(partition),
+                                        None,
+                                        "leased_slot",
+                                        &error,
+                                    );
+                                    failure.store(true, std::sync::atomic::Ordering::Release);
+                                    break;
+                                }
                                 continue;
                             }
                             Ok(crate::distributed::tcp::LeasedSubmit::Deferred(batches)) => {
                                 deferred = Some((epoch, batches, members));
                             }
                             Err(error) => {
-                                deferred = Some((epoch, Vec::new(), members));
+                                deferred = Some((epoch, FrameBatches::new(), members));
                                 client.record_live_write_error();
                                 let stage = leased_failure_stage(&mut client, "live_group");
                                 record_first_failure(
@@ -430,221 +895,33 @@ impl ClientWorker {
                             }
                         }
                     }
+                    // Wait for a completion only when this turn cannot make
+                    // progress. A deferred frame needs a free slot and a full
+                    // window has none to give. A queued control is progress:
+                    // it drains the flights itself, so the "front is not an
+                    // append" park is dropped while the window has room.
                     if client.leased_flights_in_flight() != 0
                         && (deferred.is_some()
-                            || !matches!(queued.front(), Some(WorkerItem::Append(..)))
-                            || client.leased_flights_in_flight() >= client.leased_write_window())
+                            || client.leased_flights_in_flight() >= client.leased_write_window()
+                            || !matches!(queued.front(), Some(WorkerItem::Control(_))))
                     {
-                        if !worker_queue.park() && !queue_credit_blocked {
+                        if !worker_queue.park(WaitAt::Io) && !queue_credit_blocked {
                             continue;
                         }
-                        let waited = client.wait_leased_flights(true);
+                        let waited = client.wait_leased_flights();
                         worker_queue.unpark();
                         if let Err(error) = waited {
-                            client.record_live_write_error();
-                            let stage = leased_failure_stage(&mut client, "live_group");
-                            record_first_failure(
+                            note_leased_wait_failure(
+                                &mut client,
                                 &first_failure,
-                                Some(partition),
-                                first_unresolved_leased(
-                                    &leased_replies,
-                                    deferred.as_ref().map(|(_, _, members)| members),
-                                ),
-                                stage,
+                                partition,
+                                deferred.as_ref().map(|(_, _, members)| members),
+                                failure.as_ref(),
                                 &error,
                             );
-                            failure.store(true, std::sync::atomic::Ordering::Release);
                             break;
                         }
                         continue;
-                    }
-                    // Merge ready same-epoch appends without crossing a control
-                    // barrier. Leased frames use the configured completion window.
-                    if client.live_nvme_configured()
-                        && deferred.is_none()
-                        && client.leased_flights_in_flight() < client.leased_write_window()
-                        // A sampled profile stops dispatch at its limit until
-                        // the capture below has closed it.
-                        && (!profile_enabled || profile_requests < write_profile_limit)
-                        && let Some(WorkerItem::Append(batches, _)) = queued.front()
-                    {
-                        let epoch = batches[0].version().epoch;
-                        if write_profile_limit > 0 && !profile_attempted {
-                            profile_attempted = true;
-                            if let Err(error) = settle_leased_for_control(
-                                &mut client,
-                                &mut released,
-                                &mut leased_replies,
-                                &write_timeline,
-                            ) {
-                                client.record_live_write_error();
-                                record_first_failure(
-                                    &first_failure,
-                                    Some(partition),
-                                    first_unresolved_leased(&leased_replies, None),
-                                    "leased_profile",
-                                    &error,
-                                );
-                                failure.store(true, std::sync::atomic::Ordering::Release);
-                                break;
-                            }
-                            match client.connection_profile(true, false) {
-                                Ok(_) => profile_enabled = true,
-                                Err(_) => record_write_profile_error(&write_profile, true),
-                            }
-                        }
-                        if policy.leased_submit_redrain
-                            && !crate::distributed::storage::baseline_write_path()
-                        {
-                            // Last-moment merge: take groups that became READY
-                            // after this turn's drain. Re-poll first, as at the
-                            // top of the turn: the fresh allocation snapshot and
-                            // every control sent before it are captured
-                            // together, so a newer entry can never pass a
-                            // control. An empty or ALLOCATED head ends it at
-                            // once; a lone batch is never held back. Disabled,
-                            // the frame carries only the top-of-turn drain.
-                            let (fresh, closed) = receiver.poll(
-                                &worker_queue,
-                                queue_capacity.saturating_sub(queued.len() + controls.len()),
-                                |ordered| {
-                                    if !matches!(ordered.command, Command::QueueReady) {
-                                        controls.push_back(ordered);
-                                    }
-                                },
-                            );
-                            disconnected |= closed;
-                            let control = controls.front().map(|control| control.before_owner_seq);
-                            for _ in 0..queue_capacity {
-                                match take_ready_group(
-                                    &client,
-                                    &worker_queue,
-                                    control.unwrap_or(fresh),
-                                    control.is_some(),
-                                    &policy,
-                                    &worker_accounting,
-                                    &completion,
-                                ) {
-                                    Ok(GroupDrain::Ready(group)) => {
-                                        trace_worker_dequeue(&write_timeline, partition, &group);
-                                        queued.push_back(group);
-                                    }
-                                    Ok(GroupDrain::Empty | GroupDrain::CreditBlocked) => break,
-                                    Err(error) => {
-                                        record_first_failure(
-                                            &first_failure,
-                                            Some(partition),
-                                            None,
-                                            "owner_queue",
-                                            &error,
-                                        );
-                                        failure.store(true, std::sync::atomic::Ordering::Release);
-                                        completion.failed(partition, &[], error);
-                                        break 'worker;
-                                    }
-                                }
-                            }
-                        }
-                        let budget = client.live_group_budget();
-                        let mut take = 0usize;
-                        let mut count = 0usize;
-                        let mut frame_full = false;
-                        let mut payload = crate::distributed::tcp::LiveGroupBudget::EMPTY_PAYLOAD;
-                        for command in &queued {
-                            let WorkerItem::Append(batches, _) = command else {
-                                break;
-                            };
-                            if batches[0].version().epoch != epoch {
-                                break;
-                            }
-                            match budget.extend(count, payload, batches) {
-                                Some((next_count, next_payload)) => {
-                                    count = next_count;
-                                    payload = next_payload;
-                                    take += 1;
-                                }
-                                // The first group is sent alone even if it exceeds the
-                                // budget, so the owner reports the real limit error.
-                                None if take == 0 => {
-                                    take = 1;
-                                    break;
-                                }
-                                None => {
-                                    frame_full = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if take != 0 {
-                            let mut merged = Vec::new();
-                            let mut members: LeasedMembers = Vec::with_capacity(take);
-                            for _ in 0..take {
-                                let Some(WorkerItem::Append(batches, reply)) = queued.pop_front()
-                                else {
-                                    unreachable!("append queue front changed");
-                                };
-                                members.push((batches[0].version(), batches.len(), reply));
-                                if merged.is_empty() {
-                                    // Transfer the first command's allocation with its batches.
-                                    merged = batches;
-                                } else {
-                                    merged.extend(batches);
-                                }
-                            }
-                            let first = members[0].0;
-                            // READY entries before the first ordered control.
-                            let left = write_core::worker_group::ready_left(
-                                &worker_queue,
-                                controls
-                                    .front()
-                                    .map_or(u64::MAX, |control| control.before_owner_seq),
-                                &policy,
-                                &queued,
-                            );
-                            match client.submit_leased_group(
-                                epoch,
-                                merged,
-                                &write_timeline,
-                                partition,
-                                queued.is_empty(),
-                            ) {
-                                Ok(crate::distributed::tcp::LeasedSubmit::Submitted(id)) => {
-                                    record_lease_reservations(
-                                        &mut client,
-                                        &mut allocations,
-                                        &worker_accounting,
-                                    );
-                                    if let Some(counters) = client.live_counters() {
-                                        counters.record_submit_ready_left(left, frame_full);
-                                    }
-                                    // One sampled request per frame, as one owner
-                                    // append request was before R3.
-                                    if profile_enabled {
-                                        profile_requests += 1;
-                                        write_profile.lock().sampled_requests += 1;
-                                    }
-                                    leased_replies.push_back((id, members));
-                                }
-                                Ok(crate::distributed::tcp::LeasedSubmit::Deferred(batches)) => {
-                                    deferred = Some((epoch, batches, members));
-                                }
-                                Err(error) => {
-                                    deferred = Some((epoch, Vec::new(), members));
-                                    client.record_live_write_error();
-                                    let stage = leased_failure_stage(&mut client, "live_group");
-                                    record_first_failure(
-                                        &first_failure,
-                                        Some(partition),
-                                        Some(first),
-                                        stage,
-                                        &error,
-                                    );
-                                    failure.store(true, std::sync::atomic::Ordering::Release);
-                                    break;
-                                }
-                            }
-                            continue;
-                        }
                     }
 
                     let mut progressed = false;
@@ -665,9 +942,6 @@ impl ClientWorker {
                                 WorkerItem::Append(batches, reply) => {
                                     let first = batches[0].version();
                                     let _ = reply.send(Err(LocalDbError::unknown(first, &message)));
-                                }
-                                WorkerItem::Control(Command::Stats(reply)) => {
-                                    let _ = reply.send(Err(LocalDbError::new(&message)));
                                 }
                                 WorkerItem::Control(Command::ArmProfile(_, reply))
                                 | WorkerItem::Control(Command::OwnerTimelineArm(_, reply))
@@ -698,17 +972,14 @@ impl ClientWorker {
                     if profile_enabled && profile_requests >= write_profile_limit {
                         // The capture is a control exchange: settle the sampled
                         // frames and their adoption first, as for FinishProfile.
-                        if let Err(error) = settle_leased_for_control(
-                            &mut client,
-                            &mut released,
-                            &mut leased_replies,
-                            &write_timeline,
-                        ) {
+                        if let Err(error) =
+                            settle_leased_for_control(&mut client, &mut released, &write_timeline)
+                        {
                             client.record_live_write_error();
                             record_first_failure(
                                 &first_failure,
                                 Some(partition),
-                                first_unresolved_leased(&leased_replies, None),
+                                first_unresolved_leased(&client, None),
                                 "leased_profile",
                                 &error,
                             );
@@ -724,20 +995,14 @@ impl ClientWorker {
                     }
 
                     match queued.front() {
-                        Some(WorkerItem::Control(Command::Stats(_)))
-                        | Some(WorkerItem::Control(Command::OwnerTimelineArm(_, _)))
+                        Some(WorkerItem::Control(Command::OwnerTimelineArm(_, _)))
                         | Some(WorkerItem::Control(Command::Seal(_, _)))
                         | Some(WorkerItem::Control(Command::ArmProfile(_, _)))
                         | Some(WorkerItem::Control(Command::FinishProfile(_)))
                         | Some(WorkerItem::Control(Command::DrainTo(..)))
                         | Some(WorkerItem::Control(Command::Control(_))) => {
                             if let Some(command) = queued.front()
-                                && !prepare_leased_command(
-                                    &mut client,
-                                    command,
-                                    &mut released,
-                                    &mut leased_replies,
-                                )
+                                && !prepare_leased_command(&mut client, command, &mut released)
                             {
                                 break;
                             }
@@ -761,16 +1026,12 @@ impl ClientWorker {
                                     allocations.drain_to(target);
                                     let _ = ack.send(Ok(()));
                                 }
-                                Command::Stats(reply) => {
-                                    let _ =
-                                        reply.send(client.stats().map_err(LocalDbError::component));
-                                }
                                 Command::OwnerTimelineArm(limit, reply) => {
-                                    let _ = reply.send(
-                                        client
-                                            .owner_timeline_arm(limit)
-                                            .map_err(LocalDbError::component),
-                                    );
+                                    let result = client
+                                        .owner_timeline_arm(limit)
+                                        .map(|()| client.leased_tail_arm(limit))
+                                        .map_err(LocalDbError::component);
+                                    let _ = reply.send(result);
                                 }
                                 Command::Seal(epoch, reply) => {
                                     let _ = reply
@@ -845,7 +1106,13 @@ impl ClientWorker {
                         &first_failure,
                         "leased worker stopped with unknown write outcome",
                     );
-                    for (_, members) in leased_replies.drain(..) {
+                    // Every frame still in the ring, and every walk whose
+                    // receipts were not yet handed to publication, resolves
+                    // its callers as unknown. Take them under the lock, then
+                    // reply after it is released: a reply runs caller and
+                    // publisher callbacks that must not run under this mutex.
+                    let unresolved = worker_client.lock().take_unresolved_members();
+                    for members in unresolved {
                         for (version, _, reply) in members {
                             let _ = reply.send(Err(LocalDbError::unknown(version, &message)));
                         }
@@ -891,6 +1158,7 @@ impl ClientWorker {
         sender.set_worker(thread.thread().clone());
         Ok(Self {
             client,
+            granted_end,
             sender: Some(Arc::new(sender)),
             worker_wake,
             thread: Mutex::new(Some(thread)),
@@ -909,3 +1177,6 @@ impl ClientWorker {
         })
     }
 }
+
+#[cfg(test)]
+mod seal_policy_tests;

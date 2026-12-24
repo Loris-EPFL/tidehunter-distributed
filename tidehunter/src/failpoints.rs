@@ -20,6 +20,7 @@ impl Default for FailPoint {
 }
 
 impl FailPoint {
+    #[cfg(feature = "experimental-distributed")]
     pub fn from_fn(fp: impl Fn() + Send + Sync + 'static) -> Self {
         Self { fp: Box::new(fp) }
     }
@@ -48,6 +49,19 @@ impl FailPoint {
         let fp = Box::new(move || {
             let _: usize = arrivals.fetch_add(1, Ordering::SeqCst);
             latch.latch();
+        });
+        Self { fp }
+    }
+
+    /// Like [`Self::latch_counting`] for the calls from the `n`-th on,
+    /// counting from 0; the earlier ones pass.
+    pub fn latch_counting_from(n: usize, latch: Latch, arrivals: Arc<AtomicUsize>) -> Self {
+        let calls = AtomicUsize::new(0);
+        let fp = Box::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) >= n {
+                let _: usize = arrivals.fetch_add(1, Ordering::SeqCst);
+                latch.latch();
+            }
         });
         Self { fp }
     }

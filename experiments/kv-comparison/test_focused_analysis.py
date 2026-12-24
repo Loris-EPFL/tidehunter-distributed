@@ -112,6 +112,64 @@ class FocusedAnalysisTests(unittest.TestCase):
                 markdown_header = (output / (name + '.md')).read_text().splitlines()[5]
                 self.assertEqual(set(markdown_header.strip(' |').split(' | ')), fields)
 
+    def test_w4_floor_tables_expand_points_and_bandwidth(self):
+        fio = {'case_id': 'fio-multi', 'case_kind': 'fio_floor', 'group': 'G11N',
+               'backend': 'tidehunter_nvme_rdma', 'repeat': 0, 'value_size': 4096,
+               'fio': {'location': 'nvmeof_namespace', 'block_bytes': 4096,
+                       'queue_depth': 32, 'controllers': 2, 'runtime_seconds': 10,
+                       'direct': True, 'pattern': 'randread'}}
+        net = {'case_id': 'net-bw', 'case_kind': 'net_floor', 'group': 'G11N',
+               'backend': 'tidehunter_nvme_rdma', 'repeat': 0, 'value_size': 4096,
+               'net': {'tool': 'ib_read_bw', 'mode': 'polled', 'interface': 'rdma0',
+                       'provider': None, 'endpoint': None, 'sizes': [4096],
+                       'iterations': 100, 'warmup': 0, 'peer_index': 0, 'qps': 4}}
+        jobs = [fio, net]
+        point = {'elapsed_seconds': 10, 'read_ios': 200000,
+                 'read_bytes': 200000 * 4096, 'effective_depth': 32,
+                 'latency_ns': {'p50': 30000, 'p99': 90000, 'p999': 120000}}
+        cases = [
+            {'case_id': 'fio-multi', 'job': fio, 'status': 'completed',
+             'focused_evidence': {'fio_result': {
+                 'schema_version': 2, 'location': 'nvmeof_namespace', 'controllers': 2,
+                 'queue_depth': 32, 'block_bytes': 4096, 'qualification': {'qualified': True},
+                 'points': [{**point, 'controller_index': 0},
+                            {**point, 'controller_index': 1}]}},
+             'history_prewarm_qualification': None, 'interference_route_qualification': None,
+             'sealed_read_accounting': None, 'target_io_qualification': None,
+             'hybrid_put_qualification': None, 'media_qualification': None},
+            {'case_id': 'net-bw', 'job': net, 'status': 'completed',
+             'focused_evidence': {'net_floor_result': {'tool': 'ib_read_bw', 'runs': [
+                 {'size_bytes': 4096, 'status': 'completed',
+                  'latency_semantics': 'round_trip',
+                  'latency_us': dict.fromkeys(('min', 'p50', 'avg', 'p90', 'p99', 'p999',
+                                               'max', 'stdev')),
+                  'qps': 4,
+                  'bandwidth': {'peak_mbps': 12000.0, 'average_mbps': 11000.0,
+                                'msgrate_mps': 2.75, 'iterations_observed': 100}}]}}},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            export, report = root / 'export', root / 'report'
+            export.mkdir()
+            report.mkdir()
+            (export / 'matrix.json').write_text(json.dumps({'jobs': jobs}))
+            (report / 'comparison.json').write_text(json.dumps({'cases': cases}))
+            tables = focused_analysis.generate(export, report, root / 'output')['tables']
+            fio_rows = sorted(tables['fio_floor'], key=lambda r: r['controller_index'])
+            self.assertEqual([r['controller_index'] for r in fio_rows], [0, 1])
+            for row in fio_rows:
+                self.assertEqual(row['iops'], 20000)
+                self.assertEqual(row['p50_us'], 30)
+                self.assertEqual(row['requested_depth'], 32)
+                self.assertEqual(row['verdict'], 'qualified')
+            net_rows = tables['net_floor']
+            self.assertEqual(len(net_rows), 1)
+            self.assertEqual(net_rows[0]['qps'], 4)
+            self.assertEqual(net_rows[0]['bw_peak_mbps'], 12000.0)
+            self.assertEqual(net_rows[0]['bw_average_mbps'], 11000.0)
+            self.assertEqual(net_rows[0]['bw_msgrate_mps'], 2.75)
+            self.assertIsNone(net_rows[0]['p50_us'])
+
     def test_ssd_unimodal_and_empty_log(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'lat.log'

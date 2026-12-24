@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -186,6 +187,92 @@ class SelectedBackendRuntimeTests(unittest.TestCase):
                 patch('cloud_controller.validate_read_tier_memory'):
             self.assertIs(runtime.validate_controller_config(controller), controller)
 
+    def test_paper_replica_owners_get_the_host_memory_not_the_campaign_default(self):
+        # At the 16 GiB default every distributed paper owner reached its cap
+        # and the 64 B fill failed; other campaigns keep the default.
+        import cloud_package
+        import manual_campaign
+        manifest = dict(revision='b'*40, source_sha256='a'*64,
+                        binary_sha256='c'*64, binary_blake2b512='d'*128,
+                        build_profile='focused', features=cloud_package.FOCUSED_FEATURES,
+                        files={'source/experiments/kv-comparison/nvme_campaign_owner.py': {}})
+        expected = (runtime.MACHINE_RAM_MIB['z4m-highmem-16'] - runtime.REPLAY_HOST_RESERVE_MIB, 16384)
+        for selection, memory in zip(('campaign_b_w4_paper_dist', 'campaign_b_w1'), expected):
+            with self.subTest(selection=selection):
+                config = dict(package_root='/package', package={'source_revision': 'b'*40},
+                              source_sha256='a'*64, spec=manual_campaign.REVIEWED_SPECS[selection],
+                              fleet=fleet()[:2], run_id='bench-'+'1'*16, machine_type='z4m-highmem-16',
+                              bucket='bucket', project_number='1', deadline_utc=deadline())
+                with patch.object(Path, 'read_text', return_value=json.dumps(manifest)):
+                    controller = runtime._controller_config(config)
+                self.assertEqual(controller['fleet']['server_memory_mib'], memory)
+                self.assertEqual(controller['fleet']['client_memory_mib'], 16384)
+
+    def test_device_tier_dist_coordinator_memory_and_native_cgroup(self):
+        import cloud_controller
+        import device_tier_campaign
+        manifest = dict(revision='b'*40, source_sha256='a'*64,
+                        binary_sha256='c'*64, binary_blake2b512='d'*128,
+                        features=[],
+                        files={'source/experiments/kv-comparison/nvme_campaign_owner.py': {}})
+        for selection, server_expected, client_expected in (
+                (device_tier_campaign.DIST, 108 * 1024, 101 * 1024),
+                (device_tier_campaign.NATIVE, 101 * 1024, 101 * 1024)):
+            spec = device_tier_campaign.cloud_spec(selection)
+            config = dict(package_root='/package', package={'source_revision': 'b'*40},
+                          source_sha256='a'*64, spec=spec, fleet=fleet(),
+                          run_id='bench-'+'1'*16, machine_type='z4m-highmem-16',
+                          bucket='bucket', project_number='1', deadline_utc=deadline())
+            with self.subTest(selection=selection), \
+                    patch.object(Path, 'read_text', return_value=json.dumps(manifest)):
+                controller = runtime._controller_config(config)
+            self.assertEqual(controller['fleet']['client_memory_mib'], client_expected)
+            self.assertEqual(controller['fleet']['server_memory_mib'], server_expected)
+        # Reservation math with the wide host's measured MemTotal and 2 MiB
+        # hugepages: normal memory left is cache + measured process reserve +
+        # 4 GiB kernel + the owner kswapd free floor.
+        mem_total = 128_182_878_208
+        hugepage = 2 * 1024**2
+        dist = device_tier_campaign.cloud_spec(device_tier_campaign.DIST)
+        owner = dist['host_setup']
+        self.assertEqual(cloud_controller.host_setup_process_reserve(
+            owner, False, 0), device_tier_campaign.OWNER_PROCESS_RESERVE_BYTES)
+        self.assertEqual(cloud_controller.host_setup_min_free(owner, False, 0),
+                         device_tier_campaign.OWNER_MIN_FREE_BYTES)
+        self.assertEqual(device_tier_campaign.OWNER_MIN_FREE_BYTES, 1024**3)
+        pages = cloud_controller.host_setup_pages(
+            mem_total, hugepage, owner['owner_page_cache_bytes'],
+            cloud_controller.host_setup_process_reserve(owner, False, 0),
+            cloud_controller.host_setup_min_free(owner, False, 0))
+        self.assertGreater(pages, 0)
+        normal = mem_total - pages * hugepage
+        target = (device_tier_campaign.OWNER_PAGE_CACHE_BYTES
+                  + device_tier_campaign.OWNER_PROCESS_RESERVE_BYTES
+                  + 4 * 1024**3 + device_tier_campaign.OWNER_MIN_FREE_BYTES)
+        self.assertGreaterEqual(normal, target)
+        self.assertLess(normal - target, hugepage)
+        self.assertEqual(target, device_tier_campaign.OWNER_NORMAL_MEMORY_BYTES)
+        self.assertEqual(cloud_controller.host_setup_min_free(
+            dist['host_setup'], False, -1), 0)
+        self.assertEqual(cloud_controller.host_setup_min_free(
+            device_tier_campaign.cloud_spec(device_tier_campaign.NATIVE)['host_setup'],
+            True, 0), 0)
+        native = device_tier_campaign.cloud_spec(device_tier_campaign.NATIVE)
+        twin = native['host_setup']
+        self.assertEqual(cloud_controller.host_setup_process_reserve(
+            twin, True, -1), device_tier_campaign.NATIVE_PROCESS_RESERVE_BYTES)
+        pages = cloud_controller.host_setup_pages(
+            mem_total, hugepage, twin['twin_page_cache_bytes'],
+            cloud_controller.host_setup_process_reserve(twin, True, -1),
+            cloud_controller.host_setup_min_free(twin, True, -1))
+        normal = mem_total - pages * hugepage
+        target = (device_tier_campaign.NATIVE_PAGE_CACHE_BYTES
+                  + device_tier_campaign.NATIVE_PROCESS_RESERVE_BYTES + 4 * 1024**3)
+        self.assertGreaterEqual(normal, target)
+        self.assertLess(normal - target, hugepage)
+        self.assertEqual(target, 101 * 1024**3)
+        self.assertEqual(native['fleet_memory_mib'], 101 * 1024)
+
     def test_f7_preparation_requires_only_tidehunter_features(self):
         import cloud_package
         import manual_campaign
@@ -249,6 +336,21 @@ class NvmetFixRuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'loaded nvmet identity'):
                 runtime.admit_nvmet_fix(config, host, admission)
         self.assertIsNone(runtime.admit_nvmet_fix(config, host, {}))
+
+    def test_rehearsal_runtime_requires_the_local_control_plane(self):
+        rehearsal = {'nvmet_srcversion': 'ABC', 'owner_nonce': 'n'}
+        config = {'run_id': 'run', 'rehearsal': rehearsal}
+        host = {'name': 'run-1', 'id': '101'}
+        admission = {'nvmet_fix': {'module_sha256': 'a' * 64}}
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('TIDEHUNTER_REHEARSAL_API', None)
+            with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'TIDEHUNTER_REHEARSAL_API'):
+                runtime.admit_nvmet_fix(config, host, admission)
+        with patch.dict(os.environ, {'TIDEHUNTER_REHEARSAL_API': 'http://127.0.0.1:8080'}), \
+                patch.object(Path, 'read_text', return_value='ABC'):
+            loaded = runtime.admit_nvmet_fix(config, host, admission)
+        self.assertEqual(loaded['loaded']['loaded_nvmet']['srcversion'], 'ABC')
+        self.assertEqual(loaded['loaded']['guest']['owner_nonce'], 'n')
 
 
 class RemoteOwnerTraceEnvelopeTests(unittest.TestCase):
@@ -613,6 +715,68 @@ class MailboxTests(unittest.TestCase):
             with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'active RDMA'):
                 runtime.admit_fabrics(config, 0, {}, '/tmp')
 
+    def test_the_coordinator_is_admitted_only_without_foreign_controllers(self):
+        config = {'spec': {'backends': ['tidehunter_nvme_rdma']},
+                  'platform': {'runtime': {'fleet': fleet()}}}
+        addresses = json.dumps([{'ifname': 'eth1', 'addr_info': [{'local': '10.1.0.1'}]}])
+        with tempfile.TemporaryDirectory() as temp:
+            controllers = Path(temp)
+            for name, nqn in (('nvme0', 'nqn.2019-10.com.google:local-ssd'),
+                              ('nvme1', 'nqn.2026-01.local.tidehunter:db-07-p00000000-e01')):
+                (controllers / name).mkdir()
+                (controllers / name / 'subsysnqn').write_text(nqn + '\n')
+
+            def admit():
+                with patch('shutil.which', return_value='/usr/bin/nvme'), \
+                     patch.object(Path, 'is_dir', return_value=True), \
+                     patch.object(Path, 'is_char_device', return_value=True), \
+                     patch('subprocess.run',
+                           return_value=SimpleNamespace(returncode=0, stdout='configfs')), \
+                     patch('subprocess.check_output',
+                           side_effect=['link rdma0/1 state ACTIVE netdev eth1', addresses]), \
+                     patch.object(runtime, 'NVME_CONTROLLERS', controllers), \
+                     patch.object(runtime, 'nvme_multipath', return_value='Y'), \
+                     patch.object(runtime, 'block_autoconnect', return_value={'stafd': 'absent'}):
+                    return runtime.admit_fabrics(config, -1, {}, '/tmp')
+
+            with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'nvme1 nqn.2026-01'):
+                admit()
+            (controllers / 'nvme1' / 'subsysnqn').unlink()
+            # Native multipath is recorded, never refused.
+            proof = admit()
+        self.assertEqual((proof['nvme_core_multipath'], proof['autoconnect']),
+                         ('Y', {'stafd': 'absent'}))
+
+    def test_automatic_connectors_are_masked_and_proved(self):
+        units = {'nvmf-autoconnect.service': ('loaded', 'inactive'),
+                 'stafd.service': ('loaded', 'active')}
+        stubborn = set()
+
+        def run(argv, **options):
+            unit = argv[2] if argv[1] == 'show' else argv[-1]
+            if argv[:2] == ['systemctl', 'mask'] and unit not in stubborn:
+                units[unit] = ('masked', 'inactive')
+            load, active = units.get(unit, ('not-found', 'inactive'))
+            return SimpleNamespace(returncode=0,
+                                   stdout=f'LoadState={load}\nActiveState={active}\n')
+
+        with tempfile.TemporaryDirectory() as temp:
+            etc, lib = Path(temp) / 'etc', Path(temp) / 'lib'
+            lib.mkdir()
+            (lib / '70-nvmf-autoconnect.rules').write_text('ACTION=="change"\n')
+            with patch.object(runtime, 'UDEV_RULE_DIRS', (etc, lib)), \
+                 patch('subprocess.run', run):
+                self.assertEqual(runtime.block_autoconnect(), {
+                    'nvmf-autoconnect.service': 'masked',
+                    'nvmefc-boot-connections.service': 'absent',
+                    'stafd.service': 'masked', 'stacd.service': 'absent',
+                    '70-nvmf-autoconnect.rules': 'masked'})
+                self.assertEqual(os.readlink(etc / '70-nvmf-autoconnect.rules'), os.devnull)
+                units['stafd.service'] = ('loaded', 'active')
+                stubborn.add('stafd.service')
+                with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'stafd.service still runs'):
+                    runtime.block_autoconnect()
+
     def test_live_rdma_also_loads_tcp_for_private_commissioning(self):
         config = {'spec': {'mode': 'standard-with-live-nvmeof',
                            'backends': ['tidehunter_nvme_rdma']},
@@ -641,26 +805,6 @@ class MailboxTests(unittest.TestCase):
              patch.object(Path, 'is_dir', return_value=False), \
              self.assertRaisesRegex(runtime.RuntimeSafetyError, 'configfs or initiator'):
             runtime.admit_fabrics(config, 0, {}, '/tmp')
-
-    def test_verbs_binds_each_host_without_mutating_case_defaults(self):
-        transport = {'kind': 'ofi', 'fabric': {'backend': 'verbs'}, 'security': 'trusted'}
-        config = {'fleet': {'coordinator': {'rdma_address': '10.1.0.1'},
-                            'nodes': [{'address': f'10.0.0.{i+2}', 'rdma_address': f'10.1.0.{i+2}'} for i in range(5)]}}
-        prepared = runtime.prepare_transport(config, {'transport': transport})
-        self.assertEqual(prepared['transport']['fabric']['source_address'], '10.1.0.1')
-        self.assertEqual([value['fabric']['source_address'] for value in prepared['owner_transports']],
-                         [f'10.1.0.{i+2}' for i in range(5)])
-        single = runtime.prepare_transport(config, {'transport': transport, 'addresses': ['10.0.0.2:9400']})
-        self.assertEqual([value['fabric']['source_address'] for value in single['owner_transports']],
-                         ['10.1.0.2'])
-        colocated = runtime.prepare_transport(config, {'transport': transport,
-            'addresses': ['10.0.0.2:' + str(9400 + i) for i in range(16)]})
-        self.assertEqual(len(colocated['owner_transports']), 16)
-        self.assertEqual({owner['fabric']['source_address'] for owner in colocated['owner_transports']}, {'10.1.0.2'})
-        self.assertEqual(transport, {'kind': 'ofi', 'fabric': {'backend': 'verbs'}, 'security': 'trusted'})
-        self.assertEqual(runtime.prepare_transport(config, {'transport': {'kind': 'tcp'}}),
-                         {'transport': {'kind': 'tcp'}})
-
 
     def test_valkey_rdma_requires_cm_and_its_admitted_nic(self):
         config = {'spec': {'backends': ['valkey_tcp', 'valkey_rdma']},
@@ -816,6 +960,7 @@ class MailboxTests(unittest.TestCase):
         import cloud_controller
         config = {'prefix': 'bench-0123456789abcdef',
                   'repository_root': '/tmp/source',
+                  'spec': {'backends': ['tidehunter_nvme_tcp']},
                   'fleet': {'client_cpus': 1, 'server_cpus': 1,
                             'client_memory_mib': 512, 'server_memory_mib': 512}}
         valid = {'executable': runtime.GUEST_PYTHON, 'yaml': '6.0.2',
@@ -841,11 +986,302 @@ class MailboxTests(unittest.TestCase):
                         runtime.admit_guest_unit(config, -1)
                 self.assertEqual(run.call_args.args[0], ['systemctl', 'stop',
                     cloud_controller.unit_name(config, 'startup-runtime-admission', 'client')])
+            # An RDMA campaign records each host's card limits and refuses a host
+            # whose owner unit cannot read them.
+            config['spec']['backends'] = ['tidehunter_nvme_rdma']
+            limits = 'hca_id:\tirdma0\n\tmax_qp:\t\t2044\n\tmax_mr:\t\t16383\n'
+            for devinfo, error in (([0, limits, ''], None), (None, 'owner service PATH'),
+                                   ([1, '', 'No IB devices found'], 'No IB devices'),
+                                   ([0, 'hca_id:\tirdma0\n\tmax_qp:\t\t2044\n', ''], 'max_mr')):
+                with self.subTest(devinfo=devinfo), patch.object(
+                        Path, 'read_text', return_value=json.dumps({**valid, 'ibv_devinfo': devinfo})):
+                    if error is None:
+                        proof = runtime.admit_guest_unit(config, 0)['process']
+                        self.assertEqual(proof['rdma_limits'], {'irdma0': {'max_qp': 2044, 'max_mr': 16383}})
+                    else:
+                        with self.assertRaisesRegex(runtime.RuntimeSafetyError, error):
+                            runtime.admit_guest_unit(config, 0)
 
 
 
 
 
 
-if __name__ == '__main__':
-    unittest.main()
+class IrqAffinityTests(unittest.TestCase):
+    """Opt-in irdma completion IRQ pinning over a fake sysfs and proc tree."""
+
+    # The PCI sysfs ABI names each msi_irqs entry after its IRQ and keeps the
+    # MSI type as the content; /proc/interrupts names the action. 128 is the
+    # admin vector, 131 a colocated LAN queue with a lowercase name. 129/130 are
+    # the indexed form, 132/133 the current BDF form, 134 the bare 5.15 form.
+    INTERRUPTS = (
+        '          128:  0  0  0  0  IR-PCI-MSIX-0000:3b:00.0    0-edge  irdma0-AEQ\n'
+        '          129:  0  0  0  0  IR-PCI-MSIX-0000:3b:00.0    1-edge  irdma0-CEQ0\n'
+        '          130:  0  0  0  0  IR-PCI-MSIX-0000:3b:00.0    2-edge  irdma0-AEQCEQ1\n'
+        '          131:  0  0  0  0  IR-PCI-MSIX-0000:3b:00.0    3-edge  ice-ceq0\n'
+        '          132:  0  0  0  0  IR-PCI-MSIX-0000:3b:00.0    4-edge  irdma-0000:3b:00.0-CEQ-0\n'
+        '          133:  0  0  0  0  IR-PCI-MSIX-0000:3b:00.0    5-edge  irdma-0000:3b:00.0-AEQCEQ-0\n'
+        '          134:  0  0  0  0  IR-PCI-MSIX-0000:3b:00.0    6-edge  CEQ\n'
+    )
+
+    def tree(self, root, irqs, interrupts=None):
+        vectors = root / 'sys/class/infiniband/irdma0/device/msi_irqs'
+        vectors.mkdir(parents=True, exist_ok=True)
+        for entry in vectors.iterdir():
+            entry.unlink()
+        for irq in irqs:
+            (vectors / str(irq)).write_text('msix\n')
+        (root / 'proc').mkdir(parents=True, exist_ok=True)
+        (root / 'proc/interrupts').write_text(self.INTERRUPTS if interrupts is None else interrupts)
+
+    def test_pins_only_completion_vectors_with_round_robin_cpus(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.tree(root, (128, 129, 130, 131, 132, 133, 134))
+            for irq in (129, 130, 132, 133, 134):
+                (root / 'proc/irq' / str(irq)).mkdir(parents=True)
+            mapping = runtime.pin_irdma_irqs('irdma0', [0, 2], sysfs=root / 'sys', proc=root / 'proc')
+            self.assertEqual(mapping, {129: 0, 130: 2, 132: 0, 133: 2, 134: 0})
+            for irq, cpu in mapping.items():
+                self.assertEqual(
+                    (root / 'proc/irq' / str(irq) / 'smp_affinity_list').read_text(), f'{cpu}\n')
+
+    def test_failures_name_the_device_or_irq(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'IRQ discovery failed'):
+                runtime.pin_irdma_irqs('absent', [0], sysfs=root / 'sys', proc=root / 'proc')
+            (root / 'sys/class/infiniband/empty/device/msi_irqs').mkdir(parents=True)
+            with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'no MSI-X vector'):
+                runtime.pin_irdma_irqs('empty', [0], sysfs=root / 'sys', proc=root / 'proc')
+            self.tree(root, (128,))
+            with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'no CEQ completion IRQ'):
+                runtime.pin_irdma_irqs('irdma0', [0], sysfs=root / 'sys', proc=root / 'proc')
+            self.tree(root, (129,))
+            with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'IRQ 129'):
+                runtime.pin_irdma_irqs('irdma0', [0], sysfs=root / 'sys', proc=root / 'proc')
+            (root / 'proc/interrupts').unlink()
+            with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'action discovery failed'):
+                runtime.pin_irdma_irqs('irdma0', [0], sysfs=root / 'sys', proc=root / 'proc')
+
+    def test_admission_records_pinning_and_stays_off_by_default(self):
+        addresses = json.dumps([{'ifname': 'eth1', 'addr_info': [{'local': '10.1.0.2'}]}])
+        links = 'link rdma0/1 state ACTIVE netdev eth1'
+
+        def admit(spec):
+            config = {'spec': {'backends': ['tidehunter_nvme_rdma'], **spec},
+                      'platform': {'runtime': {'fleet': fleet()}}}
+            with patch('shutil.which', return_value='/usr/bin/nvme'), \
+                 patch.object(Path, 'is_dir', return_value=True), \
+                 patch.object(Path, 'is_char_device', return_value=True), \
+                 patch('subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='configfs')), \
+                 patch('subprocess.check_output', side_effect=[links, addresses]):
+                return runtime.admit_fabrics(config, 0, {}, '/tmp')
+
+        self.assertNotIn('irq_affinity', admit({}))
+        with patch.object(runtime, 'pin_irdma_irqs', return_value={129: 0}) as pin:
+            proof = admit({'irq_affinity': True})
+        self.assertEqual(pin.call_args.args[0], 'rdma0')
+        self.assertEqual(proof['irq_affinity'],
+                         {'device': 'rdma0', 'pins': [{'irq': 129, 'cpu': 0}]})
+        with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'boolean'):
+            admit({'irq_affinity': 1})
+
+
+class FairFleetRuntimeTests(unittest.TestCase):
+    """Every fair fleet spec passes the runtime admission for its layout."""
+
+    RUN = 'bench-' + '1' * 16
+
+    def hosts(self, count):
+        return [{'index': index, 'role': 'coordinator' if index == 0 else 'owner',
+                 'name': f'{self.RUN}-{index}', 'id': str(400 + index),
+                 'zone': 'us-central1-a',
+                 'internal_ip': f'10.2.0.{index + 1}', 'rdma_ip': f'10.3.0.{index + 1}'}
+                for index in range(count)]
+
+    def build(self, spec, hosts):
+        import fair_campaign
+        fleet = self.hosts(hosts)
+        live = None
+        if not spec.get('native_twin'):
+            ref = {'bucket': 'bucket',
+                   'object': f'runs/{self.RUN}/qualification/image-receipt.json',
+                   'generation': '2', 'sha256': 'd' * 64}
+            live = {'image': 'projects/mysten-research/global/images/img',
+                    'image_qualification': ref,
+                    'pair_hosts': [{key: host[key] for key in
+                                    ('name', 'id', 'zone', 'internal_ip', 'rdma_ip')}
+                                   for host in fleet[:2]],
+                    'rdma_device': 'irdma0',
+                    'service_account': 'bench-guest@mysten-research.iam.gserviceaccount.com'}
+        launch = {'project_id': 'mysten-research', 'project_number': '514867804006',
+                  'bucket': 'bucket', 'machine_type': 'z4m-highmem-16',
+                  'run_id': self.RUN}
+        if live is not None:
+            launch['live_qualification'] = live
+        package = {'source_sha256': 'a' * 64, 'object_key': f'runs/{self.RUN}/package.tar',
+                   'generation': '1', 'sha256': 'b' * 64, 'source_revision': 'c' * 40}
+        return runtime.build_runtime_config(
+            launch, fleet, package, spec,
+            (datetime.now(timezone.utc) + timedelta(hours=5)).isoformat(),
+            run_id=self.RUN)
+
+    def test_every_cloud_fit_fleet_is_admitted(self):
+        import fair_campaign
+        seen = set()
+        for fleet in fair_campaign.ordered_fleets('cloud-fit'):
+            if fleet['family'] == 'q3':
+                continue
+            window = fair_campaign.plan('cloud-fit')['windows']
+            spec = next(row['spec'] for row in window
+                        if row['fleet'] == fleet['selection'])
+            key = (spec['mode'], fleet['hosts'])
+            if key in seen:
+                continue
+            seen.add(key)
+            with self.subTest(mode=spec['mode'], hosts=fleet['hosts']):
+                config = self.build(spec, fleet['hosts'])
+                self.assertIs(runtime.validate_runtime(config), config)
+    def test_w1b_live_binding_uses_its_own_receipt_run_id(self):
+        import next_fleet_campaign as campaign
+        spec = campaign.cloud_spec(campaign.W1B)
+        config = self.build(spec, 6)
+        binding = config['live_qualification']
+        self.assertEqual(binding['image_qualification']['object'],
+                         f'runs/{self.RUN}/qualification/image-receipt.json')
+        self.assertEqual({host['name'] for host in binding['pair_hosts']},
+                         {f'{self.RUN}-0', f'{self.RUN}-1'})
+        # W1-a's receipt names a different run id than W1-b's pair hosts.
+        other = json.loads(json.dumps(config))
+        other['live_qualification']['image_qualification']['object'] = (
+            'runs/bench-' + '2' * 16 + '/qualification/image-receipt.json')
+        with self.assertRaisesRegex(runtime.RuntimeSafetyError,
+                                    'live pair guests and addresses'):
+            runtime.validate_runtime(other)
+
+
+class SuiRuntimeTests(unittest.TestCase):
+    """The worker admits the Sui campaign runtime without a KV matrix."""
+
+    def hosts(self, count=3):
+        return [{'index': index, 'role': 'coordinator' if index == 0 else 'owner',
+                 'name': f'run-{index}', 'id': str(300 + index), 'zone': 'us-central1-a',
+                 'internal_ip': f'10.0.0.{index + 1}', 'rdma_ip': f'10.1.0.{index + 1}'}
+                for index in range(count)]
+
+    def launch(self):
+        return {'project_id': 'mysten-research', 'project_number': '514867804006',
+                'bucket': 'bucket', 'machine_type': 'z4m-highmem-16',
+                'run_id': 'bench-' + '1' * 16}
+
+    def package(self, run_id):
+        return {'source_sha256': 'a' * 64, 'object_key': f'runs/{run_id}/package.tar',
+                'generation': '3', 'sha256': 'b' * 64, 'source_revision': 'c' * 40}
+
+    def build(self, spec, *, fleet=None, **optional):
+        launch = self.launch()
+        return runtime.build_runtime_config(
+            launch, fleet or self.hosts(), self.package(launch['run_id']), spec,
+            (datetime.now(timezone.utc) + timedelta(hours=4)).isoformat(),
+            run_id=launch['run_id'], **optional)
+
+    def test_the_sui_suite_is_admitted_with_its_owner_count(self):
+        spec = {'suite': 'sui', 'mode': 'sui', 'owners': 2,
+                'backends': ['native', 'tidehunter_nvme_rdma']}
+        config = self.build(spec, guest_roots=['/mnt/tidehunter/sui-run'])
+        self.assertEqual(config['spec'], spec)
+        self.assertEqual(config['guest_roots'], ['/mnt/tidehunter/sui-run'])
+
+    def test_a_sui_runtime_cannot_borrow_a_kv_mode(self):
+        for change in ({'mode': 'focused'}, {'owners': 1}, {'owners': 3}):
+            with self.subTest(change=change):
+                spec = {'suite': 'sui', 'mode': 'sui', 'owners': 2,
+                        'backends': ['native'], **change}
+                with self.assertRaises(runtime.RuntimeSafetyError):
+                    self.build(spec)
+
+    def test_guest_roots_must_stay_inside_the_mounted_prefixes(self):
+        spec = {'suite': 'sui', 'mode': 'sui', 'owners': 2, 'backends': ['native']}
+        for roots in (['/etc'], ['/mnt/tidehunter'], ['/mnt/tidehunter/../etc'],
+                      ['/mnt/tidehunter/a/'], ['/mnt/tidehunter/a', '/mnt/tidehunter/a'],
+                      ['/mnt/tidehunter/' + str(index) for index in range(9)],
+                      ['/mnt/tidehunter/bench-' + '1' * 16 + '/package'],
+                      ['/mnt/tidehunter/bench-' + '1' * 16 + '/package/source']):
+            with self.subTest(roots=roots):
+                with self.assertRaises(runtime.RuntimeSafetyError):
+                    self.build(spec, guest_roots=roots)
+
+    def test_a_kv_suite_still_requires_its_own_mode(self):
+        spec = {'suite': 'kv', 'mode': 'sui', 'backends': ['native']}
+        with self.assertRaises(runtime.RuntimeSafetyError):
+            self.build(spec)
+
+    def test_the_idle_window_is_recorded_and_bounded(self):
+        spec = {'suite': 'sui', 'mode': 'sui', 'owners': 2, 'backends': ['native']}
+        config = self.build(spec)
+        self.assertEqual(config['idle_stop_seconds'], runtime.IDLE_STOP_SECONDS)
+        for value in (59, 3601, '900'):
+            with self.subTest(value=value), \
+                    self.assertRaises(runtime.RuntimeSafetyError):
+                runtime.validate_runtime(dict(config, idle_stop_seconds=value))
+
+
+
+def solo_fleet():
+    return [{'index': 0, 'role': 'coordinator', 'name': 'run-0', 'id': '100',
+             'zone': 'us-central1-a', 'internal_ip': '10.0.0.1', 'rdma_ip': '10.1.0.1'}]
+
+
+class NativeTwinFleetTests(unittest.TestCase):
+    """The one-host native twin is the only fleet without owner hosts."""
+
+    def config(self, *, mode='native-twin', hosts=None):
+        return {'project_id': 'project', 'project_number': '123', 'bucket': 'bucket',
+                'machine_type': 'z4m-highmem-16', 'run_id': 'run',
+                'fleet': solo_fleet() if hosts is None else hosts,
+                'source_sha256': 'a' * 64, 'deadline_utc': deadline(),
+                'campaign_deadline_utc': (datetime.now(timezone.utc)
+                                          + timedelta(minutes=2)).isoformat(),
+                'package_root': '/mnt/tidehunter/run/package',
+                'package': {'source_sha256': 'a' * 64, 'source_revision': 'b' * 40,
+                            'object_key': 'runs/run/package.tar', 'generation': '1',
+                            'sha256': 'c' * 64},
+                'spec': {'suite': 'kv', 'mode': mode, 'backends': ['native'],
+                         'owner_hosts': 0}}
+
+    def test_native_twin_runtime_admits_one_host(self):
+        config = self.config()
+        self.assertIs(runtime.validate_runtime(config), config)
+        self.assertEqual(runtime._fleet(solo_fleet(), solo=True), solo_fleet())
+        with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'one or five owner hosts'):
+            runtime._fleet(solo_fleet())
+
+    def test_native_twin_mode_requires_its_exact_layout(self):
+        config = self.config(hosts=fleet())
+        with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'one-host native fleet'):
+            runtime.validate_runtime(config)
+        config = self.config()
+        config['spec']['owner_hosts'] = 1
+        with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'one-host native fleet'):
+            runtime.validate_runtime(config)
+        config = self.config()
+        config['spec']['backends'] = ['tidehunter_nvme_rdma']
+        with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'one-host native fleet'):
+            runtime.validate_runtime(config)
+
+    def test_distributed_modes_refuse_one_host(self):
+        for mode in ('standard', 'standard-with-live-nvmeof'):
+            config = self.config(mode=mode)
+            with self.subTest(mode=mode), \
+                    self.assertRaisesRegex(runtime.RuntimeSafetyError,
+                                           'one or five owner hosts'):
+                runtime.validate_runtime(config)
+
+    def test_a_solo_mailbox_still_checks_identity(self):
+        with self.assertRaisesRegex(runtime.RuntimeSafetyError, 'invalid fleet position'):
+            runtime.RemoteMailbox(Api(), 'bucket', 'run',
+                                  [dict(solo_fleet()[0], index=1)], 'a' * 64, deadline())
+
+
+

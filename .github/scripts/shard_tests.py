@@ -24,7 +24,16 @@ RESULT = re.compile(
 # later line after the panic message. The exit code decides pass or fail. A test
 # that re-executes the test binary (for example a cross-process lock test) adds
 # the child's headers and summary, so shards compare names, not summary totals.
-OUTCOME = re.compile(r"^test (\S+)(?: - [a-z_ ]+)? \.\.\.(?: |$)")
+# Panic hooks and child processes write directly to stderr, which can interleave
+# with the harness stdout on the same line, so headers are matched anywhere on a
+# line. Only selected names are counted, so unrelated output cannot look like a
+# selected outcome.
+OUTCOME = re.compile(r"test (\S+)(?: - [a-z_ ]+)? \.\.\.(?: |$)")
+
+
+def outcome_names(line):
+    """Yield every test name with an outcome header on one interleaved output line."""
+    return (match.group(1) for match in OUTCOME.finditer(line))
 
 
 def parse_listing(text):
@@ -69,7 +78,7 @@ def summarized(names):
     return " ".join([*names[:4], f"... {len(names)} names"])
 
 
-def stream(command, env, cwd):
+def stream(command, env, cwd, expected=None):
     """Run `command`, echo its output; return the exit code, summary count and outcomes."""
     process = subprocess.Popen(command, cwd=cwd, env=env, text=True,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -80,17 +89,20 @@ def stream(command, env, cwd):
         match = RESULT.match(line)
         if match:
             executed += sum(int(count) for count in match.groups())
-        outcome = OUTCOME.match(line.rstrip("\n"))
-        if outcome:
-            outcomes[outcome.group(1)] += 1
+        outcomes.update(name for name in outcome_names(line.rstrip("\n"))
+                        if expected is None or name in expected)
     return process.wait(), executed, outcomes
 
 
 def run(prefix, target, names, env, cwd=None):
     """Run only `names`; return the exit code, summary count and outcomes."""
-    command = [*prefix, *target, "--", "--exact", *names]
-    print("+ " + " ".join([*prefix, *target, "--", "--exact", summarized(names)]), flush=True)
-    return stream(command, env, cwd)
+    # Without --no-fail-fast, cargo stops at the first failing test binary and
+    # later binaries never report their selected names (for example an
+    # integration test binary after a failing lib target), hiding failures.
+    command = [*prefix, "--no-fail-fast", *target, "--", "--exact", *names]
+    print("+ " + " ".join([*prefix, "--no-fail-fast", *target, "--", "--exact", summarized(names)]),
+          flush=True)
+    return stream(command, env, cwd, set(names))
 
 
 def run_docs(prefix, target, env, cwd=None):
@@ -123,9 +135,12 @@ def check_names(name, selected, code, _executed, outcomes):
     return code
 
 
-def run_shard(prefix, target, index, shards, env, cwd=None):
-    """Run one shard of `cargo test target` and check that every name ran."""
-    tests = list_tests(prefix, target, env, cwd)
+def run_shard(prefix, target, index, shards, env, cwd=None, listing=None):
+    """Run one shard of `cargo test target` and check that every name ran.
+
+    `listing` restricts the run to a subset of the names the target lists.
+    """
+    tests = list_tests(prefix, target, env, cwd) if listing is None else listing
     if not tests:
         raise RuntimeError(f"no test was listed for {target}")
     unit, docs = split(tests)

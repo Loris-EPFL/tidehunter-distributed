@@ -144,10 +144,8 @@ fn live_group_links_coalesced_calls_and_preserves_failed_control() {
     timeline.arm(2, 1).unwrap();
     let a = timeline.begin(11).unwrap();
     let b = timeline.begin(12).unwrap();
-    timeline.operation(a, [1; 16]);
-    timeline.operation(b, [2; 16]);
-    timeline.batch([1; 16], versions[0]);
-    timeline.batch([2; 16], versions[1]);
+    timeline.batch(a, [1; 16], versions[0]);
+    timeline.batch(b, [2; 16], versions[1]);
     let group = timeline.live_group(3, versions.into_iter()).unwrap();
     timeline.live_group_token(Some(group), [9; 16]);
     timeline.live_group_event(Some(group), WriteTimelineStage::LiveIoStarted);
@@ -188,16 +186,14 @@ fn live_group_limit_and_stale_generation_are_explicit() {
     };
     timeline.arm(1, 1).unwrap();
     let sample = timeline.begin(1).unwrap();
-    timeline.operation(sample, [1; 16]);
-    timeline.batch([1; 16], version);
+    timeline.batch(sample, [1; 16], version);
     let stale = timeline.live_group(1, [version].into_iter()).unwrap();
     assert!(timeline.live_group(1, [version].into_iter()).is_none());
     let first = timeline.finish().unwrap();
     assert_eq!(first.dropped_live_groups, 1);
     timeline.arm(1, 1).unwrap();
     let sample = timeline.begin(2).unwrap();
-    timeline.operation(sample, [2; 16]);
-    timeline.batch([2; 16], version);
+    timeline.batch(sample, [2; 16], version);
     timeline.live_group(1, [version].into_iter()).unwrap();
     timeline.live_group_token(Some(stale), [7; 16]);
     timeline.live_group_event(Some(stale), WriteTimelineStage::LiveIoCompleted);
@@ -254,10 +250,14 @@ fn stale_sample_cannot_mutate_rearmed_session() {
     assert_eq!(first.incomplete_calls, 1);
     timeline.arm(1, 1).unwrap();
     let current = timeline.begin(2).unwrap();
-    timeline.operation(stale, [7; 16]);
+    let version = BatchVersion {
+        epoch: 1,
+        sequence: 1,
+    };
+    timeline.batch(stale, [7; 16], version);
     timeline.event(stale, WriteTimelineStage::GateAcquired);
     timeline.complete(stale, Some("stale".into()));
-    timeline.operation(current, [8; 16]);
+    timeline.batch(current, [8; 16], version);
     timeline.complete(current, None);
     let next = timeline.finish().unwrap();
     assert_eq!(next.records[0].caller_sample_id, 2);
@@ -283,29 +283,13 @@ fn expired_finish_retains_collected_owner_page_as_incomplete() {
         control_queue_ns: Some(2),
         session_admission_wait_ns: Some(1),
         appender_queue_ns: Some(1),
-        flusher_queue_ns: None,
-        append_barrier_wait_ns: None,
-        append_wal_ns: None,
-        append_validation_ns: None,
-        append_basic_validation_ns: None,
-        append_conflict_lookup_ns: None,
-        append_geometry_capacity_ns: None,
-        append_metadata_reservation_ns: None,
-        append_descriptor_preparation_ns: None,
-        append_errors: 0,
-        append_retries: 0,
-        append_persist_ns: None,
         wal_file_persist_ns: None,
         handler_ns: None,
         response_ready_ns: None,
         namespace_persist_ns: None,
         file_persist_calls: 0,
         namespace_persist_calls: 0,
-        appended_groups: 0,
-        batch_count: Some(1),
-        encoded_bytes: Some(4),
         persistence_capture: None,
-        ready_append_prefix: None,
     };
     let export = timeline
         .finish_with_owner_until(
@@ -325,4 +309,45 @@ fn expired_finish_retains_collected_owner_page_as_incomplete() {
     assert_eq!(export.records[0].caller_sample_id, 19);
     assert_eq!(export.owner_records[0].envelope_id, 7);
     assert_eq!(export.owner_captured_connections, 0);
+}
+
+#[test]
+fn leased_tail_histogram_derives_quantiles_and_aggregates_counts() {
+    let mut histogram = LeasedTailHistogram::default();
+    for elapsed in [100, 1_000, 2_000, 10_000_000] {
+        histogram.record(elapsed);
+    }
+    histogram.overtaken = 1;
+    histogram.pre_arm_frames_skipped = 2;
+    histogram.collected_before_front_pass = 1;
+    let mut combined = LeasedTailHistogram::default();
+    combined.add(&histogram);
+    combined.finalize();
+    assert_eq!(combined.count, 4);
+    assert_eq!(combined.sum_ns, 10_003_100);
+    assert_eq!(combined.max_ns, 10_000_000);
+    assert_eq!(combined.p50_ns, 1_250);
+    assert_eq!(combined.p99_ns, 10_000_000);
+    assert_eq!(combined.p999_ns, 10_000_000);
+    assert_eq!(combined.overtaken, 1);
+    assert_eq!(combined.pre_arm_frames_skipped, 2);
+    assert_eq!(combined.collected_before_front_pass, 1);
+    assert_eq!(combined.buckets.iter().sum::<u64>(), 4);
+    assert_eq!(
+        serde_json::to_value(&combined).unwrap().get("buckets"),
+        None,
+        "raw buckets stay internal"
+    );
+}
+
+#[test]
+fn unarmed_timeline_export_has_no_leased_tail_histogram() {
+    let timeline = WriteTimeline::default();
+    timeline.arm(1, 1).unwrap();
+    let export = timeline.finish().unwrap();
+    assert!(export.leased_tail.is_none());
+    assert_eq!(
+        serde_json::to_value(&export).unwrap().get("leased_tail"),
+        None
+    );
 }

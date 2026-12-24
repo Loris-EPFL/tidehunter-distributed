@@ -1,6 +1,7 @@
 //! Stream lookup for the R1 relocation scan (CAPACITY-R0-R1.md §5).
 use super::*;
-use crate::distributed::storage::RelocationPage;
+use crate::distributed::storage::{RelocationCursor, RelocationPage};
+use crate::distributed::types::BatchVersion;
 
 /// Batches per relocation page; one page per owner is the coordinator's
 /// whole k-way merge state.
@@ -9,16 +10,21 @@ pub(in crate::distributed::tcp) const MAX_RELOCATION_PAGE: u16 = 256;
 impl NodeInventory {
     /// Maintenance-lane handler: the inventory mutex only copies the stream
     /// handle; the scan reads and decodes with no owner lock held.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the fields of one wire request; one call site"
+    )]
     pub(in crate::distributed::tcp) fn relocation_page(
         inventory: &Mutex<NodeInventory>,
         authority_generation: u64,
         source_generation: u64,
-        from: u64,
+        from: RelocationCursor,
         end: u64,
+        cut: Option<BatchVersion>,
         limit: u16,
         limits: TcpLimits,
     ) -> Result<RelocationPage, TcpError> {
-        if limit == 0 || limit > MAX_RELOCATION_PAGE || from > end {
+        if limit == 0 || limit > MAX_RELOCATION_PAGE || from.offset > end {
             return Err(TcpError::new("relocation page request exceeds bound"));
         }
         if source_generation > authority_generation {
@@ -29,13 +35,19 @@ impl NodeInventory {
             .relocation_log(authority_generation, source_generation)?;
         match log {
             Some(log) => log
-                .relocation_page(
-                    from,
-                    end,
-                    usize::from(limit),
-                    limits.max_frame_bytes.saturating_sub(4096),
-                )
-                .map_err(TcpError::component),
+                .relocation_page(from, end, cut, usize::from(limit), limits.max_frame_bytes)
+                .map_err(|error| match error {
+                    // The stream's own bytes are wrong: the coordinator stops,
+                    // as for corrupt data of its own.
+                    StorageError::Invalid(_)
+                    | StorageError::Codec(_)
+                    | StorageError::Group(_)
+                    | StorageError::WrongDatabase
+                    | StorageError::Fenced => {
+                        TcpError::with_kind(io::ErrorKind::InvalidData, error.to_string())
+                    }
+                    error => TcpError::component(error),
+                }),
             // An abandoned generation adopted no batch.
             None if end == 0 => Ok(RelocationPage::default()),
             None => Err(TcpError::new(

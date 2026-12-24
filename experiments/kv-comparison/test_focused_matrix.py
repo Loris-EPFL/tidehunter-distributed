@@ -21,26 +21,32 @@ class FocusedMatrixTests(unittest.TestCase):
         self.assertEqual(len(jobs), 18)
         self.assertEqual(Counter(j["group"] for j in jobs), {"G24C": 6, "G24W": 8, "G24N": 4})
         self.assertEqual(hashlib.sha256(json.dumps(jobs, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
-                         "c80e079b256fad0c765dc66fec387cdb7bac160c90aa0747ac184347cb5bbed4")
+                         "1614f7de371b6127d0691a3141c9bc44bc51b32a56ec6bbd7405ab686d630be7")
         self.assertEqual([j["case_id"] for j in jobs[:3]],
                          ["G24C-r0-96a4d5f39a2d0c9116a5", "G24C-r0-1ced882cfac5c1ff87ec",
-                          "G24C-r0-3f5a4655a3f093b70a38"])
+                          "G24C-r0-fd8357c344941c377dc2"])
         for job, source in zip(jobs, sources):
             self.assertEqual({k: v for k, v in job.items() if k not in ("case_id", "selection")},
                              {k: v for k, v in source.items() if k not in ("case_id", "selection")})
             self.assertFalse(job["mix"]["read"] and job["mix"]["put"])
             self.assertEqual(job["selection"], "nvmeof_reads_geometry_rest2")
 
-    def test_g24_cache_allowance_matches_dataset_cache_arms(self):
+    def test_g24_cache_allowance_covers_the_dataset_cache_arms(self):
         for selection in ("nvmeof_reads_geometry", "nvmeof_reads_geometry_rest", "nvmeof_reads_geometry_rest2"):
             jobs = campaign.make_focused_matrix(selection)
-            self.assertEqual(sum("coordinator_read_memory_allowance_bytes" in j for j in jobs), 2)
-            for job in jobs:
-                if "coordinator_read_memory_allowance_bytes" in job:
-                    self.assertEqual(job["group"], "G24C")
-                    self.assertGreaterEqual(job["coordinator_cache_bytes"], job["keys"] * job["value_size"])
-                    self.assertEqual(job["coordinator_read_memory_allowance_bytes"],
-                                     512 * 1024**2 + job["coordinator_cache_bytes"])
+            # The prepare step derives the allowance from the coordinator host,
+            # so no cell carries a stale plan-time number.
+            self.assertEqual(sum("coordinator_read_memory_allowance_bytes" in j for j in jobs), 0)
+            arms = [j for j in jobs if j["group"] == "G24C"
+                    and j["coordinator_cache_bytes"] >= j["keys"] * j["value_size"]]
+            self.assertEqual(len(arms), 2)
+            for job in arms:
+                allowance = campaign.coordinator_read_allowance_bytes(
+                    owners=job["owner_count"], cache_bytes=job["coordinator_cache_bytes"])
+                self.assertGreaterEqual(
+                    allowance, job["coordinator_cache_bytes"] + campaign.READ_PENDING_BYTES)
+                # The reviewed 16 GiB coordinator host keeps three quarters free.
+                self.assertLessEqual(allowance, 16 * 1024**3 * 3 // 4)
 
     def test_every_focused_key_sweep_matches_runtime_rule(self):
         for selection in campaign.FOCUSED_COUNTS:
@@ -141,7 +147,7 @@ class FocusedMatrixTests(unittest.TestCase):
                   if j["group"] in ("G24C", "G24M", "G24W", "G24N")]
         self.assertEqual(len(jobs), 20)
         self.assertEqual(hashlib.sha256(json.dumps(jobs, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
-                         "b5db99b28d0faf8386e5b885e25c55d50b74f732e9b220ef552bd6c90a761935")
+                         "c2dca3767f92ad198cc2b4529b21a964032829dace6dd432a383ac9c9488305e")
         for actual, source in zip(jobs, parent):
             self.assertEqual({k: v for k, v in actual.items() if k not in ("selection", "case_id")},
                              {k: v for k, v in source.items() if k not in ("selection", "case_id")})
@@ -166,12 +172,12 @@ class FocusedMatrixTests(unittest.TestCase):
 
     def test_reads_geometry_reviewed_matrix(self):
         jobs = campaign.make_focused_matrix("nvmeof_reads_geometry")
-        self.assertEqual(len(jobs), 74)
-        self.assertEqual(len({j["case_id"] for j in jobs}), 74)
+        self.assertEqual(len(jobs), 72)
+        self.assertEqual(len({j["case_id"] for j in jobs}), 72)
         self.assertEqual(Counter(j["group"] for j in jobs),
                          campaign._FOCUSED_GROUP_COUNTS["nvmeof_reads_geometry"])
         self.assertEqual(hashlib.sha256(json.dumps(jobs, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
-                         "c27b1598f34949d642d3cc518985a2f92f5c388e77e2742da9ce780ce8b41aea")
+                         "329fc9c24a1d0cca27dd0368535f294dcd82e266f8415cfc1c00cf66b9cf9b0a")
         for job in jobs:
             self.assertEqual(job["live_max_inflight_requests"], 128)
             if "live_leased_write_window" in job:
@@ -475,17 +481,13 @@ class FocusedMatrixTests(unittest.TestCase):
             "G21N-r0-fefb35e6dd1c47cfbffc", "G21W-r0-a60b30cc439cf0b55118",
             "G21R-r0-1ceaaa5179c79dd670a2"])
         self.assertEqual(jobs[0]["native_durability"], "page_cache")
-        self.assertEqual(jobs[1]["durability_tier"], "synchronous")
         self.assertTrue(jobs[2]["require_media_qualified"])
         self.assertEqual(jobs[2]["value_size"], 65536)
-        self.assertEqual(sum(job["backend"] == "tidehunter_nvme_rdma"
-                             and job["mix"]["put"] == 100
-                             and job["durability_tier"] == "synchronous" for job in jobs), 6)
         sustained = [job for job in jobs if job["measurement_operations"] == 200000]
-        self.assertEqual({campaign.durability_tier(job) for job in sustained}, {"native", "synchronous"})
+        self.assertTrue(sustained)
         for job in sustained:
             config = campaign.make_run_config(job, "/tmp/contracts-case", {}, "test")
-            self.assertEqual(config["backend"]["options"]["durability_tier"], job["durability_tier"])
+            self.assertNotIn("durability_tier", config["backend"]["options"])
         for job in jobs:
             campaign.validate_focused_job(job)
             self.assertEqual(job["repeat"], 0)
@@ -555,13 +557,13 @@ class FocusedMatrixTests(unittest.TestCase):
 
     def test_nvmeof_path_fix_matrix(self):
         jobs = campaign.make_focused_matrix("nvmeof_path_fix")
-        self.assertEqual(len(jobs), 29)
+        self.assertEqual(len(jobs), 24)
         self.assertEqual(Counter(job["group"] for job in jobs),
-                         {"G19W": 15, "G19R": 5, "G19N": 8, "G19X": 1})
+                         {"G19W": 11, "G19R": 4, "G19N": 8, "G19X": 1})
         self.assertEqual(campaign.selection_owner_hosts("nvmeof_path_fix"), 1)
         self.assertEqual(hashlib.sha256(json.dumps(jobs, sort_keys=True,
                          separators=(",", ":")).encode()).hexdigest(),
-                         "a6c9f07e1d9b60c3145e261014250fb61e655517268c6755585100078303f9ae")
+                         "0dac463ba1d7daf4e5aad28cfd50ab2f9979078b74371c75d6161a73e7c87740")
         self.assertEqual([job["group"] for job in jobs[:6]],
                          ["G19N", "G19W", "G19R", "G19R", "G19W", "G19W"])
         for job in jobs:
@@ -578,16 +580,16 @@ class FocusedMatrixTests(unittest.TestCase):
         compact = campaign.make_focused_matrix("nvmeof_path_compact")
         self.assertEqual(campaign.NVMEOF_PATH_SELECTIONS,
                          ("nvmeof_path_compact", "nvmeof_path_core", "nvmeof_path_fix", "nvmeof_first_put", "nvmeof_contracts", "nvmeof_contracts_crossing", "nvmeof_contracts_crossing2", "nvmeof_parallel_writes", "nvmeof_single_caller", "nvmeof_f6", "nvmeof_f6b", "nvmeof_f8", "nvmeof_f7_highmem32", "nvmeof_reads_geometry", "nvmeof_reads_geometry_rest", "nvmeof_reads_geometry_rest2", *campaign.M3_SELECTIONS))
-        self.assertEqual(len(jobs), 53)
-        groups = {"G18N": 17, "G18W": 11, "G18R": 12, "G18M": 7, "G18B": 4, "G18X": 2}
+        self.assertEqual(len(jobs), 50)
+        groups = {"G18N": 17, "G18W": 11, "G18R": 11, "G18M": 5, "G18B": 4, "G18X": 2}
         self.assertEqual(Counter(job["group"] for job in jobs), groups)
-        self.assertEqual(campaign.FOCUSED_COUNTS["nvmeof_path_core"], 53)
+        self.assertEqual(campaign.FOCUSED_COUNTS["nvmeof_path_core"], 50)
         self.assertEqual(campaign.selection_owner_hosts("nvmeof_path_core"), 1)
         self.assertEqual({key: value for key, value in campaign.focused_group_counts(
             "nvmeof_path_core").items() if key.startswith("G18")}, groups)
         self.assertEqual(hashlib.sha256(json.dumps(jobs, sort_keys=True,
                          separators=(",", ":")).encode()).hexdigest(),
-                         "f59942def5dc313b09c41dffa0df4d604f57e110f359dd12b2af75f5deea121c")
+                         "b101ca7a5e39d80fcfc7698759bd4f03500470c248b163d198cb359c5f4ff284")
         def source_shape(job):
             return {key: value for key, value in job.items()
                     if key not in ("selection", "case_id")}
@@ -599,7 +601,7 @@ class FocusedMatrixTests(unittest.TestCase):
         # Moving the three priority jobs must preserve the order of every other job.
         positions = [shapes.index(source_shape(job)) for job in jobs[3:]]
         self.assertEqual(positions, sorted(positions))
-        self.assertEqual(len({job["case_id"] for job in jobs}), 53)
+        self.assertEqual(len({job["case_id"] for job in jobs}), 50)
         self.assertEqual(sum(job.get("require_media_qualified", False) for job in jobs), 1)
         self.assertTrue(jobs[1]["require_media_qualified"])
         for job in jobs:
@@ -641,23 +643,22 @@ class FocusedMatrixTests(unittest.TestCase):
 
     def test_nvmeof_path_exact_matrix(self):
         jobs = campaign.make_focused_matrix("nvmeof_path_compact")
-        self.assertEqual(len(jobs), 123)
+        self.assertEqual(len(jobs), 115)
         self.assertEqual(Counter(j["group"] for j in jobs),
-                         {"G18N": 32, "G18W": 19, "G18R": 24, "G18M": 18, "G18B": 22, "G18X": 8})
+                         {"G18N": 32, "G18W": 19, "G18R": 20, "G18M": 14, "G18B": 22, "G18X": 8})
         self.assertEqual(hashlib.sha256(json.dumps(jobs, sort_keys=True,
                          separators=(",", ":")).encode()).hexdigest(),
-                         "d830e7c32fd715a794328445a26c2d9e62a76188d5dbd12a9471712a90212772")
-        self.assertEqual([j["group"] for j in jobs[:10]],
-                         ["G18N", "G18W", "G18N", "G18M", "G18R", "G18R", "G18R", "G18R", "G18B", "G18X"])
-        self.assertTrue(all(j["repeat"] == 0 for j in jobs[:10]))
+                         "8596d2b1c97a6d36bf69aeffc3cf705ff597e7cc169811804d6c4c24180e6cae")
+        self.assertEqual([j["group"] for j in jobs[:9]],
+                         ["G18N", "G18W", "G18N", "G18M", "G18R", "G18R", "G18R", "G18B", "G18X"])
+        self.assertTrue(all(j["repeat"] == 0 for j in jobs[:9]))
         self.assertEqual(jobs[5]["value_size"], 65536)
         self.assertTrue(jobs[5]["require_media_qualified"])
         self.assertEqual(sum(j.get("require_media_qualified", False) for j in jobs), 1)
-        self.assertEqual(jobs[6]["live_poll_queues"], 1)
-        self.assertEqual((jobs[7]["concurrency"], jobs[7]["read_lanes"],
-                          jobs[7]["live_io_queues"], jobs[7]["live_io_queue_size"]), (16, 4, 4, 128))
+        self.assertEqual((jobs[6]["concurrency"], jobs[6]["read_lanes"],
+                          jobs[6]["live_io_queues"], jobs[6]["live_io_queue_size"]), (16, 4, 4, 128))
         order = ("G18N", "G18W", "G18M", "G18R", "G18B", "G18X")
-        self.assertEqual(jobs[10:], sorted(jobs[10:], key=lambda j: order.index(j["group"])))
+        self.assertEqual(jobs[9:], sorted(jobs[9:], key=lambda j: order.index(j["group"])))
         for job in jobs:
             campaign.validate_focused_job(job)
             backend = job["backend"]
@@ -712,7 +713,7 @@ class FocusedMatrixTests(unittest.TestCase):
                 self.assertEqual(job["distribution"], {"zipf": {"exponent": 0.99}})
                 cache_cases.append(job)
                 continue
-            # Lane, polled, queue-geometry and G18X arms share the native cell.
+            # Lane, queue-geometry and G18X arms share the native cell.
             self.assertIn(cell(job), references, job["case_id"])
             if job["media"]["expected"] == "memory":
                 self.assertEqual(job["warmup_operations"], 65536)

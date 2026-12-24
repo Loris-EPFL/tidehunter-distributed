@@ -1,5 +1,6 @@
 """Exact write-engine arms and perpetual replay deployment contracts."""
 import copy
+import csv
 import hashlib
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import analyze
 import campaign as runner
 import cloud_campaign as campaign
 import cloud_controller as controller
@@ -130,18 +132,18 @@ class WriteEngineTests(unittest.TestCase):
                     omit.update(("diagnostics", "measurement_sizing"))
                 self.assertEqual({k: v for k, v in job.items() if k not in omit},
                                  {k: v for k, v in baseline[tier, c].items() if k not in omit})
-                options = {"external_remote_config": {"durable_cut": {"lag_ms": 1234}, "live_nvme": {}}}
+                options = {"external_remote_config": {"coordinator_lease_ms": 1234, "live_nvme": {}}}
                 config = campaign.make_run_config(job, Path("/case"), options, "test")
                 expected = copy.deepcopy(options["external_remote_config"])
                 if arm == "C":
                     expected["leased_submit_redrain"] = False
                 self.assertEqual(config["backend"]["options"]["external_remote_config"], expected)
                 admission = campaign.make_owner_admission_config(config, 2)
-                self.assertEqual(admission["backend"]["options"]["external_remote_config"]["durable_cut"],
-                                 expected["durable_cut"])
+                self.assertEqual(admission["backend"]["options"]["external_remote_config"]["coordinator_lease_ms"],
+                                 expected["coordinator_lease_ms"])
                 self.assertIs(admission["backend"]["options"]["external_remote_config"].get("leased_submit_redrain", True),
                               arm != "C")
-                self.assertNotIn("recovery", options["external_remote_config"]["durable_cut"])
+                self.assertNotIn("recovery", options["external_remote_config"])
                 self.assertNotIn("leased_submit_redrain", options["external_remote_config"])
                 self.assertEqual(config.get("diagnostics"), {"write_timeline_limit": 2048,
                     "write_timeline_sample_every": 256} if traced else None)
@@ -155,6 +157,57 @@ class WriteEngineTests(unittest.TestCase):
                     echo["configuration"]["client"]["leased_submit_redrain"] = wrong
                     with self.assertRaisesRegex(ValueError, "differs from the reviewed arm"):
                         campaign.admit_redrain_arm(job, echo)
+
+    def test_campaign_b_timed_cells_cannot_reach_their_ceiling_before_their_bound(self):
+        # The 2026-11-30 RDMA campaign reached about 200,000 calls/s; a timed
+        # cell that hits its ceiling first fails terminal admission.
+        # campaign_b_w3 is excluded by decision: its timed write-side cells
+        # keep the reviewed five-owner 3,000,000-call ceiling at the 10 s
+        # bound (300,000 calls/s, a 1.5x margin over the measured peak),
+        # below this test's 400,000 calls/s rule. The assignment pins those
+        # operation counts.
+        for selection in ("campaign_b_w1", "campaign_b_w2", "campaign_b_twin",
+                          "campaign_b_w3_rehearsal"):
+            for job in campaign.make_focused_matrix(selection):
+                if job.get("measurement_seconds"):
+                    with self.subTest(case=job["case_id"]):
+                        self.assertGreaterEqual(job["measurement_operations"],
+                                                200_000 * 2 * job["measurement_seconds"])
+
+    def test_campaign_b_owner_endpoints_match_the_guest_listener_rule(self):
+        # validate_launch on a guest derives each owner's listener from
+        # case_owner_job; the prepared document must give the same endpoint.
+        import cloud_controller as controller
+        for selection in ("campaign_b_w1", "campaign_b_w2", "campaign_b_w3",
+                          "campaign_b_w3_rehearsal"):
+            jobs = campaign.make_focused_matrix(selection)
+            config = {"spec": {"mode": "standard-with-live-nvmeof", "selection": selection,
+                               "backends": ["tidehunter_nvme_rdma"]},
+                      "jobs": jobs, "fleet": {"data_root": "/data", "nodes": [
+                          {"index": i, "address": f"10.0.0.{i + 2}", "rdma_address": f"10.1.0.{i + 2}",
+                           "instance_id": f"i-{i + 2:017x}"} for i in range(5)],
+                          "coordinator": {"address": "10.0.0.1", "rdma_address": "10.1.0.1"},
+                          # The production fleet (gcp_runtime) always names the
+                          # client CPU count and memory. Without client_cpus the
+                          # prepare budget falls back to the worst case (32
+                          # CPUs, 16 automatic read lanes), where the poll-queue
+                          # series cells exceed the 16 GiB allowance cap; every
+                          # real fleet resolves 8 lanes on the 16-vCPU
+                          # coordinator, and the poll cells then derive 10.06
+                          # GiB, inside the three-quarter cap of 16384 MiB.
+                          "server_cpus": 16, "server_memory_mib": 16384,
+                          "client_cpus": 16, "client_memory_mib": 16384}}
+            for job in jobs:
+                if job.get("profile") == "floor":
+                    continue
+                with self.subTest(case=job["case_id"]):
+                    prep = controller.external_prepare_input(config, job, "/data/cells/" + job["case_id"],
+                                                             storage_batches=16384)
+                    reviewed = controller.case_owner_job(config, job["case_id"])
+                    for index, endpoint in enumerate(prep["addresses"]):
+                        host = controller.logical_owner_hosts(config, reviewed)[index]
+                        port = 9400 + index if reviewed.get("owner_topology") else 9400
+                        self.assertEqual(endpoint, host["address"] + ":" + str(port))
 
     def test_p16_device_snapshot_keeps_raw_counters_when_free_space_unavailable(self):
         counters = {"owner_index": 1, "major": 259, "minor": 3, "write_sectors": 1048576}
@@ -235,6 +288,18 @@ class WriteEngineTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "archive exceeds3GB"):
                 campaign._nvmeof_p9_write_engine()
 
+    def test_native_replay_options_are_flat_and_keep_the_perpetual_scope(self):
+        config = {"backend": {"kind": "native",
+                               "options": {"path": "/tmp/db",
+                                           "durability": "page_cache"}},
+                  "workload": {"kind": "sui_mainnet_replay",
+                               "node_databases": [0]}}
+        self.assertIs(campaign.runtime_options(config), config["backend"]["options"])
+        wrong = copy.deepcopy(config)
+        wrong["workload"]["node_databases"] = [1]
+        with self.assertRaisesRegex(ValueError, "perpetual node database"):
+            campaign.runtime_options(wrong)
+
     def test_replay_config_and_result_counts(self):
         for job in campaign.make_focused_matrix(SELECTION):
             if job["case_kind"] != "mainnet_replay":
@@ -243,7 +308,7 @@ class WriteEngineTests(unittest.TestCase):
             config = campaign.make_run_config(job, Path("/tmp/replay-case"), options, "a" * 40)
             self.assertEqual(config["backend"]["kind"], "tidehunter_tcp")
             self.assertEqual([node["db_id"] for node in config["backend"]["options"]["databases"]], [0])
-            self.assertEqual(campaign.runtime_options(config)["durability_tier"], job["durability_tier"])
+            self.assertNotIn("durability_tier", campaign.runtime_options(config))
             self.assertEqual(config["workload"]["node_databases"], [0])
             self.assertEqual(config["workload"]["repetitions"], 4096)
             self.assertEqual(config["workload"]["minimum_measurement_seconds"], 15)
@@ -268,6 +333,81 @@ class WriteEngineTests(unittest.TestCase):
             self.assertIn(name, cloud_package.REQUIRED)
             self.assertTrue(cloud_package.allowed(name))
             self.assertTrue((Path(__file__).resolve().parents[2] / name).is_file())
+
+    def test_phase_less_replay_rows_are_admitted_by_every_accounting_entry_point(self):
+        """The perpetual replay has no `phases`; every path still counts its rows."""
+        job = dict(next(j for j in campaign.make_focused_matrix(SELECTION)
+                        if j["case_kind"] == "mainnet_replay"))
+        options = {"path": "/tmp/perpetual-db",
+                   "external_remote_config": {"storage": {"database": [7] * 16}}}
+        planned = 510  # one repetition: 507 store gets and 3 write calls
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory = root / "cases" / job["case_id"]
+            result = directory / "result"
+            result.mkdir(parents=True)
+            config = campaign.make_run_config(job, directory, options, "a" * 40)
+            config["workload"]["repetitions"] = 1
+            self.assertNotIn("phases", config)
+            self.assertEqual(runner.planned_timing_rows(config)["measurement"], planned)
+
+            def samples(count):
+                fields = ["phase", "operation", "outcome", "scheduled_ns", "dispatched_ns",
+                          "dispatch_observed", "completed_ns", "api_ns", "response_ns",
+                          "scheduling_ns", "logical_keys", "bytes", "error_kind"]
+                with (result / "samples.csv").open("w", newline="") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=fields)
+                    writer.writeheader()
+                    for index in range(count):
+                        writer.writerow({"phase": "measurement", "operation": "get",
+                            "outcome": "success", "scheduled_ns": index * 1000,
+                            "dispatched_ns": index * 1000 + 10, "dispatch_observed": "true",
+                            "completed_ns": index * 1000 + 500, "api_ns": 490,
+                            "response_ns": 500, "scheduling_ns": 10, "logical_keys": 1,
+                            "bytes": 64, "error_kind": ""})
+
+            backend = {"name": "tidehunter_tcp", "acknowledgement": "fixture",
+                       "replication_factor": 1}
+            binary = "b" * 128
+            manifest = {"status": "completed", "backend_info": backend,
+                        "raw_samples_complete": True,
+                        "durability": {"confirmed_by_backend_receipt": job["durability_tier"]},
+                        "run": {"config": config, "binary": {"blake2b512": binary}}}
+            counts = {name: count for name, count in campaign.PERPETUAL_REPLAY_PER_REPETITION.items()}
+            summary = {"status": "completed", "backend": backend, "phase_counts": {
+                "scope": "archive-derivable node KV subset, node databases: perpetual",
+                "counts": counts, "unknown_outcomes": 0, "unresolved_workers": 0,
+                "profile": {"functional_qualification": True}}}
+            (directory / "config.json").write_text(json.dumps(config))
+            (directory / "normalized-config.json").write_text(json.dumps(config))
+            (result / "manifest.json").write_text(json.dumps(manifest))
+            (result / "summary.json").write_text(json.dumps(summary))
+            (result / "metrics.prom").write_text("# unit-test fixture\n")
+            samples(planned)
+            # The terminal case summary uses the native report shape for its job
+            # record; the executed config stays the phase-less replay one.
+            receipt_job = dict(job, backend="native")
+            for extra in ("case_kind", "device_counters", "owner_count", "durability_tier",
+                          "selection", "group", "native_durability"):
+                receipt_job.pop(extra, None)
+            receipt = {"job": receipt_job, "status": "completed", "raw_artifacts_validated": True,
+                       "binary_blake2b512": binary,
+                       "artifacts_sha256": {name: hashlib.sha256(
+                           (result / name).read_bytes()).hexdigest()
+                           for name in ("manifest.json", "summary.json", "samples.csv",
+                                        "metrics.prom")}}
+            (directory / "receipt.json").write_text(json.dumps(receipt))
+            (root / "matrix.json").write_text(json.dumps({"jobs": [job]}))
+            row = campaign.summarize_case(directory)
+            self.assertEqual(row["metrics"]["planned_measurement_calls"], planned)
+            self.assertTrue(row["metrics"]["measurement_rows_complete"])
+            self.assertEqual(analyze.measurement_row_accounting(
+                config, manifest, planned, 3600.0), (planned, True, {}))
+            self.assertFalse(analyze.measurement_row_accounting(
+                config, manifest, planned - 1, 3600.0)[1])
+            counts_, bound = runner.admit_timing_rows(result, config, manifest)
+            self.assertEqual(counts_["measurement"], planned)
+            self.assertIsNone(bound)
 
     def test_case_namespace_is_never_added_to_replay_configs(self):
         # The typed replay config denies unknown fields; a namespace would fail admission.
@@ -308,7 +448,7 @@ class WriteEngineTests(unittest.TestCase):
                     self.assertEqual((prep["live_nvmeof"]["commissioning_service"],
                                       prep["live_nvmeof"]["commissioning_port_id"]), (4421, 1001))
                 self.assertEqual(prep["batch_limits"], {"max_operations": 519, "max_encoded_bytes": 500000})
-                self.assertEqual(prep["durability_tier"], job["durability_tier"])
+                self.assertNotIn("durability_tier", prep)
 
     def test_prepared_owner_launch_validates_for_both_arms(self):
         # Whatever the prepared launch carries (the preparer's explicit false, true, or
@@ -319,9 +459,10 @@ class WriteEngineTests(unittest.TestCase):
         for job in campaign.make_focused_matrix(SELECTION):
             arms.add((job["arm"], job["owner_wal_prewrite"]))
             node = Path(config["fleet"]["data_root"]) / "cells" / job["case_id"] / "node-0"
-            transport = campaign.CONTROL_TRANSPORTS[campaign.OFI_CONTROL]
+            transport = campaign.CONTROL_TRANSPORT
             self.assertEqual(controller.owner_control_settings(job)["owner_transport"], transport)
-            tls = {"transport": transport, "ca": "", "cert": "", "key": ""}
+            tls = {"transport": transport, "ca": str(node / "tls/ca.der"),
+                   "cert": str(node / "tls/tidehunter-node-0.der"), "key": str(node / "tls/tidehunter-node-0.pk8")}
             for prepared_prewrite in (True, False, None):
                 prepared = {"ready_file": str(node / "ready"), "stop_file": str(node / "stop"),
                             "listen": "10.0.0.1:9400", "node": {"root": str(node / "storage")}, "tls": tls}
@@ -335,7 +476,7 @@ class WriteEngineTests(unittest.TestCase):
                 with patch.object(controller, "guarded", side_effect=lambda path, *_args, **_kwargs: Path(path)), \
                      patch.object(controller, "logical_owner_hosts", return_value=[{"address": "10.0.0.1"}]):
                     controller.validate_launch(config, launch, job["case_id"], 0)
-                    wrong = dict(launch, tls=dict(tls, transport=campaign.CONTROL_TRANSPORTS[campaign.TCP_CONTROL]))
+                    wrong = dict(launch, tls=dict(tls, transport={"kind": "tcp-trusted"}))
                     with self.assertRaisesRegex(controller.SafetyError, "planned leased owner control protocol"):
                         controller.validate_launch(config, wrong, job["case_id"], 0)
         self.assertEqual(arms, {("file", False), ("prewritten", True)})
@@ -383,12 +524,10 @@ class WriteEngineTests(unittest.TestCase):
                 config = {"spec": {"selection": selection},
                           "fleet": {"data_root": "/tmp/engine", "nodes": [{}] * hosts}}
                 node = Path(config["fleet"]["data_root"]) / "cells" / job["case_id"] / "node-0"
-                transport = campaign.CONTROL_TRANSPORTS[campaign.owner_control_backend(job)]
-                trusted = controller.is_trusted(controller.validate_transport(transport))
-                tls = {"transport": transport}
+                tls = {"transport": campaign.CONTROL_TRANSPORT}
                 for field, name in (("ca", "ca.der"), ("cert", "tidehunter-node-0.der"),
                                     ("key", "tidehunter-node-0.pk8")):
-                    tls[field] = "" if trusted else str(node / "tls" / name)
+                    tls[field] = str(node / "tls" / name)
                 for prepared_prewrite in (True, False, None):
                     prepared = {"ready_file": str(node / "ready"), "stop_file": str(node / "stop"),
                                 "listen": "10.0.0.1:9400", "node": {"root": str(node / "storage")},
@@ -406,6 +545,111 @@ class WriteEngineTests(unittest.TestCase):
                              patch.object(controller, "logical_owner_hosts",
                                           return_value=[{"address": "10.0.0.1"}]):
                             controller.validate_launch(config, launch, job["case_id"], 0)
+
+
+class CampaignBW3Tests(unittest.TestCase):
+    """W3 re-runs the sealed five-owner matrix under the campaign-B fixes."""
+
+    CAMPAIGN_B_DELTAS = frozenset(("selection", "group", "case_id", "owner_count",
+                                   "history_persistence", "live_lease_ahead",
+                                   "live_polled_writes", "arm", "remote_config_overrides"))
+
+    @staticmethod
+    def _five_owner_kv():
+        import campaign_b_w3_source
+        jobs = campaign.make_matrix(copy.deepcopy(campaign_b_w3_source.CAMPAIGN_B_W3_SOURCE))
+        assert campaign.matrix_digest(jobs) == campaign_b_w3_source.CAMPAIGN_B_W3_SOURCE_MATRIX_SHA256
+        return [job for job in jobs if job.get("case_kind") not in campaign.FLOOR_CASE_KINDS]
+
+    @staticmethod
+    def _label(case_id, group):
+        # "<group>-<label>-r<N>-<20 hex>"; every repeat index is a single digit
+        return case_id[len(group) + 1:-24]
+
+    def test_w3_carries_every_five_owner_cell_under_the_campaign_b_fixes(self):
+        source = self._five_owner_kv()
+        w3 = campaign.make_focused_matrix("campaign_b_w3")
+        self.assertEqual(len(source), 101)
+        self.assertEqual(len(w3), campaign.FOCUSED_COUNTS["campaign_b_w3"])
+
+        def shape(job):
+            return json.dumps({key: value for key, value in job.items()
+                               if key not in self.CAMPAIGN_B_DELTAS}, sort_keys=True)
+
+        self.assertEqual(sorted(shape(job) for job in w3),
+                         sorted(shape(job) for job in source))
+        for job in w3:
+            self.assertEqual(job["selection"], "campaign_b_w3")
+            self.assertEqual(job["group"], "CB3")
+            self.assertEqual(job["arm"], "D")
+            self.assertEqual(job["remote_config_overrides"], {})
+            self.assertEqual(job["owner_count"], 5)
+            self.assertEqual(job["history_persistence"], "wal_replay")
+            self.assertTrue(job["live_lease_ahead"])
+            self.assertFalse(job["live_polled_writes"])
+            self.assertNotIn("case_kind", job)
+            self.assertNotIn("owner_topology", job)
+            self.assertLessEqual(len(job["case_id"]), 160)
+        self.assertEqual(len({job["case_id"] for job in w3}), 101)
+
+    def test_w3_order_runs_the_canaries_first_then_the_profile_groups(self):
+        source = self._five_owner_kv()
+
+        def rank(pair):
+            index, job = pair
+            canary = campaign._campaign_b_w3_canary(job)
+            if canary is None:
+                return (1, job["profile"], index)
+            return (0, *canary, index)
+
+        expected = [campaign._campaign_b_w3_label(job["case_id"])
+                    for _, job in sorted(enumerate(source), key=rank)]
+        w3 = campaign.make_focused_matrix("campaign_b_w3")
+        self.assertEqual([self._label(job["case_id"], "CB3") for job in w3], expected)
+        canaries = sum(1 for job in source
+                       if campaign._campaign_b_w3_canary(job) is not None)
+        self.assertEqual(canaries, 40)
+        rest = [job["profile"] for job in w3[canaries:]]
+        runs = [profile for index, profile in enumerate(rest)
+                if index == 0 or rest[index - 1] != profile]
+        self.assertEqual(runs, ["read-concurrent", "read-many32",
+                                "write-batch32", "write-concurrent"])
+        # the first two cells are the 64 KiB batch writes, synchronous then native
+        self.assertEqual((w3[0]["profile"], w3[0]["durability_tier"], w3[0]["value_size"]),
+                         ("write-batch32", "synchronous", 65_536))
+        self.assertEqual((w3[1]["profile"], w3[1]["durability_tier"], w3[1]["value_size"]),
+                         ("write-batch32", "native", 65_536))
+
+    def test_w3_rehearsal_scales_every_kind_once(self):
+        rehearsal = campaign.make_focused_matrix("campaign_b_w3_rehearsal")
+        self.assertEqual(len(rehearsal), campaign.FOCUSED_COUNTS["campaign_b_w3_rehearsal"])
+        self.assertEqual(len(rehearsal), 33)
+        kinds = {}
+        for job in rehearsal:
+            self.assertEqual(job["selection"], "campaign_b_w3_rehearsal")
+            self.assertEqual(job["group"], "CB3R")
+            self.assertLessEqual(job["keys"], 8192)
+            self.assertLessEqual(job["warmup_operations"], 512)
+            if job.get("measurement_seconds") is not None:
+                self.assertEqual(job["measurement_seconds"], 5)
+                self.assertGreaterEqual(job["measurement_operations"], 400_000 * 5)
+                if (job.get("mix") or {}).get("missing_read"):
+                    # The W3 rehearsal exists cell ran at 800k calls/s.
+                    self.assertGreater(job["measurement_operations"], 800_000 * 5 * 2)
+            else:
+                self.assertLessEqual(job["measurement_operations"], 2048)
+            kind = self._label(job["case_id"], "CB3R").split("-", 1)[0]
+            kinds[kind] = kinds.get(kind, 0) + 1
+        self.assertEqual(kinds, {"plane": 17, "series": 9, "offered": 2,
+                                 "cap": 1, "w2": 4})
+        l5 = next(job for job in rehearsal
+                  if self._label(job["case_id"], "CB3R") == "w2-L5")
+        self.assertEqual(l5["arm"], "P")
+        self.assertEqual(l5["remote_config_overrides"], campaign.CAMPAIGN_B_ARM_P_OVERRIDES)
+        l2 = next(job for job in rehearsal
+                  if self._label(job["case_id"], "CB3R") == "w2-L2")
+        self.assertEqual(l2["concurrency"], 1)
+        self.assertEqual(l2["case_limits"], campaign.CAMPAIGN_B_CASE_LIMITS)
 
 
 if __name__ == "__main__":

@@ -1,1228 +1,284 @@
-//! Bounded coordinator-owned reads use one actor per owner endpoint. Each lane
-//! has one progress owner at a time: its actor or an idle caller. Owner-local
-//! progress follows eRPC's per-core ownership principle, not its wire protocol.
-//! Position-keyed fill sharing adapts native DecompressCache::FillCell and
-//! CacheLib's fill-context waiters, not its mutable-key tombstone protocol:
-//! <https://github.com/facebook/CacheLib/blob/a24370092f0bd6fa7145b2f01c3e50e63edd6a6e/cachelib/allocator/nvmcache/NvmCache.h#L767-L848>.
-//! Fixed weak slots and a position index are reserved from the pending byte
-//! allowance. Every caller owns bounded result/slot credits; only new storage
-//! work owns a request credit. A flight coalesces callers that want the same
-//! immutable position; no index pin, cut or reference descriptor crosses it.
+//! Direct per-thread live reads of one authority.
+//!
+//! Each calling thread checks out a private ring from the bounded pool,
+//! resolves the members of one call through the per-owner grant snapshots and
+//! waits once for its own completion. Boundary work (opening grants, pinning
+//! archive files, retirement and lost-controller recovery) is serialized by one
+//! control actor per owner. A call with many block bytes takes them from the
+//! byte gate before it claims a ring; a caller parked on the gate or on the
+//! ring pool holds neither a ring nor a file-slot reference.
 use super::*;
-use crate::distributed::hybrid::position::VersionPosition;
-use smallvec::SmallVec;
-use std::hash::BuildHasher;
-use std::sync::Weak;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-/// One member of a batch: its result slot, its immutable position and its plan.
-struct PlannedMember {
-    slot: usize,
-    position: VersionPosition,
-    plan: MemberPlan,
-}
-mod live_inline;
-mod live_lane;
-mod read_trace;
+use crate::distributed::nvmeof::live_pool::LiveControllerPool;
+use crate::distributed::tcp::live_read::{OWNER_PIN_CAPACITY, OwnerPins};
+use crate::distributed::types::PhysicalValueAddress;
+use crate::lock_metrics::ShardedCounter;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tidehunter_sync_core::admission::{ByteGate, RingPools};
 
-/// One member's admission facts, computed once per request or batch: pending
-/// bytes to charge.
-#[derive(Clone, Copy)]
-struct MemberPlan {
-    charge: usize,
-}
-/// Plans made once for one request or batch.
-#[derive(Clone, Copy)]
-struct PlannedMembers<'a> {
-    members: &'a [MemberPlan],
-}
+mod admission;
+mod diagnostics;
+mod direct;
+mod read_trace;
+use self::diagnostics::ReadDiagnostics;
+pub(crate) use self::diagnostics::deadline_error;
+pub use diagnostics::ReadProfileMonitor;
 use read_trace::ReadTrace;
 pub use read_trace::ReadTraceSnapshot;
 pub(crate) use read_trace::{ReadTraceCallGuard, ReadTraceChild};
 
-const NO_INDEX: usize = usize::MAX;
+/// Builder of the deterministic position hash used by the direct grant
+/// snapshots, page deduplication, the read rings' maps, publication lookups and
+/// the owner's version window. The keys are engine positions, versions and
+/// numbers this process assigns, never caller text.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PositionHashBuilder;
 
-struct FlightIndexEntry {
-    node: usize,
-    position: VersionPosition,
-    slot: usize,
-    member: usize,
-    bucket_next: usize,
-    slot_next: usize,
-}
+/// Deterministic multiplicative hash of a position and its owner.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PositionHasher(u64);
 
-// Fixed-capacity separate chaining avoids hash-table growth and retains no
-// uncharged allocations when the last consumer drops a flight. Stale entries
-// are removed when their slot is reused or when index capacity is needed.
-struct FlightRegistry {
-    slots: Box<[Weak<ReadFlight>]>,
-    slot_heads: Box<[usize]>,
-    buckets: Box<[usize]>,
-    entries: Box<[Option<FlightIndexEntry>]>,
-    free: Vec<usize>,
-    next_slot: usize,
-    hasher: std::collections::hash_map::RandomState,
-}
+impl PositionHasher {
+    /// 2^64 divided by the golden ratio.
+    const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
-impl FlightRegistry {
-    const ENTRY_BYTES: usize =
-        std::mem::size_of::<Option<FlightIndexEntry>>() + 3 * std::mem::size_of::<usize>(); // free stack and two buckets
-
-    fn new(slots: usize, capacity: usize) -> Self {
-        Self {
-            slots: (0..slots).map(|_| Weak::new()).collect(),
-            slot_heads: vec![NO_INDEX; slots].into_boxed_slice(),
-            buckets: vec![NO_INDEX; capacity * 2].into_boxed_slice(),
-            entries: std::iter::repeat_with(|| None).take(capacity).collect(),
-            free: (0..capacity).rev().collect(),
-            next_slot: 0,
-            hasher: std::collections::hash_map::RandomState::new(),
-        }
-    }
-
-    fn available_slot(&mut self, ready: &[FlightSignal]) -> Option<usize> {
-        for offset in 0..self.slots.len() {
-            let slot = (self.next_slot + offset) % self.slots.len();
-            if self.slots[slot].strong_count() == 0 && ready[slot].is_ready() {
-                self.next_slot = (slot + 1) % self.slots.len();
-                return Some(slot);
-            }
-        }
-        None
-    }
-
-    fn bucket(&self, node: usize, position: &VersionPosition) -> usize {
-        (self.hasher.hash_one((node, position)) as usize) % self.buckets.len()
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "the bucket chain only holds allocated entries, so every index resolves"
-    )]
-    fn find(&self, node: usize, position: &VersionPosition) -> Option<(Arc<ReadFlight>, usize)> {
-        let mut index = self.buckets[self.bucket(node, position)];
-        while index != NO_INDEX {
-            let entry = self.entries[index]
-                .as_ref()
-                .expect("allocated flight entry");
-            if entry.node == node
-                && entry.position == *position
-                && let Some(flight) = self.slots[entry.slot].upgrade()
-            {
-                return Some((flight, entry.member));
-            }
-            index = entry.bucket_next;
-        }
-        None
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "the bucket chain only holds allocated entries, so every index resolves"
-    )]
-    fn clear_slot(&mut self, slot: usize) {
-        let mut index = std::mem::replace(&mut self.slot_heads[slot], NO_INDEX);
-        while index != NO_INDEX {
-            let entry = self.entries[index].take().expect("allocated flight entry");
-            let bucket = self.bucket(entry.node, &entry.position);
-            let mut current = self.buckets[bucket];
-            let mut previous = NO_INDEX;
-            while current != index {
-                previous = current;
-                current = self.entries[current]
-                    .as_ref()
-                    .expect("allocated flight entry")
-                    .bucket_next;
-            }
-            if previous == NO_INDEX {
-                self.buckets[bucket] = entry.bucket_next;
-            } else {
-                self.entries[previous]
-                    .as_mut()
-                    .expect("allocated flight entry")
-                    .bucket_next = entry.bucket_next;
-            }
-            self.free.push(index);
-            index = entry.slot_next;
-        }
-        self.slots[slot] = Weak::new();
-    }
-
-    fn reserve_entries(&mut self, count: usize, ready: &[FlightSignal]) -> bool {
-        if self.free.len() < count {
-            for (slot, signal) in ready.iter().enumerate() {
-                if self.slots[slot].strong_count() == 0 && signal.is_ready() {
-                    self.clear_slot(slot);
-                    if self.free.len() >= count {
-                        break;
-                    }
-                }
-            }
-        }
-        self.free.len() >= count
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "flight index capacity is reserved per admitted request"
-    )]
-    fn insert(&mut self, flight: &Arc<ReadFlight>) {
-        let slot = flight.slot;
-        self.clear_slot(slot);
-        self.slots[slot] = Arc::downgrade(flight);
-        for (member, position) in flight.positions.iter().enumerate() {
-            let bucket = self.bucket(flight.node, position);
-            let index = self.free.pop().expect("flight index capacity reserved");
-            self.entries[index] = Some(FlightIndexEntry {
-                node: flight.node,
-                position: *position,
-                slot,
-                member,
-                bucket_next: self.buckets[bucket],
-                slot_next: self.slot_heads[slot],
-            });
-            self.buckets[bucket] = index;
-            self.slot_heads[slot] = index;
-        }
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::MIX);
     }
 }
 
-const BACKPRESSURE: &str = "remote read admission is full";
-const BYTE_BUDGET: &str = "request exceeds pending read byte budget";
-const MIN_MEMBER_BYTES: usize = 3 * 256
-    + 3 * std::mem::size_of::<VersionPosition>()
-    + 64
-    + 3 * (std::mem::size_of::<(VersionPosition, usize)>() + 1);
+impl std::hash::Hasher for PositionHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
 
-fn member_charge(position: &VersionPosition) -> Result<usize, LocalDbError> {
-    let wire = (position.address.len as usize)
-        .checked_add(256)
-        .filter(|n| *n <= super::super::tcp::HARD_FRAME_LIMIT - 32)
-        .ok_or_else(|| LocalDbError::new("member exceeds read frame bound"))?;
-    // Three buckets per member cover HashMap's power-of-two growth and
-    // control bytes even immediately after a resize.
-    Ok(wire * 3
-        + 3 * std::mem::size_of::<VersionPosition>()
-        + 64
-        + 3 * (std::mem::size_of::<(VersionPosition, usize)>() + 1)
-        // Cover geometric growth and the minimum allocation of both vectors.
-        + 4 * (std::mem::size_of::<Weak<BatchSignal>>() + std::mem::size_of::<usize>())
-        // Every admitted batch has at least one member; this covers its Arc.
-        + std::mem::size_of::<BatchSignal>() + 2 * std::mem::size_of::<usize>())
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(chunk);
+            self.mix(u64::from_le_bytes(word));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut word = [0u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            self.mix(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.mix(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.mix(value);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.mix(value as u64);
+    }
+}
+
+impl std::hash::BuildHasher for PositionHashBuilder {
+    type Hasher = PositionHasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        PositionHasher::default()
+    }
+}
+
+/// Descriptors needed per owner beyond the archived WAL files: the files the
+/// owner writes during this run (one subsystem of them), sessions and rings.
+const FD_HEADROOM_PER_OWNER: u64 = crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM;
+
+/// Warn when the soft open-file limit is too low for `archived` WAL files over
+/// `owners` owners and the files this run adds. Called before any namespace
+/// opens: each attached file holds a descriptor.
+pub(super) fn warn_low_fd_limit(archived: u64, owners: usize) {
+    if let Ok(limits) = std::fs::read_to_string("/proc/self/limits")
+        && let Some(warning) = fd_limit_warning(&limits, archived, owners)
+    {
+        eprintln!("{warning}");
+    }
+}
+
+/// The warning for a soft open-file limit (from `/proc/self/limits`) below what
+/// attaching `files` WAL files needs. Reads attach one descriptor per file and
+/// fail once the limit is reached.
+fn fd_limit_warning(limits: &str, files: u64, owners: usize) -> Option<String> {
+    let soft: u64 = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let need = files + owners as u64 * FD_HEADROOM_PER_OWNER;
+    (soft < need).then(|| {
+        format!(
+            "open file limit {soft} is below the {need} that reads of {files} archived WAL files and the new files of {owners} owners need; raise LimitNOFILE"
+        )
+    })
+}
+
+const MAX_REQUEST_MEMBERS: usize = 256;
+
+/// Member frames of one call, inline for a get.
+pub(crate) type Frames = smallvec::SmallVec<[Bytes; 1]>;
+/// A call that must be split: it has too many block bytes for the gate, or no
+/// shared ring is free for a page of several owners.
+const SPLIT: &str = "read request must split";
+
+/// Lower bound of the pending-read byte budget accepted at open: two 4 KiB
+/// blocks and the 4095-byte slack of a small member that crosses a block
+/// boundary. A larger value is still read: it takes the whole gate alone.
+pub(crate) const MIN_FLIGHT_BYTES: usize = 12_287;
+
+/// Reject a member beyond the frame bound before any device I/O.
+fn check_frame_bound(position: &PhysicalValueAddress) -> Result<(), LocalDbError> {
+    if position.len as usize > crate::distributed::MAX_FRAME_BYTES {
+        return Err(LocalDbError::new("member exceeds read frame bound"));
+    }
+    Ok(())
 }
 
 /// True when a member read failed because the owner no longer names its address.
-///
-/// Exactly one `NotFound` is recoverable by a re-resolve: it is the retired-file
-/// symptom, and it must neither poison the read service nor be retried more than
-/// once. Every other failure — corruption, poison, timeouts — is fatal or fails
-/// fast with its own error. This is the single predicate for both decisions.
 pub(crate) fn member_read_is_retired(error: &LocalDbError) -> bool {
     error.kind() == std::io::ErrorKind::NotFound
 }
 
-/// Map a transport error to a database error **without losing its kind**.
-///
-/// The wire carries the owner's `io::ErrorKind` code, so a retired address
-/// arrives as `NotFound` and a deadline as `TimedOut`. `LocalDbError::component`
-/// would flatten both to `Other`, which the value path needs to tell apart: it
-/// retries exactly one `NotFound` (the member's file is gone) and must fail fast
-/// on everything else.
+/// Map a transport error to a database error without losing its kind.
 pub(crate) fn transport_error(error: crate::distributed::tcp::TcpError) -> LocalDbError {
     LocalDbError::with_kind(error.kind(), error.to_string())
 }
 
-pub(crate) fn admission_error(error: &LocalDbError) -> bool {
-    matches!(error.message(), BACKPRESSURE | BYTE_BUDGET)
-}
-
-struct ReadContext {
-    trace: Option<ReadTraceChild>,
-}
-
-/// One completed owner read: the raw member frames in request order.
-///
-/// The lane returns exactly the bytes the owner's address names; the CRC and
-/// native entry decode happen in the caller (`hybrid::read::ValueReader`), so a
-/// lane never needs a keyspace, a key or a descriptor.
-type ReadCompletion = Result<Vec<Bytes>, LocalDbError>;
-
-/// A caller-bounded collection, submitted as the largest fitting shard groups.
-/// Only its admitted requests own transport/result credits; completed member
-/// frames move into the caller's collection before another wave is admitted.
+/// One direct page read: caller-order results plus the members still to fetch.
 pub(crate) struct ReadBatch {
     pub(crate) values: Vec<Option<Bytes>>,
-    pub(crate) reads: VecDeque<(Vec<usize>, ReadRequest)>,
-    groups: VecDeque<(usize, VecDeque<PlannedMember>)>,
-    signal: Option<Arc<BatchSignal>>,
-    /// One absolute deadline for every wave and admission retry of this call.
+    /// `(owner node, address)`, the members of one owner adjacent.
+    members: Vec<(usize, PhysicalValueAddress)>,
+    /// The result slot of each member.
+    slots: Vec<usize>,
     deadline: Instant,
 }
 
 impl ReadBatch {
+    /// `wanted` holds `(owner node, result slot, address)` of each member.
     pub(crate) fn new(
         service: &ReadService,
         values: Vec<Option<Bytes>>,
-        groups: Vec<Vec<(usize, VersionPosition)>>,
+        mut wanted: Vec<(usize, usize, PhysicalValueAddress)>,
         deadline: Instant,
     ) -> Result<Self, LocalDbError> {
-        // Plan every member once: dispatch and every admission retry reuse
-        // these plans.
-        let mut planned = VecDeque::with_capacity(groups.len());
-        for (node, group) in groups.into_iter().enumerate() {
-            if group.is_empty() {
-                continue;
-            }
-            let mut members = VecDeque::with_capacity(group.len());
-            for (slot, position) in group {
-                let plan = service.plan_member(&position)?;
-                // Reject an impossible member before issuing any of this batch's RPCs.
-                if plan.charge > service.max_bytes().saturating_sub(512) {
-                    return Err(LocalDbError::new(BYTE_BUDGET));
-                }
-                members.push_back(PlannedMember {
-                    slot,
-                    position,
-                    plan,
-                });
-            }
-            planned.push_back((node, members));
+        for (_, _, position) in &wanted {
+            check_frame_bound(position)?;
         }
+        if !wanted.is_empty() {
+            service
+                .state
+                .diagnostics
+                .batch_pages
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        // The one grouping of the page: one owner's members are adjacent, in
+        // slot order, so that a wave split at an owner boundary keeps each
+        // owner's batch in one submission.
+        wanted.sort_unstable_by_key(|&(node, slot, _)| (node, slot));
+        let (members, slots) = wanted
+            .iter()
+            .map(|&(node, slot, position)| ((node, position), slot))
+            .unzip();
         Ok(Self {
             values,
-            reads: VecDeque::new(),
-            signal: None,
-            groups: planned,
+            members,
+            slots,
             deadline,
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_unsubmitted(&self) -> bool {
-        !self.groups.is_empty()
-    }
-
-    /// The one absolute deadline shared by every wave of this call.
-    pub(crate) fn deadline(&self) -> Instant {
-        self.deadline
-    }
-
-    pub(crate) fn complete(&self) -> bool {
-        self.groups.is_empty() && self.reads.is_empty()
-    }
-
-    /// True when every admitted request finished and only unadmitted work is
-    /// left; the caller then parks on admission progress.
-    pub(crate) fn is_idle(&self) -> bool {
-        self.reads.is_empty()
-    }
-
-    pub(crate) fn dispatch(&mut self, service: &ReadService) -> Result<(), LocalDbError> {
-        self.dispatch_traced(service, None, 0)
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "the loop bound proves the group deque is nonempty"
-    )]
-    fn dispatch_traced(
-        &mut self,
-        service: &ReadService,
-        trace: Option<&ReadTraceCallGuard>,
-        offset: usize,
-    ) -> Result<(), LocalDbError> {
-        let mut skipped = 0;
-        while skipped < self.groups.len() {
-            let (node, group) = self.groups.front_mut().expect("nonempty groups");
-            let retained = *service.state.retained.lock();
-            let available = service.max_bytes() - retained.1;
-            let mut bytes = 512usize;
-            let mut count = 0;
-            for member in group.iter().take(256) {
-                let charge = member.plan.charge;
-                if charge > available.saturating_sub(bytes) {
-                    break;
-                }
-                bytes += charge;
-                count += 1;
+    /// Read the whole page on the calling thread's private ring. A wave above
+    /// 256 members splits; so does one that the read path asks to split, at
+    /// member boundaries under the same absolute deadline.
+    pub(crate) fn read_direct(&mut self, service: &ReadService) -> Result<(), LocalDbError> {
+        let waves = self.members.chunks(MAX_REQUEST_MEMBERS);
+        for (members, slots) in waves.zip(self.slots.chunks(MAX_REQUEST_MEMBERS)) {
+            let frames = service.read_members_before(members, self.deadline, None)?;
+            if frames.len() != slots.len() {
+                return Err(LocalDbError::new("remote read count mismatch"));
             }
-            if count == 0 {
-                self.groups.rotate_left(1);
-                skipped += 1;
-                continue;
-            }
-            // Other callers can reserve credits after the snapshot above.
-            // Retain every source slot until this request is actually admitted.
-            let mut slots = Vec::with_capacity(count);
-            let mut positions = Vec::with_capacity(count);
-            let mut plans = SmallVec::<[MemberPlan; 32]>::new();
-            for member in group.iter().take(count) {
-                slots.push(member.slot);
-                positions.push(member.position);
-                plans.push(member.plan);
-            }
-            let child = trace.and_then(|trace| {
-                trace.child(*node, slots.iter().map(|slot| slot + offset).collect())
-            });
-            let mut request = match service.submit_until_planned(
-                *node,
-                &positions,
-                0,
-                false,
-                ReadContext {
-                    trace: child.clone(),
-                },
-                Some(PlannedMembers { members: &plans }),
-                self.deadline,
-            ) {
-                Ok(request) => request,
-                Err(error) if admission_error(&error) => {
-                    if let Some(trace) = &child {
-                        trace.event("admission_backpressured");
-                    }
-                    self.groups.rotate_left(1);
-                    skipped += 1;
-                    continue;
-                }
-                Err(error) => {
-                    if let Some(trace) = &child {
-                        trace.event("admission_error");
-                    }
-                    return Err(error);
-                }
-            };
-            let signal = self
-                .signal
-                .get_or_insert_with(|| Arc::new(BatchSignal::new()));
-            request.subscribe(signal);
-            drop(group.drain(..count));
-            skipped = 0;
-            self.reads.push_back((slots, request));
-            if group.is_empty() {
-                self.groups.pop_front();
+            for (slot, frame) in slots.iter().zip(frames) {
+                let cell = self
+                    .values
+                    .get_mut(*slot)
+                    .ok_or_else(|| LocalDbError::new("remote read result slot out of range"))?;
+                *cell = Some(frame);
             }
         }
         Ok(())
     }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "an admitted batch owns its signal, and the ready loop picked an existing request"
-    )]
-    pub(crate) fn finish_one(&mut self) -> Result<(), LocalDbError> {
-        let (state, timeout) = {
-            let request = &self
-                .reads
-                .front()
-                .ok_or_else(|| LocalDbError::new(BACKPRESSURE))?
-                .1;
-            (&request.credit.state, request.timeout)
-        };
-        let signal = self.signal.as_ref().expect("admitted batch has a signal");
-        // Check only readiness atomics while holding this batch's predicate
-        // mutex; producers take the same mutex before notifying.
-        let ready = loop {
-            let mut wait_guard = signal.wait_lock.lock();
-            if let Some(index) = self.reads.iter().position(|(_, request)| {
-                request
-                    .parts
-                    .iter()
-                    .all(|(flight, _)| state.flight_ready[flight.slot].is_ready())
-            }) {
-                break index;
-            }
-            if state.failed.load(Ordering::Acquire) || state.stopped.load(Ordering::Acquire) {
-                return Err(LocalDbError::new("read authority is poisoned or closed"));
-            }
-            // Time queued for a lane or device credit is load, not a failed read.
-            let now = Instant::now();
-            let io_deadline = self
-                .reads
-                .iter()
-                .filter_map(|(_, request)| {
-                    let deadline = request.io_deadline()?;
-                    let node = request.parts.first()?.0.node;
-                    Some((deadline, node))
-                })
-                .min_by_key(|(deadline, _)| *deadline);
-            if let Some((deadline, node)) = io_deadline
-                && now >= deadline
-            {
-                drop(wait_guard);
-                state.note_read_timeout(node);
-                // Not a poison: the flight keeps its slot and buffer until its
-                // terminal CQE, and no retry may start on that position.
-                return Err(deadline_error("remote read I/O deadline expired"));
-            }
-            if now >= self.deadline {
-                drop(wait_guard);
-                if let Some(node) = self
-                    .reads
-                    .front()
-                    .and_then(|(_, request)| request.parts.first())
-                    .map(|(flight, _)| flight.node)
-                {
-                    state.note_read_timeout(node);
-                }
-                return Err(deadline_error("remote read deadline expired"));
-            }
-            // Also recheck health and deadlines set by later submissions.
-            let wake = io_deadline
-                .map_or(now + timeout, |(deadline, _)| deadline.min(now + timeout))
-                .min(self.deadline);
-            #[cfg(test)]
-            signal.waiters.fetch_add(1, Ordering::Release);
-            signal.changed.wait_until(&mut wait_guard, wake);
-            #[cfg(test)]
-            signal.waiters.fetch_sub(1, Ordering::Release);
-        };
-        let (slots, request) = self.reads.remove(ready).expect("ready request exists");
-        if self.reads.is_empty() {
-            // The removed request still owns its subscription and credit until
-            // finish returns; no idle batch retains an uncharged signal.
-            self.signal = None;
-        }
-        let values = request.finish()?;
-        if slots.len() != values.len() {
-            return Err(LocalDbError::new("remote read count mismatch"));
-        }
-        for (slot, value) in slots.into_iter().zip(values) {
-            self.values[slot] = Some(value);
-        }
-        Ok(())
-    }
 }
-
-mod diagnostics;
-use self::diagnostics::{ReadDiagnostics, deadline_error};
-pub use diagnostics::ReadProfileMonitor;
-
-struct BatchSignal {
-    wait_lock: Mutex<()>,
-    changed: parking_lot::Condvar,
-    #[cfg(test)]
-    waiters: AtomicUsize,
-    #[cfg(test)]
-    notifications: AtomicUsize,
-}
-impl BatchSignal {
-    fn new() -> Self {
-        Self {
-            wait_lock: Mutex::new(()),
-            changed: parking_lot::Condvar::new(),
-            #[cfg(test)]
-            waiters: AtomicUsize::new(0),
-            #[cfg(test)]
-            notifications: AtomicUsize::new(0),
-        }
-    }
-    fn notify(&self) {
-        let _guard = self.wait_lock.lock();
-        #[cfg(test)]
-        self.notifications.fetch_add(1, Ordering::Relaxed);
-        self.changed.notify_all();
-    }
-}
-
-struct FlightSignal {
-    ready: AtomicBool,
-    wait_lock: Mutex<SmallVec<[Weak<BatchSignal>; 1]>>,
-    changed: parking_lot::Condvar,
-    #[cfg(test)]
-    waiters: AtomicUsize,
-    #[cfg(test)]
-    retiring: AtomicUsize,
-}
-impl FlightSignal {
-    fn new() -> Self {
-        Self {
-            ready: AtomicBool::new(true),
-            wait_lock: Mutex::new(SmallVec::new()),
-            changed: parking_lot::Condvar::new(),
-            #[cfg(test)]
-            waiters: AtomicUsize::new(0),
-            #[cfg(test)]
-            retiring: AtomicUsize::new(0),
-        }
-    }
-    fn begin(&self) {
-        self.ready.store(false, Ordering::Release);
-    }
-    fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
-    }
-    fn retire(&self) {
-        // Publish retirement only while holding the subscription lock. A
-        // reused slot may begin immediately after ready becomes visible, but
-        // its subscriber cannot enter this generation's drain.
-        #[cfg(test)]
-        self.retiring.fetch_add(1, Ordering::Release);
-        let mut subscribers = self.wait_lock.lock();
-        #[cfg(test)]
-        self.retiring.fetch_sub(1, Ordering::Release);
-        self.ready.store(true, Ordering::Release);
-        self.changed.notify_all();
-        for subscriber in std::mem::take(&mut *subscribers) {
-            if let Some(signal) = subscriber.upgrade() {
-                signal.notify();
-            }
-        }
-    }
-    fn wait_until(&self, deadline: Instant) -> bool {
-        let mut wait_lock = self.wait_lock.lock();
-        while !self.is_ready() {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            #[cfg(test)]
-            self.waiters.fetch_add(1, Ordering::Release);
-            let _ = self.changed.wait_until(&mut wait_lock, deadline);
-            #[cfg(test)]
-            self.waiters.fetch_sub(1, Ordering::Release);
-        }
-        true
-    }
-    fn subscribe(&self, signal: &Arc<BatchSignal>) -> bool {
-        let mut subscribers = self.wait_lock.lock();
-        if self.is_ready() {
-            return false;
-        }
-        subscribers.push(Arc::downgrade(signal));
-        true
-    }
-    fn unsubscribe(&self, signal: &Arc<BatchSignal>) {
-        let mut subscribers = self.wait_lock.lock();
-        if let Some(index) = subscribers
-            .iter()
-            .position(|entry| entry.as_ptr() == Arc::as_ptr(signal))
-        {
-            subscribers.swap_remove(index);
-            if subscribers.is_empty() {
-                *subscribers = SmallVec::new();
-            } else if subscribers.capacity() > 2 * subscribers.len() {
-                subscribers.shrink_to_fit();
-            }
-        }
-    }
-    fn notify_batches(&self) {
-        let subscribers = self.wait_lock.lock();
-        for subscriber in subscribers.iter() {
-            if let Some(signal) = subscriber.upgrade() {
-                signal.notify();
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-type ReactorPause = Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>;
-
-type UnreleasedLiveGrant = (Arc<Mutex<Client>>, u64, Vec<[u8; 16]>);
-
-/// Test pause at the admission wait: reports the observed credit count and
-/// generation, then waits for the resume signal.
-#[cfg(test)]
-type AdmissionWaitPause = (mpsc::SyncSender<(usize, u64)>, mpsc::Receiver<()>);
 
 struct State {
     failed: AtomicBool,
     first_failure: Arc<std::sync::OnceLock<super::FirstFailure>>,
-    live_inline_reads: bool,
-    pin_read_lanes: bool,
-    /// Drain commands accepted by live workers and not yet completed.
-    live_drains: AtomicUsize,
-    live_unreleased: Mutex<Vec<UnreleasedLiveGrant>>,
+    /// The authority generation this read service serves, fixed when built.
+    serving_generation: Arc<AtomicU64>,
+    /// The controller pool used to disconnect idle controllers on a poisoned
+    /// stop.
+    live_pool: Mutex<Option<Arc<LiveControllerPool>>>,
     stopped: AtomicBool,
-    retained: Mutex<(usize, usize)>,
-    admission_paused: AtomicBool,
-    admission_generation: AtomicU64,
-    admission_changed: parking_lot::Condvar,
-    /// Test-only one-shot pause at the admission wait, reporting the credit
-    /// count and generation the waiter observed under the retained lock.
-    #[cfg(test)]
-    admission_wait_pause: Mutex<Option<AdmissionWaitPause>>,
-    // Fixed flight signals, weak slots and exact-reference index are reserved from pending bytes.
-    flight_ready: Box<[FlightSignal]>,
-    live_read_submissions: AtomicU64,
+    /// Block bytes of the reads above what their ring holds.
+    gate: ByteGate,
+    /// Ring pools of the direct read path, closed when the authority poisons
+    /// or stops so every parked ring checkout wakes.
+    direct_pool: Mutex<Option<Arc<RingPools>>>,
+    /// Remote member requests started, one per direct read call.
+    live_read_submissions: ShardedCounter,
     diagnostics: ReadDiagnostics,
-    trace: Arc<ReadTrace>,
     owner_diagnostics: Box<[(u32, ReadDiagnostics)]>,
-    flights: Mutex<FlightRegistry>,
-    coalesced_members: AtomicU64,
-    flight_metadata_bytes: usize,
-    #[cfg(test)]
-    inline_mutex_fallbacks: AtomicUsize,
-    #[cfg(test)]
-    inline_result_copies: AtomicUsize,
-    #[cfg(test)]
-    inline_retirement_pause: ReactorPause,
-    #[cfg(test)]
-    inline_pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
-    #[cfg(test)]
-    completion_pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
-    #[cfg(test)]
-    reactor_pause: Box<[ReactorPause]>,
+    trace: Arc<ReadTrace>,
 }
 
 impl State {
     fn poison(&self) {
-        self.failed.store(true, Ordering::Release);
-        self.notify_batches();
-        self.notify_admission();
-    }
-    fn notify_batches(&self) {
-        for flight in &self.flight_ready {
-            flight.notify_batches();
-        }
-    }
-    fn notify_admission(&self) {
-        let _retained = self.retained.lock();
-        self.admission_generation.fetch_add(1, Ordering::Release);
-        self.admission_changed.notify_all();
-    }
-}
-struct PoisonOnPanic<'a>(&'a State);
-impl Drop for PoisonOnPanic<'_> {
-    fn drop(&mut self) {
-        if thread::panicking() {
-            self.0.poison();
-        }
-    }
-}
-struct Credit {
-    state: Arc<State>,
-    bytes: usize,
-    requests: usize,
-}
-impl Drop for Credit {
-    fn drop(&mut self) {
-        let mut retained = self.state.retained.lock();
-        retained.0 -= self.requests;
-        retained.1 -= self.bytes;
-        self.state
-            .admission_generation
-            .fetch_add(1, Ordering::Release);
-        self.state.admission_changed.notify_all();
-    }
-}
-#[cfg(test)]
-pub(super) struct AdmissionPause(Arc<State>);
-#[cfg(test)]
-impl Drop for AdmissionPause {
-    fn drop(&mut self) {
-        let _retained = self.0.retained.lock();
-        if !self.0.failed.load(Ordering::Acquire) && !self.0.stopped.load(Ordering::Acquire) {
-            self.0.admission_paused.store(false, Ordering::Release);
-            self.0.admission_generation.fetch_add(1, Ordering::Release);
-            self.0.admission_changed.notify_all();
-        }
-    }
-}
-
-struct LaneScheduling {
-    inline_reserved: bool,
-}
-struct InlineLaneReservation(Arc<Mutex<LaneScheduling>>);
-impl Drop for InlineLaneReservation {
-    fn drop(&mut self) {
-        self.0.lock().inline_reserved = false;
-    }
-}
-
-struct LaneCredit {
-    outstanding: Arc<AtomicUsize>,
-}
-impl Drop for LaneCredit {
-    fn drop(&mut self) {
-        self.outstanding.fetch_sub(1, Ordering::Release);
-    }
-}
-struct Request {
-    lane: usize,
-    positions: Vec<VersionPosition>,
-    /// Absolute deadline of the caller's read. The lane clamps every flight to
-    /// `min(io_timeout, deadline - now)`, so no flight outlives it.
-    deadline: Instant,
-    /// Deadline of this request's outstanding transport I/O; `None` while
-    /// it is queued or parked for device credit. Mirrored in its flight.
-    io_deadline: Option<Instant>,
-    submitted: Option<Instant>,
-    sampled: bool,
-    trace: Option<ReadTraceChild>,
-    flight: Arc<ReadFlight>,
-    _credit: Arc<Credit>,
-    _lane_credit: LaneCredit,
-}
-enum ReadCommand {
-    Request(Request),
-    #[cfg(test)]
-    DrainLive(mpsc::SyncSender<Result<(), String>>),
-    EvictRetirement(Arc<RetirementEviction>),
-}
-
-enum LiveLaneCommand {
-    Request(Request),
-    #[cfg(test)]
-    Drain(mpsc::SyncSender<Result<(), String>>),
-    EvictRetirement(Arc<RetirementEviction>),
-}
-
-/// One bounded retirement request shared by the lanes of an owner.
-struct RetirementEviction {
-    generation: u64,
-    files: Vec<u64>,
-    reply: mpsc::SyncSender<bool>,
-}
-
-impl Request {
-    /// Publish the deadline of outstanding device I/O, or `None` when parked.
-    fn set_io_deadline(&mut self, deadline: Option<Instant>) {
-        if self.io_deadline != deadline {
-            self.io_deadline = deadline;
-            *self.flight.io_deadline.lock() = deadline;
-        }
-    }
-
-    fn complete_nvme(self, result: ReadCompletion) {
-        if self.sampled {
-            let duration = self.submitted.map(elapsed);
-            self._credit
-                .state
-                .diagnostics
-                .nvme_complete(duration, result.is_err());
-            self._credit.state.owner_diagnostics[self.flight.node]
-                .1
-                .nvme_complete(duration, result.is_err());
-        }
-        if let Some(trace) = &self.trace {
-            trace.event(if result.is_err() {
-                "flight_error"
-            } else {
-                "flight_completed"
-            });
-        }
-        // A `TimedOut` result is a deadline, not a broken authority: the flight
-        // already retired (its CQE returned the buffer), so keep it usable and
-        // let each consumer report the typed error. `read_timeouts` counts a
-        // caller-visible timeout where a consumer observes it, not here.
-        if let Err(error) = &result
-            && error.kind() != std::io::ErrorKind::TimedOut
-        {
-            let partition = self
-                .flight
-                .positions
-                .first()
-                .map(|position| position.address.partition);
-            super::record_first_failure(
-                &self._credit.state.first_failure,
-                partition,
-                None,
-                "read_completion",
-                error,
-            );
-            self._credit.state.poison();
-        }
-        // Transport has relinquished this request's application buffers. The
-        // endpoint separately owns any fixed registered slots still in DMA.
-        let state = self._credit.state.clone();
-        let flight_slot = self.flight.slot;
-        let credit = self._credit.clone();
-        *self.flight.completion.result.lock() = Some(result);
-        #[cfg(test)]
-        if let Some((entered, resume)) = state.completion_pause.lock().take() {
-            entered.send(()).unwrap();
-            resume.recv().unwrap();
-        }
-        // Keep pending bytes charged until this notifier no longer owns the
-        // completed payload; live flights keep their own charge for consumers.
-        drop(self);
-        drop(credit);
-        state.flight_ready[flight_slot].retire();
-        state.notify_admission();
-    }
-}
-
-/// One authenticated storage operation; position matching happens before
-/// admission, under the finite registry lock. Results/credits outlive transport
-/// until every caller has consumed or dropped its part. Every caller of the
-/// same position joins one flight and one owner read.
-struct ReadFlight {
-    node: usize,
-    positions: Vec<VersionPosition>,
-    slot: usize,
-    completion: FlightCompletion,
-    /// Deadline of the outstanding transport I/O, set by the transport at
-    /// submission; `None` before submission. Waiting callers time out only
-    /// against it, never against time spent queued.
-    io_deadline: Mutex<Option<Instant>>,
-    // Keep retained-result credit while any caller can consume the flight.
-    _credit: Arc<Credit>,
-}
-impl ReadFlight {
-    fn io_deadline(&self) -> Option<Instant> {
-        *self.io_deadline.lock()
-    }
-}
-
-struct FlightCompletion {
-    result: Mutex<Option<ReadCompletion>>,
-}
-impl FlightCompletion {
-    fn new() -> Self {
-        Self {
-            result: Mutex::new(None),
-        }
-    }
-}
-
-/// Copy a stored result for one consumer, keeping its error kind.
-fn copied_read_error(error: &LocalDbError) -> LocalDbError {
-    let mut copy = LocalDbError::with_kind(error.kind(), error.to_string());
-    copy.uncertain_version = error.uncertain_version;
-    copy
-}
-
-#[derive(Clone)]
-struct Lane {
-    index: usize,
-    client: Arc<Mutex<Client>>,
-    outstanding: Arc<AtomicUsize>,
-    scheduling: Arc<Mutex<LaneScheduling>>,
-    driver: Arc<Mutex<ReactorLane>>,
-}
-// Live processing takes `driver` before `client`. Callers try both locks;
-// the live endpoint actor uses neither, so one inline I/O cannot stall it.
-struct ReactorLane {
-    /// Endpoint whose reactor drives this lane; tests pause that reactor.
-    #[cfg(test)]
-    node: usize,
-    live_cache: Option<super::super::tcp::live_read::LiveReadCache>,
-}
-struct ReadLanePlacement {
-    device: std::io::Result<PathBuf>,
-    counters: Option<Arc<super::super::nvmeof::live_metrics::LiveNvmeCounters>>,
-}
-/// Affinity is a best-effort placement hint, never part of read correctness.
-fn pin_live_read_lane(placement: Option<ReadLanePlacement>, lane: usize) {
-    let Some(ReadLanePlacement { device, counters }) = placement else {
-        return;
-    };
-    let result = device
-        .and_then(|device| super::super::nvmeof::live_connect::queue_cpus(&device))
-        .and_then(|queues| {
-            super::super::nvmeof::live_connect::pin_current_thread(queues[lane % queues.len()][0])
-        });
-    if result.is_err()
-        && let Some(counters) = counters
-    {
-        counters.record_read_lane_pin_failure();
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn live_read_lane_pin_failure_is_counted_without_failing_the_read() {
-    let temp = tempdir::TempDir::new("read-lane-pin-failure").unwrap();
-    let metrics = super::super::nvmeof::live_metrics::LiveNvmeMetrics::new();
-    let counters = metrics.register().unwrap();
-    pin_live_read_lane(
-        Some(ReadLanePlacement {
-            device: Ok(temp.path().join("missing-device")),
-            counters: Some(counters),
-        }),
-        0,
-    );
-    assert_eq!(metrics.snapshot().counts.read_lane_pin_failures, 1);
-}
-
-// Live control and CQ waits must not occupy the shared multi-lane reactor.
-// Global flight credits bound all channel entries, including these lane queues.
-fn drive_live_reads(
-    state: Arc<State>,
-    receiver: mpsc::Receiver<ReadCommand>,
-    lanes: Vec<Lane>,
-    node: usize,
-    base: usize,
-    epoch: u64,
-    max_requests: usize,
-) {
-    /// A lane's inbox as seen by the actor. `pending` holds requests the full
-    /// inbox did not accept; it is bounded by `max_requests` because every
-    /// request holds a global flight credit. The inbox channel itself holds
-    /// at most `max_requests` entries.
-    ///
-    /// `depth` counts requests offered and not yet taken in by the worker.
-    /// It is a diagnostic upper bound on inbox occupancy, not the occupancy.
-    /// The actor counts before `try_send` and the worker uncounts after its
-    /// receive, so a recorded depth may include the request the worker has
-    /// received but not yet uncounted, and the request it receives between
-    /// the actor's count and its send. The recorded maximum can therefore
-    /// exceed `max_requests` by up to two while the worker is receiving.
-    /// An exiting worker sets `live_lane::LANE_CLOSED` in `depth`; from then
-    /// on the actor fails each request itself instead of sending it.
-    struct LiveLane {
-        sender: mpsc::SyncSender<LiveLaneCommand>,
-        depth: Arc<AtomicUsize>,
-        waker: live_lane::LaneWaker,
-        pending: VecDeque<(Instant, Request)>,
-    }
-    /// Hand `request` to the lane without blocking; false if the inbox is full.
-    fn offer(lane: &mut LiveLane, request: Request, state: &State, node: usize) -> Option<Request> {
-        // Count before sending so the worker's decrement cannot underflow.
-        // Relaxed: the count and the worker's close are read-modify-writes of
-        // one atomic, so their modification order alone decides who completes
-        // a racing request (see `live_lane::LANE_CLOSED`); the channel
-        // publishes the request itself.
-        let previous = lane.depth.fetch_add(1, Ordering::Relaxed);
-        if previous & live_lane::LANE_CLOSED != 0 {
-            // The worker is exiting and takes nothing more: fail it here.
-            lane.depth.fetch_sub(1, Ordering::Relaxed);
-            request.complete_nvme(Err(LocalDbError::new("read authority is poisoned")));
-            return None;
-        }
-        let depth = previous + 1;
-        match lane.sender.try_send(LiveLaneCommand::Request(request)) {
-            Ok(()) => {
-                // Interrupt a worker sleeping on its CQ so it admits this at once.
-                if let Some(waker) = lane.waker.get()
-                    && let Err(error) = waker.wake()
-                {
-                    // A lost wake could strand this request behind a sleeping
-                    // worker: fail closed instead of waiting for its timeout.
-                    super::record_first_failure(
-                        &state.first_failure,
-                        None,
-                        None,
-                        "live_lane_wake",
-                        &error,
-                    );
-                    state.poison();
-                }
-                state
-                    .diagnostics
-                    .live_lane_depth_max
-                    .fetch_max(depth as u64, Ordering::Relaxed);
-                state.owner_diagnostics[node]
-                    .1
-                    .live_lane_depth_max
-                    .fetch_max(depth as u64, Ordering::Relaxed);
-                None
-            }
-            Err(mpsc::TrySendError::Full(LiveLaneCommand::Request(request))) => {
-                lane.depth.fetch_sub(1, Ordering::Relaxed);
-                state
-                    .diagnostics
-                    .live_lane_full
-                    .fetch_add(1, Ordering::Relaxed);
-                state.owner_diagnostics[node]
-                    .1
-                    .live_lane_full
-                    .fetch_add(1, Ordering::Relaxed);
-                Some(request)
-            }
-            Err(mpsc::TrySendError::Disconnected(LiveLaneCommand::Request(request))) => {
-                lane.depth.fetch_sub(1, Ordering::Relaxed);
-                request.complete_nvme(Err(LocalDbError::new("live read worker stopped")));
-                None
-            }
-            // `offer` sends only `Request`. The test-only `Drain` and the
-            // actor's own `EvictRetirement` never pass through it.
-            Err(_) => None,
-        }
-    }
-    /// Move pending requests into their inboxes, oldest first, until one is full.
-    fn flush(lanes: &mut [LiveLane], state: &State, node: usize) {
-        for lane in lanes {
-            while let Some((queued, request)) = lane.pending.pop_front() {
-                // Time queued here is not I/O time: the lane worker starts
-                // the I/O deadline when it submits the request's I/O.
-                match offer(lane, request, state, node) {
-                    None => {
-                        let waited = elapsed(queued);
-                        state
-                            .diagnostics
-                            .live_pending_wait_ns
-                            .fetch_add(waited, Ordering::Relaxed);
-                        state.owner_diagnostics[node]
-                            .1
-                            .live_pending_wait_ns
-                            .fetch_add(waited, Ordering::Relaxed);
-                    }
-                    Some(request) => {
-                        lane.pending.push_front((queued, request));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    let _poison = PoisonOnPanic(&state);
-    let mut inboxes = Vec::with_capacity(lanes.len());
-    let mut workers = Vec::with_capacity(lanes.len());
-    for lane in lanes {
-        let (sender, lane_receiver) = mpsc::sync_channel::<LiveLaneCommand>(max_requests);
-        let depth = Arc::new(AtomicUsize::new(0));
-        let waker = live_lane::LaneWaker::default();
-        let worker_state = state.clone();
-        let worker_depth = depth.clone();
-        let worker_waker = waker.clone();
-        let worker = thread::Builder::new()
-            .name(format!("wal-live-read-{}", lane.index))
-            .spawn(move || {
-                live_lane::run(
-                    worker_state,
-                    lane,
-                    lane_receiver,
-                    worker_depth,
-                    worker_waker,
-                    epoch,
-                    max_requests,
-                );
-            });
-        match worker {
-            Ok(worker) => {
-                inboxes.push(LiveLane {
-                    sender,
-                    depth,
-                    waker,
-                    pending: VecDeque::new(),
-                });
-                workers.push(worker);
-            }
-            Err(_) => {
-                state.poison();
-                drop(sender);
-                break;
-            }
-        }
-    }
-    let mut disconnected = false;
-    loop {
-        flush(&mut inboxes, &state, node);
-        let queued = inboxes.iter().map(|lane| lane.pending.len()).sum::<usize>();
-        if queued != 0 {
-            let queued = queued as u64;
-            state
-                .diagnostics
-                .live_lane_pending_max
-                .fetch_max(queued, Ordering::Relaxed);
-            state.owner_diagnostics[node]
-                .1
-                .live_lane_pending_max
-                .fetch_max(queued, Ordering::Relaxed);
-        }
-        let command = if disconnected {
-            if queued == 0 {
-                break;
-            }
-            // Closing: only the pending requests remain; wait for lane room.
-            thread::sleep(Duration::from_micros(100));
-            continue;
-        } else if queued == 0 {
-            // Nothing to retry: block until the next command.
-            match receiver.recv() {
-                Ok(command) => command,
-                Err(_) => {
-                    disconnected = true;
-                    continue;
-                }
-            }
-        } else {
-            match receiver.recv_timeout(Duration::from_micros(100)) {
-                Ok(command) => command,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    disconnected = true;
-                    continue;
-                }
-            }
-        };
-        match command {
-            ReadCommand::Request(request) => {
-                if let Some(trace) = &request.trace {
-                    trace.event("actor_dequeued");
-                }
-                let index = request.lane.checked_sub(base);
-                let Some(lane) = index.and_then(|index| inboxes.get_mut(index)) else {
-                    request.complete_nvme(Err(LocalDbError::new("live read worker unavailable")));
-                    continue;
-                };
-                // Keep lane FIFO: never pass requests already waiting.
-                if lane.pending.is_empty() {
-                    if let Some(request) = offer(lane, request, &state, node) {
-                        lane.pending.push_back((Instant::now(), request));
-                    }
-                } else {
-                    lane.pending.push_back((Instant::now(), request));
-                }
-            }
-            #[cfg(test)]
-            ReadCommand::DrainLive(reply) => {
-                for lane in &inboxes {
-                    // Release: publish the drain before the worker can receive it.
-                    state.live_drains.fetch_add(1, Ordering::Release);
-                    if lane
-                        .sender
-                        .try_send(LiveLaneCommand::Drain(reply.clone()))
-                        .is_err()
-                    {
-                        // Release: this lane did not accept the published drain.
-                        state.live_drains.fetch_sub(1, Ordering::Release);
-                        let _ = reply.send(Err("live read lane drain admission failed".into()));
-                    }
-                }
-            }
-            ReadCommand::EvictRetirement(request) => {
-                for lane in &inboxes {
-                    if lane
-                        .sender
-                        .try_send(LiveLaneCommand::EvictRetirement(Arc::clone(&request)))
-                        .is_err()
-                    {
-                        let _ = request.reply.try_send(false);
-                        continue;
-                    }
-                    if let Some(waker) = lane.waker.get()
-                        && waker.wake().is_err()
-                    {
-                        let _ = request.reply.try_send(false);
-                    }
-                }
-            }
-        }
-    }
-    drop(inboxes);
-    for worker in workers {
-        if worker.join().is_err() {
-            state.poison();
+        // SeqCst: see `WriteCore::ensure_healthy`.
+        self.failed.store(true, Ordering::SeqCst);
+        self.gate.close();
+        if let Some(pool) = self.direct_pool.lock().as_ref() {
+            pool.close();
         }
     }
 }
 
 pub(crate) struct ReadService {
     state: Arc<State>,
-    lanes: RwLock<Vec<Vec<Lane>>>,
-    sender: Mutex<Vec<mpsc::SyncSender<ReadCommand>>>,
-    thread: Mutex<Vec<JoinHandle<()>>>,
-    next: Vec<AtomicUsize>,
-    max_requests: usize,
+    direct: Arc<direct::DirectReads>,
     max_bytes: usize,
     timeout: Duration,
-    /// Test-only override of `max_bytes`; `usize::MAX` means none. Relaxed:
-    /// a knob read on admission, set by the test thread between operations.
+    /// Test-only override of `max_bytes`; `usize::MAX` means none.
     #[cfg(test)]
-    test_max_bytes: AtomicUsize,
-    /// Test-only override of `timeout` in nanoseconds; `u64::MAX` means none.
-    #[cfg(test)]
-    test_timeout_ns: AtomicU64,
-    /// Test-only override of `live_inline_reads`: 0 none, 1 off, 2 on.
-    #[cfg(test)]
-    test_inline_reads: std::sync::atomic::AtomicU8,
+    test_max_bytes: std::sync::atomic::AtomicUsize,
 }
+
 impl ReadService {
+    #[cfg(test)]
+    pub(crate) fn live_pool_for_test(&self) -> Option<Arc<LiveControllerPool>> {
+        self.state.live_pool.lock().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_archive_for_test(
+        &self,
+        epoch: u64,
+    ) -> Option<crate::distributed::tcp::ClientLiveArchive> {
+        self.direct.live_archive_for_test(epoch)
+    }
+
     #[cfg(not(test))]
     fn max_bytes(&self) -> usize {
         self.max_bytes
     }
+
     #[cfg(test)]
     fn max_bytes(&self) -> usize {
         match self.test_max_bytes.load(Ordering::Relaxed) {
@@ -1230,241 +286,53 @@ impl ReadService {
             bytes => bytes,
         }
     }
-    #[cfg(not(test))]
-    fn timeout(&self) -> Duration {
-        self.timeout
-    }
-    #[cfg(test)]
-    fn timeout(&self) -> Duration {
-        match self.test_timeout_ns.load(Ordering::Relaxed) {
-            u64::MAX => self.timeout,
-            nanos => Duration::from_nanos(nanos),
-        }
-    }
-    #[cfg(not(test))]
-    fn live_inline_reads(&self) -> bool {
-        self.state.live_inline_reads
-    }
-    #[cfg(test)]
-    fn live_inline_reads(&self) -> bool {
-        match self.test_inline_reads.load(Ordering::Relaxed) {
-            0 => self.state.live_inline_reads,
-            value => value == 2,
-        }
-    }
-    /// Switch the immutable live inline-read policy for later reads, in place
-    /// on the same lanes and dataset (tests only).
-    #[cfg(test)]
-    pub(super) fn set_inline_reads_for_test(&self, inline_reads: bool) {
-        self.test_inline_reads
-            .store(if inline_reads { 2 } else { 1 }, Ordering::Relaxed);
-    }
+
     /// Replace the immutable read limits for later admissions (tests only).
     #[cfg(test)]
-    pub(super) fn set_limits_for_test(&self, max_bytes: Option<usize>, timeout: Option<Duration>) {
+    pub(super) fn set_limits_for_test(&self, max_bytes: Option<usize>) {
         if let Some(bytes) = max_bytes {
             assert_ne!(bytes, usize::MAX);
             self.test_max_bytes.store(bytes, Ordering::Relaxed);
         }
-        if let Some(timeout) = timeout {
-            let nanos = u64::try_from(timeout.as_nanos()).unwrap();
-            assert_ne!(nanos, u64::MAX);
-            self.test_timeout_ns.store(nanos, Ordering::Relaxed);
-        }
     }
 }
-struct BatchSubscription {
-    signal: Arc<BatchSignal>,
-    slots: SmallVec<[usize; 1]>,
-}
-pub(crate) struct ReadRequest {
-    parts: SmallVec<[(Arc<ReadFlight>, usize); 1]>,
-    credit: Arc<Credit>,
-    /// Longest wait between health and deadline rechecks.
-    timeout: Duration,
-    /// Absolute deadline of the caller's read. It bounds every flight and this
-    /// wait, so layered stages cannot stack their timeouts.
-    deadline: Instant,
-    trace: Option<ReadTraceChild>,
-    subscription: Option<BatchSubscription>,
-}
-impl ReadRequest {
-    /// The earliest deadline of this request's outstanding transport I/O;
-    /// `None` while none of its incomplete flights is submitted.
-    fn io_deadline(&self) -> Option<Instant> {
-        self.parts
-            .iter()
-            .filter(|(flight, _)| !flight._credit.state.flight_ready[flight.slot].is_ready())
-            .filter_map(|(flight, _)| flight.io_deadline())
-            .min()
-    }
-    fn subscribe(&mut self, signal: &Arc<BatchSignal>) {
-        let mut slots = SmallVec::new();
-        for (index, (flight, _)) in self.parts.iter().enumerate() {
-            if self.parts[..index]
-                .iter()
-                .any(|(previous, _)| previous.slot == flight.slot)
-            {
-                continue;
-            }
-            if self.credit.state.flight_ready[flight.slot].subscribe(signal) {
-                slots.push(flight.slot);
-            }
-        }
-        self.subscription = Some(BatchSubscription {
-            signal: signal.clone(),
-            slots,
-        });
-    }
-    fn failure(&self, message: &str) -> LocalDbError {
-        self.credit.state.poison();
-        LocalDbError::new(message)
-    }
-    /// The caller's deadline ended a wait whose I/O may still be outstanding.
-    /// Returned without poisoning: the flight keeps its slot and its DMA
-    /// buffer owned until its terminal CQE retires, and no retry may start on
-    /// that position. A later call starts a new flight; this one retires on its
-    /// own (`LiveIo` keeps the deadline claim until the CQE arrives).
-    fn deadline_expired(&self, flight: &ReadFlight) -> LocalDbError {
-        self.credit.state.note_read_timeout(flight.node);
-        deadline_error("remote read I/O deadline expired")
-    }
-    pub(crate) fn try_result(&self) -> Result<Option<Vec<Bytes>>, LocalDbError> {
-        // Do not allocate a result vector until all constituent operations have
-        // completed. The original slot order (including duplicates) is retained.
-        for (flight, _) in &self.parts {
-            if !flight._credit.state.flight_ready[flight.slot].is_ready() {
-                return Ok(None);
-            }
-            let result = flight.completion.result.lock();
-            match result.as_ref() {
-                None => return Ok(None),
-                Some(Err(error)) => {
-                    if error.kind() == std::io::ErrorKind::TimedOut {
-                        // One caller-visible timeout, counted once, here.
-                        self.credit.state.note_read_timeout(flight.node);
-                    }
-                    return Err(copied_read_error(error));
-                }
-                Some(Ok(_)) => {}
-            }
-        }
-        let mut values = Vec::with_capacity(self.parts.len());
-        for (flight, slot) in &self.parts {
-            let result = flight.completion.result.lock();
-            let Some(Ok(members)) = result.as_ref() else {
-                unreachable!("a completed flight cannot change");
-            };
-            let Some(member) = members.get(*slot) else {
-                return Err(self.failure("remote read count mismatch"));
-            };
-            values.push(member.clone());
-        }
-        // Acquire pairs with begin_poison even if every flight was already
-        // complete when publication failed.
-        if self.credit.state.failed.load(Ordering::Acquire) {
-            return Err(LocalDbError::new("read authority is poisoned"));
-        }
-        Ok(Some(values))
-    }
 
-    pub(crate) fn finish(self) -> ReadCompletion {
-        for (flight, _) in &self.parts {
-            let state = &flight._credit.state;
-            // As in native, load never fails the read: only the caller's
-            // deadline or a failed or stopped authority ends this wait. The
-            // alarm rechecks health and the deadline; a flight that is still
-            // outstanding at its deadline returns TimedOut and keeps its
-            // buffer until the terminal CQE.
-            loop {
-                if state.failed.load(Ordering::Acquire) || state.stopped.load(Ordering::Acquire) {
-                    return Err(LocalDbError::new("read authority is poisoned or closed"));
-                }
-                // A published completion is success: the payload is in hand.
-                if state.flight_ready[flight.slot].is_ready() {
-                    break;
-                }
-                let now = Instant::now();
-                if now >= self.deadline {
-                    return Err(self.deadline_expired(flight));
-                }
-                let wake = flight
-                    .io_deadline()
-                    .map_or(now + self.timeout, |deadline| {
-                        deadline.min(now + self.timeout)
-                    })
-                    .min(self.deadline);
-                if state.flight_ready[flight.slot].wait_until(wake) {
-                    break;
-                }
-                if flight
-                    .io_deadline()
-                    .is_some_and(|deadline| Instant::now() >= deadline)
-                {
-                    return Err(self.deadline_expired(flight));
-                }
-            }
-        }
-        let result = self
-            .try_result()?
-            .ok_or_else(|| self.failure("remote read did not complete"))?;
-        if let Some(trace) = &self.trace {
-            trace.event("request_result_delivered");
-        }
-        if self.credit.state.failed.load(Ordering::Acquire) {
-            return Err(LocalDbError::new("read authority is poisoned"));
-        }
-        Ok(result)
-    }
-}
-impl Drop for ReadRequest {
-    fn drop(&mut self) {
-        // All flight Arcs in parts remain live until this Drop returns, so
-        // slots cannot be reused before their subscriptions are removed.
-        if let Some(subscription) = self.subscription.take() {
-            for slot in subscription.slots {
-                self.credit.state.flight_ready[slot].unsubscribe(&subscription.signal);
-            }
-        }
-    }
-}
 impl ReadService {
-    /// Number of owner endpoints this service reads from.
-    pub(crate) fn owner_count(&self) -> usize {
-        // Built from `config.endpoints.len()` at construction; the node index
-        // `ReadBatch` groups by is exactly this vector's index.
-        self.next.len()
+    /// True while the finite read profile still selects reads.
+    pub(crate) fn profile_timing(&self) -> bool {
+        self.state.diagnostics.timing()
     }
 
-    /// Charge of one member; callers keep the result.
-    fn plan_member(&self, position: &VersionPosition) -> Result<MemberPlan, LocalDbError> {
-        Ok(MemberPlan {
-            charge: member_charge(position)?,
-        })
+    /// Count a relocation pass deferred by a filter read.
+    pub(crate) fn note_relocation_deferral(&self) {
+        self.state
+            .diagnostics
+            .relocation_deferrals
+            .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Backpressure error that records why admission was refused.
-    fn backpressure(&self, cause: &AtomicU64) -> LocalDbError {
-        cause.fetch_add(1, Ordering::Relaxed);
-        LocalDbError::new(BACKPRESSURE)
+    /// Arm one completion result override on the ring of the next read.
+    #[cfg(test)]
+    pub(crate) fn arm_next_completion_result_for_test(&self, result: i32) {
+        self.direct.arm_next_completion_result_for_test(result);
     }
 
-    const FLIGHT_SLOT_BYTES: usize = std::mem::size_of::<Weak<ReadFlight>>()
-        + std::mem::size_of::<ReadFlight>()
-        + std::mem::size_of::<FlightCompletion>()
-        + std::mem::size_of::<FlightSignal>()
-        + 3 * std::mem::size_of::<usize>();
-    // Leave room for a small real encoded member, not merely an empty reference.
-    pub(super) const MIN_FLIGHT_BYTES: usize = std::mem::size_of::<FlightRegistry>()
-        + Self::FLIGHT_SLOT_BYTES
-        + 2 * FlightRegistry::ENTRY_BYTES
-        + 512
-        + MIN_MEMBER_BYTES
-        + 3 * 256;
+    #[cfg(test)]
+    pub(crate) fn read_errors_for_test(&self) -> u64 {
+        self.state.diagnostics.read_errors.load(Ordering::Relaxed)
+    }
+
+    #[cfg(all(test, feature = "test_methods"))]
+    pub(crate) fn relocation_deferrals_for_test(&self) -> u64 {
+        self.state
+            .diagnostics
+            .relocation_deferrals
+            .load(Ordering::Relaxed)
+    }
 
     #[allow(
         clippy::expect_used,
-        reason = "the client list is sized to endpoints times read lanes before this loop"
+        reason = "the client list is sized to two clients per owner before this loop"
     )]
     pub(super) fn from_clients(
         config: &RemoteDatabaseConfig,
@@ -1473,352 +341,198 @@ impl ReadService {
         recovery_stats: &mut RecoveryStats,
         first_failure: Arc<std::sync::OnceLock<super::FirstFailure>>,
     ) -> Result<Self, LocalDbError> {
-        let index_capacity = (config.max_pending_read_bytes
-            - std::mem::size_of::<FlightRegistry>()
-            - Self::FLIGHT_SLOT_BYTES
-            - 512)
-            .div_ceil(MIN_MEMBER_BYTES + FlightRegistry::ENTRY_BYTES)
-            .min(config.max_pending_reads.saturating_mul(256))
-            .max(1);
-        let index_bytes =
-            std::mem::size_of::<FlightRegistry>() + index_capacity * FlightRegistry::ENTRY_BYTES;
-        let flight_slots = config.max_pending_reads.min(
-            (config.max_pending_read_bytes - index_bytes - MIN_MEMBER_BYTES - 3 * 256)
-                / (Self::FLIGHT_SLOT_BYTES + 512),
-        );
-        let flight_metadata_bytes = flight_slots * Self::FLIGHT_SLOT_BYTES + index_bytes;
+        let owners = config.endpoints.len().max(1);
         let state = Arc::new(State {
             failed: AtomicBool::new(false),
             first_failure,
-            pin_read_lanes: config.pin_read_lanes,
-            live_inline_reads: config.live_nvme.inline_reads,
-            live_drains: AtomicUsize::new(0),
-            live_unreleased: Mutex::new(Vec::new()),
+            serving_generation: Arc::new(AtomicU64::new(epoch)),
+            live_pool: Mutex::new(None),
             stopped: AtomicBool::new(false),
-            retained: Mutex::new((0, 0)),
-            admission_paused: AtomicBool::new(false),
-            admission_generation: AtomicU64::new(0),
-            admission_changed: parking_lot::Condvar::new(),
-            #[cfg(test)]
-            admission_wait_pause: Mutex::new(None),
-            flight_ready: (0..flight_slots)
-                .map(|_| FlightSignal::new())
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            live_read_submissions: AtomicU64::new(0),
+            gate: ByteGate::new(owners),
+            direct_pool: Mutex::new(None),
+            live_read_submissions: ShardedCounter::new(),
             diagnostics: ReadDiagnostics::default(),
-            trace: Arc::new(ReadTrace::default()),
             owner_diagnostics: config
                 .endpoints
                 .iter()
                 .map(|endpoint| (endpoint.partition, ReadDiagnostics::default()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-            flights: Mutex::new(FlightRegistry::new(flight_slots, index_capacity)),
-            coalesced_members: AtomicU64::new(0),
-            flight_metadata_bytes,
-            #[cfg(test)]
-            inline_mutex_fallbacks: AtomicUsize::new(0),
-            #[cfg(test)]
-            inline_result_copies: AtomicUsize::new(0),
-            #[cfg(test)]
-            inline_retirement_pause: Mutex::new(None),
-            #[cfg(test)]
-            inline_pause: Mutex::new(None),
-            #[cfg(test)]
-            completion_pause: Mutex::new(None),
-            #[cfg(test)]
-            reactor_pause: (0..config.endpoints.len())
-                .map(|_| Mutex::new(None))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
+            trace: Arc::new(ReadTrace::default()),
         });
-        let mut service = Self {
+        let mut clients = clients.into_iter();
+        let mut startups = Vec::with_capacity(owners);
+        for _ in 0..owners {
+            let pin_client = clients.next().expect("sized client list");
+            recovery_stats.add_connection(pin_client.connect_profile());
+            if let Some(pool) = pin_client.read_context().2 {
+                *state.live_pool.lock() = Some(pool);
+            }
+            let owner_pins = Arc::new(
+                OwnerPins::new(OWNER_PIN_CAPACITY, Some(pin_client)).map_err(transport_error)?,
+            );
+            let control_client = clients.next().expect("sized client list");
+            recovery_stats.add_connection(control_client.connect_profile());
+            startups.push(direct::OwnerStartup {
+                client: Arc::new(Mutex::new(control_client)),
+                owner_pins,
+            });
+        }
+        let direct = direct::DirectReads::new(
+            Arc::clone(&state),
+            epoch,
+            config.storage.wal_file_bytes,
+            config.max_pending_reads,
+            config.max_pending_read_bytes,
+            config.read_grants_per_owner,
+            config.timeout,
+            startups,
+        )?;
+        Ok(Self {
             state,
-            lanes: RwLock::new(Vec::new()),
-            sender: Mutex::new(Vec::new()),
-            thread: Mutex::new(Vec::new()),
-            next: (0..config.endpoints.len())
-                .map(|_| AtomicUsize::new(0))
-                .collect(),
-            max_requests: config.max_pending_reads,
-            max_bytes: config
-                .max_pending_read_bytes
-                .saturating_sub(flight_metadata_bytes),
+            direct: Arc::new(direct),
+            max_bytes: config.max_pending_read_bytes,
             timeout: config.timeout,
             #[cfg(test)]
-            test_max_bytes: AtomicUsize::new(usize::MAX),
-            #[cfg(test)]
-            test_timeout_ns: AtomicU64::new(u64::MAX),
-            #[cfg(test)]
-            test_inline_reads: std::sync::atomic::AtomicU8::new(0),
-        };
-        let mut clients = clients.into_iter();
-        let read_lanes = config.effective_read_lanes();
-        for node in 0..config.endpoints.len() {
-            let base = node * read_lanes;
-            let mut lanes = Vec::with_capacity(read_lanes);
-            for _ in 0..read_lanes {
-                let client = clients.next().expect("sized client list");
-                recovery_stats.add_connection(client.connect_profile());
-                let client = Arc::new(Mutex::new(client));
-                let index = base + lanes.len();
-                let scheduling = Arc::new(Mutex::new(LaneScheduling {
-                    inline_reserved: false,
-                }));
-                let driver = Arc::new(Mutex::new(ReactorLane {
-                    #[cfg(test)]
-                    node,
-                    live_cache: Some(super::super::tcp::live_read::LiveReadCache::default()),
-                }));
-                let lane = Lane {
-                    index,
-                    client,
-                    outstanding: Arc::new(AtomicUsize::new(0)),
-                    scheduling,
-                    driver,
-                };
-                lanes.push(lane);
-            }
-            service.lanes.get_mut().push(lanes.clone());
-            // At most endpoints * (flight_slots + 1) fixed channel slots.
-            // Global flight credits bound aggregate request occupancy; each
-            // owner can still use the full global allowance.
-            let (sender, receiver) = mpsc::sync_channel(flight_slots + 1);
-            let state = service.state.clone();
-            let thread = thread::Builder::new()
-                .name(format!("wal-read-reactor-{node}"))
-                .spawn(move || {
-                    drive_live_reads(state, receiver, lanes, node, base, epoch, flight_slots);
-                });
-            match thread {
-                Ok(thread) => {
-                    service.thread.get_mut().push(thread);
-                    service.sender.get_mut().push(sender);
-                }
-                Err(error) => return Err(LocalDbError::component(error)),
-            }
-        }
-        Ok(service)
-    }
-    #[cfg(test)]
-    fn pause_idle_nvmeof(&self, allow_failed: bool) -> Result<AdmissionPause, LocalDbError> {
-        let retained = self.state.retained.lock();
-        if (!allow_failed && self.failed()) || self.state.stopped.load(Ordering::Acquire) {
-            return Err(LocalDbError::new("read authority is poisoned or closed"));
-        }
-        if retained.0 != 0
-            || retained.1 != 0
-            || self.state.admission_paused.swap(true, Ordering::AcqRel)
-        {
-            return Err(LocalDbError::new(
-                "finish or drop outstanding reads before changing NVMe-oF",
-            ));
-        }
-        let pause = AdmissionPause(self.state.clone());
-        drop(retained);
-        Ok(pause)
+            test_max_bytes: std::sync::atomic::AtomicUsize::new(usize::MAX),
+        })
     }
 
-    /// Ask one owner's bounded lane actors to release idle victim grants.
-    /// Full, closed, failed or timed-out lanes defer this retirement pass.
-    pub(super) fn evict_retirement_grants(
+    /// Read one member on a private ring owned by this calling thread.
+    pub(crate) fn read_member_before(
         &self,
         node: usize,
-        generation: u64,
-        files: &[u64],
-    ) -> bool {
-        let lanes = self.lanes.read().get(node).map_or(0, Vec::len);
-        let sender = self.sender.lock().get(node).cloned();
-        let Some(sender) = sender.filter(|_| lanes != 0) else {
-            return false;
-        };
-        let (reply, responses) = mpsc::sync_channel(lanes);
-        let request = Arc::new(RetirementEviction {
-            generation,
-            files: files.to_vec(),
-            reply,
-        });
-        if sender
-            .try_send(ReadCommand::EvictRetirement(request))
-            .is_err()
+        position: &PhysicalValueAddress,
+        deadline: Instant,
+        trace: Option<&ReadTraceChild>,
+    ) -> Result<Frames, LocalDbError> {
+        let result =
+            self.direct
+                .read_members(&[(node, *position)], deadline, trace, self.max_bytes());
+        self.state.diagnostics.record_read(&result);
+        result
+    }
+
+    /// Read several members of one page on private rings owned by this calling
+    /// thread. Members are `(owner node, address)` in input order. A page that
+    /// the read path asks to split is read in parts under the same deadline.
+    pub(crate) fn read_members_before(
+        &self,
+        members: &[(usize, PhysicalValueAddress)],
+        deadline: Instant,
+        trace: Option<&ReadTraceChild>,
+    ) -> Result<Vec<Bytes>, LocalDbError> {
+        match self
+            .direct
+            .read_members(members, deadline, trace, self.max_bytes())
         {
-            return false;
-        }
-        let deadline = Instant::now() + self.timeout();
-        for _ in 0..lanes {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || !matches!(responses.recv_timeout(remaining), Ok(true)) {
-                return false;
+            Err(error) if error.message() == SPLIT && members.len() > 1 => {
+                // Split at the first owner boundary so one owner's batch stays
+                // one submission; only a single-owner page splits by position.
+                let split = members
+                    .iter()
+                    .position(|(node, _)| *node != members[0].0)
+                    .unwrap_or(members.len() / 2);
+                let mut frames = self.read_members_before(&members[..split], deadline, trace)?;
+                frames.extend(self.read_members_before(&members[split..], deadline, trace)?);
+                Ok(frames)
+            }
+            result => {
+                self.state.diagnostics.record_read(&result);
+                result.map(Frames::into_vec)
             }
         }
-        true
     }
 
-    /// Pause new admissions and retire every lane's cached live file grants.
-    /// Outstanding callers receive an explicit retryable error instead of
-    /// relinquishing their read/cut pins on their behalf.
-    #[cfg(test)]
-    pub(super) fn pause_live_for_retirement(&self) -> Result<AdmissionPause, LocalDbError> {
-        let pause = self.pause_idle_nvmeof(false)?;
-        let lanes = self.lanes.read().iter().map(Vec::len).sum::<usize>();
-        let senders = self.sender.lock().clone();
-        if lanes == 0 || senders.is_empty() {
-            return Err(LocalDbError::new(
-                "live read lanes unavailable for retirement",
-            ));
-        }
-        let (reply, responses) = mpsc::sync_channel(lanes);
-        for sender in senders {
-            match sender.try_send(ReadCommand::DrainLive(reply.clone())) {
-                Ok(()) => {}
-                Err(mpsc::TrySendError::Full(_)) => {
-                    return Err(LocalDbError::new(
-                        "live read grant drain is busy; retry retirement",
-                    ));
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    self.state.poison();
-                    return Err(LocalDbError::new(
-                        "live read reactor stopped during grant drain",
-                    ));
-                }
-            }
-        }
-        drop(reply);
-        let deadline = Instant::now() + self.timeout();
-        for _ in 0..lanes {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(LocalDbError::new(
-                    "live read grant drain timed out; retry retirement",
-                ));
-            }
-            match responses.recv_timeout(remaining) {
-                Ok(result) => result.map_err(LocalDbError::new)?,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(LocalDbError::new(
-                        "live read grant drain timed out; retry retirement",
-                    ));
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    self.state.poison();
-                    return Err(LocalDbError::new("live read grant drain lost a lane"));
-                }
-            }
-        }
-        Ok(pause)
-    }
-
+    #[cfg(all(target_os = "linux", feature = "test-utils"))]
     pub(super) fn ensure_idle(&self) -> Result<(), LocalDbError> {
-        if self.state.retained.lock().0 != 0 {
+        if !self.direct.idle() {
             return Err(LocalDbError::new(
                 "finish or drop outstanding reads before diagnostics",
             ));
         }
         Ok(())
     }
+
+    /// SeqCst: see `WriteCore::ensure_healthy`.
     pub(super) fn failed(&self) -> bool {
-        self.state.failed.load(Ordering::Acquire)
+        self.state.failed.load(Ordering::SeqCst)
     }
+
     /// Fail closed when the read authority is poisoned or closed.
-    ///
-    /// A poisoned engine carries its own cause; the value path calls this before
-    /// any retry so that cause is returned as itself instead of being retried and
-    /// relabelled.
     pub(crate) fn ensure_healthy(&self) -> Result<(), LocalDbError> {
         if self.failed() || self.state.stopped.load(Ordering::Acquire) {
             return Err(LocalDbError::new("read authority is poisoned or closed"));
         }
         Ok(())
     }
-    #[cfg(test)]
-    pub(super) fn lane_client(&self, node: usize, lane: usize) -> Arc<Mutex<Client>> {
-        self.lanes.read()[node][lane].client.clone()
-    }
-    /// Live read submissions so far, inline and lane alike.
+
+    /// Live read submissions so far.
     #[cfg(test)]
     pub(super) fn live_read_submissions_for_test(&self) -> u64 {
         self.state.live_read_submissions.load(Ordering::Relaxed)
     }
-    /// Park the next admission wait before it blocks. Returns (entered,
-    /// resume): the waiter reports the credit count and generation it observed
-    /// under the retained lock, then blocks until `resume` is sent. One shot.
+
     #[cfg(test)]
-    pub(super) fn pause_admission_wait(
-        &self,
-    ) -> (mpsc::Receiver<(usize, u64)>, mpsc::SyncSender<()>) {
-        let (entered, parked) = mpsc::sync_channel(1);
-        let (resume, released) = mpsc::sync_channel(1);
-        *self.state.admission_wait_pause.lock() = Some((entered, released));
-        (parked, resume)
-    }
-    pub(super) fn profiles(
-        &self,
-        enabled: bool,
-        reset: bool,
-    ) -> Result<Vec<super::super::tcp::ConnectionProfile>, LocalDbError> {
-        self.lanes
-            .read()
-            .iter()
-            .map(|lanes| {
-                let mut profile = super::super::tcp::ConnectionProfile::default();
-                for lane in lanes {
-                    profile.add(
-                        lane.client
-                            .lock()
-                            .connection_profile(enabled, reset)
-                            .map_err(LocalDbError::component)?,
-                    );
-                }
-                Ok(profile)
-            })
-            .collect()
-    }
-    pub(super) fn stop(&self) {
-        self.stop_actor();
-        self.lanes.write().clear();
-    }
-    fn stop_actor(&self) {
-        self.state.stopped.store(true, Ordering::Release);
-        self.state.notify_batches();
-        self.notify_admission();
-        self.sender.lock().clear();
-        // Serialize all shutdown callers through the join, so a second caller
-        // returns only after the reactor's terminal completions.
-        let mut thread_guard = self.thread.lock();
-        for thread in thread_guard.drain(..) {
-            if thread.join().is_err() {
-                self.poison();
-            }
-        }
-        // Join any caller-owned lane before the authority directory lock drops.
-        for lane in self.lanes.read().iter().flatten() {
-            drop(lane.client.lock());
-        }
+    pub(super) fn direct_rings_created_for_test(&self) -> usize {
+        self.direct.rings_created_for_test()
     }
 
-    /// Stop value delivery without taking read-side notification locks.
-    /// Failure finalization performs the existing wakeups after publication
-    /// locks have been dropped.
+    #[cfg(test)]
+    pub(super) fn direct_checked_out_rings_for_test(&self) -> usize {
+        self.direct.checked_out_rings_for_test()
+    }
+
+    /// Take every ring a read of `owner` may claim until the guard drops.
+    #[cfg(test)]
+    pub(super) fn hold_rings_for_test(&self, owner: usize) -> impl Drop + '_ {
+        self.direct.hold_rings_for_test(Some(owner))
+    }
+
+    #[cfg(test)]
+    pub(super) fn direct_stop_polls_for_test(&self) -> usize {
+        self.direct.stop_polls_for_test()
+    }
+
+    #[cfg(test)]
+    pub(super) fn direct_pause_next_read_entry(
+        &self,
+    ) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        self.direct.pause_next_read_entry()
+    }
+
+    /// Hold every byte of the gate, so a read above its ring's share waits.
+    #[cfg(test)]
+    pub(super) fn hold_gate_for_test(&self) -> Result<admission::GateHold, LocalDbError> {
+        let (_, limit) = admission::byte_limits(self.max_bytes(), self.direct.rings_for_test());
+        self.state.hold_bytes(
+            smallvec::smallvec![(0, usize::MAX)],
+            limit,
+            Instant::now() + self.timeout,
+        )
+    }
+
+    pub(super) fn stop(&self) -> Result<(), LocalDbError> {
+        let direct_result = self.direct.stop();
+        if self.state.failed.load(Ordering::Acquire) {
+            let pool = self.state.live_pool.lock().clone();
+            if let Some(pool) = pool {
+                // The read service is stopped and every control cache is gone;
+                // disconnect idle controllers before a poisoned process exits.
+                let _ = pool.shutdown_each(self.timeout);
+            }
+        }
+        direct_result
+    }
+
     pub(super) fn begin_poison(&self) {
-        self.state.failed.store(true, Ordering::Release);
+        self.state.failed.store(true, Ordering::SeqCst);
     }
 
     pub(super) fn poison(&self) {
         self.state.poison();
     }
 
-    fn notify_admission(&self) {
-        self.state.notify_admission();
-    }
-
-    pub(crate) fn admission_generation(&self) -> u64 {
-        self.state.admission_generation.load(Ordering::Acquire)
-    }
-
-    /// Start a read-trace call record; `state` is private to this module, so the
-    /// concurrent facade reaches the trace through here.
     pub(in crate::distributed::remote_db) fn begin_trace(
         &self,
         caller_id: u64,
@@ -1827,405 +541,28 @@ impl ReadService {
         self.state.trace.begin(caller_id, members)
     }
 
-    /// Wait until read credit changes after `observed`. `None` waits without
-    /// a load deadline, as a native read never fails because of load: every
-    /// held credit is released by its read's completion, failure or per-I/O
-    /// timeout, and every release, poison, stop and unpause bumps the
-    /// generation under `retained` before notifying, so no wakeup is lost.
-    pub(crate) fn wait_admission(
-        &self,
-        observed: u64,
-        deadline: Option<Instant>,
-    ) -> Result<(), LocalDbError> {
-        let mut retained = self.state.retained.lock();
-        loop {
-            if self.failed() || self.state.stopped.load(Ordering::Acquire) {
-                return Err(LocalDbError::new("read authority is poisoned or closed"));
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                // A spent admission budget is a deadline the caller may retry.
-                return Err(deadline_error("remote read admission deadline expired"));
-            }
-            if self.admission_generation() != observed {
-                return Ok(());
-            }
-            // One-shot test pause: the waiter has checked the state under the
-            // retained lock and is about to block, so the caller can observe
-            // the parked wait instead of sampling a timing bound.
-            #[cfg(test)]
-            if let Some((entered, resume)) = self.state.admission_wait_pause.lock().take() {
-                let _ = entered.send((retained.0, self.admission_generation()));
-                let _ = resume.recv();
-            }
-            match deadline {
-                Some(deadline) => {
-                    let _ = self
-                        .state
-                        .admission_changed
-                        .wait_until(&mut retained, deadline);
-                }
-                None => self.state.admission_changed.wait(&mut retained),
-            }
-        }
-    }
-    /// A blocking scalar caller can own an idle lane directly. Deferred reads
-    /// retain the reactor path; no active lane or outstanding credit is stolen.
-    #[cfg(test)]
-    pub(crate) fn read_inline(
+    /// Retire the victim file slots of one generation from every owner cache:
+    /// the direct owner control actor drops the file pins whose active readers
+    /// drained.
+    pub(super) fn evict_retirement_grants(
         &self,
         node: usize,
-        position: &VersionPosition,
-        extra_bytes: usize,
-    ) -> Result<Option<Vec<Bytes>>, LocalDbError> {
-        let deadline = Instant::now() + self.timeout();
-        self.read_inline_before(node, position, extra_bytes, deadline)
-    }
-
-    /// Own an idle lane for one member read under the caller's absolute
-    /// deadline. The lane clamps its flight to `min(io_timeout, remaining)`.
-    pub(crate) fn read_inline_before(
-        &self,
-        node: usize,
-        position: &VersionPosition,
-        extra_bytes: usize,
-        deadline: Instant,
-    ) -> Result<Option<Vec<Bytes>>, LocalDbError> {
-        self.read_inline_traced(node, position, extra_bytes, deadline, None)
-    }
-
-    fn read_inline_traced(
-        &self,
-        node: usize,
-        position: &VersionPosition,
-        extra_bytes: usize,
-        deadline: Instant,
-        trace: Option<&ReadTraceChild>,
-    ) -> Result<Option<Vec<Bytes>>, LocalDbError> {
-        if self.failed() || self.state.stopped.load(Ordering::Acquire) {
-            return Err(LocalDbError::new("read authority is poisoned or closed"));
-        }
-        if self.live_inline_reads() {
-            return self.read_live_inline(node, position, extra_bytes, deadline, trace);
-        }
-        Ok(None)
-    }
-    /// Test helpers that submit one position under the service timeout.
-    #[cfg(test)]
-    pub(crate) fn submit_positions(
-        &self,
-        node: usize,
-        positions: &[VersionPosition],
-        trace: Option<ReadTraceChild>,
-    ) -> Result<ReadRequest, LocalDbError> {
-        let deadline = Instant::now() + self.timeout();
-        self.submit_positions_before(node, positions, trace, deadline)
-    }
-    /// Submit under the caller's absolute deadline, so every flight and every
-    /// admission retry is charged to one budget instead of a fresh timeout.
-    pub(crate) fn submit_positions_before(
-        &self,
-        node: usize,
-        positions: &[VersionPosition],
-        trace: Option<ReadTraceChild>,
-        deadline: Instant,
-    ) -> Result<ReadRequest, LocalDbError> {
-        self.submit_until(node, positions, 0, false, ReadContext { trace }, deadline)
-    }
-    fn submit_until(
-        &self,
-        node: usize,
-        positions: &[VersionPosition],
-        extra_bytes: usize,
-        profiled: bool,
-        context: ReadContext,
-        deadline: Instant,
-    ) -> Result<ReadRequest, LocalDbError> {
-        self.submit_until_planned(
-            node,
-            positions,
-            extra_bytes,
-            profiled,
-            context,
-            None,
-            deadline,
-        )
-    }
-    #[allow(
-        clippy::expect_used,
-        clippy::too_many_arguments,
-        reason = "each admission input is distinct and the flight slot is reserved before planning"
-    )]
-    fn submit_until_planned(
-        &self,
-        node: usize,
-        positions: &[VersionPosition],
-        extra_bytes: usize,
-        profiled: bool,
-        context: ReadContext,
-        planned: Option<PlannedMembers<'_>>,
-        deadline: Instant,
-    ) -> Result<ReadRequest, LocalDbError> {
-        let timeout = self.timeout();
-        let ReadContext { trace } = context;
-        if let Some(trace) = &trace {
-            trace.event("admission_started");
-        }
-        if self.failed() || self.state.stopped.load(Ordering::Acquire) {
-            return Err(LocalDbError::new("read authority is poisoned or closed"));
-        }
-        if positions.is_empty() || positions.len() > 256 {
-            return Err(LocalDbError::new("read request count exceeds bound"));
-        }
-        // Each member's charge is computed once here, or by the batch that
-        // owns the plans, and reused by the charge sum and every retry.
-        let mut computed = SmallVec::<[MemberPlan; 32]>::new();
-        let plans: &[MemberPlan] = if let Some(planned) = planned {
-            planned.members
-        } else {
-            for position in positions {
-                computed.push(self.plan_member(position)?);
-            }
-            &computed
-        };
-        if plans.len() != positions.len() {
-            return Err(LocalDbError::new("read plan does not match request"));
-        }
-        let bytes = plans.iter().try_fold(extra_bytes + 512, |bytes, plan| {
-            bytes
-                .checked_add(plan.charge)
-                .ok_or_else(|| LocalDbError::new("read budget overflow"))
-        })?;
-        if bytes > self.max_bytes() {
-            return Err(LocalDbError::new(BYTE_BUDGET));
-        }
-        let mut flights = self.state.flights.lock();
-        let mut missing = Vec::new();
-        let mut parts: SmallVec<[(Option<Arc<ReadFlight>>, usize); 1]> =
-            SmallVec::with_capacity(positions.len());
-        let mut missing_index = (positions.len() > 1).then(HashMap::new);
-        for position in positions {
-            let existing = flights.find(node, position);
-            if let Some((flight, slot)) = existing {
-                if let Some(trace) = &trace {
-                    trace.event_io("coalesced_flight_slot", 0, flight.slot as u64);
-                }
-                parts.push((Some(flight), slot));
-            } else {
-                let slot = if let Some(index) = missing_index.as_mut() {
-                    *index.entry(*position).or_insert_with(|| {
-                        missing.push(*position);
-                        missing.len() - 1
-                    })
-                } else {
-                    missing.push(*position);
-                    0
-                };
-                parts.push((None, slot));
-            }
-        }
-        if let Some(trace) = &trace {
-            trace.classify_members(
-                parts
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(position, (flight, _))| flight.as_ref().map(|_| position)),
-            );
-        }
-        let coalesced_members = positions.len() - missing.len();
-        let new_request = usize::from(!missing.is_empty());
-        let flight_slot = if new_request != 0 {
-            Some(
-                flights
-                    .available_slot(&self.state.flight_ready)
-                    .ok_or_else(|| {
-                        self.backpressure(&self.state.diagnostics.admission_retry_flight)
-                    })?,
-            )
-        } else {
-            None
-        };
-        if !flights.reserve_entries(missing.len(), &self.state.flight_ready) {
-            return Err(self.backpressure(&self.state.diagnostics.admission_retry_flight));
-        }
-        let (credit, lane) = {
-            let mut retained = self.state.retained.lock();
-            if self.failed() {
-                return Err(LocalDbError::new("read authority is poisoned"));
-            }
-            if self.state.stopped.load(Ordering::Acquire) {
-                return Err(LocalDbError::new("read authority is closed"));
-            }
-            if self.state.admission_paused.load(Ordering::Acquire) {
-                return Err(self.backpressure(&self.state.diagnostics.admission_retry_paused));
-            }
-            if (new_request != 0 && retained.0 == self.max_requests)
-                || bytes > self.max_bytes() - retained.1
-            {
-                // Real shortage: the request or byte credit is exhausted now,
-                // checked under the same mutex that reserves it.
-                return Err(self.backpressure(&self.state.diagnostics.admission_retry_credit));
-            }
-            let lane_guard = self.lanes.read();
-            let lanes = lane_guard
-                .get(node)
-                .ok_or_else(|| LocalDbError::new("read reactor stopped"))?;
-            // Prefer an idle lane. Busy grouped reservations accept joined
-            // work but ask their caller to hand progress back to the actor.
-            let next = self.next[node].fetch_add(1, Ordering::Relaxed);
-            let lane = if new_request == 0 {
-                None
-            } else {
-                Some(
-                    [true, false]
-                        .into_iter()
-                        .find_map(|idle_only| {
-                            (0..lanes.len()).find_map(|offset| {
-                                let lane = &lanes[next.wrapping_add(offset) % lanes.len()];
-                                let scheduling = lane.scheduling.lock();
-                                if scheduling.inline_reserved
-                                    || (idle_only && lane.outstanding.load(Ordering::Acquire) != 0)
-                                {
-                                    return None;
-                                }
-                                lane.outstanding.fetch_add(1, Ordering::AcqRel);
-                                Some(lane.clone())
-                            })
-                        })
-                        .ok_or_else(|| {
-                            self.backpressure(&self.state.diagnostics.admission_retry_lane)
-                        })?,
-                )
-            };
-            retained.0 += new_request;
-            retained.1 += bytes;
-            let credit = Arc::new(Credit {
-                state: self.state.clone(),
-                bytes,
-                requests: new_request,
-            });
-            (credit, lane)
-        };
-        if let Some(trace) = &trace {
-            if let Some(lane) = &lane {
-                trace.lane(
-                    lane.index,
-                    flight_slot.expect("new request reserved its slot"),
-                );
-                trace.event("admitted");
-            } else {
-                trace.event("coalesced_existing_flight");
-            }
-        }
-        let sampled = new_request != 0 && self.state.diagnostics.select();
-        let flight = if let Some(lane) = lane {
-            let slot = flight_slot.expect("a new request reserves a flight slot");
-            self.state.flight_ready[slot].begin();
-            let flight = Arc::new(ReadFlight {
-                node,
-                positions: missing.clone(),
-                slot,
-                completion: FlightCompletion::new(),
-                io_deadline: Mutex::new(None),
-                _credit: credit.clone(),
-            });
-            flights.insert(&flight);
-            let request = Request {
-                lane: lane.index,
-                positions: missing,
-                deadline,
-                io_deadline: None,
-                submitted: (profiled || sampled).then(Instant::now),
-                sampled,
-                trace: trace.clone(),
-                flight: flight.clone(),
-                _credit: credit.clone(),
-                _lane_credit: LaneCredit {
-                    outstanding: lane.outstanding.clone(),
-                },
-            };
-            let sender_guard = self.sender.lock();
-            let Some(sender) = sender_guard.get(node) else {
-                drop(request);
-                drop(sender_guard);
-                self.state.flight_ready[slot].retire();
-                return Err(LocalDbError::new("read reactor stopped"));
-            };
-            let sender = sender.clone();
-            drop(sender_guard);
-            let sent = sender.try_send(ReadCommand::Request(request));
-            if let Err(error) = sent {
-                if sampled {
-                    self.state
-                        .diagnostics
-                        .completed
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.state
-                        .diagnostics
-                        .actor_completed
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.state
-                        .diagnostics
-                        .errors
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                let (error, disconnected) = match error {
-                    mpsc::TrySendError::Full(request) => {
-                        drop(request);
-                        (
-                            self.backpressure(&self.state.diagnostics.admission_retry_lane),
-                            false,
-                        )
-                    }
-                    mpsc::TrySendError::Disconnected(request) => {
-                        drop(request);
-                        (LocalDbError::new("read reactor stopped unexpectedly"), true)
-                    }
-                };
-                if disconnected {
-                    self.state.poison();
-                }
-                self.state.flight_ready[slot].retire();
-                return Err(error);
-            }
-            // One remote value request handed to the live lane worker. Relaxed:
-            // a diagnostic count; no data is published through it.
-            self.state
-                .live_read_submissions
-                .fetch_add(1, Ordering::Relaxed);
-            Some(flight)
-        } else {
-            None
-        };
-        self.state
-            .coalesced_members
-            .fetch_add(coalesced_members as u64, Ordering::Relaxed);
-        let parts = parts
-            .into_iter()
-            .map(|(existing, slot)| {
-                (
-                    existing.unwrap_or_else(|| flight.as_ref().expect("planned flight").clone()),
-                    slot,
-                )
-            })
-            .collect();
-        drop(flights);
-        Ok(ReadRequest {
-            parts,
-            credit,
-            timeout,
-            deadline,
-            trace,
-            subscription: None,
-        })
+        generation: u64,
+        files: &super::super::tcp::live_read::WalFileOffsets,
+    ) -> bool {
+        self.direct.evict_retirement_grants(node, generation, files)
     }
 }
+
 impl Drop for ReadService {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop();
     }
 }
 
 mod concurrent;
 
 #[cfg(test)]
-mod lane_tests;
+mod direct_tests;
+#[cfg(test)]
+mod fd_limit_tests;

@@ -8,17 +8,13 @@ use crate::mainnet_replay::{execute, prepare};
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tidehunter::distributed::durability::DurabilityTier;
 use tidehunter::distributed::remote_db::RemoteDatabaseConfig;
 use tidehunter::distributed::sui;
 use tidehunter::distributed::tcp::{
-    LiveTargetPool, OwnerHost, OwnerHostConfig, TcpLimits, TlsFiles, Transport,
+    LiveTargetPool, OwnerHost, OwnerHostConfig, ServeShutdown, TcpLimits, TlsFiles, Transport,
 };
 use tidehunter::metrics::Metrics;
 
@@ -55,17 +51,14 @@ fn remote_config(id: u16, address: &str) -> RemoteDatabaseConfig {
             "fragment_bytes":4194304,"wal_file_bytes":16777216,"max_batches_per_partition":8192,
             "max_reference_metadata_bytes":67108864},
         "endpoints":[{"partition":0,"address":address,"server_name":"local-replay-fixture"}],
-        "tls":tls(),"timeout":{"secs":30,"nanos":0},"max_admitted_batches":8192,
+        "tls":tls(),"timeout":{"secs":30,"nanos":0},
         "max_pending_batches":64,"max_pending_bytes":33554432,"owner_append_occupancy":16,
-        "pipelined_writes":true,"read_cache_bytes":0,"read_memory_allowance_bytes":134217728,
-        "read_lanes":2,"pin_read_lanes":false,
+        "read_cache_bytes":0,"read_memory_allowance_bytes":134217728,
         "max_pending_reads":64,"max_pending_read_bytes":16777216,"write_profile_limit":0,
         "live_nvme":{
             "host_nqn":format!("nqn.2026-01.test:mainnet-replay-{id}"),"host_id":vec![id as u8+1;16],
             "max_inflight_requests":16,"max_inflight_bytes":4194304,"connect_timeout_ms":10000,"io_timeout_ms":30000,
-            "leased_durability":"native",
-            "leased_write_window":1,"leased_sync":"per_frame_fua","leased_flush_min_frame_bytes":0,
-            "inline_reads":true,"lease_ahead":true,"polled_writes":false
+            "leased_write_window":1
         }
     }))
     .unwrap()
@@ -133,13 +126,12 @@ fn explicit_domains_and_complete_batch_limits_are_admitted_before_open() {
 }
 
 struct Owners {
-    stop: Arc<AtomicBool>,
+    stop: Arc<ServeShutdown>,
     servers: Vec<JoinHandle<()>>,
 }
 impl Drop for Owners {
     fn drop(&mut self) {
-        // Release wakes the owner reactor; join before deleting its WAL directory.
-        self.stop.store(true, Ordering::Release);
+        self.stop.stop();
         for server in self.servers.drain(..) {
             if let Err(failure) = server.join() {
                 // A panic inside this guard while the test already unwinds would
@@ -164,7 +156,7 @@ fn fixture_at(
     endpoints: &mut BTreeMap<u16, String>,
 ) -> (Arc<TidehunterReplayBackend>, Owners) {
     let mut owners = Owners {
-        stop: Arc::new(AtomicBool::new(false)),
+        stop: Arc::new(ServeShutdown::new().unwrap()),
         servers: Vec::new(),
     };
     let mut databases = BTreeMap::new();
@@ -199,7 +191,6 @@ fn fixture_at(
             trusted_coordinator_id: Some([1; 32]),
             wal_member_read_policy: Default::default(),
             wal_prewrite: false,
-            max_device_reads_per_status: 64,
             durability: Default::default(),
         };
         let configfs = base.join("configfs");
@@ -247,9 +238,9 @@ fn fixture_at(
             .unwrap()
             .node_name);
         databases.insert(id, TidehunterBackend {
-            db:Some(db),keyspace,
+            db:Some(db),keyspace,relocation_marker:None,
             endpoints:config.endpoints.iter().map(|e|(e.partition,e.address.clone())).collect(),owners:1,
-            backend_name:"tidehunter_tcp",durability_tier:DurabilityTier::Native,evidence_path:base.clone(),
+            backend_name:"tidehunter_tcp",evidence_path:base.clone(),
             effective_configuration:serde_json::json!({"fixture_route":"leased","database":tidehunter::distributed::tcp::host::identity::database_hex(&database),"remote":config}),
             read_evidence_written:false,owner_sample_gate:Default::default(),coordinator_interval_baseline:std::sync::Mutex::new(None),
             open_record,
@@ -445,7 +436,7 @@ async fn stopped_real_owners_fail_replay_and_authority_health() {
     let (backend, mut owners) = fixture(&root, &trace);
     // Stop the actual owner reactors, not a wrapper health hook. Release pairs
     // with their shutdown checks; joining makes the failure deterministic.
-    owners.stop.store(true, Ordering::Release);
+    owners.stop.stop();
     for server in owners.servers.drain(..) {
         server.join().unwrap();
     }

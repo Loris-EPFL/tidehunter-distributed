@@ -135,6 +135,7 @@ struct Fixture<P: IndexPosition> {
     shape: KeyShape,
     table: LargeTable<P>,
     loader: MovingFrontierLoader<P>,
+    shared: SharedLastProcessed,
     commands: mpsc::Receiver<FlusherCommand<P>>,
 }
 
@@ -142,20 +143,21 @@ impl<P: IndexPosition> Fixture<P> {
     fn new(loader: MovingFrontierLoader<P>) -> Self {
         let shape = shape();
         let (sender, commands) = mpsc::channel();
+        let shared = SharedLastProcessed::default();
         let table = LargeTable::<P>::from_unloaded(
             &shape,
             &LargeTableContainer::new_from_key_shape(&shape, SnapshotEntryData::empty()),
             Arc::new(Config::small()),
             IndexFlusher::new(vec![sender], Metrics::new()),
             Metrics::new(),
-            SharedLastProcessed::default(),
+            shared.clone(),
             &loader,
-            Arc::default(),
         );
         Self {
             shape,
             table,
             loader,
+            shared,
             commands,
         }
     }
@@ -170,6 +172,7 @@ impl<P: IndexPosition> Fixture<P> {
 
     fn set_live(&self, live: u64) {
         self.loader.live.store(live, Ordering::Relaxed);
+        self.shared.set_for_test(LastProcessed::new(live));
     }
 
     fn insert(&self, n: u64, position: P) {
@@ -243,22 +246,30 @@ fn native_with_two_keys(live_at_request: u64) -> Fixture<WalPosition> {
     fixture
 }
 
+fn logical_with_two_keys(live_at_request: u64) -> Fixture<LogicalPosition> {
+    let fixture = Fixture::new(MovingFrontierLoader::logical());
+    fixture.set_live(live_at_request);
+    fixture.insert(1, at(100, 0));
+    fixture.insert(2, at(200, 0));
+    fixture
+}
+
 /// The frontier falls after the request (a latch below the request cut) and
 /// before the flusher runs: every overlay position below the *request* cut is
 /// still written, because completion removes exactly those from the overlay.
 #[test]
 fn a_frontier_that_falls_after_the_request_does_not_shrink_what_the_flush_writes() {
-    let fixture = native_with_two_keys(1_000);
+    let fixture = logical_with_two_keys(1_000);
     let command = fixture.request(1_000);
     // A latch now holds the frontier below key 2's position (offset 200).
     fixture.run_and_complete(&command, 150);
 
     let flushed = fixture.loader.flushed.lock();
     assert_eq!(flushed.len(), 1, "exactly one blob was written");
-    assert_eq!(flushed[0].get(&key(1)), Some(WalPosition::test_value(100)));
+    assert_eq!(flushed[0].get(&key(1)), Some(at(100, 0)));
     assert_eq!(
         flushed[0].get(&key(2)),
-        Some(WalPosition::test_value(200)),
+        Some(at(200, 0)),
         "key 2 is below the request cut, so it is in the blob"
     );
     drop(flushed);
@@ -274,13 +285,13 @@ fn a_frontier_that_falls_after_the_request_does_not_shrink_what_the_flush_writes
 /// stay in the overlay for the next flush.
 #[test]
 fn positions_between_the_request_cut_and_a_later_frontier_wait_one_cycle() {
-    let fixture = native_with_two_keys(150);
+    let fixture = logical_with_two_keys(150);
     let command = fixture.request(150);
     fixture.run_and_complete(&command, 5_000);
 
     let flushed = fixture.loader.flushed.lock();
     assert_eq!(flushed.len(), 1, "exactly one blob was written");
-    assert_eq!(flushed[0].get(&key(1)), Some(WalPosition::test_value(100)));
+    assert_eq!(flushed[0].get(&key(1)), Some(at(100, 0)));
     assert_eq!(
         flushed[0].get(&key(2)),
         None,
@@ -445,6 +456,7 @@ fn reopen_from(
     snapshot: &LargeTableSnapshot<TestCut>,
 ) -> Fixture<LogicalPosition> {
     let (sender, commands) = mpsc::channel();
+    let shared = SharedLastProcessed::default();
     Fixture {
         shape: fixture.shape.clone(),
         table: LargeTable::<LogicalPosition>::from_unloaded(
@@ -453,10 +465,10 @@ fn reopen_from(
             Arc::new(Config::small()),
             IndexFlusher::new(vec![sender], Metrics::new()),
             Metrics::new(),
-            SharedLastProcessed::default(),
+            shared.clone(),
             &fixture.loader,
-            Arc::default(),
         ),
+        shared,
         loader: MovingFrontierLoader {
             disk: parking_lot::Mutex::new(fixture.loader.disk.lock().clone()),
             ..MovingFrontierLoader::logical()

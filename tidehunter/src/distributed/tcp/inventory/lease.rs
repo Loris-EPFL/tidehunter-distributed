@@ -1,5 +1,5 @@
 //! Lease-lapse protection of one authority epoch: the owner side of the
-//! coordinator lease fail-stop (protocol 37).
+//! coordinator lease fail-stop.
 //!
 //! This module owns the sequence of gates a lapse protection takes, not the
 //! target work: `NodeInventory::protect_live_targets` releases the inventory

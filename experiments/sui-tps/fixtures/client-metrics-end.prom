@@ -1,0 +1,17 @@
+# TYPE latency_s histogram
+latency_s_bucket{workload="transfer_object",le="0.001"} 120
+latency_s_bucket{workload="transfer_object",le="0.01"} 23000
+latency_s_bucket{workload="transfer_object",le="0.05"} 52000
+latency_s_bucket{workload="transfer_object",le="0.1"} 65000
+latency_s_bucket{workload="transfer_object",le="0.5"} 74900
+latency_s_bucket{workload="transfer_object",le="+Inf"} 75000
+latency_s_sum{workload="transfer_object"} 5741.5
+latency_s_count{workload="transfer_object"} 75000
+# TYPE num_success counter
+num_success{workload="transfer_object",client_type="local"} 74951
+# TYPE num_error counter
+num_error{workload="transfer_object",type="timeout",client_type="local"} 3
+# TYPE num_submitted counter
+num_submitted{workload="transfer_object"} 74954
+# TYPE num_in_flight gauge
+num_in_flight{workload="transfer_object"} 6

@@ -1,24 +1,27 @@
 //! F2 at engine level: the retained-generation table is bounded by the control
 //! region (`MAX_REGION_STREAMS`), and the open enforces the bound before it
-//! reserves a generation.
+//! reserves a generation. Only served generations count: a reservation that
+//! never served holds no data and gets no stream, so failed opens cannot use
+//! the bound up.
 //!
 //! The retained list is crafted into the authority manifest, as a long history
-//! of aborted reservations would leave it: an aborted generation that no owner
-//! ever fenced holds no data and is trimmed by the maintenance of the open that
-//! follows its reservation. With two owners the bound is
-//! `2 x (retained + 1) <= 4096`, so 2,047 retained generations still open and
-//! 2,048 are refused.
+//! of opens would leave it. With two owners the bound is
+//! `2 x (retained + 1) <= 4096`, so 2,047 served generations still reserve and
+//! 2,048 are refused. The padded served generations exist on no owner, so an
+//! open that passes the bound fails after its reservation.
 //!
-//! Negative controls (mutation runs of production code, recorded in the
-//! handoff): remove the `check_stream_bound` call before `reserve` in the open
-//! and `a_reservation_at_the_bound_is_refused...` fails (the open reserves and
-//! then fails inside seeding with the short invariant message and a changed
-//! manifest); change the comparison to `>=` and the bound-minus-one test fails.
+//! Negative controls (mutation runs of production code): remove the
+//! `check_stream_bound` call before `reserve` in the open and
+//! `a_reservation_at_the_bound_is_refused...` fails (the open reserves and then
+//! fails with another message and a changed manifest); change the comparison to
+//! `>=` and the bound-minus-one test fails; count the whole retained list and
+//! the failed-opens test is refused.
 
 use super::pipeline_tests::Fixture;
 use super::tests::checkpoint_put;
+use super::write_core::write::owner_pin::on_owner;
 use super::*;
-use crate::distributed::hybrid::region::MAX_REGION_STREAMS;
+use crate::distributed::hybrid::region::{MAX_REGION_STREAMS, PRODUCTION_REGION_STREAMS};
 use crate::key_shape::KeyType;
 
 const OWNERS: usize = 2;
@@ -46,23 +49,21 @@ fn read_manifest(fixture: &Fixture) -> AuthorityManifest {
 }
 
 /// Opens and cleanly closes once with data, then pads the retained list with
-/// aborted generations until it holds exactly `retained` entries (generation 1
-/// is the served one).
-fn crafted(retained: usize) -> Fixture {
+/// generations in `state` until it holds exactly `retained` entries
+/// (generation 1 is the one with data).
+fn crafted(retained: usize, state: GenerationState) -> Fixture {
     let fixture = fixture();
     let db = fixture.open();
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .expect("write");
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).expect("write");
     db.shutdown().expect("shutdown");
     drop(db);
     let mut manifest = read_manifest(&fixture);
     assert_eq!(manifest.generations.len(), 1);
     let first = manifest.next_generation;
     for generation in first..first + (retained - 1) as u64 {
-        manifest.generations.push(AuthorityGeneration {
-            generation,
-            state: GenerationState::Aborted,
-        });
+        manifest
+            .generations
+            .push(AuthorityGeneration { generation, state });
     }
     manifest.next_generation = first + (retained - 1) as u64;
     fencing_generations::validate(&manifest).expect("a valid crafted history");
@@ -80,13 +81,31 @@ fn high_waters(fixture: &Fixture) -> Vec<u64> {
         .collect()
 }
 
-/// One below the bound: the reservation is accepted, the open seeds every
-/// retained stream, serves, and its maintenance trims the empty aborted
-/// generations, so the next open starts far from the bound again. The data of
-/// the first generation is intact.
+/// One below the bound the reservation is accepted: the open goes on and fails
+/// at the first owner, which holds none of the padded generations.
 #[test]
-fn a_database_one_generation_below_the_bound_opens_reserves_and_trims() {
-    let fixture = crafted(MAX_RETAINED);
+fn a_reservation_one_generation_below_the_bound_is_accepted() {
+    let fixture = crafted(MAX_RETAINED, GenerationState::Served);
+    let error = match fixture.try_open_with(fixture.config.clone()) {
+        Ok(_) => panic!("no owner holds the padded generations"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("served generation 2 is absent"),
+        "{error}"
+    );
+    assert_eq!(
+        read_manifest(&fixture).generations.len(),
+        MAX_RETAINED + 1,
+        "the reservation was persisted"
+    );
+}
+
+/// More failed opens than the bound holds: their aborted reservations do not
+/// count, the next open serves and trims them, and they never get a stream.
+#[test]
+fn many_failed_opens_do_not_use_up_the_bound() {
+    let fixture = crafted(MAX_RETAINED + 10, GenerationState::Aborted);
     let mut db = fixture.open();
     assert_eq!(
         db.get(KeySpace(0), &1u32.to_be_bytes())
@@ -114,8 +133,18 @@ fn a_database_one_generation_below_the_bound_opens_reserves_and_trims() {
     );
     assert!(
         !db.core.stream_pressure().is_soft(),
-        "after the trim the table is far below the soft threshold"
+        "aborted reservations take no streams"
     );
+    db.shutdown().expect("shutdown");
+    drop(db);
+    let db = fixture.open();
+    for endpoint in &fixture.config.endpoints {
+        assert_eq!(
+            db.core.table.locations().location_id(endpoint.partition, 2),
+            None,
+            "an aborted generation got a location row"
+        );
+    }
 }
 
 /// The soft-pressure signal on a live database: the gauge value
@@ -132,22 +161,32 @@ fn the_pressure_gauge_fires_at_75_percent_of_the_bound_and_not_below() {
     let fixture = fixture();
     let db = fixture.open();
     // The publisher's position table is filled by the first publication.
-    db.write_batch(fixture.operation(0, 1), vec![checkpoint_put(1, 7)])
-        .expect("write");
+    on_owner(0, || db.write_batch(vec![checkpoint_put(1, 7)])).expect("write");
+    // The position table is filled by the tracker's crossings, which parallel
+    // publication runs after the acknowledgement: settle so the first batch is
+    // crossed before the closure below reads the table.
+    db.core.wait_settled().unwrap();
     let soft = MAX_REGION_STREAMS * super::stream_positions::SOFT_PRESSURE_PERCENT / 100;
     let mut generation = 1_000_000u64;
     let mut grow_to = |target: usize| {
-        let mut publisher = db.core.publisher.lock();
-        let positions = &mut publisher.checkpoint_state().positions;
-        let template = positions
-            .values()
-            .next()
-            .cloned()
-            .expect("the serving stream has a position");
-        while positions.len() < target {
-            positions.insert((0, generation), template.clone());
-            generation += 1;
-        }
+        let added = db
+            .core
+            .with_publisher(move |state| {
+                let positions = &mut state.positions;
+                let template = positions
+                    .values()
+                    .next()
+                    .cloned()
+                    .expect("the serving stream has a position");
+                let mut added = 0usize;
+                while positions.len() < target {
+                    positions.insert((0, generation + added as u64), template.clone());
+                    added += 1;
+                }
+                added
+            })
+            .expect("grow the position table");
+        generation += added as u64;
     };
     grow_to(soft - 1);
     let below = db.core.stream_pressure();
@@ -167,7 +206,7 @@ fn the_pressure_gauge_fires_at_75_percent_of_the_bound_and_not_below() {
 /// data intact.
 #[test]
 fn a_reservation_at_the_bound_is_refused_with_nothing_persisted_or_fenced() {
-    let fixture = crafted(MAX_RETAINED + 1);
+    let fixture = crafted(MAX_RETAINED + 1, GenerationState::Served);
     let bytes = std::fs::read(manifest_path(&fixture)).unwrap();
     let waters = high_waters(&fixture);
     for _ in 0..2 {
@@ -194,9 +233,7 @@ fn a_reservation_at_the_bound_is_refused_with_nothing_persisted_or_fenced() {
     fencing_generations::validate(&read_manifest(&fixture)).expect("valid on disk");
 
     let mut manifest = read_manifest(&fixture);
-    manifest
-        .generations
-        .retain(|entry| entry.state != GenerationState::Aborted);
+    manifest.generations.retain(|entry| entry.generation == 1);
     persist_manifest(&fixture.authority(), &manifest, CoordinatorIoCategory::Open)
         .expect("manual shrink");
     let mut db = fixture.open();
@@ -206,4 +243,33 @@ fn a_reservation_at_the_bound_is_refused_with_nothing_persisted_or_fenced() {
             .as_deref(),
         Some([7u8; 32].as_slice())
     );
+}
+
+/// The authority manifest of a database at the production stream bound, with
+/// one owner (the most generations) and the widest numbers, still persists and
+/// reads back.
+#[test]
+fn a_manifest_at_the_production_stream_bound_persists_and_reads_back() {
+    let fixture = crafted(1, GenerationState::Served);
+    let mut manifest = read_manifest(&fixture);
+    let generations = PRODUCTION_REGION_STREAMS as u64 - 1;
+    let first = u64::MAX - generations;
+    manifest.generations = (first..u64::MAX)
+        .map(|generation| AuthorityGeneration {
+            generation,
+            state: GenerationState::Reserved,
+        })
+        .collect();
+    manifest.callback_starts = (first..u64::MAX)
+        .map(|fencing_generation| CallbackStart {
+            partition: u32::MAX,
+            fencing_generation,
+            from: u64::MAX,
+        })
+        .collect();
+    persist_manifest(&fixture.authority(), &manifest, CoordinatorIoCategory::Open)
+        .expect("persist at the bound");
+    let read = read_manifest(&fixture);
+    assert_eq!(read.generations.len(), generations as usize);
+    assert_eq!(read.callback_starts, manifest.callback_starts);
 }

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -84,21 +85,153 @@ class OwnedProcess:
         return self.returncode
 
 
-def stop_group(child, grace=5):
-    """Signal descendants before reaping the leader; never signal recycled IDs."""
+STACK_FILE_LIMIT = 16 << 10
+STACK_COMMAND_LIMIT = 64 << 10
+STACK_COMMAND_TIMEOUT = 3.0
+
+
+def _proc_stat(proc_root, pid):
+    """The parsed `/proc/<pid>/stat` tail, or None when it is unavailable."""
+    try:
+        text = (Path(proc_root) / str(pid) / 'stat').read_text()
+    except (OSError, UnicodeError):
+        return None
+    try:
+        return text[text.rindex(')') + 2:].split()
+    except ValueError:
+        return None
+
+
+def _process_group(proc_root, leader):
+    """The leader and every live process whose process group names it."""
+    members = {leader}
+    try:
+        entries = list(Path(proc_root).iterdir())
+    except OSError:
+        return sorted(members)
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        fields = _proc_stat(proc_root, entry.name)
+        if fields is None or len(fields) < 3:
+            continue
+        try:
+            group = int(fields[2])
+        except ValueError:
+            continue
+        if group == leader:
+            members.add(int(entry.name))
+    return sorted(members)
+
+
+def _bounded_proc_file(path, limit=STACK_FILE_LIMIT):
+    try:
+        with Path(path).open('rb') as stream:
+            data = stream.read(limit)
+        return data.decode('utf-8', 'replace').rstrip('\n')
+    except (OSError, UnicodeError) as error:
+        return f'<unavailable: {type(error).__name__}>'
+
+
+def capture_shutdown_stacks(pid, destination, *, label=None, grace=None,
+                            proc_root=Path('/proc'), which=shutil.which,
+                            runner=None, limit=STACK_FILE_LIMIT,
+                            command_limit=STACK_COMMAND_LIMIT,
+                            command_timeout=STACK_COMMAND_TIMEOUT):
+    """Copy the process group's task state before a forced kill; never raises.
+
+    `/proc/<pid>/task/*/{comm,stat,wchan,syscall,stack}` needs no package. An
+    external thread dump is added only when `command -v` finds eu-stack or gdb,
+    with a bounded timeout and output.
+    """
+    destination = Path(destination)
+    runner = subprocess.run if runner is None else runner
+    lines = [f'# shutdown stacks: label={label or "process"} pid={pid} '
+             f'grace={grace} unix={time.time():.3f}']
+    try:
+        members = _process_group(proc_root, pid)
+        lines.append('group: ' + ' '.join(str(member) for member in members))
+        for member in members:
+            task_root = Path(proc_root) / str(member) / 'task'
+            try:
+                tasks = sorted(task_root.iterdir())
+            except OSError as error:
+                lines.append(f'## process {member}: task directory unavailable '
+                             f'({type(error).__name__})')
+                continue
+            for task in tasks:
+                if not task.name.isdigit():
+                    continue
+                lines.append(f'## process {member} task {task.name}')
+                for name in ('comm', 'stat', 'wchan', 'syscall', 'stack'):
+                    lines.append(f'# {name}')
+                    lines.append(_bounded_proc_file(task / name, limit))
+        if which('eu-stack'):
+            command = ['eu-stack', '-p', str(pid)]
+        elif which('gdb'):
+            command = ['gdb', '-batch', '-p', str(pid), '-ex', 'thread apply all bt']
+        else:
+            command = None
+        if command is None:
+            lines.append('## external thread dump: eu-stack/gdb not found')
+        else:
+            lines.append('## ' + ' '.join(command))
+            try:
+                done = runner(command, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=command_timeout)
+                text = (done.stdout or b'').decode('utf-8', 'replace')
+                lines.append(text[:command_limit])
+                if len(text) > command_limit:
+                    lines.append(f'[truncated at {command_limit} bytes]')
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                lines.append(f'<failed: {type(error).__name__}: {error}>')
+    except BaseException as error:  # evidence capture must never mask a stop
+        lines.append(f'# capture failed: {type(error).__name__}: {error}')
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text('\n'.join(lines) + '\n')
+    except OSError:
+        return None
+    return destination
+
+
+def stop_group(child, grace=5, *, stacks=None, label=None,
+               proc_root=Path('/proc'), which=shutil.which, runner=None):
+    """Signal descendants before reaping the leader; never signal recycled IDs.
+
+    Returns the stop record: the signal sent, the reaped code (or
+    `killed after grace`), the seconds from SIGTERM to exit and whether the
+    grace expired. On expiry the group's task state is copied to `stacks`
+    before SIGKILL.
+    """
     if not isinstance(child, OwnedProcess):
         raise TypeError('group cleanup requires an owned, unreaped session leader')
     if child.reaped:
-        return
+        return dict(signal=None, returncode=child.returncode,
+                    reaped_returncode=child.returncode, seconds=0.0,
+                    sigkill=False, stacks=None)
+    record = dict(signal='SIGTERM', returncode=None, reaped_returncode=None,
+                  seconds=None, sigkill=False, stacks=None)
+    started = time.monotonic()
     try:
         child.signal_group(signal.SIGTERM)
         try:
             child.wait(timeout=grace)
         except subprocess.TimeoutExpired:
-            pass
+            record['sigkill'] = True
+            if stacks is not None:
+                path = capture_shutdown_stacks(
+                    child.pid, stacks, label=label, grace=grace,
+                    proc_root=proc_root, which=which, runner=runner)
+                record['stacks'] = None if path is None else str(path)
     finally:
         child.signal_group(signal.SIGKILL)
         child.reap(timeout=5)
+        record['seconds'] = round(time.monotonic() - started, 3)
+        record['reaped_returncode'] = child.returncode
+        record['returncode'] = ('killed after grace' if record['sigkill']
+                                else child.returncode)
+    return record
 
 
 def bounded(command, *, timeout, **kwargs):
@@ -155,13 +288,10 @@ def snapshot(source, target):
             'files': before}
 
 
-def bind_staged_engine(sources, identities, fabric):
+def bind_staged_engine(sources, identities):
     """Patch only the frozen Sui workspace, never its portable Git dependency."""
     engine = sources / 'tidehunter-sharded-wal'
     manifests = {'tidehunter': engine / 'tidehunter/Cargo.toml'}
-    fabric_manifest = engine / 'tidehunter-fabric/Cargo.toml'
-    if fabric or fabric_manifest.exists():
-        manifests['tidehunter-fabric'] = fabric_manifest
     for name, path in manifests.items():
         if path.is_symlink() or not path.is_file():
             raise ValueError(f'selected engine package manifest must be an ordinary file: {path}')
@@ -190,9 +320,9 @@ def bind_staged_engine(sources, identities, fabric):
                     raise ValueError(f'pre-existing engine source patch is ambiguous: {path}')
         for alias, spec in dependencies(document):
             name = spec.get('package', alias) if isinstance(spec, dict) else alias
-            if name not in ('tidehunter', 'tidehunter-fabric'):
+            if name != 'tidehunter':
                 continue
-            if not isinstance(spec, dict) or name not in manifests:
+            if not isinstance(spec, dict):
                 raise ValueError(f'unsupported engine dependency source: {path}: {alias}')
             if spec.get('workspace') is True:
                 continue  # The workspace declaration is inspected separately.
@@ -223,16 +353,16 @@ def bind_staged_engine(sources, identities, fabric):
     return manifests
 
 
-def verify_engine_metadata(metadata, manifests, fabric):
+def verify_engine_metadata(metadata, manifests):
     """Admit Cargo's resolved package graph, not just manifest override text."""
-    expected = {'tidehunter'} | ({'tidehunter-fabric'} if fabric else set())
+    expected = {'tidehunter'}
     selected = {}
     for package in metadata['packages']:
         name = package['name']
-        if name not in ('tidehunter', 'tidehunter-fabric'):
+        if name != 'tidehunter':
             continue
-        manifest = manifests.get(name)
-        if (manifest is None or name in selected or package['source'] is not None
+        manifest = manifests[name]
+        if (name in selected or package['source'] is not None
                 or Path(package['manifest_path']).resolve(strict=True) != manifest.resolve(strict=True)):
             raise ValueError(f'Cargo resolved an engine package outside the selected staged source: {name}')
         selected[name] = package['id']
@@ -252,13 +382,12 @@ def verify_engine_metadata(metadata, manifests, fabric):
         raise ValueError('Cargo dependency graph does not select the staged engine packages')
 
 
-def metadata_features(relative, fabric):
+def metadata_features(relative):
     if relative == 'sui':
-        return ['typed-store/tidehunter', 'sui-node/sharded-wal' + ('-fabric' if fabric else '')]
+        return ['typed-store/tidehunter', 'sui-node/sharded-wal']
     if relative == 'tidehunter-sharded-wal':
-        return ['tidehunter/experimental-distributed', 'tidehunter/test-utils'] + (
-            ['tidehunter/experimental-fabric'] if fabric else [])
-    return ['fabric'] if fabric else []
+        return ['tidehunter/experimental-distributed', 'tidehunter/test-utils']
+    return []
 
 
 def prepare(args):
@@ -268,20 +397,20 @@ def prepare(args):
     identities = {name: snapshot(path.resolve(strict=True), sources / name)
                   for name, path in [('sui', args.sui), ('tidehunter-sharded-wal', args.engine)]}
     verify_staged(output, identities)
-    manifests = bind_staged_engine(sources, identities, args.fabric)
+    manifests = bind_staged_engine(sources, identities)
     # Resolve only in owned copies, then archive the actual build inputs. Cargo
     # metadata preserves existing pins where possible and accommodates new paths.
     for relative in ('sui', 'tidehunter-sharded-wal', 'tidehunter-sharded-wal/experiments/sui-checkpoint/audit'):
         workspace = sources / relative
         stem = 'resolve-' + relative.replace('/', '-')
         metadata_path = output / (stem + '.json')
-        features = metadata_features(relative, args.fabric)
+        features = metadata_features(relative)
         command = ['cargo', 'metadata', '--format-version', '1']
         if features:
             command.extend(['--features', ','.join(features)])
         with metadata_path.open('x') as metadata, (output / (stem + '.log')).open('xb') as log:
             bounded(command, cwd=workspace, stdout=metadata, stderr=log, timeout=900)
-        verify_engine_metadata(json.loads(metadata_path.read_text()), manifests, args.fabric)
+        verify_engine_metadata(json.loads(metadata_path.read_text()), manifests)
         lock = workspace / 'Cargo.lock'
         owner, _, subpath = relative.partition('/')
         lock_relative = str(Path(subpath) / 'Cargo.lock')
@@ -291,9 +420,9 @@ def prepare(args):
     with tarfile.open(output / 'sources.tar.gz', 'w:gz') as archive:
         archive.add(sources, arcname='sources')
     save(output / 'plan.json', {'schema': 1, 'source_archive_sha256': digest(output / 'sources.tar.gz'),
-          'source_manifest_sha256': digest(output / 'source-manifest.json'), 'fabric': args.fabric,
+          'source_manifest_sha256': digest(output / 'source-manifest.json'),
           'jobs': args.jobs, 'profile': 'release', 'protocol': 9,
-          'native_features': ['typed-store/tidehunter'], 'remote_features': ['sui-node/sharded-wal' + ('-fabric' if args.fabric else '')]})
+          'native_features': ['typed-store/tidehunter'], 'remote_features': ['sui-node/sharded-wal']})
     print(output / 'plan.json')
 
 
@@ -315,6 +444,32 @@ def verify_staged(root, identities):
             path = root/'sources'/name/relative
             if ('sha256' in entry and digest(path) != entry['sha256']) or ('link' in entry and os.readlink(path) != entry['link']):
                 raise ValueError(f'frozen source changed: {path}')
+
+
+# The selected HPC guest image carries glibc 2.34 and libstdc++ 3.4.29. A host
+# build needs 2.38/2.39 and the guest loader then refuses every binary, so the
+# build must refuse it here instead of shipping an unusable bundle.
+GUEST_ABI_CEILING = {'GLIBC': (2, 34), 'GLIBCXX': (3, 4, 29),
+                     'CXXABI': (1, 3, 15), 'OPENSSL': (3, 0, 0)}
+
+
+def abi_version(text):
+    return tuple(int(part) for part in text.split('.'))
+
+
+def guest_abi(name, versions):
+    """The highest required version per ABI family, and the guest admission."""
+    needs = (versions.split('Version needs section', 1)[-1]
+             if 'Version needs section' in versions else '')
+    required, failures = {}, []
+    for family, ceiling in GUEST_ABI_CEILING.items():
+        found = sorted(set(re.findall(r'\b' + family + r'_(\d+(?:\.\d+)+)', needs)),
+                       key=abi_version)
+        required[family] = found[-1] if found else None
+        if found and abi_version(found[-1]) > ceiling:
+            failures.append(f'{name} requires {family}_{found[-1]}, newer than the guest '
+                            f'{family}_{".".join(str(part) for part in ceiling)}')
+    return required, failures
 
 
 def cargo_executable(log, name, kind):
@@ -377,19 +532,31 @@ def build(args):
     compile_one('sui-node-native', sui, ['-p', 'sui-node', '--features', ','.join(plan['native_features'])], 'sui-node')
     compile_one('sui-node-remote', sui, ['-p', 'sui-node', '--features', ','.join(plan['remote_features'])], 'sui-node')
     compile_one('rocksdb-audit', sui, ['-p', 'sui-node', '--features', ','.join([*plan['native_features'], 'sui-node/testing']), '--example', 'distributed_storage_local_audit'], 'examples/distributed_storage_local_audit')
-    features = 'experimental-distributed,test-utils' + (',experimental-fabric' if plan['fabric'] else '')
-    compile_one('storage-node', engine, ['-p', 'tidehunter', '--example', 'sharded_wal_bench', '--features', features], 'examples/sharded_wal_bench')
-    compile_one('transport-floor', engine, ['-p', 'tidehunter', '--example', 'sharded_wal_transport_bench', '--features', features], 'examples/sharded_wal_transport_bench')
-    compile_one('state-audit', engine / 'experiments/sui-checkpoint/audit', ['--features', 'fabric'] if plan['fabric'] else [], 'sui-sharded-state-audit')
+    compile_one('storage-node', engine, ['-p', 'kv-research', '--bin', 'kv-research',
+                '--features', 'test-utils'], 'kv-research')
+    # The transport floor example was deleted by the NVMe-oF-only refactor and
+    # has no current equivalent; the owner role is a kv-research mode.
+    compile_one('state-audit', engine / 'experiments/sui-checkpoint/audit', [], 'sui-sharded-state-audit')
     verify_staged(root, identities)
     portability = {}
-    for binary in bins.iterdir():
+    guest_requirements, guest_failures = {}, []
+    for binary in sorted(bins.iterdir()):
         portability[binary.name] = {
             'elf_versions': subprocess.check_output(['readelf', '--version-info', str(binary)], timeout=30).decode(),
             'dynamic_libraries': subprocess.check_output(['ldd', str(binary)], env=env, timeout=30).decode(),
         }
+        guest_requirements[binary.name], failures = guest_abi(
+            binary.name, portability[binary.name]['elf_versions'])
+        guest_failures += failures
     save(root/'portability.json', portability)
-    save(root / 'build-manifest.json', dict(plan, commands=commands,
+    if guest_requirements and all('GLIBC' not in item for item in guest_requirements.values()):
+        guest_failures.append('no GLIBC version requirement was found; the ABI check did not run')
+    if guest_failures:
+        raise ValueError('guest ABI ceiling exceeded: ' + '; '.join(guest_failures))
+    save(root / 'build-manifest.json', dict(plan, guest_abi=dict(
+             ceiling={family: '.'.join(str(part) for part in value)
+                      for family, value in GUEST_ABI_CEILING.items()},
+             binaries=guest_requirements), commands=commands,
          binaries={p.name: digest(p) for p in bins.iterdir()},
          environment={k: v for k, v in env.items() if k in ('USE_TIDEHUNTER', 'GIT_REVISION') or k.startswith(('CARGO_', 'RUST', 'CC', 'CXX', 'LD_LIBRARY_PATH', 'LIBRARY_PATH', 'PKG_CONFIG'))},
          resolved_locks={str(p.relative_to(root / 'sources')): digest(p) for p in (sui / 'Cargo.lock', engine / 'Cargo.lock')},
@@ -401,7 +568,11 @@ def build(args):
             archive.add(path,arcname=path.name)
     save(root/'build-receipt.json', {'bundle_sha256':digest(root/'build-bundle.tar.gz'),
          'build_manifest_sha256':digest(root/'build-manifest.json'),
-         'source_archive_sha256':plan['source_archive_sha256']})
+         'source_archive_sha256':plan['source_archive_sha256'],
+         'guest_abi':{'checked':True,
+                      'ceiling':{family:'.'.join(str(part) for part in value)
+                                 for family,value in GUEST_ABI_CEILING.items()},
+                      'requirements':guest_requirements}})
 
 
 def main():
@@ -411,7 +582,6 @@ def main():
     prep.add_argument('--sui', type=Path, required=True)
     prep.add_argument('--engine', type=Path, required=True)
     prep.add_argument('--output', type=Path, required=True)
-    prep.add_argument('--fabric', action='store_true')
     prep.add_argument('--jobs', type=int, default=2)
     compile_parser = sub.add_parser('build')
     compile_parser.add_argument('--output', type=Path, required=True)

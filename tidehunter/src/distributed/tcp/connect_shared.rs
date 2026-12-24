@@ -43,7 +43,7 @@ pub(super) struct SessionSetup {
 
 /// Connect an authenticated client and run its Status handshake.
 ///
-/// `setup.deadline` bounds every stage, including the Status exchange whose
+/// `setup.deadline` bounds every stage, including the handshake exchange whose
 /// own policy is the lifecycle deadline: the constructor caps it with the
 /// remaining budget at that point and clears the cap before returning.
 pub(super) fn connect(
@@ -53,6 +53,58 @@ pub(super) fn connect(
     expected: PartitionConfig,
     shape: &KeyShape,
     setup: SessionSetup,
+) -> Result<Client, TcpError> {
+    connect_session(
+        endpoint,
+        tls,
+        client_config,
+        expected,
+        shape,
+        setup,
+        Handshake::Status,
+    )
+}
+
+/// Connect with the storage-free handshake.
+///
+/// The sessions a write depends on use this (resume, lease renewal, durable-cut
+/// poll): the first request is a `SessionProbe`, answered inline by the
+/// reactor, so it never waits for the owner's control queue. The tag ships with a
+/// protocol bump; a peer that predates it refuses at the preface, so the resume
+/// fails closed before any request.
+pub(super) fn connect_probe(
+    endpoint: &str,
+    tls: &TlsFiles,
+    client_config: ClientTlsConfig,
+    expected: PartitionConfig,
+    shape: &KeyShape,
+    setup: SessionSetup,
+) -> Result<Client, TcpError> {
+    connect_session(
+        endpoint,
+        tls,
+        client_config,
+        expected,
+        shape,
+        setup,
+        Handshake::SessionProbe,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Handshake {
+    Status,
+    SessionProbe,
+}
+
+fn connect_session(
+    endpoint: &str,
+    tls: &TlsFiles,
+    client_config: ClientTlsConfig,
+    expected: PartitionConfig,
+    shape: &KeyShape,
+    setup: SessionSetup,
+    handshake: Handshake,
 ) -> Result<Client, TcpError> {
     let SessionSetup {
         deadline,
@@ -81,8 +133,7 @@ pub(super) fn connect(
         session,
         connect_ns,
         tls_ns,
-        fabric_ns,
-    } = listener::open_client_session(endpoint, tls, client_config, deadline, progress.is_some())?;
+    } = listener::open_client_session(endpoint, tls, client_config, deadline)?;
     let shape = shape.clone();
     let mut client = Client {
         stream: session,
@@ -99,20 +150,29 @@ pub(super) fn connect(
         connect_profile: ClientConnectProfile {
             connect_ns,
             tls_ns,
-            fabric_ns,
             status_ns: 0,
-            #[cfg(feature = "experimental-fabric")]
-            fabric_open: None,
         },
         polling: PollingPolicy::Adaptive,
         route,
         live_config: None,
         live_exports: None,
+        live_archive: None,
+        archive_plan: None,
+        read_session: 1,
+        #[cfg(test)]
+        synthetic_permanent_pin: false,
+        #[cfg(test)]
+        test_replies: std::collections::VecDeque::new(),
+        #[cfg(test)]
+        test_requests: Vec::new(),
+        #[cfg(test)]
+        fault: None,
         live_pool: None,
         live_writer: None,
         live_writer_closing: false,
         live_leased: live_client::LeasedWriter::default(),
         live_write_failed: false,
+        packed_page_inflight: crate::distributed::remote_db::PACKED_PAGE_INFLIGHT_DEFAULT,
         #[cfg(any(test, feature = "test-utils"))]
         live_write_local_fixture: false,
         live_counters: None,
@@ -121,30 +181,28 @@ pub(super) fn connect(
         lease_validity: None,
         resume_writes: false,
         resume_reaper: None,
+        #[cfg(test)]
+        late_namespace_wait: None,
     };
     let budget = deadline.saturating_duration_since(Instant::now());
     if budget.is_zero() {
+        let exchange = match handshake {
+            Handshake::Status => "Status",
+            Handshake::SessionProbe => "SessionProbe",
+        };
         return Err(TcpError::with_kind(
             io::ErrorKind::TimedOut,
-            "client Status deadline expired",
+            format!("client {exchange} deadline expired"),
         ));
     }
     let began = Instant::now();
     client.reactor.control_cap = Some(budget);
-    let status = client.status();
+    let status = match handshake {
+        Handshake::Status => client.status(),
+        Handshake::SessionProbe => client.session_probe(),
+    };
     client.reactor.control_cap = None;
     client.connected_status = Some(status?);
     client.connect_profile.status_ns = elapsed_ns(began);
-    #[cfg(feature = "experimental-fabric")]
-    {
-        // Provider setup may defer bounded resources until its first CQ
-        // progress, inside status rather than endpoint creation.
-        client.connect_profile.fabric_open = client
-            .stream
-            .sock
-            .fabric
-            .as_ref()
-            .map(tidehunter_fabric::Endpoint::open_profile);
-    }
     Ok(client)
 }

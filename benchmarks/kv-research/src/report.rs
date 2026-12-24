@@ -98,6 +98,9 @@ pub struct DistributionSummary {
     pub count: u64,
     pub min_ns: Option<u64>,
     pub max_ns: Option<u64>,
+    /// Arithmetic mean of the population. The scheduling population carries the
+    /// per-call queue-wait term that the no-waiting latency rule qualifies on.
+    pub mean_ns: Option<u64>,
     pub p50_upper_bound_ns: Option<u64>,
     pub p90_upper_bound_ns: Option<u64>,
     pub p99_upper_bound_ns: Option<u64>,
@@ -107,6 +110,7 @@ pub struct DistributionSummary {
 
 struct LatencyAccumulator {
     count: u64,
+    sum_ns: u64,
     min_ns: u64,
     max_ns: u64,
     bins: [u64; 64],
@@ -116,6 +120,7 @@ impl Default for LatencyAccumulator {
     fn default() -> Self {
         Self {
             count: 0,
+            sum_ns: 0,
             min_ns: 0,
             max_ns: 0,
             bins: [0; 64],
@@ -136,6 +141,7 @@ impl LatencyAccumulator {
             self.max_ns = self.max_ns.max(other.max_ns);
         }
         self.count += other.count;
+        self.sum_ns = self.sum_ns.saturating_add(other.sum_ns);
         for (bin, count) in self.bins.iter_mut().zip(other.bins) {
             *bin += count;
         }
@@ -150,6 +156,7 @@ impl LatencyAccumulator {
             self.max_ns = self.max_ns.max(value);
         }
         self.count += 1;
+        self.sum_ns = self.sum_ns.saturating_add(value);
         let index = (u64::BITS - value.max(1).leading_zeros() - 1) as usize;
         self.bins[index.min(63)] += 1;
     }
@@ -180,6 +187,7 @@ impl LatencyAccumulator {
             count: self.count,
             min_ns: (self.count > 0).then_some(self.min_ns),
             max_ns: (self.count > 0).then_some(self.max_ns),
+            mean_ns: (self.count > 0).then(|| self.sum_ns / self.count),
             p50_upper_bound_ns: self.quantile_upper_bound(50, 100),
             p90_upper_bound_ns: self.quantile_upper_bound(90, 100),
             p99_upper_bound_ns: self.quantile_upper_bound(99, 100),
@@ -199,7 +207,20 @@ pub struct RunSummary {
     pub backend: BackendInfo,
     pub execution: serde_json::Value,
     pub phase_counts: serde_json::Value,
+    /// Post-measurement relocation fuel: the bounded rewrite stream that keeps
+    /// the pass's scan cut behind the published tip. `None` when no relocation
+    /// was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relocation_fuel: Option<serde_json::Value>,
+    /// Presence rule the run applied to absent reads. `None` when the run has no
+    /// synthetic oracle (trace replay).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oracle_presence: Option<crate::config::OraclePresence>,
     pub distributions: serde_json::Value,
+    /// First-half against second-half completion rate of a time-bound measured
+    /// window, with the steady verdict. Absent for a count-bound phase.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steady_state: Option<serde_json::Value>,
     pub limitations: Vec<String>,
 }
 
@@ -253,6 +274,338 @@ async fn send_bounded(sender: &mpsc::Sender<WriterMessage>, message: WriterMessa
     }
 }
 
+/// `(operation, outcome, phase)` label values of one metric child set. The backend
+/// label is constant per reporter, so it is not part of the key.
+type LabelKey = (&'static str, &'static str, &'static str);
+
+/// Pre-resolved children of the labelled metric families for one [`LabelKey`].
+///
+/// A `with_label_values` call hashes the four label values and takes the metric
+/// vector's lock. One read cell records about twenty samples per completion, so
+/// each worker resolves the children once and reuses them. A family is resolved
+/// only for the outcomes that record it, so the exported series stay the same.
+#[derive(Default)]
+struct LabelHandles {
+    offered: Option<prometheus::IntCounter>,
+    keys_offered: Option<prometheus::IntCounter>,
+    rejected: Option<prometheus::IntCounter>,
+    keys_rejected: Option<prometheus::IntCounter>,
+    completed: Option<prometheus::IntCounter>,
+    succeeded: Option<prometheus::IntCounter>,
+    keys_completed: Option<prometheus::IntCounter>,
+    timeout: Option<prometheus::IntCounter>,
+    error: Option<prometheus::IntCounter>,
+    response_latency: Option<prometheus::Histogram>,
+    /// Resolved on the first dispatch-observed sample of this key, because a
+    /// pre-dispatch timeout records no API or scheduling observation.
+    api_latency: Option<prometheus::Histogram>,
+    scheduling_delay: Option<prometheus::Histogram>,
+}
+
+impl LabelHandles {
+    fn scheduled(
+        offered: &IntCounterVec,
+        keys_offered: &IntCounterVec,
+        labels: &[&str; 4],
+    ) -> Self {
+        Self {
+            offered: Some(offered.with_label_values(labels)),
+            keys_offered: Some(keys_offered.with_label_values(labels)),
+            ..Self::default()
+        }
+    }
+
+    fn rejected(
+        rejected: &IntCounterVec,
+        keys_rejected: &IntCounterVec,
+        response_latency: &HistogramVec,
+        labels: &[&str; 4],
+    ) -> Self {
+        Self {
+            rejected: Some(rejected.with_label_values(labels)),
+            keys_rejected: Some(keys_rejected.with_label_values(labels)),
+            response_latency: Some(response_latency.with_label_values(labels)),
+            ..Self::default()
+        }
+    }
+
+    // One outcome resolves the counters that the recording path increments for it.
+    #[allow(clippy::too_many_arguments)]
+    fn completed(
+        completed: &IntCounterVec,
+        succeeded: &IntCounterVec,
+        keys_completed: &IntCounterVec,
+        timeout: &IntCounterVec,
+        error: &IntCounterVec,
+        response_latency: &HistogramVec,
+        labels: &[&str; 4],
+        outcome: &str,
+    ) -> Self {
+        Self {
+            completed: Some(completed.with_label_values(labels)),
+            succeeded: (outcome == "success").then(|| succeeded.with_label_values(labels)),
+            keys_completed: Some(keys_completed.with_label_values(labels)),
+            timeout: matches!(outcome, "timeout" | "unknown_mutation")
+                .then(|| timeout.with_label_values(labels)),
+            error: matches!(outcome, "error" | "wrong_value" | "unexpected_present")
+                .then(|| error.with_label_values(labels)),
+            response_latency: Some(response_latency.with_label_values(labels)),
+            ..Self::default()
+        }
+    }
+}
+
+/// Outcome counts of one phase. A capacity-ladder step judges only its measured
+/// window, so the global totals, which also hold preload and warmup arrivals,
+/// cannot answer whether that step was sustained.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PhaseTotals {
+    pub offered: u64,
+    pub completed: u64,
+    pub succeeded: u64,
+    pub rejected: u64,
+    pub timeout: u64,
+    pub error: u64,
+}
+
+/// Bounded per-second trace of the measured window. The plan needs evidence
+/// for the steady-state verdict, not a second copy of `samples.csv`, so the
+/// trace keeps one fixed histogram per second and drops (and flags) the tail
+/// beyond the bound instead of growing with the run.
+const RATE_TRACE_MAX_SECONDS: u64 = 3_600;
+
+/// Completion and latency counts of one measured second.
+#[derive(Default)]
+struct SecondBucket {
+    success: u64,
+    timeout: u64,
+    error: u64,
+    rejected: u64,
+    api: LatencyAccumulator,
+    response: LatencyAccumulator,
+}
+
+impl SecondBucket {
+    fn completed(&self) -> u64 {
+        self.success + self.timeout + self.error
+    }
+}
+
+/// Per-second completion counts and latency quantiles of one measured window.
+struct RateTrace {
+    /// Measurement-epoch offset on the run origin clock, in nanoseconds.
+    epoch_ns: u64,
+    window_seconds: u64,
+    buckets: std::collections::BTreeMap<u64, SecondBucket>,
+    truncated: bool,
+}
+
+impl RateTrace {
+    fn new(epoch_ns: u64, window_seconds: u64) -> Self {
+        Self {
+            epoch_ns,
+            window_seconds,
+            buckets: std::collections::BTreeMap::default(),
+            truncated: false,
+        }
+    }
+
+    /// Second of one sample, or `None` before the window opened. Samples past
+    /// the retention bound stay out of the artifact and mark it truncated.
+    fn second(&mut self, completed_ns: u64) -> Option<u64> {
+        let second = completed_ns.saturating_sub(self.epoch_ns) / 1_000_000_000;
+        if second >= RATE_TRACE_MAX_SECONDS {
+            self.truncated = true;
+            return None;
+        }
+        Some(second)
+    }
+
+    fn observe_completion(&mut self, sample: &Sample) {
+        if sample.phase != "measurement" {
+            return;
+        }
+        let Some(second) = self.second(sample.completed_ns) else {
+            return;
+        };
+        let bucket = self.buckets.entry(second).or_default();
+        match sample.outcome {
+            "success" => bucket.success += 1,
+            "timeout" | "unknown_mutation" => bucket.timeout += 1,
+            "error" | "wrong_value" | "unexpected_present" => bucket.error += 1,
+            _ => {}
+        }
+        if sample.dispatch_observed {
+            bucket.api.observe(sample.api_ns);
+        }
+        bucket.response.observe(sample.response_ns);
+    }
+
+    fn observe_rejection(&mut self, sample: &Sample) {
+        if sample.phase != "measurement" {
+            return;
+        }
+        let Some(second) = self.second(sample.completed_ns) else {
+            return;
+        };
+        self.buckets.entry(second).or_default().rejected += 1;
+    }
+
+    fn merge(&mut self, other: Self) {
+        if other.epoch_ns != self.epoch_ns || other.window_seconds != self.window_seconds {
+            // Client shards share one phase epoch; a mismatch would make the
+            // merged trace meaningless, so keep only the earlier trace.
+            return;
+        }
+        self.truncated |= other.truncated;
+        for (second, bucket) in other.buckets {
+            let target = self.buckets.entry(second).or_default();
+            target.success += bucket.success;
+            target.timeout += bucket.timeout;
+            target.error += bucket.error;
+            target.rejected += bucket.rejected;
+            target.api.merge(bucket.api);
+            target.response.merge(bucket.response);
+        }
+    }
+
+    /// First-half against second-half completion rate over the measured window.
+    ///
+    /// Only whole seconds inside `[0, window_seconds)` enter either half, so a
+    /// drain that completes after the bound cannot bias the verdict.
+    #[allow(clippy::cast_precision_loss)]
+    fn steady_state(&self) -> Option<serde_json::Value> {
+        if self.window_seconds < 2 {
+            return None;
+        }
+        let first_seconds = self.window_seconds / 2;
+        let second_seconds = self.window_seconds - first_seconds;
+        let mut first = 0_u64;
+        let mut second = 0_u64;
+        let mut drain = 0_u64;
+        for (offset, bucket) in &self.buckets {
+            if *offset >= self.window_seconds {
+                drain += bucket.completed();
+            } else if *offset < first_seconds {
+                first += bucket.completed();
+            } else {
+                second += bucket.completed();
+            }
+        }
+        let first_rate = first as f64 / first_seconds as f64;
+        let second_rate = second as f64 / second_seconds as f64;
+        let mut reasons = Vec::new();
+        let ratio = if second_rate > 0.0 {
+            Some(first_rate / second_rate)
+        } else {
+            reasons.push("second_half_without_completions");
+            None
+        };
+        if first == 0 {
+            reasons.push("first_half_without_completions");
+        }
+        if self.truncated {
+            reasons.push("per_second_trace_truncated");
+        }
+        if let Some(ratio) = ratio
+            && (ratio - 1.0).abs() > 0.2
+        {
+            reasons.push("half_rate_ratio_exceeds_20_percent");
+        }
+        let steady = reasons.is_empty();
+        // The measured window's per-second completions stay in the summary as
+        // well as the bounded trace, so one artifact answers the plan's
+        // steady-state question without a second CSV join.
+        let per_second_completions = (0..self.window_seconds)
+            .map(|second| self.buckets.get(&second).map_or(0, SecondBucket::completed))
+            .collect::<Vec<_>>();
+        Some(serde_json::json!({
+            "window_seconds": self.window_seconds,
+            "per_second_completions": per_second_completions,
+            "first_half_seconds": first_seconds,
+            "second_half_seconds": second_seconds,
+            "first_half_completions": first,
+            "second_half_completions": second,
+            "drain_completions": drain,
+            "first_half_rate_per_second": first_rate,
+            "second_half_rate_per_second": second_rate,
+            "ratio": ratio,
+            "tolerance": 0.2,
+            "steady": steady,
+            "reasons": reasons,
+            "truncated": self.truncated,
+            "rule": "steady when the second-half completion rate stays within 20 percent of the first-half rate over the measured window; completions after the window are drain and are excluded",
+        }))
+    }
+
+    /// Rows of `rate-trace.csv`, one per second from 0 through the last second
+    /// that has a completion or rejection. Empty seconds are zero rows so a
+    /// stalled second is visible instead of missing.
+    #[allow(clippy::cast_possible_truncation)]
+    fn rows(&self) -> Vec<RateTraceRow> {
+        let last = self.buckets.keys().next_back().copied().unwrap_or(0);
+        // A count-bound trace can be shorter than its configured window; the
+        // configured window is a bound, so no rows are invented past the data.
+        let end = last.min(RATE_TRACE_MAX_SECONDS - 1);
+        let mut rows = Vec::with_capacity(usize::try_from(end).unwrap_or(0) + 1);
+        for second in 0..=end {
+            let bucket = self.buckets.get(&second);
+            rows.push(RateTraceRow {
+                second,
+                success: bucket.map_or(0, |bucket| bucket.success),
+                timeout: bucket.map_or(0, |bucket| bucket.timeout),
+                error: bucket.map_or(0, |bucket| bucket.error),
+                rejected: bucket.map_or(0, |bucket| bucket.rejected),
+                completed: bucket.map_or(0, SecondBucket::completed),
+                api_p50_ns: bucket.and_then(|bucket| bucket.api.quantile_upper_bound(50, 100)),
+                api_p99_ns: bucket.and_then(|bucket| bucket.api.quantile_upper_bound(99, 100)),
+                response_p50_ns: bucket
+                    .and_then(|bucket| bucket.response.quantile_upper_bound(50, 100)),
+                response_p99_ns: bucket
+                    .and_then(|bucket| bucket.response.quantile_upper_bound(99, 100)),
+            });
+        }
+        rows
+    }
+}
+
+struct RateTraceRow {
+    second: u64,
+    success: u64,
+    timeout: u64,
+    error: u64,
+    rejected: u64,
+    completed: u64,
+    api_p50_ns: Option<u64>,
+    api_p99_ns: Option<u64>,
+    response_p50_ns: Option<u64>,
+    response_p99_ns: Option<u64>,
+}
+
+impl RateTraceRow {
+    fn write<W: Write>(&self, out: &mut W) -> std::io::Result<()> {
+        let field = |value: Option<u64>| -> String {
+            value.map_or_else(String::new, |value| value.to_string())
+        };
+        writeln!(
+            out,
+            "{},{},{},{},{},{},{},{},{},{}",
+            self.second,
+            self.success,
+            self.timeout,
+            self.error,
+            self.rejected,
+            self.completed,
+            field(self.api_p50_ns),
+            field(self.api_p99_ns),
+            field(self.response_p50_ns),
+            field(self.response_p99_ns),
+        )
+    }
+}
+
+const RATE_TRACE_HEADER: &str = "second,success,timeout,error,rejected,completed,api_p50_ns,api_p99_ns,response_p50_ns,response_p99_ns";
+
 pub struct Reporter {
     output: PathBuf,
     samples: Option<mpsc::Sender<WriterMessage>>,
@@ -277,6 +630,7 @@ pub struct Reporter {
     scheduling_delay: HistogramVec,
     offered_total: u64,
     offered_operations: std::collections::BTreeMap<(&'static str, &'static str), u64>,
+    phase_totals: std::collections::BTreeMap<&'static str, PhaseTotals>,
     completed_total: u64,
     rejected_total: u64,
     timeout_total: u64,
@@ -291,6 +645,8 @@ pub struct Reporter {
     release_samples: u64,
     release_oracle_ns_sum: u64,
     release_oracle_ns_max: u64,
+    /// Metric children resolved per label set; see [`LabelHandles`].
+    handles: std::collections::HashMap<LabelKey, LabelHandles>,
     distributions: std::collections::BTreeMap<
         (
             &'static str,
@@ -301,6 +657,8 @@ pub struct Reporter {
         ),
         LatencyAccumulator,
     >,
+    /// Per-second trace of the measured window; `None` outside a measurement.
+    rate_trace: Option<RateTrace>,
 }
 
 impl Reporter {
@@ -494,7 +852,10 @@ impl Reporter {
             release_samples: 0,
             release_oracle_ns_sum: 0,
             release_oracle_ns_max: 0,
+            handles: std::collections::HashMap::default(),
             distributions: std::collections::BTreeMap::default(),
+            phase_totals: std::collections::BTreeMap::default(),
+            rate_trace: None,
         })
     }
 
@@ -539,12 +900,24 @@ impl Reporter {
             release_samples: 0,
             release_oracle_ns_sum: 0,
             release_oracle_ns_max: 0,
+            handles: std::collections::HashMap::default(),
             distributions: std::collections::BTreeMap::default(),
+            phase_totals: std::collections::BTreeMap::default(),
+            rate_trace: None,
         }
     }
 
     pub(crate) fn merge_client(&mut self, client: Self) {
         self.offered_total += client.offered_total;
+        for (phase, totals) in client.phase_totals {
+            let merged = self.phase_totals.entry(phase).or_default();
+            merged.offered += totals.offered;
+            merged.completed += totals.completed;
+            merged.succeeded += totals.succeeded;
+            merged.rejected += totals.rejected;
+            merged.timeout += totals.timeout;
+            merged.error += totals.error;
+        }
         for (population, count) in client.offered_operations {
             *self.offered_operations.entry(population).or_default() += count;
         }
@@ -568,6 +941,12 @@ impl Reporter {
                 .or_default()
                 .merge(values);
         }
+        if let Some(trace) = client.rate_trace {
+            match &mut self.rate_trace {
+                Some(current) => current.merge(trace),
+                None => self.rate_trace = Some(trace),
+            }
+        }
     }
 
     pub fn set_phase(&self, phase: &str) {
@@ -585,6 +964,20 @@ impl Reporter {
         });
     }
 
+    /// Start the per-second trace of the measured window. `epoch_ns` is the
+    /// window opening on the run origin clock that every sample uses.
+    pub(crate) fn begin_rate_trace(&mut self, epoch_ns: u64, window_seconds: u64) {
+        self.rate_trace = Some(RateTrace::new(epoch_ns, window_seconds));
+    }
+
+    /// First-half against second-half rate verdict of the measured window.
+    /// A count-bound phase, or a window shorter than two seconds, has no
+    /// steady-state verdict.
+    #[must_use]
+    pub fn steady_state(&self) -> Option<serde_json::Value> {
+        self.rate_trace.as_ref().and_then(RateTrace::steady_state)
+    }
+
     #[cfg(test)]
     pub(crate) fn stall_sample_writer_for_test(&mut self) -> impl Send + use<> {
         self.samples.take();
@@ -597,12 +990,27 @@ impl Reporter {
     }
 
     pub fn offered(&mut self, phase: &'static str, operation: &'static str, logical_keys: u64) {
-        let labels = [self.backend_label.as_str(), operation, "scheduled", phase];
-        self.offered.with_label_values(&labels).inc();
-        self.keys_offered
-            .with_label_values(&labels)
-            .inc_by(logical_keys);
+        {
+            let Reporter {
+                backend_label,
+                offered,
+                keys_offered,
+                handles,
+                ..
+            } = self;
+            let labels = [backend_label.as_str(), operation, "scheduled", phase];
+            let handles = handles
+                .entry((operation, "scheduled", phase))
+                .or_insert_with(|| LabelHandles::scheduled(offered, keys_offered, &labels));
+            if let Some(counter) = &handles.offered {
+                counter.inc();
+            }
+            if let Some(counter) = &handles.keys_offered {
+                counter.inc_by(logical_keys);
+            }
+        }
         self.offered_total += 1;
+        self.phase_totals.entry(phase).or_default().offered += 1;
         *self
             .offered_operations
             .entry((phase, operation))
@@ -611,21 +1019,39 @@ impl Reporter {
     }
 
     pub async fn rejected(&mut self, sample: Sample) -> BackendResult<()> {
-        let labels = [
-            self.backend_label.as_str(),
-            sample.operation,
-            "rejected",
-            sample.phase,
-        ];
-        self.rejected.with_label_values(&labels).inc();
-        self.keys_rejected
-            .with_label_values(&labels)
-            .inc_by(sample.logical_keys);
+        {
+            let Reporter {
+                backend_label,
+                rejected,
+                keys_rejected,
+                response_latency,
+                handles,
+                ..
+            } = self;
+            let labels = [
+                backend_label.as_str(),
+                sample.operation,
+                "rejected",
+                sample.phase,
+            ];
+            let entry = handles
+                .entry((sample.operation, "rejected", sample.phase))
+                .or_insert_with(|| {
+                    LabelHandles::rejected(rejected, keys_rejected, response_latency, &labels)
+                });
+            if let Some(counter) = &entry.rejected {
+                counter.inc();
+            }
+            if let Some(counter) = &entry.keys_rejected {
+                counter.inc_by(sample.logical_keys);
+            }
+            if let Some(histogram) = &entry.response_latency {
+                histogram.observe(Duration::from_nanos(sample.response_ns).as_secs_f64());
+            }
+        }
         self.rejected_total += 1;
+        self.phase_totals.entry(sample.phase).or_default().rejected += 1;
         self.keys_rejected_total += sample.logical_keys;
-        self.response_latency
-            .with_label_values(&labels)
-            .observe(Duration::from_nanos(sample.response_ns).as_secs_f64());
         self.distributions
             .entry((
                 sample.phase,
@@ -636,6 +1062,9 @@ impl Reporter {
             ))
             .or_default()
             .observe(sample.response_ns);
+        if let Some(trace) = self.rate_trace.as_mut() {
+            trace.observe_rejection(&sample);
+        }
         self.write_sample(sample).await
     }
 
@@ -656,37 +1085,94 @@ impl Reporter {
         sample: Sample,
         identity: Option<ReplayIdentity>,
     ) -> BackendResult<()> {
+        self.record_metrics(&sample);
+        self.write_sample_with_identity(sample, identity).await
+    }
+
+    /// Record one completion into its labelled metric children and distributions.
+    /// The children are resolved once per label set; every later completion of the
+    /// same `(operation, outcome, phase)` reuses them.
+    fn record_metrics(&mut self, sample: &Sample) {
+        let Reporter {
+            backend_label,
+            completed,
+            succeeded,
+            keys_completed,
+            timeout,
+            error,
+            response_latency,
+            api_latency,
+            scheduling_delay,
+            completed_total,
+            timeout_total,
+            error_total,
+            keys_completed_total,
+            succeeded_total,
+            release_samples,
+            release_oracle_ns_sum,
+            release_oracle_ns_max,
+            handles,
+            distributions,
+            phase_totals,
+            ..
+        } = self;
         let labels = [
-            self.backend_label.as_str(),
+            backend_label.as_str(),
             sample.operation,
             sample.outcome,
             sample.phase,
         ];
-        self.completed.with_label_values(&labels).inc();
-        self.completed_total += 1;
-        if sample.outcome == "success" {
-            self.succeeded.with_label_values(&labels).inc();
-            self.succeeded_total += 1;
+        let key = (sample.operation, sample.outcome, sample.phase);
+        let handles = handles.entry(key).or_insert_with(|| {
+            LabelHandles::completed(
+                completed,
+                succeeded,
+                keys_completed,
+                timeout,
+                error,
+                response_latency,
+                &labels,
+                sample.outcome,
+            )
+        });
+        if let Some(counter) = &handles.completed {
+            counter.inc();
         }
-        self.keys_completed
-            .with_label_values(&labels)
-            .inc_by(sample.logical_keys);
-        self.keys_completed_total += sample.logical_keys;
+        *completed_total += 1;
+        let phase = phase_totals.entry(sample.phase).or_default();
+        phase.completed += 1;
+        if sample.outcome == "success" {
+            if let Some(counter) = &handles.succeeded {
+                counter.inc();
+            }
+            *succeeded_total += 1;
+            phase.succeeded += 1;
+        }
+        if let Some(counter) = &handles.keys_completed {
+            counter.inc_by(sample.logical_keys);
+        }
+        *keys_completed_total += sample.logical_keys;
         if sample.outcome == "timeout" || sample.outcome == "unknown_mutation" {
-            self.timeout.with_label_values(&labels).inc();
-            self.timeout_total += 1;
+            if let Some(counter) = &handles.timeout {
+                counter.inc();
+            }
+            *timeout_total += 1;
+            phase.timeout += 1;
         }
         if sample.outcome == "error"
             || sample.outcome == "wrong_value"
             || sample.outcome == "unexpected_present"
         {
-            self.error.with_label_values(&labels).inc();
-            self.error_total += 1;
+            if let Some(counter) = &handles.error {
+                counter.inc();
+            }
+            *error_total += 1;
+            phase.error += 1;
         }
-        self.response_latency
-            .with_label_values(&labels)
-            .observe(Duration::from_nanos(sample.response_ns).as_secs_f64());
-        self.distributions
+        if let Some(histogram) = &handles.response_latency {
+            histogram.observe(Duration::from_nanos(sample.response_ns).as_secs_f64());
+        }
+        distributions
             .entry((
                 sample.phase,
                 sample.stream.map_or("", Stream::as_str),
@@ -697,13 +1183,15 @@ impl Reporter {
             .or_default()
             .observe(sample.response_ns);
         if sample.dispatch_observed {
-            self.api_latency
-                .with_label_values(&labels)
-                .observe(Duration::from_nanos(sample.api_ns).as_secs_f64());
-            self.scheduling_delay
-                .with_label_values(&labels)
-                .observe(Duration::from_nanos(sample.scheduling_ns).as_secs_f64());
-            self.distributions
+            let api = handles
+                .api_latency
+                .get_or_insert_with(|| api_latency.with_label_values(&labels));
+            api.observe(Duration::from_nanos(sample.api_ns).as_secs_f64());
+            let scheduling = handles
+                .scheduling_delay
+                .get_or_insert_with(|| scheduling_delay.with_label_values(&labels));
+            scheduling.observe(Duration::from_nanos(sample.scheduling_ns).as_secs_f64());
+            distributions
                 .entry((
                     sample.phase,
                     sample.stream.map_or("", Stream::as_str),
@@ -713,7 +1201,7 @@ impl Reporter {
                 ))
                 .or_default()
                 .observe(sample.api_ns);
-            self.distributions
+            distributions
                 .entry((
                     sample.phase,
                     sample.stream.map_or("", Stream::as_str),
@@ -725,11 +1213,11 @@ impl Reporter {
                 .observe(sample.scheduling_ns);
         }
         let oracle_ns = sample.released_ns.saturating_sub(sample.completed_ns);
-        self.release_samples = self.release_samples.saturating_add(1);
-        self.release_oracle_ns_sum = self.release_oracle_ns_sum.saturating_add(oracle_ns);
-        self.release_oracle_ns_max = self.release_oracle_ns_max.max(oracle_ns);
+        *release_samples = release_samples.saturating_add(1);
+        *release_oracle_ns_sum = release_oracle_ns_sum.saturating_add(oracle_ns);
+        *release_oracle_ns_max = (*release_oracle_ns_max).max(oracle_ns);
         if sample.dispatch_observed {
-            self.distributions
+            distributions
                 .entry((
                     sample.phase,
                     sample.stream.map_or("", Stream::as_str),
@@ -740,7 +1228,9 @@ impl Reporter {
                 .or_default()
                 .observe(oracle_ns);
         }
-        self.write_sample_with_identity(sample, identity).await
+        if let Some(trace) = self.rate_trace.as_mut() {
+            trace.observe_completion(sample);
+        }
     }
 
     async fn write_sample(&mut self, sample: Sample) -> BackendResult<()> {
@@ -849,6 +1339,15 @@ impl Reporter {
         self.snapshot_timestamp.set(unix_seconds());
         let mut encoded = Vec::new();
         TextEncoder::new().encode(&self.registry.gather(), &mut encoded)?;
+        if let Some(trace) = &self.rate_trace {
+            let mut rows = Vec::with_capacity(64 * 1024);
+            rows.extend_from_slice(RATE_TRACE_HEADER.as_bytes());
+            rows.push(b'\n');
+            for row in trace.rows() {
+                row.write(&mut rows)?;
+            }
+            atomic_write(&self.output.join("rate-trace.csv"), &rows)?;
+        }
         let mut summary_value = serde_json::to_value(summary)?;
         summary_value["status"] = serde_json::json!(if failed { "failed" } else { "completed" });
         atomic_write(
@@ -874,6 +1373,16 @@ impl Reporter {
             "logical_keys_offered": self.keys_offered_total,
             "logical_keys_completed": self.keys_completed_total,
             "logical_keys_rejected": self.keys_rejected_total,
+            "rate_trace": self.rate_trace.as_ref().map(|trace| {
+                serde_json::json!({
+                    "path": "rate-trace.csv",
+                    "columns": RATE_TRACE_HEADER,
+                    "max_seconds": RATE_TRACE_MAX_SECONDS,
+                    "window_seconds": trace.window_seconds,
+                    "truncated": trace.truncated,
+                    "clock": "second offsets from the measurement epoch on the run origin clock",
+                })
+            }),
             "raw_samples_complete": raw_samples_complete,
             "raw_sample_writer_error": sample_error,
             "sample_writer_backpressure_ns": self.sample_backpressure_ns,
@@ -933,7 +1442,12 @@ impl Reporter {
         )
     }
 
+    /// Outcome counts of one phase; a phase without arrivals reports zero.
     #[must_use]
+    pub fn phase_totals(&self, phase: &str) -> PhaseTotals {
+        self.phase_totals.get(phase).copied().unwrap_or_default()
+    }
+
     pub fn totals(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) {
         (
             self.offered_total,
@@ -1055,271 +1569,4 @@ fn atomic_write(path: &Path, contents: &[u8]) -> BackendResult<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    /// Auxiliary primitive-cost check, not a store-throughput benchmark. All five
-    /// successful-call counter updates and three labelled histogram observations
-    /// match offered()/record(); raw output and private accumulators are excluded.
-    #[test]
-    #[ignore = "explicit local release-mode accounting measurement"]
-    fn client_metric_handle_cost() {
-        for clients in [1, 2, 4] {
-            for shared in [false, true] {
-                let guard = tempfile::TempDir::with_prefix(format!(
-                    "kv-client-metrics-{clients}-{shared}-"
-                ))
-                .expect("test tree");
-                let root = guard.path().to_path_buf();
-                let mut parents = (0..if shared { 1 } else { clients })
-                    .map(|index| {
-                        Reporter::create(
-                            &root.join(index.to_string()),
-                            Registry::new(),
-                            "test".into(),
-                        )
-                        .unwrap()
-                    })
-                    .collect::<Vec<_>>();
-                let clients = (0..clients)
-                    .map(|index| parents[if shared { 0 } else { index }].fork_client())
-                    .collect::<Vec<_>>();
-                let count = clients.len();
-                let barrier = std::sync::Barrier::new(count + 1);
-                let elapsed = std::thread::scope(|scope| {
-                    let mut threads = Vec::with_capacity(count);
-                    for mut client in clients {
-                        let barrier = &barrier;
-                        threads.push(scope.spawn(move || {
-                            barrier.wait();
-                            for _ in 0..200_000 / count {
-                                client.offered("measurement", "read", 1);
-                                let labels = ["test", "read", "success", "measurement"];
-                                client.completed.with_label_values(&labels).inc();
-                                client.succeeded.with_label_values(&labels).inc();
-                                client.keys_completed.with_label_values(&labels).inc();
-                                client
-                                    .response_latency
-                                    .with_label_values(&labels)
-                                    .observe(0.000_002);
-                                client
-                                    .api_latency
-                                    .with_label_values(&labels)
-                                    .observe(0.000_001);
-                                client
-                                    .scheduling_delay
-                                    .with_label_values(&labels)
-                                    .observe(0.000_001);
-                            }
-                        }));
-                    }
-                    let started = Instant::now();
-                    barrier.wait();
-                    for thread in threads {
-                        thread.join().unwrap();
-                    }
-                    started.elapsed()
-                });
-                println!(
-                    "client_metric_handle_cost clients={count} shared={shared} aggregate_ns_per_call={:.3}",
-                    elapsed.as_nanos() as f64 / 200_000.0
-                );
-                for parent in &mut parents {
-                    parent.samples.take();
-                    parent
-                        .sample_writer
-                        .take()
-                        .unwrap()
-                        .join()
-                        .unwrap()
-                        .unwrap();
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn client_reports_merge_counts_distributions_and_all_raw_rows_once() {
-        let guard =
-            tempfile::TempDir::with_prefix("kv-research-client-report-").expect("test tree");
-        let path = guard.path().to_path_buf();
-        let mut parent = Reporter::create(&path, Registry::new(), "test".into()).unwrap();
-        for (index, latency) in [3, 255].into_iter().enumerate() {
-            let mut client = parent.fork_client();
-            let WriterMessage::Row(mut sample) = row("success") else {
-                unreachable!()
-            };
-            sample.api_ns = latency;
-            sample.response_ns = latency + 1;
-            client.offered("measurement", "read", 1);
-            client.record(sample).await.unwrap();
-            assert_eq!(parent.totals().0, index as u64);
-            parent.merge_client(client);
-        }
-        assert_eq!(parent.totals().0, 2);
-        assert_eq!(parent.totals().1, 2);
-        assert_eq!(parent.totals().6, 2);
-        let summary = parent.distribution_summaries();
-        assert_eq!(summary["measurement.read.api.success"]["count"], 2);
-        assert_eq!(summary["measurement.read.api.success"]["min_ns"], 3);
-        assert_eq!(summary["measurement.read.api.success"]["max_ns"], 255);
-        assert_eq!(parent.realized_mix()["measurement.read"]["offered"], 2);
-        assert_eq!(parent.realized_mix()["measurement.read"]["fraction"], 1.0);
-        let receiver = parent.stall_sample_writer_for_test();
-        assert_eq!(
-            std::fs::read_to_string(path.join("samples.csv.tmp"))
-                .unwrap()
-                .lines()
-                .count(),
-            3
-        );
-        drop(receiver);
-        drop(parent);
-    }
-
-    use super::*;
-
-    #[test]
-    fn latency_summary_is_bounded_and_uses_bucket_upper_bounds() {
-        let mut summary = LatencyAccumulator::default();
-        for value in [100, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
-            summary.observe(value);
-        }
-        let summary = summary.summary();
-        assert_eq!(summary.count, 11);
-        assert_eq!(summary.p50_upper_bound_ns, Some(7));
-        assert_eq!(summary.max_ns, Some(100));
-        let mut exact = LatencyAccumulator::default();
-        exact.observe(3);
-        assert_eq!(exact.quantile_upper_bound(99, 100), Some(3));
-    }
-
-    #[tokio::test]
-    async fn stream_tails_and_outcomes_are_not_pooled_and_rejections_have_no_api_tail() {
-        let guard = tempfile::TempDir::with_prefix("kv-research-tail-").expect("test tree");
-        let path = guard.path().to_path_buf();
-        let mut reporter = Reporter::create(&path, Registry::new(), "test".into()).unwrap();
-        for (stream, operation, outcome, latency) in [
-            (Stream::Read, "read", "success", 3),
-            (Stream::Put, "put", "success", 255),
-            (Stream::Read, "read", "timeout", 1023),
-        ] {
-            let WriterMessage::Row(mut sample) = row(outcome) else {
-                unreachable!()
-            };
-            sample.stream = Some(stream);
-            sample.operation = operation;
-            sample.api_ns = latency;
-            sample.completed_ns = sample.dispatched_ns + latency;
-            sample.response_ns = sample.completed_ns;
-            sample.released_ns = sample.completed_ns;
-            reporter.offered("measurement", operation, 1);
-            reporter.record(sample).await.unwrap();
-        }
-        let WriterMessage::Row(mut rejected) = row("rejected") else {
-            unreachable!()
-        };
-        rejected.stream = Some(Stream::Read);
-        rejected.dispatch_observed = false;
-        rejected.dispatched_ns = 0;
-        rejected.api_ns = 0;
-        rejected.scheduling_ns = 0;
-        reporter.offered("measurement", "read", 1);
-        reporter.rejected(rejected).await.unwrap();
-        let summary = reporter.distribution_summaries();
-        for (key, expected) in [
-            ("measurement.read.read.api.success", 3),
-            ("measurement.put.put.api.success", 255),
-            ("measurement.read.read.api.timeout", 1023),
-        ] {
-            assert_eq!(summary[key]["count"], 1);
-            assert_eq!(summary[key]["p99_upper_bound_ns"], expected);
-            assert_eq!(summary[key]["p999_upper_bound_ns"], expected);
-        }
-        assert!(summary.get("measurement.read.read.api.rejected").is_none());
-        assert!(summary.get("measurement.read.api.success").is_none());
-        // Finish the writer here so no queue or thread outlives the fixture.
-        reporter.samples.take();
-        reporter
-            .sample_writer
-            .take()
-            .unwrap()
-            .join()
-            .unwrap()
-            .unwrap();
-    }
-
-    #[test]
-    fn csv_fields_escape_commas_and_quotes() {
-        assert_eq!(csv("a,\"b"), "\"a,\"\"b\"");
-        assert_eq!(csv("plain"), "plain");
-        assert_eq!(csv("a\rb"), "\"a\rb\"");
-        assert_eq!(csv("a\nb"), "\"a\nb\"");
-        assert!(matches!(csv("plain"), Cow::Borrowed("plain")));
-        assert!(matches!(csv("a,b"), Cow::Owned(_)));
-    }
-
-    fn row(outcome: &'static str) -> WriterMessage {
-        WriterMessage::Row(Sample {
-            stream: None,
-            phase: "measurement",
-            operation: "read",
-            outcome,
-            caller_sample_id: None,
-            scheduled_ns: 0,
-            dispatched_ns: 1,
-            dispatch_observed: true,
-            completed_ns: 5,
-            api_ns: 4,
-            response_ns: 5,
-            scheduling_ns: 1,
-            released_ns: 9,
-            logical_keys: 1,
-            bytes: 0,
-            error_kind: Cow::Borrowed(""),
-        })
-    }
-
-    // The runtime has one thread. A blocking send would park it, the drain task below could
-    // never run, and this test would hang; an awaiting send lets the drain task free capacity.
-    #[tokio::test(flavor = "current_thread")]
-    async fn full_queue_suspends_only_the_sender_and_loses_no_sample() {
-        let (sender, mut receiver) = mpsc::channel::<WriterMessage>(1);
-        assert!(send_bounded(&sender, row("first")).await.delivered);
-        let drain = async {
-            tokio::task::yield_now().await;
-            let mut outcomes = Vec::new();
-            for _ in 0..2 {
-                match receiver.recv().await {
-                    Some(WriterMessage::Row(sample)) => outcomes.push(sample.outcome),
-                    _ => break,
-                }
-            }
-            outcomes
-        };
-        let (admission, outcomes) = tokio::join!(send_bounded(&sender, row("second")), drain);
-        assert!(admission.delivered);
-        assert!(admission.stalled_ns.is_some());
-        assert_eq!(outcomes, ["first", "second"]);
-    }
-
-    #[tokio::test]
-    async fn stopped_writer_is_reported_not_delivered() {
-        let (sender, receiver) = mpsc::channel::<WriterMessage>(1);
-        drop(receiver);
-        let admission = send_bounded(&sender, row("lost")).await;
-        assert!(!admission.delivered);
-        assert!(admission.stalled_ns.is_none());
-    }
-
-    #[test]
-    fn sample_row_keeps_release_clock_and_empty_replay_identity() {
-        let WriterMessage::Row(sample) = row("success") else {
-            unreachable!("row builds a sample message");
-        };
-        let mut line = Vec::new();
-        write_sample_row(&mut line, &sample).unwrap();
-        assert_eq!(
-            String::from_utf8(line).unwrap(),
-            "measurement,read,success,0,1,true,5,4,5,1,1,0,,,9,,,,,,,,,\n"
-        );
-    }
-}
+mod tests;

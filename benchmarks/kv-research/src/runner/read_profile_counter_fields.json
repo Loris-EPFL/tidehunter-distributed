@@ -1,0 +1,28 @@
+{
+  "source": "scratch/Wave3/gate/stageA-attempt1/abba-dep/after/p0/raw/reh-abda0-pl-read-c1-r0-native/result/read-diagnostics.json",
+  "recorded": "2026-12-01",
+  "note": "read_profile_* names the direct read path publishes. MEASUREMENT_COORDINATOR_COUNTERS must list every name here except non_delta, which are settings or gauges: their boundary delta is zero by construction and would read as missing activity.",
+  "engine_counters": [
+    "read_profile_admission_parks",
+    "read_profile_admission_wakes",
+    "read_profile_batch_pages",
+    "read_profile_completed",
+    "read_profile_enabled",
+    "read_profile_limit",
+    "read_profile_live_exports_prefetch_failures",
+    "read_profile_live_exports_prefetched",
+    "read_profile_read_retries",
+    "read_profile_read_timeouts",
+    "read_profile_selected",
+    "read_profile_server_available",
+    "read_profile_transport_cq_available",
+    "read_profile_transport_progress_available"
+  ],
+  "non_delta": [
+    "read_profile_enabled",
+    "read_profile_limit",
+    "read_profile_server_available",
+    "read_profile_transport_cq_available",
+    "read_profile_transport_progress_available"
+  ]
+}

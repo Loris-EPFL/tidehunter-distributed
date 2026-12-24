@@ -1,10 +1,13 @@
 use crate::distributed::codec::CompleteBatch;
-use parking_lot::{Mutex, MutexGuard};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::lock_metrics::{LockClass, MutexProbe, ProbedMutex};
+use parking_lot::Mutex;
+use smallvec::SmallVec;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tidehunter_sync_core::wake::{ParkedAt, WaitAt};
 
 const ALLOCATED: u64 = 1;
 const READY: u64 = 2;
-const ABORTED: u64 = 3;
 
 /// Owner-queue head state after a drain that rejected no batch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,7 +22,10 @@ pub(crate) enum HeadStop {
 
 struct OwnerEntry {
     state: AtomicU64,
-    batch: Mutex<Option<(u64, CompleteBatch)>>,
+    /// The sequence, the batch and whether the put that queued it carries an
+    /// armed stage sample. The sample rides the handoff so the frame that ends
+    /// up carrying the batch is the cohort of that put.
+    batch: Mutex<Option<(u64, Arc<CompleteBatch>, bool)>>,
 }
 
 /// One worker consumes this bounded ring; callers reserve while holding the
@@ -27,14 +33,20 @@ struct OwnerEntry {
 /// subset of admitted sequencer slots, so admission also bounds this queue.
 #[repr(align(64))]
 pub(crate) struct OwnerQueue {
-    order: Mutex<u64>,
+    /// The increasing version of this owner's stream, one acquisition per
+    /// owner per allocation window; charged to `LockClass::OwnerOrder`.
+    order: ProbedMutex<u64>,
+    /// `order`'s next sequence, stored (Release) under its lock, for the
+    /// worker's poll without it.
+    allocated_below: AtomicU64,
     entries: Box<[OwnerEntry]>,
     head: AtomicU64,
-    parked: AtomicBool,
+    parked: ParkedAt,
 }
 
 pub(super) struct LockedOwnerOrders<'a> {
-    owners: Vec<(usize, &'a OwnerQueue, MutexGuard<'a, u64>)>,
+    /// Inline for the one or two owners a put or small window locks.
+    owners: SmallVec<[(usize, &'a OwnerQueue, MutexProbe<'a, u64>); 2]>,
 }
 
 impl LockedOwnerOrders<'_> {
@@ -56,7 +68,8 @@ impl OwnerQueue {
     pub(crate) fn new(capacity: usize) -> Self {
         assert!(capacity != 0, "validated nonzero pending capacity");
         Self {
-            order: Mutex::new(1),
+            order: ProbedMutex::new(1, LockClass::OwnerOrder),
+            allocated_below: AtomicU64::new(1),
             entries: (0..capacity)
                 .map(|_| OwnerEntry {
                     state: AtomicU64::new(0),
@@ -64,18 +77,17 @@ impl OwnerQueue {
                 })
                 .collect(),
             head: AtomicU64::new(1),
-            parked: AtomicBool::new(false),
+            parked: ParkedAt::default(),
         }
     }
 
-    /// Window allocation follows identity shards and key shards, each ascending.
-    /// Freeze all selected owner orders last, also ascending and deduplicated,
-    /// so preflight can fail without allocating any member of the window.
+    /// Freezes all selected owner orders, ascending and deduplicated, so
+    /// preflight can fail without allocating any member of the window.
     pub(super) fn with_owners<T>(
         owners: &[(usize, &Self)],
         allocate: impl FnOnce(&mut LockedOwnerOrders<'_>) -> T,
     ) -> T {
-        let mut owners = owners.to_vec();
+        let mut owners: SmallVec<[(usize, &Self); 2]> = SmallVec::from_slice(owners);
         owners.sort_unstable_by_key(|entry| entry.0);
         owners.dedup_by_key(|entry| entry.0);
         let owners = owners
@@ -86,26 +98,39 @@ impl OwnerQueue {
     }
 
     #[cfg(test)]
-    pub(crate) fn reserve(&self, allocate: impl FnOnce() -> u64) -> (u64, u64) {
-        let mut order = self.order.lock();
-        self.reserve_ordered(&mut order, allocate)
+    pub(crate) fn reserve(&self, draw: impl FnOnce() -> u64) -> (u64, u64) {
+        let reserved = self.reserve_ordered(&mut self.order.lock(), draw);
+        self.announce(reserved.0);
+        reserved
     }
 
-    fn reserve_ordered(&self, order: &mut u64, allocate: impl FnOnce() -> u64) -> (u64, u64) {
+    fn reserve_ordered(&self, order: &mut u64, draw: impl FnOnce() -> u64) -> (u64, u64) {
         let owner_sequence = *order;
         assert!(owner_sequence < u64::MAX >> 2, "owner generation exhausted");
-        // Global allocation inside this owner lock makes each physical stream's
-        // versions strictly increasing even when independent callers encode.
-        let sequence = allocate();
+        // The global sequence is drawn inside this owner lock, so each physical
+        // stream's versions rise even when independent callers encode.
+        let sequence = draw();
+        *order += 1;
+        self.allocated_below.store(*order, Ordering::Release);
+        (owner_sequence, sequence)
+    }
+
+    /// Marks a reserved entry ALLOCATED; its reserver calls this before
+    /// [`Self::ready`]. Until then the worker finds the head not allocated and
+    /// stops there, as it does at an ALLOCATED one: only a READY entry is
+    /// taken, so no incomplete frame precedes a later one and a control
+    /// waiting behind it keeps waiting.
+    pub(super) fn announce(&self, owner_sequence: u64) {
         let entry = self.entry(owner_sequence);
         *entry.batch.lock() = None;
-        // Release announces the initialized generation. The worker stops at
-        // ALLOCATED; no incomplete frame can precede an acknowledged later one.
         entry
             .state
             .store((owner_sequence << 2) | ALLOCATED, Ordering::Release);
-        *order += 1;
-        (owner_sequence, sequence)
+    }
+
+    /// Every reserved owner sequence is below this.
+    pub(crate) fn allocated_below(&self) -> u64 {
+        self.allocated_below.load(Ordering::Acquire)
     }
 
     /// Control enqueue and worker snapshots share the allocation order lock.
@@ -123,37 +148,30 @@ impl OwnerQueue {
         &self.entries[sequence as usize % self.entries.len()]
     }
 
-    pub(crate) fn ready(&self, owner_sequence: u64, sequence: u64, batch: CompleteBatch) -> bool {
+    pub(crate) fn ready(
+        &self,
+        owner_sequence: u64,
+        sequence: u64,
+        batch: impl Into<Arc<CompleteBatch>>,
+        sampled: bool,
+    ) -> Option<WaitAt> {
+        // Converted before the entry lock: an owned batch allocates here.
+        let batch = batch.into();
         let entry = self.entry(owner_sequence);
-        *entry.batch.lock() = Some((sequence, batch));
+        *entry.batch.lock() = Some((sequence, batch, sampled));
         // Batch handoff: the batch mutex orders the payload, and the SeqCst
-        // READY store followed by parked.load is the producer's Dekker half.
+        // READY store followed by the claim is the producer's Dekker half.
         entry
             .state
             .store((owner_sequence << 2) | READY, Ordering::SeqCst);
-        self.take_wake()
-    }
-
-    pub(crate) fn abort(&self, owner_sequence: u64) -> bool {
-        // Abortion also wakes a worker stopped at an ALLOCATED head. It has no
-        // payload or remote effect and is skipped in physical owner order.
-        self.entry(owner_sequence)
-            .state
-            .store((owner_sequence << 2) | ABORTED, Ordering::SeqCst);
-        self.take_wake()
-    }
-
-    fn take_wake(&self) -> bool {
-        // SeqCst pairs with worker parked.store followed by head state reload:
-        // at least one side observes the other, so a wake cannot be lost.
-        self.parked.load(Ordering::SeqCst) && self.parked.swap(false, Ordering::SeqCst)
+        self.parked.claim()
     }
 
     #[cfg(test)]
     pub(crate) fn take_ready(
         &self,
         fits: impl FnMut(&CompleteBatch) -> bool,
-    ) -> Option<(u64, CompleteBatch)> {
+    ) -> Option<(u64, Arc<CompleteBatch>, bool)> {
         self.take_ready_before(u64::MAX, fits)
     }
 
@@ -161,37 +179,30 @@ impl OwnerQueue {
         &self,
         before_owner_seq: u64,
         mut fits: impl FnMut(&CompleteBatch) -> bool,
-    ) -> Option<(u64, CompleteBatch)> {
-        for _ in 0..self.entries.len() {
-            // Only this owner worker changes head. Acquire also supports park's
-            // independent diagnostic/readiness observation without stale data.
-            let head = self.head.load(Ordering::Acquire);
-            let entry = self.entry(head);
-            if head >= before_owner_seq {
-                return None;
-            }
-            let state = entry.state.load(Ordering::Acquire);
-            if state >> 2 != head || state & 3 == ALLOCATED {
-                return None;
-            }
-            if state & 3 == ABORTED {
-                self.head.store(head + 1, Ordering::Release);
-                continue;
-            }
-            let mut batch = entry.batch.lock();
-            if !batch.as_ref().is_some_and(|(_, batch)| fits(batch)) {
-                return None;
-            }
-            let batch = batch.take();
-            self.head.store(head + 1, Ordering::Release);
-            return batch;
+    ) -> Option<(u64, Arc<CompleteBatch>, bool)> {
+        // Only this owner worker changes head. Acquire also supports park's
+        // independent diagnostic/readiness observation without stale data.
+        let head = self.head.load(Ordering::Acquire);
+        let entry = self.entry(head);
+        if head >= before_owner_seq {
+            return None;
         }
-        None
+        let state = entry.state.load(Ordering::Acquire);
+        if state >> 2 != head || state & 3 != READY {
+            return None;
+        }
+        let mut batch = entry.batch.lock();
+        if !batch.as_ref().is_some_and(|(_, batch, _)| fits(batch)) {
+            return None;
+        }
+        let batch = batch.take();
+        self.head.store(head + 1, Ordering::Release);
+        batch
     }
 
     /// Diagnostic classification of the head after a drain stopped without a
     /// rejected batch. A concurrent READY store can race with this read; a
-    /// READY or ABORTED head here was not READY when the drain looked.
+    /// READY head here was not READY when the drain looked.
     pub(crate) fn head_stop(&self, before_owner_seq: u64) -> HeadStop {
         // Only this owner worker changes head; Acquire matches take_ready_before.
         let head = self.head.load(Ordering::Acquire);
@@ -221,25 +232,57 @@ impl OwnerQueue {
         run
     }
 
-    /// True means the worker may block on its existing bounded command/wake
-    /// route. A producer ignores a full wake channel: a command is already ready
-    /// and the worker must check this queue before its next blocking wait.
-    pub(crate) fn park(&self) -> bool {
-        // Worker half of Dekker: SeqCst parked store, then head state reload.
-        self.parked.store(true, Ordering::SeqCst);
+    /// True means the worker may block at `at`: a READY entry published from
+    /// now on wakes that place. A control send wakes both places, and the
+    /// worker must check this queue before its next blocking wait.
+    pub(crate) fn park(&self, at: WaitAt) -> bool {
+        // Worker half of Dekker: the published place, then head state reload.
+        self.parked.publish(at, || {
+            let head = self.head.load(Ordering::Acquire);
+            let state = self.entry(head).state.load(Ordering::SeqCst);
+            state >> 2 == head && state & 3 == READY
+        })
+    }
+
+    /// Whether the head entry is drainable now (READY), without taking a lock.
+    ///
+    /// `Acquire` pairs with the producer's READY store, so a worker that sees
+    /// READY and then takes the batch observes the payload written before it.
+    /// Only this queue's worker moves `head`, so a racing producer can change
+    /// the entry at the head, never its order.
+    pub(crate) fn ready_head(&self) -> bool {
         let head = self.head.load(Ordering::Acquire);
-        let state = self.entry(head).state.load(Ordering::SeqCst);
-        if state >> 2 == head && matches!(state & 3, READY | ABORTED) {
-            self.unpark();
-            false
-        } else {
-            true
+        let state = self.entry(head).state.load(Ordering::Acquire);
+        state >> 2 == head && state & 3 == READY
+    }
+
+    /// Spin up to `budget` for the head to become READY. Bounded by the clock
+    /// and by a fixed iteration count, so a stalled wake or a slow clock can
+    /// never hold the worker here. `true` means drain instead of parking.
+    ///
+    /// A spin pays off only when a producer publishes in this window; it
+    /// occupies the worker, so the caller's budget is what limits the cost
+    /// (`RemoteDatabaseConfig::inbox_spin_us`, zero by default).
+    pub(crate) fn spin_ready(&self, budget: std::time::Duration) -> bool {
+        const MAX_ITERATIONS: u32 = 100_000;
+        const CLOCK_STRIDE: u32 = 256;
+        let until = std::time::Instant::now() + budget;
+        for iteration in 0..MAX_ITERATIONS {
+            if self.ready_head() {
+                return true;
+            }
+            // The head load is cheap; the clock is not. Sample it every
+            // `CLOCK_STRIDE` spins so the spin is mostly loads and pauses.
+            if iteration.is_multiple_of(CLOCK_STRIDE) && std::time::Instant::now() >= until {
+                return false;
+            }
+            std::hint::spin_loop();
         }
+        false
     }
 
     pub(crate) fn unpark(&self) {
-        // SeqCst preserves the same parking/wakeup order on every wake route.
-        self.parked.store(false, Ordering::SeqCst);
+        self.parked.clear();
     }
 
     /// Stable test observation while the worker's client mutex prevents drain.
@@ -255,7 +298,7 @@ impl OwnerQueue {
             let state = entry.state.load(Ordering::Acquire);
             if state == ((owner_sequence << 2) | READY) {
                 let batch = entry.batch.lock();
-                let (sequence, batch) = batch.as_ref().expect("READY owns a complete batch");
+                let (sequence, batch, _) = batch.as_ref().expect("READY owns a complete batch");
                 ready.push((owner_sequence, *sequence, batch.mutations().len()));
             }
         }
@@ -264,121 +307,4 @@ impl OwnerQueue {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::distributed::codec::{BatchLimits, Mutation};
-    use crate::distributed::types::{BatchId, BatchVersion};
-    use crate::key_shape::{KeyShape, KeySpace, KeyType};
-    use minibytes::Bytes;
-    use std::sync::{Barrier, mpsc};
-    use std::thread;
-    use std::time::Duration;
-
-    fn batch() -> CompleteBatch {
-        CompleteBatch::new(
-            &KeyShape::new_single(8, 1, KeyType::uniform(1)),
-            BatchId {
-                database: [1; 16],
-                operation: [2; 16],
-            },
-            BatchVersion {
-                epoch: 1,
-                sequence: 1,
-            },
-            vec![Mutation::Put {
-                keyspace: KeySpace(0),
-                key: Bytes::from_static(b"12345678"),
-                value: Bytes::from_static(b"value"),
-            }],
-            BatchLimits {
-                max_operations: 8,
-                max_encoded_bytes: 4096,
-            },
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn owner_queue_wake_never_lost() {
-        const ENTRIES: usize = 100_000;
-        let queue = OwnerQueue::new(ENTRIES);
-        let next = AtomicU64::new(1);
-        let template = batch();
-        let start = Barrier::new(9);
-        let (wake, pending) = mpsc::sync_channel(1);
-        thread::scope(|scope| {
-            for _ in 0..8 {
-                let wake = &wake;
-                let queue = &queue;
-                let next = &next;
-                let template = &template;
-                let start = &start;
-                scope.spawn(move || {
-                    start.wait();
-                    for _ in 0..ENTRIES / 8 {
-                        let (owner_sequence, sequence) =
-                            queue.reserve(|| next.fetch_add(1, Ordering::AcqRel));
-                        assert_eq!(owner_sequence, sequence);
-                        if queue.ready(owner_sequence, sequence, template.clone()) {
-                            match wake.try_send(()) {
-                                Ok(()) | Err(mpsc::TrySendError::Full(())) => {}
-                                Err(mpsc::TrySendError::Disconnected(())) => {
-                                    panic!("worker stopped")
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-            start.wait();
-            for expected in 1..=ENTRIES as u64 {
-                for attempt in 0..ENTRIES * 2 {
-                    if let Some((sequence, _)) = queue.take_ready(|_| true) {
-                        assert_eq!(sequence, expected);
-                        break;
-                    }
-                    assert!(attempt + 1 < ENTRIES * 2, "queue drain exceeded its bound");
-                    if queue.park() {
-                        pending.recv_timeout(Duration::from_secs(5)).unwrap();
-                        queue.unpark();
-                    }
-                }
-            }
-        });
-        assert!(queue.take_ready(|_| true).is_none());
-    }
-
-    #[test]
-    fn allocated_head_and_group_budget_block_later_entries() {
-        let queue = OwnerQueue::new(2);
-        let (first, _) = queue.reserve(|| 1);
-        let (second, _) = queue.reserve(|| 2);
-        queue.ready(second, 2, batch());
-        assert!(queue.take_ready(|_| true).is_none());
-        assert!(queue.park());
-        assert!(queue.abort(first));
-        assert!(queue.take_ready(|_| false).is_none());
-        assert_eq!(queue.take_ready(|_| true).unwrap().0, 2);
-        assert!(queue.take_ready(|_| true).is_none());
-    }
-
-    #[test]
-    fn ordered_control_fence_stops_ready_and_aborted_entries() {
-        let queue = OwnerQueue::new(4);
-        let (first, _) = queue.reserve(|| 1);
-        let fence = queue.capture_order(|next| next);
-        let (second, _) = queue.reserve(|| 2);
-        let (third, _) = queue.reserve(|| 3);
-        queue.ready(first, 1, batch());
-        queue.ready(second, 2, batch());
-        queue.abort(third);
-        assert_eq!(queue.take_ready_before(fence, |_| true).unwrap().0, 1);
-        assert!(queue.take_ready_before(fence, |_| true).is_none());
-        assert_eq!(queue.head(), fence);
-        assert_eq!(queue.take_ready_before(third, |_| true).unwrap().0, 2);
-        assert!(queue.take_ready_before(third, |_| true).is_none());
-        assert_eq!(queue.head(), third);
-        assert!(queue.take_ready(|_| true).is_none());
-        assert_eq!(queue.head(), third + 1);
-    }
-}
+mod tests;

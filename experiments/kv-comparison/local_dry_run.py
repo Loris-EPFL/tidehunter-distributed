@@ -18,22 +18,6 @@ import stat
 import ack_contract as contracts
 
 
-def configure_runtime_environment(runtime):
-    """Apply the Soft-RoCE peer limit to controller subprocesses too."""
-    os.environ["LD_LIBRARY_PATH"] = str(Path(runtime) / "lib")
-    os.environ["FI_UNIVERSE_SIZE"] = "6"
-
-
-def local_fabric_unit_environment(argv):
-    """Pass explicit local provider diagnostics to owned transient units."""
-    level = os.environ.get("FI_LOG_LEVEL")
-    if level is not None and level not in ("info", "debug"):
-        raise ValueError("local FI_LOG_LEVEL must be info or debug")
-    argv.insert(1, "--setenv=FI_UNIVERSE_SIZE=6")
-    if level is not None:
-        argv.insert(1, "--setenv=FI_LOG_LEVEL=" + level)
-
-
 def owner_or_nvme_quarantined(controller):
     return controller.tide_cleanup_forbidden or controller.active_nvme is not None
 
@@ -159,7 +143,9 @@ def ordered_jobs(spec, order):
     import cloud_campaign
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "gcp-rdma"))
     import risk_order
-    if spec.get("mode") == "focused":
+    if spec.get("mode") in ("focused", "native-twin"):
+        # The reviewed launch matrix (including its standalone floor cells) is
+        # authored in one place, so the order binds exactly what runs.
         import manual_campaign
         jobs = manual_campaign._reviewed_jobs(spec)
     else:
@@ -216,11 +202,6 @@ class LocalMode:
         return {"logical_guest": index, "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                 "scope": "logical guest on shared local kernel"}
 
-    def planning_job(self, case):
-        """Return the job that planned this case, or None when no job names it."""
-        return next((job for job in self.config.get("jobs", [])
-                     if job.get("case_id") == case), None)
-
     def monitor_spec(self, results):
         return {"schema_version": 1, "run_id": self.config["prefix"],
                 "state_dir": str(self.fixture / "monitor-state"), "results_root": str(results),
@@ -252,8 +233,6 @@ class LocalMode:
             self.units.add(name)
         argv = self.cloud.systemd_argv(self.config, case, "client", budget["cpus"],
                                      budget["memory_mib"], seconds, executable)
-        # RxM's 1024-peer default exceeds Soft-RoCE's CQ limit; this fleet has six hosts.
-        local_fabric_unit_environment(argv)
         self.root_command(argv, timeout=30)
 
     def stop_client(self, name):
@@ -434,8 +413,7 @@ class LocalMode:
         if "wal_prewrite" in self.config:
             self.cloud.cloud_campaign.owner_launch_config(launch)["wal_prewrite"] = self.config["wal_prewrite"]
         launch_path.write_text(yaml.safe_dump(launch, sort_keys=False))
-        self.cloud.validate_launch(self.config, launch, case, index,
-                                   planning_job=self.planning_job(case))
+        self.cloud.validate_launch(self.config, launch, case, index)
         # Archive single-database launches carry their target; an owner host
         # derives each database's target and state directory itself.
         live = launch.get("node", {}).get("live_target")
@@ -468,7 +446,6 @@ class LocalMode:
         argv = self.cloud.systemd_argv(self.config, case, f"storage-{index}",
                  self.config["fleet"]["server_cpus"], self.config["fleet"]["server_memory_mib"],
                  seconds, [self.config["binary"], "--experimental-storage-node", launch_path])
-        local_fabric_unit_environment(argv)
         self.root_command(argv, timeout=min(30, timeout))
         deadline = time.monotonic() + min(90, seconds, timeout)
         while time.monotonic() < deadline:
@@ -499,8 +476,7 @@ class LocalMode:
         root = self.fixture / "cells" / case
         launch_path = root / f"node-{index}" / "launch.yaml"
         launch = yaml.safe_load(launch_path.read_text())
-        self.cloud.validate_launch(self.config, launch, case, index,
-                                   planning_job=self.planning_job(case))
+        self.cloud.validate_launch(self.config, launch, case, index)
         name = self.cloud.unit_name(self.config, case, f"storage-{index}")
         if name not in self.units:
             raise ValueError("owner unit is not owned")
@@ -626,7 +602,7 @@ def main(argv=None):
         shutil.copy2(binary, staged_binary)
         shutil.copytree(args.runtime.resolve(strict=True) / "spdk", runtime / "spdk", symlinks=True)
         shutil.copytree(args.libs.resolve(strict=True), runtime / "lib", symlinks=True)
-        configure_runtime_environment(runtime)
+        os.environ["LD_LIBRARY_PATH"] = str(Path(runtime) / "lib")
         for suffix in range(3, 7):
             address = f"10.99.0.{suffix}/24"
             LocalMode.root_command(["ip", "address", "add", address, "dev", "thrxe1"], timeout=10)

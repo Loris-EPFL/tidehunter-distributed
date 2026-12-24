@@ -64,6 +64,7 @@ def queue_geometry_request(args):
         fail('queue_size out of range or not paired with nr_io_queues')
     return queues, size
 
+
 def sysfs_unsigned(path):
     text = path.read_text().strip()
     if not text.isascii() or not text.isdigit():
@@ -78,7 +79,8 @@ def verify_queue_geometry(ctrl, requested):
                 'sqsize': sysfs_unsigned(ctrl / 'sqsize')}
     queues, size = requested
     if observed['queue_count'] != queues + 1 or observed['sqsize'] != size - 1:
-        fail('unexpected controller queue geometry: queue_count=%d, sqsize=%d (requested nr_io_queues=%d, queue_size=%d)'
+        fail('unexpected controller queue geometry: queue_count=%d, sqsize=%d (requested nr_io_queues=%d, '
+             'queue_size=%d)'
              % (observed['queue_count'], observed['sqsize'], queues, size))
     return {'requested': {'nr_io_queues': queues, 'queue_size': size}, 'observed': observed}
 
@@ -117,12 +119,24 @@ def manifest(path):
     ident = data['export_uuid']
     if not isinstance(ident, list) or len(ident) != 16 or any(type(x) is not int or not 0 <= x <= 255 for x in ident):
         fail('invalid export UUID')
+    name = data.get('file', 'image.wal')
+    if (not isinstance(name, str) or not name or name in ('.', '..') or name.startswith('.')
+            or name != Path(name).name):
+        fail('invalid image file name')
+    data['file'] = name
     data['uuid_string'] = str(uuid.UUID(bytes=bytes(ident)))
     return data
 
 
+def admit_writable_manifest(data, writable):
+    """A writable connect is bound to the reviewed scratch export only."""
+    if writable and data.get('file', 'image.wal') != 'floor-scratch.bin':
+        fail('writable connect requires the reviewed scratch export')
+    return data
+
+
 def image_for(path, data):
-    image = path.parent / 'image.wal'
+    image = path.parent / data.get('file', 'image.wal')
     st = image.lstat()
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != data['image_len']:
         fail('image must be an exclusive regular file with the manifest length')
@@ -650,18 +664,29 @@ def _namespace_candidates_once(ctrl, m):
 
 def ensure_host_readonly(device):
     # This is an independent host guard, not proof of target write rejection.
-    fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    ensure_host_access(device, read_only=True)
+
+
+def ensure_host_writable(device):
+    """Clear the host block-device guard for the reviewed writable arm."""
+    ensure_host_access(device, read_only=False)
+
+
+def ensure_host_access(device, *, read_only):
+    flags = os.O_RDONLY if read_only else os.O_RDWR
+    fd = os.open(device, flags | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         if not stat.S_ISBLK(os.fstat(fd).st_mode):
             fail('namespace device is not a block device')
+        want = 1 if read_only else 0
         value = bytearray(4)
         fcntl.ioctl(fd, 0x125e, value, True)  # BLKROGET
-        if struct.unpack('i', value)[0] != 1:
-            fcntl.ioctl(fd, 0x125d, struct.pack('i', 1))  # BLKROSET: host guard only
+        if struct.unpack('i', value)[0] != want:
+            fcntl.ioctl(fd, 0x125d, struct.pack('i', want))  # BLKROSET: host guard only
             value = bytearray(4)
             fcntl.ioctl(fd, 0x125e, value, True)
-        if struct.unpack('i', value)[0] != 1:
-            fail('host block device did not become read-only')
+        if struct.unpack('i', value)[0] != want:
+            fail('host block device did not become ' + ('read-only' if read_only else 'writable'))
     finally:
         os.close(fd)
 
@@ -669,8 +694,10 @@ def ensure_host_readonly(device):
 def host_connect(args):
     target = export_target(getattr(args, 'export_target', 'kernel'))
     requested = queue_geometry_request(args)
+    writable = bool(getattr(args, 'writable', False))
     readiness_evidence = preflight(args.transport, False)
-    m = manifest(Path(args.manifest))
+    m = admit_writable_manifest(manifest(Path(args.manifest)),
+                                bool(getattr(args, 'writable', False)))
     hostnqn = nqn(args.hostnqn)
     addr = str(ipaddress.ip_address(args.address))
     if not 1 <= args.service <= 65535:
@@ -690,7 +717,8 @@ def host_connect(args):
          'nqn': m['nqn'], 'uuid': m['uuid_string'], 'nsid': m['nsid'], 'hostnqn': hostnqn, 'hostid': hostid,
          'address': addr, 'service': args.service, 'transport': args.transport,
          'created_at_unix_ns': time.time_ns(), 'initiator_cache': 'O_DIRECT required by reader',
-         'target': target, 'queue_geometry': {'requested': {'nr_io_queues': requested[0], 'queue_size': requested[1]}}}
+         'target': target, 'queue_geometry': {'requested': {
+             'nr_io_queues': requested[0], 'queue_size': requested[1]}}}
     s['preflight'] = readiness_evidence
     directory = new_state(args.state, s)
     try:
@@ -723,16 +751,19 @@ def host_connect(args):
         save(directory, s)
         devctrl = DEV / s['controller']
         if target in ('kernel', 'kernel_direct'):
-            run(['nvme', 'set-feature', str(devctrl), '-f', '0x84', '-n', str(m['nsid']), '-V', '1'])
+            want = 0 if writable else 1
+            run(['nvme', 'set-feature', str(devctrl), '-f', '0x84', '-n', str(m['nsid']),
+                 '-V', str(want)])
             feature = run(['nvme', 'get-feature', str(devctrl), '-f', '0x84', '-n', str(m['nsid'])])
             found = re.search(r'Current value\s*:\s*(0x[0-9a-f]+|[0-9]+)', feature, re.I)
-            if not found or int(found.group(1), 0) != 1:
+            if not found or int(found.group(1), 0) != want:
                 fail('namespace write protection readback failed: ' + feature.strip())
         # Stock SPDK has no feature 0x84 or NSATTR RO bit. Its explicit policy
         # requires separate authenticated owner RO-bdev admission before reads.
         ident = run(['nvme', 'id-ns', str(devctrl), '-n', str(m['nsid']), '-b'], binary=True)
-        if len(ident) != 4096 or (target in ('kernel', 'kernel_direct') and not ident[99] & 1):
-            fail('identify namespace read-only or response-length mismatch')
+        if len(ident) != 4096 or (target in ('kernel', 'kernel_direct')
+                                  and bool(ident[99] & 1) != (not writable)):
+            fail('identify namespace protection or response-length mismatch')
         flbas = (ident[26] & 15) | ((ident[26] & 0x60) >> 1)
         block_size = 1 << ident[128 + 4 * flbas + 2]
         if int.from_bytes(ident[:8], 'little') * block_size != m['image_len'] or block_size != m['block_size']:
@@ -753,8 +784,13 @@ def host_connect(args):
         ns = namespaces[0]
         # The block readonly flag is an independent initiator-side guard.
         device = DEV / ns.name
-        ensure_host_readonly(device)
-        s['device'] = str(device); s['phase'] = 'protected'; s['verified_at_unix_ns'] = time.time_ns()
+        if writable:
+            ensure_host_writable(device)
+        else:
+            ensure_host_readonly(device)
+        s['device'] = str(device); s['write_protected'] = not writable
+        s['phase'] = 'writable' if writable else 'protected'
+        s['verified_at_unix_ns'] = time.time_ns()
         save(directory, s)
         return s
     except BaseException:

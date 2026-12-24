@@ -1,0 +1,16 @@
+{
+  "asset": "nvmet-fix-5ba7b96c3b23.zip",
+  "asset_sha256": "ab86790c0ab709b4b2300ce3b60a26bea11e2c5ccc56081c12f95f66b05a9946",
+  "files": {
+    "abi-admission.json": "b739d600317b72f48a8591be1b4ed1dd9f949d5b8a95597337d3666e76141d67",
+    "nvmet.ko": "5ba7b96c3b232e7fc0d1200b674d6210324d87ed406f8b51f4b323609ccc233a",
+    "partial-nowait-read.patch": "520d1e109c7944664deb284199d1352cff4a3e05a9fd17d09d3ce73c664e2c04",
+    "source.json": "ebd5e7c984fba59739e4fc64791573eeed8861d43f53c8d4d5bc4c8859029cbb"
+  },
+  "kind": "nvmet-fix-release",
+  "module_sha256": "5ba7b96c3b232e7fc0d1200b674d6210324d87ed406f8b51f4b323609ccc233a",
+  "release_tag": "nvmet-fix-5ba7b96c3b23",
+  "repository": "Loris-EPFL/tidehunter-distributed",
+  "schema_version": 1,
+  "url": "https://github.com/Loris-EPFL/tidehunter-distributed/releases/download/nvmet-fix-5ba7b96c3b23/nvmet-fix-5ba7b96c3b23.zip"
+}

@@ -9,6 +9,7 @@
 //! writes/flushes. Every failure retains its exact history, gate and boundary
 //! trace.
 use super::pipeline_tests::{Fixture, open_live_fixture_host, owner_limits};
+use super::write_core::write::owner_pin::on_candidates;
 use super::*;
 use crate::distributed::test_bounds::CHILD_RUN_CAP;
 use crate::failpoints::write_model;
@@ -21,11 +22,11 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Barrier;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[path = "model_check_concurrent.rs"]
+#[path = "model_check_concurrent_tests.rs"]
 mod concurrent_model;
-#[path = "drop_cells_crash.rs"]
+#[path = "drop_cells_crash_tests.rs"]
 mod drop_cells_crash;
-#[path = "model_check_leased.rs"]
+#[path = "model_check_leased_tests.rs"]
 mod leased;
 const KEYS: usize = 64;
 const WAVES: usize = 4;
@@ -45,8 +46,6 @@ struct Case {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct LeasedCase {
-    synchronous: bool,
-    per_frame_fua: bool,
     window_one: bool,
 }
 
@@ -65,18 +64,8 @@ impl Case {
     fn value_bytes(&self) -> usize {
         4096
     }
-    fn flush_probe(&self) -> bool {
-        self.leased.synchronous && !self.leased.per_frame_fua && !self.leased.window_one
-    }
-    fn flush_cut(&self) -> bool {
-        matches!(
-            self.boundary.as_str(),
-            "flush_submitted_to_kernel" | "leased_flush_completed"
-        )
-    }
     fn gate_acks(&self) -> usize {
         1 + self.gate_waves * if self.concurrent { 8 } else { 3 }
-            + 2 * usize::from(self.flush_cut())
     }
 }
 
@@ -152,11 +141,12 @@ struct Restart {
     config: RemoteDatabaseConfig,
     database: [u8; 16],
     owners: Vec<(super::super::tcp::OwnerHostConfig, TlsFiles)>,
-    operations: Vec<[u8; 16]>,
+    /// The candidate owners of each planned batch.
+    candidates: Vec<(usize, usize)>,
 }
 
 impl Restart {
-    fn capture(fixture: &Fixture, operations: Vec<[u8; 16]>) -> Self {
+    fn capture(fixture: &Fixture, candidates: Vec<(usize, usize)>) -> Self {
         Self {
             root: fixture.temp.path().to_path_buf(),
             shape: fixture.shape.clone(),
@@ -168,13 +158,13 @@ impl Restart {
                 .zip(&fixture.startups)
                 .map(|(host, (_, tls, _))| (host.clone(), tls.clone()))
                 .collect(),
-            operations,
+            candidates,
         }
     }
 
     fn serve_owners(
         &self,
-        shutdown: &Arc<std::sync::atomic::AtomicBool>,
+        shutdown: &Arc<super::super::tcp::ServeShutdown>,
     ) -> Vec<JoinHandle<Result<(), super::super::tcp::TcpError>>> {
         self.owners
             .iter()
@@ -189,16 +179,6 @@ impl Restart {
             })
             .collect()
     }
-}
-
-/// The owner tier of a case is the tier of its leased profile.
-fn synchronous(case: &Case) -> bool {
-    case.leased.synchronous
-}
-
-/// Version B tracks Native owners with WAL replay under the default config.
-fn durable_prefix(case: &Case) -> bool {
-    !synchronous(case)
 }
 
 fn key_bytes(key: usize) -> [u8; 4] {
@@ -285,6 +265,12 @@ fn workload(case: &Case) -> Vec<Vec<Edit>> {
 /// Capture one protected cut, then compare all point reads AND the entire index
 /// walk to it. Independent scalar latest reads cannot prove batch atomicity.
 fn snapshot(db: &ConcurrentRemoteDatabase) -> Vec<Option<u64>> {
+    // The observation is a checkpoint: an acknowledged write can be above the
+    // published floor, and a checkpoint must contain every acknowledged write
+    // (native `DbCheckpoint` semantics). Drain first, as the adapter's
+    // `Db::checkpoint` does, so the real-time order rule the oracle checks is
+    // the one the engine provides.
+    db.drain().expect("the observation drains");
     let table = db.hybrid_table();
     let (cut, _pin) = table.pin_checkpoint();
     let page: Vec<_> = pipeline_tests::index_entries(table, KeySpace(0), cut)
@@ -328,7 +314,7 @@ fn write_call(
     db: &ConcurrentRemoteDatabase,
     recorder: &Recorder,
     case: &Case,
-    operations: &[[u8; 16]],
+    candidates: &[(usize, usize)],
     plan: &[Vec<Edit>],
     id: usize,
 ) {
@@ -336,9 +322,11 @@ fn write_call(
         operation: id,
         edits: plan[id].clone(),
     });
-    let receipt = db
-        .write_batch(operations[id], mutations(&plan[id], case.value_bytes()))
-        .unwrap();
+    let (first, second) = candidates[id];
+    let receipt = on_candidates(first, second, || {
+        db.write_batch(mutations(&plan[id], case.value_bytes()))
+    })
+    .unwrap();
     recorder.ack(call, format!("{receipt:?}"));
 }
 
@@ -354,14 +342,30 @@ fn write_child(directory: &Path, case: &Case) {
             config.storage.batch_limits.max_operations = 57;
             config.read_cache_bytes = 0;
             leased::configure(config, case.leased);
+            // Charge the exact direct ring pool and metadata so the memory
+            // guard is not what the model check measures.
+            let ring_bytes =
+                32 * 1024 + 2 * crate::distributed::nvmeof::live_io::READ_RING_RETAIN_BYTES;
+            config.read_memory_allowance_bytes = config
+                .max_pending_reads
+                .saturating_mul(ring_bytes)
+                .saturating_add(
+                    case.owners.saturating_mul(
+                        config
+                            .read_grants_per_owner
+                            .saturating_mul(
+                                crate::distributed::tcp::live_read::LIVE_READ_GRANT_METADATA_BYTES,
+                            )
+                            .saturating_add(config.owner_live_pin_capacity().saturating_mul(
+                                crate::distributed::tcp::live_read::LIVE_READ_PIN_METADATA_BYTES,
+                            )),
+                    ),
+                )
+                .saturating_add(config.read_cache_bytes)
+                .saturating_add(config.max_pending_read_bytes);
         },
         |_| {},
     );
-    let fixture = if synchronous(case) {
-        fixture.synchronous()
-    } else {
-        fixture
-    };
     let mut plan = workload(case);
     for size in [57, 22, 16, 16] {
         let operation = plan.len();
@@ -379,19 +383,23 @@ fn write_child(directory: &Path, case: &Case) {
         key: KEYS - 1,
         value: Some(u64::MAX),
     }]);
-    let operations: Vec<_> = (0..plan.len())
+    let candidates: Vec<_> = (0..plan.len())
         .map(|id| {
-            let owner = if case.concurrent && id < WAVES * 2 {
+            let first = if case.concurrent && id < WAVES * 2 {
                 (case.seed as usize + id) % case.owners
             } else if id < WAVES * 2 {
                 id % case.owners
             } else {
                 3 % case.owners
             };
-            fixture.operation(owner as u32, id as u64 + 1)
+            let second = match case.owners {
+                1 => first,
+                owners => (first + 1 + id % (owners - 1)) % owners,
+            };
+            (first, second)
         })
         .collect();
-    let restart = Restart::capture(&fixture, operations.clone());
+    let restart = Restart::capture(&fixture, candidates.clone());
     fs::write(
         directory.join("restart.json"),
         serde_json::to_vec(&restart).unwrap(),
@@ -407,7 +415,7 @@ fn write_child(directory: &Path, case: &Case) {
     let live_metrics = original.core.live_metrics.clone();
     let db = ConcurrentRemoteDatabase::new(original).unwrap();
     let recorder = Recorder::open(&directory.join("history.jsonl"));
-    write_call(&db, &recorder, case, &operations, &plan, baseline);
+    write_call(&db, &recorder, case, &candidates, &plan, baseline);
     db.force_rebuild_index().unwrap();
     write_model::arm(
         &directory.join("boundaries.txt"),
@@ -416,32 +424,35 @@ fn write_child(directory: &Path, case: &Case) {
     );
     for wave in 0..case.gate_waves {
         if case.concurrent {
-            concurrent_model::wave(&db, &recorder, case, &operations, &plan, wave);
+            concurrent_model::wave(&db, &recorder, case, &candidates, &plan, wave);
         } else {
             let mut rng = StdRng::seed_from_u64(case.seed ^ wave as u64);
-            let retry = if wave == 0 {
+            // An earlier batch is written again beside the two new ones.
+            let repeat = if wave == 0 {
                 0
             } else {
                 rng.gen_range(0..wave * 2)
             };
-            let mut ids = [wave * 2, wave * 2 + 1, retry];
+            let mut ids = [wave * 2, wave * 2 + 1, repeat];
             for index in (1..ids.len()).rev() {
                 ids.swap(index, rng.gen_range(0..=index));
             }
             let barrier = Barrier::new(4);
             thread::scope(|scope| {
                 for id in ids {
-                    let (db, recorder, operations, plan, barrier) =
-                        (&db, &recorder, &operations, &plan, &barrier);
+                    let (db, recorder, candidates, plan, barrier) =
+                        (&db, &recorder, &candidates, &plan, &barrier);
                     scope.spawn(move || {
                         let call = recorder.begin(Action::Write {
                             operation: id,
                             edits: plan[id].clone(),
                         });
                         barrier.wait();
-                        let receipt = db
-                            .write_batch(operations[id], mutations(&plan[id], case.value_bytes()))
-                            .unwrap();
+                        let (first, second) = candidates[id];
+                        let receipt = on_candidates(first, second, || {
+                            db.write_batch(mutations(&plan[id], case.value_bytes()))
+                        })
+                        .unwrap();
                         recorder.ack(call, format!("{receipt:?}"));
                     });
                 }
@@ -454,36 +465,10 @@ fn write_child(directory: &Path, case: &Case) {
         // batches recoverable only from the WAL tail behind the baseline image.
     }
     db.flush_durable().unwrap();
-    if case.flush_cut() {
-        // A 57-key frame leaves less than a 22-key frame in this extent.
-        // The 22-key frame switches extent; two 16-key frames then fit beside
-        // it and exceed the unchanged 65536-byte GroupFlush threshold.
-        for id in WAVES * 2..WAVES * 2 + 2 {
-            write_call(&db, &recorder, case, &operations, &plan, id);
-        }
-        db.flush_durable().unwrap();
-    }
     leased::quiesce(&clients);
     write_model::open_gate();
-    if !case.flush_cut() {
-        for id in WAVES * 2..WAVES * 2 + 2 {
-            write_call(&db, &recorder, case, &operations, &plan, id);
-        }
-    }
-    if case.flush_probe() {
-        leased::flush_probe(
-            &db,
-            &recorder,
-            case,
-            &operations,
-            &plan,
-            &clients[3 % case.owners],
-        );
-    }
-    if !case.flush_probe() {
-        for id in WAVES * 2 + 2..WAVES * 2 + 4 {
-            write_call(&db, &recorder, case, &operations, &plan, id);
-        }
+    for id in WAVES * 2..WAVES * 2 + 4 {
+        write_call(&db, &recorder, case, &candidates, &plan, id);
     }
     db.flush_durable().unwrap();
     db.force_rebuild_index().unwrap();
@@ -497,7 +482,7 @@ fn recover_child(directory: &Path) {
         serde_json::from_slice(&fs::read(directory.join("restart.json")).unwrap()).unwrap();
     let case: Case =
         serde_json::from_slice(&fs::read(directory.join("case.json")).unwrap()).unwrap();
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::new(super::super::tcp::ServeShutdown::new().unwrap());
     let servers = restart.serve_owners(&shutdown);
     // Recovery and every later read of the recovered files go through the
     // ordinary-file live fixture.
@@ -508,96 +493,59 @@ fn recover_child(directory: &Path) {
     )
     .unwrap();
     assert_eq!(db.database_id(), restart.database);
-    // Durable-prefix recovery must run exactly for Native owners with WAL
-    // replay, and may discard only batches that no caller saw acknowledged
-    // (checked against the history by the parent).
+    // Durable-prefix recovery runs exactly for Native owners with WAL replay;
+    // the parent checks that discarded acknowledged batches form a prefix
+    // suffix in global version order.
     let recovery = db.recovery_stats();
-    assert_eq!(
-        recovery.recovered_cut.is_some(),
-        durable_prefix(&case),
+    assert!(
+        !recovery.recovered_epochs.is_empty(),
         "durable-prefix recovery selection {case:?}"
     );
-    // Owner continuity: when every owner process kept running without a failure
-    // and recovered without a hole, a missing version was never written, so
-    // Extend discards nothing.
-    if recovery.cut_continuity_bound == Some(u64::MAX) {
-        assert_eq!(
-            recovery.cut_discarded_batches, 0,
-            "continuous owners lost no batch {case:?}"
-        );
-    }
     fs::write(
         directory.join("cut-discarded.json"),
         serde_json::to_vec(&recovery.cut_discarded_batches).unwrap(),
     )
     .unwrap();
-    let discard = recovery.recovered_cut.map(|cut| Discard {
-        epoch: cut.epoch,
-        next: cut.next,
-        bound: recovery.cut_continuity_bound,
-    });
+    let report = RecoveryReport::from_recovery(db.epoch(), &recovery);
     fs::write(
         directory.join("recovered-cut.json"),
-        serde_json::to_vec(&discard).unwrap(),
+        serde_json::to_vec(&report).unwrap(),
     )
     .unwrap();
     let epoch = db.epoch();
     let db = ConcurrentRemoteDatabase::new(db).unwrap();
     let values = snapshot(&db);
-    // OWNER decision (BOARD 2026-11-20, decision 2): the retry window is empty
-    // after a restart, so a retry after the reopen is a new write. Retry every
-    // externally acknowledged identity after a real owner restart: each retry
-    // takes a version in the new epoch (never the original receipt) and
-    // re-applies its edits, so the expected state is the recovered state with
-    // the retried edits applied in retry order. A second retry of the same
-    // identity inside this epoch returns the first retry's receipt and applies
-    // nothing. Pending identities are deliberately not retried before the
-    // oracle. Neither are acknowledged identities the durable cut discarded:
-    // recovery removed them, so a retry would be a new write (the parent
-    // checks that the cut allowed each discard).
+    // Write every acknowledged batch that recovery kept once more after a real
+    // owner restart: each takes a version of the new epoch and applies its
+    // edits, so the expected state is the recovered state with those edits
+    // applied in order.
     let calls = history(directory, values.clone());
-    let mut retried = HashSet::new();
+    let mut written = HashSet::new();
     let mut expected = values.clone();
     for call in &calls {
         if let Action::Write { operation, edits } = &call.action
             && let Some(receipt) = &call.receipt
-            && !discard.is_some_and(|discard| discard.covers(receipt))
-            && retried.insert(*operation)
+            && !report.discarded(receipt)
+            && written.insert(*operation)
         {
-            let new_receipt = db
-                .write_batch(
-                    restart.operations[*operation],
-                    mutations(edits, case.value_bytes()),
-                )
-                .unwrap();
+            let (first, second) = restart.candidates[*operation];
+            let new_receipt = on_candidates(first, second, || {
+                db.write_batch(mutations(edits, case.value_bytes()))
+            })
+            .unwrap();
             assert_eq!(
                 new_receipt.epoch, epoch,
-                "a retry after recovery is a new write in the new epoch operation={operation}"
-            );
-            assert_ne!(
-                &format!("{new_receipt:?}"),
-                receipt,
-                "retry returned the pre-restart receipt operation={operation}"
+                "a write after recovery takes the new epoch operation={operation}"
             );
             for edit in edits {
                 expected[edit.key] = edit.value;
             }
-            let again = db
-                .write_batch(
-                    restart.operations[*operation],
-                    mutations(edits, case.value_bytes()),
-                )
-                .unwrap();
-            assert_eq!(
-                again, new_receipt,
-                "in-epoch retry changed receipt operation={operation}"
-            );
         }
     }
     assert_eq!(
         snapshot(&db),
         expected,
-        "a retry after recovery must apply exactly its edits"
+        "a write after recovery must apply exactly its edits"
     );
     fs::write(
         directory.join("recovered.json"),
@@ -605,7 +553,7 @@ fn recover_child(directory: &Path) {
     )
     .unwrap();
     db.shutdown().unwrap();
-    shutdown.store(true, std::sync::atomic::Ordering::Release);
+    shutdown.stop();
     for server in servers {
         server.join().unwrap().unwrap();
     }
@@ -626,20 +574,114 @@ fn write_model_child() {
     }
 }
 
-/// The bound of a durable-prefix recovery: it discarded every batch of `epoch`
-/// at or above `next`. `bound` is its continuity bound (Extend only).
+/// One recovered epoch: every batch of `epoch` at or above `next` is dropped.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 struct Discard {
     epoch: u64,
     next: u64,
-    bound: Option<u64>,
 }
 
-impl Discard {
-    /// Whether recovery discarded the batch acknowledged with `receipt`.
-    fn covers(&self, receipt: &str) -> bool {
+/// Persisted by the recovery child: the serving epoch and every recovered
+/// epoch's end. Recovery keeps a global version-order prefix, so lost
+/// acknowledged batches form a suffix of the pre-crash acknowledged writes.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct RecoveryReport {
+    recovery_epoch: u64,
+    epochs: Vec<Discard>,
+}
+
+impl RecoveryReport {
+    fn from_recovery(epoch: u64, recovery: &RecoveryStats) -> Self {
+        Self {
+            recovery_epoch: epoch,
+            epochs: recovery
+                .recovered_epochs
+                .iter()
+                .map(|cut| Discard {
+                    epoch: cut.epoch,
+                    next: cut.recovered_end,
+                })
+                .collect(),
+        }
+    }
+
+    fn end(&self, epoch: u64) -> Option<u64> {
+        self.epochs
+            .iter()
+            .find(|entry| entry.epoch == epoch)
+            .map(|entry| entry.next)
+    }
+
+    fn discarded(&self, receipt: &str) -> bool {
         let version = receipt_version(receipt);
-        version.epoch == self.epoch && version.sequence >= self.next
+        version.epoch < self.recovery_epoch
+            && self
+                .end(version.epoch)
+                .is_some_and(|next| version.sequence >= next)
+    }
+
+    /// Acknowledged pre-crash writes that recovery discarded.
+    fn lost(&self, calls: &[Call]) -> HashSet<usize> {
+        calls
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| {
+                call.end.is_some()
+                    && matches!(call.action, Action::Write { .. })
+                    && call
+                        .receipt
+                        .as_deref()
+                        .is_some_and(|receipt| self.discarded(receipt))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The process-crash cases keep the owner page cache, so the first missing
+    /// version of an epoch can never be an acknowledged batch. `lost` is taken
+    /// from recovery's own end; this rejects an early stop that drops an
+    /// acknowledged batch as the first missing one.
+    fn first_missing_acknowledged(&self, calls: &[Call]) -> Option<(BatchVersion, usize)> {
+        calls.iter().enumerate().find_map(|(index, call)| {
+            if call.end.is_none() || !matches!(call.action, Action::Write { .. }) {
+                return None;
+            }
+            let version = receipt_version(call.receipt.as_deref()?);
+            (version.epoch < self.recovery_epoch
+                && self.end(version.epoch) == Some(version.sequence))
+            .then_some((version, index))
+        })
+    }
+
+    fn assert_lost_is_suffix(
+        &self,
+        calls: &[Call],
+        lost: &HashSet<usize>,
+        context: &str,
+    ) -> Result<(), String> {
+        let mut acknowledged: Vec<(usize, BatchVersion)> = calls
+            .iter()
+            .enumerate()
+            .filter_map(|(index, call)| {
+                if call.end.is_none() || !matches!(call.action, Action::Write { .. }) {
+                    return None;
+                }
+                let version = receipt_version(call.receipt.as_deref()?);
+                (version.epoch < self.recovery_epoch).then_some((index, version))
+            })
+            .collect();
+        acknowledged.sort_by_key(|(_, version)| (version.epoch, version.sequence));
+        let mut first_lost = None;
+        for (index, version) in acknowledged {
+            if lost.contains(&index) {
+                first_lost.get_or_insert(version);
+            } else if let Some(first) = first_lost {
+                return Err(format!(
+                    "durable cut discarded the suffix from {first:?} but kept acknowledged batch {version:?} ({context})"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -670,7 +712,7 @@ fn history(directory: &Path, recovered: Vec<Option<u64>>) -> Vec<Call> {
     let bytes = fs::read(directory.join("history.jsonl")).unwrap();
     let text = std::str::from_utf8(&bytes).unwrap();
     let mut calls = Vec::<Call>::new();
-    let mut receipts = HashMap::new();
+    let mut receipts = HashSet::new();
     let mut clock = 0;
     for line in text.split_inclusive('\n') {
         // exit can cut an in-progress recorder syscall. Only a complete external
@@ -694,12 +736,10 @@ fn history(directory: &Path, recovered: Vec<Option<u64>>) -> Vec<Call> {
                 let Action::Write { operation, .. } = calls[call].action else {
                     panic!("snapshot ack")
                 };
-                if let Some(previous) = receipts.insert(operation, receipt.clone()) {
-                    assert_eq!(
-                        previous, receipt,
-                        "retry changed receipt operation={operation}"
-                    );
-                }
+                assert!(
+                    receipts.insert(receipt.clone()),
+                    "two writes answered with one version operation={operation} {receipt}"
+                );
                 assert!(calls[call].end.replace(clock).is_none());
                 calls[call].receipt = Some(receipt);
             }
@@ -728,13 +768,12 @@ fn history(directory: &Path, recovered: Vec<Option<u64>>) -> Vec<Call> {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Model {
     values: Vec<Option<u64>>,
-    applied: u16,
 }
 
 /// Independent, bounded linearizability search. No engine version, physical WAL
 /// address, receipt order, or recovery implementation supplies the oracle.
 /// Completed calls must occur once; a pending write may occur once or not at
-/// all. Retry identity is idempotent. Each batch transitions all keys at once.
+/// all. Each call is its own write. Each batch transitions all keys at once.
 fn linearizable(calls: &[Call]) -> bool {
     fn search(
         calls: &[Call],
@@ -766,13 +805,9 @@ fn linearizable(calls: &[Call]) -> bool {
             }
             let mut next = model.clone();
             match &call.action {
-                Action::Write { operation, edits } => {
-                    let identity = 1 << operation;
-                    if next.applied & identity == 0 {
-                        for edit in edits {
-                            next.values[edit.key] = edit.value;
-                        }
-                        next.applied |= identity;
+                Action::Write { edits, .. } => {
+                    for edit in edits {
+                        next.values[edit.key] = edit.value;
                     }
                 }
                 Action::Snapshot => {
@@ -798,7 +833,6 @@ fn linearizable(calls: &[Call]) -> bool {
         0,
         Model {
             values: vec![None; KEYS],
-            applied: 0,
         },
         &mut HashSet::new(),
     )
@@ -924,45 +958,37 @@ fn run_case(case: &Case) {
         acknowledged.len() >= case.gate_acks(),
         "gate has no acknowledged WAL tail"
     );
-    // Prefix oracle. A discarded tail batch is pending, or acknowledged and at or
-    // above the continuity bound of an owner that restarted or failed: only
-    // there can a missing version hide a lost batch, so the run stops and the
-    // acknowledged batches after it go with the discarded suffix (Native
-    // acknowledges before the sync). No acknowledged batch below the bound may
-    // be discarded, and none at all when every owner was continuous.
+    // Prefix oracle: recovery keeps one global version-order prefix. A lost
+    // acknowledged batch opens a suffix of the pre-crash acknowledged writes;
+    // every later acknowledged write must be lost too. Pending writes may be
+    // discarded without an acknowledgement.
     let discarded: u64 =
         serde_json::from_slice(&fs::read(directory.join("cut-discarded.json")).unwrap()).unwrap();
-    let discard: Option<Discard> =
+    let report: RecoveryReport =
         serde_json::from_slice(&fs::read(directory.join("recovered-cut.json")).unwrap()).unwrap();
     let pending = calls
         .iter()
         .filter(|call| call.end.is_none() && matches!(call.action, Action::Write { .. }))
         .count() as u64;
-    let lost: HashSet<usize> = calls
-        .iter()
-        .enumerate()
-        .filter(|(_, call)| {
-            call.receipt
-                .as_ref()
-                .is_some_and(|receipt| discard.is_some_and(|discard| discard.covers(receipt)))
-        })
-        .map(|(index, _)| index)
-        .collect();
-    for &index in &lost {
-        let sequence = receipt_version(calls[index].receipt.as_ref().unwrap()).sequence;
-        assert!(
-            discard
-                .and_then(|discard| discard.bound)
-                .is_some_and(|bound| bound != u64::MAX && sequence >= bound),
-            "durable cut discarded acknowledged sequence {sequence} below its bound \
-             {discard:?} {case:?} artifacts={}",
+    if let Some((version, index)) = report.first_missing_acknowledged(&calls) {
+        panic!(
+            "durable cut dropped acknowledged batch {version:?} as the first missing batch \
+             (call {index}) {case:?} artifacts={}",
             directory.display()
         );
     }
+    let lost = report.lost(&calls);
+    report
+        .assert_lost_is_suffix(
+            &calls,
+            &lost,
+            &format!("{case:?} artifacts={}", directory.display()),
+        )
+        .unwrap();
     assert!(
         discarded <= pending + lost.len() as u64,
         "durable cut discarded {discarded} batches but only {pending} writes were pending \
-         and {} acknowledged ones were allowed {case:?} artifacts={}",
+         and {} acknowledged ones were lost {case:?} artifacts={}",
         lost.len(),
         directory.display()
     );
@@ -1006,9 +1032,9 @@ fn write_model_crash_soak() {
     let iterations = env_number("TH_MODEL_ITERATIONS", 32);
     assert!((1..=10_000).contains(&iterations));
     for iteration in 0..iterations {
-        // Unfiltered, iterations rotate through all eight leased profiles.
-        let profile = env_number("TH_MODEL_LEASED", iteration % 8);
-        assert!(profile < 8, "TH_MODEL_LEASED must be 0..8");
+        // Unfiltered, iterations rotate through both native leased profiles.
+        let profile = env_number("TH_MODEL_LEASED", iteration % 2);
+        assert!(profile < 2, "TH_MODEL_LEASED must be 0..2");
         let mut case = Case::new(
             seed.wrapping_add(iteration),
             env_number("TH_MODEL_OWNERS", [1, 2, 4][iteration as usize % 3]) as usize,
@@ -1116,4 +1142,53 @@ fn write_model_oracle_rejects_lost_ack_partial_batch_and_reordered_real_time() {
             ..read(stale)
         }
     ]));
+}
+
+#[test]
+fn recovery_report_rejects_an_acknowledged_first_missing_batch() {
+    let report = RecoveryReport {
+        recovery_epoch: 2,
+        epochs: vec![Discard { epoch: 1, next: 1 }],
+    };
+    let acknowledged = Call {
+        action: Action::Write {
+            operation: 0,
+            edits: Vec::new(),
+        },
+        begin: 0,
+        end: Some(1),
+        values: None,
+        receipt: Some(format!(
+            "{:?}",
+            BatchVersion {
+                epoch: 1,
+                sequence: 1
+            }
+        )),
+    };
+    assert_eq!(
+        report.first_missing_acknowledged(std::slice::from_ref(&acknowledged)),
+        Some((
+            BatchVersion {
+                epoch: 1,
+                sequence: 1
+            },
+            0
+        ))
+    );
+    let later = Call {
+        receipt: Some(format!(
+            "{:?}",
+            BatchVersion {
+                epoch: 1,
+                sequence: 2
+            }
+        )),
+        ..acknowledged
+    };
+    assert_eq!(
+        report.first_missing_acknowledged(&[later]),
+        None,
+        "later acknowledged batches above the missing version are allowed to be lost"
+    );
 }

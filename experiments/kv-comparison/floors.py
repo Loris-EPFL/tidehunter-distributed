@@ -29,6 +29,32 @@ def parse_perftest(text, size, iterations):
     raise ValueError("perftest result row missing or invalid")
 
 
+def parse_perftest_bw(text, size, iterations, qps=1):
+    """Read the perftest bandwidth table, not incidental numeric diagnostics.
+
+    With several queues the tool reports either the per-queue iteration count
+    or the aggregate; both are admitted and the row names the count it saw.
+    """
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if "#bytes" not in line or "BW" not in line:
+            continue
+        for row in lines[index + 1:]:
+            fields = row.split()
+            if len(fields) != 5:
+                continue
+            try:
+                n, count = int(fields[0]), int(fields[1])
+                values = [float(x) for x in fields[2:]]
+            except ValueError:
+                continue
+            if (n == size and count in (iterations, iterations * qps)
+                    and all(math.isfinite(x) and x >= 0 for x in values)):
+                return {"peak_mbps": values[0], "average_mbps": values[1],
+                        "msgrate_mps": values[2], "iterations_observed": count}
+    raise ValueError("perftest bandwidth result row missing or invalid")
+
+
 def parse_fi_pingpong(text, size):
     lines = text.splitlines()
     for index, line in enumerate(lines):
@@ -172,11 +198,18 @@ def server_argv(net, size, port, address, binary):
     tool = net["tool"]
     if tool.startswith("ib_"):
         argv = [tool, "-R", "-d", "irdma0", "-p", str(port), "-s", str(size), "-n", str(net["iterations"])]
+        if tool.endswith("_bw"):
+            # Bandwidth tools spread the load over qps queues; the latency
+            # tools are single-queue and keep their reviewed argv.
+            argv += ["-q", str(net.get("qps", 1))]
         return argv + (["-e"] if net["mode"] == "event" else [])
     if tool == "fi_pingpong":
         return [tool, "-p", net["provider"], "-e", net["endpoint"], "-s", address,
                 "-B", str(port), "-S", str(size), "-I", str(net["iterations"])]
-    return [str(binary), "server", address, str(port), net["mode"], str(size),
+    # floors_tcp_rtt.c accepts block/spin/busy_poll; the reviewed floor mode is
+    # perftest's polled/event pair, so polled spins and event blocks.
+    wait = {"polled": "spin", "event": "block"}[net["mode"]]
+    return [str(binary), "server", address, str(port), wait, str(size),
             str(net["iterations"]), str(net["warmup"])]
 
 

@@ -9,7 +9,7 @@ use super::super::super::generation_control::{
     CheckTrimRequest, OwnerTrimCrash, TrimReadiness, TrimRequest,
 };
 use super::*;
-use crate::distributed::durability::{DurabilityConfig, DurabilityTier};
+use crate::distributed::durability::DurabilityConfig;
 use crate::distributed::nvmeof::live_storage::LiveWalSegment;
 use crate::distributed::tcp::tests::{config, metrics};
 
@@ -40,8 +40,15 @@ fn online_trim_recovers_from_each_crash_point_and_repeats() {
         let root = temporary.path().join("node");
         let node = StorageNode::open(config(&root), metrics()).unwrap();
         for epoch in 1..=3 {
-            node.handle(Request::Fence { epoch }, TcpLimits::default())
-                .unwrap();
+            node.handle(
+                Request::Fence {
+                    epoch,
+                    starts: Vec::new(),
+                    unsynced_bytes: 0,
+                },
+                TcpLimits::default(),
+            )
+            .unwrap();
         }
         node.fail_next_generation_trim(point);
         let error = node
@@ -77,8 +84,15 @@ fn online_trim_recovers_from_each_crash_point_and_repeats() {
             "{point:?}"
         );
         // The coordinator resends the same trim under its next fence.
-        node.handle(Request::Fence { epoch: 4 }, TcpLimits::default())
-            .unwrap();
+        node.handle(
+            Request::Fence {
+                epoch: 4,
+                starts: Vec::new(),
+                unsynced_bytes: 0,
+            },
+            TcpLimits::default(),
+        )
+        .unwrap();
         assert!(
             matches!(
                 node.handle(trim_request(4, 2), TcpLimits::default()),
@@ -132,7 +146,7 @@ impl LiveFixture {
 
 fn fence(node: &StorageNode, epoch: u64) {
     node.with_lifecycle(|inventory, slot| {
-        NodeInventory::fence(inventory, slot, epoch, false, |_| Ok(()))
+        NodeInventory::fence(inventory, slot, epoch, &[], false, |_| Ok(()))
     })
     .unwrap();
 }
@@ -284,15 +298,14 @@ fn online_trim_recovers_from_each_cut_with_a_live_target_and_real_wal_files() {
 /// (`control_active`).
 #[test]
 fn grant_completes_between_two_file_steps_of_an_online_trim() {
+    use crate::distributed::tcp::control::LiveGrant;
     use crate::distributed::tcp::inventory::InlineExport;
     use crate::distributed::test_bounds::PROGRESS_CAP;
 
     let temporary = tempdir::TempDir::new("owner-online-trim-interleave").unwrap();
     let fixture = LiveFixture::new(temporary.path());
     let node = fixture.open();
-    let tier = DurabilityTier::Native;
-    node.set_durability(DurabilityConfig::with_tier(tier))
-        .unwrap();
+    node.set_durability(DurabilityConfig::default()).unwrap();
     let segment = trimmable_generation(&node, 1);
     let upper = wal_name(
         &epoch_path(&node.inventory.lock().config.root, 1),
@@ -340,9 +353,13 @@ fn grant_completes_between_two_file_steps_of_an_online_trim() {
     let lessee = {
         let node = node.clone();
         std::thread::spawn(move || {
-            let leased =
-                node.control_context
-                    .lease_live_published(2, tier, None, InlineExport::Lease);
+            let leased = node.control_context.lease_live_published(
+                2,
+                LiveGrant::Lease {
+                    request: rand::random(),
+                },
+                InlineExport::Lease,
+            );
             let _ = done.send(leased.is_ok());
         })
     };
@@ -408,7 +425,6 @@ fn gated_deletion_retires_sealed_files_and_the_marker_above_the_present_set() {
         format: u32,
         epoch: u64,
         generation: u64,
-        frame_count: usize,
         physical_end: u64,
     }
 
@@ -447,10 +463,9 @@ fn gated_deletion_retires_sealed_files_and_the_marker_above_the_present_set() {
     fs::remove_file(&stray).unwrap();
     // One byte of sealed data puts file 0 below the first lookahead file.
     let seal = Seal {
-        format: 5,
+        format: 6,
         epoch: 1,
         generation: 1,
-        frame_count: 0,
         physical_end: 1,
     };
     install_metadata(

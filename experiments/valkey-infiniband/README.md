@@ -24,7 +24,7 @@ tests.
   subnet manager, memory-registration/memlock limits, routing and permissions
   must already be configured by the operator. This program changes none of them.
 - A provider supporting **reliable-connected (`IBV_QPT_RC`) QPs** and RDMA
-  **WRITE_WITH_IMM**. Valkey uses **RDMA-CM (`RDMA_PS_TCP`)**, not libfabric/SRD.
+  **WRITE_WITH_IMM**. Valkey uses **RDMA-CM (`RDMA_PS_TCP`)**, not SRD.
   `RDMA_PS_TCP` names a connection-oriented RDMA-CM port space; it does not mean
   this tool can quietly use a TCP socket instead of RDMA.
 - **IP over InfiniBand (IPoIB)** running on both nodes, with an assigned numeric
@@ -37,8 +37,8 @@ tests.
   Provider/model names alone never qualify a host. This is not provisioning advice.
 - **EFA is not compatible with this path.** The EFA provider's ordinary QP API
   rejects non-UD QPs; its extended driver QP is SRD, not Valkey's RC QP. An EFA
-  instance, `fi_info` result, or Tidehunter's existing EFA/libfabric transport
-  therefore cannot be substituted. Software RXE/SIW and Ethernet/RoCE are also
+  instance therefore cannot be substituted. (Tidehunter's own data path is
+  Linux NVMe-oF, TCP or RDMA.) Software RXE/SIW and Ethernet/RoCE are also
   outside this intentionally InfiniBand-only cohort.
 - Existing `valkey-cli` and server binaries from the pinned official Valkey
   source, with actual RDMA support, plus local read-only `ibv_devinfo`, `rdma`

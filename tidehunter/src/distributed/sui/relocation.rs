@@ -18,9 +18,9 @@ use crate::distributed::storage::LocalDbError;
 #[cfg(feature = "test_methods")]
 use crate::distributed::types::BatchVersion;
 use parking_lot::{Condvar, Mutex};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -33,13 +33,14 @@ use std::time::Instant;
 /// snapshot stores those re-points (plan A18/A22-A24), so the observation alone
 /// would show `DidWork` for a pass that was deferred and reclaimed nothing.
 ///
-/// The three outcomes of a pass, without a third gate value:
+/// The pass outcomes, without a third gate value:
 /// * `NoWork` gate: nothing to do;
-/// * `DidWork`, `deferred == false`, `stored_target: Some`: starts adopted,
-///   files retired;
-/// * `DidWork`, `deferred == true`, `stored_target: None`: the pass may have
-///   mutated the index, persisted nothing and retired nothing (the routine
-///   outcome under a held checkpoint latch).
+/// * `DidWork`, `deferred == false`, `stored_target: Some`: every stripe is
+///   copied, durable and re-pointed and its start adopted; `files_left` counts
+///   the files a later retirement deletes;
+/// * `DidWork`, `deferred == true`, `stored_target: None`: the final stripe
+///   may have mutated the index and persisted nothing nor retired anything.
+///   Earlier stripes of the same pass may already be stored and retired.
 ///
 /// Compared between runs of the same fixture: `deferred`, `stored_target`
 /// presence, `stored_forced`, `copied_survivors`, `rejected_survivors`.
@@ -48,8 +49,12 @@ use std::time::Instant;
 #[cfg(feature = "test_methods")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RelocationReceipt {
-    /// The pass may have mutated the index and did not persist that mutation.
+    /// The final stripe may have mutated the index without persisting that
+    /// mutation. Earlier stripes of the pass may already be persisted.
     pub deferred: bool,
+    /// Files below an adopted start that the last retirement left on their
+    /// owners.
+    pub files_left: u64,
     /// The scan cut `Q` the pass copied against.
     pub scan_cut: BatchVersion,
     /// The stored target that covered the pass's re-points; `None` when no
@@ -108,6 +113,9 @@ struct Shared {
 pub(super) struct RemoteRelocator {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    /// Ends the running pass's durable waits at shutdown. Weak: the worker
+    /// thread owns the database.
+    db: Weak<ConcurrentRemoteDatabase>,
 }
 
 impl RemoteRelocator {
@@ -118,12 +126,14 @@ impl RemoteRelocator {
             cancel: AtomicBool::new(false),
         });
         let worker = Arc::clone(&shared);
+        let waker = Arc::downgrade(&db);
         let thread = std::thread::Builder::new()
             .name("remote-relocator".into())
             .spawn(move || run(&worker, &db))?;
         Ok(Self {
             shared,
             thread: Some(thread),
+            db: waker,
         })
     }
 
@@ -178,6 +188,9 @@ impl Drop for RemoteRelocator {
             // it only as a cancellation hint.
             self.shared.cancel.store(true, Ordering::Relaxed);
             self.shared.wake.notify_one();
+        }
+        if let Some(db) = self.db.upgrade() {
+            db.wake_relocation_waits();
         }
         if let Some(thread) = self.thread.take() {
             // A pass error never unwinds (production fail-stops the

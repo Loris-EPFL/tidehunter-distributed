@@ -45,9 +45,6 @@ garnet = ["dep:redis"]
 kvrocks = ["dep:redis"]
 valkey-rdma = ["dep:redis"]
 rocksdb = ["dep:rocksdb"]
-# Opt in to native OFI transports without tying selection to one provider.
-# Disabled builds reject OFI configuration rather than selecting TCP.
-fabric = ["tidehunter/experimental-fabric"]
 test-utils = ["tidehunter/test-utils", "tidehunter/test_methods"]
 
 [lints.clippy]

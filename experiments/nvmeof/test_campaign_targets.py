@@ -52,6 +52,54 @@ class CampaignTargetsTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 campaign.validate_disconnect_proof(target, dict(proof, **change))
 
+    def test_cleanup_requires_a_proof_or_the_never_connected_attestation(self):
+        args = SimpleNamespace(state='/nonexistent-state', readers_drained=True,
+                               host_disconnected=None, never_connected=False)
+        with self.assertRaisesRegex(ValueError, 'disconnect proof'):
+            campaign.cleanup(args)
+        # The attestation admits the call past the gate; the state loader then
+        # fails on the missing directory.
+        args.never_connected = True
+        with self.assertRaises(OSError):
+            campaign.cleanup(args)
+
+    @unittest.skipUnless(os.geteuid() == 0 and Path('/run').is_dir(),
+                         'requires root and a trusted /run directory')
+    def test_written_manifest_shape_round_trips_and_an_omitted_name_defaults(self):
+        with tempfile.TemporaryDirectory(prefix='nvmeof-shape-', dir='/run') as root:
+            root = Path(root)
+            exports = root / 'exports'
+            path = exports / 'export-0' / 'manifest.json'
+            path.parent.mkdir(parents=True)
+            manifest = {'version': 1, 'nqn': 'nqn.2026-10.org.tidehunter:shape',
+                        'nsid': 1, 'image_len': 4096, 'block_size': 4096,
+                        'export_uuid': list(range(16)), 'file': 'image.wal'}
+            path.write_text(json.dumps(manifest, sort_keys=True) + '\n')
+            entry = {'manifest_path': str(path), 'export_uuid': manifest['export_uuid'],
+                     'nqn': manifest['nqn'], 'nsid': 1, 'image_len': 4096,
+                     'block_size': 4096}
+            ready = root / 'ready.json'
+            ready.write_text(json.dumps({'exports': [entry]}))
+            results = campaign.load_exports(str(ready), str(exports), str(exports))
+            self.assertEqual(results[0]['nqn'], manifest['nqn'])
+            # The guest writer always names the image, so the raw file and the
+            # normalized dict are the same shape and compare equal.
+            normalized = campaign.manage.manifest(path)
+            self.assertEqual({key: value for key, value in normalized.items()
+                              if key != 'uuid_string'}, manifest)
+            del manifest['file']
+            path.write_text(json.dumps(manifest, sort_keys=True) + '\n')
+            # A producer that omits the name is read as image.wal, the same
+            # default manage.manifest applies.
+            older = campaign.load_exports(str(ready), str(exports), str(exports))
+            self.assertEqual(older[0]['nqn'], manifest['nqn'])
+            # Any other difference is still a change during validation.
+            changed = {**manifest, 'file': 'image.wal', 'image_len': 8192,
+                       'uuid_string': str(uuid.uuid4())}
+            with patch.object(campaign.manage, 'manifest', return_value=changed):
+                with self.assertRaisesRegex(ValueError, 'manifest changed during validation'):
+                    campaign.load_exports(str(ready), str(exports), str(exports))
+
     @unittest.skipUnless(os.geteuid() == 0 and Path('/run').is_dir(),
                          'requires root and a trusted /run directory')
     def test_large_catalog_uses_raw_hash_not_receipt_content(self):
@@ -63,7 +111,7 @@ class CampaignTargetsTests(unittest.TestCase):
             path = manifest_dir / 'manifest.json'
             manifest = {'version': 1, 'nqn': 'nqn.2026-10.org.tidehunter:test',
                         'nsid': 1, 'image_len': 4096, 'block_size': 4096,
-                        'export_uuid': list(range(16)),
+                        'export_uuid': list(range(16)), 'file': 'image.wal',
                         'catalog': [{'record': 'x' * 520}] * 65536}
             with path.open('w') as stream:
                 json.dump(manifest, stream, separators=(',', ':'))

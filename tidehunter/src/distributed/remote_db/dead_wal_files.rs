@@ -8,48 +8,41 @@
 //!    native two-term watermark `min(adopted relocation callback start,
 //!    durable control-region replay_from)`. Bytes below `replay_from` are
 //!    represented by the stored index, so recovery never replays them; bytes
-//!    below the callback start hold no live value, because a `Keep` survivor
-//!    was copied to the serving generation and re-pointed before the start
-//!    moved past it. A held checkpoint clamps the control-region frontier
-//!    (I6), so its files stay.
+//!    below the callback start hold no live value, because every survivor of
+//!    an unfiltered keyspace was copied to the serving generation and
+//!    re-pointed before the start moved past it, and a filtered keyspace
+//!    dropped the entries below the start.
 //! 2. Serving stream: page the owner inventory over a dedicated authenticated
 //!    session, never the owner worker's control lane. A victim needs an exact
 //!    durable seal of the observed inode, its file end at or below the
-//!    watermark, every batch below the persisted Version B cut, and a whole
-//!    file inside the per-owner span budget. The owner rechecks every bound
-//!    it can compare, drains and disables the exact namespace, and answers
-//!    `Busy` without a durable decision when a pin, an unprepared successor
-//!    or the pending bound stands in the way.
+//!    watermark and every batch below the persisted Version B cut. The owner
+//!    rechecks every bound it can compare, drains and disables the exact
+//!    namespace, and answers `Busy` without a durable decision when a pin, an
+//!    unprepared successor or the pending bound stands in the way. A refused
+//!    request of more than one file is sent again file by file.
 //! 3. Older retained generations: page the owner's retirement list and push
 //!    the same watermark as a bare proof (`retire_files_if_idle`); the owner
 //!    runs its sealed-stream path. Readiness to trim a generation is a
 //!    separate check (see `fencing_generations`).
 //!
-//! In-flight reads need no extra file guard here: a read holds the checkpoint
-//! latch of its cut (I6), which clamps `Loader::last_processed`, which clamps
-//! the durable flush target and so the control-region frontier. Retirement
-//! therefore never passes a cut a read can still use. `take_snapshot` adds the
-//! explicit cap (no stream retires while a latch is below the stored cut: a
-//! stale relocation latch or the transient NONE latch of `pin_checkpoint`) and
-//! counts it as `retirement_latch_caps`. A position the relocation pass copied
-//! but could not re-point is capped per stream from the pass's own witness (the
-//! file below the lowest position a held read cut can still name) and counted as
-//! `retirement_pin_caps` / `retirement_pin_streams`.
+//! A held checkpoint does not keep owner WAL files, exactly as native
+//! `Db::checkpoint` does not (its docs: "does not itself hold WAL files from
+//! being reclaimed, so it is intended for short-lived reads"). The watermark
+//! is the two stored terms alone. A read through a checkpoint whose frame a
+//! pass reclaimed answers as native answers for an unreachable position:
+//! absent (`hybrid::read`, below the stream's retired start).
 //!
 //! Nothing here is fatal for the authority: a failed or refused request made
-//! no coordinator state change, and the next pass re-pages the owner.
+//! no coordinator state change, and a later retirement re-pages the owner.
+//! Later retirements are the next stripe, the next pass, the snapshot thread's
+//! check (also on an idle database), its start at open, and close.
 
-use super::file_inventory::{
-    FileInventoryReply, FileUseState, MAX_FILE_INVENTORY_PAGE, OwnerSpan, WalFileObservation,
-    span_budget_end,
-};
-use super::relocation::shadow_needs_cap;
+use super::file_inventory::{FileInventoryReply, MAX_FILE_INVENTORY_PAGE, WalFileObservation};
+use super::owner_sessions::{OwnerSessions, owner_error};
 use super::write_core::core::WriteCore;
 use super::{Client, LocalDbError};
-use crate::distributed::hybrid::position::VersionPosition;
 use crate::distributed::storage::{RetireProof, RetirementWitness, WalInode};
 use crate::distributed::tcp::checkpoint::RetirementResult;
-use crate::distributed::types::BatchVersion;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
@@ -73,110 +66,23 @@ struct StreamWatermark {
     callback_from: u64,
 }
 
-/// One stream's shadowed as-of position that a held read cut can still name.
-#[derive(Clone, Copy, Debug)]
-struct ShadowWitness {
-    /// Lowest owner WAL offset of a position whose re-point did not land.
-    floor: u64,
-    /// Highest version of a cell entry that shadowed such a re-point.
-    shadowing: BatchVersion,
-}
-
-/// The relocation shadow witness kept between passes.
-///
-/// A relocation pass copies the as-of value of an overwritten key but cannot
-/// re-point the cell, because the cell's latest entry is a newer version. A
-/// read cut at or below that newer version still resolves the old position, so
-/// the file that holds it must not be retired while such a cut can exist. The
-/// pass that copied the position is not necessarily the pass that retires its
-/// file: a later pass can have no target for this stream (another stream's work
-/// is what makes it run retirement) and then produces no shadowed expectation
-/// at all. The witness therefore lives here, is merged on every pass and is
-/// re-evaluated on every retirement (`take_snapshot`; paper 4.4: the GC
-/// watermark tracks the oldest position that may still be referenced).
-///
-/// Shared state without a new lock: it lives inside the existing
-/// `WriteCore::retirement` mutex, which already serialises retirement and
-/// callback-start adoption, and every merge and every retirement decision runs
-/// in that one critical section. It is never persisted: a latch exists only in
-/// memory, and after a reopen every cut is in the new generation and above
-/// every old version, so no new latch can name an old position.
-///
-/// Bound: one entry per `(partition, fencing generation)` stream whose
-/// re-point was shadowed, so at most the retained stream bound
-/// (`region::MAX_REGION_STREAMS`). An entry is dropped as soon as no read cut
-/// can name its shadowing version and that version is published.
-#[derive(Default)]
-pub(in crate::distributed::remote_db) struct RetirementGate {
-    shadows: BTreeMap<(u32, u64), ShadowWitness>,
-}
-
-impl RetirementGate {
-    /// Merges one pass's shadowed expectations: per stream the lowest floor
-    /// and the highest shadowing version. Conservative: the highest shadowing
-    /// version decides whether any latch can still name the lowest position,
-    /// so a cap can outlive the pass that needed it but never lapses early.
-    /// `O(shadowed)` time and memory, bounded by the stream bound.
-    pub(in crate::distributed::remote_db) fn merge(
-        &mut self,
-        shadowed: &[(VersionPosition, BatchVersion)],
-    ) {
-        for &(position, shadowing) in shadowed {
-            let address = position.address;
-            let witness = self
-                .shadows
-                .entry((address.partition, address.segment_generation))
-                .or_insert(ShadowWitness {
-                    floor: address.offset,
-                    shadowing,
-                });
-            witness.floor = witness.floor.min(address.offset);
-            witness.shadowing = witness.shadowing.max(shadowing);
-        }
-        debug_assert!(
-            self.shadows.len() <= crate::distributed::hybrid::region::MAX_REGION_STREAMS,
-            "retirement witness grew past the control-region stream bound"
-        );
-    }
-
-    /// Drops every witness no held read cut can still name, then returns the
-    /// file-aligned cap of the rest: the file that holds the lowest referenced
-    /// position and every file above it stay.
-    ///
-    /// `published` must be read before `held`: the SeqCst Dekker pair at
-    /// `CutLatches::publish_min` / `min_held` (loader.rs) makes a racing pin
-    /// either visible in `held` or sampled at or above `published`.
-    fn caps(
-        &mut self,
-        held: Option<BatchVersion>,
-        published: BatchVersion,
-        file: u64,
-    ) -> BTreeMap<(u32, u64), u64> {
-        self.shadows
-            .retain(|_, witness| shadow_needs_cap(held, published, witness.shadowing));
-        self.shadows
-            .iter()
-            .map(|(&stream, witness)| {
-                let floor = witness.floor;
-                (stream, floor - floor % file)
-            })
-            .collect()
-    }
-}
-
 /// Frozen per-pass evidence: one watermark per retained stream plus the
 /// Version B cut of the serving generation.
 struct Snapshot {
     watermark: BTreeMap<(u32, u64), StreamWatermark>,
-    /// Contiguous durable end per stream, from the publisher positions. It
-    /// bounds the per-owner span budget, never a victim's coverage.
+    /// Adopted callback start of every retained stream, including a stream
+    /// with no position or replay row: a non-zero start still means files
+    /// below it wait for retirement.
+    callback_starts: BTreeMap<(u32, u64), u64>,
+    /// Contiguous durable end per stream, from the publisher positions: the
+    /// end of a sealed stream.
     durable_end: BTreeMap<(u32, u64), u64>,
-    /// Persisted `CutRecord.live.next` of the serving generation.
+    /// In-memory durable cut of the serving generation.
     ///
     /// `None` means one of exactly two states, never "unknown": Version B is
     /// disabled at the native tier, where every acknowledged write is already
     /// durable by the tier's own contract, so the B term is redundant; or the
-    /// record belongs to another generation, which defers the pass entirely.
+    /// cut belongs to another generation, which defers the pass entirely.
     /// A future config that disables Version B at the native tier must keep
     /// that invariant or make this `None` impossible for a serving stream.
     persisted_cut_next: Option<u64>,
@@ -184,82 +90,111 @@ struct Snapshot {
     retained: Vec<Vec<u64>>,
 }
 
+impl WriteCore {
+    /// Deletes the files an earlier retirement left, as native's gc takes them
+    /// on a later call. An error changes no state and a later call retries; the
+    /// first one after a relocation run started is logged.
+    pub(in crate::distributed::remote_db) fn retire_left_files(&self) {
+        // Relaxed: a count; the lock below orders the retirements.
+        let left = self.retirement_left.load(Ordering::Relaxed);
+        if left == 0 {
+            return;
+        }
+        let mut retirement = self.retirement.lock();
+        let mut sessions = OwnerSessions::resume(self, std::mem::take(&mut *retirement));
+        if let Err(error) = core_retire_dead_wal_files(self, &mut sessions)
+            // Relaxed: it only limits the log.
+            && !self.retirement_warned.swap(true, Ordering::Relaxed)
+        {
+            eprintln!(
+                "warning: retirement of {left} left files failed, later retirements retry: {error}"
+            );
+        }
+        // The next retry uses the same sessions, while files are left.
+        // Relaxed: a count under the retirement lock.
+        if self.retirement_left.load(Ordering::Relaxed) != 0 {
+            *retirement = sessions.into_connections();
+        }
+    }
+}
+
 /// Retire every dead sealed file of every retained stream. The caller holds
 /// `core.retirement` (as `gate`); no other coordinator lock is held across a
-/// page, an RPC or an unlink. Every early `Ok(())` below is a deferral that made
-/// no decision; the next pass retries.
+/// page, an RPC or an unlink. Like native's gc, it deletes what it can:
+/// returns how many files below a stream's adopted callback start are left on
+/// their owners (a pin, a seal in progress; an unstable page counts as one)
+/// and stores that count in `core.retirement_left`. A later call takes them.
 pub(in crate::distributed::remote_db) fn core_retire_dead_wal_files(
     core: &WriteCore,
-    gate: &mut RetirementGate,
-) -> Result<(), LocalDbError> {
-    let snapshot = take_snapshot(core, gate);
-    let tls_config = core
-        .config
-        .tls
-        .client_config_with_identity()
-        .map_err(LocalDbError::component)?;
-    for node in 0..core.config.endpoints.len() {
-        let endpoint = &core.config.endpoints[node];
-        let mut tls = core.config.tls.clone();
-        tls.server_name = endpoint.server_name.clone();
-        let mut client = Client::connect_shared(
-            &endpoint.address,
-            &tls,
-            tls_config.clone(),
-            core.config.timeout,
-            core.config.partition_config(1, endpoint.partition),
-            &core.shape,
-        )
-        .map_err(|error| {
-            LocalDbError::new(format!(
-                "retirement session to partition {} failed: {error}",
-                endpoint.partition
-            ))
-        })?;
-        // The retirement request first disconnects the coordinator's own idle
-        // read controllers of the victim files (`evict_retirement_files`). A
-        // session without the pool skips that step and the owner then finds
-        // the lanes' cached connection pins on the victims.
-        if let Some(pool) = &core.live_pool {
-            client.set_live_pool(pool.clone());
-        }
-        let Some(generations) = snapshot.retained.get(node) else {
-            continue;
-        };
-        for &generation in generations {
+    sessions: &mut OwnerSessions<&WriteCore>,
+) -> Result<u64, LocalDbError> {
+    let snapshot = take_snapshot(core)?;
+    if snapshot.callback_starts.values().all(|&from| from == 0) {
+        // Relaxed: a count under the retirement lock.
+        core.retirement_left.store(0, Ordering::Relaxed);
+        return Ok(0);
+    }
+    // A failure below leaves the count non-zero, so it is retried.
+    core.retirement_left.store(1, Ordering::Relaxed);
+    let mut left = 0u64;
+    // The streams of each owner that can lose files.
+    let mut streams = Vec::with_capacity(core.config.endpoints.len());
+    for (node, endpoint) in core.config.endpoints.iter().enumerate() {
+        let mut owned = Vec::new();
+        for &generation in snapshot.retained.get(node).into_iter().flatten() {
             let key = (endpoint.partition, generation);
             let (Some(&watermark), Some(&stream_end)) =
                 (snapshot.watermark.get(&key), snapshot.durable_end.get(&key))
             else {
+                if snapshot.callback_starts.get(&key).copied().unwrap_or(0) > 0 {
+                    left += 1;
+                }
                 continue;
             };
-            if generation == core.epoch {
+            // No adopted start: no file lies below it, so nothing can be
+            // retired or left behind. Do not page such a stream. An owner file
+            // roll during paging makes the page unstable, which would count a
+            // left file that does not exist.
+            if watermark.callback_from == 0 {
+                continue;
+            }
+            owned.push((generation, watermark, stream_end));
+        }
+        streams.push(owned);
+    }
+    // One thread per owner: the files of two owners are independent.
+    let (mut owners, unreachable) = sessions.get_each(|node| !streams[node].is_empty());
+    let kept = super::endpoint_map(&mut owners, |_, (node, client)| {
+        let node = *node;
+        let partition = core.config.endpoints[node].partition;
+        let mut left = 0u64;
+        for &(generation, watermark, stream_end) in &streams[node] {
+            left += if generation == core.epoch {
                 retire_serving_stream(
                     core,
-                    &mut client,
+                    client,
                     node,
-                    endpoint.partition,
+                    partition,
                     watermark,
-                    stream_end,
                     snapshot.persisted_cut_next,
-                )?;
+                )?
             } else {
                 retire_sealed_stream(
-                    core,
-                    &mut client,
-                    node,
-                    endpoint.partition,
-                    generation,
-                    watermark,
-                    stream_end,
-                )?;
-            }
+                    core, client, node, partition, generation, watermark, stream_end,
+                )?
+            };
         }
-    }
-    Ok(())
+        Ok(left)
+    })?;
+    // Reported only now: one unreachable owner does not stop the others.
+    unreachable?;
+    left += kept.iter().sum::<u64>();
+    // Relaxed: a count under the retirement lock.
+    core.retirement_left.store(left, Ordering::Relaxed);
+    Ok(left)
 }
 
-fn take_snapshot(core: &WriteCore, gate: &mut RetirementGate) -> Snapshot {
+fn take_snapshot(core: &WriteCore) -> Result<Snapshot, LocalDbError> {
     // Two guards of the deleted Exact design are replaced, not lost:
     // `install_seq`/the installed-cut bound existed to freeze one image while
     // walking its references, and `referenced_files` existed because a file
@@ -268,31 +203,34 @@ fn take_snapshot(core: &WriteCore, gate: &mut RetirementGate) -> Snapshot {
     // rule (never ahead of an unapplied batch), and the relocation term below
     // guarantees every live value in a reclaimed file was copied first. Reads
     // hold their cut latches (I6), which clamps the frontier they need.
-    let (starts, durable_end, retained) = {
-        let mut publisher = core.publisher.lock();
-        let state = publisher.checkpoint_state();
+    let (starts, adopted_starts, durable_end, retained) = {
+        // One consistent view from the actor: `published_next` names a prefix
+        // every position below covers, and no lock is held across the store.
+        let state = core.capture_publisher()?;
         let mut starts = BTreeMap::new();
+        let mut adopted_starts = BTreeMap::new();
         let mut durable_end = BTreeMap::new();
         let retained = state.retained_epochs.clone();
         for (node, generations) in state.retained_epochs.iter().enumerate() {
             let partition = core.config.endpoints[node].partition;
             for &generation in generations {
                 let key = (partition, generation);
-                // A stream without a position has no proven end: nothing of it
-                // can be proven dead, so it is skipped, never read as empty.
-                let Some(position) = state.positions.get(&key) else {
-                    continue;
-                };
                 // No adopted start means no relocation pass reached this
                 // stream yet: no byte of it can be proven dead, with or
                 // without a filter. An unfiltered shape still copies every
                 // record it reclaims, so the term is never vacuous.
                 let callback_from = state.callback_starts.get(&key).copied().unwrap_or(0);
+                adopted_starts.insert(key, callback_from);
+                // A stream without a position has no proven end: nothing of it
+                // can be proven dead, so it is skipped, never read as empty.
+                let Some(position) = state.positions.get(&key) else {
+                    continue;
+                };
                 starts.insert(key, callback_from);
                 durable_end.insert(key, position.durable_end);
             }
         }
-        (starts, durable_end, retained)
+        (starts, adopted_starts, durable_end, retained)
     };
     // Per stream, never one global term: independent owner offset spaces.
     //
@@ -303,46 +241,12 @@ fn take_snapshot(core: &WriteCore, gate: &mut RetirementGate) -> Snapshot {
     for front in &core.table.stored_fronts() {
         fronts.insert((front.partition, front.generation), front.replay_from);
     }
-    // The retirement witness never passes the lowest held latch. A latch below
-    // the stored control-region cut holds a view whose older versions of
-    // overwritten keys are still in the index overlay and name bytes the
-    // relocation pass did not copy (it copies the newest entry at its scan
-    // cut), so no stream retires while one is held. `held < stored_cut()`
-    // compares two exclusive cuts (`BatchVersion`: below(cut) = version < cut).
-    //
-    // Which latches can be below the stored cut:
-    // - Checkpoint, iterator and snapshot latches are pinned at a cut at or
-    //   above the stored one (`pin_checkpoint` pins the publication cut,
-    //   table.rs `pin_checkpoint`; the snapshot pass pins its head), and
-    //   `stored_target` is `max(previous, min(durable, applied, lowest held))`
-    //   (table.rs `stored_target`), so a held latch only stops the stored cut
-    //   from advancing: by induction they are never below it.
-    // - A relocation latch pins the cut `q` that the pass froze ONCE
-    //   (`freeze_relocation_scan`, relocation.rs) and re-pins per cell
-    //   (`relocation_view` -> `pin_cut(q)`). Between two cells no latch at `q`
-    //   exists, so the cadence store may pass `q`; a stale-`q` latch can then
-    //   be below the stored cut. This is harmless today only because the one
-    //   caller (`relocation.rs`, under `core.retirement`) runs on the
-    //   relocation worker after that pass's per-cell latches are dropped. A
-    //   second caller on another thread would meet a stale-`q` latch and be
-    //   capped: fail closed, counted, retried by the next pass.
-    // - The transient NONE latch of `pin_checkpoint` (cut `{0,0}`: "no cut is
-    //   known yet") is always below it; the check refuses retirement for
-    //   exactly that window.
-    //
-    // The latch is read before the stored cut and the stored cut never moves
-    // back, so a store between the two reads can only add refusals.
-    let held_below_stored = core
-        .table
-        .cuts()
-        .lowest_held()
-        .is_some_and(|held| held < core.table.stored_cut());
-    if held_below_stored {
-        // Relaxed: a diagnostic count; nothing is ordered against it.
-        core.retirement_latch_caps.fetch_add(1, Ordering::Relaxed);
-    }
+    // Native's rule: `min(adopted callback start, stored replay_from)` per
+    // stream, with no latch term. A held checkpoint therefore never keeps a
+    // file, and a read through it whose frame a pass reclaimed answers absent,
+    // as native's unreachable-position read does.
     let mut watermark = BTreeMap::new();
-    for (&key, &callback_from) in starts.iter().filter(|_| !held_below_stored) {
+    for (&key, &callback_from) in &starts {
         // A stream the durable control region never covered has no replay
         // floor yet: no byte of it can be proven dead.
         let Some(&replay_from) = fronts.get(&key) else {
@@ -356,39 +260,6 @@ fn take_snapshot(core: &WriteCore, gate: &mut RetirementGate) -> Snapshot {
                 callback_from,
             },
         );
-    }
-    // A read cut no pass satisfied: the stream's end drops to the file below
-    // the lowest position such a cut can still name, so no victim holds a byte
-    // it resolves. The witness is re-evaluated on every retirement, whatever
-    // this pass targeted: a pass whose own stream had no target still runs this
-    // decision for every retained stream (a cap that only existed on the pass
-    // that copied the position lapses exactly when another stream's work makes
-    // retirement run). Read the publication floor first and the latch mirror
-    // second: the SeqCst Dekker pair at `CutLatches::publish_min` / `min_held`
-    // (loader.rs) makes a racing pin either appear in the latch read or sample
-    // a cut at or above the floor. The pass's store already waited for the
-    // publisher critical section that inserted each shadowing entry
-    // (`publisher.rs` `publish_durable` advances the published front in that
-    // section, `WriteCore::older_streams` takes the same lock), so a covered
-    // shadowing version cannot be named by a latch created later.
-    let published = core.table.current();
-    let held = core.table.cuts().lowest_held();
-    let caps = gate.caps(held, published, core.config.storage.wal_file_bytes);
-    let mut pinned_streams = 0u64;
-    for (key, cap) in &caps {
-        let Some(stream) = watermark.get_mut(key) else {
-            continue;
-        };
-        if *cap < stream.end {
-            stream.end = *cap;
-            pinned_streams = pinned_streams.saturating_add(1);
-        }
-    }
-    if pinned_streams != 0 {
-        // Relaxed: diagnostic counts; nothing is ordered against them.
-        core.retirement_pin_caps.fetch_add(1, Ordering::Relaxed);
-        core.retirement_pin_streams
-            .fetch_add(pinned_streams, Ordering::Relaxed);
     }
     let persisted_cut_next = match core.durable_cut.get() {
         None => None,
@@ -434,66 +305,112 @@ fn take_snapshot(core: &WriteCore, gate: &mut RetirementGate) -> Snapshot {
              region this process stored; missing (partition, generation): {missing:?}"
         );
     }
-    Snapshot {
+    Ok(Snapshot {
         watermark,
+        callback_starts: adopted_starts,
         durable_end,
         persisted_cut_next,
         retained,
-    }
+    })
 }
 
 /// Serving stream: retire durably sealed whole files at or below the
-/// watermark, in owner page order, with the watermark as the witness.
+/// watermark, in owner page order, with the watermark as the witness. Returns
+/// how many files below the adopted start are left.
 fn retire_serving_stream(
     core: &WriteCore,
     client: &mut Client,
     node: usize,
     partition: u32,
     watermark: StreamWatermark,
-    durable_end: u64,
     persisted_cut_next: Option<u64>,
-) -> Result<(), LocalDbError> {
+) -> Result<u64, LocalDbError> {
     // An owner whose allocator, lease or root moved during paging yields no
-    // trustworthy proof: defer it to the next pass.
+    // trustworthy proof: a later retirement takes its files.
+    // Test hook: every page is unstable, as during an owner file roll.
+    #[cfg(test)]
+    if core.test_hooks.lock().retirement_unstable_inventory {
+        return Ok(1);
+    }
     let Some(rows) = page_serving_stream(client, core.epoch)? else {
-        return Ok(());
+        return Ok(1);
     };
-    let file_bytes = core.config.partition_config(1, partition).wal_file_bytes;
-    let proofs = victims(core, &rows, watermark, durable_end, persisted_cut_next)?;
+    let proofs = victims(core, &rows, watermark, persisted_cut_next)?;
+    // Every proof lies below the adopted start, so this counts what stays.
+    let mut left = rows
+        .iter()
+        .filter(|row| row.file_start < watermark.callback_from)
+        .count();
     let witness = RetirementWitness {
         replay_from: watermark.replay_from,
         callback_from: watermark.callback_from,
         persisted_cut_next,
     };
+    // The page lists every file the stream still has, so the files below the
+    // last one that it does not list are retired.
+    let file_bytes = core.config.partition_config(1, partition).wal_file_bytes;
+    let mut retired = rows.last().map_or(0, |last| {
+        (last.file_start / file_bytes + 1).saturating_sub(rows.len() as u64)
+    });
     for chunk in proofs.chunks(MAX_PROOFS_PER_REQUEST) {
-        let files: Vec<u64> = chunk.iter().map(|proof| proof.file_start).collect();
-        if !core.reads.evict_retirement_grants(node, core.epoch, &files) {
-            core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
-            break;
-        }
-        let claim = core
-            .r1_events
-            .claimed(core, partition, file_bytes, chunk, &witness);
-        let outcome = client
-            .retire_sealed_files(core.epoch, chunk.to_vec(), witness)
-            .map_err(|error| {
-                LocalDbError::new(format!(
-                    "retirement request to partition {partition} failed: {error}"
-                ))
-            })?;
-        if let Some((attempt, after)) = claim {
-            let files: Vec<u64> = chunk.iter().map(|proof| proof.file_start).collect();
-            core.r1_events
-                .replied(partition, core.epoch, attempt, &after, &files, outcome);
-        }
-        // `Busy`: no durable decision; retry on the next pass, never in a loop.
-        if outcome == RetirementResult::Busy {
-            // Relaxed: a diagnostic count; nothing is ordered against it.
-            core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
-            break;
+        if retire_proofs(core, client, node, partition, chunk, witness)? {
+            left = left.saturating_sub(chunk.len());
+            retired += chunk.len() as u64;
+        } else if chunk.len() > 1 {
+            // One pinned file refuses the whole request: retire the others.
+            for proof in chunk {
+                let proof = std::slice::from_ref(proof);
+                if retire_proofs(core, client, node, partition, proof, witness)? {
+                    left = left.saturating_sub(1);
+                    retired += 1;
+                }
+            }
         }
     }
-    Ok(())
+    core.room.retired(node, retired);
+    Ok(u64::try_from(left).unwrap_or(u64::MAX))
+}
+
+/// One retirement request of sealed serving files. `false` when the
+/// coordinator's own read grants or the owner refused it (`Busy`): no durable
+/// decision was made for any of them.
+fn retire_proofs(
+    core: &WriteCore,
+    client: &mut Client,
+    node: usize,
+    partition: u32,
+    proofs: &[RetireProof],
+    witness: RetirementWitness,
+) -> Result<bool, LocalDbError> {
+    let files: Vec<u64> = proofs.iter().map(|proof| proof.file_start).collect();
+    let offsets = super::super::tcp::live_read::WalFileOffsets::from_offsets(files.clone());
+    if !core
+        .reads
+        .evict_retirement_grants(node, core.epoch, &offsets)
+    {
+        // Relaxed: a diagnostic count; nothing is ordered against it.
+        core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
+        return Ok(false);
+    }
+    let file_bytes = core.config.partition_config(1, partition).wal_file_bytes;
+    let claim = core
+        .r1_events
+        .claimed(core, partition, file_bytes, proofs, &witness);
+    let outcome = client
+        .retire_sealed_files(core.epoch, proofs.to_vec(), witness)
+        .map_err(|error| {
+            let what = format!("retirement request to partition {partition}");
+            owner_error(what, Some(client), &error)
+        })?;
+    if let Some((attempt, after)) = claim {
+        core.r1_events
+            .replied(partition, core.epoch, attempt, &after, &files, outcome);
+    }
+    if outcome == RetirementResult::Busy {
+        core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Older retained generation: push the same watermark as a bare proof. The
@@ -506,18 +423,19 @@ fn retire_sealed_stream(
     generation: u64,
     watermark: StreamWatermark,
     stream_end: u64,
-) -> Result<(), LocalDbError> {
+) -> Result<u64, LocalDbError> {
     let mut after = None;
+    let mut left = 0usize;
     loop {
         let files = client
             .retirement_files(core.epoch, generation, after, MAX_FILES_PER_PAGE)
             .map_err(|error| {
-                LocalDbError::new(format!(
-                    "retirement list of partition {partition} generation {generation} failed: {error}"
-                ))
+                let what =
+                    format!("retirement list of partition {partition} generation {generation}");
+                owner_error(what, Some(client), &error)
             })?;
         if files.is_empty() {
-            return Ok(());
+            return Ok(u64::try_from(left).unwrap_or(u64::MAX));
         }
         after = files.last().copied();
         // A sealed stream can never append, so its last file is dead once the
@@ -527,30 +445,62 @@ fn retire_sealed_stream(
         // the serving stream: a mid-file target leaves live bytes above it.
         let size = core.config.partition_config(1, partition).wal_file_bytes;
         let dead: Vec<u64> = files
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&start| sealed_file_is_dead(start, size, watermark.end, stream_end))
             .collect();
+        // Every dead file lies below the adopted start.
+        left += files
+            .iter()
+            .filter(|&&start| start < watermark.callback_from)
+            .count();
         if dead.is_empty() {
-            return Ok(());
+            continue;
         }
-        if !core.reads.evict_retirement_grants(node, generation, &dead) {
-            core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        }
-        if client
-            .retire_files_if_idle(core.epoch, generation, dead)
-            .map_err(|error| {
-                LocalDbError::new(format!(
-                    "sealed retirement of partition {partition} generation {generation} failed: {error}"
-                ))
-            })?
-            == RetirementResult::Busy
-        {
-            // Relaxed: a diagnostic count; nothing is ordered against it.
-            core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+        if retire_dead(core, client, node, partition, generation, &dead)? {
+            left = left.saturating_sub(dead.len());
+        } else if dead.len() > 1 {
+            // One pinned file refuses the whole request: retire the others.
+            for &start in &dead {
+                if retire_dead(core, client, node, partition, generation, &[start])? {
+                    left = left.saturating_sub(1);
+                }
+            }
         }
     }
+}
+
+/// One retirement request of dead files of an older generation; `false` when
+/// refused, as [`retire_proofs`].
+fn retire_dead(
+    core: &WriteCore,
+    client: &mut Client,
+    node: usize,
+    partition: u32,
+    generation: u64,
+    files: &[u64],
+) -> Result<bool, LocalDbError> {
+    let offsets = super::super::tcp::live_read::WalFileOffsets::from_offsets(files.to_vec());
+    if !core
+        .reads
+        .evict_retirement_grants(node, generation, &offsets)
+    {
+        // Relaxed: a diagnostic count; nothing is ordered against it.
+        core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
+        return Ok(false);
+    }
+    let outcome = client
+        .retire_files_if_idle(core.epoch, generation, files.to_vec())
+        .map_err(|error| {
+            let what =
+                format!("sealed retirement of partition {partition} generation {generation}");
+            owner_error(what, Some(client), &error)
+        })?;
+    if outcome == RetirementResult::Busy {
+        core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Whether the file starting at `start` of a sealed stream ending at
@@ -581,9 +531,7 @@ fn page_serving_stream(
     for _ in 0..MAX_PAGES_PER_STREAM {
         let mut reply = client
             .file_inventory_page(authority, authority, after, MAX_FILE_INVENTORY_PAGE)
-            .map_err(|error| {
-                LocalDbError::new(format!("retirement inventory page failed: {error}"))
-            })?;
+            .map_err(|error| owner_error("retirement inventory page", Some(client), &error))?;
         if let Some(first) = &header
             && (first.owner_incarnation != reply.owner_incarnation
                 || first.owner_root_generation != reply.owner_root_generation)
@@ -611,28 +559,9 @@ fn victims(
     core: &WriteCore,
     rows: &[WalFileObservation],
     watermark: StreamWatermark,
-    processed_end: u64,
     persisted_cut_next: Option<u64>,
 ) -> Result<Vec<RetireProof>, LocalDbError> {
     let size = core.config.storage.wal_file_bytes;
-    let used = rows
-        .iter()
-        .filter(|row| matches!(row.state, FileUseState::Used | FileUseState::Leased))
-        .map(|row| row.file_start)
-        .min();
-    let budget_end = used.and_then(|lo| {
-        span_budget_end(
-            &[OwnerSpan {
-                generation: core.epoch,
-                lo,
-                hi: processed_end,
-            }],
-            size,
-            core.config.index.relocation_max_reclaim_pct,
-        )
-        .get(&core.epoch)
-        .copied()
-    });
     let mut proofs = Vec::new();
     for row in rows {
         let file_end = row
@@ -655,9 +584,6 @@ fn victims(
             .last_batch_sequence
             .is_some_and(|last| persisted_cut_next.is_some_and(|next| last >= next))
         {
-            continue;
-        }
-        if budget_end.is_none_or(|end| file_end > end) {
             continue;
         }
         proofs.push(RetireProof {

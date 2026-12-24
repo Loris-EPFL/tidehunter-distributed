@@ -1,0 +1,84 @@
+[1796150833884] BENCHMARK_START
+[1796150833884] Loading default configs from .smoke/config.yml
+[1796150833885] DB parameters: Config {
+    frag_size: 67108864,
+    max_maps: 128,
+    max_index_maps: None,
+    max_dirty_keys: 1024,
+    l0_max_entries: None,
+    snapshot_written_bytes: 128000000000,
+    snapshot_unload_threshold: 64000000000,
+    unload_jitter_pct: 30,
+    direct_io: false,
+    num_flusher_threads: 12,
+    sync_flush: false,
+    wal_file_size: 1073741824,
+    relocation_strategy: WalBased,
+    relocation_max_reclaim_pct: 5,
+    relocation_batch_max_bytes: None,
+    relocation_stripe_bytes: 68719476736,
+    index_min_occupancy_pct: 15,
+    metrics_enabled: false,
+    commit_pool_size: 0,
+    num_pending_promotion_threads: 4,
+    open_lock_retry_timeout: 5s,
+    index_auto_shard_threshold: None,
+    batch_codec: None,
+    compressed_batch_cache_bytes: None,
+    index_blob_cache_bytes: None,
+    index_blob_cache_min_bytes: 67108864,
+}
+Stress client parameters: StressClientParameters {
+    mixed_threads: 36,
+    write_threads: 36,
+    write_size: 1024,
+    key_len: 32,
+    writes: 28244,
+    mixed_duration_secs: 30,
+    pause_between_phases_secs: 0,
+    background_writes: 0,
+    no_snapshot: false,
+    path: None,
+    report: false,
+    key_layout: Uniform,
+    tldr: "",
+    preserve: false,
+    reuse: Some(
+        ".smoke/db",
+    ),
+    db_path: None,
+    read_mode: Lt(
+        1,
+    ),
+    backend: Tidehunter,
+    read_percentage: 50,
+    zipf_exponent: 0.0,
+    relocation: None,
+    overwrite_ratio: 0.0,
+    delete_ratio: 0.0,
+    bloom_filter_rate: None,
+    bloom_filter_count: None,
+    cells_per_mutex: None,
+    num_mutexes: None,
+    measure_open: false,
+    first_read_samples: 0,
+    crash_after_secs: None,
+    clean_after_measure: false,
+    epoch_budget_bytes: None,
+    epoch_filter_mode: Stop,
+}
+[1796150833885] Hostname: pop-os
+[1796150833885] Path to storage: .smoke/db
+[1796150833885] Using Uniform key layout
+[1796150833885] Using Lt(1) read mode
+[1796150833885] Num mutexes: **131072**
+[1796150833885] Cells per mutex: **1**
+[1796150932860] Periodic snapshot **enabled**
+[1796150932939] Starting write test
+[1796150932939] Skipping writes because reuse is specified
+[1796150932939] Storage used 7.1 Gb
+[1796150932939] Starting mixed read/write test for 30 seconds (50% reads, 50% writes)
+[1796150963061] Latency(mcs): p50: 21..=21, p90: 48..=48, p99: 4710..=4710, p99.9: 19532..=19535, p99.99: 44920..=44927, p99.999: 113376..=113391
+[1796150963061] Mixed test done in 30.049261286s: 129.00K ops/s, 126Mb/sec
+[1796150963061] App bytes written total: 2060174688 (1964Mb)
+[1796150963061] BENCHMARK_END

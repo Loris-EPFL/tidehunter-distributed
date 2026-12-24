@@ -1,8 +1,11 @@
 use crate::distributed::storage::{DurableBatch, LocalDbError};
+use crate::distributed::tcp::Receipts;
+use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::core::WriteCore;
+use super::publisher_actor::Offered;
 use std::sync::{OnceLock, Weak};
 
 /// The weak binding prevents a worker from keeping its shutdown owner alive.
@@ -25,19 +28,14 @@ impl CoreCompletion {
             "write completion bound exactly once during open"
         );
     }
-
-    #[cfg(test)]
-    fn new(core: &Arc<WriteCore>) -> Self {
-        let completion = Self::unbound();
-        completion.bind(core);
-        completion
-    }
 }
 
 impl AppendCompletion for CoreCompletion {
-    fn durable(&self, owner: u32, batches: Vec<(u64, DurableBatch)>) {
-        if let Some(core) = self.core.get().and_then(Weak::upgrade) {
-            core.on_durable(owner, batches);
+    fn durable(&self, owner: u32, batches: Harvested) -> Offered {
+        match self.core.get().and_then(Weak::upgrade) {
+            Some(core) => core.on_durable(owner, batches),
+            // The engine is gone: every caller's outcome is already installed.
+            None => Offered::Discarded,
         }
     }
 
@@ -122,10 +120,14 @@ impl WorkerAccounting {
     }
 }
 
+/// One frame's `(sequence, receipt)` pairs, inline for a lone put.
+pub(crate) type Harvested = SmallVec<[(u64, DurableBatch); 1]>;
+
 /// The sole owner-worker completion route. Production uses a Weak<WriteCore>;
 /// an owner never publishes after that core has gone away.
 pub(crate) trait AppendCompletion: Send + Sync {
-    fn durable(&self, owner: u32, batches: Vec<(u64, DurableBatch)>);
+    /// Hands one frame's receipts to publication.
+    fn durable(&self, owner: u32, batches: Harvested) -> Offered;
     fn failed(&self, owner: u32, sequences: &[u64], error: LocalDbError);
 }
 
@@ -133,19 +135,25 @@ pub(crate) trait AppendCompletion: Send + Sync {
 /// This is worker-local work, never an input on the bounded control channel.
 pub(crate) struct GroupCompletion {
     owner: u32,
-    sequences: Vec<u64>,
+    /// Inline for a lone put.
+    sequences: SmallVec<[u64; 1]>,
     completion: Arc<dyn AppendCompletion>,
     charge: usize,
     accounting: Arc<WorkerAccounting>,
+    /// One of this group's batches belongs to a put whose leased stage sample
+    /// is armed. It rides the group through merge, deferral and reply release,
+    /// so the frame that carries the batch is the cohort of that put.
+    sampled: bool,
 }
 
 impl GroupCompletion {
     pub(crate) fn new(
         owner: u32,
-        sequences: Vec<u64>,
+        sequences: SmallVec<[u64; 1]>,
         completion: Arc<dyn AppendCompletion>,
         charge: usize,
         accounting: Arc<WorkerAccounting>,
+        sampled: bool,
     ) -> Self {
         // These counters bound worker-local queued plus active transport work.
         // Only this worker changes them, including GroupCompletion::drop.
@@ -154,20 +162,26 @@ impl GroupCompletion {
         accounting.formed.fetch_add(1, Ordering::Relaxed);
         accounting.peak_groups.fetch_max(groups, Ordering::Relaxed);
         #[cfg(test)]
-        accounting.formed_groups.lock().push(sequences.clone());
+        accounting.formed_groups.lock().push(sequences.to_vec());
         Self {
             owner,
             sequences,
             completion,
             charge,
             accounting,
+            sampled,
         }
+    }
+
+    /// True when one of this group's batches carries an armed put sample.
+    pub(crate) fn sampled(&self) -> bool {
+        self.sampled
     }
 
     pub(crate) fn send(
         mut self,
-        result: Result<Vec<DurableBatch>, LocalDbError>,
-    ) -> Result<(), LocalDbError> {
+        result: Result<Receipts, LocalDbError>,
+    ) -> Result<Offered, LocalDbError> {
         match result {
             Ok(receipts)
                 if receipts.len() == self.sequences.len()
@@ -178,9 +192,9 @@ impl GroupCompletion {
                             receipt.appended().version().sequence == *sequence
                         }) =>
             {
-                self.completion
-                    .durable(self.owner, self.sequences.drain(..).zip(receipts).collect());
-                Ok(())
+                Ok(self
+                    .completion
+                    .durable(self.owner, self.sequences.drain(..).zip(receipts).collect()))
             }
             Ok(_) => {
                 self.completion.failed(
@@ -194,7 +208,7 @@ impl GroupCompletion {
             }
             Err(error) => {
                 self.completion.failed(self.owner, &self.sequences, error);
-                Ok(())
+                Ok(Offered::Discarded)
             }
         }
     }
@@ -208,63 +222,5 @@ impl Drop for GroupCompletion {
             .bytes
             .fetch_sub(self.charge, Ordering::Relaxed);
         self.accounting.groups.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::distributed::remote_db::pipeline_tests::Fixture;
-    use crate::distributed::remote_db::write_core::sequencer::Resolution;
-    use crate::distributed::types::{BatchId, BatchVersion};
-    use std::time::Instant;
-
-    #[test]
-    fn uncertain_append_fails_every_slot_without_reclaiming_a_generation() {
-        let fixture = Fixture::new();
-        let database = fixture.open();
-        let core = Arc::clone(&database.core);
-        let completion = CoreCompletion::new(&core);
-        for sequence in 0..2 {
-            assert_eq!(
-                core.sequencer.allocate(BatchId {
-                    database: fixture.config.storage.database,
-                    operation: fixture.operation(0, sequence),
-                }),
-                sequence
-            );
-            core.sequencer
-                .transition(sequence, Resolution::Allocated, Resolution::Ready)
-                .unwrap();
-        }
-        let causal = BatchVersion {
-            epoch: core.epoch,
-            sequence: 1,
-        };
-        completion.failed(
-            0,
-            &[0, 1],
-            LocalDbError::unknown(causal, "injected uncertain owner append"),
-        );
-        for sequence in 0..2 {
-            let version = BatchVersion {
-                epoch: core.epoch,
-                sequence,
-            };
-            let error = core.sequencer.wait(version, Instant::now()).unwrap_err();
-            assert_eq!(error.uncertain_version, Some(version));
-            assert!(error.message().contains("injected uncertain owner append"));
-            assert_eq!(
-                core.sequencer.resolution(sequence),
-                Some(Resolution::Unknown)
-            );
-            core.release_sequence(sequence).unwrap();
-        }
-        assert_eq!(core.sequencer.reuse_next(), 0);
-        assert_eq!(core.publisher.lock().published_next, 0);
-        assert!(core.ensure_healthy().is_err());
-        assert!(core.reads.failed());
-        assert!(core.first_failure.get().unwrap().contains("sequence: 1"));
-        assert!(core.shutdown().is_err());
     }
 }

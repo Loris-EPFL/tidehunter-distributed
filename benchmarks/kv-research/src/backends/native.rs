@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tidehunter::config::Config;
 use tidehunter::db::{Db, NativeWriteStages, ValueWalPersistenceProfile};
-use tidehunter::key_shape::{KeyShape, KeySpace, KeyType};
+use tidehunter::key_shape::{KeyShape, KeySpace, KeySpaceConfig, KeyType};
 use tidehunter::metrics::Metrics;
 use tidehunter::minibytes::Bytes;
 
@@ -63,6 +63,9 @@ struct Options {
     native_wal_geometry: NativeWalGeometry,
     #[serde(default = "default_native_shards")]
     native_shards: usize,
+    /// Per-keyspace value-cache entries; zero disables the cache (the default).
+    #[serde(default)]
+    value_cache_size: usize,
 }
 
 fn default_key_count() -> u64 {
@@ -107,6 +110,7 @@ pub struct NativeBackend {
     native_wal_geometry: NativeWalGeometry,
     path: PathBuf,
     key_count: u64,
+    value_cache_size: usize,
     diagnostics: Mutex<NativeWriteDiagnostics>,
 }
 
@@ -120,6 +124,9 @@ fn parse_options(value: &serde_json::Value) -> BackendResult<Options> {
     }
     if options.path.as_os_str().is_empty() {
         return Err("native path must not be empty".into());
+    }
+    if options.value_cache_size > 1_000_000 {
+        return Err("native value_cache_size must not exceed 1000000 entries per keyspace".into());
     }
     usize::try_from(options.key_count).map_err(|_| "native key_count exceeds platform limit")?;
     Ok(options)
@@ -153,6 +160,30 @@ fn shard_index(key: &[u8], shards: usize) -> usize {
         (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
     });
     (hash % shards as u64) as usize
+}
+
+const KEYSHAPE_MUTEXES: usize = 16;
+const KEYSHAPE_CELLS_PER_MUTEX: usize = 64;
+const KEYSHAPE_CELLS: usize = KEYSHAPE_MUTEXES * KEYSHAPE_CELLS_PER_MUTEX;
+
+/// The per-cell value LRU capacity of an entries-per-keyspace budget.
+///
+/// TideHunter keeps one value LRU per large-table cell, each bounded by the
+/// keyspace config's `value_cache_size`. Passing the keyspace budget unchanged
+/// would let the keyspace cache `KEYSHAPE_CELLS` times the budget.
+fn value_cache_entries_per_cell(entries_per_keyspace: usize) -> usize {
+    entries_per_keyspace.div_ceil(KEYSHAPE_CELLS)
+}
+
+fn keyspace_shape(value_cache_entries_per_keyspace: usize) -> KeyShape {
+    KeyShape::new_single_config(
+        32,
+        KEYSHAPE_MUTEXES,
+        KeyType::uniform(KEYSHAPE_CELLS_PER_MUTEX),
+        KeySpaceConfig::default().with_value_cache_size(value_cache_entries_per_cell(
+            value_cache_entries_per_keyspace,
+        )),
+    )
 }
 
 fn native_config(geometry: NativeWalGeometry) -> Config {
@@ -213,7 +244,7 @@ pub async fn open(
             shard_filesystem_device_ids.push(fs::metadata(&path)?.dev());
         }
         // `key_count` is the dataset bound, not cells per mutex.
-        let shape = KeyShape::new_single(32, 16, KeyType::uniform(64));
+        let shape = keyspace_shape(options.value_cache_size);
         let private_registry = prometheus::Registry::new();
         let engine_registry = if options.native_shards == 1 {
             registry
@@ -239,6 +270,7 @@ pub async fn open(
         native_wal_geometry: options.native_wal_geometry,
         path: options.path,
         key_count: options.key_count,
+        value_cache_size: options.value_cache_size,
         diagnostics: Mutex::default(),
     })
 }
@@ -386,11 +418,13 @@ impl NativeBackend {
                 "transport_security": "in_process",
                 "durability": match self.durability { Durability::PageCache => "page_cache", Durability::ValueWalBarrier => "value_wal_barrier", Durability::ValueWalGroupBarrier => "value_wal_group_barrier" },
                 "key_count": self.key_count,
+                "value_cache_entries_per_keyspace": self.value_cache_size,
+                "value_cache_entries_per_cell": value_cache_entries_per_cell(self.value_cache_size),
                 "native_shards": self.shards.len(),
                 "key_bytes": 32,
-                "keyshape_mutexes": 16,
-                "keyshape_cells_per_mutex": 64,
-                "keyshape_total_cells": 1024,
+                "keyshape_mutexes": KEYSHAPE_MUTEXES,
+                "keyshape_cells_per_mutex": KEYSHAPE_CELLS_PER_MUTEX,
+                "keyshape_total_cells": KEYSHAPE_CELLS,
                 "native_config_preset": "default",
                 "native_wal_geometry": self.native_wal_geometry.name(),
                 "value_wal_fragment_bytes": self.config.frag_size,
@@ -455,6 +489,69 @@ impl KvBackend for NativeBackend {
             }));
         }
         Ok(serde_json::json!({"backend":"native", "shards":evidence}))
+    }
+
+    /// Page-cache residency of the open Value-WAL files at a measurement
+    /// boundary. `mincore` inspects mapping metadata and never faults file
+    /// pages in or evicts them, so the start and end samples bracket the
+    /// measured window without changing it. A native cell therefore states
+    /// resident or cold instead of assuming either.
+    #[cfg(all(target_os = "linux", feature = "test-utils"))]
+    fn read_observation(&self) -> BackendResult<serde_json::Value> {
+        let mut shards = Vec::with_capacity(self.shards.len());
+        let mut files = 0_u64;
+        let mut file_bytes = 0_u64;
+        let mut resident_bytes = 0_u64;
+        // Process counters are process-wide, not per shard; one sample is the
+        // honest record, and the other boundaries carry their own.
+        let mut process = serde_json::Value::Null;
+        for (index, shard) in self.shards.iter().enumerate() {
+            let (registered_files, logical_bytes) = shard.db.value_wal_inventory_for_benchmark()?;
+            let evidence = shard
+                .db
+                .read_evidence_for_benchmark(false)
+                .map_err(|error| format!("native WAL residency failed: {error}"))?;
+            files += registered_files as u64;
+            file_bytes += evidence.file_bytes;
+            resident_bytes += evidence.resident_bytes;
+            if process.is_null() {
+                process = serde_json::json!({
+                    "read_bytes": evidence.read_bytes,
+                    "minor_faults": evidence.minor_faults,
+                    "major_faults": evidence.major_faults,
+                    "scope": "process-wide cumulative counters; compare boundaries as deltas",
+                });
+            }
+            shards.push(serde_json::json!({
+                "shard": index,
+                "registered_files": registered_files,
+                "logical_file_length_bytes": logical_bytes,
+                "file_bytes": evidence.file_bytes,
+                "resident_bytes": evidence.resident_bytes,
+                "resident_fraction": if evidence.file_bytes == 0 {
+                    None
+                } else {
+                    #[allow(clippy::cast_precision_loss)]
+                    Some(evidence.resident_bytes as f64 / evidence.file_bytes as f64)
+                },
+            }));
+        }
+        Ok(serde_json::json!({
+            "available": true,
+            "backend": "native",
+            "scope": "registered Value-WAL files, sampled without eviction",
+            "wal_files": files,
+            "file_bytes": file_bytes,
+            "resident_bytes": resident_bytes,
+            "resident_fraction": if file_bytes == 0 {
+                None
+            } else {
+                #[allow(clippy::cast_precision_loss)]
+                Some(resident_bytes as f64 / file_bytes as f64)
+            },
+            "process": process,
+            "shards": shards,
+        }))
     }
 
     async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {

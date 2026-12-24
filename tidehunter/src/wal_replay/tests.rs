@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::container::LargeTableContainer;
 use crate::context::KsContext;
 use crate::flusher::IndexFlusher;
-use crate::key_shape::{KeySpace, KeyType};
+use crate::key_shape::{KeySpace, KeySpaceConfig, KeyType};
 use crate::large_table::{GetResult, SnapshotEntryData};
 use crate::wal::position::{IndexCut, LastProcessed};
 use crate::wal::test_position::{CadenceLoader, LogicalPosition, TestCut, TestPosition};
@@ -57,9 +57,15 @@ struct Fixture<P: IndexPosition> {
 impl<P: IndexPosition> Fixture<P> {
     fn new(cadence: fn(P::Cut) -> u64) -> Self {
         let shape = KeyShape::new_single(8, 1, KeyType::uniform(1));
-        let config = Arc::new(Config::small());
+        Self::with_shape_loader(
+            shape,
+            CadenceLoader::new(cadence),
+            Arc::new(Config::small()),
+        )
+    }
+
+    fn with_shape_loader(shape: KeyShape, loader: CadenceLoader<P>, config: Arc<Config>) -> Self {
         let metrics = Metrics::new();
-        let loader = CadenceLoader::<P>::new(cadence);
         let table = LargeTable::<P>::from_unloaded(
             &shape,
             &LargeTableContainer::new_from_key_shape(&shape, SnapshotEntryData::empty()),
@@ -68,7 +74,6 @@ impl<P: IndexPosition> Fixture<P> {
             metrics.clone(),
             SharedLastProcessed::default(),
             &loader,
-            Arc::default(),
         );
         Self {
             shape,
@@ -79,12 +84,19 @@ impl<P: IndexPosition> Fixture<P> {
     }
 
     fn replay(&self, frames: Vec<ReplayFrame<P>>) -> Option<P> {
-        replay_wal(
+        self.replay_with_cap(frames, usize::MAX)
+    }
+
+    fn replay_with_cap(&self, frames: Vec<ReplayFrame<P>>, spill_cap: usize) -> Option<P> {
+        let mut stats = ReplaySpillStats::default();
+        replay_wal::<_, _, _, true>(
             &self.table,
             &self.shape,
             Scripted::new(frames),
             &self.metrics,
             &self.loader,
+            &mut stats,
+            Some(spill_cap),
         )
         .expect("a scripted source cannot fail")
     }
@@ -96,7 +108,7 @@ impl<P: IndexPosition> Fixture<P> {
             .get(context, &key.to_be_bytes(), &self.loader)
             .expect("the cadence loader cannot fail")
         {
-            GetResult::WalPosition(position, _) => Some(position),
+            GetResult::WalPosition(position) => Some(position),
             GetResult::NotFound => None,
             GetResult::Value(..) => unreachable!("replay never fills the value cache"),
         }
@@ -152,6 +164,224 @@ fn at(offset: u64) -> TestPosition {
 /// have come from the loader.
 fn scaled(cut: TestCut) -> u64 {
     cut.0 * 1_000 + 7
+}
+
+fn zero_cadence(_: LastProcessed) -> u64 {
+    0
+}
+
+#[test]
+fn native_replay_keeps_an_entry_below_a_stale_empty_cell_frontier() {
+    // Loss sequence 1: an older build stored an Empty cell with a frontier at
+    // P2 and no levels. Replaying P1 < P2 must keep P1; filtering entries
+    // below the stale frontier would leave the cell empty and lose the write.
+    let fixture = Fixture::<crate::wal::position::WalPosition>::new(zero_cadence);
+    let context = fixture.table.ks_context(KeySpace::first());
+    let (_, cell) = fixture.cell_of(1);
+    context.mark_promoted();
+    fixture.table.with_entry_for_test(context, &cell, |entry| {
+        entry.set_last_processed_for_test(LastProcessed::new(200));
+        assert!(
+            entry.state_is_empty_for_test(),
+            "premise: the stored cell is Empty"
+        );
+        assert!(entry.levels().is_empty(), "premise: it has no levels");
+    });
+    let p1 = crate::wal::position::WalPosition::test_value(100);
+    let p2 = crate::wal::position::WalPosition::test_value(200);
+    fixture.replay(vec![record(p1, 1), record(p2, 2)]);
+    assert_eq!(
+        fixture.lookup(1),
+        Some(p1),
+        "the entry below the stale frontier survives"
+    );
+    assert_eq!(fixture.lookup(2), Some(p2));
+}
+
+#[cfg(feature = "experimental-distributed")]
+#[test]
+fn version_replay_keeps_entries_below_a_stale_empty_cell_frontier() {
+    // Loss sequence 2: before the anchor fix, VersionPosition anchored an
+    // Empty cell at the batch frontier (v5) with no levels. Replaying v4 and
+    // v5 must keep both; dropping entries below the stale v5 frontier loses
+    // v4 even though the cell has no blob.
+    use crate::distributed::hybrid::position::VersionPosition;
+    use crate::distributed::types::BatchVersion;
+    let fixture = Fixture::<VersionPosition>::new(|_| 0);
+    let context = fixture.table.ks_context(KeySpace::first());
+    let (_, cell) = fixture.cell_of(1);
+    let stale = BatchVersion {
+        epoch: 1,
+        sequence: 5,
+    };
+    fixture.table.with_entry_for_test(context, &cell, |entry| {
+        entry.set_last_processed_for_test(stale);
+        assert!(
+            entry.state_is_empty_for_test(),
+            "premise: the stored cell is Empty"
+        );
+        assert!(entry.levels().is_empty(), "premise: it has no levels");
+    });
+    let version = |sequence| BatchVersion { epoch: 1, sequence };
+    let p4 = VersionPosition::from_parts(version(4), 0, 100, 64, 0).expect("valid position");
+    let p5 = VersionPosition::from_parts(version(5), 0, 200, 64, 0).expect("valid position");
+    fixture.replay(vec![record(p4, 1), record(p5, 2)]);
+    assert_eq!(
+        fixture.lookup(1),
+        Some(p4),
+        "v4 below the stale frontier survives"
+    );
+    assert_eq!(fixture.lookup(2), Some(p5));
+}
+
+#[cfg(feature = "experimental-distributed")]
+#[test]
+fn version_replay_filters_entries_below_a_non_empty_cell_frontier() {
+    // A non-empty cell has a stored blob covering every entry below its
+    // frontier. Replaying a lower version from another cell's lagging cut
+    // must not put that older value over the blob's newer one.
+    use crate::distributed::hybrid::position::VersionPosition;
+    use crate::distributed::types::BatchVersion;
+    let fixture = Fixture::<VersionPosition>::new(|_| 0);
+    let context = fixture.table.ks_context(KeySpace::first());
+    let (_, cell) = fixture.cell_of(1);
+    let stale = BatchVersion {
+        epoch: 1,
+        sequence: 5,
+    };
+    fixture.table.with_entry_for_test(context, &cell, |entry| {
+        entry.set_levels_for_test(crate::index::levels::IndexLevels::single(
+            crate::wal::position::WalPosition::test_value(1),
+        ));
+        entry.set_last_processed_for_test(stale);
+        assert!(
+            !entry.state_is_empty_for_test(),
+            "premise: the stored cell has a blob"
+        );
+        assert!(!entry.levels().is_empty(), "premise: it has levels");
+    });
+    let version = |sequence| BatchVersion { epoch: 1, sequence };
+    let p4 = VersionPosition::from_parts(version(4), 0, 100, 64, 0).expect("valid position");
+    let p5 = VersionPosition::from_parts(version(5), 0, 200, 64, 0).expect("valid position");
+    fixture.replay(vec![record(p4, 1), record(p5, 2)]);
+    fixture.table.with_entry_for_test(context, &cell, |entry| {
+        assert_eq!(
+            entry.data.get(&Bytes::from(1u64.to_be_bytes().to_vec())),
+            None,
+            "v4 below the stored frontier is covered by the blob and dropped"
+        );
+        assert_eq!(
+            entry.data.get(&Bytes::from(2u64.to_be_bytes().to_vec())),
+            Some(p5)
+        );
+    });
+}
+
+#[test]
+fn native_spill_replay_keeps_entries_below_a_stale_empty_cell_frontier() {
+    let shape = KeyShape::new_single_config(
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::default().with_max_dirty_keys(200),
+    );
+    let loader = CadenceLoader::<crate::wal::position::WalPosition>::new(zero_cadence)
+        .with_flush_supported(true);
+    let fixture = Fixture::with_shape_loader(shape, loader, Arc::new(Config::small()));
+    let context = fixture.table.ks_context(KeySpace::first());
+    let (_, cell) = fixture.cell_of(1);
+    context.mark_promoted();
+    fixture.table.with_entry_for_test(context, &cell, |entry| {
+        entry.set_last_processed_for_test(LastProcessed::new(10_500));
+        assert!(entry.state_is_empty_for_test());
+    });
+    let frames: Vec<_> = (1..=101u64)
+        .map(|key| {
+            record(
+                crate::wal::position::WalPosition::test_value(10_000 + key),
+                key,
+            )
+        })
+        .collect();
+    fixture.replay_with_cap(frames, 2);
+    assert_eq!(
+        fixture.lookup(1),
+        Some(crate::wal::position::WalPosition::test_value(10_001)),
+        "the spill path must not drop the first key below the stale frontier"
+    );
+    assert_eq!(
+        fixture.lookup(101),
+        Some(crate::wal::position::WalPosition::test_value(10_101))
+    );
+}
+
+#[cfg(feature = "experimental-distributed")]
+#[test]
+fn version_spill_replay_keeps_entries_below_a_stale_empty_cell_frontier() {
+    use crate::distributed::hybrid::position::VersionPosition;
+    use crate::distributed::types::BatchVersion;
+    let shape = KeyShape::new_single_config(
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::default().with_max_dirty_keys(200),
+    );
+    let loader = CadenceLoader::<VersionPosition>::new(|_| 0).with_flush_supported(true);
+    let fixture = Fixture::with_shape_loader(shape, loader, Arc::new(Config::small()));
+    let context = fixture.table.ks_context(KeySpace::first());
+    let (_, cell) = fixture.cell_of(1);
+    fixture.table.with_entry_for_test(context, &cell, |entry| {
+        entry.set_last_processed_for_test(BatchVersion {
+            epoch: 1,
+            sequence: 5,
+        });
+        assert!(entry.state_is_empty_for_test());
+    });
+    let frames: Vec<_> = (1..=101u64)
+        .map(|key| {
+            let position = VersionPosition::from_parts(
+                BatchVersion {
+                    epoch: 1,
+                    sequence: key,
+                },
+                0,
+                10_000 + key,
+                64,
+                0,
+            )
+            .expect("valid position");
+            record(position, key)
+        })
+        .collect();
+    fixture.replay_with_cap(frames, 2);
+    let first = VersionPosition::from_parts(
+        BatchVersion {
+            epoch: 1,
+            sequence: 1,
+        },
+        0,
+        10_001,
+        64,
+        0,
+    )
+    .expect("valid position");
+    assert_eq!(
+        fixture.lookup(1),
+        Some(first),
+        "the spill path must not drop key 1 below the stale frontier"
+    );
+    let last = VersionPosition::from_parts(
+        BatchVersion {
+            epoch: 1,
+            sequence: 101,
+        },
+        0,
+        10_101,
+        64,
+        0,
+    )
+    .expect("valid position");
+    assert_eq!(fixture.lookup(101), Some(last));
 }
 
 #[test]

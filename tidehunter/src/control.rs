@@ -1,14 +1,15 @@
 use crate::WalPosition;
+use crate::config::Config;
 use crate::container::LargeTableContainer;
-use crate::key_shape::KeyShape;
+use crate::key_shape::{KeyShape, KeySpace};
 use crate::large_table::SnapshotEntryData;
 use crate::metrics::Metrics;
 use crate::wal::layout::WalLayout;
 use crate::wal::position::{IndexCut, LastProcessed, WalFileId};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::fs::{self, File};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// On-disk control-region format version.
@@ -19,21 +20,28 @@ use std::path::{Path, PathBuf};
 ///   starting at byte 0. No header. Distinguished by the fact that the first
 ///   8 bytes decode as a plausible `last_position: u64` — never the
 ///   versioned-header sentinel.
-/// - **V2** (legacy) / **V3**: 8-byte little-endian sentinel `u64::MAX`,
-///   followed by a 4-byte little-endian version number, followed by the
-///   `bincode`-serialized control-region payload. The version field selects
-///   the payload schema: V2 = pre-sharding `IndexLevels` (positions only);
-///   V3 = current layout with optional shard btrees per cell. Using
+/// - **V2** (legacy) / **V3** / **V4**: 8-byte little-endian sentinel
+///   `u64::MAX`, followed by a 4-byte little-endian version number, followed
+///   by the `bincode`-serialized control-region payload. The version field
+///   selects the payload schema: V2 = pre-sharding `IndexLevels` (positions
+///   only); V3 = current layout with optional shard btrees per cell; V4 = a
+///   `bincode`-serialized [`SideWalState`] followed by the V3 payload. Using
 ///   `u64::MAX` as the discriminator works because the first field of the
 ///   V1 layout is `last_position: u64`, which would only take the value
 ///   `u64::MAX` in a pathological/corrupt file — never in a real database.
 ///
-/// Writers always emit their instantiation's version; readers detect the
-/// sentinel and accept only that version (plus, for the native instantiation,
-/// the legacy V2/V1 layouts it can migrate).
+/// Writers emit their instantiation's version: native V4 when the snapshot
+/// may hold generation-flagged positions (see [`SideWalState`]) and V3
+/// otherwise, a version-carrying instantiation its own version. Readers detect
+/// the sentinel and accept only their instantiation's version (plus, for the
+/// native instantiation, the V4 side-WAL layout and the legacy V2/V1 layouts
+/// it can migrate). A binary that does not know side WALs stops at the V4
+/// version number instead of resolving flagged positions against the main WAL,
+/// where they read as garbage-collected records.
 const CONTROL_REGION_V2_SENTINEL: u64 = u64::MAX;
 const CONTROL_REGION_V2_VERSION: u32 = 2;
 const CONTROL_REGION_V3_VERSION: u32 = 3;
+const CONTROL_REGION_V4_VERSION: u32 = 4;
 const CONTROL_REGION_V2_HEADER_LEN: usize = 12;
 
 /// Named refusal message for the index-format gate (plan I9): the control
@@ -41,6 +49,124 @@ const CONTROL_REGION_V2_HEADER_LEN: usize = 12;
 /// byte cut and a hybrid batch version are not interchangeable, so either side
 /// refuses the other's file instead of reinterpreting it.
 pub(crate) const CONTROL_REGION_VERSION_MISMATCH: &str = "control region version mismatch";
+
+/// What a control region records about the side WALs its snapshot points
+/// into. Present exactly when a side WAL held bytes at the store, which is
+/// when the snapshot may hold generation-flagged positions.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)] // Reachable through `ControlRegion`, which tools/tideconsole reads
+pub struct SideWalState {
+    /// `Config::wal_generations` the flagged positions are encoded with.
+    wal_generations: u8,
+    /// Durable watermark of each side WAL at the store, indexed by
+    /// `generation - 1`. Every flagged position in the snapshot lies below
+    /// the watermark of its generation.
+    watermarks: Vec<u64>,
+    /// The key spaces that have had records promoted to a side WAL: the
+    /// only ones whose levels can hold a flagged position.
+    promoted_keyspaces: Vec<KeySpace>,
+    /// The files of each side WAL that were reclaimed, indexed by
+    /// `generation - 1`: no position in the snapshot points into one, and a
+    /// database opened from this control region neither needs them nor
+    /// keeps them.
+    reclaimed_files: Vec<Vec<WalFileId>>,
+}
+
+impl SideWalState {
+    /// The state to store next to a snapshot taken with the side WALs at
+    /// `watermarks`, after records of `promoted_keyspaces` were promoted.
+    /// `None` while every side WAL is empty: no position can point into
+    /// one, and the control region stays readable by a binary that does not
+    /// know side WALs.
+    pub(crate) fn for_store(
+        wal_generations: u8,
+        watermarks: Vec<u64>,
+        promoted_keyspaces: Vec<KeySpace>,
+        reclaimed_files: Vec<Vec<WalFileId>>,
+    ) -> Option<Self> {
+        assert_eq!(
+            watermarks.len() + 1,
+            wal_generations as usize,
+            "one watermark per side WAL"
+        );
+        if watermarks.iter().all(|watermark| *watermark == 0) {
+            return None;
+        }
+        Some(Self {
+            wal_generations,
+            watermarks,
+            promoted_keyspaces,
+            reclaimed_files,
+        })
+    }
+
+    /// The reclaimed files of side WAL `generation` (1-based).
+    pub fn reclaimed_files(&self, generation: u8) -> &[WalFileId] {
+        self.reclaimed_files
+            .get(generation as usize - 1)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The key spaces that had records promoted to a side WAL when the
+    /// control region was stored.
+    pub fn promoted_keyspaces(&self) -> &[KeySpace] {
+        &self.promoted_keyspaces
+    }
+
+    pub fn wal_generations(&self) -> u8 {
+        self.wal_generations
+    }
+
+    /// Durable watermark of side WAL `generation` (1-based) at the store; 0
+    /// for a generation the storing database did not have.
+    pub fn watermark(&self, generation: u8) -> u64 {
+        self.watermarks
+            .get(generation as usize - 1)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Whether a database with this state can be opened with
+    /// `wal_generations`; the error says why not.
+    ///
+    /// Every side WAL that holds records must still be configured, and the
+    /// positions stored for it must decode to the same generation and
+    /// offset. The generation id occupies the `Config::generation_bits`
+    /// bits below the flag bit, so under another id width only the
+    /// positions of generation 1 (id 0) keep their meaning. A side WAL that
+    /// holds nothing has no position pointing into it and does not restrict
+    /// the value.
+    pub(crate) fn check_wal_generations(&self, wal_generations: u8) -> Result<(), String> {
+        if wal_generations == self.wal_generations {
+            return Ok(());
+        }
+        let stored_bits = Config::generation_bits_for(self.wal_generations);
+        let bits = Config::generation_bits_for(wal_generations);
+        for (idx, watermark) in self.watermarks.iter().enumerate() {
+            if *watermark == 0 {
+                continue;
+            }
+            let generation = idx as u8 + 1;
+            if generation >= wal_generations {
+                return Err(format!(
+                    "generation {generation} holds records and would not be configured"
+                ));
+            }
+            // The highest offset a position of this generation can have. If
+            // it decodes unchanged every lower one does: the id bits are the
+            // same for all of them and a lower offset has no higher bit set.
+            let highest = *watermark - 1;
+            let stored = WalPosition::encode_offset(generation, highest, stored_bits);
+            if WalPosition::decode_offset(stored, bits) != (generation, highest) {
+                return Err(format!(
+                    "positions of generation {generation} are stored with a {stored_bits}-bit \
+                     generation id and would be read with a {bits}-bit one"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(bound = "C: IndexCut")]
@@ -56,14 +182,14 @@ pub struct ControlRegion<C: IndexCut = LastProcessed> {
     /// predate the shape file.
     #[serde(default)]
     keyspace_names: Vec<String>,
+    /// Not part of the V3 payload: a V4 file carries it ahead of the payload.
+    #[serde(skip)]
+    side_wals: Option<SideWalState>,
 }
 
 pub(crate) struct ControlRegionStore<C: IndexCut = LastProcessed> {
     path: PathBuf,
     last_position: C,
-    /// Test hook run after the rename and before the directory sync.
-    #[cfg(test)]
-    after_rename_hook: Option<Box<dyn Fn() + Send>>,
 }
 
 /// Set of index WAL files that should be force-relocated because their
@@ -139,6 +265,40 @@ impl RelocateFiles {
     }
 }
 
+impl ControlRegion<LastProcessed> {
+    /// Every on-disk index-blob position the serialized control region
+    /// `bytes` references, read without checking it against a key shape.
+    pub(crate) fn index_positions(bytes: &[u8]) -> io::Result<Vec<WalPosition>> {
+        let control_region = Self::deserialize_any_version(bytes)?;
+        Ok(control_region.snapshot.iter_valid_val_positions().collect())
+    }
+
+    /// `Config::wal_generations` recorded in the control region file at
+    /// `path`: `Some` when the file carries side-WAL state, `None` when it
+    /// does not or does not exist. Reads only the head of the file.
+    pub(crate) fn stored_wal_generations(path: &Path) -> io::Result<Option<u8>> {
+        let mut file = match File::open(path) {
+            Ok(file) => BufReader::new(file),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let mut header = [0u8; CONTROL_REGION_V2_HEADER_LEN];
+        match file.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+            Err(err) => return Err(err),
+        }
+        let sentinel = u64::from_le_bytes(header[..8].try_into().unwrap());
+        let version = u32::from_le_bytes(header[8..].try_into().unwrap());
+        if sentinel != CONTROL_REGION_V2_SENTINEL || version != CONTROL_REGION_V4_VERSION {
+            return Ok(None);
+        }
+        let side_wals: SideWalState = bincode::deserialize_from(&mut file)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        Ok(Some(side_wals.wal_generations))
+    }
+}
+
 impl<C: IndexCut> ControlRegion<C> {
     pub fn new_empty(key_shape: &KeyShape) -> Self {
         let snapshot =
@@ -151,6 +311,7 @@ impl<C: IndexCut> ControlRegion<C> {
             last_position: C::NONE,
             snapshot,
             keyspace_names,
+            side_wals: None,
         }
     }
 
@@ -158,6 +319,7 @@ impl<C: IndexCut> ControlRegion<C> {
         snapshot: LargeTableContainer<SnapshotEntryData<C>>,
         last_position: C,
         key_shape: &KeyShape,
+        side_wals: Option<SideWalState>,
     ) -> Self {
         let keyspace_names = key_shape
             .iter_ks()
@@ -167,6 +329,7 @@ impl<C: IndexCut> ControlRegion<C> {
             snapshot,
             last_position,
             keyspace_names,
+            side_wals,
         }
     }
 
@@ -191,8 +354,9 @@ impl<C: IndexCut> ControlRegion<C> {
     }
 
     /// Deserializes a control region from bytes written by *this*
-    /// instantiation, transparently handling V1 (pre-levels) and V2
-    /// (pre-sharding `IndexLevels`) formats for the native cut.
+    /// instantiation, transparently handling V1 (pre-levels), V2 (pre-sharding
+    /// `IndexLevels`), V3 and V4 (V3 with the side-WAL state ahead of it)
+    /// formats for the native cut.
     ///
     /// V1 control regions are migrated on read: each single-position cell
     /// becomes a one-level `IndexLevels`. V2 control regions are migrated
@@ -222,14 +386,26 @@ impl<C: IndexCut> ControlRegion<C> {
                 if version == C::CONTROL_REGION_VERSION {
                     return bincode::deserialize::<ControlRegion<C>>(payload).map_err(invalid);
                 }
-                // The legacy native layouts carry a `u64` byte frontier, so
-                // only the native instantiation can migrate them.
-                if version == CONTROL_REGION_V2_VERSION
-                    && C::CONTROL_REGION_VERSION == CONTROL_REGION_V3_VERSION
-                {
-                    let v2: legacy_v2::ControlRegionV2 =
-                        bincode::deserialize(payload).map_err(invalid)?;
-                    return v2.migrate();
+                // The legacy native layouts carry a byte frontier, and V4
+                // carries the side-WAL state ahead of the V3 payload.
+                if C::CONTROL_REGION_VERSION == CONTROL_REGION_V3_VERSION {
+                    match version {
+                        CONTROL_REGION_V4_VERSION => {
+                            let mut payload = payload;
+                            let side_wals: SideWalState =
+                                bincode::deserialize_from(&mut payload).map_err(invalid)?;
+                            let mut control_region: ControlRegion<C> =
+                                bincode::deserialize(payload).map_err(invalid)?;
+                            control_region.side_wals = Some(side_wals);
+                            return Ok(control_region);
+                        }
+                        CONTROL_REGION_V2_VERSION => {
+                            let v2: legacy_v2::ControlRegionV2 =
+                                bincode::deserialize(payload).map_err(invalid)?;
+                            return v2.migrate();
+                        }
+                        _ => {}
+                    }
                 }
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
@@ -348,6 +524,12 @@ impl<C: IndexCut> ControlRegion<C> {
     pub fn last_index_wal_position(&self) -> Option<WalPosition> {
         self.snapshot.iter_valid_val_positions().max()
     }
+
+    /// The side-WAL state stored with this control region, `None` when its
+    /// snapshot cannot hold a generation-flagged position.
+    pub fn side_wals(&self) -> Option<&SideWalState> {
+        self.side_wals.as_ref()
+    }
 }
 
 impl<C: IndexCut> ControlRegionStore<C> {
@@ -355,24 +537,23 @@ impl<C: IndexCut> ControlRegionStore<C> {
         Self {
             path,
             last_position: control_region.last_position,
-            #[cfg(test)]
-            after_rename_hook: None,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_after_rename_hook(&mut self, hook: Box<dyn Fn() + Send>) {
-        self.after_rename_hook = Some(hook);
-    }
-
-    /// Durably replaces the control region file. When this returns, a crash
-    /// reopens this control region, so the caller may then delete files that
-    /// only the previous control region references.
+    /// Stores a control region. `side_wals` is the state of the side WALs
+    /// the snapshot was taken against (see [`SideWalState::for_store`]).
+    ///
+    /// The control region is durable when this returns: the file is synced
+    /// before it is renamed into place, and the rename is synced through
+    /// the directory. Callers delete what only the previous control region
+    /// pointed at right afterwards (main-WAL files, index files, reclaimed
+    /// side-WAL files), so a power loss must not bring that one back.
     pub fn store(
         &mut self,
         snapshot: LargeTableContainer<SnapshotEntryData<C>>,
         last_position: C,
         key_shape: &KeyShape,
+        side_wals: Option<SideWalState>,
         metrics: &Metrics,
     ) {
         assert!(
@@ -380,28 +561,40 @@ impl<C: IndexCut> ControlRegionStore<C> {
             "control region last_position regressed: new={last_position:?} < old={:?}",
             self.last_position,
         );
-        let control_region = ControlRegion::new(snapshot, last_position, key_shape);
-        // Versioned layout: sentinel + version + bincode payload. See the
-        // comment on `CONTROL_REGION_V2_SENTINEL` for the rationale.
+        let control_region = ControlRegion::new(snapshot, last_position, key_shape, side_wals);
+        // Sentinel + version + payload; with side-WAL state the native payload
+        // is V4, the state followed by the V3 payload. See the comment on
+        // `CONTROL_REGION_V2_SENTINEL` for the rationale.
         let mut serialized = Vec::with_capacity(CONTROL_REGION_V2_HEADER_LEN + 4 * 1024);
         serialized.extend_from_slice(&CONTROL_REGION_V2_SENTINEL.to_le_bytes());
-        serialized.extend_from_slice(&C::CONTROL_REGION_VERSION.to_le_bytes());
+        if C::CONTROL_REGION_VERSION == CONTROL_REGION_V3_VERSION {
+            match &control_region.side_wals {
+                Some(side_wals) => {
+                    serialized.extend_from_slice(&CONTROL_REGION_V4_VERSION.to_le_bytes());
+                    bincode::serialize_into(&mut serialized, side_wals)
+                        .expect("Failed to serialize side WAL state");
+                }
+                None => {
+                    serialized.extend_from_slice(&CONTROL_REGION_V3_VERSION.to_le_bytes());
+                }
+            }
+        } else {
+            assert!(
+                control_region.side_wals.is_none(),
+                "side WAL state is native-only"
+            );
+            serialized.extend_from_slice(&C::CONTROL_REGION_VERSION.to_le_bytes());
+        }
         bincode::serialize_into(&mut serialized, &control_region)
             .expect("Failed to serialize control region");
         let temp_file = self.path.with_extension(".bak");
-        // The data must be durable before the rename can expose it.
-        fs::File::create(&temp_file)
-            .and_then(|mut file| {
-                file.write_all(&serialized)?;
-                file.sync_all()
-            })
-            .unwrap_or_else(|e| {
-                panic!(
-                    "Failed to write control region file {}: {}",
-                    temp_file.display(),
-                    e
-                )
-            });
+        Self::write_synced(&temp_file, &serialized).unwrap_or_else(|e| {
+            panic!(
+                "Failed to write control region file {}: {}",
+                temp_file.display(),
+                e
+            )
+        });
         metrics
             .snapshot_written_bytes
             .inc_by(serialized.len() as u64);
@@ -413,29 +606,31 @@ impl<C: IndexCut> ControlRegionStore<C> {
                 e
             )
         });
-        #[cfg(test)]
-        if let Some(hook) = &self.after_rename_hook {
-            hook();
-        }
-        // Make the new name durable. Until then a crash can reopen the
-        // previous control region, which can reference files the caller
-        // deletes after this call.
-        let directory = self.path.parent().unwrap_or_else(|| {
+        Self::sync_directory_of(&self.path).unwrap_or_else(|e| {
             panic!(
-                "Control region file {} has no parent directory",
-                self.path.display()
+                "Failed to sync the directory of control region file {}: {}",
+                self.path.display(),
+                e
             )
         });
-        fs::File::open(directory)
-            .and_then(|directory| directory.sync_all())
-            .unwrap_or_else(|e| {
-                panic!(
-                    "Failed to sync control region directory {}: {}",
-                    directory.display(),
-                    e
-                )
-            });
         self.last_position = last_position;
+    }
+
+    /// Writes `bytes` to a new file at `path` and syncs it.
+    fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut file = File::create(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    /// Syncs the directory holding `path`, which makes a rename of `path`
+    /// durable.
+    fn sync_directory_of(path: &Path) -> io::Result<()> {
+        let directory = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        File::open(directory)?.sync_all()
     }
 
     /// The path to the control region file
@@ -544,6 +739,7 @@ mod legacy_v2 {
                 last_position,
                 snapshot: LargeTableContainer { data },
                 keyspace_names: self.keyspace_names,
+                side_wals: None,
             })
         }
     }
@@ -632,6 +828,7 @@ mod legacy_v1 {
                 last_position,
                 snapshot: LargeTableContainer { data },
                 keyspace_names: self.keyspace_names,
+                side_wals: None,
             })
         }
     }
@@ -692,9 +889,12 @@ mod tests {
         cr.last_position = LastProcessed::new_test(100);
 
         let mut store = ControlRegionStore::new(path.clone(), &cr);
-        store.store(cr.snapshot, cr.last_position, &shape, &Metrics::new());
+        store.store(cr.snapshot, cr.last_position, &shape, None, &Metrics::new());
 
+        assert_eq!(stored_version(&path), CONTROL_REGION_V3_VERSION);
+        assert_eq!(ControlRegion::stored_wal_generations(&path).unwrap(), None);
         let read_cr = ControlRegion::<LastProcessed>::read(&path, &shape).unwrap();
+        assert_eq!(read_cr.side_wals(), None);
         assert_eq!(read_cr.last_position, LastProcessed::new_test(100));
         let entry0 = read_cr.snapshot.data[0]
             .get(&CellId::Integer(0))
@@ -710,6 +910,122 @@ mod tests {
         assert!(entry1.levels.is_sharded());
         assert_eq!(entry1.levels.shards(), &shard_btree);
         assert_eq!(entry1.last_processed, LastProcessed::new_test(43));
+    }
+
+    /// The version number of the control region file at `path`.
+    fn stored_version(path: &Path) -> u32 {
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            CONTROL_REGION_V2_SENTINEL
+        );
+        u32::from_le_bytes(bytes[8..12].try_into().unwrap())
+    }
+
+    #[test]
+    fn side_wal_state_is_stored_as_v4() {
+        let dir = tempdir::TempDir::new("cr_v4_roundtrip").unwrap();
+        let path = dir.path().join("cr");
+        let shape = tiny_shape();
+
+        let mut cr = ControlRegion::new_empty(&shape);
+        cr.snapshot.data[0].insert(
+            CellId::Integer(0),
+            SnapshotEntryData::from_levels(
+                IndexLevels::single(WalPosition::test_value(7777)),
+                LastProcessed::new_test(42),
+            ),
+        );
+        let reclaimed = vec![vec![WalFileId::new_for_test(0), WalFileId::new_for_test(2)]];
+        let side_wals =
+            SideWalState::for_store(3, vec![4096, 0], vec![KeySpace(0)], reclaimed.clone());
+        assert!(side_wals.is_some());
+
+        let mut store = ControlRegionStore::new(path.clone(), &cr);
+        store.store(
+            cr.snapshot,
+            LastProcessed::new_test(100),
+            &shape,
+            side_wals.clone(),
+            &Metrics::new(),
+        );
+
+        // The version number is what stops a binary that predates side WALs.
+        assert_eq!(stored_version(&path), CONTROL_REGION_V4_VERSION);
+        assert_eq!(
+            ControlRegion::stored_wal_generations(&path).unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            ControlRegion::stored_wal_generations(&dir.path().join("missing")).unwrap(),
+            None
+        );
+        let read_cr = ControlRegion::<LastProcessed>::read(&path, &shape).unwrap();
+        assert_eq!(read_cr.side_wals(), side_wals.as_ref());
+        let side_wals = read_cr.side_wals().unwrap();
+        assert_eq!(side_wals.wal_generations(), 3);
+        assert_eq!(side_wals.watermark(1), 4096);
+        assert_eq!(side_wals.watermark(2), 0);
+        assert_eq!(side_wals.promoted_keyspaces(), [KeySpace(0)]);
+        assert_eq!(side_wals.reclaimed_files(1), reclaimed[0]);
+        assert_eq!(side_wals.reclaimed_files(2), []);
+        assert_eq!(read_cr.last_position, LastProcessed::new_test(100));
+        let entry = read_cr.snapshot.data[0]
+            .get(&CellId::Integer(0))
+            .expect("cell 0 exists");
+        assert_eq!(entry.levels.latest(), Some(WalPosition::test_value(7777)));
+        assert_eq!(entry.last_processed, LastProcessed::new_test(42));
+    }
+
+    #[test]
+    fn side_wal_state_restricts_wal_generations() {
+        let state = |wal_generations: u8, watermarks: &[u64]| {
+            SideWalState::for_store(wal_generations, watermarks.to_vec(), vec![], vec![]).unwrap()
+        };
+        let allowed = |state: &SideWalState, wal_generations: u8| {
+            state.check_wal_generations(wal_generations).is_ok()
+        };
+
+        // Records in generation 1 only: its id is 0 under every width, so
+        // any value that keeps generation 1 opens.
+        let g1_only = state(2, &[4096]);
+        assert!(!allowed(&g1_only, 1), "generation 1 must stay configured");
+        for wal_generations in [2, 3, 4, 5, 9, 255] {
+            assert!(allowed(&g1_only, wal_generations), "{wal_generations}");
+        }
+        let g1_of_five = state(5, &[4096, 0, 0, 0]);
+        for wal_generations in [2, 3, 4, 5, 6] {
+            assert!(allowed(&g1_of_five, wal_generations), "{wal_generations}");
+        }
+
+        // Records in generation 2, stored with a 1-bit id (3 generations).
+        let g2 = state(3, &[4096, 8192]);
+        assert!(allowed(&g2, 3));
+        assert!(!allowed(&g2, 2), "generation 2 must stay configured");
+        assert!(!allowed(&g2, 4), "a 2-bit id reads generation 2 as 3");
+
+        // Records in generation 3, stored with a 2-bit id (4 generations):
+        // 5 generations use the same width, 3 and 6 do not.
+        let g3 = state(4, &[0, 0, 8192]);
+        assert!(allowed(&g3, 5));
+        assert!(!allowed(&g3, 3));
+        assert!(!allowed(&g3, 6));
+
+        // An offset that needs the bit a wider id takes.
+        let high_offset = state(2, &[(1 << 62) + 1]);
+        assert!(allowed(&high_offset, 2));
+        assert!(!allowed(&high_offset, 3));
+    }
+
+    #[test]
+    fn empty_side_wals_have_no_state() {
+        assert_eq!(SideWalState::for_store(1, vec![], vec![], vec![]), None);
+        assert_eq!(SideWalState::for_store(3, vec![0, 0], vec![], vec![]), None);
+        // A key space marked before its first copy reached the side WAL.
+        assert_eq!(
+            SideWalState::for_store(2, vec![0], vec![KeySpace(0)], vec![]),
+            None
+        );
     }
 
     #[test]
@@ -845,11 +1161,11 @@ mod tests {
     /// reader refuses a foreign version *before* parsing, without pulling the
     /// distributed crate into native tests.
     #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug, Serialize, Deserialize)]
-    struct VersionFourCut(u64);
+    struct VersionFiveCut(u64);
 
-    impl IndexCut for VersionFourCut {
+    impl IndexCut for VersionFiveCut {
         const NONE: Self = Self(0);
-        const CONTROL_REGION_VERSION: u32 = 4;
+        const CONTROL_REGION_VERSION: u32 = 5;
 
         fn saturating_lag(self, later: Self) -> u64 {
             later.0.saturating_sub(self.0)
@@ -867,20 +1183,26 @@ mod tests {
             path.to_path_buf(),
             &ControlRegion::new_empty(shape),
         );
-        store.store(snapshot, LastProcessed::new_test(9), shape, &Metrics::new());
+        store.store(
+            snapshot,
+            LastProcessed::new_test(9),
+            shape,
+            None,
+            &Metrics::new(),
+        );
     }
 
     /// I9, one direction: a batch-version instantiation must refuse a native
     /// V3 file instead of reading the `u64` frontier as a batch version.
     #[test]
-    fn version_four_instantiation_refuses_v3_region() {
+    fn version_five_instantiation_refuses_v3_region() {
         let dir = tempdir::TempDir::new("cr_refuse_v3").unwrap();
         let path = dir.path().join("cr");
         let shape = tiny_shape();
         write_v3_region(&path, &shape);
 
-        let err = ControlRegion::<VersionFourCut>::read(&path, &shape)
-            .expect_err("a V4 instantiation must refuse a V3 file");
+        let err = ControlRegion::<VersionFiveCut>::read(&path, &shape)
+            .expect_err("a V5 instantiation must refuse a V3 file");
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(
             err.to_string().contains(CONTROL_REGION_VERSION_MISMATCH),
@@ -889,28 +1211,28 @@ mod tests {
         assert!(err.to_string().contains("version 3"), "got: {err}");
     }
 
-    /// I9, other direction: the native instantiation must refuse a V4 file.
+    /// I9, other direction: the native instantiation must refuse a V5 file.
     #[test]
-    fn native_instantiation_refuses_v4_region() {
-        let dir = tempdir::TempDir::new("cr_refuse_v4").unwrap();
+    fn native_instantiation_refuses_v5_region() {
+        let dir = tempdir::TempDir::new("cr_refuse_v5").unwrap();
         let path = dir.path().join("cr");
         let shape = tiny_shape();
 
-        // A V4 header with an empty payload: the version check must fire before
+        // A V5 header with an empty payload: the version check must fire before
         // any attempt to deserialize it as a native payload.
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&CONTROL_REGION_V2_SENTINEL.to_le_bytes());
-        bytes.extend_from_slice(&VersionFourCut::CONTROL_REGION_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&VersionFiveCut::CONTROL_REGION_VERSION.to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
 
         let err = ControlRegion::<LastProcessed>::read(&path, &shape)
-            .expect_err("the native instantiation must refuse a V4 file");
+            .expect_err("the native instantiation must refuse a V5 file");
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(
             err.to_string().contains(CONTROL_REGION_VERSION_MISMATCH),
             "expected the named I9 refusal, got: {err}"
         );
-        assert!(err.to_string().contains("version 4"), "got: {err}");
+        assert!(err.to_string().contains("version 5"), "got: {err}");
     }
 
     #[test]

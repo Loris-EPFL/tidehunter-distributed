@@ -1,10 +1,32 @@
 use super::*;
 use crate::distributed::codec::Mutation;
-use crate::distributed::types::{BatchId, BatchVersion};
+use crate::distributed::types::BatchVersion;
 use crate::key_shape::KeyType;
 
+/// Log offset the test frames are written at.
+const OFFSET: u64 = 4096;
+
+fn stream() -> Stream {
+    Stream {
+        database: [1; 16],
+        partition: 0,
+        epoch: 2,
+    }
+}
+
+/// The frame of `group` at `OFFSET` of `stream()`.
+fn frame_of(group: &CompleteGroup) -> Vec<u8> {
+    let mut frame = vec![0xa5; group.len()];
+    group.encode_into(&stream(), OFFSET, &mut frame).unwrap();
+    frame
+}
+
+fn decode(frame: impl Into<Bytes>) -> Result<CompleteGroup, GroupError> {
+    CompleteGroup::accept(&stream(), OFFSET, frame.into())
+}
+
 #[test]
-fn live_in_place_encoder_matches_canonical_frames_for_group_shapes() {
+fn live_frame_encoder_matches_the_sealed_copy_for_group_shapes() {
     let sizes = [0, 1, 7, 8, 1024, 4088, 4089, 65536];
     let bl = BatchLimits {
         max_operations: 16,
@@ -26,16 +48,14 @@ fn live_in_place_encoder_matches_canonical_frames_for_group_shapes() {
                     } else {
                         variant
                     }];
+                    let version = BatchVersion {
+                        epoch: 2,
+                        sequence: index as u64,
+                    };
                     CompleteBatch::new(
                         &shape,
-                        BatchId {
-                            database: [1; 16],
-                            operation: [index as u8; 16],
-                        },
-                        BatchVersion {
-                            epoch: 2,
-                            sequence: index as u64,
-                        },
+                        [1; 16],
+                        version,
                         vec![Mutation::Put {
                             keyspace,
                             key: Bytes::from(vec![index as u8; 32]),
@@ -46,54 +66,55 @@ fn live_in_place_encoder_matches_canonical_frames_for_group_shapes() {
                     .unwrap()
                 })
                 .collect();
-            let canonical = CompleteGroup::new_live(&shape, batches.clone(), bl, gl).unwrap();
-            let frame = LiveFrame::new(&shape, batches, bl, gl).unwrap();
+            let context = format!("count={count} variant={variant}");
+            let group = CompleteGroup::new(&shape, batches.clone(), bl, gl).unwrap();
+            let frame = LiveFrame::new(batches, gl).unwrap();
             let mut encoded = vec![0xa5; frame.len()];
-            frame.encode_into(&mut encoded).unwrap();
-            assert_eq!(
-                encoded,
-                canonical.live_frame().unwrap(),
-                "count={count} variant={variant}"
-            );
+            frame.encode_into(&stream(), OFFSET, &mut encoded).unwrap();
+            assert_eq!(encoded, frame_of(&group), "{context}");
             assert_eq!(
                 frame.batch_offsets().collect::<Vec<_>>(),
-                canonical.batch_offsets()
+                group.batch_offsets(),
+                "{context}"
             );
-            let payload = CrcFrame::read_from_slice(&encoded, 0).unwrap();
-            let decoded = CompleteGroup::decode_slice(&shape, payload, bl, gl).unwrap();
-            assert_eq!(decoded.batch_offsets(), canonical.batch_offsets());
-            assert_eq!(decoded.batches().len(), count);
+            let decoded = decode(encoded).unwrap();
+            assert_eq!(decoded.batch_offsets(), group.batch_offsets(), "{context}");
+            assert_eq!(decoded.batches().len(), count, "{context}");
         }
     }
 }
 
 #[test]
-fn live_in_place_validates_without_taking_an_encoding_buffer() {
-    let (bl, gl) = limits();
-    let shape = shape();
+fn live_frame_validates_without_taking_an_encoding_buffer() {
+    let (_, gl) = limits();
     let a = batch(1, 1);
     assert!(matches!(
-        LiveFrame::new(&shape, vec![a.clone(), a.clone()], bl, gl),
-        Err(GroupError::DuplicateIdentity)
+        LiveFrame::new(vec![a.clone(), a.clone()], gl),
+        Err(GroupError::Order)
     ));
     assert!(matches!(
-        LiveFrame::new(&shape, vec![a.clone(), batch(2, 1)], bl, gl),
-        Err(GroupError::DuplicateVersion)
+        LiveFrame::new(vec![a.clone(), batch(2, 1)], gl),
+        Err(GroupError::Order)
+    ));
+    assert!(matches!(
+        LiveFrame::new(vec![batch(1, 2), a.clone()], gl),
+        Err(GroupError::Order)
     ));
     assert!(matches!(
         LiveFrame::new(
-            &shape,
             vec![a.clone()],
-            bl,
             GroupLimits {
-                max_encoded_bytes: GROUP_HEADER_LEN + 16,
+                max_encoded_bytes: 16,
                 ..gl
             }
         ),
         Err(GroupError::TooLarge)
     ));
-    let frame = LiveFrame::new(&shape, vec![a], bl, gl).unwrap();
-    assert_eq!(frame.encode_into(&mut []), Err(GroupError::InvalidFormat));
+    let frame = LiveFrame::new(vec![a], gl).unwrap();
+    assert_eq!(
+        frame.encode_into(&stream(), OFFSET, &mut []),
+        Err(GroupError::InvalidFormat)
+    );
 }
 
 fn shape() -> KeyShape {
@@ -113,25 +134,24 @@ fn limits() -> (BatchLimits, GroupLimits) {
     )
 }
 
-fn batch(id: u8, sequence: u64) -> CompleteBatch {
+/// A put and a delete whose bytes are seeded by `seed`, in epoch 2.
+fn batch(seed: u8, sequence: u64) -> CompleteBatch {
     let shape = shape();
     let keyspace = shape.iter_ks().next().unwrap().id();
+    let version = BatchVersion { epoch: 2, sequence };
     CompleteBatch::new(
         &shape,
-        BatchId {
-            database: [1; 16],
-            operation: [id; 16],
-        },
-        BatchVersion { epoch: 2, sequence },
+        [1; 16],
+        version,
         vec![
             Mutation::Put {
                 keyspace,
-                key: Bytes::from(vec![id; 32]),
-                value: Bytes::from(vec![id; 17]),
+                key: Bytes::from(vec![seed; 32]),
+                value: Bytes::from(vec![seed; 17]),
             },
             Mutation::Delete {
                 keyspace,
-                key: Bytes::from(vec![id.wrapping_add(1); 32]),
+                key: Bytes::from(vec![seed.wrapping_add(1); 32]),
             },
         ],
         limits().0,
@@ -139,72 +159,127 @@ fn batch(id: u8, sequence: u64) -> CompleteBatch {
     .unwrap()
 }
 
-#[test]
-fn live_group_is_canonical_and_crc_covers_padding() {
-    let (bl, gl) = limits();
-    let batches = vec![batch(3, 2), batch(4, 1)];
-    let ordinary = CompleteGroup::new(&shape(), batches.clone(), bl, gl).unwrap();
-    let live = CompleteGroup::new_live(&shape(), batches, bl, gl).unwrap();
-    assert_eq!(ordinary.batch_offsets(), live.batch_offsets());
-    let frame = live.live_frame().unwrap();
-    assert_eq!(frame.len() % LIVE_BLOCK_SIZE, 0);
-    let payload = CrcFrame::read_from_slice(&frame, 0).unwrap();
-    let recovered = CompleteGroup::decode(&shape(), payload.to_vec().into(), bl, gl).unwrap();
-    assert_eq!(recovered.batch_offsets(), live.batch_offsets());
-    let mut bad = payload.to_vec();
-    *bad.last_mut().unwrap() = 1;
-    assert_eq!(
-        CompleteGroup::decode(&shape(), bad.into(), bl, gl).unwrap_err(),
-        GroupError::InvalidPadding
-    );
-    let mut bad = payload.to_vec();
-    bad[11] = 13;
-    assert_eq!(
-        CompleteGroup::decode(&shape(), bad.into(), bl, gl).unwrap_err(),
-        GroupError::InvalidFormat
-    );
-    let mut bad = payload.to_vec();
-    bad.extend_from_slice(&[0; LIVE_BLOCK_SIZE]);
-    assert_eq!(
-        CompleteGroup::decode(&shape(), bad.into(), bl, gl).unwrap_err(),
-        GroupError::TrailingBytes
-    );
-    let mut torn = frame;
-    *torn.last_mut().unwrap() = 1;
-    assert!(CrcFrame::read_from_slice(&torn, 0).is_err());
-    assert!(ordinary.live_frame().is_err());
-    let small = GroupLimits {
-        max_encoded_bytes: 1024,
-        ..gl
-    };
-    let small_live = CompleteGroup::new_live(&shape(), vec![batch(3, 2)], bl, small).unwrap();
-    assert!(small_live.encoded().len() > small.max_encoded_bytes);
-    CompleteGroup::decode(&shape(), small_live.encoded().clone(), bl, small).unwrap();
+/// FNV-1a 64: a stable fingerprint for golden vectors.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
+/// The bytes of batches and of the frames that hold them, record CRCs and
+/// frame CRCs included: a change of either breaks reading an existing log.
 #[test]
-fn complete_group_roundtrips_and_exposes_native_inner_frames() {
+fn golden_batches_and_frames_keep_their_bytes() {
+    let shape = shape();
+    let keyspace = shape.iter_ks().next().unwrap().id();
+    let bytes = |len: usize, seed: u8| {
+        let bytes: Vec<u8> = (0..len)
+            .map(|i| seed.wrapping_add((i * 7 + i / 251) as u8))
+            .collect();
+        Bytes::from(bytes)
+    };
+    let put = |len: usize, seed: u8| Mutation::Put {
+        keyspace,
+        key: bytes(32, seed),
+        value: bytes(len, seed),
+    };
+    let delete = |seed: u8| Mutation::Delete {
+        keyspace,
+        key: bytes(32, seed),
+    };
+    let members = vec![
+        vec![put(0, 1)],
+        vec![put(17, 2)],
+        vec![put(511, 3)],
+        vec![put(1024, 4)],
+        vec![put(4096, 5)],
+        vec![put(4095, 6)],
+        vec![put(16_384, 7)],
+        vec![put(70_000, 8)],
+        vec![put(4096, 9), delete(10), put(10, 11), put(65_536, 12)],
+        vec![put(40, 13), delete(14)],
+        vec![Mutation::DropCells {
+            keyspace,
+            first_cell: crate::cell::CellId::Integer(0),
+            last_cell: crate::cell::CellId::Integer(0),
+        }],
+    ];
+    let batch_limits = BatchLimits {
+        max_operations: 16,
+        max_encoded_bytes: 1 << 20,
+    };
+    let group_limits = GroupLimits {
+        max_batches: 8,
+        max_encoded_bytes: 4 << 20,
+    };
+    let batches: Vec<_> = members
+        .into_iter()
+        .enumerate()
+        .map(|(index, mutations)| {
+            let version = BatchVersion {
+                epoch: 2,
+                sequence: index as u64,
+            };
+            CompleteBatch::new(&shape, [1; 16], version, mutations, batch_limits).unwrap()
+        })
+        .collect();
+    let mut got: Vec<(usize, u64)> = batches
+        .iter()
+        .map(|batch| (batch.encoded().len(), fingerprint(batch.encoded())))
+        .collect();
+    for range in [0..1, 1..4, 4..7, 7..8, 8..11] {
+        let group = batches[range].to_vec();
+        let frame = LiveFrame::new(group, group_limits).unwrap();
+        let mut encoded = vec![0xa5; frame.len()];
+        frame.encode_into(&stream(), OFFSET, &mut encoded).unwrap();
+        got.push((encoded.len(), fingerprint(&encoded)));
+    }
+    assert_eq!(got, GOLDEN, "{got:#018x?}");
+}
+
+/// The batches, then the frame of each group.
+const GOLDEN: [(usize, u64); 16] = [
+    (56, 0x96dc_ac5d_4017_39a2),
+    (73, 0xc6a3_2983_2803_9e27),
+    (567, 0x9550_55c3_21b6_e9be),
+    (1080, 0x94fe_b40a_843d_52bb),
+    (4152, 0x9dae_0248_488e_32d3),
+    (4151, 0x781e_ce0c_67eb_1705),
+    (16440, 0xb35b_9b9b_2912_7fa4),
+    (70056, 0x5b7e_bc1a_3314_736f),
+    (69828, 0xbeb5_e12e_db39_1923),
+    (138, 0x4dec_b49b_caee_133e),
+    (40, 0x9b4c_ecb8_70e0_70dd),
+    (64, 0x04cd_882a_2aea_dd82),
+    (1736, 0x4c1a_3d41_abe7_5d4f),
+    (24752, 0xef00_0c27_a5f1_b3c2),
+    (70064, 0x2aa9_81fb_9454_724e),
+    (70024, 0xf512_5dbd_7be6_d67a),
+];
+
+#[test]
+fn complete_group_frame_is_the_batches_padded_at_their_offsets() {
     let (batch_limits, group_limits) = limits();
-    // Physical grouping does not reorder logical versions or duplicate keys.
-    let batches = vec![batch(3, 2), batch(4, 1)];
-    let expected_size = CompleteGroup::encoded_len_for_batches(&batches).unwrap();
+    let batches = vec![batch(3, 1), batch(4, 2)];
+    let body_len = CompleteGroup::encoded_len_for_batches(&batches).unwrap();
     let group = CompleteGroup::new(&shape(), batches, batch_limits, group_limits).unwrap();
-    assert_eq!(group.encoded().len(), expected_size);
-    let outer = CrcFrame::new(&group);
-    let payload = CrcFrame::read_from_slice(outer.as_ref(), 0).unwrap();
-    let recovered = CompleteGroup::decode(
-        &shape(),
-        Bytes::from(payload.to_vec()),
-        batch_limits,
-        group_limits,
-    )
-    .unwrap();
+    assert_eq!(group.len(), FRAME_HEADER_LEN + body_len);
+    let frame = frame_of(&group);
+    let mut body = Vec::new();
+    for batch in group.batches() {
+        body.extend_from_slice(batch.encoded());
+        body.resize(body.len().next_multiple_of(8), 0);
+    }
+    assert_eq!(&frame[..4], &(body_len as u32).to_be_bytes());
+    assert_eq!(&frame[FRAME_HEADER_LEN..], body.as_slice());
+    let recovered = decode(frame.clone()).unwrap();
+    assert_eq!(recovered.batches().len(), group.batches().len());
     for (i, offset) in recovered.batch_offsets().iter().enumerate() {
+        let offset = *offset as usize;
         assert_eq!(offset % 8, 0);
-        let inner =
-            CrcFrame::read_from_slice(outer.as_ref(), *offset as usize + FRAME_HEADER_LEN).unwrap();
-        assert_eq!(inner, recovered.batches()[i].encoded().as_ref());
-        assert_eq!(recovered.batches()[i].digest(), group.batches()[i].digest());
+        let batch = group.batches()[i].encoded();
+        assert_eq!(&frame[offset..offset + batch.len()], batch.as_ref());
+        assert_eq!(recovered.batches()[i].id(), group.batches()[i].id());
         assert_eq!(
             recovered.batches()[i].mutations(),
             group.batches()[i].mutations()
@@ -213,123 +288,26 @@ fn complete_group_roundtrips_and_exposes_native_inner_frames() {
 }
 
 #[test]
-fn direct_member_encoding_is_byte_identical_to_native_crc_frames() {
-    let (batch_limits, group_limits) = limits();
-    let keyspace = shape().iter_ks().next().unwrap().id();
-    let batches: Vec<_> = [0, 1, 7, 8, 127, 128, 1024]
-        .into_iter()
-        .enumerate()
-        .map(|(n, len)| {
-            CompleteBatch::new(
-                &shape(),
-                BatchId {
-                    database: [1; 16],
-                    operation: [n as u8; 16],
-                },
-                BatchVersion {
-                    epoch: 2,
-                    sequence: n as u64,
-                },
-                vec![Mutation::Put {
-                    keyspace,
-                    key: vec![n as u8; 32].into(),
-                    value: vec![n as u8; len].into(),
-                }],
-                batch_limits,
-            )
-            .unwrap()
-        })
-        .collect();
-    let group = CompleteGroup::new(&shape(), batches, batch_limits, group_limits).unwrap();
-    let mut expected = BytesMut::new();
-    expected.put_slice(MAGIC);
-    expected.put_u16(FORMAT_VERSION);
-    expected.put_u16(0);
-    expected.put_u32(group.batches().len() as u32);
-    for batch in group.batches() {
-        expected.put_slice(CrcFrame::new(batch).as_ref());
-        expected.resize(align(expected.len()).unwrap(), 0);
-    }
-    assert_eq!(group.encoded().as_ref(), expected.as_ref());
-    let recovered = CompleteGroup::decode(
-        &shape(),
-        group.encoded().clone(),
-        batch_limits,
-        group_limits,
-    )
-    .unwrap();
-    for (actual, expected) in recovered.batches().iter().zip(group.batches()) {
-        assert_eq!(actual.mutations(), expected.mutations());
-        assert_eq!(actual.digest(), expected.digest());
-    }
-}
-
-#[test]
-fn decoded_group_detaches_arbitrary_mapped_backing_before_validation() {
-    use std::io::{Seek, SeekFrom, Write};
-    let (bl, gl) = limits();
-    let original = CompleteGroup::new(&shape(), vec![batch(3, 1)], bl, gl).unwrap();
-    let temp = tempdir::TempDir::new("group-owned-decode").unwrap();
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .read(true)
-        .open(temp.path().join("input"))
-        .unwrap();
-    file.write_all(original.encoded()).unwrap();
-    file.sync_all().unwrap();
-    // SAFETY: the mapping's backing length is fixed for this whole test.
-    let map = unsafe { memmap2::MmapOptions::new().map(&file).unwrap() };
-    let mapped = Bytes::from_owner(map);
-    let decoded = CompleteGroup::decode(&shape(), mapped.clone(), bl, gl).unwrap();
-    file.seek(SeekFrom::Start(0)).unwrap();
-    file.write_all(b"X").unwrap();
-    file.sync_all().unwrap();
-    assert_eq!(mapped[0], b'X');
-    assert_eq!(decoded.encoded(), original.encoded());
-    assert_eq!(
-        decoded.batches()[0].mutations(),
-        original.batches()[0].mutations()
-    );
-    assert!(CompleteGroup::decode(&shape(), mapped, bl, gl).is_err());
-}
-
-#[test]
-fn every_outer_and_inner_truncation_rejects_partial_group() {
+fn every_truncation_rejects_partial_group() {
     let (bl, gl) = limits();
     let group = CompleteGroup::new(&shape(), vec![batch(3, 1), batch(4, 2)], bl, gl).unwrap();
-    let mut old_group = group.encoded().to_vec();
-    old_group[..8].copy_from_slice(b"THGROUP1");
-    assert_eq!(
-        CompleteGroup::decode(&shape(), old_group.into(), bl, gl).unwrap_err(),
-        GroupError::InvalidFormat
-    );
-    let outer = CrcFrame::new(&group);
-    for cut in 0..outer.as_ref().len() {
-        assert!(
-            CrcFrame::read_from_slice(&outer.as_ref()[..cut], 0).is_err(),
-            "outer cut {cut}"
-        );
-    }
-    for cut in 0..group.encoded().len() {
-        assert!(
-            CompleteGroup::decode(&shape(), group.encoded().slice(..cut), bl, gl).is_err(),
-            "inner cut {cut}"
-        );
+    let frame = Bytes::from(frame_of(&group));
+    for cut in 0..frame.len() {
+        assert!(decode(frame.slice(..cut)).is_err(), "cut {cut}");
     }
 }
 
 #[test]
-fn identity_version_epoch_and_capacity_validation_happens_before_emit() {
+fn order_epoch_and_capacity_validation_happens_before_emit() {
     let (bl, gl) = limits();
     let b = batch(3, 1);
     assert_eq!(
         CompleteGroup::new(&shape(), vec![b.clone(), b.clone()], bl, gl).unwrap_err(),
-        GroupError::DuplicateIdentity
+        GroupError::Order
     );
     assert_eq!(
         CompleteGroup::new(&shape(), vec![b.clone(), batch(4, 1)], bl, gl).unwrap_err(),
-        GroupError::DuplicateVersion
+        GroupError::Order
     );
     let tiny = GroupLimits {
         max_encoded_bytes: CompleteGroup::encoded_len_for_batches(std::slice::from_ref(&b))
@@ -358,23 +336,25 @@ fn identity_version_epoch_and_capacity_validation_happens_before_emit() {
         .unwrap_err(),
         GroupError::InvalidBatchCount
     );
-    let wrong = CompleteBatch::new(
-        &shape(),
-        BatchId {
-            database: [2; 16],
-            operation: [4; 16],
-        },
-        BatchVersion {
-            epoch: 2,
-            sequence: 2,
-        },
-        b.mutations().to_vec(),
-        bl,
-    )
-    .unwrap();
+    let version = BatchVersion {
+        epoch: 3,
+        sequence: 2,
+    };
+    let other_epoch =
+        CompleteBatch::new(&shape(), [1; 16], version, b.mutations().to_vec(), bl).unwrap();
     assert_eq!(
-        CompleteGroup::new(&shape(), vec![b, wrong], bl, gl).unwrap_err(),
-        GroupError::MixedAuthority
+        CompleteGroup::new(&shape(), vec![b.clone(), other_epoch], bl, gl).unwrap_err(),
+        GroupError::Order
+    );
+    let version = BatchVersion {
+        epoch: 2,
+        sequence: 2,
+    };
+    let other_database =
+        CompleteBatch::new(&shape(), [2; 16], version, b.mutations().to_vec(), bl).unwrap();
+    assert_eq!(
+        CompleteGroup::new(&shape(), vec![b, other_database], bl, gl).unwrap_err(),
+        GroupError::Order
     );
     assert!(CompleteGroup::encoded_member_len(usize::MAX).is_err());
 }
@@ -405,129 +385,267 @@ fn immutable_members_are_revalidated_against_storage_schema_and_limits() {
         GroupError::Batch(CodecError::TooLarge)
     );
 
-    let group = CompleteGroup::new(&shape(), vec![batch(3, 1), batch(4, 2)], bl, gl).unwrap();
-    group.validate_for(&shape(), bl, gl).unwrap();
-    assert!(matches!(
-        group.validate_for(&wrong_shape, bl, gl),
-        Err(GroupError::Batch(CodecError::InvalidKeyLength { .. }))
-    ));
+    let two = || vec![batch(3, 1), batch(4, 2)];
+    let body = CompleteGroup::new(&shape(), two(), bl, gl).unwrap().len() - FRAME_HEADER_LEN;
     assert_eq!(
-        group.validate_for(
+        CompleteGroup::new(
             &shape(),
+            two(),
             bl,
             GroupLimits {
                 max_batches: 1,
                 ..gl
             }
-        ),
-        Err(GroupError::InvalidBatchCount)
+        )
+        .unwrap_err(),
+        GroupError::InvalidBatchCount
     );
     assert_eq!(
-        group.validate_for(
+        CompleteGroup::new(
             &shape(),
+            two(),
             bl,
             GroupLimits {
-                max_encoded_bytes: group.encoded().len() - 1,
+                max_encoded_bytes: body - 1,
                 ..gl
             }
-        ),
-        Err(GroupError::TooLarge)
-    );
-    assert_eq!(
-        group.validate_for(&shape(), fewer, gl),
-        Err(GroupError::Batch(CodecError::InvalidOperationCount))
+        )
+        .unwrap_err(),
+        GroupError::TooLarge
     );
 }
 
 #[test]
-fn corruption_rejected_even_with_recomputed_outer_crc() {
+fn group_decoder_reports_each_defect() {
     let (bl, gl) = limits();
-    let group = CompleteGroup::new(&shape(), vec![batch(3, 1), batch(4, 2)], bl, gl).unwrap();
-    // Corruption of every byte must fail either group structure, member CRC,
-    // digest or canonical padding even if a caller recomputes the outer CRC.
-    for index in 0..group.encoded().len() {
-        let mut bytes = group.encoded().to_vec();
-        bytes[index] ^= 0x80;
-        assert!(
-            CompleteGroup::decode(&shape(), Bytes::from(bytes), bl, gl).is_err(),
-            "byte {index}"
-        );
-    }
-    let mut trailing = group.encoded().to_vec();
-    trailing.extend_from_slice(&[0; 8]);
-    assert_eq!(
-        CompleteGroup::decode(&shape(), Bytes::from(trailing), bl, gl).unwrap_err(),
-        GroupError::TrailingBytes
-    );
-}
-
-#[test]
-fn borrowed_and_owned_group_decoders_enforce_identical_validation() {
-    let (bl, gl) = limits();
-    let group = CompleteGroup::new_live(&shape(), vec![batch(1, 1)], bl, gl).unwrap();
-    let valid = group.encoded().to_vec();
-    let mut bad_crc = valid.clone();
-    bad_crc[GROUP_HEADER_LEN + 8] ^= 1;
+    let group = CompleteGroup::new(&shape(), vec![batch(1, 1)], bl, gl).unwrap();
+    let valid = frame_of(&group);
+    // The batch ends off the 8-byte grid, so the frame ends in padding.
+    assert_ne!(group.batches()[0].encoded().len() % 8, 0);
+    let mut bad_record = valid.clone();
+    let entry_end = group.batch_offsets()[0] as usize + group.batches()[0].encoded().len();
+    bad_record[entry_end - 1] ^= 1;
     let mut bad_padding = valid.clone();
     *bad_padding.last_mut().unwrap() = 1;
     let mut trailing = valid.clone();
-    trailing.push(0);
+    trailing.extend_from_slice(&[0; 8]);
     for (bytes, error) in [
-        (valid, None),
-        (bad_crc, Some(GroupError::InvalidMemberFrame)),
-        (bad_padding, Some(GroupError::InvalidPadding)),
+        (valid.clone(), None),
+        (bad_record, Some(GroupError::Frame(FrameError::RecordCrc))),
+        (bad_padding, Some(GroupError::Frame(FrameError::Malformed))),
         (trailing, Some(GroupError::TrailingBytes)),
     ] {
-        let borrowed = CompleteGroup::decode_slice(&shape(), &bytes, bl, gl);
-        let owned = CompleteGroup::decode(&shape(), Bytes::from(bytes), bl, gl);
         match error {
-            Some(error) => {
-                assert_eq!(borrowed.unwrap_err(), error);
-                assert_eq!(owned.unwrap_err(), error);
-            }
-            None => assert_eq!(borrowed.unwrap().encoded(), owned.unwrap().encoded()),
+            Some(error) => assert_eq!(decode(bytes).unwrap_err(), error),
+            None => assert_eq!(
+                decode(bytes).unwrap().batches()[0].encoded(),
+                group.batches()[0].encoded()
+            ),
         }
+    }
+    // The frame belongs to one log, epoch and offset.
+    for (other_stream, offset) in [
+        (stream(), OFFSET + 8),
+        (
+            Stream {
+                epoch: 3,
+                ..stream()
+            },
+            OFFSET,
+        ),
+        (
+            Stream {
+                database: [2; 16],
+                ..stream()
+            },
+            OFFSET,
+        ),
+    ] {
+        assert_eq!(
+            CompleteGroup::accept(&other_stream, offset, valid.clone().into()).unwrap_err(),
+            GroupError::Frame(FrameError::FrameCrc)
+        );
     }
 }
 
 #[test]
 fn immutable_groups_can_be_decoded_concurrently() {
     let (bl, gl) = limits();
-    let group = std::sync::Arc::new(
-        CompleteGroup::new(&shape(), vec![batch(3, 1), batch(4, 2)], bl, gl).unwrap(),
-    );
+    let group = CompleteGroup::new(&shape(), vec![batch(3, 1), batch(4, 2)], bl, gl).unwrap();
+    let frame = Bytes::from(frame_of(&group));
     std::thread::scope(|scope| {
         for _ in 0..4 {
-            let group = group.clone();
-            scope.spawn(move || {
+            scope.spawn(|| {
                 for _ in 0..16 {
-                    let decoded =
-                        CompleteGroup::decode(&shape(), group.encoded().clone(), bl, gl).unwrap();
-                    assert_eq!(decoded.batches()[1].digest(), group.batches()[1].digest());
+                    let decoded = decode(frame.clone()).unwrap();
+                    assert_eq!(decoded.batch_offsets(), group.batch_offsets());
                 }
             });
         }
     });
 }
 
-/// The header length check lives in `decode_owned`, the function that indexes
-/// the fixed header windows, so every entry point rejects short payloads.
 #[test]
-fn payloads_shorter_than_the_group_header_are_truncated() {
+fn bytes_shorter_than_the_frame_header_are_truncated() {
+    for length in [0, 1, FRAME_HEADER_LEN - 1] {
+        assert_eq!(
+            decode(vec![0u8; length]).unwrap_err(),
+            GroupError::Frame(FrameError::Truncated)
+        );
+    }
+    // A zero header declares no frame.
+    assert_eq!(
+        decode(vec![0u8; FRAME_HEADER_LEN]).unwrap_err(),
+        GroupError::Frame(FrameError::Malformed)
+    );
+}
+
+/// The batches of `frame` at `offsets`, each decoded from its own copy.
+fn copied_member_decode(
+    shape: &KeyShape,
+    frame: &[u8],
+    group: &CompleteGroup,
+    bl: BatchLimits,
+) -> Vec<CompleteBatch> {
+    group
+        .batch_offsets()
+        .iter()
+        .zip(group.batches())
+        .map(|(offset, batch)| {
+            let offset = *offset as usize;
+            let encoded = frame[offset..offset + batch.encoded().len()].to_vec();
+            CompleteBatch::decode(shape, &stream(), Bytes::from(encoded), bl)
+                .expect("member decode")
+        })
+        .collect()
+}
+
+/// The zero-copy group decoder must return exactly what a copying decode of
+/// each member returns, for every group shape, and each batch must be a slice
+/// of the frame rather than a fresh allocation.
+#[test]
+fn owned_decode_is_byte_identical_to_the_copied_member_path() {
+    let bl = BatchLimits {
+        max_operations: 8,
+        max_encoded_bytes: 256 * 1024,
+    };
+    let gl = GroupLimits {
+        max_batches: 32,
+        max_encoded_bytes: 4 * 1024 * 1024,
+    };
+    let shape = shape();
+    let keyspace = shape.iter_ks().next().unwrap().id();
+    let mut checked = 0usize;
+    for count in [1usize, 2, 5, 31] {
+        for value_len in [0usize, 1, 7, 8, 1023, 4088, 4089, 65535] {
+            let batches: Vec<_> = (0..count)
+                .map(|index| {
+                    let version = BatchVersion {
+                        epoch: 2,
+                        sequence: index as u64,
+                    };
+                    CompleteBatch::new(
+                        &shape,
+                        [1; 16],
+                        version,
+                        vec![
+                            Mutation::Put {
+                                keyspace,
+                                key: Bytes::from(vec![index as u8; 32]),
+                                value: Bytes::from(vec![index as u8; value_len]),
+                            },
+                            Mutation::Delete {
+                                keyspace,
+                                key: Bytes::from(vec![(index as u8).wrapping_add(1); 32]),
+                            },
+                        ],
+                        bl,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let context = format!("count={count} value_len={value_len}");
+            let group = CompleteGroup::new(&shape, batches, bl, gl).unwrap();
+            let frame = Bytes::from(frame_of(&group));
+            let copied = copied_member_decode(&shape, &frame, &group, bl);
+            assert!(
+                frame.range_of_slice(copied[0].encoded().as_ref()).is_none(),
+                "the copying oracle must not share the frame: {context}"
+            );
+            let owned = decode(frame.clone()).unwrap();
+            assert_eq!(
+                owned.batch_offsets(),
+                group.batch_offsets(),
+                "member offsets changed for {context}"
+            );
+            assert_eq!(
+                owned.batches().len(),
+                copied.len(),
+                "member count changed for {context}"
+            );
+            for (index, (decoded, copied)) in owned.batches().iter().zip(&copied).enumerate() {
+                let context = format!("batch {index} of {context}");
+                assert_eq!(decoded.id(), copied.id(), "identity changed for {context}");
+                assert_eq!(
+                    decoded.version(),
+                    copied.version(),
+                    "version changed for {context}"
+                );
+                assert_eq!(
+                    decoded.mutations(),
+                    copied.mutations(),
+                    "mutations changed for {context}"
+                );
+                assert_eq!(
+                    decoded.encoded().as_ref(),
+                    copied.encoded().as_ref(),
+                    "payload bytes changed for {context}"
+                );
+                assert!(
+                    frame.range_of_slice(decoded.encoded().as_ref()).is_some(),
+                    "batch payload must slice the frame, not copy: {context}"
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 32, "corpus too small: {checked} groups");
+}
+
+/// The owned decoder keeps every check the copying decoder had: a corrupted
+/// byte must be rejected even when the caller already handed over the bytes.
+#[test]
+fn owned_decode_rejects_every_corrupted_frame_byte() {
     let (bl, gl) = limits();
-    for length in [0, 1, GROUP_HEADER_LEN - 1] {
-        let bytes = vec![0u8; length];
-        assert_eq!(
-            CompleteGroup::decode_slice(&shape(), &bytes, bl, gl).unwrap_err(),
-            GroupError::Truncated
+    let group = CompleteGroup::new(&shape(), vec![batch(3, 1), batch(4, 2)], bl, gl).unwrap();
+    let frame = frame_of(&group);
+    for index in 0..frame.len() {
+        let mut bytes = frame.clone();
+        bytes[index] ^= 0x80;
+        assert!(
+            decode(bytes).is_err(),
+            "byte {index} of the frame must be rejected"
         );
+    }
+}
+
+/// The frame CRC does not cover entry bytes: only the record CRC can catch a
+/// changed entry, on the zero-copy path too.
+#[test]
+fn owned_decode_checks_every_record_crc_behind_a_valid_frame_crc() {
+    let (bl, gl) = limits();
+    let group = CompleteGroup::new(&shape(), vec![batch(3, 1)], bl, gl).unwrap();
+    let frame = frame_of(&group);
+    let descriptors = group.batches()[0].record_descriptors().to_vec();
+    for descriptor in descriptors {
+        let mut bytes = frame.clone();
+        let entry_end = group.batch_offsets()[0] as usize
+            + descriptor.offset as usize
+            + descriptor.len as usize;
+        bytes[entry_end - 1] ^= 1;
         assert_eq!(
-            CompleteGroup::decode(&shape(), Bytes::from(bytes.clone()), bl, gl).unwrap_err(),
-            GroupError::Truncated
-        );
-        assert_eq!(
-            CompleteGroup::decode_owned(&shape(), Bytes::from(bytes), bl, gl).unwrap_err(),
-            GroupError::Truncated
+            decode(bytes).unwrap_err(),
+            GroupError::Frame(FrameError::RecordCrc)
         );
     }
 }

@@ -20,12 +20,14 @@ fn defaults_are_suis_production_values() {
     assert_eq!(config.unload_jitter_pct, 30);
     assert_eq!(config.num_flusher_threads, 4);
     assert_eq!(config.wal_file_size, 10 * 1024 * 1024 * 1024);
-    assert_eq!(config.relocation_max_reclaim_pct, 100);
+    assert_eq!(config.relocation_max_reclaim_pct, 5);
+    assert_eq!(config.relocation_stripe_bytes, 64 * 1024 * 1024 * 1024);
     assert_eq!(config.index_min_occupancy_pct, 15);
     assert_eq!(config.open_lock_retry_timeout, Duration::from_secs(5));
     assert!(!config.direct_io);
     assert!(!config.sync_flush);
     assert!(config.metrics_enabled);
+    assert_eq!(config.memory_gauge_interval_secs, 0);
     assert!(!config.batch_compression_requested());
 }
 
@@ -35,8 +37,10 @@ fn to_native_config_carries_every_index_field() {
         frag_size: 32 * 1024 * 1024,
         max_dirty_keys: 64,
         num_flusher_threads: 2,
+        commit_pool_size: 3,
         index_auto_shard_threshold: Some(1024),
         snapshot_unload_threshold: 42,
+        memory_gauge_interval_secs: 7,
         ..HybridIndexConfig::default()
     };
 
@@ -46,9 +50,10 @@ fn to_native_config_carries_every_index_field() {
     assert_eq!(native.num_flusher_threads, 2);
     assert_eq!(native.index_auto_shard_threshold, Some(1024));
     assert_eq!(native.snapshot_unload_threshold, 42);
+    assert_eq!(native.memory_gauge_interval_secs, 7);
     assert_eq!(
-        native.commit_pool_size, 0,
-        "value-batch pool is not the index"
+        native.commit_pool_size, 3,
+        "the hybrid commit pool size maps to the native batch-commit pool"
     );
     assert!(native.batch_codec.is_none());
     assert!(native.compressed_batch_cache_bytes.is_none());
@@ -60,12 +65,22 @@ fn from_native_preserves_index_fields_and_reports_compression() {
     native.batch_codec = Some(BatchCodec::Lz4);
     native.compressed_batch_cache_bytes = Some(1024);
     native.num_flusher_threads = 3;
+    native.relocation_max_reclaim_pct = 17;
+    native.relocation_stripe_bytes = 8 * 1024 * 1024;
 
+    native.memory_gauge_interval_secs = 11;
     let hybrid = HybridIndexConfig::from_native(&native);
     assert_eq!(hybrid.frag_size, native.frag_size);
     assert_eq!(hybrid.max_dirty_keys, native.max_dirty_keys);
+    assert_eq!(hybrid.memory_gauge_interval_secs, 11);
     assert_eq!(hybrid.num_flusher_threads, 3);
     assert_eq!(hybrid.wal_file_size, native.wal_file_size);
+    assert_eq!(hybrid.relocation_max_reclaim_pct, 17);
+    assert_eq!(hybrid.relocation_stripe_bytes, 8 * 1024 * 1024);
+    assert_eq!(
+        hybrid.to_native_config().relocation_stripe_bytes,
+        8 * 1024 * 1024
+    );
     assert!(hybrid.batch_compression_requested());
     assert!(
         hybrid
@@ -101,6 +116,10 @@ fn an_empty_section_uses_the_defaults() {
     let defaults = HybridIndexConfig::default();
     assert_eq!(decoded.frag_size, defaults.frag_size);
     assert_eq!(decoded.max_dirty_keys, defaults.max_dirty_keys);
+    assert_eq!(
+        decoded.memory_gauge_interval_secs, 0,
+        "a missing memory gauge interval uses the 0 s default"
+    );
 }
 
 #[test]
@@ -222,31 +241,40 @@ fn a_default_shard_threshold_must_fit_the_fragment_it_is_derived_from() {
         .expect("disabling auto-sharding has no ceiling");
 }
 
-/// Both native strategies open. `IndexBased` names native's cell walk and the
-/// coordinator implements it, so it is configuration the hybrid runs, not a
-/// request it substitutes or refuses.
+/// The hybrid runs one WAL-based pass, so a configuration that asks for
+/// native's index-based cell walk is refused at open rather than silently
+/// running the other strategy. The default and an explicit `WalBased` open.
 #[test]
-fn both_relocation_strategies_are_accepted_at_open() {
+fn index_based_relocation_is_refused_at_open() {
     use crate::relocation::RelocationStrategy;
+    use std::io;
 
-    for target in [
-        RelocationStrategy::WalBased,
-        RelocationStrategy::IndexBased(None),
-        RelocationStrategy::IndexBased(Some(4096)),
-    ] {
+    for target in [None, Some(4096)] {
         let config = HybridIndexConfig {
-            relocation_strategy: target,
+            relocation_strategy: RelocationStrategy::IndexBased(target),
             ..HybridIndexConfig::default()
         };
-        config
+        let error = config
             .validate()
-            .unwrap_or_else(|error| panic!("{target:?} must open, got: {error:?}"));
+            .expect_err("IndexBased must be refused, not substituted by WalBased");
         assert_eq!(
-            HybridIndexConfig::from_native(&config.to_native_config()).relocation_strategy,
-            target,
-            "the strategy survives the native configuration round trip"
+            error.kind(),
+            io::ErrorKind::InvalidInput,
+            "the refusal is a configuration error: {error:?}"
+        );
+        assert!(
+            error
+                .message()
+                .contains("index relocation_strategy IndexBased is not supported"),
+            "the error names the refused field: {error:?}"
         );
     }
+    HybridIndexConfig {
+        relocation_strategy: RelocationStrategy::WalBased,
+        ..HybridIndexConfig::default()
+    }
+    .validate()
+    .expect("WalBased is the only supported strategy");
 }
 
 #[test]

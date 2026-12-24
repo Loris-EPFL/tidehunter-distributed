@@ -115,7 +115,7 @@ class GoldenProducer(unittest.TestCase):
 
 class OwnerHostProducer(unittest.TestCase):
     def setUp(self):
-        self.durability = {'tier': 'native', 'max_unsynced_age_ms': None, 'max_pending_completions': 1024}
+        self.durability = {'tier': 'native', 'max_pending_completions': 1024}
         self.prepared = {'host': {'max_epochs': 4, 'wal_prewrite': False}, 'limits': {},
                          'tls': {'transport': {'kind': 'tcp'}, 'ca': '/tls/ca', 'cert': '/tls/cert', 'key': '/tls/key'},
                          'durability': self.durability, 'history_persistence': 'wal_replay'}
@@ -293,26 +293,37 @@ class HarnessFixesProducer(unittest.TestCase):
         root = temporary_directory(self)
         fixture = 'experiments/sui-mainnet/fixture/manifest.json'
         inputs = {fixture: write_json(root / fixture, {'format_version': 1})}
-        jobs = [{'case_kind': 'mainnet_replay', 'case_id': 'cap', 'repeat': 0}]
+        jobs = [{'case_kind': 'mainnet_replay', 'case_id': 'cap', 'repeat': 0,
+                 'backend': 'native', 'keys': 4096, 'value_size': 1024,
+                 'batch_size': 32, 'client_shards': 1, 'repetitions': 4096,
+                 'native_wal_geometry': 'small'}]
         inputs['q1-replay-jobs.json'] = write_json(root / 'q1-replay-jobs.json', jobs)
-        workload = sha256(json.dumps([inputs[fixture], {'case_kind': 'mainnet_replay'}],
+        measured = {k: v for k, v in jobs[0].items() if k not in ('case_id', 'repeat')}
+        workload = sha256(json.dumps([inputs[fixture], measured],
                                     sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        mem = 'evidence/cgroup-memory.json'
+        shape_fields = {name: measured[name] for name in
+                        ('backend', 'keys', 'value_size', 'batch_size',
+                         'client_shards', 'repetitions', 'native_wal_geometry')}
+        shape = sha256(json.dumps({'fixture_sha256': inputs[fixture], **shape_fields},
+                                  sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        mem = 'evidence/replay-memory.json'
         peak, cap = 24 * 1024**3, 32 * 1024**3
-        evidence = {'admission': {'workload_sha256': workload, 'cap_bytes': cap, 'qualified_peak_bytes': None},
+        evidence = {'admission': {'workload_sha256': workload, 'memory_workload_sha256': shape,
+                                  'cap_bytes': cap, 'qualified_peak_bytes': None},
                     'measurement_completed': True, 'client': {'available': True, 'samples': [
                         {'memory.max': cap, 'memory.current': peak, 'memory.peak': peak,
                          'memory.events': {'max': 0, 'high': 0, 'oom': 0}}]}}
-        policy = {'cap_mib': 32 * 1024, 'workloads': {workload: {'qualified_peak_bytes': peak, 'evidence': []}}}
+        envelope = {'case_id': 'cap', 'window': 'unit', 'job': measured, 'artifact': evidence}
+        policy = {'cap_mib': 32 * 1024, 'workloads': {shape: {'qualified_peak_bytes': peak, 'evidence': []}}}
         spec = {'inputs': inputs, 'cases': [{'id': CAPACITY}]}
         def seal():
-            inputs[mem] = write_json(root / mem, evidence)
-            policy['workloads'][workload]['evidence'] = [{'path': mem, 'sha256': inputs[mem]}]
+            inputs[mem] = write_json(root / mem, envelope)
+            policy['workloads'][shape]['evidence'] = [{'path': mem, 'sha256': inputs[mem]}]
             inputs['q1-replay-memory.json'] = write_json(root / 'q1-replay-memory.json', policy)
         def admit():
             return replay_memory_binding(root, spec, gcp_runtime.admit_replay_memory)
         seal()
-        self.assertEqual(admit(), (32 * 1024, {workload: peak}))
+        self.assertEqual(admit(), (32 * 1024, {shape: peak}))
         policy['cap_mib'] = 29 * 1024
         seal()
         with self.assertRaisesRegex(ValueError, '25% headroom'):
