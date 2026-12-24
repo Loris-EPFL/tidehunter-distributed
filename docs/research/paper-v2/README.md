@@ -64,6 +64,9 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    `readpool.unified max-thread-count = 2` and `apply-pool-size = 1`, Kvrocks
    with `workers 2` (`experiments/kv-comparison/industry_service.py`, since
    `bab3c260d` of 3 November; the same line is in the 17 November package).
+   The limits hold for the storage servers of all seven stores in the exports of
+   3 and 7 November (FoundationDB's separate control process on the coordinator
+   had 1 processor and 6144 MiB).
    Sources, under `checkpoint-work/` of the project root (deployment exports of
    each run unless said otherwise):
    - 3 November: `gcp-manual-run-b35a62e24b47faaf/priority-exports/nofile-recovery-2/controller.tar.gz`

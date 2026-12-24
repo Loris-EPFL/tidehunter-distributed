@@ -61,7 +61,7 @@ mainnet snapshot takes \val{restore.d.minutes} minutes, against
 \val{cmp.read.distributed.1024.p50}~\us{} and a 4~KiB write
 \val{cmp.write.distributed.4096.p50}~\us, against
 \val{cmp.read.valkey_rdma.1024.p50} and \val{cmp.write.valkey_rdma.4096.p50}~\us{}
-for Valkey over RDMA.\caveat{The comparison with one machine uses six machines
+for Valkey over RDMA with the settings used here.\caveat{The comparison with one machine uses six machines
 with five data disks against one machine with one disk.}
 \end{abstract}
 
@@ -114,7 +114,8 @@ point read and makes a single writer slower. Under heavy write load, five owners
 write faster than one machine: at 16~KiB with 16 callers, the distributed store
 writes \val{times.16k.write-c16} times as fast. With data in memory, its
 median latency for small values is above that of Valkey over RDMA and below
-that of the disk-based stores we measured (Section~\ref{sec:eval-compare}).
+that of the disk-based stores we measured, with the settings used here
+(Section~\ref{sec:eval-compare}).
 
 This paper makes three contributions:
 \begin{itemize}
