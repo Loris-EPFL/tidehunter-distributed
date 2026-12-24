@@ -191,6 +191,17 @@ class MatchedSettingsTest(unittest.TestCase):
             "desktop_rehearsal")
         self.assertTrue(result["matched"], result)
 
+    def test_max_pending_bytes_differing_from_the_job_is_refused(self):
+        native = native_evidence("sui_w2_w2n", "live/checkpoints")
+        document = distributed_document(
+            "sui_w2_w2n", "live/checkpoints",
+            remote_edits={"max_pending_bytes": 256 * 1024**2})
+        for requested, matched in ((256 * 1024**2, True), (4000 * 1024**2, False)):
+            document["requested_max_pending_bytes"] = requested
+            result = settings.compare_arm_evidence(
+                native, settings.load_distributed_evidence(document), "sui_w2_w2n")
+            self.assertEqual(result["matched"], matched, result["errors"])
+
     def test_sui_perpetual_maps_double(self):
         self.assertEqual(
             settings.profile_values("sui_w2_w2n", "live/store/perpetual")["max_maps"],

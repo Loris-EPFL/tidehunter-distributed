@@ -884,6 +884,7 @@ def load_distributed_evidence(effective, *, binary=None, binary_sha256=None,
         "remote_database_config": remote,
         "shape": shape,
         "owners": effective.get("owners"),
+        "requested_max_pending_bytes": effective.get("requested_max_pending_bytes"),
         "binary_sha256": (binary_sha256 if binary_sha256 is not None
                           else effective.get("binary_sha256", binary_sha256_of(binary))),
         "workload": dict(workload if workload is not None
@@ -1080,6 +1081,11 @@ def compare_arm_evidence(native, distributed, profile):
     errors = _validate_fields(native_config, index, remote)
     errors.extend(_validate_owner_settings(remote, distributed.get("shape"),
                                            distributed.get("owners")))
+    requested = distributed.get("requested_max_pending_bytes")
+    if requested is not None and remote.get("max_pending_bytes") != requested:
+        errors.append(
+            f"distributed max_pending_bytes is {remote.get('max_pending_bytes')!r}, "
+            f"the job set {requested!r}")
     if remote.get("read_cache_bytes") != 0:
         errors.append(
             "distributed read_cache_bytes must be 0: native has no coordinator "
