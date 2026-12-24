@@ -149,7 +149,13 @@ def make_new_jobs(repeats, repeat_estimate_seconds=None):
                 jobs.append(job)
     if len(jobs) != repeats * 38:
         raise AssertionError("unexpected job count")
-    return jobs
+    return [{key: value for key, value in job.items() if not key.startswith("_")}
+            for job in jobs]
+
+
+def labels_for(jobs):
+    """Merged-file label by case_id for clean runtime jobs."""
+    return {job["case_id"]: _label(job) for job in jobs}
 
 
 def _load_old_standard_fixture():
@@ -352,7 +358,10 @@ def preflight(jobs, labels, diffs, repeats, repeat_estimate_seconds=None):
             continue
         changed = {item["field"] for item in d["changed_fields"]}
         allowed = {"case_id", "durability_tier", "native_durability", "native_read_width",
-                   "read_lanes"}  # removed legacy distributed native_durability is allowed too
+                   "read_lanes", "repeat_estimate_seconds"}
+        # repeat_estimate_seconds is the reviewed repeat-boundary guard field;
+        # selection/owner_count/value_cache_size are added by the launch
+        # selection after this matrix builder and are reported separately.
         unexpected = changed - allowed
         if unexpected:
             failures.append(f"{d['case_id_new']} old diff unexpected fields {sorted(unexpected)}")
@@ -407,10 +416,9 @@ def main():
         parser.error("repeats must be 3..5")
     jobs = make_new_jobs(args.repeats, args.repeat_estimate_seconds)
     diffs = old_reconstruction_diff(jobs, args.populations, args.f2b)
-    labels = {job["case_id"]: job["_label"] for job in jobs}
-    required_cases = {job["case_id"] for job in jobs if job["_required_repeat"]}
-    jobs = [{key: value for key, value in job.items() if not key.startswith("_")}
-            for job in jobs]
+    labels = labels_for(jobs)
+    required_cases = {job["case_id"] for job in jobs
+                      if job["repeat"] < REQUIRED_REPEATS}
     args.output.mkdir(parents=True, exist_ok=True)
     preflight_result = preflight(jobs, labels, diffs, args.repeats, args.repeat_estimate_seconds)
     summary = {
