@@ -999,6 +999,7 @@ impl TableInner {
     }
 
     /// Pins `cut`, clamping promotion for as long as the latch lives (I6).
+    #[cfg(test)]
     pub(crate) fn pin_cut(&self, cut: BatchVersion) -> CutLatch {
         self.cuts.pin_cut(cut)
     }

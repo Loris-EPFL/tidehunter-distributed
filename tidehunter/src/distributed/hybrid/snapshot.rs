@@ -16,9 +16,10 @@
 //!
 //! Ordering that must not be rearranged:
 //!
-//! 1. a cut latch is pinned across both passes, so promotion cannot walk past
-//!    the head this pass stores (native's flush frontier cannot pass
-//!    `last_processed` for the same reason);
+//! 1. the pass pins no cut, as native: flushes requested while it runs read the
+//!    live frontier, so the dirty overlay keeps native's bound. A captured cell
+//!    frontier and its blob may therefore lie above the head; the store is
+//!    gated on the highest of them, and records it as `stored_head`;
 //! 2. both passes run unconditionally, so a stalled cut still force-flushes
 //!    stale cells, relocates and collects garbage exactly as native does;
 //! 3. the cut the region names is native's `replay_from` — the minimum
@@ -208,10 +209,11 @@ pub(crate) struct StoredSnapshot {
 ///
 /// `durable` is the store's durability gate, native's value WAL sync before the
 /// region. A pass that will store calls it after pass 2 captured every cell,
-/// with the exclusive version the region names through (its head, which covers
-/// the drop floor, the captured cell frontiers and the relocation copies):
-/// `Ok(true)` once the owners synced it, `Ok(false)` when the pass must store
-/// nothing. No latch or region lock is held while it runs.
+/// with the exclusive version the region names through (its head, the drop
+/// floor, the captured cell frontiers and the relocation copies), which is
+/// fixed by then: writes that arrive later do not move it. `Ok(true)` once the
+/// owners synced it, `Ok(false)` when the pass must store nothing. No region
+/// lock is held while it runs.
 pub(crate) fn rebuild_control_region(
     table: &HybridTable,
     force_store: bool,
@@ -226,9 +228,7 @@ pub(crate) fn rebuild_control_region(
     let _single_flight = table.pass_lock().lock();
     let stored = table.stored_cut();
     // The head this pass stores at. It is `min(applied, lowest held latch)`
-    // raised to the stored head, so it never moves back. Pinning the clamp at exactly this value keeps the
-    // two cuts from being compared: every cell frontier the snapshot captures is
-    // at or below the pin, whatever `last_processed()` reports before or after.
+    // raised to the stored head, so it never moves back.
     let head = table.stored_target();
     #[cfg(test)]
     table.run_pass_pause();
@@ -260,10 +260,6 @@ pub(crate) fn rebuild_control_region(
             replay_from: stored_serving_replay_from(table),
         });
     }
-    // Pin the clamp across both passes. Without it the frontier advances while
-    // the pass runs, and the region would name flushed cells above its head.
-    let latch = table.pin_cut(head);
-
     let large_table = table.large_table();
     let loader = table.loader();
     let index_wal = loader.index_wal();
@@ -383,8 +379,8 @@ pub(crate) fn rebuild_control_region(
     // the owner drain, and so the stored fronts) at the cell's own frontier makes
     // recovery replay it, with no extra flush: the byte-distance windows above
     // stay exactly native's, and a cell that stays dirty only holds the cut back
-    // until the next stale-cell flush, as in native. The pin keeps every cell
-    // frontier at or below `head`, so the cap is a guard rather than a rule.
+    // until the next stale-cell flush, as in native. A cell flushed while the
+    // pass ran has a frontier above `head`; the cap keeps the cut at the head.
     let cut = head.min(snapshot.replay_from);
     // The no-op decision gates only the durable proof, the drain, the store and
     // the unlink: both passes above always run, so a stalled cut still
@@ -440,14 +436,14 @@ pub(crate) fn rebuild_control_region(
     // What the caller sees as the promotion frontier: the cut on the ordinary
     // path, the relocation clamp on a same-cut forced store.
     let stored_promotion = if forced_same_cut { flush_frontier } else { cut };
-    // Native syncs the value WAL here. The blobs hold entries below the flush
-    // frontier, which the head covers, and re-points to relocation copies. Only
+    // Native syncs the value WAL here. The blobs hold entries below their cells'
+    // captured frontiers, which may pass the head, and re-points to relocation
+    // copies; `named_through` covers both. Only
     // this pass holder drains the streams or writes the region, and the
-    // captured data does not change, so the latch and the region lock are free
-    // while the owners sync.
+    // captured data does not change, so the region lock is free while the
+    // owners sync.
     drop(snapshot_timer);
     drop(region);
-    drop(latch);
     if !durable(named_through)? {
         let region = table.region().lock();
         return Ok(StoredSnapshot {
@@ -508,7 +504,10 @@ pub(crate) fn rebuild_control_region(
         table.locations().stored(),
         byte_counter,
         published_floor,
-        stored_head,
+        // Through every captured frontier, not only the head: the blobs this
+        // region names may hold writes up to it, and the open refuses a
+        // recovered end below it.
+        named_through,
     );
     // Fail closed: a region over the stream or cell bound is never written
     // (and never truncated), so the previous region stays authoritative.
