@@ -2,6 +2,13 @@
 use super::strict_json::{Strict, read_stream};
 use super::*;
 
+impl R1EventLog {
+    /// Events counted as lost so far.
+    fn lost(&self) -> u64 {
+        self.inner.state.lock().lost
+    }
+}
+
 fn config(root: &Path, max_events: u64) -> R1EventConfig {
     R1EventConfig {
         case_output: root.to_owned(),

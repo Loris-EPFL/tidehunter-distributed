@@ -3155,13 +3155,6 @@ impl RemoteDatabase {
         }
     }
 
-    /// One native snapshot pass: flushes the cells that are stale by value-byte
-    /// distance and stores one control region when the flush frontier advanced.
-    /// The pass outcome ([`StoredSnapshot`]) is crate-internal; callers outside
-    /// the crate only need to know the pass succeeded.
-    pub fn flush_index(&self) -> Result<(), LocalDbError> {
-        self.core.flush_index().map(|_| ())
-    }
     pub fn recovery_stats(&self) -> RecoveryStats {
         self.core.stats.recovery()
     }

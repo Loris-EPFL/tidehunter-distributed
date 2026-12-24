@@ -66,9 +66,11 @@ archived files; and one reconnect controller (`tcp/live_archive.rs`,
 `nvmeof/target_accounting.rs`). The controllers of the previous open are
 deleted before the plan. The coordinator and each RDMA owner read `max_mr` and
 `max_qp` from `ibv_devinfo -v` of the device with a GID of their address (the
-weakest device when none names it, as on iWARP), and keep one QP back. An RDMA
-owner that cannot read them does not start. On irdma the limits are 16,383 MRs
-and 2,044 QPs. A TCP owner checks no budget.
+weakest device when none names it, as on iWARP and InfiniBand), and keep one QP
+back. The coordinator takes the device on its route to the first owner, so
+reaching owners over a second card with smaller limits can exceed them. An RDMA
+owner that cannot read its limits does not start. On irdma the limits are
+16,383 MRs and 2,044 QPs. A TCP owner checks no budget.
 
 When the plan does not fit, the open shrinks the queues only as far as needed:
 fewer archive I/O queues, then shallower archive queues down to 16, then fewer

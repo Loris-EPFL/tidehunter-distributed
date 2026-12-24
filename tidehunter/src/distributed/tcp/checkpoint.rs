@@ -44,18 +44,6 @@ impl Client {
         }
     }
 
-    pub fn retire_wal_files(
-        &mut self,
-        authority_epoch: u64,
-        epoch: u64,
-        files: Vec<u64>,
-    ) -> Result<(), TcpError> {
-        match self.retire_files_if_idle(authority_epoch, epoch, files)? {
-            RetirementResult::Completed => Ok(()),
-            RetirementResult::Busy => Err(TcpError::new("retirement controller is in use")),
-        }
-    }
-
     pub(crate) fn retire_files_if_idle(
         &mut self,
         authority_epoch: u64,

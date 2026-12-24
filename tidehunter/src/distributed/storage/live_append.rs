@@ -1,9 +1,59 @@
 //! Test writer of a live log: what the coordinator and the owner's adoption do
 //! for one frame.
 use super::*;
-use crate::distributed::nvmeof::live_storage::{LiveGroupDescriptor, LiveWriteExtent};
+use crate::distributed::nvmeof::live_storage::LiveWriteExtent;
 use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LiveBatchSummary {
+    pub id: BatchId,
+    pub version: BatchVersion,
+    pub encoded_len: u32,
+    pub descriptor_count: u32,
+}
+
+/// One frame as the tests describe it to adoption and receipts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LiveGroupDescriptor {
+    /// Complete native outer CRC frame size, including canonical padding.
+    pub frame_len: u32,
+    /// Outer frame CRC over the padded group payload.
+    pub frame_crc: u32,
+    pub batches: Vec<LiveBatchSummary>,
+}
+
+impl LiveGroupDescriptor {
+    /// Construct metadata and exact bytes together so their CRC cannot diverge.
+    pub(crate) fn from_group(
+        group: &CompleteGroup,
+        stream: &Stream,
+        offset: u64,
+    ) -> Result<(Self, Vec<u8>), GroupError> {
+        let mut frame = vec![0; group.len()];
+        group.encode_into(stream, offset, &mut frame)?;
+        let batches = group
+            .batches()
+            .iter()
+            .map(|batch| {
+                Ok(LiveBatchSummary {
+                    id: batch.id(),
+                    version: batch.version(),
+                    encoded_len: u32::try_from(batch.encoded().len())
+                        .map_err(|_| GroupError::TooLarge)?,
+                    descriptor_count: u32::try_from(batch.record_descriptors().len())
+                        .map_err(|_| GroupError::TooLarge)?,
+                })
+            })
+            .collect::<Result<Vec<_>, GroupError>>()?;
+        let descriptor = Self {
+            frame_len: u32::try_from(frame.len()).map_err(|_| GroupError::TooLarge)?,
+            frame_crc: crate::distributed::frame::header_crc(&frame),
+            batches,
+        };
+        Ok((descriptor, frame))
+    }
+}
 
 /// Leased-route position for a frame of `span` bytes: the open extent when the
 /// frame fits, otherwise the next extent after closing the open one behind a

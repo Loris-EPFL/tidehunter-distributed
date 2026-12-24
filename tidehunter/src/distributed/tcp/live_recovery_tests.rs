@@ -1,9 +1,38 @@
 //! The replay deadline, and the lost-controller rule of the read path.
 
-use super::{RecoveryControl, RecoveryStage, expired_message};
+use super::{Client, RecoveryControl, RecoveryPage, RecoveryStage, TcpError, expired_message};
 use crate::distributed::nvmeof::live_namespace::retryable_lost_read;
 use std::io;
 use std::time::Duration;
+
+impl Client {
+    /// [`Client::replay_live_wal_page_controlled`] with the connect timeout as
+    /// its deadline.
+    pub(crate) fn replay_live_wal_page(
+        &mut self,
+        authority_epoch: u64,
+        source_epoch: u64,
+        from: u64,
+        limit: usize,
+        require_end: u64,
+    ) -> Result<RecoveryPage, TcpError> {
+        let timeout = self
+            .live_config
+            .as_ref()
+            .map_or(Duration::from_secs(30), |config| {
+                Duration::from_millis(config.connect_timeout_ms)
+            });
+        let control = RecoveryControl::new(timeout);
+        self.replay_live_wal_page_controlled(
+            authority_epoch,
+            source_epoch,
+            from,
+            limit,
+            require_end,
+            &control,
+        )
+    }
+}
 
 #[test]
 fn recovery_retries_a_lost_controller_but_never_a_live_read_verdict() {

@@ -32,6 +32,7 @@ impl WriteCore {
     /// snapshot pass, which stores only what the owners synced. A wait that
     /// ends first is returned to the caller; any other failed pass is
     /// fail-stop, as native's snapshot thread is.
+    #[cfg(test)]
     pub(in crate::distributed::remote_db) fn flush_index(
         self: &Arc<Self>,
     ) -> Result<StoredSnapshot, LocalDbError> {

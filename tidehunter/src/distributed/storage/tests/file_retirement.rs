@@ -2,8 +2,8 @@
 //! retirement crash cuts against a no-GC control, and the prepared grant
 //! staying independent of maintenance.
 use super::*;
-use crate::distributed::nvmeof::live_storage::LiveGroupDescriptor;
 use crate::distributed::storage::file_retirement::CrashCut;
+use crate::distributed::storage::live_append::LiveGroupDescriptor;
 use crate::distributed::storage::retired_files::RetiredFiles;
 use crate::distributed::storage::wal_replay::FRAME_BOUNDARY;
 

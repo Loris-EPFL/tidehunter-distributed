@@ -1,10 +1,8 @@
 //! Real final-inode leased frames: prefix authority, close, and crash replay.
 use super::*;
 use crate::distributed::durability::DurabilityConfig;
-use crate::distributed::nvmeof::live_storage::{
-    LiveGroupDescriptor, LiveWriteExtent, extend_live_receipt_digest,
-};
-use crate::distributed::storage::live_append::tail_marker_offset;
+use crate::distributed::nvmeof::live_storage::{LiveWriteExtent, extend_live_receipt_digest};
+use crate::distributed::storage::live_append::{LiveGroupDescriptor, tail_marker_offset};
 use crate::distributed::test_bounds::PROGRESS_CAP;
 
 mod leased_declared_invalid_frames_cases;
