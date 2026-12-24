@@ -1,0 +1,140 @@
+"""The full store comparison as data: value sizes, stores, cells, fleets and cost.
+
+    python3 store_matrix.py            prints the case list and the cost table
+"""
+import store_trial
+
+REPEATS = 3
+MEASURED_STORES = ("tidehunter", "tidehunter-tcp", "kvrocks", "kvrocks-blob", "tikv",
+                   "aerospike", "garnet", "valkey", "tidehunter-single")
+# Only these write a batch atomically. The others have no such call (RawKV and
+# cluster slots split a batch), and the client refuses to present a split batch
+# as one; their write-batch cells do not exist.
+ATOMIC_BATCH_STORES = ("tidehunter", "tidehunter-tcp")
+# Data bytes per value size (plan section 10): 256 B fits in memory.
+DATA_BYTES = {256: 32_000_000_000, 1024: 360_000_000_000, 4096: 360_000_000_000,
+              16384: 360_000_000_000, 65536: 240_000_000_000}
+# Kvrocks separates values from 4 KiB (`min_blob_size`).
+BLOB_FROM = 4096
+# The share of `maxmemory` the Valkey data set may fill, so that no write meets
+# the limit: no eviction and no swap.
+VALKEY_FILL = 0.85
+# Per key beside the value: the object, the dictionary entry and the key.
+VALKEY_KEY_OVERHEAD = 128
+# Assumed fill rates in keys per second at 4 KiB, for the time table only.
+ASSUMED_FILL = {"tikv": 45_000}
+ASSUMED_FILL_OTHER = 100_000
+# Start and removal of one store, beside its fill and cells.
+CASE_OVERHEAD_SECONDS = 600
+CELL_GAP_SECONDS = 10
+VM_USD_PER_HOUR = 3.287109973
+CEILING_FACTOR = 14500 / 11834
+# A fleet starts in about a quarter of an hour and keeps a quarter to export.
+FLEET_OVERHEAD_SECONDS = 1800
+MAX_FLEET_HOURS = 6
+FLEET_VMS = {"single": 1}
+
+
+def jemalloc_class(size):
+    """The bytes jemalloc hands out for a request: four classes per doubling."""
+    if size <= 128:
+        return max(8, -(-size // 16) * 16)
+    step = 1 << ((size - 1).bit_length() - 3)
+    return -(-size // step) * step
+
+
+def valkey_keys(value_size):
+    """The largest data set three Valkey servers hold safely, never more than
+    the other stores'."""
+    per_key = jemalloc_class(value_size + 8) + VALKEY_KEY_OVERHEAD
+    room = int(store_trial.STORAGE_HOSTS * store_trial.VALKEY_MEMORY_MIB * 1024**2 * VALKEY_FILL)
+    # A round million: the limit is an estimate.
+    keys = room // per_key // 1_000_000 * 1_000_000
+    return min(keys, store_trial.keys_for(value_size, DATA_BYTES[value_size]))
+
+
+def keys_of(store, value_size):
+    if store == "valkey":
+        return valkey_keys(value_size)
+    return store_trial.keys_for(value_size, DATA_BYTES[value_size])
+
+
+def stores_of(value_size):
+    return tuple(store for store in MEASURED_STORES
+                 if store != "kvrocks-blob" or value_size >= BLOB_FROM)
+
+
+def cells_of(value_size, store):
+    """Every cell `REPEATS` times, then, at 4 KiB, the long overwrite once."""
+    block = [cell for cell in store_trial.block_cells(value_size)
+             if store in ATOMIC_BATCH_STORES or not cell["mix"]["put_batch"]]
+    short = [cell for cell in block if cell["seconds"] < store_trial.LONG_OVERWRITE_SECONDS]
+    repeated = [{**cell, "name": f"{cell['name']}-r{repeat}"}
+                for repeat in range(1, REPEATS + 1) for cell in short]
+    return repeated + [cell for cell in block if cell not in short]
+
+
+def jobs(selection, value_size, stores=None):
+    """The cases of one value size. A store without an adapter yet is left out."""
+    import store_trial_case
+    return [store_trial_case.make_job(selection, f"C{value_size}-{store}", store, value_size,
+                                      keys_of(store, value_size), cells_of(value_size, store))
+            for store in (stores or stores_of(value_size)) if store in store_trial.STORES]
+
+
+def case_hours(store, value_size):
+    """Estimated hours of one store at one value size (see the assumptions)."""
+    rate = ASSUMED_FILL.get(store, ASSUMED_FILL_OTHER)
+    if value_size > 4096:
+        rate = rate * 4096 // value_size
+    cells = cells_of(value_size, store)
+    seconds = (keys_of(store, value_size) // rate + CASE_OVERHEAD_SECONDS
+               + sum(cell["seconds"] + CELL_GAP_SECONDS for cell in cells))
+    return seconds / 3600
+
+
+def fleets(value_sizes=(4096, 256, 1024, 16384, 65536)):
+    """Cases in order, packed into fleets of at most `MAX_FLEET_HOURS`. The
+    single-node line has one machine, so it has fleets of its own."""
+    packed = []
+    for vms in (1 + store_trial.STORAGE_HOSTS, FLEET_VMS["single"]):
+        for value_size in value_sizes:
+            open_fleet = None
+            for store in stores_of(value_size):
+                if (store == "tidehunter-single") != (vms == FLEET_VMS["single"]):
+                    continue
+                hours = case_hours(store, value_size)
+                limit = MAX_FLEET_HOURS - FLEET_OVERHEAD_SECONDS / 3600
+                if open_fleet is None or open_fleet["case_hours"] + hours > limit:
+                    open_fleet = {"value_size": value_size, "vms": vms, "cases": [], "case_hours": 0.0}
+                    packed.append(open_fleet)
+                open_fleet["cases"].append(store)
+                open_fleet["case_hours"] += hours
+    for fleet in packed:
+        hours = fleet["case_hours"] + FLEET_OVERHEAD_SECONDS / 3600
+        fleet["expected_hours"] = hours
+        fleet["reservation_hours"] = min(MAX_FLEET_HOURS, int(hours * 1.3) + 1)
+        fleet["expected_usd"] = fleet["vms"] * hours * VM_USD_PER_HOUR
+        fleet["ceiling_usd"] = (fleet["vms"] * fleet["reservation_hours"] * VM_USD_PER_HOUR
+                                * CEILING_FACTOR)
+    return packed
+
+
+def main():
+    total = [0.0, 0.0]
+    print(f"{'size':>6} {'VMs':>3} {'hours':>5} {'resv':>4} {'USD':>7} {'ceil':>7}  stores")
+    for fleet in fleets():
+        total[0] += fleet["expected_usd"]
+        total[1] += fleet["ceiling_usd"]
+        print(f"{fleet['value_size']:>6} {fleet['vms']:>3} {fleet['expected_hours']:>5.1f} "
+              f"{fleet['reservation_hours']:>4} {fleet['expected_usd']:>7.0f} "
+              f"{fleet['ceiling_usd']:>7.0f}  {' '.join(fleet['cases'])}")
+    print(f"total expected USD {total[0]:.0f}, ceiling USD {total[1]:.0f}")
+    for size in DATA_BYTES:
+        print(f"{size}: {len(cells_of(size, 'tidehunter'))} cells ({len(cells_of(size, 'kvrocks'))} "
+              f"without write batches), keys {keys_of('kvrocks', size)}, "
+              f"valkey {valkey_keys(size)} ({valkey_keys(size) * size / 1e9:.0f} GB)")
+
+
+if __name__ == "__main__":
+    main()

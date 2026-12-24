@@ -71,7 +71,50 @@ def container(request):
                        "--advertise-addr", f"{address}:20160", "--status-addr", f"{address}:20180",
                        "--pd", f"{pd}:2379", "--data-dir", "/data", "--config", "/config/tikv.toml",
                        "--labels", f"host={address}"]
+    if kind == "garnet":
+        return argv + ["--user", "0:0", "--entrypoint", "/app/GarnetServer",
+                       local.IMAGES["garnet"], *garnet_args(request)]
+    if kind == "valkey":
+        # The image has no RDMA module: this container serves TCP only.
+        return argv + ["--user", "0:0", "--entrypoint", "valkey-server", local.IMAGES["valkey_tcp"],
+                       *valkey_args(request, "/data")]
     raise ValueError(f"{store} has no container on a host")
+
+
+def garnet_args(request):
+    """The server command line; `wrong_settings` reaches the server only."""
+    address = request["address"]
+    args = ["--bind", address, "--port", "6379", "--cluster-announce-ip", address,
+            "--cluster-announce-port", "6379", "--logdir", "/data", "--checkpointdir", "/data"]
+    for flag, value in {**request["settings"], **request["wrong_settings"]}.items():
+        args += [flag] if value is None else [flag, value]
+    return args
+
+
+def valkey_args(request, data):
+    address = request["address"]
+    args = ["--bind", address, "--port", "6379", "--protected-mode", "no", "--dir", str(data),
+            "--cluster-enabled", "yes", "--cluster-config-file", f"{data}/nodes.conf",
+            "--cluster-announce-ip", address]
+    for key, value in {**request["settings"], **request["wrong_settings"]}.items():
+        args += [f"--{key}", value]
+    return args
+
+
+def unit_name(request):
+    return container_name(request) + ".service"
+
+
+def native_valkey(request):
+    """The RDMA server has no image: the package's binary runs as a unit."""
+    directory = checked(request)
+    address = request["address"]
+    return ["systemd-run", "--unit", unit_name(request),
+            "--property", f"MemoryMax={request['memory_mib']}M", "--property", "MemorySwapMax=0",
+            "--property", f"CPUQuota={request['cpus'] * 100}%",
+            "--property", f"LimitNOFILE={local.TIKV_NOFILE}", "--property", "LimitMEMLOCK=infinity",
+            request["valkey_binary"], *valkey_args(request, directory / "data"),
+            "--rdma-bind", address, "--rdma-port", "6380"]
 
 
 def config_files(request):
@@ -81,9 +124,12 @@ def config_files(request):
                             'location-labels = ["host"]\n')}
     # `wrong_settings` reaches the server only: the read-back must reject it.
     settings_text = {**request["settings"], **request["wrong_settings"]}
-    if store_trial.STORES[store]["kind"] == "kvrocks":
+    kind = store_trial.STORES[store]["kind"]
+    if kind == "kvrocks":
         return {"kvrocks.conf": store_trial.kvrocks_config(settings_text, request["address"])}
-    return {"tikv.toml": store_trial.tikv_config(settings_text)}
+    if kind == "tikv":
+        return {"tikv.toml": store_trial.tikv_config(settings_text)}
+    return {}
 
 
 def start(request):
@@ -94,8 +140,10 @@ def start(request):
     (directory / "config").mkdir()
     for name, text in config_files(request).items():
         (directory / "config" / name).write_text(text)
-    identity = run(container(request), timeout=600).strip()
-    return {"container": identity, "files": config_files(request)}
+    command = native_valkey(request) if request.get("valkey_binary") else container(request)
+    identity = run(command, timeout=600).strip()
+    return {"server": identity, "command": [str(part) for part in command],
+            "files": config_files(request)}
 
 
 def http_json(address, path, body=None):
@@ -111,23 +159,38 @@ def settings(request):
     """The settings the running server reports, and where they differ."""
     checked(request)
     store, address = request["store"], request["address"]
-    inspect = json.loads(run(["docker", "inspect", container_name(request)]))[0]
-    limits = inspect["HostConfig"]
-    if not inspect["State"]["Running"]:
-        raise RuntimeError("the server is not running")
-    if store_trial.STORES[store]["kind"] == "kvrocks":
+    kind = store_trial.STORES[store]["kind"]
+    command, image, limits = None, None, None
+    if request.get("valkey_binary"):
+        shown = dict(line.split("=", 1) for line in run(
+            ["systemctl", "show", unit_name(request), "-p", "ActiveState", "-p", "MemoryMax",
+             "-p", "CPUQuotaPerSecUSec"]).split())
+        if shown["ActiveState"] != "active":
+            raise RuntimeError("the server is not running")
+        limits = (int(shown["MemoryMax"]), shown["CPUQuotaPerSecUSec"])
+        planned_limits = (request["memory_mib"] * 1024**2, f"{request['cpus']}s")
+    else:
+        inspect = json.loads(run(["docker", "inspect", container_name(request)]))[0]
+        if not inspect["State"]["Running"]:
+            raise RuntimeError("the server is not running")
+        command, image = inspect["Config"]["Cmd"], inspect["Config"]["Image"]
+        limits = (inspect["HostConfig"]["Memory"], inspect["HostConfig"]["NanoCpus"])
+        planned_limits = (request["memory_mib"] * 1024**2, request["cpus"] * 10**9)
+    if kind in ("kvrocks", "valkey"):
         endpoint = f"{address}:6379"
         observed = {}
         for key in request["settings"]:
             value = industry_service.request(endpoint, "CONFIG", "GET", key)
             observed[key] = value[1] if len(value) == 2 and value[0] == key else None
+    elif kind == "garnet":
+        # Garnet reports few settings; its command line is what it runs with.
+        observed = store_trial.garnet_flags(command, request["settings"])
     else:
         observed = http_json(f"{address}:20180", "/config")
-    wrong = store_trial.differences(store_trial.STORES[store]["kind"], request["settings"], observed)
-    if (limits["Memory"] != request["memory_mib"] * 1024**2
-            or limits["NanoCpus"] != request["cpus"] * 10**9):
-        wrong.append(f"container limits: memory {limits['Memory']}, nano CPUs {limits['NanoCpus']}")
-    return {"observed": observed, "differences": wrong, "image": inspect["Config"]["Image"]}
+    wrong = store_trial.differences(kind, request["settings"], observed)
+    if limits != planned_limits:
+        wrong.append(f"server limits: {limits}, planned {planned_limits}")
+    return {"observed": observed, "differences": wrong, "image": image}
 
 
 def cluster(request):
@@ -139,9 +202,12 @@ def cluster(request):
     checked(request)
     addresses, store = request["addresses"], request["store"]
     deadline = time.monotonic() + 120
-    if store_trial.STORES[store]["kind"] == "kvrocks":
+    kind = store_trial.STORES[store]["kind"]
+    if kind != "tikv":
         endpoints = [f"{address}:6379" for address in addresses]
-        industry_service.initialize("kvrocks", endpoints, request["run"], 120)
+        # Garnet and Valkey join by the same CLUSTER commands.
+        industry_service.initialize("kvrocks" if kind == "kvrocks" else "garnet", endpoints,
+                                    request["run"], 120)
         while True:
             state = industry_service.info(industry_service.request(endpoints[0], "CLUSTER", "INFO"))
             if state.get("cluster_state") == "ok" and state.get("cluster_slots_assigned") == "16384":
@@ -183,7 +249,9 @@ def cluster(request):
 
 def blob_bytes(request):
     directory = checked(request)
-    return {"blob_bytes": sum(path.stat().st_size for path in (directory / "data").rglob("*.blob")),
+    pattern = store_trial.STORES[request["store"]].get("tier_files", "*.blob")
+    return {"blob_bytes": sum(path.stat().st_size for path in (directory / "data").rglob(pattern)
+                              if path.is_file()),
             "data_bytes": sum(path.stat().st_size for path in (directory / "data").rglob("*")
                               if path.is_file())}
 
@@ -208,6 +276,9 @@ def stop(request):
     present = run(["docker", "ps", "-aq", "--filter", f"name=^/{name}$",
                    "--filter", f"label={LABEL}={request['run']}"]).split()
     log = ""
+    if request.get("valkey_binary"):
+        subprocess.run(["systemctl", "stop", unit_name(request)], capture_output=True, timeout=60)
+        log = run(["journalctl", "--unit", unit_name(request), "--lines", "200", "--no-pager"])[-32_000:]
     if present:
         run(["docker", "stop", "--time", "30", name], timeout=90)
         done = subprocess.run(["docker", "logs", "--tail", "200", name], capture_output=True, text=True,
@@ -223,7 +294,7 @@ def images(request):
     """Every server image of the trial is in this host's Docker cache at its
     pinned digest. The hosts have no route to a registry."""
     present = {}
-    for name in ("kvrocks", "tikv", "pd"):
+    for name in ("kvrocks", "tikv", "pd", "garnet"):
         present[name] = run(["docker", "image", "inspect", "--format", "{{.Id}}",
                              local.IMAGES[name]]).strip()
     return {"images": present}

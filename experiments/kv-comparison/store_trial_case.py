@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -19,7 +20,7 @@ import fabric_counters
 import store_trial
 
 SERVER_HOSTS = store_trial.STORAGE_HOSTS
-CALL_CEILING = 1_000_000_000
+CALL_CEILING = 10_000_000_000  # above what a 30 minute cell offers
 
 
 def _job_validate(job):
@@ -27,41 +28,63 @@ def _job_validate(job):
         raise ValueError("unknown store in the store-comparison case")
     if not job.get("cells") or type(job.get("keys")) is not int or job["keys"] < 1:
         raise ValueError("a store-comparison case needs cells and a key count")
-    kind = store_trial.STORES[job["store"]]["kind"]
-    expected = "tidehunter_nvme_rdma" if kind == "tidehunter" else kind
-    # A local rehearsal has only the TCP route to its NVMe targets.
-    allowed = (expected, "tidehunter_nvme_tcp") if "test_limits" in job and kind == "tidehunter" else (expected,)
+    plan = store_trial.STORES[job["store"]]
+    expected = backend_of(job["store"])
+    allowed = (expected,)
+    if "test_limits" in job:
+        # One machine has only the TCP route to NVMe targets and to Valkey.
+        allowed += {"tidehunter": ("tidehunter_nvme_tcp",), "valkey": ("valkey_tcp",)}.get(plan["kind"], ())
     if job.get("backend") not in allowed:
         raise ValueError(f"{job['store']} runs on backend {expected}")
 
 
+def backend_of(store):
+    """The campaign backend of a store's case."""
+    plan = store_trial.STORES[store]
+    if plan["kind"] == "tidehunter":
+        return "tidehunter_nvme_" + plan.get("transport", "rdma")
+    return {"single": "native", "valkey": "valkey_rdma"}.get(plan["kind"], plan["kind"])
+
+
+def make_job(selection, case_id, store, value_size, keys, cells):
+    """The case of one store: one data set, filled once, and its cells."""
+    plan = store_trial.STORES[store]
+    floor = store_trial.fill_floor(store, value_size)
+    job = {"case_id": case_id, "case_kind": "store_trial", "store": store, "selection": selection,
+           "value_size": value_size, "keys": keys, "repeat": 0,
+           "owner_count": store_trial.STORAGE_HOSTS, "cells": cells,
+           "fill_floor_keys_per_second": floor,
+           "case_limit_seconds": store_trial.case_seconds(keys, floor, cells)}
+    if plan["kind"] != "tidehunter":
+        return {**job, "backend": backend_of(store)}
+    import store_comparison_rerun
+    template = copy.deepcopy(next(
+        found for found in store_comparison_rerun.make_new_jobs(1)
+        if found["backend"] == "tidehunter_nvme_rdma" and found["value_size"] == 1024
+        and found["profile"] == "write-concurrent"))
+    template.pop("repeat_estimate_seconds", None)
+    template.update({**job, **plan["job"]}, backend=backend_of(store),
+                    concurrency=store_trial.FILL_CALLERS, client_shards=16,
+                    # Sizes the owners' batch history for the overwrite cells.
+                    warmup_operations=0, measurement_operations=200_000_000,
+                    batch_limits=store_trial.batch_limits(value_size, cells))
+    return template
+
+
 def trial_jobs(selection):
     """The first trial: every store with 4 KiB values, one repeat."""
-    import store_comparison_rerun
-    template = next(job for job in store_comparison_rerun.make_new_jobs(1)
-                    if job["backend"] == "tidehunter_nvme_rdma" and job["value_size"] == 1024
-                    and job["profile"] == "write-concurrent")
     keys = store_trial.keys_for(4096)
     jobs = []
     for index, store in enumerate(store_trial.TRIAL_STORES):
-        plan = store_trial.STORES[store]
-        common = {"case_id": f"T{index:02d}-{store}", "case_kind": "store_trial", "store": store,
-                  "selection": selection, "value_size": 4096, "keys": keys, "repeat": 0,
-                  "owner_count": store_trial.STORAGE_HOSTS, "cells": store_trial.trial_cells(),
-                  "fill_floor_keys_per_second": plan.get("fill_floor", store_trial.MIN_FILL_KEYS_PER_SECOND),
-                  "case_limit_seconds": plan.get("case_seconds", store_trial.STORE_CASE_SECONDS)}
-        if plan["kind"] == "tidehunter":
-            job = copy.deepcopy(template)
-            job.pop("repeat_estimate_seconds", None)
-            queues = plan["job"]["live_io_queues"]
-            common["cells"] = common["cells"] + store_trial.queue_read_cells(queues)
-            common["reread"] = {"io_queues": store_trial.REREAD_IO_QUEUES,
-                                "cells": store_trial.queue_read_cells(store_trial.REREAD_IO_QUEUES)}
-            job.update({**common, **plan["job"]}, concurrency=store_trial.FILL_CALLERS, client_shards=16,
-                       # Sizes the owners' batch history for the overwrite cells.
-                       warmup_operations=0, measurement_operations=200_000_000)
-        else:
-            job = {**common, "backend": plan["kind"]}
+        cells = store_trial.trial_cells()
+        job = make_job(selection, f"T{index:02d}-{store}", store, 4096, keys, cells)
+        job["case_limit_seconds"] = store_trial.STORES[store].get("case_seconds",
+                                                                  store_trial.STORE_CASE_SECONDS)
+        if store == "tidehunter":
+            queues = job["live_io_queues"]
+            job["cells"] = cells + store_trial.queue_read_cells(queues)
+            job["reread"] = {"io_queues": store_trial.REREAD_IO_QUEUES,
+                             "cells": store_trial.queue_read_cells(store_trial.REREAD_IO_QUEUES)}
         jobs.append(job)
     # A failure of the first store ends the fleet: nothing else would be proven.
     jobs[0]["check_case"] = True
@@ -70,7 +93,8 @@ def trial_jobs(selection):
 
 def job_limits(job):
     """The server limits and stop rules of one job."""
-    return store_trial.limits(job.get("test_limits"), job["fill_floor_keys_per_second"])
+    memory = store_trial.STORES[job["store"]].get("memory_mib", store_trial.SERVER_MEMORY_MIB)
+    return store_trial.limits(job.get("test_limits"), job["fill_floor_keys_per_second"], memory)
 
 
 def fill_deadline_seconds(job):
@@ -88,6 +112,7 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
     once, then those cells run.
     """
     kind = store_trial.STORES[job["store"]]["kind"]
+    client = {"tidehunter": "tidehunter", "single": "native"}.get(kind, job["backend"])
     reopen = cells is not None
     cells = cells if reopen else job["cells"]
     mix = {"read": 100, "put": 0, "delete": 0, "missing_read": 0, "get_many": 0, "put_batch": 0}
@@ -97,7 +122,7 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
         execution["client_shards"] = job["client_shards"]
     return {
         "schema_version": 1, "case_id": job["case_id"], "source_revision": revision,
-        "backend": {"kind": "tidehunter" if kind == "tidehunter" else kind, "options": options},
+        "backend": {"kind": client, "options": options},
         "seed": 1775, "namespace": "store-trial",
         "key_namespace_hex": job["key_namespace_hex"],
         "dataset": {"keys": job["keys"], "value_size": job["value_size"], "entropy": 1.0},
@@ -189,23 +214,28 @@ def contained_reread(run, directory):
         return [], f"{type(error).__name__}: {error}"[:2000]
 
 
-def server_options(store, data_addresses, pd_address):
-    if store_trial.STORES[store]["kind"] == "kvrocks":
-        return {"nodes": [f"{address}:6379" for address in data_addresses], "cluster": True,
-                "required_replication_factor": 1, "required_primary_nodes": len(data_addresses),
-                "request_timeout_ms": 10_000, "ack_contract": "page_cache"}
-    return {"pd_endpoints": [f"{pd_address}:2379"],
-            "pd_api_endpoints": [f"http://{pd_address}:2379"],
-            "required_replication_factor": 1, "request_timeout_ms": 10_000}
+def server_options(store, backend, data_addresses, pd_address):
+    """The client options of a started server store."""
+    kind = store_trial.STORES[store]["kind"]
+    if kind == "tikv":
+        return {"pd_endpoints": [f"{pd_address}:2379"],
+                "pd_api_endpoints": [f"http://{pd_address}:2379"],
+                "required_replication_factor": 1, "request_timeout_ms": 10_000}
+    port = 6380 if backend == "valkey_rdma" else 6379
+    contract = "periodic_sync" if kind == "valkey" else "page_cache"
+    return {"nodes": [f"{address}:{port}" for address in data_addresses], "cluster": True,
+            "required_replication_factor": 1, "required_primary_nodes": len(data_addresses),
+            "request_timeout_ms": 10_000, "ack_contract": contract}
 
 
 def queue_geometry_problems(job, sysfs=Path("/sys/class/nvme")):
     """NVMe-oF controllers whose queues differ from the job's, and how many exist."""
+    transport = job["backend"].rsplit("_", 1)[1]
     # The kernel counts the admin queue and prints the size zero based.
     planned = (str(job["live_io_queues"] + 1), str(job["live_io_queue_size"] - 1))
     wrong, controllers = [], 0
     for path in sorted(sysfs.glob("nvme*")):
-        if (path / "transport").read_text().strip() != "rdma":
+        if (path / "transport").read_text().strip() != transport:
             continue
         controllers += 1
         queues = (path / "queue_count").read_text().strip()
@@ -215,11 +245,11 @@ def queue_geometry_problems(job, sysfs=Path("/sys/class/nvme")):
     return controllers, wrong
 
 
-def traffic(kind, before, after, address, minimum_bytes):
+def traffic(rdma, before, after, address, minimum_bytes):
     """What the data network carried between two host samples, and why that is
-    not enough. TCP stores show as bytes of the interface that holds `address`;
-    TideHunter's RDMA does not, so its operation counts must grow."""
-    if kind == "tidehunter":
+    not enough. TCP shows as bytes of the interface that holds `address`; RDMA
+    does not, so its operation counts must grow."""
+    if rdma:
         totals, _ = fabric_counters.delta(before["fabric"], after["fabric"])
         operations = sum(totals.get(name, 0) for name in
                          ("OutRdmaReads", "OutRdmaSends", "OutRdmaWrites"))
@@ -297,8 +327,12 @@ class Watch:
         # A fill shorter than the report window is judged over the whole client run.
         rate = ((keys - first_keys) / (now - since) if keys < self.job["keys"]
                 else keys / (now - self.launched))
-        moved, problem = traffic(self.kind, self.network_before, self.sample_network(),
-                                 self.floors["data_address"], keys * self.job["value_size"])
+        if self.kind == "single":
+            moved, problem = {}, None  # no network: client and engine are one process
+        else:
+            moved, problem = traffic(self.job.get("backend", "").endswith("_rdma"),
+                                     self.network_before, self.sample_network(),
+                                     self.floors["data_address"], keys * self.job["value_size"])
         # On one machine all traffic stays on the loopback device and there are
         # no RDMA counters; a test limit says so.
         if not self.floors["network_proof"]:
@@ -329,6 +363,13 @@ class Hosts:
             raise ValueError(f"the store comparison runs on {SERVER_HOSTS} storage hosts")
         self.servers = [node["rdma_address"] for node in nodes[:SERVER_HOSTS]]
 
+    def valkey_binary(self):
+        """The package's RDMA server, when the case's Valkey speaks RDMA."""
+        if self.job["backend"] != "valkey_rdma":
+            return {}
+        repository = Path(self.controller.config["repository_root"])
+        return {"valkey_binary": str(repository.parent / "runtime/bin/valkey-server")}
+
     def call(self, index, operation, role="server", timeout=180, export=False):
         store = self.job["store"]
         root = Path(self.controller.config["fleet"]["data_root"])
@@ -339,7 +380,8 @@ class Hosts:
                    "address": self.coordinator if index < 0 else self.servers[index],
                    "pd_address": self.coordinator, "addresses": self.servers,
                    "cpus": self.floors["server_cpus"], "memory_mib": self.floors["server_memory_mib"],
-                   "settings": planned, "wrong_settings": self.floors["wrong_settings"]}
+                   "settings": planned, "wrong_settings": self.floors["wrong_settings"],
+                   **self.valkey_binary()}
         result = self.controller.request(index, {"action": "store_trial", "operation": operation,
                                                  "request": request},
                                          case=self.job["case_id"], timeout=timeout, export=export)
@@ -364,7 +406,7 @@ def start_servers(hosts, store):
              for line in row["differences"]]
     if wrong:
         raise RuntimeError("running settings differ from the plan: " + "; ".join(wrong))
-    return server_options(store, hosts.servers, hosts.coordinator)
+    return server_options(store, hosts.job["backend"], hosts.servers, hosts.coordinator)
 
 
 def run_client(controller, job, config, directory, deadline_seconds, watch, environment):
@@ -373,10 +415,14 @@ def run_client(controller, job, config, directory, deadline_seconds, watch, envi
     path = directory / "config.json"
     path.write_text(json.dumps(config, indent=2, sort_keys=True))
     argv = [binary, "--config", path, "--output", directory / "result"]
-    if job["store"] == "tidehunter" and controller.local_mode is None:
-        argv = ["systemd-run", "--scope", "--quiet",
-                "--property", f"MemoryMax={store_trial.TIDEHUNTER_COORDINATOR_MEMORY_MIB}M",
-                "--property", "MemorySwapMax=0", *argv]
+    kind = store_trial.STORES[job["store"]]["kind"]
+    memory = {"tidehunter": store_trial.TIDEHUNTER_COORDINATOR_MEMORY_MIB,
+              "single": store_trial.SERVER_MEMORY_MIB}.get(kind)
+    if memory and controller.local_mode is None:
+        limits = ["--property", f"MemoryMax={memory}M", "--property", "MemorySwapMax=0"]
+        if kind == "single":
+            limits += ["--property", f"CPUQuota={store_trial.SERVER_CPUS * 100}%"]
+        argv = ["systemd-run", "--scope", "--quiet", *limits, *argv]
     with (directory / "client.log").open("w") as log:
         process = subprocess.Popen([str(part) for part in argv], stdout=log, stderr=subprocess.STDOUT,
                                    env=environment)
@@ -405,10 +451,12 @@ def run_case(controller, job, api_module):
     job = dict(job)
     api_module.apply_case_namespace(job, job, controller.config["prefix"])
     floors = job_limits(job)
-    floors["client_cpus"] = os.cpu_count()
-    floors["data_address"] = controller.config["fleet"]["coordinator"]["rdma_address"]
     store = job["store"]
     kind = store_trial.STORES[store]["kind"]
+    # The single-node engine runs inside the client: its CPU is the store's.
+    floors["client_cpus"] = 10**6 if kind == "single" else os.cpu_count()
+    floors["data_address"] = controller.config["fleet"]["coordinator"]["rdma_address"]
+    single = Path(controller.config["fleet"]["data_root"]) / "store-trial" / f"single-{job['case_id']}"
     fleet = controller.config["fleet"]
     if (kind == "tidehunter" and controller.local_mode is None
             and (fleet["server_cpus"], fleet["server_memory_mib"])
@@ -427,6 +475,9 @@ def run_case(controller, job, api_module):
             receipt["images"] = [hosts.call(index, "images") for index in range(-1, SERVER_HOSTS)]
         if kind == "tidehunter":
             options = controller.prepare_tide(job, directory)
+        elif kind == "single":
+            single.mkdir(parents=True)
+            options = {"path": str(single / "database"), "key_count": job["keys"]}
         else:
             options = start_servers(hosts, store)
         geometry = []
@@ -447,17 +498,28 @@ def run_case(controller, job, api_module):
                 observe_queues()
                 seen = geometry or controller.local_mode is not None
                 return [] if seen else ["the NVMe queue settings were never observed"]
+            if kind == "single":
+                return []
             receipt["blob_bytes_at_fill"] = blobs = [
                 row["blob_bytes"] for row in hosts.servers_call("blobs")]
             problem = store_trial.blob_problem(store, blobs)
             return [problem] if problem else []
 
         watch = Watch(job, kind, floors, directory / "result",
-                      lambda: hosts.call(-1, "net"), fill_checks)
+                      lambda: None if kind == "single" else hosts.call(-1, "net"), fill_checks)
+        # A long cell shows how the servers' disk use grows.
+        long_cell = any(cell["seconds"] >= floors["long_cell_seconds"] for cell in job["cells"])
+        sampled = [time.monotonic()]
 
         def tick():
             observe_queues()
             watch()
+            if (long_cell and watch.fill and kind not in ("tidehunter", "single")
+                    and time.monotonic() - sampled[-1] >= floors["disk_sample_seconds"]):
+                sampled.append(time.monotonic())
+                receipt.setdefault("disk_use", []).append(
+                    {"seconds": round(sampled[-1] - sampled[0]),
+                     "data_bytes": [row["data_bytes"] for row in hosts.servers_call("blobs")]})
 
         deadline_seconds = fill_deadline_seconds(job)
         config = client_config(job, options, controller.config["source_revision"], deadline_seconds)
@@ -488,7 +550,7 @@ def run_case(controller, job, api_module):
             problems.append("cells without a result: " + ", ".join(missing))
         if watch.fill is None:
             problems.append("the fill was never judged")
-        if kind != "tidehunter":
+        if kind not in ("tidehunter", "single"):
             blobs = [row["blob_bytes"] for row in hosts.servers_call("blobs")]
             receipt["blob_bytes"] = blobs
             problem = store_trial.blob_problem(store, blobs)
@@ -505,6 +567,8 @@ def run_case(controller, job, api_module):
         try:
             if kind == "tidehunter":
                 controller.stop_tide()
+            elif kind == "single":
+                shutil.rmtree(single, ignore_errors=True)
             else:
                 for index in range(SERVER_HOSTS):
                     teardown.append(hosts.call(index, "stop", timeout=900, export=True))

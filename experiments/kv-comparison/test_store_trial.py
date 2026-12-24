@@ -6,6 +6,7 @@ from pathlib import Path
 
 import cloud_campaign
 import next_fleet_campaign
+import store_matrix
 import store_trial
 import store_trial_case
 import store_trial_host
@@ -70,7 +71,7 @@ class StopRules(unittest.TestCase):
                 clock = iter([0.0, seconds])
                 floors = {**FLOORS, "fill_keys_per_second": 100, "data_address": "10.0.0.2"}
                 watch = store_trial_case.Watch(job, "kvrocks", floors, result, samples(moved),
-                                               lambda: ["empty blob files"] if seconds == 2.0 else [],
+                                               fill_checks=lambda: ["empty blob files"] if seconds == 2.0 else [],
                                                clock=lambda: next(clock))
                 if text is None:
                     watch()
@@ -111,6 +112,39 @@ class Settings(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store_trial_host.checked({"directory": directory, "role": "server",
                                           "store": "tikv"})
+
+
+class Matrix(unittest.TestCase):
+    def test_every_store_and_size_builds_an_admissible_case(self):
+        for size in store_matrix.DATA_BYTES:
+            jobs = store_matrix.jobs("fair_store_trial", size)
+            built = {job["store"] for job in jobs}
+            self.assertEqual("kvrocks-blob" in built, size >= 4096)
+            for job in jobs:
+                store_trial_case._job_validate(job)
+                names = [cell["name"] for cell in job["cells"]]
+                self.assertEqual(len(names), len(set(names)))
+                fill = job["keys"] // job["fill_floor_keys_per_second"]
+                self.assertLess(fill, store_trial_case.fill_deadline_seconds(job))
+
+    def test_the_4_kib_case_has_every_cell_three_times_and_one_long_overwrite(self):
+        cells = store_matrix.cells_of(4096, "tidehunter")
+        self.assertEqual(len(cells), 20 * 3 + 1)
+        self.assertEqual(cells[-1]["seconds"], 1800)
+        self.assertEqual({cell.get("batch_size") for cell in cells}, {None, 4, 16, 32, 64})
+        # A store without an atomic batch write has the batched reads only.
+        others = store_matrix.cells_of(4096, "kvrocks")
+        self.assertEqual(len(others), 16 * 3 + 1)
+        self.assertFalse(any(cell["mix"]["put_batch"] for cell in others))
+
+    def test_valkey_holds_less_than_its_memory_and_only_where_it_must(self):
+        self.assertEqual(store_matrix.jemalloc_class(4096 + 8), 5120)
+        self.assertEqual(store_matrix.valkey_keys(256), 125_000_000)
+        for size in (1024, 4096, 65536):
+            keys = store_matrix.valkey_keys(size)
+            used = keys * (store_matrix.jemalloc_class(size + 8) + 128)
+            self.assertLess(used, 3 * store_trial.VALKEY_MEMORY_MIB * 1024**2 * 0.86)
+            self.assertLess(keys, store_trial.keys_for(size, store_matrix.DATA_BYTES[size]))
 
 
 class Admission(unittest.TestCase):

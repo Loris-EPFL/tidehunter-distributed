@@ -320,7 +320,8 @@ def initialize(backend, endpoints, owner, timeout):
         current = info(request(endpoint, "CLUSTER", "INFO"))
         if current.get("cluster_known_nodes") == "1" and current.get("cluster_slots_assigned") == "0":
             request(endpoint, "CLUSTER", "SET-CONFIG-EPOCH", str(i + 1))
-            request(endpoint, "CLUSTER", "ADDSLOTSRANGE", str(i * 16384 // 5), str((i + 1) * 16384 // 5 - 1))
+            request(endpoint, "CLUSTER", "ADDSLOTSRANGE", str(i * 16384 // len(endpoints)),
+                    str((i + 1) * 16384 // len(endpoints) - 1))
     for endpoint in endpoints[1:]:
         host, port = endpoint.rsplit(":", 1)
         request(endpoints[0], "CLUSTER", "MEET", host, port)

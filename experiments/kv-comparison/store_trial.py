@@ -50,6 +50,39 @@ _TIKV = {
     "raft-engine.enable": True,
 }
 
+# Garnet 2.2.5: the log of values spills to the SSD, the index stays in memory,
+# the append-only file is committed at once and no reply waits for the commit.
+_GARNET = {
+    "--cluster": None,
+    "--storage-tier": None,
+    "--memory": "24g",
+    "--index": "4g",
+    "--segment": "1g",
+    "--readcache": None,
+    "--readcache-memory": "4g",
+    "--aof": None,
+    "--aof-commit-freq": "0",
+    "--aof-memory": "1g",
+    # Garnet refuses an append-only page smaller than two log pages.
+    "--page": "32m",
+    "--aof-page-size": "64m",
+    "--compaction-type": "Lookup",
+    "--compaction-freq": "300",
+}
+# Valkey 9.0.7, everything in memory: no eviction, no snapshot and no rewrite of
+# the append-only file, both of which would fork and could swap.
+VALKEY_MEMORY_MIB = 100 * 1024
+_VALKEY = {
+    "maxmemory": str(VALKEY_MEMORY_MIB * 1024**2),
+    "maxmemory-policy": "noeviction",
+    "appendonly": "yes",
+    "appendfsync": "everysec",
+    "auto-aof-rewrite-percentage": "0",
+    "save": "",
+    "io-threads": "8",
+}
+
+
 # name -> store. `chart` says which write chart a store may join: "memory"
 # replies before a sync, "synced" waits for its log.
 # A store's own `fill_floor` (keys per second) and `case_seconds` replace these.
@@ -67,6 +100,18 @@ STORES = {
     "kvrocks-blob": {"kind": "kvrocks", "chart": "memory", "settings": _KVROCKS_BLOB, "blobs": True},
     "tikv": {"kind": "tikv", "chart": "synced", "settings": _TIKV, "blobs": True,
              "fill_floor": 45_000, "case_seconds": 3000},
+    "tidehunter-tcp": {
+        "kind": "tidehunter", "chart": "memory", "settings": {}, "transport": "tcp",
+        "job": {"owner_wal_geometry": "paper", "live_io_queues": 4, "live_io_queue_size": 128},
+    },
+    # A reference line: one machine, the client and the engine in one process.
+    "tidehunter-single": {"kind": "single", "chart": "memory", "settings": {}, "reference": True},
+    # `tier_files` must hold data: the SSD tier is in use.
+    "garnet": {"kind": "garnet", "chart": "memory", "settings": _GARNET, "blobs": True,
+               "tier_files": "*hlog*"},
+    # A reference in memory: a smaller data set, more memory per server.
+    "valkey": {"kind": "valkey", "chart": "memory", "settings": _VALKEY, "reference": True,
+               "memory_mib": 110 * 1024},
 }
 TRIAL_STORES = ("tidehunter", "kvrocks", "kvrocks-blob", "tikv")
 
@@ -83,12 +128,14 @@ CLIENT_CPU_SATURATION = 0.9
 FILL_REPORT_SECONDS = 120
 
 
-def limits(test=None, fill_floor=MIN_FILL_KEYS_PER_SECOND):
+def limits(test=None, fill_floor=MIN_FILL_KEYS_PER_SECOND, memory_mib=SERVER_MEMORY_MIB):
     """Server limits and stop rules; `test` replaces them in a correctness run."""
-    values = {"server_cpus": SERVER_CPUS, "server_memory_mib": SERVER_MEMORY_MIB,
+    values = {"server_cpus": SERVER_CPUS, "server_memory_mib": memory_mib,
               "rates": RATE_FLOORS, "share_in_calls": MIN_SHARE_IN_CALLS,
               "fill_keys_per_second": fill_floor,
               "fill_report_seconds": FILL_REPORT_SECONDS, "network_proof": True,
+              # A cell at least this long records the servers' disk use, this often.
+              "long_cell_seconds": 600, "disk_sample_seconds": 60,
               "settings": {}, "wrong_settings": {}}
     unknown = set(test or {}) - set(values)
     if unknown:
@@ -99,6 +146,26 @@ def limits(test=None, fill_floor=MIN_FILL_KEYS_PER_SECOND):
 
 def keys_for(value_size, data_bytes=TRIAL_DATA_BYTES):
     return data_bytes // value_size
+
+
+def fill_floor(store, value_size):
+    """The fill floor in keys per second: the store's 4 KiB floor, and the same
+    bytes per second for larger values."""
+    floor = STORES[store].get("fill_floor", MIN_FILL_KEYS_PER_SECOND)
+    return floor if value_size <= 4096 else floor * 4096 // value_size
+
+
+def case_seconds(keys, floor, cells):
+    """Room for a fill at the floor, every cell, and start and removal."""
+    return keys // floor + sum(cell["seconds"] + 30 for cell in cells) + 900
+
+
+def batch_limits(value_size, cells):
+    """TideHunter's admitted batch: the widest one the cells send."""
+    widest = max((cell.get("batch_size") or 1 for cell in cells), default=1)
+    widest = max(widest, 32)
+    return {"max_operations": widest,
+            "max_encoded_bytes": max(3 * 1024**2, (value_size + 2 * KEY_BYTES) * widest + 4096)}
 
 
 def _cell(operation, callers, seconds=CELL_SECONDS, batch=None):
@@ -173,6 +240,18 @@ def lookup(document, path):
     return document
 
 
+def garnet_flags(command, planned):
+    """The planned flags as a server command line has them; a flag without a
+    value reads as None when present and as "absent" when not."""
+    found = {}
+    for flag, value in planned.items():
+        if flag not in command:
+            found[flag] = "absent"
+        else:
+            found[flag] = None if value is None else command[command.index(flag) + 1]
+    return found
+
+
 def differences(kind, planned, observed):
     """The settings of one server that differ from the plan; empty means equal.
 
@@ -181,7 +260,7 @@ def differences(kind, planned, observed):
     """
     wrong = []
     for key, wanted in planned.items():
-        got = observed.get(key) if kind == "kvrocks" else lookup(observed, key)
+        got = lookup(observed, key) if kind == "tikv" else observed.get(key)
         if got != wanted:
             wrong.append(f"{key}: planned {wanted!r}, running {got!r}")
     return wrong
