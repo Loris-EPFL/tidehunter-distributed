@@ -99,6 +99,10 @@ impl ParallelGet {
     }
 
     /// The values of `keys`, in the order of the keys.
+    #[expect(
+        clippy::expect_used,
+        reason = "a helper lives as long as its group: it catches read panics and ends only when the group drops"
+    )]
     pub(crate) fn get_many(&self, keys: &[Bytes]) -> BackendResult<Values> {
         let group = self.group();
         let part = keys.len().div_ceil(group.len() + 1).max(1);
@@ -127,7 +131,11 @@ impl ParallelGet {
             }
         }
         for helper in group.iter().take(busy) {
-            match helper.values.recv().expect("a native multi-get helper ended") {
+            match helper
+                .values
+                .recv()
+                .expect("a native multi-get helper ended")
+            {
                 Ok(Ok(part)) => values.extend(part),
                 Ok(Err(error)) => {
                     if first_error.is_none() {
@@ -145,6 +153,10 @@ impl ParallelGet {
 
     /// A free group. There are as many groups as caller threads; a call from a
     /// different thread waits for a free group instead of sharing helpers.
+    #[expect(
+        clippy::expect_used,
+        reason = "a poisoned group means that a read panic already reached a caller"
+    )]
     fn group(&self) -> MutexGuard<'_, Vec<Helper>> {
         // Only spreads the first group try of each caller across the groups;
         // no other state is published or paired with this counter, so Relaxed

@@ -173,7 +173,8 @@ fn entry() -> BackendResult<()> {
         let registry = Registry::new();
         match config.backend.kind.as_str() {
             "native" => {
-                let mut backend = backends::native::open(&config.backend.options, &registry).await?;
+                let mut backend =
+                    backends::native::open(&config.backend.options, &registry).await?;
                 backend.set_read_width(config.execution.concurrency)?;
                 runner::run(backend, config, &output, registry).await
             }
