@@ -235,9 +235,14 @@ pub fn main() {
             // ADAPTATION: `KeyShape::new_single_config` returns the shape only
             // in this revision; the driver takes the `root` keyspace handle
             // from the opened database (`Db::single_ks`) inside `open`.
-            let storage =
+            let mut storage =
                 TidehunterStorage::open(&registry, config.db_parameters, &path, key_shape);
             let open_elapsed = open_start.elapsed();
+            // Outside the open time, which compares with runs without helpers.
+            storage.set_read_width(
+                config.stress_client_parameters.mixed_threads,
+                config.stress_client_parameters.native_read_width,
+            );
             report!(report, "Native effective configuration: single-host");
             if !measure_open {
                 if !config.stress_client_parameters.no_snapshot {

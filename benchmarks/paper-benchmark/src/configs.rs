@@ -218,6 +218,10 @@ pub struct StressClientParameters {
     /// 256). Requires `read_mode: get` when above 1.
     #[serde(default = "defaults::default_read_batch_size")]
     pub read_batch_size: usize,
+    /// Native backend: threads that read the keys of one multi-key read, the
+    /// caller included (default 1: one `get` after the other).
+    #[serde(default = "defaults::default_native_read_width")]
+    pub native_read_width: usize,
     /// Prepared kv-research case document (`config.json`, or its `options`
     /// object) for `backend: Dist`. Required for that backend and unused
     /// otherwise.
@@ -325,6 +329,7 @@ impl Default for StressClientParameters {
             backend: defaults::default_backend(),
             write_batch_size: defaults::default_write_batch_size(),
             read_batch_size: defaults::default_read_batch_size(),
+            native_read_width: defaults::default_native_read_width(),
             distributed_config: None,
             read_percentage: defaults::default_read_percentage(),
             zipf_exponent: defaults::default_zipf_exponent(),
@@ -415,6 +420,10 @@ pub mod defaults {
     }
 
     pub fn default_read_batch_size() -> usize {
+        1
+    }
+
+    pub fn default_native_read_width() -> usize {
         1
     }
 
@@ -555,6 +564,11 @@ pub struct StressArgs {
         help = "Reads per call: k distinct keys in one multi-key read (default 1, max 256); requires --read-mode get"
     )]
     read_batch_size: Option<usize>,
+    #[arg(
+        long,
+        help = "Native backend: threads that read the keys of one multi-key read (default 1, sequential)"
+    )]
+    native_read_width: Option<usize>,
     #[arg(
         long,
         help = "Prepared kv-research case document (config.json or its options object) for backend 'dist'"
@@ -729,6 +743,9 @@ pub fn override_default_args(args: StressArgs, mut config: StressTestConfigs) ->
     }
     if let Some(read_batch_size) = args.read_batch_size {
         config.stress_client_parameters.read_batch_size = read_batch_size;
+    }
+    if let Some(native_read_width) = args.native_read_width {
+        config.stress_client_parameters.native_read_width = native_read_width;
     }
     if let Some(distributed_config) = args.distributed_config {
         config.stress_client_parameters.distributed_config = Some(distributed_config);

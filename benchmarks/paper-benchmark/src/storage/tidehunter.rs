@@ -1,4 +1,5 @@
 use super::memory_reporter::MemoryGaugeReporter;
+use super::parallel_get::ParallelGet;
 use crate::storage::Storage;
 use minibytes::Bytes;
 use prometheus::Registry;
@@ -13,6 +14,8 @@ use tidehunter::metrics::Metrics;
 pub struct TidehunterStorage {
     /// Stops before `db` drops on normal shutdown; holds only a `Weak<Db>`.
     _memory_reporter: Option<MemoryGaugeReporter>,
+    /// Stops before `db` drops; its helpers hold the database.
+    parallel: Option<ParallelGet>,
     pub db: Arc<Db>,
     ks: KeySpace,
 }
@@ -43,9 +46,12 @@ impl Storage for Arc<TidehunterStorage> {
     }
 
     fn get_many(&self, keys: &[Vec<u8>]) -> Vec<Option<Bytes>> {
-        // Native `Db` has no multi-get; k sequential gets inside the caller's
-        // one timed call, labelled `native_sequential_get`.
-        keys.iter().map(|key| self.get(key)).collect()
+        // Native `Db` has no multi-get: k `get`s inside the caller's one timed
+        // call, one after the other unless `read_width` was set.
+        match &self.parallel {
+            Some(parallel) => parallel.get_many(keys),
+            None => keys.iter().map(|key| self.get(key)).collect(),
+        }
     }
 
     fn get_lt(&self, k: &[u8], iterations: usize) -> Vec<Bytes> {
@@ -76,7 +82,11 @@ impl Storage for Arc<TidehunterStorage> {
     }
 
     fn read_strategy(&self) -> &'static str {
-        "native_sequential_get"
+        if self.parallel.is_some() {
+            "native_parallel_get"
+        } else {
+            "native_sequential_get"
+        }
     }
 
     fn save_index_at_phase_end(&self) -> Result<Option<Duration>, String> {
@@ -111,10 +121,25 @@ impl TidehunterStorage {
         });
         let this = Self {
             _memory_reporter: memory_reporter,
+            parallel: None,
             db,
             ks,
         };
         Arc::new(this)
+    }
+
+    /// Reads the keys of one `get_many` on `width` threads: the caller and
+    /// helpers started here, one group for each of `callers`. A width of 1
+    /// keeps the sequential reads. Must run before the storage is shared.
+    pub fn set_read_width(self: &mut Arc<Self>, callers: usize, width: usize) {
+        if width <= 1 {
+            return;
+        }
+        let this = Arc::get_mut(self).expect("the read width is set before sharing");
+        let db = Arc::clone(&this.db);
+        let ks = this.ks;
+        let get = move |key: &[u8]| db.get(ks, key).unwrap();
+        this.parallel = Some(ParallelGet::new(get, callers, width));
     }
 }
 
