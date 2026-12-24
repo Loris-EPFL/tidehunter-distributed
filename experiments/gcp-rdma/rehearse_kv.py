@@ -2752,6 +2752,11 @@ def driver_argv(*, image, engine, binary, libs, tag, inner, extra_mounts=()):
                 "TH_REHEARSAL_COORDINATOR_CPUS", "TH_LOCAL_UNREVIEWED_CELLS"):
         if os.environ.get(key):
             forwarded += ["-e", f"{key}={os.environ[key]}"]
+    # The image has no systemd; a paper client scope runs through a shim.
+    shims = os.environ.get("TH_REHEARSAL_SHIMS")
+    if shims:
+        forwarded += ["-v", f"{shims}:{shims}:ro", "-e",
+                      f"PATH={shims}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
     argv = ["docker", "run", "--rm", "-i", "--name", name,
             "--privileged", "--network", "host", "--pid", "host", "--cgroupns", "host",
             *limits, *forwarded,
