@@ -133,6 +133,10 @@ class Shutdown:
 
 
 CEILING_CENTS = 14500
+# The coordinator publishes a heartbeat every 30 s; its owners power off after
+# 30 minutes without one.
+STALLED_COORDINATOR_SECONDS = 300
+HEARTBEAT_CHECK_SECONDS = 60
 # Rounded-up compute for six six-hour guests at $3.287109973 per host-hour.
 # Iowa on-demand: https://cloud.google.com/products/compute/pricing/storage-optimized
 Z4M_HIGHMEM_16_USD_PER_HOUR = 3.287109973
@@ -2028,6 +2032,24 @@ async def _read_status_object(store, key):
     return meta, raw
 
 
+async def _refuse_stalled_coordinator(store, state, fleet):
+    """Raise when the coordinator's heartbeat is stale.
+
+    A stalled coordinator host answers nothing, and its owners stop after their
+    idle window; this ends the case with the cause long before that.
+    """
+    import gcp_poweroff
+    try:
+        config = {'run_id': state['run_id'], 'source_sha256': state['source_sha256'],
+                  'fleet': fleet[:1]}
+        beat = await _blocking(gcp_poweroff.heartbeat_epoch, config, store)
+    except Exception as exc:
+        print(f'heartbeat check deferred: {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
+        return
+    if beat is not None and time.time() - beat > STALLED_COORDINATOR_SECONDS:
+        raise RuntimeError(f'coordinator stalled: no heartbeat for {int(time.time() - beat)} s')
+
+
 async def _wait_status_poll(store, state, name, manifest, *, filename='status.json', host=None):
     key = 'runs/' + state['run_id'] + '/qualification/' + name + '/' + filename
     while time.time() < campaign.parse_time(state['deadline']).timestamp():
@@ -2826,7 +2848,8 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
             timeout = campaign.parse_time(state['deadline']).timestamp() - 60 - time.time()
             if timeout <= 0:
                 raise TimeoutError('terminal response missing before deadline; operation outcome unknown')
-            terminal = await _blocking(mailbox.wait, ref, timeout_seconds=timeout,
+            terminal = await _blocking(mailbox.wait, ref,
+                                       timeout_seconds=min(timeout, HEARTBEAT_CHECK_SECONDS),
                                        cancel=shutdown.cancel if shutdown is not None else None)
             break
         except asyncio.CancelledError:
@@ -2836,7 +2859,7 @@ async def _suite(store, config, state, path, fleet, package, spec, output, rdma_
         except TimeoutError:
             if time.time() >= campaign.parse_time(state['deadline']).timestamp() - 60:
                 raise
-            await asyncio.sleep(0)
+            await _refuse_stalled_coordinator(store, state, fleet)
         except subprocess.TimeoutExpired as exc:
             if not isinstance(store, DelegatedArtifacts):
                 raise
