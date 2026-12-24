@@ -636,8 +636,8 @@ under heavy write load it gains throughput for values of 4~KiB and more.
 \includegraphics{figures/eval-batches.pdf}
 \caption{Batches of 16 keys (solid) and single keys (dashed) with 16 callers, over
 the value size. Distributed write batches write more keys per second than the
-single machine at every size. In batched reads, the single-node engine reads the
-keys one after the other and the distributed store in parallel.}
+single machine at every size. In batched reads, both systems read the keys of a
+batch in parallel, the single machine with 16 reader threads per caller.}
 \label{fig:batches}
 \end{figure*}
 
@@ -690,11 +690,10 @@ the distributed store verifies faster.}
 \end{figure*}
 
 \subsection{Batched Operations (Q3)}\label{sec:eval-batches}
-% The batched-read paragraph, the caption of fig:batches and the Q3 answer
-% describe the sequential single-node series. When the parallel series arrives,
-% write the new text, have it approved, and then remove this check.
-\IfFileExists{data/batch-parallel-rows.json}{\errmessage{parallel batched-read
-series present: rewrite the batched-read text first}}{}
+% The batched-read text, the caption of fig:batches and the Q3 answer describe
+% the parallel single-node series.
+\IfFileExists{data/batch-parallel-rows.json}{}{\errmessage{the batched-read text
+needs data/batch-parallel-rows.json}}
 Figure~\ref{fig:batches} compares batches of 16 keys with single-key calls, both
 with 16 callers.
 
@@ -712,21 +711,32 @@ attribute the stalls to writeback throttling. At 4 and 16~KiB the coordinator se
 about its documented egress limit (Section~\ref{sec:eval-setup}). We therefore
 expect that this link, not the five SSDs, limits these two rates.
 
-\paragraph{Reads.} By reading a batch in parallel from all owners, the distributed
-store gained \val{gain.d.1k.read}, \val{gain.d.4k.read} and
-\val{gain.d.16k.read} times its own rate of single reads at 1, 4 and 16~KiB. The
-single-node engine read the keys of a batch one after the other, so batched reads
-were \val{times.16k.read-batch-k16-c16}--\val{times.1k.read-batch-k16-c16} times
-faster distributed. At an equal 256 reads in flight, however, single-node point
-reads were at least as fast at 4~KiB, \val{s.4k.sweep-read-c256.ops} values per second with
-256 callers against \val{d.4k.read-batch-k16-c16.keys} for 16 distributed callers
-with batches of 16, and faster at 1~KiB,
-\val{s.1k.sweep-read-c256.ops} against \val{d.1k.read-batch-k16-c16.keys}.
+\paragraph{Reads.} Both systems read the 16 keys of a batch in parallel: the
+distributed store from all owners, and the single machine with 16 reader threads
+per caller. With 16 callers, the distributed store reached
+\val{ratio.1k.read-batch-k16-c16}, \val{ratio.4k.read-batch-k16-c16} and
+\val{ratio.16k.read-batch-k16-c16} times the single-node batch rate at 1, 4 and
+16~KiB; with one caller it reached \val{ratio.1k.read-batch-k16-c1},
+\val{ratio.4k.read-batch-k16-c1} and \val{ratio.16k.read-batch-k16-c1} times. The
+parallel single-node rows come from a later run on another machine of the same
+type with the same engine build, whose controls were within
+\val{batch.control.max}\% of the first run; each case ran once, and five data
+disks stand against one. With 4 reader threads per caller the single machine
+reached \val{batch.four.min}--\val{batch.four.max}\% of its 16-thread rates, and
+reading the keys one after the other only \val{s.1k.read-batch-k16-c16.keys},
+\val{s.4k.read-batch-k16-c16.keys} and \val{s.16k.read-batch-k16-c16.keys} keys
+per second. Against its own single reads, the distributed store gained
+\val{gain.d.1k.read}, \val{gain.d.4k.read} and \val{gain.d.16k.read} times by
+batching. At an equal 256 reads in flight, single-node point reads were at least
+as fast at 4~KiB, \val{s.4k.sweep-read-c256.ops} values per second with 256
+callers against \val{d.4k.read-batch-k16-c16.keys} for 16 distributed callers
+with batches of 16, and faster at 1~KiB, \val{s.1k.sweep-read-c256.ops} against
+\val{d.1k.read-batch-k16-c16.keys}.
 
 \smallskip\noindent\textbf{Answer:} Batching helps distributed writes, most for
-small values. Its gain for reads comes from reading a batch in parallel, not from
-a higher read capacity.\caveat{Single-node reads a batch sequentially; a parallel
-single-node series is missing.}\caveat{One run per case; the 4~KiB difference at 256
+small values. With 16 callers,
+batched reads are somewhat faster distributed than on one machine, and with one
+caller slower.\caveat{One run per case; the 4~KiB difference at 256
 reads in flight is near the threshold.}
 
 \subsection{Data Sent for Writes (Q4)}\label{sec:eval-setting}

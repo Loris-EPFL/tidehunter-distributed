@@ -26,13 +26,14 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
 2. `plots/make_figures.py` writes `figures/eval-*.pdf` and runs
    `plots/make_numbers.py`, which writes `data/numbers.tex`. Use the project
    virtual environment (`.venv/bin/python`, matplotlib and numpy).
-3. A single-node series that reads the keys of a batch in parallel goes into
-   `data/batch-parallel-rows.json` (rows as in `w3-rows.json`, workload
-   `read-batch-k16-c16`). The batched-read panels then use it, and
-   `make_numbers.py` defines `p.<size>.<workload>.*`. The build of `main.tex`
-   then stops on purpose: the batched-read paragraph, its figure caption and its
-   answer describe the sequential series and must be rewritten and approved
-   first. Remove the check after that.
+3. `data/batch-parallel-rows.json` holds the single-node batched reads with
+   reader threads (`read-batch-k16-c{1,16}`, width 16; `-w4` width 4; `-seq` and
+   `read-c1` as controls), copied from
+   `checkpoint-work/research/evidence-2026-12-24-batch/` (SHA-256
+   `9d5cde5bc557ea3dbe95ad784a106d252f0c5e5c4f86f3087d4b8db92853667a`): engine
+   69cf3e5c as in the first run, benchmark client 0cdac3e9, another machine of
+   the same type, one run per case. The batched-read text and figure describe
+   this series; the build stops without it.
 4. Comparison with other stores: `plots/extract_comparison.py --nov10
    <curve-runs.csv> --memory <cross-figure-manifest-v3.json> [--new <merged.csv>]`
    writes `data/comparison-rows.json` with the SHA-256 of every source, and

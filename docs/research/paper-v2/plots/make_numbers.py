@@ -8,6 +8,7 @@ data/numbers.tex. An unknown key stops the build. Run by plots/make_figures.py.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,7 +46,7 @@ def rows_by_key() -> dict:
 def single_node(rows: dict, size: str, name: str) -> dict:
     """The single-node row a comparison is made against: its parallel batched
     read, once measured, replaces the sequential one."""
-    if name == "read-batch-k16-c16" and ("p", size, name) in rows:
+    if name.startswith("read-batch") and ("p", size, name) in rows:
         return rows["p", size, name]
     return rows["s", size, name]
 
@@ -111,6 +112,30 @@ def summary_values(rows: dict) -> dict:
         peak = max(r["peak_anon_kib"] for (a, _, _), r in rows.items() if a == arm)
         values[f"mem.{arm}.max"] = f"{peak / 2**20:.0f}"
     return values
+
+
+def parallel_batch_values(rows: dict) -> dict:
+    """The parallel single-node run: its controls against the first run, and the
+    four-thread batches against the counted sixteen-thread ones."""
+    if ("p", "1k", "read-batch-k16-c16") not in rows:
+        return {}
+    deviation, four = [], []
+    for size in SIZES.values():
+        for name, control in (("read-c1", "read-c1"),
+                              ("read-batch-k16-c1", "read-batch-k16-c1-seq"),
+                              ("read-batch-k16-c16", "read-batch-k16-c16-seq")):
+            first = rows["s", size, name]["calls_per_second"]
+            deviation.append(abs(rows["p", size, control]["calls_per_second"] / first - 1))
+        counted = rows["p", size, "read-batch-k16-c16"]
+        if counted["width"] != 16:
+            raise ValueError(f"the counted parallel row at {size} has width {counted['width']}")
+        four.append(rows["p", size, "read-batch-k16-c16-w4"]["calls_per_second"]
+                    / counted["calls_per_second"])
+    return {
+        "batch.control.max": f"{math.ceil(100 * max(deviation))}",
+        "batch.four.min": f"{100 * min(four):.0f}",
+        "batch.four.max": f"{100 * max(four):.0f}",
+    }
 
 
 def factor_values(rows: dict) -> dict:
@@ -199,7 +224,8 @@ def main() -> int:
     restores = load("restores.json")
     values = row_values(rows)
     for part in (spread_values(rows), summary_values(rows), write_plateau(rows),
-                 factor_values(rows), case_values(cases), restore_values(restores)):
+                 factor_values(rows), parallel_batch_values(rows), case_values(cases),
+                 restore_values(restores)):
         values.update(part)
 
     comparison = DATA / "comparison-rows.json"
