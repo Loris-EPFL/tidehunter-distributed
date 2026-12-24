@@ -11,6 +11,7 @@
    "sha256": "8c96923d0fc1ca6be8d1ffb431f5c982e41b290bcf2aa1b3e763c09cd17bad15"
   }
  ],
+ "single_node_batch": "none",
  "rows": [
   {
    "store": "cassandra",

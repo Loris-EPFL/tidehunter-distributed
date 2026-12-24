@@ -837,6 +837,13 @@ the other.}
 \end{figure*}
 
 \subsection{Comparison with Other Stores (Q7)}\label{sec:eval-compare}
+% How the batched-read sentence and the caption of fig:cmp-batch say single-node
+% TideHunter reads the keys; the rows name it in \cmpsinglebatch.
+\def\cmpbatchtext{sequential}
+\def\cmpnorows{none}
+\ifx\cmpsinglebatch\cmpnorows\else\ifx\cmpsinglebatch\cmpbatchtext\else
+\errmessage{single-node batched reads in the data are \cmpsinglebatch: rewrite
+the sentence and the caption, then set cmpbatchtext}\fi\fi
 We compare Distributed and single-node TideHunter with Valkey over RDMA and over
 TCP, Garnet, Kvrocks, Cassandra, TiKV and FoundationDB. Each of these other stores
 keeps one copy of each value on five storage hosts; single-node TideHunter runs on

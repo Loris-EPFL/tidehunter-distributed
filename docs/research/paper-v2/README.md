@@ -37,6 +37,10 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    <curve-runs.csv> --memory <cross-figure-manifest-v3.json> [--new <merged.csv>]`
    writes `data/comparison-rows.json` with the SHA-256 of every source, and
    `make_figures.py` then draws `figures/eval-compare-{read,write,batch}.pdf`. The
+   New rows carry `set=new` and the labels `th_distributed`, `th_single` and, for
+   the batched reads of single-node TideHunter in parallel,
+   `native_parallel_get`; the build stops if the text describes another way of
+   reading than the rows name. The
    subsection is built only with `\def\withcomparison{}`; turn it on in
    `main.tex` once the Distributed TideHunter rows are in.
 

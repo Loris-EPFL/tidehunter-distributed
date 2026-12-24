@@ -35,7 +35,10 @@ OTHER_STORES = ("valkey_rdma", "valkey_tcp", "garnet", "kvrocks", "cassandra", "
 PROFILES = {"read-concurrent": "read", "write-concurrent": "write", "read-many32": "read-batch"}
 CALLERS = 16
 # Label in the merged file -> store name of the figures.
-NEW_LABELS = {"th_distributed": "distributed", "th_single": "single-node"}
+NEW_LABELS = {"th_distributed": "distributed", "th_single": "single-node",
+              "native_parallel_get": "single-node"}
+# A batched read of single-node TideHunter names how it reads the keys.
+SINGLE_BATCH_LABELS = {"native_parallel_get": "parallel", "th_single": "sequential"}
 MIN_NEW_RUNS = 3
 MEMORY_ARMS = {("kvrocks", "page_cache"), ("valkey_rdma", "os_buffered")}
 METRICS = (("calls_per_second", "case_success_calls_per_second"),
@@ -81,25 +84,32 @@ def memory_rows(path: Path) -> list:
     return rows
 
 
-def new_rows(path: Path) -> list:
+def new_rows(path: Path) -> tuple[list, str]:
+    """The TideHunter rows and how single-node TideHunter read its batches."""
     with path.open(newline="") as handle:
         records = [r for r in csv.DictReader(handle)
                    if r["set"] == "new" and r["label"] in NEW_LABELS
                    and r["profile"] in PROFILES]
     for r in records:
+        if r["label"] == "native_parallel_get" and PROFILES[r["profile"]] != "read-batch":
+            raise ValueError(f"native_parallel_get outside batched reads: {r['profile']}")
         if r["acknowledgement"].split(":", 1)[0] not in ("memory", "synced"):
             raise ValueError(f"unknown acknowledgement: {r['acknowledgement']}")
     records = [r for r in records if r["acknowledgement"].startswith("memory:")]
-    missing = sorted(set(NEW_LABELS) - {r["label"] for r in records})
+    missing = sorted(set(NEW_LABELS.values()) - {NEW_LABELS[r["label"]] for r in records})
     if missing:
         raise ValueError(f"{path} has no memory-confirmed rows of {missing}")
+    batch = {SINGLE_BATCH_LABELS[r["label"]] for r in records
+             if NEW_LABELS[r["label"]] == "single-node" and PROFILES[r["profile"]] == "read-batch"}
+    if len(batch) != 1:
+        raise ValueError(f"single-node batched reads need one kind of read, found {sorted(batch)}")
     groups = grouped(records, lambda r: (NEW_LABELS[r["label"]], PROFILES[r["profile"]],
                                          int(r["size_bytes"])))
     short = sorted(key for key, runs in groups.items() if len(runs) < MIN_NEW_RUNS)
     if short:
         raise ValueError(f"cases with fewer than {MIN_NEW_RUNS} runs: {short}")
-    return [row(store, operation, "memory", size, runs)
-            for (store, operation, size), runs in sorted(groups.items())]
+    return ([row(store, operation, "memory", size, runs)
+             for (store, operation, size), runs in sorted(groups.items())], batch.pop())
 
 
 def main() -> int:
@@ -110,12 +120,15 @@ def main() -> int:
     args = parser.parse_args()
     rows = nov10_rows(args.nov10) + memory_rows(args.memory)
     sources = [args.nov10, args.memory]
+    single_batch = "none"
     if args.new:
-        rows += new_rows(args.new)
+        new, single_batch = new_rows(args.new)
+        rows += new
         sources.append(args.new)
     OUTPUT.write_text(json.dumps({
         "sources": [{"file": p.name, "path": str(p.resolve()),
                      "sha256": hashlib.sha256(p.read_bytes()).hexdigest()} for p in sources],
+        "single_node_batch": single_batch,
         "rows": rows,
     }, indent=1) + "\n")
     print(f"wrote {len(rows)} rows to {OUTPUT}")
