@@ -4,7 +4,6 @@
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc,patterns}
 \usepackage{xurl}
-\usepackage{placeins}
 \setcounter{dbltopnumber}{3}
 \setcounter{topnumber}{3}
 \usepackage[font=small,labelfont=bf,skip=5pt]{caption}
@@ -18,6 +17,13 @@
 \newcommand{\us}{\ensuremath{\mu\mathrm{s}}}
 % Measured numbers: \val{key}, generated from data/ by plots/make_numbers.py.
 \input{data/numbers}
+% Open review points, in red at the place they concern. Remove them before
+% submission; \caveatsfalse (or defining \hidecaveats on the command line) hides
+% all of them. The facts they rest on are also stated in the black text.
+\newif\ifcaveats
+\caveatstrue
+\ifdefined\hidecaveats\caveatsfalse\fi
+\newcommand{\caveat}[1]{\ifcaveats\ \textcolor{red}{[Caveat: #1]}\fi}
 \raggedbottom
 \title{\Large \bf Distributed TideHunter: A Write-Once Value Log\\ over NVMe-over-Fabrics}
 \author{{\rm Loris Tran}\\ EPFL}
@@ -43,7 +49,8 @@ single writer is slower, \val{d.4k.write-c1.p50} against
 \val{s.4k.write-c1.p50}~\us, while at 4~KiB with 16 callers, batches of 16 writes
 reach \val{times.4k.write-batch-k16-c16} times the single-node rate. Restoring a
 Sui mainnet snapshot takes \val{restore.d.minutes} minutes, against
-\val{restore.s.minutes} on one machine.
+\val{restore.s.minutes} on one machine.\caveat{The comparison uses six machines
+with five data disks against one machine with one disk.}
 \end{abstract}
 
 \section{Introduction}\label{sec:introduction}
@@ -174,9 +181,11 @@ back and checks them outside the request path.
 
 Three principles guide the design: a value is written once, directly to its
 final position on an owner; a lookup costs one remote read; and the store keeps
-the guarantees of single-node TideHunter. Values and write bandwidth can grow with
-the number of owners, while the index, and so the number of keys, remains bounded
-by the coordinator.
+the guarantees of single-node TideHunter. The capacity for values can grow with
+the number of owners. Every value passes through the coordinator, however, so its
+network link bounds the write bandwidth, and the index, and so the number of keys,
+remains bounded by the coordinator.\caveat{The number of owners was not varied,
+so scaling with owners is not shown.}
 
 The design builds on TideHunter. Inherited from it are the WAL as value store, the
 Large Table with its cells and overlay, lazy index flushing, the Control Region,
@@ -477,7 +486,8 @@ Distributed TideHunter is written in Rust as a mode of TideHunter. It uses the
 standard NVMe-oF protocol through the Linux host driver and target over RDMA, with
 one fix in the target's file backend (Section~\ref{sec:eval-setup}), and
 asynchronous block I/O through io\_uring; control messages use TCP, optionally
-with mutual TLS. The coordinator runs one sender thread per owner, a publication
+with mutual TLS.\caveat{The owners in the evaluation ran a patched target
+module, not the stock kernel one.} The coordinator runs one sender thread per owner, a publication
 tracker, the index flushers, a snapshot thread, a relocator and lease renewal.
 Each owner runs a control service, which leases extents, checks written frames,
 seals and retires files, and a thread that syncs its log. Model tests explore
@@ -521,20 +531,24 @@ The evaluation answers six questions:
 
 \subsection{Experimental Setup}\label{sec:eval-setup}
 We ran both systems on Google Cloud z4m-highmem-16 machines (16 vCPUs, 128~GB of % config
-memory, one local SSD of 14{,}000~GiB, up to 32~Gbps of network bandwidth), in one % config
+memory, one local SSD of 14{,}000~GiB, up to 32~Gbps of network bandwidth~\cite{gcp_z4m}), in one % config
 zone and placement block, with Rocky Linux 9.8 and a CIQ kernel 5.14.0-687. The
 distributed configuration used one coordinator and five owners connected over
 Google Cloud's RDMA network (Falcon transport, irdma driver), so six machines and
 five data SSDs; single-node TideHunter used one machine and one SSD. Owners ran a
 patched target module: the stock file backend can return a short non-blocking
-read, and the patch retries it in the blocking path.
+read, and the patch retries it in the blocking path.\caveat{Owners ran a patched
+nvmet module, not the stock kernel target.}
 
 \paragraph{Memory and storage settings.} Page cache for values was equal in total:
 16~GiB on each of five owners and 80~GiB on the single machine. The coordinator was % config
-not capped, so the distributed index had about 117~GiB of memory available, while % config
-the single machine's index shared its memory with the values. With six machines
-and five data SSDs against one of each, this is not a comparison at equal
-hardware. Both systems limited dirty pages to 2~GiB, with background writeback % config
+not capped, so the distributed index and process had about 117~GiB of memory % config
+available, while the single machine had about 99~GiB for values, index and process % config
+together.\caveat{Memory is unequal: about 117~GiB for the uncapped coordinator
+alone, against about 99~GiB for everything on the single machine.} With six
+machines and five data SSDs against one of each, this is not a comparison at equal
+hardware.\caveat{Six machines with five data disks against one machine with one
+disk.} Both systems limited dirty pages to 2~GiB, with background writeback % config
 from 512~MiB. The coordinator's read cache, the value caches and Bloom filters % config
 were off.
 
@@ -547,8 +561,9 @@ batches held 16 keys. We report completed calls per second and latency per call.
 At 16~KiB the runs stop at 16 callers; the runs with 64 and 256 callers used 1 and
 4~KiB. Each case ran once. Repeated reads within a case differed by at most
 \val{spread.reads}\% in throughput, writes were not repeated, and we treat
-differences below 10\% as equal. No relocation ran during these experiments, and % config
-we report no CPU use.
+differences below 10\% as equal.\caveat{One run per case.} We did not vary the % config
+number of owners. No relocation ran during these experiments, and we report no CPU
+use.\caveat{Relocation cost and CPU use are not evaluated.}
 
 \paragraph{What is compared.} In both systems a returned write is in a page cache,
 that of its owner or of the single machine, and reaches disk when the log is
@@ -576,7 +591,8 @@ at 1, 4 and 16~KiB, against \val{s.1k.read-c1.p50}, \val{s.4k.read-c1.p50} and
 structure, with 24-byte positions on the distributed side, so we attribute the
 difference of \val{netcost.1k}--\val{netcost.16k}~\us{} to the network round trip
 and the remote block stack. Median latency was nearly flat up to 64 callers and
-rose at 256.
+rose at 256.\caveat{Memory is unequal: the uncapped coordinator had about
+117~GiB, the single machine about 99~GiB for values, index and process.}
 
 \paragraph{Writes.} With one writer, the single-node engine was
 \val{lead.1k.write-c1}, \val{lead.4k.write-c1} and \val{lead.16k.write-c1} times
@@ -589,7 +605,8 @@ single machine levelled off at \val{plateau.min}--\val{plateau.max}~GB of values
 per second at 4 and 16~KiB on its one SSD. The distributed store passed it at 64
 callers at 4~KiB (\val{times.4k.sweep-write-c64} times) and from eight callers at
 16~KiB (\val{times.16k.write-c16} times with 16 callers). We expect this comes
-from the five SSDs; we did not vary the number of owners. At 1~KiB the
+from the five SSDs; we did not vary the number of owners.\caveat{Scaling with the
+number of owners is not shown.} At 1~KiB the
 single-node engine stayed ahead at every number of callers.
 
 \smallskip\noindent\textbf{Answer:} A remote log costs a near-constant
@@ -666,7 +683,11 @@ own rate of single writes. The single machine's rate is set by stalls: its media
 4~KiB batch took \val{s.4k.write-batch-k16-c16.p50}~\us, faster than the
 distributed \val{d.4k.write-batch-k16-c16.p50}~\us, but its 99th percentile was
 \val{s.4k.write-batch-k16-c16.p99}~\us. Both ran with the same dirty-page limit; we
-attribute the stalls to writeback throttling.
+attribute the stalls to writeback throttling. At 4 and 16~KiB the distributed
+coordinator sent \val{wire.d.4k.write-batch} and
+\val{wire.d.16k.write-batch}~Gbit/s of data, close to the limit of its network
+link (Section~\ref{sec:eval-setup}). These two rates are therefore bounded by that
+one link, not by the five SSDs.
 
 \IfFileExists{data/batch-parallel-rows.json}{%
 \paragraph{Reads.} A batched read fetches its keys in parallel in both systems.
@@ -690,7 +711,8 @@ with batches of 16, and faster at 1~KiB,
 
 \smallskip\noindent\textbf{Answer:} Batching helps distributed writes, most for
 small values. Its gain for reads comes from reading a batch in parallel, not from
-a higher read capacity.
+a higher read capacity.\caveat{One run per case; the 4~KiB difference at 256
+reads in flight is near the threshold.}
 
 \subsection{Data Sent for Writes (Q4)}\label{sec:eval-setting}
 \paragraph{Packing.} Figure~\ref{fig:fabric} shows the bytes the coordinator sent
@@ -714,7 +736,7 @@ At 1~KiB the default capsule already covers part of a single writer's writes
 (\val{reads.d.1k.write-c1} READs per value). A 16~KiB value with its framing is
 larger than the capsule; its throughput changed by \val{chg.16k.write-c1}\% with
 one writer and \val{chg.16k.write-c16}\% with 16, within our threshold, though we
-cannot exclude a small loss. A single reader, which the capsule leaves unchanged,
+cannot exclude a small loss.\caveat{One run per case.} A single reader, which the capsule leaves unchanged,
 differed by \val{chg.4k.read-c1}\% and \val{chg.16k.read-c1}\% between the two
 sets of machines.
 
@@ -736,7 +758,8 @@ up to \val{reopen.d.1k.longest}~s with \val{reopen.d.1k.records} million records
 replayed at 1~KiB, and \val{reopen.d.4k.longest}~s and
 \val{reopen.d.16k.longest}~s at 4 and 16~KiB. The single machine stayed at most at
 \val{reopen.s.1k.longest}, \val{reopen.s.4k.longest} and
-\val{reopen.s.16k.longest}~s; the cause of that difference is open.
+\val{reopen.s.16k.longest}~s; the cause of that difference is open.\caveat{The cause of the slower reopening is
+not isolated.}
 
 \paragraph{Memory.} The peak anonymous memory of the coordinator process during
 these workloads stayed within \val{mem.d.max}~GiB, and of the single-node process
@@ -768,9 +791,9 @@ from five SSDs; we attribute this to the restore tool, which decodes and verifie
 on one machine in both configurations.
 
 \smallskip\noindent\textbf{Answer:} A real state restore takes about the same time
-on both configurations; the distributed one verifies faster.
+on both configurations; the distributed one verifies faster.\caveat{One run of
+each.}
 
-\FloatBarrier
 \section{Related Work}\label{sec:related-work}
 \paragraph{Log-structured and value-separated stores.} LSM stores such as
 RocksDB~\cite{dong2021rocksdb} pay for sorted files with compaction.

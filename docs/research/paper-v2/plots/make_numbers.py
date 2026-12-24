@@ -115,6 +115,10 @@ def factor_values(rows: dict) -> dict:
                                     ("read", "read-c16", "read-batch-k16-c16")):
                 gain = rows[arm, size, many]["keys_per_second"] / rows[arm, size, one]["keys_per_second"]
                 values[f"gain.{arm}.{size}.{kind}"] = f"{gain:.1f}"
+        # What the coordinator's link carried during distributed write batches.
+        batch = rows["d", size, "write-batch-k16-c16"]
+        sent = batch["keys_per_second"] * batch["value_size"] * batch["fabric_write_bytes"] / batch["value_bytes_written"]
+        values[f"wire.d.{size}.write-batch"] = f"{sent * 8 / 1e9:.0f}"
         lead = rows["s", size, "write-c1"]["calls_per_second"] / rows["d", size, "write-c1"]["calls_per_second"]
         values[f"lead.{size}.write-c1"] = f"{lead:.1f}"
     return values

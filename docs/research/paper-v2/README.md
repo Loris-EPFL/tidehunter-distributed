@@ -40,6 +40,12 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    `figures/eval-compare-{read,write}.pdf`. The subsection that includes them is
    marked by a comment in `main.tex`.
 
+## Caveats
+
+Open review points are printed in red with `\caveat{...}`. Remove them before
+submission. To build without them, set `\caveatsfalse` in `main.tex` or run
+`pdflatex '\def\hidecaveats{}\input{main}'`.
+
 ## Diagrams
 
 The protocol and architecture diagrams are Mermaid sources in `mermaid/`,
