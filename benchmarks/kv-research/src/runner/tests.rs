@@ -2621,6 +2621,55 @@ async fn cells_measure_one_prepared_dataset_in_order_without_raw_rows() {
 }
 
 #[tokio::test]
+async fn a_failed_call_stops_its_cell_and_leaves_no_rate() {
+    let guard = result_directory("cells-failure");
+    let output = guard.path().join("result");
+    let cell = |name: &str| crate::config::CellConfig {
+        name: name.to_owned(),
+        concurrency: 2,
+        seconds: 3,
+        mix: crate::config::OperationMix {
+            read: 100,
+            ..crate::config::OperationMix::default()
+        },
+        batch_size: None,
+    };
+    let mut config = read_test_config();
+    config.phases.preload = true;
+    config.phases.cells = vec![cell("first"), cell("never")];
+    config.dataset.keys = 8;
+    config.execution.concurrency = 1;
+    config.execution.queue_capacity = 4;
+    config.phases.measurement_operations = 1_000_000;
+    config.limits.max_operations = 3_000_000;
+    // Qualification reads five times; the twentieth read fails once.
+    let mut store = MemoryBackend::new(false, false);
+    store.read_failure_at = Some(20);
+    let store = Arc::new(store);
+    let backend = InterferenceBackend {
+        inner: Arc::clone(&store),
+        read_delay: Duration::from_millis(2),
+        put_delay: Duration::ZERO,
+        active: Arc::new(AtomicUsize::new(0)),
+    };
+    let error = run(backend, config, &output, prometheus::Registry::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("cell first"), "{error}");
+    // No call is offered after the failed one is seen, long before the 3 s end.
+    assert!(store.read_count.load(Ordering::Relaxed) <= 24);
+    let cells: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(output.join("cells.json")).unwrap()).unwrap();
+    assert_eq!(cells.len(), 1);
+    assert!(cells[0]["error"].is_string());
+    assert_eq!(cells[0]["timeouts_or_unknown_mutations"], 1);
+    for field in ["exposure_ns", "completed", "succeeded", "distributions"] {
+        assert!(cells[0].get(field).is_none(), "{field} would give a rate");
+    }
+}
+
+#[tokio::test]
 async fn measurement_seconds_bounds_a_closed_loop_phase_by_wall_time() {
     let guard = result_directory("measurement-seconds-bound");
     let output = guard.path().join("result");

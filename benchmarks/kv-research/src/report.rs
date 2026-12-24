@@ -6,6 +6,8 @@ use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -632,6 +634,8 @@ pub struct Reporter {
     sample_writer: Option<JoinHandle<std::io::Result<()>>>,
     client_shard: bool,
     raw_samples: bool,
+    /// Shared with every client fork; `None` lets a phase run through failures.
+    halt: Option<Arc<AtomicBool>>,
     registry: Registry,
     pub backend_label: String,
     status: IntGauge,
@@ -841,6 +845,7 @@ impl Reporter {
             sample_writer: Some(sample_writer),
             client_shard: false,
             raw_samples: true,
+            halt: None,
             registry,
             backend_label,
             status,
@@ -890,6 +895,7 @@ impl Reporter {
             sample_writer: None,
             client_shard: true,
             raw_samples: self.raw_samples,
+            halt: self.halt.clone(),
             registry: self.registry.clone(),
             backend_label: self.backend_label.clone(),
             status: self.status.clone(),
@@ -975,6 +981,26 @@ impl Reporter {
     /// Keep no raw row; the histograms stay. Call before the first client fork.
     pub(crate) fn disable_raw_samples(&mut self) {
         self.raw_samples = false;
+    }
+
+    /// Make [`Self::halted`] report the first failed or rejected call of this
+    /// reporter or of any client forked from it. Call before the first fork.
+    pub(crate) fn stop_at_first_failure(&mut self) {
+        self.halt = Some(Arc::default());
+    }
+
+    /// Whether a phase must offer no further call.
+    pub(crate) fn halted(&self) -> bool {
+        // A lone flag that publishes nothing: the counts travel with the join.
+        self.halt
+            .as_ref()
+            .is_some_and(|halt| halt.load(Ordering::Relaxed))
+    }
+
+    fn note_failure(&self) {
+        if let Some(halt) = &self.halt {
+            halt.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Close one timed cell: its populations, its outcome counts and its
@@ -1119,6 +1145,7 @@ impl Reporter {
                 histogram.observe(Duration::from_nanos(sample.response_ns).as_secs_f64());
             }
         }
+        self.note_failure();
         self.rejected_total += 1;
         self.phase_totals.entry(sample.phase).or_default().rejected += 1;
         self.keys_rejected_total += sample.logical_keys;
@@ -1155,6 +1182,9 @@ impl Reporter {
         sample: Sample,
         identity: Option<ReplayIdentity>,
     ) -> BackendResult<()> {
+        if sample.outcome != "success" {
+            self.note_failure();
+        }
         self.record_metrics(&sample);
         self.write_sample_with_identity(sample, identity).await
     }

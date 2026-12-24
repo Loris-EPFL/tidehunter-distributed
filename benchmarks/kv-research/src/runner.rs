@@ -69,6 +69,10 @@ pub async fn run<B: KvBackend>(
     if !config.raw_samples {
         reporter.disable_raw_samples();
     }
+    if !config.phases.cells.is_empty() {
+        // A store error ends the fill or the cell at once; its rate is void.
+        reporter.stop_at_first_failure();
+    }
     reporter.set_phase("qualification");
     reporter.snapshot()?;
 
@@ -1462,6 +1466,9 @@ async fn preload<B: KvBackend>(
     for id in 0..config.dataset.keys {
         if Instant::now() >= deadline {
             expired = true;
+            break;
+        }
+        if reporter.halted() {
             break;
         }
         if pool.pending.len() >= config.execution.concurrency {
@@ -3385,6 +3392,9 @@ async fn run_client_phase<B: KvBackend>(
                     window_ended = true;
                     break;
                 }
+                if reporter.halted() {
+                    break;
+                }
                 if Instant::now() >= deadline {
                     phase_expired = true;
                     break;
@@ -4529,13 +4539,33 @@ async fn run_cells<B: KvBackend>(
         result["batch_size"] = serde_json::json!(one.workload.batch_size);
         result["mix"] = serde_json::to_value(&cell.mix)?;
         result["client_cpu"] = client_cpu;
-        match &phase {
-            Ok(outcome) => {
+        let failure = match &phase {
+            Err(error) => Some(error.to_string()),
+            Ok(_) if reporter.halted() => Some("a store call failed".to_owned()),
+            Ok(_) => None,
+        };
+        match (&phase, &failure) {
+            (Ok(outcome), None) => {
                 result["end"] = serde_json::json!(outcome.end.as_str());
                 result["exposure_ns"] = serde_json::json!(outcome.exposure_ns);
                 result["drain_seconds"] = serde_json::json!(outcome.drain_seconds);
             }
-            Err(error) => result["error"] = serde_json::json!(error.to_string()),
+            _ => {
+                // No rate may be derived from a failed cell: keep only the
+                // failure counts, neither its window nor its completed calls.
+                if let Some(fields) = result.as_object_mut() {
+                    for field in [
+                        "offered",
+                        "completed",
+                        "succeeded",
+                        "distributions",
+                        "steady_state",
+                    ] {
+                        fields.remove(field);
+                    }
+                }
+                result["error"] = serde_json::json!(failure);
+            }
         }
         cells.push(result);
         write_json_artifact(
@@ -4544,6 +4574,9 @@ async fn run_cells<B: KvBackend>(
         )?;
         reporter.snapshot()?;
         phase?;
+        if let Some(failure) = failure {
+            return Err(invalid(&format!("cell {}: {failure}", cell.name)));
+        }
     }
     Ok(())
 }
