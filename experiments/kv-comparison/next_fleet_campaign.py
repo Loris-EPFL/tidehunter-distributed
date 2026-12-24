@@ -290,16 +290,31 @@ def _sui_jobs(fleet):
     return [job]
 
 
+# The 512 B and 4 KiB cells of the store comparison first ran with other engine
+# settings (contract cells). This window repeats them with exactly the settings
+# of the 1 KiB cells, which run again beside them as the control.
+STORE_SIZES = (1024, 512, 4096)
+STORE_ROWS = (("read-concurrent", 1), ("write-concurrent", 16), ("read-concurrent", 16))
+
+
 def _store_jobs(fleet):
     import store_comparison_rerun
-    jobs = store_comparison_rerun.make_new_jobs(store_comparison_rerun.MAX_REPEATS,
-                                                STORE_REPEAT_ESTIMATE_SECONDS)
-    for job in jobs:
-        # What a fair cell on a five-owner fleet must state; the native engine
-        # still runs on the coordinator alone.
-        job.update(selection=fleet["selection"], owner_count=fleet["owners"],
-                   value_cache_size=0)
-    # The first pair proves both engines on the fleet: its failure ends the run.
+    template = {job["profile"]: job for job in store_comparison_rerun.make_new_jobs(1)
+                if job["backend"] == fleet["backend"] and job["value_size"] == 1024}
+    jobs = []
+    for repeat in range(2):
+        for index, (size, (profile, shards)) in enumerate(
+                (size, row) for size in STORE_SIZES for row in STORE_ROWS):
+            job = copy.deepcopy(template[profile])
+            job.update(value_size=size, client_shards=shards, repeat=repeat,
+                       selection=fleet["selection"], owner_count=fleet["owners"],
+                       value_cache_size=0,
+                       case_id=f"R8-{repeat}-{index:02d}-{size}-{profile}-c{shards}")
+            job.pop("repeat_estimate_seconds", None)
+            if index == 0:
+                job["repeat_estimate_seconds"] = STORE_REPEAT_ESTIMATE_SECONDS
+            jobs.append(job)
+    # The first two cells prove the fleet: a failure there ends the run.
     for job in jobs[:2]:
         job["check_case"] = True
     return jobs
