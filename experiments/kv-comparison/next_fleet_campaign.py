@@ -89,7 +89,7 @@ SUI_NATIVE_FLEET = {
 STORE_FLEET = {
     "key": "store", "selection": STORE, "label": "store-rerun", "hosts": 6, "owners": 5,
     "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
-    "backend": "tidehunter_nvme_rdma", "backends": ("tidehunter_nvme_rdma", "native"),
+    "backend": "tidehunter_nvme_rdma",
     "client_backend": None, "mode": "standard-with-live-nvmeof", "group": "STORE",
     "window": 7,
     # No host setup and no memory settings: the old runs had none, and the data
@@ -516,7 +516,7 @@ def cloud_spec(selection, drops=()):
         "selection": selection, "matrix_sha256": fair_campaign._canonical(cells),
         "drops": list(drops), "job_count": len(cells), "max_cases": len(cells),
         "seed": 1775, "repeats": 1,
-        "backends": list(fleet.get("backends", (fleet["backend"],))),
+        "backends": [fleet["backend"]],
         "keys": 4096, "direct_control_arm": True,
         "machine_type": fleet["machine"],
         "case_deadline_seconds": _case_deadline_seconds(selection, cells),
