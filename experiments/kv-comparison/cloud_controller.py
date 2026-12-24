@@ -8634,6 +8634,37 @@ class Controller:
             time.sleep(1)
         return False
 
+    def record_network_distance(self):
+        """Ping each owner on both networks before the first case of a store or
+        scaling window: a spread fleet may sit farther apart than a compact one.
+
+        A probe that fails is recorded and stops nothing.
+        """
+        selection = self.config["spec"].get("selection")
+        if not isinstance(selection, str) or not selection.startswith(("fair_store_", "fair_scaling_")):
+            return
+        rows = []
+        for index, node in enumerate(self.config["fleet"]["nodes"]):
+            for network in ("address", "rdma_address"):
+                if network not in node:
+                    continue
+                row = {"owner": index, "network": network}
+                try:
+                    result = subprocess.run(
+                        ["ping", "-n", "-c", "100", "-i", "0.01", node[network]],
+                        capture_output=True, text=True, timeout=20)
+                    times = sorted(float(value) for value in
+                                   re.findall(r"time=([0-9.]+) ms", result.stdout))
+                    if times:
+                        row.update(replies=len(times), rtt_p50_us=round(times[len(times) // 2] * 1000, 1),
+                                   rtt_min_us=round(times[0] * 1000, 1))
+                    else:
+                        row["error"] = (result.stderr or result.stdout)[-200:]
+                except (OSError, subprocess.SubprocessError) as exc:
+                    row["error"] = repr(exc)[:200]
+                rows.append(row)
+        self.persist("network-distance.json", {"probe": "icmp from the coordinator", "owners": rows})
+
     def completed_repeats(self, repeat_jobs):
         completed = set(self.completed_case_ids)
         return sorted(repeat for repeat, case_ids in repeat_jobs.items()
@@ -8716,6 +8747,7 @@ class Controller:
                         request["read_ahead_kb"] = read_ahead_kb
                     result = self.request(index, request, timeout=300)
                     dump(directory / ("host-%d.json" % (index + 1)), result)
+            self.record_network_distance()
             active_block = None
             ordered_repeats = set()
             queue = deque((position, job, 1) for position, job in enumerate(jobs))

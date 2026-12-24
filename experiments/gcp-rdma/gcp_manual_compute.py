@@ -438,7 +438,7 @@ def launch_spec(config, candidate, state, index, image, startup, disk_token, pol
     """
     if not isinstance(image, str) or not IMAGE_PATH.fullmatch(image):
         raise ValueError('a pinned image path is required')
-    if type(index) is not int or not 0 <= index < state.get('host_count', 0):
+    if type(index) is not int or not 0 <= index < candidate_limit(state):
         raise ValueError('invalid VM index')
     if not isinstance(startup, str) or not startup:
         raise ValueError('a startup script is required')
@@ -478,6 +478,11 @@ def launch_spec(config, candidate, state, index, image, startup, disk_token, pol
     return command, body
 
 
+def candidate_limit(state):
+    """VM names one fleet may use: its hosts plus the candidates placement picks from."""
+    return state.get('candidate_limit') or state.get('host_count', 0)
+
+
 def policy_body(state, max_distance=3):
     """Return the reviewed placement-policy body of one fleet."""
     description = json.dumps({'run': state['run_id'], 'source': state['source_sha256'],
@@ -490,6 +495,14 @@ def placement_evidence(vm):
     """Physical placement fields GCP reports for one created instance."""
     status = vm.get('resourceStatus') if isinstance(vm, dict) else None
     status = status if isinstance(status, dict) else {}
+    scheduling = status.get('scheduling')
+    domain = scheduling.get('availabilityDomain') if isinstance(scheduling, dict) else None
+    # A spread policy reports no physical host; its distinct availability
+    # domains are distinct hardware.
+    if status.get('physicalHost') is None and type(domain) is int:
+        return {'instance_id': str(vm.get('id')) if vm.get('id') is not None else None,
+                'physical_host': f'availability-domain-{domain}',
+                'physical_host_topology': {'availability_domain': domain}}
     return {'instance_id': str(vm.get('id')) if isinstance(vm, dict) and vm.get('id') is not None else None,
             'physical_host': status.get('physicalHost'),
             'physical_host_topology': status.get('physicalHostTopology')}
@@ -752,9 +765,15 @@ class Compute:
         group = obj.get('groupPlacementPolicy', {})
         description = json.dumps({'run': self.state['run_id'], 'source': self.state['source_sha256'],
                                   'expiry': self.state['deadline'], 'owner': self.state['owner_nonce']}, sort_keys=True)
+        if rec.get('spread_domains'):
+            placed = (group.get('availabilityDomainCount') == rec['spread_domains']
+                      and group.get('collocation') != 'COLLOCATED')
+        else:
+            placed = (group.get('collocation') == 'COLLOCATED'
+                      and group.get('maxDistance') == rec.get('max_distance', self.config['max_distance']))
         return (obj.get('name') == rec['name'] and _end(obj.get('region'), REGION)
                 and rec.get('description') == description and obj.get('description') == description
-                and group.get('collocation') == 'COLLOCATED' and group.get('maxDistance') == rec.get('max_distance', self.config['max_distance'])
+                and placed
                 and (not require_id or _id(obj.get('id')) == _id(rec.get('id'))))
 
     async def create_policy(self):
@@ -769,10 +788,15 @@ class Compute:
             {'run': self.state['run_id'], 'source': self.state['source_sha256'],
              'expiry': self.state['deadline'], 'owner': self.state['owner_nonce']}, sort_keys=True),
                'max_distance': self.config['max_distance'], 'uncertain': True}
+        spread = self.config.get('spread_domains')
+        if spread:
+            rec['spread_domains'] = spread
         self.state['policy'] = rec
         self._save()
         command = ['beta', 'compute', 'resource-policies', 'create', 'group-placement', name,
-                   '--region=' + REGION, '--collocation=collocated', '--max-distance=' + str(self.config['max_distance']),
+                   '--region=' + REGION,
+                   *(['--availability-domain-count=' + str(spread)] if spread else
+                     ['--collocation=collocated', '--max-distance=' + str(self.config['max_distance'])]),
                    '--description=' + rec['description']]
         error = None
         try:
@@ -974,9 +998,11 @@ class Compute:
             raise ComputeError('placement policy attachment mismatch')
         placements = self.state.setdefault('placement_instances', {})
         placements[rec['name']] = placement_evidence(vm)
-        self.state['placement_max_distance'] = self.config['max_distance']
+        self.state['placement_max_distance'] = (None if self.config.get('spread_domains')
+                                                else self.config['max_distance'])
         self._save()
-        index = int(rec['name'].rsplit('-', 1)[1])
+        # The name's number is the slot, unless placement chose the roles.
+        index = self.state.get('slots', {}).get(rec['name'], int(rec['name'].rsplit('-', 1)[1]))
         return {'index': index, 'role': 'coordinator' if index == 0 else 'owner', 'name': rec['name'],
                 'id': _id(rec['id']), 'zone': ZONE, 'internal_ip': ips[0], 'rdma_ip': ips[1]}
 
@@ -1074,7 +1100,7 @@ class Compute:
 
     async def create_vm(self, index, image, deadline, startup):
         self._live()
-        if type(index) is not int or index not in range(self.host_count) or not isinstance(startup, str) or not startup:
+        if type(index) is not int or index not in range(candidate_limit(self.state)) or not isinstance(startup, str) or not startup:
             raise ValueError('invalid VM index or startup')
         if parse_time(deadline) != parse_time(self.state['deadline']):
             raise ValueError('VM deadline must equal persisted absolute deadline')
@@ -1087,7 +1113,7 @@ class Compute:
         if not self._policy_owned(actual_policy, policy):
             raise ComputeError('placement identity changed')
         name = self.state['run_id'] + '-' + str(index)
-        if any(r.get('name') == name for r in self.state['instances']) or len(self.state['instances']) >= self.host_count:
+        if any(r.get('name') == name for r in self.state['instances']) or len(self.state['instances']) >= candidate_limit(self.state):
             raise ComputeError('instance already recorded or fleet limit reached')
         if await self._exists('instance', name) or await self._exists('disk', name):
             raise ComputeError('instance or disk name already exists')
@@ -1184,7 +1210,7 @@ class Compute:
         return fleet
 
     async def _cleanup_instance(self, rec):
-        if rec.get('name') not in {self.state['run_id'] + '-' + str(i) for i in range(self.host_count)} or rec.get('zone') != ZONE:
+        if rec.get('name') not in {self.state['run_id'] + '-' + str(i) for i in range(candidate_limit(self.state))} or rec.get('zone') != ZONE:
             raise ComputeError('invalid instance record')
         if rec.get('conflict'):
             raise ComputeError('refusing conflicting instance name')
@@ -1230,7 +1256,7 @@ class Compute:
             self._save()
 
     async def _cleanup_disk(self, rec):
-        if rec.get('name') not in {self.state['run_id'] + '-' + str(i) for i in range(self.host_count)} or rec.get('zone') != ZONE:
+        if rec.get('name') not in {self.state['run_id'] + '-' + str(i) for i in range(candidate_limit(self.state))} or rec.get('zone') != ZONE:
             raise ComputeError('invalid disk record')
         if rec.get('uncertain'):
             raise ComputeError('cannot delete disk while instance create is unresolved')
@@ -1288,6 +1314,27 @@ class Compute:
         rec['deleted'] = True
         self._save()
 
+    async def assign_roles(self, names):
+        """Make `names` the fleet in slot order and delete every other candidate."""
+        records = {rec['name']: rec for rec in self.state['instances']}
+        if len(names) != self.host_count or len(set(names)) != len(names) or not set(names) <= set(records):
+            raise ComputeError('placement must choose exactly the fleet from its candidates')
+        extras = [rec for name, rec in records.items() if name not in names]
+        for rec in extras:
+            await self._cleanup_instance(rec)
+            await self._cleanup_disk(rec)
+        self.state['slots'] = {name: index for index, name in enumerate(names)}
+        fleet = []
+        for index, name in enumerate(names):
+            rec = records[name]
+            rec['fleet'] = {**rec['fleet'], 'index': index,
+                            'role': 'coordinator' if index == 0 else 'owner'}
+            fleet.append(rec['fleet'])
+        self.state['instances'] = [records[name] for name in names]
+        self.state['discarded_instances'] = extras
+        self._save()
+        return fleet
+
     async def cleanup(self):
         if self._cleanup_until is not None:
             raise ComputeError('cleanup already in progress')
@@ -1312,7 +1359,7 @@ class Compute:
         # loop, so each persisted intent completes before any callback yields.
         # A slow delete must not prevent the other owned VMs from being issued.
         records = list(reversed(self.state.get('instances', [])))
-        if len(records) > self.host_count:
+        if len(records) > candidate_limit(self.state):
             raise ComputeError('fleet limit exceeded during cleanup')
         for failures in await asyncio.gather(*(cleanup_record(rec) for rec in records)):
             errors.extend(failures)

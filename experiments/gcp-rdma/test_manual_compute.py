@@ -18,6 +18,7 @@ import mailbox_exec
 import manual_campaign
 import prepare
 from gcp_campaign import GUEST_SERVICE_ACCOUNT
+from gcp_manual_compute import placement_evidence
 from gcp_manual_compute import Compute, ComputeError
 
 
@@ -403,6 +404,38 @@ class ManualComputeTests(unittest.IsolatedAsyncioTestCase):
         await self.compute._cleanup_instance(rec)
         self.assertTrue(rec['deleted'])
         self.assertNotIn('deleted_utc', rec)
+
+    async def test_chosen_candidates_take_the_slots_and_the_rest_are_deleted(self):
+        self.state.update(host_count=2, candidate_limit=3)
+        self.compute = Compute(self.config, self.state, self.path, self.api)
+        await self.make_vm()
+        for index in (1, 2):
+            await self.compute.create_vm(index, self.config['image'], self.state['deadline'], 'startup')
+        names = [self.state['run_id'] + '-' + str(index) for index in range(3)]
+        fleet = await self.compute.assign_roles([names[2], names[0]])
+        self.assertEqual([(host['name'], host['index'], host['role']) for host in fleet],
+                         [(names[2], 0, 'coordinator'), (names[0], 1, 'owner')])
+        self.assertEqual({name for kind, action, name in self.api.mutations
+                          if kind == 'instance' and action == 'delete'}, {names[1]})
+        self.assertEqual(await self.compute.admit_guests(), fleet)
+        await self.compute.cleanup()
+        self.assertEqual({name for kind, action, name in self.api.mutations
+                          if kind == 'instance' and action == 'delete'}, set(names))
+
+    def test_a_spread_policy_is_owned_only_with_its_domain_count(self):
+        description = json.dumps({'run': self.state['run_id'], 'source': self.state['source_sha256'],
+                                  'expiry': self.state['deadline'], 'owner': self.state['owner_nonce']},
+                                 sort_keys=True)
+        rec = {'name': 'p', 'description': description, 'spread_domains': 3}
+        policy = {'name': 'p', 'region': 'us-central1', 'description': description,
+                  'groupPlacementPolicy': {'availabilityDomainCount': 3}}
+        self.assertTrue(self.compute._policy_owned(policy, rec, require_id=False))
+        for group in ({'availabilityDomainCount': 2},
+                      {'collocation': 'COLLOCATED', 'maxDistance': 3}):
+            policy['groupPlacementPolicy'] = group
+            self.assertFalse(self.compute._policy_owned(policy, rec, require_id=False))
+        evidence = placement_evidence({'id': 7, 'resourceStatus': {'scheduling': {'availabilityDomain': 2}}})
+        self.assertEqual(evidence['physical_host'], 'availability-domain-2')
 
     async def test_compact_owned_creation_and_cleanup_boundaries(self):
         self.state['host_count'] = 2

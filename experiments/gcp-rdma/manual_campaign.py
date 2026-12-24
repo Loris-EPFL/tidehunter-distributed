@@ -1375,6 +1375,9 @@ def _check_config(config, spec, surcharge_cents):
             or len(config.get('candidates', [])) != 1
             or config['candidates'][0].get('zone') != 'us-central1-a'):
         raise ValueError('manual campaign requires the reviewed single zonal configuration')
+    spread = config.get('spread_domains')
+    if spread is not None and (type(spread) is not int or not 2 <= spread <= 8):
+        raise ValueError('spread_domains must be 2 to 8 availability domains')
     pinned_image_receipt(spec, config)
     if spec.get('perf_variant') == PERF_SPEC['perf_variant']:
         # The perf plan resolves automatic lanes from the reviewed coordinator
@@ -1955,19 +1958,51 @@ def _stage(store, state, receipt, wheels=None):
     return package, None
 
 
-def admit_placement(fleet, placements, *, owners_apart):
+def admit_placement(fleet, placements, *, owners_per_server):
     """Refuse a fleet whose network path would stay inside one physical server.
 
-    The coordinator (the first host) may share no server with an owner; with
-    `owners_apart` no two owners may share one either.
+    The coordinator (the first host) may share no server with an owner, and no
+    server may hold more than `owners_per_server` owners (None: any number).
     """
     servers = [placements.get(host['name'], {}).get('physical_host') for host in fleet]
     listing = ', '.join(f"{host['name']}={server}" for host, server in zip(fleet, servers))
     if None in servers:
         raise ValueError('placement refused, a physical host is unknown: ' + listing)
     coordinator, owners = servers[0], servers[1:]
-    if coordinator in owners or (owners_apart and len(set(owners)) != len(owners)):
+    crowded = owners_per_server is not None and any(
+        owners.count(server) > owners_per_server for server in owners)
+    if coordinator in owners or crowded:
         raise ValueError('placement refused, hosts share a physical server: ' + listing)
+
+
+def placement_candidates(selection, host_count):
+    """VMs to create before the roles are chosen by physical server."""
+    if not isinstance(selection, str) or host_count < 2:
+        return host_count
+    if selection.startswith('fair_scaling_'):
+        return 2 * host_count
+    return host_count + 1 if selection.startswith('fair_store_') else host_count
+
+
+def choose_roles(servers, host_count, owners_per_server):
+    """The coordinator and owners among candidates, as names in slot order, or None.
+
+    `servers` maps each candidate to its physical server, in creation order. No
+    owner shares the coordinator's server; owners spread one per server first.
+    """
+    for coordinator, home in servers.items():
+        if home is None:
+            continue
+        for limit in range(1, owners_per_server + 1):
+            used, owners = {}, []
+            for name, server in servers.items():
+                if (server is not None and server != home and used.get(server, 0) < limit
+                        and len(owners) < host_count - 1):
+                    used[server] = used.get(server, 0) + 1
+                    owners.append(name)
+            if len(owners) == host_count - 1:
+                return [coordinator, *owners]
+    return None
 
 
 def _gate(bucket, state):
@@ -2482,7 +2517,10 @@ def _record_verified_spend(store, parent, child):
     if not isinstance(instances, list) or not instances:
         raise ValueError('verified fleet teardown has no instance records')
     host_count = child.get('host_count')
-    if type(host_count) is not int or host_count != len(instances):
+    # Candidates that placement did not choose ran too and cost money.
+    instances = instances + child.get('discarded_instances', [])
+    limit = child.get('candidate_limit') or host_count
+    if type(host_count) is not int or not host_count <= len(instances) <= limit:
         raise ValueError('fleet host count does not match the instance records')
     lifetimes = gcp_budget.verified_lifetimes(instances)
     if lifetimes is None:
@@ -3309,18 +3347,45 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         await fleet_compute.create_policy()
         fleet = []
         gated = _gate(config['bucket'], fleet_state)
-        for i in range(host_count):
+        selection = spec.get('selection')
+        # A spread policy already puts every VM on hardware of its own.
+        candidates = (host_count if config.get('spread_domains')
+                      else placement_candidates(selection, host_count))
+        # Scaling compares owner counts, so each owner needs its own server;
+        # two store owners may share one, as the receipt then shows.
+        owners_per_server = None
+        if isinstance(selection, str):
+            owners_per_server = (1 if selection.startswith('fair_scaling_')
+                                 else 2 if selection.startswith('fair_store_') else None)
+        if candidates > host_count:
+            fleet_state['candidate_limit'] = candidates
+        chosen = None
+        for i in range(candidates):
             await _blocking(_lease_owned, store, parent)
             fleet.append(await fleet_compute.create_vm(i, base_image, fleet_state['deadline'], gated))
+            if candidates > host_count and len(fleet) >= host_count:
+                await fleet_compute.admit_guests()
+                placements = fleet_state['placement_instances']
+                chosen = choose_roles(
+                    {host['name']: placements[host['name']]['physical_host'] for host in fleet},
+                    host_count, owners_per_server)
+                if chosen is not None:
+                    break
+        if candidates > host_count:
+            (out / 'placement-candidates.json').write_bytes(_json(fleet_state['placement_instances']))
+            if chosen is None:
+                raise ValueError('placement refused: no fleet with a lone coordinator among '
+                                 f'{len(fleet)} candidates')
+            fleet = await fleet_compute.assign_roles(chosen)
         if await fleet_compute.admit_guests() != fleet:
             raise RuntimeError('guest fleet identity changed before admission')
-        selection = spec.get('selection')
         if len(fleet) > 1 and isinstance(selection, str) and selection.startswith('fair_'):
             placements = fleet_state['placement_instances']
-            (out / 'placement.json').write_bytes(_json(placements))
+            # Not placement.json: the runtime's placement record takes that name.
+            (out / 'placement-admission.json').write_bytes(_json(
+                {host['name']: {**placements[host['name']], 'slot': host['index']} for host in fleet}))
             # Before any preparation: a refused fleet is deleted by the cleanup.
-            admit_placement(fleet, placements, owners_apart=selection.startswith(
-                ('fair_store_', 'fair_scaling_')))
+            admit_placement(fleet, placements, owners_per_server=owners_per_server)
         image = {'path': base_image, 'id': str(base_image_id)}
         await _admit_boot_images(fleet_compute, fleet_state, image)
         pair_hosts = fleet[:2]
