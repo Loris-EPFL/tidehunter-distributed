@@ -556,9 +556,7 @@ def _prepare_deploy(config, job, workspace, restore_root, schema, shape_yamls):
     if len(nodes_list) != int(job.get("owners_per_database", 5)):
         raise ValueError("Sui restore owner count differs from fleet nodes")
     hosts = [node["address"] for node in nodes_list]
-    live_transport = job.get("live_transport")
-    if live_transport is None:
-        live_transport = "rdma" if config.get("platform") else "tcp"
+    live_transport = _live_transport(config, job)
     live_hosts = [node.get("rdma_address") or node["address"] for node in nodes_list] \
         if live_transport == "rdma" else hosts
     deployment = _deployment_module()
@@ -1093,6 +1091,10 @@ def _apply_event(event, state):
         state["shutdown_wait_done"] = True
 
 
+def _live_transport(config, job):
+    return job.get("live_transport") or ("rdma" if config.get("platform") else "tcp")
+
+
 def _native_restore(job):
     return (job.get("selection") == NATIVE_SELECTION
             or job.get("backend") == "native"
@@ -1444,6 +1446,17 @@ def _parse_adapter_metrics(text):
     if not totals:
         return None
     return {"totals": totals, "namespaces": namespaces}
+
+
+def _write_peaks(samples):
+    """The most waiting writes of the run. The series disappear when the
+    database closes, so the last sample alone can lack them."""
+    peaks = {}
+    for sample in samples:
+        for name, value in (sample.get("adapter_metrics") or {}).items():
+            if name.startswith(("write_concurrent_", "write_gate_wait_")):
+                peaks[name] = max(value, peaks.get(name, value))
+    return peaks
 
 
 def _scrape_adapter_metrics(port, *, timeout=ADAPTER_METRICS_TIMEOUT_SECONDS):
@@ -2121,6 +2134,10 @@ def run_case(controller, job, api_module):
                       and counters.get("backfill_complete")
                       and not restore_info.get("timed_out")
                       and not watchdog_event.is_set())
+        if restore_ok and not native_restore and _live_transport(config, job) == "rdma":
+            matched_settings.require_inline_writes(
+                (workspace / "logs/sui-tool.log").read_text(errors="replace"),
+                len(config["fleet"]["nodes"]))
         if not restore_ok:
             if "memory_limit_kill_mib" in receipt:
                 raise RuntimeError("memory limit: the kernel killed sui-tool at MemoryMax "
@@ -2200,6 +2217,7 @@ def run_case(controller, job, api_module):
         receipt["wall_seconds"] = round(time.monotonic() - started, 3)
         if restore_monitor is not None:
             restore_monitor.stop()
+            receipt["write_peaks"] = _write_peaks(restore_monitor.samples)
             receipt["samples"] = {
                 "interval_seconds": restore_monitor.sample_interval,
                 "count": len(restore_monitor.samples),

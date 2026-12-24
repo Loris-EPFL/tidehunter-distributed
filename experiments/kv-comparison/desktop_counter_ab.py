@@ -419,6 +419,9 @@ class LocalHarnessController:
             self.dist_root = None
             self.guest_root = None
 
+    # Owners of a desktop run export over TCP: no in-capsule probe to check.
+    probes_inline_writes = False
+
     def failure_owner_evidence(self, directory):
         return {"available": False, "reason": "desktop counter A/B driver"}
 
@@ -429,6 +432,8 @@ class LocalHarnessController:
         action = request.get("action", "")
         if action == "case_telemetry":
             return _device_snapshot(self.data_path)
+        if action == "owner_nvmet_ports":
+            return {"nvmet_ports": cloud_controller.nvmet_rdma_ports()}
         if action == "owner_anon_sample":
             return _owner_process_sample(self.owner.pid)
         raise RuntimeError("unsupported local request: " + str(request))

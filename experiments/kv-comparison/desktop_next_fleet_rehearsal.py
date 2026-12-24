@@ -254,6 +254,19 @@ def _postcheck_restore(job, receipt):
     return [f"effective-settings/{name}" for name in sorted(settings["databases"])]
 
 
+NVMET_PORTS = Path("/sys/kernel/config/nvmet/ports")
+
+
+def left_ports(before, owners, root=NVMET_PORTS):
+    """Target ports a failed provisioning left behind: new since the case began,
+    in this run's port range and without a subsystem. An owner that stops
+    removes only the ports it has linked."""
+    return [port for port in sorted(Path(root).glob("*"))
+            if port.name not in before
+            and 1000 <= int(port.name) < 1000 + 64 * owners
+            and not any((port / "subsystems").iterdir())]
+
+
 def _run_restore_case(job, inputs, data_root):
     """Run one restore through the cloud controller and apply its postchecks."""
     data_root.mkdir(parents=True)
@@ -262,7 +275,12 @@ def _run_restore_case(job, inputs, data_root):
     controller = cloud_controller.Controller(
         config, clients, local_mode=_LocalRestoreMode(config, clients))
     controller.root.mkdir(parents=True, exist_ok=True)
-    receipt = controller.run_case(copy.deepcopy(job))
+    before = {port.name for port in NVMET_PORTS.glob("*")}
+    try:
+        receipt = controller.run_case(copy.deepcopy(job))
+    finally:
+        for port in left_ports(before, job.get("owner_count", 0)):
+            port.rmdir()
     paths = _postcheck_restore(job, receipt)
     loaded = _verify_phase_settings(
         job, _restore_case_dir(data_root, job), paths)

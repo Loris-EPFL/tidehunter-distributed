@@ -24,6 +24,22 @@ import re
 
 import yaml
 
+# The coordinator probes every new writable RDMA controller before its first
+# write and logs the result under the controller's subsystem name.
+_INLINE_PROBE = re.compile(
+    r"-p(\d{8})-[^\s:]*: in-capsule writes of \d+ bytes proven \(16 KiB: (yes|no)\)")
+
+
+def require_inline_writes(log_text, owners):
+    """Refuse a log that lacks a 16 KiB proof for some owner or shows a fallback."""
+    results = _INLINE_PROBE.findall(log_text)
+    proven = {partition for partition, verdict in results if verdict == "yes"}
+    fallbacks = sum(verdict == "no" for _, verdict in results)
+    if fallbacks or len(proven) < owners:
+        raise RuntimeError(
+            f"16 KiB in-capsule writes not proven: {len(proven)} of {owners} owners "
+            f"yes, {fallbacks} fallbacks")
+
 
 class MatchedSettingsError(ValueError):
     """A pair of arms is not matched or its evidence is incomplete."""
@@ -603,6 +619,11 @@ def _host_differences(native, distributed):
     right = _flatten(distributed)
     result = []
     for key in sorted(set(left) | set(right)):
+        if (key == "mem_total_bytes" and type(left.get(key)) is int
+                and type(right.get(key)) is int
+                # Two boots of one machine type reserve a few pages differently.
+                and abs(left[key] - right[key]) <= max(left[key], right[key]) // 1000):
+            continue
         if _norm(left.get(key)) != _norm(right.get(key)):
             result.append({
                 "setting": "host_fingerprint." + key,
