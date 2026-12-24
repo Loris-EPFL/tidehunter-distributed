@@ -930,9 +930,10 @@ def _sample_owners(config, request, workspace):
     cc = __import__("cloud_controller")
     host_index = int(request["host_index"])
     state_path = _owner_state_file(workspace, host_index)
+    import sui_catchup
     result = {"host_index": host_index, "meminfo": _meminfo(), "owners": [],
               "filesystem": {}, "net_bytes": _net_bytes(),
-              "fabric": fabric_counters.sample()}
+              "fabric": fabric_counters.sample(), "disks": sui_catchup.diskstats()}
     try:
         usage = shutil.disk_usage(config["fleet"]["data_root"])
         result["filesystem"] = {"total_bytes": usage.total, "used_bytes": usage.used,
@@ -2147,6 +2148,12 @@ def run_case(controller, job, api_module):
                 raise RuntimeError(
                     "strict verification throughput guard: " + str(guard.get("reason")))
             raise RuntimeError("sui-tool restore did not complete strict verification")
+        if "catch_up" in job:
+            import sui_catchup
+            receipt["catch_up"] = sui_catchup.run(
+                controller, job, case_id, directory, workspace, restore_root, input_root,
+                deploy_root, restore_deadline, restore_monitor, stop_event, watchdog_event,
+                phase_state, events, owner_hosts, _digest)
     except BaseException as exc:
         failure = exc
         receipt["error"] = (type(exc).__name__ + ": " + str(exc))[:MAX_SUMMARY]
