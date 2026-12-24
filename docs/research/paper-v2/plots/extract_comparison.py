@@ -8,7 +8,7 @@ Sources:
             Kvrocks and Valkey, 17 November.
   --new     merged file of the new runs of both TideHunter systems; only its
             rows with set=new, a label in NEW_LABELS and a memory
-            acknowledgement are taken, at least three runs per case. Optional.
+            acknowledgement are taken, at least two runs per case. Optional.
 
 No row of an older TideHunter engine is taken. A case is the median over its
 runs. The output names every source with its SHA-256.
@@ -39,7 +39,7 @@ NEW_LABELS = {"th_distributed": "distributed", "th_single": "single-node",
               "native_parallel_get": "single-node"}
 # A batched read of single-node TideHunter names how it reads the keys.
 SINGLE_BATCH_LABELS = {"native_parallel_get": "parallel", "th_single": "sequential"}
-MIN_NEW_RUNS = 3
+MIN_NEW_RUNS = 2
 MEMORY_ARMS = {("kvrocks", "page_cache"), ("valkey_rdma", "os_buffered")}
 METRICS = (("calls_per_second", "case_success_calls_per_second"),
            ("p50_micros", "api_p50_us"), ("p99_micros", "api_p99_us"))

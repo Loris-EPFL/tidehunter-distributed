@@ -862,7 +862,9 @@ TideHunter and all the other stores do. In a batched read, single-node TideHunte
 reads the 32 keys one after the other. One client program drove every store with 4{,}096 keys, which
 fit in memory, chosen uniformly, and with 16 callers. A run made 8{,}192 point
 reads, 4{,}096 overwrites or 2{,}048 reads of 32 keys, and most runs took less
-than one second; we report the median over the runs of a case. Values range from
+than one second; we report the median over the runs of a case.
+\ifx\cmpsinglebatch\cmpnorows\else Each TideHunter case ran
+\val{cmp.new.runs} times.\fi Values range from
 64~B to 64~KiB, so a data set is at most 256~MiB, and page caches were not
 dropped. Reads can therefore be served from memory; these runs show neither SSD
 reads nor a sustained write rate, and their numbers are not comparable with those
