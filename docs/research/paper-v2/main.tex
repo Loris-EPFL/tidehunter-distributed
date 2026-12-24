@@ -813,22 +813,24 @@ each.}
 \begin{figure*}[t]
 \centering
 \includegraphics{figures/eval-compare-read.pdf}
-\caption{Point reads with 16 callers over the value size, every store.}
+\caption{Point reads with 16 callers over the value size, every store, on a data
+set of 4{,}096 values.}
 \label{fig:cmp-read}
 \end{figure*}
 
 \begin{figure*}[t]
 \centering
 \includegraphics{figures/eval-compare-write.pdf}
-\caption{Overwrites with 16 callers over the value size, confirmed from memory
-(top) and confirmed after a log sync or commit (bottom).}
+\caption{Short runs of overwrites with 16 callers over the value size, confirmed
+from memory (top) and confirmed after a log sync or commit (bottom).}
 \label{fig:cmp-write}
 \end{figure*}
 
 \begin{figure*}[t]
 \centering
 \includegraphics{figures/eval-compare-batch.pdf}
-\caption{Reads of 32 keys per call with 16 callers over the value size.}
+\caption{Reads of 32 keys per call with 16 callers over the value size, on a data
+set of 4{,}096 values.}
 \label{fig:cmp-batch}
 \end{figure*}
 
@@ -839,7 +841,10 @@ five storage hosts. One client program drove every store with 4{,}096 keys, whic
 fit in memory, chosen uniformly, and with 16 callers. A run made 8{,}192 point
 reads, 4{,}096 overwrites or 2{,}048 reads of 32 keys, and most runs took less
 than one second; we report the median over the runs of a case. Values range from
-64~B to 64~KiB. Figures~\ref{fig:cmp-read}, \ref{fig:cmp-write}
+64~B to 64~KiB, so a data set is at most 256~MiB, and page caches were not
+dropped. Reads can therefore be served from memory; these runs show neither SSD
+reads nor a sustained write rate, and their numbers are not comparable with those
+of the 350~GB runs above. Figures~\ref{fig:cmp-read}, \ref{fig:cmp-write}
 and~\ref{fig:cmp-batch} show point reads, overwrites and batched reads.\caveat{The
 other stores were measured in November, in short runs, most below one second, and
 on other fleets than TideHunter.}\caveat{Distributed TideHunter rows are not yet
