@@ -3562,6 +3562,47 @@ fn kernel_in_capsule_proof() {
         assert!(data.0[..kib << 10].iter().all(|b| *b == index as u8 + 1));
         println!("WROTE {kib} KiB");
     }
+    // Adjacent writes submitted in one call: the block layer plugs them and may
+    // merge them into one command on the path disk. Single blocks, packed
+    // neighbours of two blocks, and each batch sent again as a page retry.
+    const BLOCKS: [usize; 6] = [1, 1, 1, 2, 2, 1];
+    let mut ring = io_uring::IoUring::new(8).unwrap();
+    for round in 0..64_usize {
+        let mut data = Box::new(Page([0; 32 << 10]));
+        for (block, bytes) in data.0.chunks_mut(4096).enumerate() {
+            bytes.fill((round * 8 + block) as u8);
+        }
+        let start = (1 << 20) + (round as u64) * (32 << 10);
+        for attempt in 0..2 {
+            let mut at = 0;
+            for blocks in BLOCKS {
+                let write = io_uring::opcode::Write::new(
+                    io_uring::types::Fd(file.as_raw_fd()),
+                    data.0[at..].as_ptr(),
+                    (blocks * 4096) as u32,
+                )
+                .offset(start + at as u64)
+                .build()
+                .user_data((blocks * 4096) as u64);
+                // SAFETY: `data` and `file` live until the completions, which
+                // are all waited for below before either is dropped.
+                unsafe { ring.submission().push(&write) }.unwrap();
+                at += blocks * 4096;
+            }
+            ring.submit_and_wait(BLOCKS.len()).unwrap();
+            for done in ring.completion() {
+                assert_eq!(
+                    done.result() as u64,
+                    done.user_data(),
+                    "batched write, round {round} attempt {attempt}"
+                );
+            }
+        }
+        let mut read = Box::new(Page([0; 32 << 10]));
+        file.read_exact_at(&mut read.0, start).unwrap();
+        assert!(read.0 == data.0, "read back of round {round}");
+    }
+    println!("WROTE batched");
     drop(namespace);
     controller
         .disconnect(Instant::now() + Duration::from_secs(30))

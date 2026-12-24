@@ -711,7 +711,8 @@ impl LiveController {
             }
         }
         // Twice at most: a controller that dies in its in-capsule probe marks
-        // the subsystem, and the next one is limited before it is probed.
+        // the subsystem, and the next one is limited before it is probed. It
+        // takes the mark, so a later connect tries the full size again.
         loop {
             let capped = registry.write_capped(&target.nqn)?;
             let mut controller = Self::connect_controller(
