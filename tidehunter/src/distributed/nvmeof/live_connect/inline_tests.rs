@@ -214,6 +214,11 @@ fn the_cap_covers_the_disk_and_every_path_disk() {
     for disk in ["nvme3c4n2", "nvme13c4n1", "nvme3c4n11"] {
         assert_eq!(limit(disk), "1024", "{disk}");
     }
+    // A disk that is still there and takes no limit fails the whole.
     std::fs::remove_dir_all(root.path().join("nvme3c4n1/queue")).unwrap();
-    assert!(limit_disks(root.path(), "nvme3n1", 4).is_err());
+    let error = limit_disks(root.path(), "nvme3n1", 4).unwrap_err();
+    assert!(!is_lost(&error), "{error}");
+    // A gone head is the loss of the controller, not a fatal error.
+    let error = limit_disks(root.path(), "nvme5n1", 4).unwrap_err();
+    assert!(is_lost(&error), "{error}");
 }

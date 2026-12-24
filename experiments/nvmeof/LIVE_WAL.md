@@ -36,7 +36,9 @@ next extent is leased before the current one is full (`PreleaseLiveExtent`).
   another port on the card takes less: the writer then limits the next
   controller's namespace disks, and under multipath their path disks, to 4 KiB
   per command, and logs a warning. The controller after that one tries 16 KiB
-  again, and no limit is raised on a disk that stays. The limit holds
+  again, and no limit is raised on a disk that stays: on a card that stays
+  small every second connect loses one controller, which on a resume uses one
+  of its attempts. The limit holds
   for reads too. A batch or value of N KiB then takes N/4 commands instead of
   one (64 KiB: 16), which costs throughput and CPU; not measured. To avoid it,
   run one engine version on an owner host and no other nvmet RDMA export with

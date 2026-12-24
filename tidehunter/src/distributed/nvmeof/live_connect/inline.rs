@@ -342,24 +342,39 @@ fn path_disks(block_root: &Path, head: &str) -> io::Result<Vec<String>> {
 }
 
 /// Sets `max_sectors_kb` of the namespace disk `head` and of every path disk of
-/// it, and reads each back. Any failure fails the open.
+/// it, and reads each back. A path disk that is gone needs no limit; a gone
+/// head is the loss of its controller. Any other failure fails the open.
 fn limit_disks(block_root: &Path, head: &str, kib: u32) -> io::Result<()> {
-    let wanted = kib.to_string();
-    let mut disks = path_disks(block_root, head)?;
-    disks.push(head.to_owned());
-    for disk in disks {
-        let path = block_root.join(disk).join("queue/max_sectors_kb");
-        std::fs::write(&path, &wanted)
-            .map_err(|error| with_context("limit request size", &path, error))?;
-        let actual = std::fs::read_to_string(&path)
-            .map_err(|error| with_context("read request size limit", &path, error))?;
-        if actual.trim() != wanted {
-            return Err(with_context(
-                "limit request size",
-                &path,
-                io::Error::other(format!("the limit reads {} KiB, not {kib}", actual.trim())),
-            ));
+    for disk in path_disks(block_root, head)? {
+        match limit_disk(block_root, &disk, kib) {
+            Err(error) if !block_root.join(&disk).exists() => {
+                eprintln!("path disk {disk} is gone, nothing to limit: {error}");
+            }
+            limited => limited?,
         }
+    }
+    limit_disk(block_root, head, kib).map_err(|error| {
+        if block_root.join(head).exists() {
+            error
+        } else {
+            controller_lost_error()
+        }
+    })
+}
+
+fn limit_disk(block_root: &Path, disk: &str, kib: u32) -> io::Result<()> {
+    let wanted = kib.to_string();
+    let path = block_root.join(disk).join("queue/max_sectors_kb");
+    std::fs::write(&path, &wanted)
+        .map_err(|error| with_context("limit request size", &path, error))?;
+    let actual = std::fs::read_to_string(&path)
+        .map_err(|error| with_context("read request size limit", &path, error))?;
+    if actual.trim() != wanted {
+        return Err(with_context(
+            "limit request size",
+            &path,
+            io::Error::other(format!("the limit reads {} KiB, not {kib}", actual.trim())),
+        ));
     }
     Ok(())
 }
