@@ -1292,8 +1292,8 @@ impl LiveConnectionRegistry {
             deadline,
         )
     }
-    /// Whether an earlier controller of the subsystem died in its in-capsule
-    /// probe.
+    /// Whether the next controller of the subsystem is to be capped: its last
+    /// one died in the in-capsule probe.
     pub(super) fn write_capped(&self, nqn: &str) -> io::Result<bool> {
         Ok(self
             .inner

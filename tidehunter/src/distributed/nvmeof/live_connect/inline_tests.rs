@@ -120,7 +120,7 @@ fn any_other_status_fails_the_open() {
         assert!(error.to_string().contains(text), "{error}");
         assert!(error.to_string().contains(NQN));
         assert!(!is_lost(&error));
-        assert!(!gate.is_capped(NQN).unwrap());
+        assert!(gate.capped.lock().unwrap().is_empty());
         // Not remembered as proven.
         assert!(gate.admit_writer(NQN, &mut fake).is_err());
     }
@@ -153,24 +153,67 @@ fn a_death_in_the_probe_limits_the_next_controller() {
             "limit 4".to_owned()
         ]
     );
+    // The mark capped that controller only.
+    assert!(capped.lock().unwrap().is_empty());
 }
 
+/// A link loss or an owner restart during the capped probe stays resumable, and
+/// the mark is gone: the controller after it tries the full size.
 #[test]
-fn a_capped_controller_that_dies_or_takes_no_limit_fails_the_open() {
+fn a_loss_in_the_capped_probe_is_resumable_and_the_mark_is_used_once() {
     let capped = Arc::new(Mutex::new(HashSet::from([NQN.to_owned()])));
-    let (mut dying, _) = Fake::new(Reply::Dies);
+    let (mut dying, log) = Fake::new(Reply::Dies);
     let error = InlineGate::new(capped.clone())
         .admit_writer(NQN, &mut dying)
         .unwrap_err();
-    // Not the resumable cause: a reconnect cannot help.
-    assert!(!is_lost(&error));
-    assert!(error.to_string().contains("remove it"), "{error}");
+    assert!(is_lost(&error));
+    assert_eq!(entries(&log), [format!("write {BLOCKS}+1 4096")]);
 
+    let (mut fake, log) = Fake::new(Reply::Status(CAPACITY_EXCEEDED));
+    InlineGate::new(capped)
+        .admit_writer(NQN, &mut fake)
+        .unwrap();
+    assert_eq!(entries(&log), [format!("write {BLOCKS}+4 16384")]);
+}
+
+#[test]
+fn a_capped_controller_that_takes_no_limit_fails_the_open() {
+    let capped = Arc::new(Mutex::new(HashSet::from([NQN.to_owned()])));
     let (mut unlimited, _) = Fake::new(Reply::Status(CAPACITY_EXCEEDED));
     unlimited.limit_fails = true;
-    assert!(
-        InlineGate::new(capped)
-            .admit_writer(NQN, &mut unlimited)
-            .is_err()
-    );
+    let error = InlineGate::new(capped)
+        .admit_writer(NQN, &mut unlimited)
+        .unwrap_err();
+    assert!(!is_lost(&error), "{error}");
+}
+
+/// The cap goes to the namespace disk and to each of its path disks, not to
+/// another namespace's; one that cannot take it fails the whole.
+#[test]
+fn the_cap_covers_the_disk_and_every_path_disk() {
+    let root = tempdir::TempDir::new("inline-cap").unwrap();
+    for disk in [
+        "nvme3n1",
+        "nvme3c4n1",
+        "nvme3c17n1",
+        "nvme3c4n2",
+        "nvme13c4n1",
+        "nvme3c4n11",
+    ] {
+        let queue = root.path().join(disk).join("queue");
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::write(queue.join("max_sectors_kb"), "1024").unwrap();
+    }
+    let limit = |disk: &str| {
+        std::fs::read_to_string(root.path().join(disk).join("queue/max_sectors_kb")).unwrap()
+    };
+    limit_disks(root.path(), "nvme3n1", 4).unwrap();
+    for disk in ["nvme3n1", "nvme3c4n1", "nvme3c17n1"] {
+        assert_eq!(limit(disk), "4", "{disk}");
+    }
+    for disk in ["nvme3c4n2", "nvme13c4n1", "nvme3c4n11"] {
+        assert_eq!(limit(disk), "1024", "{disk}");
+    }
+    std::fs::remove_dir_all(root.path().join("nvme3c4n1/queue")).unwrap();
+    assert!(limit_disks(root.path(), "nvme3n1", 4).is_err());
 }

@@ -10,9 +10,15 @@
 //! backend refuses it before any I/O (`nvmet_file_execute_io`, `-ENOSPC`).
 //! The size cannot change while the controller has a queue.
 //!
-//! A controller that dies in this write marks its subsystem. Its next
-//! controllers are limited to [`CAPPED_KIB`] per command, the target's default
-//! in-capsule size, and prove that much.
+//! A controller that dies in this write marks its subsystem, once: the next
+//! controller is limited to [`CAPPED_KIB`] per command, the target's default
+//! in-capsule size, and proves that much. The one after it tries the full size
+//! again, so that a loss of the link during a probe does not limit the
+//! subsystem for good.
+//!
+//! The limit is set on the namespace disk and, under native multipath, on every
+//! path disk: the head splits requests, but a path's queue merges adjacent ones
+//! up to its own limit (`blk_rq_get_max_sectors` reads the request's queue).
 
 use super::*;
 use std::collections::HashSet;
@@ -53,7 +59,8 @@ pub(super) trait ProbeTarget {
     fn namespace(&self) -> String {
         "fixture".to_owned()
     }
-    /// Limits each request of this namespace and reads the limit back.
+    /// Limits each request of this namespace, on the disk and on its paths,
+    /// and reads each limit back.
     fn limit_request(&mut self, kib: u32) -> io::Result<()>;
 }
 
@@ -76,7 +83,8 @@ pub(super) struct InlineGate {
     /// ends with its opener's connect deadline. No other lock is taken under
     /// it except `capped`.
     proof: Mutex<Proof>,
-    /// Subsystem NQNs whose controller died in a probe, shared by a registry.
+    /// Subsystem NQNs whose controller died in a probe and whose next one is to
+    /// be capped, shared by a registry.
     capped: Arc<Mutex<HashSet<String>>>,
     /// Test only: stands in for the kernel on a fixture controller.
     #[cfg(test)]
@@ -95,10 +103,6 @@ impl InlineGate {
         }
     }
 
-    fn is_capped(&self, nqn: &str) -> io::Result<bool> {
-        Ok(self.capped.lock().map_err(poisoned)?.contains(nqn))
-    }
-
     /// Returns only when a write on `target` cannot end the controller by its
     /// size: the probe passed, and a capped namespace has its limit.
     pub(super) fn admit_writer(&self, nqn: &str, target: &mut dyn ProbeTarget) -> io::Result<()> {
@@ -107,7 +111,8 @@ impl InlineGate {
             Proof::Held { capped } => capped,
             Proof::Dead => return Err(controller_lost_error()),
             Proof::Missing => {
-                let capped = self.is_capped(nqn)?;
+                // Taken, not read: the mark caps one controller.
+                let capped = self.capped.lock().map_err(poisoned)?.remove(nqn);
                 let limit = if capped {
                     CAPPED_KIB << 10
                 } else {
@@ -128,23 +133,26 @@ impl InlineGate {
                     }
                     Err(Refusal::Died) => {
                         *proof = Proof::Dead;
+                        // The resumable cause in both cases: a lost link or a
+                        // restarted owner looks the same as a small card.
                         if capped {
-                            return Err(io::Error::other(format!(
-                                "nvmeof {nqn}: the controller died in a {CAPPED_KIB} KiB \
-                                 in-capsule probe; another nvmet RDMA port on the owner's card \
-                                 takes less, remove it"
-                            )));
+                            eprintln!(
+                                "warning: nvmeof {nqn}: the controller was lost in a \
+                                 {CAPPED_KIB} KiB in-capsule probe too; if this repeats, another \
+                                 nvmet RDMA port on the owner's card takes less: remove it"
+                            );
+                        } else {
+                            self.capped.lock().map_err(poisoned)?.insert(nqn.to_owned());
+                            FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                            eprintln!(
+                                "warning: nvmeof {nqn}: the controller was lost in the 16 KiB \
+                                 in-capsule probe (most likely another nvmet RDMA port with a \
+                                 smaller size connected first on the owner's card); reads and \
+                                 writes through its next controller are limited to {CAPPED_KIB} \
+                                 KiB per command. Remove that port or run one engine version on \
+                                 the owner host"
+                            );
                         }
-                        self.capped.lock().map_err(poisoned)?.insert(nqn.to_owned());
-                        FALLBACKS.fetch_add(1, Ordering::Relaxed);
-                        eprintln!(
-                            "warning: nvmeof {nqn}: the controller died in the 16 KiB \
-                             in-capsule probe (another nvmet RDMA port with a smaller size \
-                             connected first on the owner's card); reads and writes of its \
-                             namespaces are limited to {CAPPED_KIB} KiB per command until this \
-                             process restarts. Remove that port or run one engine version on \
-                             the owner host"
-                        );
                         return Err(controller_lost_error());
                     }
                     Err(Refusal::Failed(error)) => {
@@ -300,13 +308,47 @@ impl ProbeTarget for KernelProbe<'_> {
         let name = self
             .namespace_path
             .file_name()
+            .and_then(|name| name.to_str())
             .ok_or_else(|| invalid("namespace path has no name"))?;
-        let path = self
-            .resolver
-            .block_root
-            .join(name)
-            .join("queue/max_sectors_kb");
-        let wanted = kib.to_string();
+        limit_disks(&self.resolver.block_root, name, kib)
+    }
+}
+
+/// The path disks `nvme<S>c<C>n<N>` of the namespace disk `nvme<S>n<N>`. Without
+/// native multipath the disk has none.
+fn path_disks(block_root: &Path, head: &str) -> io::Result<Vec<String>> {
+    let (subsystem, namespace) = head
+        .strip_prefix("nvme")
+        .and_then(|rest| rest.split_once('n'))
+        .ok_or_else(|| invalid("not a namespace disk name"))?;
+    let prefix = format!("nvme{subsystem}c");
+    let suffix = format!("n{namespace}");
+    let mut disks = Vec::new();
+    for entry in std::fs::read_dir(block_root)
+        .map_err(|error| with_context("list block devices", block_root, error))?
+    {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let controller = name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(&suffix));
+        if controller.is_some_and(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit())) {
+            disks.push(name.to_owned());
+        }
+    }
+    Ok(disks)
+}
+
+/// Sets `max_sectors_kb` of the namespace disk `head` and of every path disk of
+/// it, and reads each back. Any failure fails the open.
+fn limit_disks(block_root: &Path, head: &str, kib: u32) -> io::Result<()> {
+    let wanted = kib.to_string();
+    let mut disks = path_disks(block_root, head)?;
+    disks.push(head.to_owned());
+    for disk in disks {
+        let path = block_root.join(disk).join("queue/max_sectors_kb");
         std::fs::write(&path, &wanted)
             .map_err(|error| with_context("limit request size", &path, error))?;
         let actual = std::fs::read_to_string(&path)
@@ -318,8 +360,8 @@ impl ProbeTarget for KernelProbe<'_> {
                 io::Error::other(format!("the limit reads {} KiB, not {kib}", actual.trim())),
             ));
         }
-        Ok(())
     }
+    Ok(())
 }
 
 #[cfg(test)]
