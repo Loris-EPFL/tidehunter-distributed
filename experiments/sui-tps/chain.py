@@ -33,6 +33,17 @@ REPLAY_TIMEOUT = 1800
 POLL_SECONDS = 0.25
 
 
+def prune_soon(text):
+    """Makes a replay node prune what it has executed: one epoch is kept for
+    objects (none is refused while the node serves RPC indexes), two for
+    checkpoints, and the first pass comes after 10 s instead of an hour."""
+    key = '  num-epochs-to-retain: '
+    start = text.index(key)
+    end = text.index('\n', start)
+    return (text[:start] + key + '1\n  num-epochs-to-retain-for-checkpoints: 2\n'
+            '  pruning-run-delay-seconds: 10' + text[end:])
+
+
 def cpu_seconds(pid):
     try:
         fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
@@ -77,8 +88,10 @@ class Chain(run.Run):
         source = self.run_dir / 'data/genesis/fullnode.yaml'
         db_path = directory / 'fullnode'
         path = directory / 'fullnode.yaml'
-        path.write_text(planning.patch_node_config(source.read_text(),
-                                                   db_path=str(db_path)))
+        text = planning.patch_node_config(source.read_text(), db_path=str(db_path))
+        if self.args_extra.prune:
+            text = prune_soon(text)
+        path.write_text(text)
         live = db_path / 'live'
         owners = []
         deploy = self.run_dir / 'deploy' / f'replay-{name}'
@@ -247,10 +260,11 @@ class Chain(run.Run):
             self.sampler = run.Sampler(self, nodes, pids, reader=self.proc_reader).start()
             self.wait_ready()
             owner = self.gas_owner()
-            first, second = self.plan['load']['phases']
-            self.measured_phase(dict(first, mix=self.args.mix), owner)
-            self.restart_validator()
-            self.measured_phase(dict(second, mix=self.args.mix), owner)
+            # A second load target restarts the validator between the two.
+            for number, phase in enumerate(self.plan['load']['phases']):
+                if number:
+                    self.restart_validator()
+                self.measured_phase(dict(phase, mix=self.args.mix), owner)
             target, _ = self.checkpoint_of(self.validator()['ports']['metrics'])
             run.log(f'chain ends at checkpoint {target}')
             self.sampler.stop()
@@ -311,6 +325,8 @@ def main(argv=None):
     parser.add_argument('--replays', required=True,
                         help='comma-separated mode:repeat, in run order')
     parser.add_argument('--audit', action='store_true')
+    parser.add_argument('--prune', action='store_true',
+                        help='replay nodes prune executed epochs from the start')
     parser.add_argument('--audit-bin')
     extra, rest = parser.parse_known_args(argv)
     args = run.parse_args(['--mode', 'mixed', '--root', '--committee-size', '1', *rest])
