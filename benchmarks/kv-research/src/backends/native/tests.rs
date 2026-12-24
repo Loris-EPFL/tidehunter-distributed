@@ -2,8 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn native_read_width_parallel_get_preserves_order_and_label() {
-    let guard =
-        tempfile::TempDir::with_prefix("kv-research-native-parallel-").expect("test tree");
+    let guard = tempfile::TempDir::with_prefix("kv-research-native-parallel-").expect("test tree");
     let root = guard.path().to_path_buf();
     let options = serde_json::json!({
         "path": root,

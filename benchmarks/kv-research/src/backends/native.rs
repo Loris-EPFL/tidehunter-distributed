@@ -162,7 +162,10 @@ pub fn normalize_options(value: &mut serde_json::Value) -> BackendResult<()> {
     );
     options.insert("native_shards".to_owned(), parsed.native_shards.into());
     if parsed.native_read_width > 1 {
-        options.insert("native_read_width".to_owned(), parsed.native_read_width.into());
+        options.insert(
+            "native_read_width".to_owned(),
+            parsed.native_read_width.into(),
+        );
     }
     Ok(())
 }
