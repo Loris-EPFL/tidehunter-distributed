@@ -1,0 +1,1 @@
+{"theme": "base", "themeVariables": {"fontFamily": "Arial, sans-serif", "fontSize": "24px", "edgeLabelBackground": "#ffffff", "primaryBorderColor": "#5b6b76", "lineColor": "#4b5563"}, "flowchart": {"nodeSpacing": 14, "rankSpacing": 8, "padding": 6, "wrappingWidth": 230, "htmlLabels": true, "curve": "basis", "useMaxWidth": false}}

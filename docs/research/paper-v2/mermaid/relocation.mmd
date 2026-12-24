@@ -1,0 +1,15 @@
+flowchart LR
+  A["Wait for Owner<br/>Durability at Pass Cut"] --> B["Copy Live Values to<br/>current generation &amp;<br/>CAS Re-point Index"]
+  B --> C["Sync Copies &amp;<br/>Persist Control Region"]
+  A -.->|"Timed out"| DEFA["Defer Pass<br/>(next trigger)"]
+  C -.->|"Timed out"| DEFC["Defer Pass<br/>(next trigger)"]
+  C --> D["Compute Safe Watermark<br/>W = min(relocation start,<br/>replay start)"]
+  D -->|"Below watermark"| E["Owner Deletes Sealed<br/>File &amp; Syncs Directory"]
+  D -.->|"Pinned by reader<br/>or being sealed"| CAP["Hold File Until<br/>Later Retirement"]
+
+  classDef co fill:#eef3f7,stroke:#5b6b76,color:#152028
+  classDef own fill:#f7f2ea,stroke:#8a7458,color:#2a2418
+  classDef warn fill:#f9f1e7,stroke:#a37648,color:#3d2914
+  class A,B,C,D co
+  class E own
+  class DEFA,DEFC,CAP warn

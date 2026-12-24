@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""Generate every evaluation figure from data/.
+
+Run from the paper directory, after plots/extract_campaign.py:
+
+    python3 plots/make_figures.py
+
+It writes line charts as vector PDFs into figures/ and then runs
+plots/make_numbers.py, which writes the numbers of the text into data/.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import matplotlib
+import numpy as np
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter, NullLocator
+
+import make_numbers
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "data"
+FIGURES = ROOT / "figures"
+
+# One style for every figure: a system keeps its colour and marker everywhere.
+# Blue filled circles against orange open squares stay apart in greyscale and
+# for colour-blind readers (Okabe-Ito colours).
+COLORS = {"distributed": "#0072B2", "single-node": "#E69F00"}
+MARKERS = {"distributed": "o", "single-node": "s"}
+FACES = {"distributed": "#0072B2", "single-node": "white"}
+LABELS = {"distributed": "Distributed", "single-node": "Single-node"}
+ARMS = ("distributed", "single-node")
+SIZES = (1024, 4096, 16384)
+# Figure widths in inches: the text width and one column of the USENIX format.
+FULL, COLUMN = 7.0, 3.3
+
+READ_NAMES = [
+    "read-c1", "read-c4", "read-c8", "read-c16", "sweep-read-c64", "sweep-read-c256",
+]
+WRITE_NAMES = ["write-c1", "write-c8", "write-c16", "sweep-write-c64"]
+MIX_NAMES = ["mix50-c8", "mix50-c16"]
+OPERATIONS = [("Reads", READ_NAMES), ("Writes", WRITE_NAMES), ("50/50 mix", MIX_NAMES)]
+
+# The captions are set in 9 pt; the figures are included at their own size.
+plt.rcParams.update({
+    # The diagrams are set in Arial (Liberation Sans): the plots use it too.
+    "font.family": "sans-serif",
+    "font.sans-serif": ["Liberation Sans", "Arial", "DejaVu Sans"],
+    "font.size": 8.0,
+    "axes.labelsize": 8.0,
+    "axes.titlesize": 8.5,
+    "legend.fontsize": 8.0,
+    "xtick.labelsize": 7.5,
+    "ytick.labelsize": 7.5,
+    "pdf.fonttype": 42,
+    "ps.fonttype": 42,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "axes.grid": True,
+    "grid.alpha": 0.25,
+    "grid.linewidth": 0.5,
+    "lines.linewidth": 1.2,
+    "lines.markersize": 4.0,
+    "figure.constrained_layout.use": True,
+})
+
+
+def load(name: str):
+    return json.loads((DATA / name).read_text())
+
+
+def index(rows: list, value_size: int) -> dict:
+    return {r["workload"]: r for r in rows if r["value_size"] == value_size}
+
+
+def size_label(value_size: int) -> str:
+    return f"{value_size // 1024} KiB"
+
+
+def arm_style(arm: str, linestyle: str = "-") -> dict:
+    return {"color": COLORS[arm], "marker": MARKERS[arm], "markerfacecolor": FACES[arm],
+            "linestyle": linestyle}
+
+
+def plain_log(axis):
+    """Plain-number labels on a log axis; more ticks when the range is narrow."""
+    low, high = axis.get_view_interval()
+    if high / low > 200:
+        subs = (1,)
+    elif high / low > 5:
+        subs = (1, 2, 5)
+    else:
+        subs = (1, 1.5, 2, 3, 5, 7)
+    axis.set_major_locator(LogLocator(base=10, subs=subs))
+    axis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+    axis.set_minor_formatter(NullFormatter())
+
+
+def category_axis(ax, ticks: list, label: str | None):
+    ax.set_xscale("log", base=2)
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([str(t) for t in ticks])
+    ax.xaxis.set_minor_locator(NullLocator())
+    if label:
+        ax.set_xlabel(label)
+
+
+def save(fig, name: str):
+    fig.savefig(FIGURES / name, pad_inches=0.02)
+    plt.close(fig)
+    print(f"wrote {FIGURES / name}")
+
+
+def figure_legend(fig, handles: list, ncol: int):
+    fig.legend(handles=handles, loc="outside upper center", ncol=ncol, frameon=False)
+
+
+def arm_handles(linestyle: str = "-") -> list:
+    return [Line2D([0], [0], label=LABELS[a], **arm_style(a, linestyle)) for a in ARMS]
+
+
+def scaling_grid(rows_of: dict, series: list, scale: float, ylabel: str, name: str,
+                 extra: list):
+    """Value sizes in rows, operations in columns; callers on a shared x axis."""
+    fig, axes = plt.subplots(3, 3, figsize=(FULL, 3.9), sharex="col", sharey="row")
+    for i, size in enumerate(SIZES):
+        for j, (title, names) in enumerate(OPERATIONS):
+            ax = axes[i, j]
+            # Every value size of a column shares one x axis and so one tick set.
+            ticks = sorted({r["callers"] for arm in ARMS for r in rows_of[arm]
+                            if r["workload"] in names})
+            for arm in ARMS:
+                rows = index(rows_of[arm], size)
+                points = [rows[n] for n in names if n in rows]
+                x = [p["callers"] for p in points]
+                for metric, linestyle in series:
+                    ax.plot(x, [p[metric] / scale for p in points],
+                            **arm_style(arm, linestyle))
+            category_axis(ax, ticks, "Callers" if i == 2 else None)
+            ax.set_yscale("log")
+            if i == 0:
+                ax.set_title(title)
+            if j == 0:
+                ax.set_ylabel(f"{size_label(size)}\n{ylabel}")
+        plain_log(axes[i, 0].yaxis)
+    figure_legend(fig, arm_handles() + extra, 2 + len(extra))
+    save(fig, name)
+
+
+def plot_scaling(rows_of: dict):
+    scaling_grid(rows_of, [("calls_per_second", "-")], 1000,
+                 "kops/s (log)", "eval-throughput.pdf", [])
+    scaling_grid(rows_of, [("p50_micros", "-"), ("p99_micros", "--")], 1,
+                 "latency, µs (log)", "eval-latency.pdf",
+                 [Line2D([0], [0], color="0.3", label="p50"),
+                  Line2D([0], [0], color="0.3", linestyle="--", label="p99")])
+
+
+def size_lines(ax, rows: list, workload: str, metric: str, scale: float, **style):
+    ax.plot([s // 1024 for s in SIZES],
+            [index(rows, s)[workload][metric] / scale for s in SIZES], **style)
+
+
+def plot_batches(rows_of: dict, single_batch_reads: list):
+    fig, axes = plt.subplots(2, 3, figsize=(FULL, 3.0), sharex=True)
+    columns = [("keys_per_second", "thousand keys/s (log)", 1000),
+               ("p50_micros", "p50 per call, µs (log)", 1),
+               ("p99_micros", "p99 per call, µs (log)", 1)]
+    for i, (kind, one, many) in enumerate([
+        ("Writes", "write-c16", "write-batch-k16-c16"),
+        ("Reads", "read-c16", "read-batch-k16-c16"),
+    ]):
+        for ax, (metric, ylabel, scale) in zip(axes[i], columns):
+            for arm in ARMS:
+                batched = rows_of[arm]
+                if arm == "single-node" and many == "read-batch-k16-c16":
+                    batched = single_batch_reads
+                size_lines(ax, batched, many, metric, scale, **arm_style(arm))
+                size_lines(ax, rows_of[arm], one, metric, scale, **arm_style(arm, "--"))
+            category_axis(ax, [s // 1024 for s in SIZES],
+                          "Value size (KiB)" if i == 1 else None)
+            ax.set_yscale("log")
+            plain_log(ax.yaxis)
+            ax.set_ylabel(f"{kind}: kkeys/s (log)" if metric == "keys_per_second" else ylabel)
+    figure_legend(fig, arm_handles() + [
+        Line2D([0], [0], color="0.3", label="16 keys per call"),
+        Line2D([0], [0], color="0.3", linestyle="--", label="1 key per call"),
+    ], 4)
+    save(fig, "eval-batches.pdf")
+
+
+def plot_after_write(rows_of: dict):
+    fig, axes = plt.subplots(1, 3, figsize=(FULL, 1.9))
+    columns = [("calls_per_second", "thousand reads/s", 1000),
+               ("p50_micros", "p50 latency, µs", 1),
+               ("p99_micros", "p99 latency, µs", 1)]
+    for ax, (metric, ylabel, scale) in zip(axes, columns):
+        for arm in ARMS:
+            size_lines(ax, rows_of[arm], "read-c16", metric, scale, **arm_style(arm))
+            size_lines(ax, rows_of[arm], "read-c16-post", metric, scale,
+                       **arm_style(arm, ":"))
+        category_axis(ax, [s // 1024 for s in SIZES], "Value size (KiB)")
+        # From zero, so a change of a few percent does not look large.
+        ax.set_ylim(bottom=0)
+        ax.set_ylabel(ylabel)
+    figure_legend(fig, arm_handles() + [
+        Line2D([0], [0], color="0.3", label="before writes"),
+        Line2D([0], [0], color="0.3", linestyle=":", label="after writes"),
+    ], 4)
+    save(fig, "eval-after-write.pdf")
+
+
+def plot_write_setting(before_rows: list, after_rows: list):
+    """Distributed overwrites over the callers, without and with in-capsule data."""
+    fig, axes = plt.subplots(2, 3, figsize=(FULL, 2.7), sharex=True)
+    columns = [("calls_per_second", "thousand ops/s", 1000),
+               ("p50_micros", "p50 latency, µs", 1),
+               ("p99_micros", "p99 latency, µs", 1)]
+    series = [("With in-capsule data", after_rows, arm_style("distributed")),
+              ("Without", before_rows,
+               {"color": "#56B4E9", "marker": "^", "markerfacecolor": "white",
+                "linestyle": "--"})]
+    for i, size in enumerate((4096, 16384)):
+        after = index(after_rows, size)
+        names = [n for n in WRITE_NAMES if n in after]
+        callers = [after[n]["callers"] for n in names]
+        for ax, (metric, ylabel, scale) in zip(axes[i], columns):
+            for label, rows, style in series:
+                picked = index(rows, size)
+                ax.plot(callers, [picked[n][metric] / scale for n in names],
+                        label=label, **style)
+            category_axis(ax, callers, "Callers" if i == 1 else None)
+            ax.set_ylim(bottom=0)
+            ax.set_ylabel(f"{size_label(size)}: {ylabel}"
+                          if metric == "calls_per_second" else ylabel)
+    handles, _ = axes[0, 0].get_legend_handles_labels()
+    figure_legend(fig, handles, 2)
+    save(fig, "eval-write-setting.pdf")
+
+
+def plot_fabric(rows: list):
+    """Bytes sent over the network per value byte written, distributed."""
+    fig, ax = plt.subplots(figsize=(COLUMN, 2.0))
+    blue = COLORS["distributed"]
+    series = [("1 caller", "write-c1", "-", "o", blue),
+              ("16 callers", "write-c16", "--", "o", "white"),
+              ("16 callers, batches of 16", "write-batch-k16-c16", ":", "D", blue)]
+    for label, workload, linestyle, marker, face in series:
+        values = []
+        for size in SIZES:
+            row = index(rows, size)[workload]
+            values.append(row["fabric_write_bytes"] / row["value_bytes_written"])
+        ax.plot([s // 1024 for s in SIZES], values, label=label, color=blue,
+                linestyle=linestyle, marker=marker, markerfacecolor=face)
+    ax.axhline(1, color="0.5", linewidth=0.8)
+    category_axis(ax, [s // 1024 for s in SIZES], "Value size (KiB)")
+    ax.set_ylim(bottom=0)
+    ax.set_ylabel("bytes sent per value byte")
+    ax.legend(frameon=False)
+    save(fig, "eval-fabric.pdf")
+
+
+def restore_minutes(run: dict, elapsed_s: float) -> float:
+    """Minutes since the restore started; samples count from before the input copy."""
+    return (elapsed_s - run["input_copy_s"]) / 60
+
+
+def inserted_points(run: dict) -> list:
+    """(minutes, million objects written) up to the end of insertion."""
+    end = run["milestones_s"]["PHASE_READER:object_ingest_done"]
+    points = [(0.0, 0.0)]
+    for sample in run["samples"]:
+        minutes = restore_minutes(run, sample["elapsed_s"])
+        if 0 < sample["objects_inserted"] < run["objects"] and minutes < end / 60:
+            points.append((minutes, sample["objects_inserted"] / 1e6))
+    points.append((end / 60, run["objects"] / 1e6))
+    return points
+
+
+def verified_points(run: dict) -> list:
+    """(minutes, million objects verified) over strict verification."""
+    milestones = run["milestones_s"]
+    start, end = milestones["PHASE_VERIFY:start"] / 60, milestones["PHASE_VERIFY:done"] / 60
+    points = [(start, 0.0)]
+    for sample in run["samples"]:
+        minutes = restore_minutes(run, sample["elapsed_s"])
+        if sample["verify_objects"] and start < minutes < end:
+            points.append((minutes, sample["verify_objects"] / 1e6))
+    points.append((end, run["objects"] / 1e6))
+    return points
+
+
+def insertion_rate_points(run: dict) -> list:
+    """(minutes, million objects/s) between consecutive progress samples."""
+    copy_s = run["input_copy_s"]
+    end_s = copy_s + run["milestones_s"]["PHASE_READER:object_ingest_done"]
+    points = []
+    for prev, cur in zip(run["samples"], run["samples"][1:]):
+        inserted = cur["objects_inserted"] - prev["objects_inserted"]
+        start = max(prev["elapsed_s"], copy_s)
+        stop = min(cur["elapsed_s"], end_s)
+        if inserted > 0 and stop > start:
+            points.append((restore_minutes(run, (start + stop) / 2),
+                           inserted / (stop - start) / 1e6))
+    # The first and last intervals are partial and would show a false dip.
+    return points[1:-1]
+
+
+def verification_rate_points(run: dict) -> list:
+    return [(restore_minutes(run, s["elapsed_s"]), s["verify_rate_objects_s"] / 1e6)
+            for s in run["samples"]
+            if s["verify_objects"] and s["verify_rate_objects_s"] is not None]
+
+
+def plot_sui_restore(runs: list):
+    fig, axes = plt.subplots(2, 2, figsize=(FULL, 2.7), sharex=True)
+    panels = [
+        (axes[0, 0], inserted_points, "written (million objects)"),
+        (axes[0, 1], insertion_rate_points, "write rate (million/s)"),
+        (axes[1, 0], verified_points, "verified (million objects)"),
+        (axes[1, 1], verification_rate_points, "verify rate (million/s)"),
+    ]
+    for ax, series, ylabel in panels:
+        for run in runs:
+            points = series(run)
+            ax.plot([p[0] for p in points], [p[1] for p in points],
+                    markersize=3.0, **arm_style(run["arm"]))
+        ax.set_xlim(0, 42)
+        ax.set_ylim(bottom=0)
+        ax.set_ylabel(ylabel)
+    for ax in axes[1]:
+        ax.set_xlabel("Restore time (min)")
+    figure_legend(fig, arm_handles(), 2)
+    save(fig, "eval-sui-restore.pdf")
+
+
+def main() -> int:
+    FIGURES.mkdir(exist_ok=True)
+    dist, single, setting = load("w1-rows.json"), load("w3-rows.json"), load("wc-rows.json")
+    rows_of = {"distributed": dist, "single-node": single}
+    # A single-node series that reads the keys of a batch in parallel replaces the
+    # sequential one in the batched-read panels when its rows are present.
+    parallel = DATA / "batch-parallel-rows.json"
+    single_batch_reads = load(parallel.name) if parallel.exists() else single
+    plot_scaling(rows_of)
+    plot_batches(rows_of, single_batch_reads)
+    plot_after_write(rows_of)
+    plot_write_setting(dist, setting)
+    plot_fabric(dist)
+    plot_sui_restore(load("restores.json"))
+    return make_numbers.main()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

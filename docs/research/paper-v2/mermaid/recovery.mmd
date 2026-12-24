@@ -1,0 +1,15 @@
+flowchart LR
+  A["Coordinator:<br/>Control Region<br/>Read cell positions,<br/>stream offsets<br/>&amp; exclusive cut"] --> B["Load Last<br/>Durable Index<br/>Snapshot"]
+  B --> C["Merge Owner<br/>WALs in Global<br/>Version Order"]
+  C --> D["Apply Batches &ge; Cut<br/>up to First Missing<br/>(idempotent) &amp; Serve"]
+
+  J["Owner: Persisted Root<br/>Read root record"] --> K["Validate WAL Frames<br/>&amp; Discard Torn Tail"]
+  K --> L["Seal Clean Files &amp;<br/>Expose Stream End"]
+  L -.->|"Verified<br/>WAL streams"| C
+
+  classDef co fill:#eef3f7,stroke:#5b6b76,color:#152028
+  classDef own fill:#f7f2ea,stroke:#8a7458,color:#2a2418
+  classDef ok fill:#eaf4ee,stroke:#4f7d60,color:#183322
+  class A,B,C co
+  class D ok
+  class J,K,L own
