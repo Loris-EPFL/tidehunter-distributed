@@ -3381,7 +3381,8 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
             raise RuntimeError('guest fleet identity changed before admission')
         if len(fleet) > 1 and isinstance(selection, str) and selection.startswith('fair_'):
             placements = fleet_state['placement_instances']
-            (out / 'placement.json').write_bytes(_json(
+            # Not placement.json: the runtime's placement record takes that name.
+            (out / 'placement-admission.json').write_bytes(_json(
                 {host['name']: {**placements[host['name']], 'slot': host['index']} for host in fleet}))
             # Before any preparation: a refused fleet is deleted by the cleanup.
             admit_placement(fleet, placements, owners_per_server=owners_per_server)
