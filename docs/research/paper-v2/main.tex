@@ -24,9 +24,10 @@
 \caveatstrue
 \ifdefined\hidecaveats\caveatsfalse\fi
 % Figures fig:setting and fig:after-write add no result that the text does not
-% state. \smallfiguresfalse (or \dropsmallfigures) drops them for the page limit.
+% state. \smallfiguresfalse (or \dropsmallfigures) drops them for a page limit;
+% none applies until a conference is named.
 \newif\ifsmallfigures
-\smallfiguresfalse % page limit; \smallfigurestrue restores them
+\smallfigurestrue
 \ifdefined\dropsmallfigures\smallfiguresfalse\fi
 \newcommand{\caveat}[1]{\ifcaveats\ \textcolor{red}{[Caveat: #1]}\fi}
 \raggedbottom
@@ -838,7 +839,8 @@ yet.}
 \includegraphics{figures/eval-scaling.pdf}
 \caption{Keys per second with 4~KiB values over the number of owners: the median
 of three runs, short bars marking the runs, and linear growth from one owner
-(dotted).}
+(dotted). One and three owners are measured; the axis reaches five for the linear
+line only.}
 \label{fig:scaling}
 \end{figure}
 
@@ -847,13 +849,14 @@ of three runs, short bars marking the runs, and linear growth from one owner
 \val{scale.read-c64.3.kops}{,}000 with three, \val{scale.read-c64.3.times} times
 (measured). The rate is about the number of callers over the time of a read,
 \val{scale.read-c64.1.us}~\us{} on average with one owner and
-\val{scale.read-c64.3.us} with three. With five owners, a single reader needed
-\val{camp.d.read-c1.mean}~\us{} per read (measured in the run of Q1); a read takes
-no less time under load, so 64 callers cannot exceed
+\val{scale.read-c64.3.us} with three. In the run of Q1, with five owners and an
+older build, a single reader needed \val{camp.d.read-c1.mean}~\us{} per read
+(measured). A read takes no less time under load, so 64 callers could not exceed
 \val{scale.read.bound.5}{,}000 reads per second there, less than five times the
-one-owner rate. The callers will bound that point. With three owners, the single
-reader of these runs gives a bound of \val{scale.read.bound.3}{,}000, above three
-times the one-owner rate, so the callers alone do not explain the gap. It is
+one-owner rate of these runs; we therefore expect the callers to limit the
+five-owner point. With three owners, the single reader of these runs gives a
+bound of \val{scale.read.bound.3}{,}000, above three times the one-owner rate, so
+the callers alone do not explain the gap. It is
 consistent with fewer reads outstanding at each owner,
 \val{scale.outstanding.1}, \val{scale.outstanding.3} and
 \val{scale.outstanding.5} at one, three and five owners.
@@ -946,9 +949,10 @@ domains. Single-node TideHunter is a reference without a network hop; it spreads
 the 32 keys of a batch over reader threads. Distributed TideHunter used the client
 scheduling of the rows it is compared with, in a newer build of the client;
 single-node TideHunter always used the later, faster scheduling. At 512~B and
-4~KiB, Distributed TideHunter also ran with other engine settings, one I/O queue
-of depth 32 instead of four of depth 128 and log fragments of 128~MiB instead of
-4~MiB, so its write points at these sizes are drawn apart. A distributed write
+4~KiB, Distributed TideHunter's reads and writes also ran with other engine
+settings, one I/O queue of depth 32 instead of four of depth 128 and log
+fragments of 128~MiB instead of 4~MiB, so its write points at these sizes are
+drawn apart. A distributed write
 run lasted \val{cmp.write.run.ms.min}--\val{cmp.write.run.ms.max}~ms, so the 99th
 percentile of its \val{cmp.write.calls} writes rests on the slowest
 \val{cmp.write.tail}. With two runs, the median is their mean; where the runs of a
@@ -978,7 +982,8 @@ median rose from \val{cmp.read.valkey_rdma.8192.p50}~\us{} at 8~KiB with no
 stall (runs at 64~KiB:
 \val{cmp.read.valkey_rdma.65536.p50.min}--\val{cmp.read.valkey_rdma.65536.p50.max}~\us).
 At 512~B and 4~KiB, TideHunter, Valkey and Kvrocks ran with the later client
-scheduling, so these points are not drawn beside the others. At 4~KiB
+scheduling, so these points are not drawn beside the others; TideHunter's reads
+there also had the other engine settings. At 4~KiB
 TideHunter's median was \val{cmp.read.distributed.4096.p50}~\us, against
 \val{cmp.read.valkey_rdma.4096.p50} for Valkey over RDMA and
 \val{cmp.read.kvrocks.4096.p50} for Kvrocks, and its 99th percentile of
@@ -1013,8 +1018,8 @@ other stores. The 99th percentile of batched reads over TCP to Valkey was
 all \val{cmp.stall.valkey_tcp.8192.runs} runs at 8~KiB and
 \val{cmp.stall.valkey_tcp.65536.min}--\val{cmp.stall.valkey_tcp.65536.max}~ms in
 all \val{cmp.stall.valkey_tcp.65536.runs} at 64~KiB. This is consistent with
-Linux TCP waiting its minimum retransmission timeout of \val{tcp.rto.min.ms}~ms
-after a lost packet when five servers answer one client at
+retransmission timeouts, at least \val{tcp.rto.min.ms}~ms in Linux, after packets
+are lost when five servers answer one client at
 once~\cite{vasudevan2009retransmissions}; we did not record retransmissions. It
 is not particular to Valkey: Kvrocks and Cassandra reached
 \val{cmp.stall.kvrocks.65536.max} and \val{cmp.stall.cassandra.65536.max}~ms in
@@ -1040,9 +1045,10 @@ WiscKey~\cite{lu2016wisckey} separates values into a log and keeps keys in the
 tree. Bitcask keeps every value in append-only files and finds it with an
 in-memory hash table~\cite{sheehy2010bitcask}, and KVell keeps items unsorted at
 their final location with an in-memory index and no commit
-log~\cite{lepers2019kvell}. FAWN and RAMCloud
-distribute log-structured stores over many nodes, on flash and in
-DRAM~\cite{andersen2009fawn,ousterhout2015ramcloud}.
+log~\cite{lepers2019kvell}. FAWN spreads log-structured stores with in-memory
+indexes over many nodes and replicates them with chain
+replication~\cite{andersen2009fawn}. RAMCloud keeps a log-structured store in
+DRAM, with backups on disk and fast recovery~\cite{ousterhout2015ramcloud}.
 Distributed TideHunter builds on TideHunter~\cite{chursin2026tidehunter}, whose
 log is the value store, and keeps that layout across machines.
 
@@ -1056,36 +1062,47 @@ and BtrLog offers single-writer databases a log replicated over a quorum of
 SSD-backed nodes~\cite{kuschewski2026btrlog}. RubbleDB ships compacted files from
 a primary to replicas with NVMe-oF writes into pre-allocated slots and orders them
 with sequence numbers~\cite{li2023rubbledb}; Distributed TideHunter instead writes
-the log itself and orders batches by one version across logs. Scalio and 3FS serve
-data from SSDs over RDMA~\cite{sun2025scalio,deepseek2026_3fs}.
+the log itself and orders batches by one version across logs. Scalio serves small
+values from a DPU-based array of SSDs, where clients read with one-sided
+operations and the DPU groups writes~\cite{sun2025scalio}, and 3FS is a
+distributed file system over SSDs and RDMA~\cite{deepseek2026_3fs}.
 
-\paragraph{Distributed key-value stores.}
-Cassandra~\cite{lakshman2010cassandra}, TiKV~\cite{huang2020tidb},
-FoundationDB~\cite{zhou2021foundationdb}, Garnet~\cite{chandramouli2025garnet},
-Kvrocks~\cite{kvrocks} and Valkey~\cite{valkey}, which
-Section~\ref{sec:eval-compare} measures, are servers that receive every request
-over the network and can replicate their data; Distributed TideHunter runs inside
-the application and reads and writes its log as remote blocks.
+\paragraph{Distributed key-value stores.} Cassandra replicates each item and
+writes a commit log before its in-memory structure, which it later flushes to
+disk~\cite{lakshman2010cassandra}. TiKV replicates regions of the key space with
+Raft and stores them in RocksDB~\cite{huang2020tidb}. FoundationDB separates an
+in-memory transaction system from the storage servers~\cite{zhou2021foundationdb}.
+Garnet is a cache-store with the Redis protocol and a storage engine for data
+larger than memory~\cite{chandramouli2025garnet}, Kvrocks offers the same protocol
+on RocksDB~\cite{kvrocks}, and Valkey keeps its data in memory and persists it
+with snapshots or an append-only file~\cite{valkey}. These are servers that
+receive every request over the network; Distributed TideHunter runs inside the
+application and reads and writes its log as remote blocks.
 
 \paragraph{Remote access to flash and memory.} ReFlex serves remote flash in
 software at a cost of tens of microseconds over local
 access~\cite{klimovic2017reflex}. FaRM exposes distributed memory with one-sided
 reads and transactions~\cite{dragojevic2014farm}; Pilaf reads with one-sided RDMA
 and sends writes to the server~\cite{mitchell2013pilaf}; HERD argues for messages
-over one-sided reads~\cite{kalia2014herd}. Model-serving
-caches move blocks between tiers too, but their contents can be computed
-again~\cite{liu2025lmcache,qin2025mooncake,nvidia_dynamo_kvbm,xu2026mflashkv}.
+over one-sided reads~\cite{kalia2014herd}. Caches for model serving also move
+blocks between machines and storage tiers
+\cite{liu2025lmcache,qin2025mooncake,nvidia_dynamo_kvbm,xu2026mflashkv}; their
+contents can be computed again, whereas our store is durable.
 
-\paragraph{Shared logs and fencing.} CORFU stripes a shared log over flash units
-and seals old epochs~\cite{balakrishnan2012corfu}; Distributed TideHunter seals
-in the same way but keeps one writer and each batch on one unit.
+\paragraph{Shared logs and fencing.} CORFU stripes a shared log over flash units,
+with clients writing positions handed out by a sequencer and units sealing old
+epochs~\cite{balakrishnan2012corfu}. Distributed TideHunter uses sealing in the
+same way but keeps one writer, which orders all writes itself, and each batch on
+one unit.
 
 \section{Conclusion}\label{sec:conclusion}
-A write-once store can move its value log to other machines: the coordinator keeps the index and one order, and owners keep raw-block logs. Version-ordered recovery, syncing before snapshots,
+A store that writes each value once can move its value log to other machines with
+few mechanisms: the coordinator keeps the index and one order, and owners keep
+logs written as raw blocks. Version-ordered recovery, syncing before snapshots,
 fencing and leases keep the guarantees of the single-node engine, with one copy of
-each value and a longer window of unfinished writes. A point read pays one network round trip, a single
-caller writes more slowly, and heavy writes of 4~KiB
-and more favour five owners.
+each value and a longer window of unfinished writes. On Google Cloud, a point read pays one network round trip, a single
+caller writes more slowly, and under heavy write load five owners outrun one
+machine for values of 4~KiB and more.
 
 \bibliographystyle{plain}
 \bibliography{references}

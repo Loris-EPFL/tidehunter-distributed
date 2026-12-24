@@ -36,7 +36,9 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    this series; the build stops without it.
 4. Comparison with other stores: `plots/extract_comparison.py --nov10
    <curve-runs.csv> --memory <cross-figure-manifest-v3.json>
-   --limits <client-limit.csv> --new <merged.csv>` writes
+   --limits <client-limit.csv> --new <merged.csv>
+   --configs <r6/results/controller.tar.gz>
+   --configs <r7/results/controller.tar.gz>` writes
    `data/comparison-rows.json` with the SHA-256 of every source, and
    `make_figures.py` draws `figures/eval-compare-{read,write,batch}.pdf`;
    `make_numbers.py` checks the claims of Section Q7 against the rows.
@@ -56,11 +58,20 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    at 512 B and 4 KiB of Valkey over RDMA and Kvrocks are quoted in the text,
    beside the distributed reads at those sizes, and are not drawn.
 
+5. Throughput over owners: `plots/extract_scaling.py --fleet <one owner>
+   --fleet <three owners> --campaign <evidence-2026-12-24>` reads one scaling
+   fleet per owner count and writes `data/scaling-rows.json`, every run kept,
+   with the SHA-256 of every source. A fleet folder holds `placement.json` and
+   `checkpoints/*.tar.gz`; the copies used are in `scratch/W4/scaling-evidence/`
+   of the project root, not in this repository. Add the five-owner fleet with one
+   more `--fleet`; the script stops if it differs from the others in benchmark
+   binary, in-capsule size, WAL preallocation or data size.
+
 ## Page limit
 
-`\smallfiguresfalse` in `main.tex` (or `\def\dropsmallfigures{}` on the command
-line) drops the in-capsule and after-write figures; the text states their
-results.
+No page limit applies until a conference is named. `\smallfiguresfalse` in
+`main.tex` (or `\def\dropsmallfigures{}` on the command line) drops the
+in-capsule and after-write figures; the text states their results.
 
 ## Diagrams
 
@@ -86,6 +97,7 @@ at the text width.
 | Point reads, writes, mixes, batches, reads after writes | `69cf3e5c` (both configurations) | standard system allocator |
 | In-capsule writes | `12ad8173` | standard system allocator |
 | Sui restore | `8ae9d54d` (both configurations) | Sui `43081fcdf6`, jemalloc |
+| Throughput over owners | benchmark binary SHA-256 `dec46095…` | 16 KiB in-capsule size, all fleets |
 
 The mechanism descriptions and diagrams were checked against the main line
 `w4/e2a-measurement` at `70179a897`.

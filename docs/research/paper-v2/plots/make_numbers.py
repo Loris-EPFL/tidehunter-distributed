@@ -160,7 +160,8 @@ def tail_values(get, check) -> dict:
     values["cmp.write.calls"] = thousands(calls)
     values["cmp.write.tail"] = str(math.ceil(calls / 100))
 
-    # A lost packet costs Linux TCP at least this long before it is sent again.
+    # Linux TCP's minimum retransmission timeout. A loss that fast retransmit or
+    # a tail-loss probe does not repair waits at least this long.
     rto_ms = 200
     values["tcp.rto.min.ms"] = str(rto_ms)
 
@@ -388,7 +389,7 @@ def scaling_values(data: dict) -> dict:
         values[f"scale.frame.{owners}"] = f"{median(owners, 'write-c64', 'keys_per_frame'):.0f}"
         for workload in ("write-c64", "write-batch-k16-c16"):
             values[f"scale.{workload}.{owners}.gbit"] = (
-                f"{median(owners, workload, 'wire_bytes_per_second') * 8 / 1e9:.0f}")
+                f"{median(owners, workload, 'wire_bytes_per_second') * 8 / 1e9:.1f}")
     values["scale.write.requests.times"] = (
         f"{median(3, 'write-c64', 'write_requests_per_second') / median(1, 'write-c64', 'write_requests_per_second'):.1f}")
     # Five owners share 64 callers as well; the owner count is the only input.
@@ -399,7 +400,7 @@ def scaling_values(data: dict) -> dict:
     one = median(1, "read-c64", "keys_per_second")
     bound5 = 64 / (campaign["read_c1_mean_micros"] * 1e-6)
     bound3 = 64 / (median(3, "read-c1", "mean_micros") * 1e-6)
-    check(bound5 < 5 * one, "the callers bound the five-owner point")
+    check(bound5 < 5 * one, "the Q1 run's callers could not reach five times one owner")
     check(bound3 > 3 * one and median(3, "read-c64", "keys_per_second") < 3 * one,
           "the callers alone do not explain the gap at three owners")
     single = campaign["single_read_c64_calls_per_second"]
@@ -410,7 +411,6 @@ def scaling_values(data: dict) -> dict:
     values["scale.read.bound.3"] = f"{bound3 / 1000:.0f}"
     values["scale.read.bound.5"] = f"{bound5 / 1000:.0f}"
     values["camp.d.read-c1.mean"] = f"{campaign['read_c1_mean_micros']:.1f}"
-    values["camp.d.read-c64.kops"] = f"{campaign['read_c64_calls_per_second'] / 1000:.0f}"
     values["scale.single.ssd"] = f"{100 * campaign['single_read_c64_device_reads_per_value']:.0f}"
     for kind, workloads in (("single", ("read-c64", "write-c64")),
                             ("readbatch", ("read-batch-k16-c16",)),
