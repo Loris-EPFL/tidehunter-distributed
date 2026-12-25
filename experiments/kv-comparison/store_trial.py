@@ -183,6 +183,8 @@ def activity_problems(store, rows, judge=True):
 # What a server host may use beside the store's share, page cache included:
 # the kernel, the OS and the container runtime.
 MEMORY_ALLOWANCE_MIB = 6 * 1024
+# How far a store may be over its share before it stops.
+MEMORY_TOLERANCE = 0.05
 # The load generator's own state per key: what it expects to read back. Where
 # the client holds part of the store, this comes on top of the store's share, as
 # it does for a server store, whose client is not limited.

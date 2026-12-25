@@ -206,7 +206,8 @@ class Memory(unittest.TestCase):
         (directory / "meminfo").write_text(
             "MemTotal: 125178600 kB\nMemFree: 46826752 kB\nCached: 75088444 kB\n"
             f"HugePages_Total: {huge_pages}\nHugepagesize: 2048 kB\n")
-        return {"memory_root": str(directory), "share_mib": 33 * 1024, "min_free_mib": 1024}
+        return {"memory_root": str(directory), "share_mib": 33 * 1024, "min_free_mib": 1024,
+                "store": "tidehunter"}
 
     def test_a_short_reservation_stops_the_case(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -215,8 +216,8 @@ class Memory(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "short huge page reservation"):
                 store_trial_host.reserve(request)
             wanted = int((directory / "nr_hugepages").read_text())
-            # All but the share, the OS's 4 GiB and the free floor.
-            self.assertEqual(wanted, (125178600 - 38 * 1024 * 1024) // 2048)
+            # All but the share, the OS's 1.5 GiB and the free floor.
+            self.assertEqual(wanted, (125178600 - (33 * 1024 + 1536 + 1024) * 1024) // 2048)
             got = store_trial_host.reserve(self.stand_in(directory, wanted))
             self.assertEqual(got["pages"], wanted)
 
@@ -228,6 +229,26 @@ class Memory(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("host 1", problems[0])
         self.assertEqual(store_trial_case.memory_problems([(0, 80 * 1024, row)]), [])
+
+    def test_an_owner_of_the_first_fleet_was_at_the_edge_of_its_share(self):
+        # vm-1 of fair-m01-1049, with 4 GiB left beside the share and the floor.
+        row = {"used_mib": 36806, "parts_mib": {"Cached": 34069, "AnonPages": 365}, "store": None}
+        limit = 33 * 1024 * (1 + store_trial.MEMORY_TOLERANCE)
+        self.assertEqual(store_trial_case.store_memory_mib(row), 34434)
+        self.assertLess(limit - 34434, 1100)
+        # What the reservation leaves now keeps the store inside its share even
+        # with no kernel memory but half a GiB and the free floor at its lowest.
+        self.assertLess(33 * 1024 + store_trial_host.HOST_OS_MIB - 512, limit)
+
+    def test_the_store_is_judged_and_what_else_the_host_holds_only_warns(self):
+        # A container of 40 GiB, 30 of them its files; the host's cache holds
+        # one GiB more of them, and 20 GiB sit in the kernel.
+        row = {"used_mib": 61 * 1024, "parts_mib": {"Cached": 31 * 1024, "AnonPages": 0},
+               "store": {"current_mib": 40 * 1024, "file_mib": 30 * 1024}}
+        self.assertEqual(store_trial_case.store_memory_mib(row), 41 * 1024)
+        self.assertEqual(store_trial_case.memory_problems([(0, 40 * 1024, row)]), [])
+        self.assertEqual(len(store_trial_case.memory_warnings([(0, 40 * 1024, row)])), 1)
+        self.assertEqual(len(store_trial_case.memory_problems([(0, 32 * 1024, row)])), 1)
 
     def test_the_stores_have_the_same_memory_in_total(self):
         for size in (256, 4096):

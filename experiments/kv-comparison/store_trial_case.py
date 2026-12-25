@@ -271,13 +271,34 @@ def memory_shares(job, kind):
     return shares
 
 
+def store_memory_mib(row):
+    """The memory the store itself holds on one host. A server in a control
+    group of its own: that group, its page cache included, and the cache of its
+    files charged elsewhere. TideHunter's processes are the host's: all of its
+    anonymous memory and page cache."""
+    cached = row["parts_mib"]["Cached"]
+    held = row.get("store")
+    if held is None:
+        return row["parts_mib"]["AnonPages"] + cached
+    return held["current_mib"] + max(0, cached - held["file_mib"])
+
+
 def memory_problems(rows):
-    """The hosts that hold more than planned, page cache included. `rows` is
+    """The hosts whose store holds more than planned. `rows` is
     `[(host index, planned MiB, what the host answered)]`."""
-    return [f"host {index + 1}: {row['used_mib']} MiB in use, page cache included, "
-            f"where {planned} MiB are planned (allowance {store_trial.MEMORY_ALLOWANCE_MIB})"
-            for index, planned, row in rows
-            if "used_mib" in row and row["used_mib"] > planned + store_trial.MEMORY_ALLOWANCE_MIB]
+    return [f"host {index + 1}: the store holds {store_memory_mib(row)} MiB, page cache "
+            f"included, where {planned} MiB are planned"
+            for index, planned, row in rows if "parts_mib" in row
+            and store_memory_mib(row) > planned * (1 + store_trial.MEMORY_TOLERANCE)]
+
+
+def memory_warnings(rows):
+    """The hosts that hold much beside their store: kernel, sockets, observer.
+    It does not stop the case; the row holds the breakdown."""
+    return [f"host {index + 1}: {beside} MiB in use beside the store's {store_memory_mib(row)}"
+            for index, _, row in rows if "parts_mib" in row
+            if (beside := row["used_mib"] - store_memory_mib(row))
+            > store_trial.MEMORY_ALLOWANCE_MIB]
 
 
 def wrong_values(metrics):
@@ -601,6 +622,10 @@ def run_case(controller, job, api_module):
             rows = [(index, share, hosts.call(index, "memory"))
                     for index, share in memory_shares(job, kind)]
             receipt.setdefault("memory", {})[when] = rows
+            if warnings := memory_warnings(rows):
+                receipt.setdefault("memory_warnings", {})[when] = warnings
+                print(f"store-trial {job['case_id']}: memory {when}: " + "; ".join(warnings),
+                      flush=True)
             return memory_problems(rows)
 
         if kind == "tidehunter":
@@ -666,9 +691,10 @@ def run_case(controller, job, api_module):
         current = {"cell": None, "since": 0.0, "judged": False}
 
         def judge_activity(result):
-            """In the first cell with `FILL_CALLERS` callers: each server has a
-            connection for every caller and its workers are at work."""
-            if current["judged"] or kind in ("tidehunter", "single") or not measuring(result):
+            """In the first cell with `FILL_CALLERS` callers: the hosts' memory,
+            and each server has a connection for every caller and its workers
+            are at work."""
+            if current["judged"] or not measuring(result):
                 return
             done = result / "cells.json"
             finished = len(json.loads(done.read_text())) if done.is_file() else 0
@@ -683,6 +709,10 @@ def run_case(controller, job, api_module):
                     or time.monotonic() - current["since"] < floors["activity_after_seconds"]):
                 return
             current["judged"] = True
+            if problems := judge_memory("in the first cell with 64 callers"):
+                raise RuntimeError("; ".join(problems))
+            if kind in ("tidehunter", "single"):
+                return
             rows = hosts.servers_call("activity")
             receipt["activity_at_c64"] = {"cell": cells[finished]["name"], "servers": rows}
             problems = store_trial.activity_problems(store, rows, floors["activity"])
@@ -755,6 +785,9 @@ def run_case(controller, job, api_module):
         run_client(controller, job, config, directory, deadline_seconds, tick,
                    api_module.environment(controller.config))
         watch()
+        problems = judge_memory("at the end of the fill")
+        if problems:
+            raise RuntimeError("; ".join(problems))
         # The client names what it ran in the manifest it writes at its end:
         # the fill's run says it before the long cells start.
         if engine := store_trial.STORES[store].get("engine"):
@@ -804,7 +837,7 @@ def run_case(controller, job, api_module):
                                         for cell in cells if cell.get("exposure_ns")}
         receipt["client_limited"] = {cell["name"]: share for cell in cells
                                      if (share := store_trial.client_limited(cell, floors)) is not None}
-        problems = []
+        problems = judge_memory("at the end")
         missing = [name for name in planned if name not in receipt["time_inside_calls"]]
         if missing:
             problems.append("cells without a result: " + ", ".join(missing))

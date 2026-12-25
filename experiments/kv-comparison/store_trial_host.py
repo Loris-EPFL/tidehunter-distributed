@@ -298,8 +298,12 @@ def meminfo(path):
 # Where the value of `vm.min_free_kbytes` from before a reservation is kept.
 MIN_FREE_SAVED = Path("/run/store-trial-min-free")
 MIN_FREE = Path("/proc/sys/vm/min_free_kbytes")
-# Normal memory the kernel and the OS need beside a store's share.
-HOST_OS_MIB = 4 * 1024
+# Normal memory the kernel and the OS need beside a store's share and the free
+# floor. A TideHunter host's page cache fills whatever is left, and its whole
+# page cache counts as the store's: with more than this the store would hold
+# more than its share by the design of the reservation (4 GiB left an owner of
+# the first fleet 33.3 GiB of cache for a share of 33).
+HOST_OS_MIB = 1536
 
 
 def drop_caches():
@@ -365,18 +369,45 @@ CGROUP_PARTS = ("anon", "file", "kernel", "slab", "sock", "shmem")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 
+def group_memory(path, root=CGROUP_ROOT):
+    """What one control group holds, in MiB."""
+    current = int((path / "memory.current").read_text())
+    stat = dict(line.split() for line in (path / "memory.stat").read_text().splitlines())
+    return {"name": path.relative_to(root).as_posix(), "current_mib": current // 1024**2,
+            **{f"{part}_mib": int(stat.get(part, 0)) // 1024**2 for part in CGROUP_PARTS}}
+
+
+def store_group(request):
+    """The control group of the server a store runs here in a container or a
+    unit of its own; None for TideHunter, whose processes are the host's."""
+    if store_trial.STORES[request["store"]]["kind"] in ("tidehunter", "single"):
+        return None
+    if request.get("valkey_binary"):
+        where = run(["systemctl", "show", unit_name(request), "-p", "ControlGroup",
+                     "--value"]).strip()
+    else:
+        pid = run(["docker", "inspect", "--format", "{{.State.Pid}}",
+                   container_name(request)]).strip()
+        where = Path(f"/proc/{pid}/cgroup").read_text().strip().partition("::")[2]
+    return group_memory(CGROUP_ROOT / where.lstrip("/"))
+
+
+def socket_memory_mib(text):
+    """The memory of the sockets' buffers: `/proc/net/sockstat` counts pages."""
+    pages = sum(int(words[words.index("mem") + 1]) for line in text.splitlines()
+                if "mem" in (words := line.split()))
+    return pages * os.sysconf("SC_PAGE_SIZE") // 1024**2
+
+
 def cgroup_memory(root=CGROUP_ROOT, shown=10):
     """The largest control groups of this host, so that a failed memory check
     names who holds the memory: a container, a service, or none of them."""
     groups = []
     for path in [*root.glob("*"), *root.glob("system.slice/*")]:
         try:
-            current = int((path / "memory.current").read_text())
-            stat = dict(line.split() for line in (path / "memory.stat").read_text().splitlines())
+            groups.append(group_memory(path, root))
         except (OSError, ValueError):
             continue
-        groups.append({"name": path.relative_to(root).as_posix(), "current_mib": current // 1024**2,
-                       **{f"{part}_mib": int(stat.get(part, 0)) // 1024**2 for part in CGROUP_PARTS}})
     return sorted(groups, key=lambda group: -group["current_mib"])[:shown]
 
 
@@ -392,7 +423,8 @@ def memory(request):
             "cached_mib": info.get("Cached", 0) // 1024, "huge_pages": info["HugePages_Total"],
             "total_mib": info["MemTotal"] // 1024,
             "parts_mib": {name: info.get(name, 0) // 1024 for name in MEMINFO_PARTS},
-            "cgroups": cgroup_memory()}
+            "sockets_mib": socket_memory_mib(Path("/proc/net/sockstat").read_text()),
+            "store": store_group(request), "cgroups": cgroup_memory()}
 
 
 def compaction(request):
