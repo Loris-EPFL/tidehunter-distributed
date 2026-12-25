@@ -567,9 +567,13 @@ fn static_topology_rejects_gaps_duplicates_and_migration() {
 #[test]
 fn a_cluster_takes_several_primaries_per_server() {
     let cluster = |count: usize| {
-        let nodes: Vec<String> = (0..count).map(|i| format!("10.0.0.1:{}", 6380 + i)).collect();
-        validate_options(&json!({"nodes":nodes,"cluster":true,"required_replication_factor":1,
-            "required_primary_nodes":count,"request_timeout_ms":1000}))
+        let nodes: Vec<String> = (0..count)
+            .map(|i| format!("10.0.0.1:{}", 6380 + i))
+            .collect();
+        validate_options(
+            &json!({"nodes":nodes,"cluster":true,"required_replication_factor":1,
+            "required_primary_nodes":count,"request_timeout_ms":1000}),
+        )
     };
     assert!(cluster(3).is_ok());
     assert!(cluster(12).is_ok());
