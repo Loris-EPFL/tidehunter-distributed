@@ -107,20 +107,57 @@ def _kvrocks_lean():
              cell("write", 16), cell("write", 64), cell("write", 16, batch=16), cell("mixed", 64)]
     writes = [found for found in cells_of(4096, "kvrocks-blob")
               if found["mix"]["put"] or found["mix"]["put_batch"]]
-    return (("kvrocks", [{**found, "name": f"{found['name']}-r1"} for found in check]),
-            ("kvrocks-blob", writes))
+    keys = keys_of("kvrocks", 4096)
+    return (("kvrocks", "kvrocks", keys,
+             [{**found, "name": f"{found['name']}-r1"} for found in check], {}, ()),
+            ("kvrocks-blob", "kvrocks-blob", keys, writes, {}, ()))
 
 
-CUSTOM_CASES = {"kvrocks-lean": (4096, _kvrocks_lean)}
+# The memory-only rows: 60 GB, 20 GB per owner, stays in the owners' page cache.
+MEMORY_KEYS = 15_000_000
+MEMORY_QUEUES = 16
+RELOCATION_INTERVAL_SECONDS = 60
+
+
+def _relocation():
+    """TideHunter over RDMA: first all reads from the owners' page cache, then,
+    on a fresh database, overwrites with relocation passes beside them."""
+    cell = store_trial._cell
+    memory = ([cell("read", callers) for callers in (1, 16, 32, 64)]
+              + [cell("read", 16, batch=size) for size in (4, 16, 64)]
+              + [cell("write", callers) for callers in (1, 16, 64)])
+    memory = [{**found, "name": f"{found['name']}-r{repeat}"}
+              for repeat in (1, 2) for found in memory]
+    faster = [{**cell("read", 64), "name": f"read-c64-a{MEMORY_QUEUES}"}]
+    writes = [cell("write", 64), cell("write", 16, batch=16), cell("mixed", 64)]
+    writes = [{**found, "name": f"{found['name']}-r{repeat}"}
+              for repeat in range(1, REPEATS + 1) for found in writes]
+    writes += [cell("write", 64, store_trial.LONG_OVERWRITE_SECONDS), cell("read", 64)]
+    return (
+        ("memory", "tidehunter", MEMORY_KEYS, memory, {}, faster),
+        ("relocation", "tidehunter", keys_of("tidehunter", 4096), writes,
+         # Passes start once the first cell has overwritten a part of the data.
+         {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 1}},
+         ()),
+    )
+
+
+CUSTOM_CASES = {"kvrocks-lean": (4096, _kvrocks_lean), "relocation": (4096, _relocation)}
 
 
 def custom_jobs(selection, name):
     import store_trial_case
     value_size, cases = CUSTOM_CASES[name]
-    return [store_trial_case.reopened(store_trial_case.make_job(
-                selection, f"C{value_size}-{store}", store, value_size,
-                keys_of(store, value_size), cells))
-            for store, cells in cases()]
+    jobs = []
+    for label, store, keys, cells, extra, more_queues in cases():
+        job = store_trial_case.make_job(selection, f"C{value_size}-{label}", store, value_size,
+                                        keys, cells)
+        job = store_trial_case.reopened({**job, **extra})
+        if more_queues:
+            job["rereads"].append({"archive_io_queues": MEMORY_QUEUES, "queues": MEMORY_QUEUES,
+                                   "cells": list(more_queues)})
+        jobs.append(job)
+    return jobs
 
 
 def case_hours(store, value_size):

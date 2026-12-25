@@ -137,6 +137,12 @@ def fill_deadline_seconds(job):
     return min(job["keys"] // max(1, floor) + cells + 600, job["case_limit_seconds"])
 
 
+def relocation_start_file(job):
+    """The client asks for relocation passes while this file exists. Client and
+    case run on one machine."""
+    return f"/tmp/th-relocation-start-{job['selection']}-{job['case_id']}"
+
+
 def client_config(job, options, revision, deadline_seconds, cells=None):
     """The `kv-research` run: one fill with 64 callers, then the timed cells.
 
@@ -145,6 +151,10 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
     """
     kind = store_trial.STORES[job["store"]]["kind"]
     client = {"tidehunter": "tidehunter", "single": "native"}.get(kind, job["backend"])
+    if job.get("relocation"):
+        options = {**options, "relocation_marker": True,
+                   "relocation": {"interval_seconds": job["relocation"]["interval_seconds"],
+                                  "start_file": relocation_start_file(job)}}
     reopen = cells is not None
     cells = cells if reopen else job["cells"]
     if engine := store_trial.STORES[job["store"]].get("engine"):
@@ -707,10 +717,15 @@ def run_case(controller, job, api_module):
             """In the first cell with `FILL_CALLERS` callers: the hosts' memory,
             and each server has a connection for every caller and its workers
             are at work."""
-            if current["judged"] or not measuring(result):
+            if not measuring(result):
                 return
             done = result / "cells.json"
             finished = len(json.loads(done.read_text())) if done.is_file() else 0
+            if (job.get("relocation") and result.parent != directory
+                    and finished >= job["relocation"]["after_cells"]):
+                Path(relocation_start_file(job)).touch()
+            if current["judged"]:
+                return
             # The cells of this session, in order: a reopened one has its own.
             cells = job["rereads"][0]["cells"] if result.parent != directory else job["cells"]
             if finished >= len(cells):
