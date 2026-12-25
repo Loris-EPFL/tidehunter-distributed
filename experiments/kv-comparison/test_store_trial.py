@@ -163,6 +163,13 @@ class MatrixFleets(unittest.TestCase):
             self.assertEqual(campaign["watch_stop_usd"], 0.0, selection)
 
 
+class Observer(unittest.TestCase):
+    def test_the_frozen_observer_accepts_every_trial_and_matrix_job(self):
+        import qualify_observer_matrix
+        for selection in (next_fleet_campaign.TRIAL, *next_fleet_campaign.MATRIX):
+            qualify_observer_matrix.qualify_jobs(next_fleet_campaign.cells_for(selection))
+
+
 class Queues(unittest.TestCase):
     def test_write_and_archive_controllers_are_judged_by_their_own_geometry(self):
         job = {"backend": "tidehunter_nvme_rdma", "live_io_queues": 4, "live_io_queue_size": 128}

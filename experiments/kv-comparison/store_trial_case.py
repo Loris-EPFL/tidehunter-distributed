@@ -58,7 +58,9 @@ def make_job(selection, case_id, store, value_size, keys, cells):
            "atomic_batches": plan["atomic_batches"], "reply_after": plan["reply_after"],
            "case_limit_seconds": store_trial.case_seconds(keys, floor, cells)}
     if plan["kind"] != "tidehunter":
-        return {**job, "backend": backend_of(store)}
+        # The labels the campaign observer requires of every case.
+        return {**job, "backend": backend_of(store), "profile": "store-comparison",
+                "cohort": "primary_rf1"}
     import store_comparison_rerun
     template = copy.deepcopy(next(
         found for found in store_comparison_rerun.make_new_jobs(1)
