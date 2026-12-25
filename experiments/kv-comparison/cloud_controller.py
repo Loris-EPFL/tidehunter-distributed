@@ -8372,6 +8372,12 @@ class Controller:
         for index in range(-1, len(self.config["fleet"]["nodes"])):
             self.request(index, {"action": "case_reset", "case_id": case}, case=case, timeout=600)
 
+    def export_cell(self, case, session, number, value):
+        """Retain one finished cell at once: a store case runs for hours and its
+        archive is uploaded only when it ends."""
+        key = f"{self.config['prefix']}/results/partial-cells/{case}/{session}-{number:03d}.json"
+        persist_json(self.clients, self.config, key, value, replace=True)
+
     def checkpoint_case(self, job, receipt, name=None):
         """Retain a finished or failed case independently of the final fleet archive."""
         case = name or job["case_id"]

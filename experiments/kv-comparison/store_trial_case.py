@@ -687,9 +687,30 @@ def run_case(controller, job, api_module):
             if problems:
                 raise RuntimeError("; ".join(problems))
 
+        exported = {}
+
+        def export_cells(result):
+            """Send each finished cell to the bucket. A failed upload is recorded
+            and tried again; it does not stop the case."""
+            path = result / "cells.json"
+            if not path.is_file():
+                return
+            found = json.loads(path.read_text())
+            for number in range(exported.get(result, 0), len(found)):
+                try:
+                    controller.export_cell(job["case_id"], result.parent.name, number,
+                                           {"cell": found[number], "fill": watch.fill,
+                                            "memory": receipt.get("memory")})
+                except Exception as error:
+                    receipt.setdefault("cell_export_errors", []).append(repr(error))
+                    return
+                exported[result] = number + 1
+
         def each_row(result):
-            """In the first cell of a session, the hosts' memory and the stores'
-            unfinished work; in a long cell, the disk use."""
+            """Export finished cells; in the first cell of a session, look at the
+            hosts' memory and the stores' unfinished work; in a long cell, at the
+            disk use."""
+            export_cells(result)
             judge_activity(result)
             if result not in rows_started and measuring(result):
                 rows_started.add(result)
