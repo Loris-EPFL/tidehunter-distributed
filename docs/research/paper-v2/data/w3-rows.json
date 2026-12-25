@@ -9,7 +9,10 @@
   "p99_micros": 113,
   "value_bytes_written": 12454706688.0,
   "peak_anon_kib": 2572776,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 13002469278,
+  "index_write_bytes": 11322696,
+  "index_save_ms": 13804
  },
  {
   "workload": "mix50-c8",
@@ -21,7 +24,10 @@
   "p99_micros": 97,
   "value_bytes_written": 6636820480.0,
   "peak_anon_kib": 1477864,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 6931823140,
+  "index_write_bytes": 11774928,
+  "index_save_ms": 14337
  },
  {
   "workload": "read-batch-k16-c1",
@@ -33,7 +39,10 @@
   "p99_micros": 1286,
   "value_bytes_written": 0,
   "peak_anon_kib": 176196,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 42
  },
  {
   "workload": "read-batch-k16-c16",
@@ -45,7 +54,10 @@
   "p99_micros": 1329,
   "value_bytes_written": 0,
   "peak_anon_kib": 176708,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 40
  },
  {
   "workload": "read-c1",
@@ -57,7 +69,10 @@
   "p99_micros": 91,
   "value_bytes_written": 0,
   "peak_anon_kib": 176292,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 43
  },
  {
   "workload": "read-c1-again",
@@ -69,7 +84,10 @@
   "p99_micros": 91,
   "value_bytes_written": 0,
   "peak_anon_kib": 176124,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 40
  },
  {
   "workload": "read-c16",
@@ -81,7 +99,10 @@
   "p99_micros": 105,
   "value_bytes_written": 0,
   "peak_anon_kib": 176400,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 41
  },
  {
   "workload": "read-c16-again",
@@ -93,7 +114,10 @@
   "p99_micros": 105,
   "value_bytes_written": 0,
   "peak_anon_kib": 176648,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 40
  },
  {
   "workload": "read-c16-post",
@@ -105,7 +129,10 @@
   "p99_micros": 106,
   "value_bytes_written": 0,
   "peak_anon_kib": 176752,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 40
  },
  {
   "workload": "read-c4",
@@ -117,7 +144,10 @@
   "p99_micros": 92,
   "value_bytes_written": 0,
   "peak_anon_kib": 176324,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 41
  },
  {
   "workload": "read-c8",
@@ -129,7 +159,10 @@
   "p99_micros": 94,
   "value_bytes_written": 0,
   "peak_anon_kib": 176216,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 43
  },
  {
   "workload": "sweep-read-c256",
@@ -141,7 +174,10 @@
   "p99_micros": 642,
   "value_bytes_written": 0,
   "peak_anon_kib": 182644,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 41
  },
  {
   "workload": "sweep-read-c64",
@@ -153,7 +189,10 @@
   "p99_micros": 138,
   "value_bytes_written": 0,
   "peak_anon_kib": 177932,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 44
  },
  {
   "workload": "sweep-write-c64",
@@ -165,7 +204,10 @@
   "p99_micros": 469,
   "value_bytes_written": 38662770688.0,
   "peak_anon_kib": 5510468,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 40326580264,
+  "index_write_bytes": 2518428,
+  "index_save_ms": 16122
  },
  {
   "workload": "write-batch-k16-c16",
@@ -177,7 +219,10 @@
   "p99_micros": 906,
   "value_bytes_written": 55507484672.0,
   "peak_anon_kib": 20621680,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 57896366134,
+  "index_write_bytes": 3793900,
+  "index_save_ms": 20401
  },
  {
   "workload": "write-c1",
@@ -189,7 +234,10 @@
   "p99_micros": 11,
   "value_bytes_written": 12645310464.0,
   "peak_anon_kib": 2615828,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 13198733796,
+  "index_write_bytes": 10069268,
+  "index_save_ms": 14629
  },
  {
   "workload": "write-c16",
@@ -201,7 +249,10 @@
   "p99_micros": 80,
   "value_bytes_written": 45037081600.0,
   "peak_anon_kib": 5486364,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 46975604014,
+  "index_write_bytes": 3335024,
+  "index_save_ms": 16674
  },
  {
   "workload": "write-c8",
@@ -213,7 +264,10 @@
   "p99_micros": 22,
   "value_bytes_written": 44204010496.0,
   "peak_anon_kib": 5987980,
-  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6"
+  "source_case": "NXW3-paper-next-w3-1024-r0-0dee15edc649062e14f6",
+  "log_write_bytes": 46116567698,
+  "index_write_bytes": 13276912,
+  "index_save_ms": 15189
  },
  {
   "workload": "mix50-c16",
@@ -225,7 +279,10 @@
   "p99_micros": 153,
   "value_bytes_written": 40300560384.0,
   "peak_anon_kib": 2035660,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 40740427300,
+  "index_write_bytes": 8827280,
+  "index_save_ms": 4446
  },
  {
   "workload": "mix50-c8",
@@ -237,7 +294,10 @@
   "p99_micros": 125,
   "value_bytes_written": 22893387776.0,
   "peak_anon_kib": 1273592,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 23140054636,
+  "index_write_bytes": 12546512,
+  "index_save_ms": 3657
  },
  {
   "workload": "read-batch-k16-c1",
@@ -249,7 +309,10 @@
   "p99_micros": 1318,
   "value_bytes_written": 0,
   "peak_anon_kib": 176204,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 41
  },
  {
   "workload": "read-batch-k16-c16",
@@ -261,7 +324,10 @@
   "p99_micros": 1386,
   "value_bytes_written": 0,
   "peak_anon_kib": 177684,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 45
  },
  {
   "workload": "read-c1",
@@ -273,7 +339,10 @@
   "p99_micros": 93,
   "value_bytes_written": 0,
   "peak_anon_kib": 176068,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 42
  },
  {
   "workload": "read-c1-again",
@@ -285,7 +354,10 @@
   "p99_micros": 92,
   "value_bytes_written": 0,
   "peak_anon_kib": 176268,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 40
  },
  {
   "workload": "read-c16",
@@ -297,7 +369,10 @@
   "p99_micros": 112,
   "value_bytes_written": 0,
   "peak_anon_kib": 176452,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 41
  },
  {
   "workload": "read-c16-again",
@@ -309,7 +384,10 @@
   "p99_micros": 112,
   "value_bytes_written": 0,
   "peak_anon_kib": 176728,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 41
  },
  {
   "workload": "read-c16-post",
@@ -321,7 +399,10 @@
   "p99_micros": 116,
   "value_bytes_written": 0,
   "peak_anon_kib": 176688,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 43
  },
  {
   "workload": "read-c4",
@@ -333,7 +414,10 @@
   "p99_micros": 95,
   "value_bytes_written": 0,
   "peak_anon_kib": 176148,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 41
  },
  {
   "workload": "read-c8",
@@ -345,7 +429,10 @@
   "p99_micros": 98,
   "value_bytes_written": 0,
   "peak_anon_kib": 176364,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 40
  },
  {
   "workload": "sweep-read-c256",
@@ -357,7 +444,10 @@
   "p99_micros": 948,
   "value_bytes_written": 0,
   "peak_anon_kib": 182812,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 40
  },
  {
   "workload": "sweep-read-c64",
@@ -369,7 +459,10 @@
   "p99_micros": 149,
   "value_bytes_written": 0,
   "peak_anon_kib": 178140,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 42
  },
  {
   "workload": "sweep-write-c64",
@@ -381,7 +474,10 @@
   "p99_micros": 1360,
   "value_bytes_written": 64948854784.0,
   "peak_anon_kib": 3204704,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 65649071512,
+  "index_write_bytes": 2551428,
+  "index_save_ms": 5808
  },
  {
   "workload": "write-batch-k16-c16",
@@ -393,7 +489,10 @@
   "p99_micros": 36607,
   "value_bytes_written": 61679861760.0,
   "peak_anon_kib": 3023756,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 62345829276,
+  "index_write_bytes": 3389716,
+  "index_save_ms": 6325
  },
  {
   "workload": "write-c1",
@@ -405,7 +504,10 @@
   "p99_micros": 16,
   "value_bytes_written": 26737061888.0,
   "peak_anon_kib": 1436092,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 27041999114,
+  "index_write_bytes": 17887892,
+  "index_save_ms": 3727
  },
  {
   "workload": "write-c16",
@@ -417,7 +519,10 @@
   "p99_micros": 82,
   "value_bytes_written": 66918715392.0,
   "peak_anon_kib": 3202056,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 67638503748,
+  "index_write_bytes": 934648,
+  "index_save_ms": 5333
  },
  {
   "workload": "write-c8",
@@ -429,7 +534,10 @@
   "p99_micros": 32,
   "value_bytes_written": 65706749952.0,
   "peak_anon_kib": 3209368,
-  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e"
+  "source_case": "NXW3-paper-next-w3-4096-r0-535dd292e4676d45219e",
+  "log_write_bytes": 66413841426,
+  "index_write_bytes": 1401180,
+  "index_save_ms": 8151
  },
  {
   "workload": "mix50-c16",
@@ -441,7 +549,10 @@
   "p99_micros": 192,
   "value_bytes_written": 64202031104.0,
   "peak_anon_kib": 955608,
-  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926"
+  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926",
+  "log_write_bytes": 64390008924,
+  "index_write_bytes": 2745336,
+  "index_save_ms": 1859
  },
  {
   "workload": "mix50-c8",
@@ -453,7 +564,10 @@
   "p99_micros": 176,
   "value_bytes_written": 57263439872.0,
   "peak_anon_kib": 884876,
-  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926"
+  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926",
+  "log_write_bytes": 57399528824,
+  "index_write_bytes": 6749864,
+  "index_save_ms": 1286
  },
  {
   "workload": "read-batch-k16-c1",
@@ -465,7 +579,10 @@
   "p99_micros": 1465,
   "value_bytes_written": 0,
   "peak_anon_kib": 176348,
-  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926"
+  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 46
  },
  {
   "workload": "read-batch-k16-c16",
@@ -477,7 +594,10 @@
   "p99_micros": 1626,
   "value_bytes_written": 0,
   "peak_anon_kib": 181132,
-  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926"
+  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 43
  },
  {
   "workload": "read-c1",
@@ -489,7 +609,10 @@
   "p99_micros": 105,
   "value_bytes_written": 0,
   "peak_anon_kib": 176404,
-  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926"
+  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 41
  },
  {
   "workload": "read-c1-again",
@@ -501,7 +624,10 @@
   "p99_micros": 105,
   "value_bytes_written": 0,
   "peak_anon_kib": 176312,
-  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926"
+  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 41
  },
  {
   "workload": "read-c16",
@@ -513,7 +639,10 @@
   "p99_micros": 140,
   "value_bytes_written": 0,
   "peak_anon_kib": 176952,
-  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926"
+  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 44
  },
  {
   "workload": "read-c16-again",
@@ -525,7 +654,10 @@
   "p99_micros": 140,
   "value_bytes_written": 0,
   "peak_anon_kib": 177180,
-  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926"
+  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 43
  },
  {
   "workload": "read-c16-post",
@@ -537,7 +669,10 @@
   "p99_micros": 144,
   "value_bytes_written": 0,
   "peak_anon_kib": 177232,
-  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926"
+  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 42
  },
  {
   "workload": "read-c4",
@@ -549,7 +684,10 @@
   "p99_micros": 110,
   "value_bytes_written": 0,
   "peak_anon_kib": 176348,
-  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926"
+  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 40
  },
  {
   "workload": "read-c8",
@@ -561,7 +699,10 @@
   "p99_micros": 121,
   "value_bytes_written": 0,
   "peak_anon_kib": 176588,
-  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926"
+  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
+  "index_save_ms": 42
  },
  {
   "workload": "write-batch-k16-c16",
@@ -573,7 +714,10 @@
   "p99_micros": 41663,
   "value_bytes_written": 66789834752.0,
   "peak_anon_kib": 1036660,
-  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926"
+  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926",
+  "log_write_bytes": 66972596334,
+  "index_write_bytes": 3347080,
+  "index_save_ms": 2131
  },
  {
   "workload": "write-c1",
@@ -585,7 +729,10 @@
   "p99_micros": 36,
   "value_bytes_written": 39139115008.0,
   "peak_anon_kib": 696756,
-  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926"
+  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926",
+  "log_write_bytes": 39252359676,
+  "index_write_bytes": 8243488,
+  "index_save_ms": 1053
  },
  {
   "workload": "write-c16",
@@ -597,7 +744,10 @@
   "p99_micros": 389,
   "value_bytes_written": 75581325312.0,
   "peak_anon_kib": 1061476,
-  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926"
+  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926",
+  "log_write_bytes": 75786502590,
+  "index_write_bytes": 2219756,
+  "index_save_ms": 1896
  },
  {
   "workload": "write-c8",
@@ -609,6 +759,9 @@
   "p99_micros": 56,
   "value_bytes_written": 75872272384.0,
   "peak_anon_kib": 1063332,
-  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926"
+  "source_case": "NXW3-paper-next-w3-16384-r0-92260b957087be9f0926",
+  "log_write_bytes": 76080169028,
+  "index_write_bytes": 4132480,
+  "index_save_ms": 1733
  }
 ]

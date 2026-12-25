@@ -101,6 +101,14 @@ def workload_row(phase: dict, value_size: int, case_id: str) -> dict:
         "source_case": case_id,
     }
     engine_io = phase.get("engine_io") or {}
+    if "local_wal_write_bytes" in engine_io:
+        # Coordinator (or single-node) log and index bytes written between the
+        # end of the open and the end of the measured phase, before the close.
+        row["log_write_bytes"] = engine_io["local_wal_write_bytes"]
+        row["index_write_bytes"] = engine_io.get("local_index_flush_bytes", 0)
+    if phase.get("phase_end_index_save_ms") is not None:
+        # Single-node only: the benchmark saves the whole index after the run.
+        row["index_save_ms"] = phase["phase_end_index_save_ms"]
     if "fabric_write_bytes" in engine_io:
         row["fabric_write_bytes"] = engine_io["fabric_write_bytes"]
         # RDMA READs the owners issued to fetch write payloads from the coordinator.

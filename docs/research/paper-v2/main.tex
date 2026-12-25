@@ -363,7 +363,9 @@ that it can name is synced on its owner,
   \mathrm{end}(v) \le \mathit{synced}(\mathrm{owner}(v)),
 \]
 which keeps TideHunter's order: the value log reaches disk before the index that
-names it.
+names it. A clean close stores such a region too. Like a periodic snapshot, it
+saves only the index cells last saved more than 64~GiB of written values ago, so
+the next open replays the records of the other cells.
 
 \paragraph{Recovery.} On open, the coordinator loads the region and fences the
 previous generation on every owner (Section~\ref{sec:leases}). Each owner scans
@@ -605,6 +607,16 @@ Repeated reads within a case differed by at most
 differences below 10\% as equal.\caveat{One run per case.} We did not vary the % config
 number of owners, except in Q7. No relocation ran during these experiments, and we report no CPU
 use.\caveat{Relocation cost and CPU use are not evaluated.}
+\caveat{Most write runs of 60~seconds end before the index of the written keys is
+saved, so their rates do not contain that cost: single-node runs wrote at most
+\val{flush.s.max}~MB of index within a run, and most distributed runs at most
+\val{flush.d.max}~MB. The distributed runs that wrote more than 128~GiB of log,
+after which the coordinator stores a snapshot, wrote
+\val{flush.over.min}--\val{flush.over.max}~GB of index within the run, at most
+\val{flush.over.share}\% of their log bytes: the batched runs at 4 and 16~KiB and
+the run with 16 callers at 16~KiB (Q1, Q3, Q4), and on three and five owners the
+batched runs and the 16~KiB runs with 64 callers (Q7). Only these distributed
+rates contain a part of this cost.}
 
 \paragraph{What is compared.} In both systems a returned write is in a page cache,
 that of its owner or of the single machine, and reaches disk when the log is
@@ -646,7 +658,9 @@ a distributed write waits for the network: one writer saw
 single machine levelled off at \val{plateau.min}--\val{plateau.max}~GB of values
 per second at 4 and 16~KiB on its one SSD. The distributed store passed it at 64
 callers at 4~KiB (\val{times.4k.sweep-write-c64} times) and from eight callers at
-16~KiB (\val{times.16k.write-c16} times with 16 callers). We expect this comes
+16~KiB (\val{times.16k.write-c16} times with 16 callers).\caveat{The distributed
+run with 16 callers at 16~KiB wrote a part of its index within the run, the
+single-node run did not (Section~\ref{sec:eval-setup}).} We expect this comes
 from the five SSDs; Section~\ref{sec:eval-scaling} varies the number of owners.
 At 1~KiB the
 single-node engine stayed ahead at every number of callers.
@@ -811,15 +825,23 @@ up to \val{reopen.d.1k.longest}~s with \val{reopen.d.1k.records} million records
 replayed at 1~KiB, and \val{reopen.d.4k.longest}~s and
 \val{reopen.d.16k.longest}~s at 4 and 16~KiB. The single machine stayed at most at
 \val{reopen.s.1k.longest}, \val{reopen.s.4k.longest} and
-\val{reopen.s.16k.longest}~s; the cause of that difference is open.\caveat{The cause of the slower reopening is
-not isolated.}
+\val{reopen.s.16k.longest}~s. This difference is consistent with how the runs
+ended. The benchmark saved the whole single-node index after each run, which took
+\val{save.s.min}--\val{save.s.max}~s after the write workloads and is not part of
+the reopening time. A clean close of the distributed store saves only old parts
+of the index (Section~\ref{sec:recovery}), so its next open replays the rest, and
+took longer the more records it replayed.\caveat{The two stores did not end their
+runs in the same way, so these reopening times do not compare the designs. A
+comparison in which both save the whole index at close, or neither does, is
+missing.}
 
 \paragraph{Memory.} The peak anonymous memory of the coordinator process during
 these workloads stayed within \val{mem.d.max}~GiB, and of the single-node process
 within \val{mem.s.max}~GiB.
 
-\smallskip\noindent\textbf{Answer:} Reads stay fast. Reopening after heavy writes
-takes longer than on one machine, at every value size.
+\smallskip\noindent\textbf{Answer:} Reads stay fast. In these runs, which did not
+end in the same way for both stores, reopening after heavy writes took longer
+than on one machine, at every value size.
 
 \subsection{Restoring a Sui Snapshot (Q6)}\label{sec:eval-sui}
 We restored the Sui mainnet snapshot of Sui epoch 1287, \val{restore.objects}
@@ -941,7 +963,10 @@ the egress limit of 32~Gbit/s, so the link is not the cause; we have not isolate
 it. Batched writes grew to \val{scale.write-batch-k16-c16.3.kops}{,}000 and
 \val{scale.write-batch-k16-c16.5.kops}{,}000 values per second with three and five
 owners, \val{scale.write-batch-k16-c16.gain35}\% more from three to five, at
-\val{scale.write-batch-k16-c16.5.gbit}~Gbit/s, close to that limit.
+\val{scale.write-batch-k16-c16.5.gbit}~Gbit/s, close to that limit.\caveat{The
+batched runs and the 16~KiB runs with 64 callers on three and five owners wrote a
+part of their index within the run, those on one owner did not
+(Section~\ref{sec:eval-setup}).}
 
 \paragraph{16~KiB values.} Single reads grew from
 \val{scale16.read-c64.1.kops}{,}000 per second with one owner to

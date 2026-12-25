@@ -20,9 +20,15 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    `w1-rows.json` and `w3-rows.json` (distributed and single-node, 1, 4 and
    16 KiB), `wc-rows.json` (distributed overwrites with in-capsule data),
    `cases.json` (dataset, reopen times, revisions per case) and `restores.json`
-   (the Sui restore pair). The evidence folder is
-   `checkpoint-work/research/evidence-2026-12-24/` of the project root; it is not
-   part of this repository.
+   (the Sui restore pair). Each run row keeps the log and index bytes written
+   between the open and the end of the measured phase, and for single-node runs
+   the time of the index save the benchmark makes after the run
+   (`benchmarks/paper-benchmark`, `save_index_at_phase_end`; the distributed
+   client makes none, and its clean close is a snapshot without a forced
+   flush, `hybrid/table.rs` `snapshot_with`). `make_numbers.py` checks that the
+   runs that wrote more than 100 MB of index are those the setup text names. The
+   evidence folder is `checkpoint-work/research/evidence-2026-12-24/` of the
+   project root; it is not part of this repository.
 2. `plots/make_figures.py` writes `figures/eval-*.pdf` and runs
    `plots/make_numbers.py`, which writes `data/numbers.tex`. Use the project
    virtual environment (`.venv/bin/python`, matplotlib and numpy).

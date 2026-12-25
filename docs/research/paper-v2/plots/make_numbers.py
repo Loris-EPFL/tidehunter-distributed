@@ -328,6 +328,60 @@ def case_values(cases: list) -> dict:
     return values
 
 
+# The coordinator stores a snapshot after this much log (setting of every run).
+SNAPSHOT_LOG_BYTES = 128 * 2**30
+# Above this, a run wrote a part of its index that matters beside stray cells.
+INDEX_WRITE_SEEN = 100e6
+
+
+def index_values(rows: dict, scaling: dict) -> dict:
+    """Index bytes written inside the write runs, and the single-node saves
+    after them. The setup text names the runs that wrote index: check it."""
+    def written(name: str) -> bool:
+        return "write" in name or "mix" in name
+
+    runs = [(arm, size, name, row) for (arm, size, name), row in rows.items()
+            if arm in ("d", "s", "c") and written(name)]
+    for fleet in scaling["fleets"]:
+        size = SIZES[fleet["value_size"]]
+        runs += [(f"owners{fleet['owners']}", size, name, run)
+                 for name, workload in fleet["workloads"].items() if written(name)
+                 for run in workload["runs"]]
+
+    over, single, under = [], [], []
+    for arm, size, name, row in runs:
+        index = row["index_write_bytes"]
+        if index > INDEX_WRITE_SEEN:
+            over.append((arm, size, name, row))
+        else:
+            (single if arm == "s" else under).append(index)
+        if (index > INDEX_WRITE_SEEN) != (row["log_write_bytes"] > SNAPSHOT_LOG_BYTES):
+            raise ValueError("index writes no longer follow the 128 GiB snapshot: "
+                             f"rewrite the setup caveat ({arm} {size} {name})")
+    batch = "write-batch-k16-c16"
+    named = {(arm, size, name) for arm in ("d", "c") for size, name in
+             (("4k", batch), ("16k", batch), ("16k", "write-c16"))}
+    named |= {(f"owners{n}", size, name) for n in (3, 5) for size, name in
+              (("4k", batch), ("16k", batch), ("16k", "write-c64"))}
+    seen = {(arm, size, name) for arm, size, name, _ in over}
+    if seen != named:
+        raise ValueError(f"other runs wrote index than the text names: {sorted(seen ^ named)}")
+
+    saves = [row["index_save_ms"] / 1000 for arm, _, name, row in runs
+             if arm == "s" and written(name)]
+    sizes = [row["index_write_bytes"] for *_, row in over]
+    share = max(row["index_write_bytes"] / row["log_write_bytes"] for *_, row in over)
+    return {
+        "flush.s.max": f"{max(single) / 1e6:.0f}",
+        "flush.d.max": f"{max(under) / 1e6:.0f}",
+        "flush.over.min": f"{min(sizes) / 1e9:.1f}",
+        "flush.over.max": f"{max(sizes) / 1e9:.1f}",
+        "flush.over.share": f"{share * 100:.0f}",
+        "save.s.min": f"{min(saves):.0f}",
+        "save.s.max": f"{max(saves):.0f}",
+    }
+
+
 def steady_rate(run: dict) -> float:
     """Objects per second between the first and last sample during insertion."""
     mid = [s for s in run["samples"] if 0 < s["objects_inserted"] < run["objects"]]
@@ -509,6 +563,7 @@ def main() -> int:
         values.update(part)
 
     values.update(scaling_values(load("scaling-rows.json")))
+    values.update(index_values(rows, load("scaling-rows.json")))
     values.update(queue_values(load("queue-rows.json")))
 
     comparison = DATA / "comparison-rows.json"

@@ -10,6 +10,8 @@
   "value_bytes_written": 24275271680.0,
   "peak_anon_kib": 1759884,
   "source_case": "NXW1-paper-next-w1-4096-r0-262c7815ea02e5df3139",
+  "log_write_bytes": 24539560200,
+  "index_write_bytes": 0,
   "fabric_write_bytes": 47731564544,
   "owner_rdma_reads": 760
  },
@@ -24,6 +26,8 @@
   "value_bytes_written": 0,
   "peak_anon_kib": 2819952,
   "source_case": "NXW1-paper-next-w1-4096-r0-262c7815ea02e5df3139",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
   "fabric_write_bytes": 0,
   "owner_rdma_reads": 5
  },
@@ -38,6 +42,8 @@
   "value_bytes_written": 111216050176.0,
   "peak_anon_kib": 7418568,
   "source_case": "NXW1-paper-next-w1-4096-r0-262c7815ea02e5df3139",
+  "log_write_bytes": 112421437842,
+  "index_write_bytes": 10681132,
   "fabric_write_bytes": 137177174016,
   "owner_rdma_reads": 24037269
  },
@@ -52,6 +58,8 @@
   "value_bytes_written": 218062258176.0,
   "peak_anon_kib": 8161148,
   "source_case": "NXW1-paper-next-w1-4096-r0-262c7815ea02e5df3139",
+  "log_write_bytes": 221560330486,
+  "index_write_bytes": 1155296636,
   "fabric_write_bytes": 231835942912,
   "owner_rdma_reads": 55101435
  },
@@ -66,6 +74,8 @@
   "value_bytes_written": 5492772864.0,
   "peak_anon_kib": 3220684,
   "source_case": "NXW1-paper-next-w1-4096-r0-262c7815ea02e5df3139",
+  "log_write_bytes": 5551777260,
+  "index_write_bytes": 0,
   "fabric_write_bytes": 10985566208,
   "owner_rdma_reads": 10
  },
@@ -80,6 +90,8 @@
   "value_bytes_written": 59808747520.0,
   "peak_anon_kib": 6594740,
   "source_case": "NXW1-paper-next-w1-4096-r0-262c7815ea02e5df3139",
+  "log_write_bytes": 60459182128,
+  "index_write_bytes": 7955688,
   "fabric_write_bytes": 103104385024,
   "owner_rdma_reads": 266427
  },
@@ -94,6 +106,8 @@
   "value_bytes_written": 70955433984.0,
   "peak_anon_kib": 1419184,
   "source_case": "NXW1-paper-next-w1-16384-r0-007d444ba5fbbd5fa83a",
+  "log_write_bytes": 71169796456,
+  "index_write_bytes": 12834580,
   "fabric_write_bytes": 88121520128,
   "owner_rdma_reads": 15263263
  },
@@ -108,6 +122,8 @@
   "value_bytes_written": 0,
   "peak_anon_kib": 206128,
   "source_case": "NXW1-paper-next-w1-16384-r0-007d444ba5fbbd5fa83a",
+  "log_write_bytes": 0,
+  "index_write_bytes": 0,
   "fabric_write_bytes": 0,
   "owner_rdma_reads": 5
  },
@@ -122,6 +138,8 @@
   "value_bytes_written": 231487045632.0,
   "peak_anon_kib": 3380768,
   "source_case": "NXW1-paper-next-w1-16384-r0-007d444ba5fbbd5fa83a",
+  "log_write_bytes": 233339668448,
+  "index_write_bytes": 1229642784,
   "fabric_write_bytes": 235183800320,
   "owner_rdma_reads": 56787186
  },
@@ -136,6 +154,8 @@
   "value_bytes_written": 14163705856.0,
   "peak_anon_kib": 454044,
   "source_case": "NXW1-paper-next-w1-16384-r0-007d444ba5fbbd5fa83a",
+  "log_write_bytes": 14201743152,
+  "index_write_bytes": 0,
   "fabric_write_bytes": 17704673280,
   "owner_rdma_reads": 4322430
  },
@@ -150,6 +170,8 @@
   "value_bytes_written": 150345613312.0,
   "peak_anon_kib": 2569420,
   "source_case": "NXW1-paper-next-w1-16384-r0-007d444ba5fbbd5fa83a",
+  "log_write_bytes": 151980327008,
+  "index_write_bytes": 1229642784,
   "fabric_write_bytes": 179599101952,
   "owner_rdma_reads": 29869184
  }

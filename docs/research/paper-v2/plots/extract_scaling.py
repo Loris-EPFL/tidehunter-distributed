@@ -101,6 +101,8 @@ def run_row(tf: tarfile.TarFile, phase: dict) -> dict:
         row["wire_bytes_per_second"] = engine["fabric_write_bytes"] / seconds
         row["write_requests_per_second"] = engine["fabric_write_requests"] / seconds
         row["keys_per_frame"] = keys / phase["leased_write_samples"]
+        row["log_write_bytes"] = engine["local_wal_write_bytes"]
+        row["index_write_bytes"] = engine.get("local_index_flush_bytes", 0)
     return row
 
 

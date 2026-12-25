@@ -160,7 +160,9 @@
        "client_cpu": 0.1704789169280967,
        "wire_bytes_per_second": 1041277699.5219456,
        "write_requests_per_second": 15078.56614870319,
-       "keys_per_frame": 24.01618367641952
+       "keys_per_frame": 24.01618367641952,
+       "log_write_bytes": 59839245360,
+       "index_write_bytes": 0
       },
       {
        "run": "write-c64-r2",
@@ -171,7 +173,9 @@
        "client_cpu": 0.17510097770391378,
        "wire_bytes_per_second": 1057604791.7672395,
        "write_requests_per_second": 15347.844624351943,
-       "keys_per_frame": 23.964810289011112
+       "keys_per_frame": 23.964810289011112,
+       "log_write_bytes": 60772438620,
+       "index_write_bytes": 0
       },
       {
        "run": "write-c64-r3",
@@ -182,7 +186,9 @@
        "client_cpu": 0.16654882154915582,
        "wire_bytes_per_second": 1015751064.3986971,
        "write_requests_per_second": 14673.749883824223,
-       "keys_per_frame": 24.072157644684886
+       "keys_per_frame": 24.072157644684886,
+       "log_write_bytes": 58377394800,
+       "index_write_bytes": 0
       }
      ]
     },
@@ -199,7 +205,9 @@
        "client_cpu": 0.1985008150460554,
        "wire_bytes_per_second": 1468418918.6635606,
        "write_requests_per_second": 5983.110388448099,
-       "keys_per_frame": 89.38429257104022
+       "keys_per_frame": 89.38429257104022,
+       "log_write_bytes": 87131757036,
+       "index_write_bytes": 10654016
       },
       {
        "run": "write-batch-k16-c16-r2",
@@ -210,7 +218,9 @@
        "client_cpu": 0.19557144003812837,
        "wire_bytes_per_second": 1478240362.5736785,
        "write_requests_per_second": 6014.344052383512,
-       "keys_per_frame": 89.56512254207694
+       "keys_per_frame": 89.56512254207694,
+       "log_write_bytes": 87710476970,
+       "index_write_bytes": 4873740
       },
       {
        "run": "write-batch-k16-c16-r3",
@@ -221,7 +231,9 @@
        "client_cpu": 0.19428819808691514,
        "wire_bytes_per_second": 1473957553.3202205,
        "write_requests_per_second": 5991.458697106904,
-       "keys_per_frame": 89.70354799668769
+       "keys_per_frame": 89.70354799668769,
+       "log_write_bytes": 87464590842,
+       "index_write_bytes": 11890052
       }
      ]
     }
@@ -338,7 +350,9 @@
        "client_cpu": 0.28513749955816353,
        "wire_bytes_per_second": 1675863403.1950517,
        "write_requests_per_second": 65284.98920653648,
-       "keys_per_frame": 8.062008051635079
+       "keys_per_frame": 8.062008051635079,
+       "log_write_bytes": 89341837464,
+       "index_write_bytes": 9821760
       },
       {
        "run": "write-c64-r2",
@@ -349,7 +363,9 @@
        "client_cpu": 0.2944745904365987,
        "wire_bytes_per_second": 1704440756.3070586,
        "write_requests_per_second": 66577.44774009673,
-       "keys_per_frame": 8.03756444413181
+       "keys_per_frame": 8.03756444413181,
+       "log_write_bytes": 90837987972,
+       "index_write_bytes": 12814576
       },
       {
        "run": "write-c64-r3",
@@ -360,7 +376,9 @@
        "client_cpu": 0.27462012391779517,
        "wire_bytes_per_second": 1682736102.360131,
        "write_requests_per_second": 65641.65491830221,
-       "keys_per_frame": 8.043757097456762
+       "keys_per_frame": 8.043757097456762,
+       "log_write_bytes": 89684928584,
+       "index_write_bytes": 9486940
       }
      ]
     },
@@ -377,7 +395,9 @@
        "client_cpu": 0.3501727705045398,
        "wire_bytes_per_second": 3310837486.085609,
        "write_requests_per_second": 43116.67519461572,
-       "keys_per_frame": 27.315466486829973
+       "keys_per_frame": 27.315466486829973,
+       "log_write_bytes": 193558555040,
+       "index_write_bytes": 1891812560
       },
       {
        "run": "write-batch-k16-c16-r2",
@@ -388,7 +408,9 @@
        "client_cpu": 0.3344628701554367,
        "wire_bytes_per_second": 3285265340.0939994,
        "write_requests_per_second": 42652.087444670746,
-       "keys_per_frame": 27.371505342711004
+       "keys_per_frame": 27.371505342711004,
+       "log_write_bytes": 192065632180,
+       "index_write_bytes": 1865734212
       },
       {
        "run": "write-batch-k16-c16-r3",
@@ -399,7 +421,9 @@
        "client_cpu": 0.35026157888864173,
        "wire_bytes_per_second": 3295132697.878165,
        "write_requests_per_second": 42782.156699957355,
-       "keys_per_frame": 27.375356450325082
+       "keys_per_frame": 27.375356450325082,
+       "log_write_bytes": 192619504788,
+       "index_write_bytes": 1848152960
       }
      ]
     }
@@ -518,7 +542,9 @@
        "client_cpu": 0.2941292670511107,
        "wire_bytes_per_second": 1909093813.723361,
        "write_requests_per_second": 117640.24154231745,
-       "keys_per_frame": 4.722883495230018
+       "keys_per_frame": 4.722883495230018,
+       "log_write_bytes": 94490193188,
+       "index_write_bytes": 9260404
       },
       {
        "run": "write-c64-r2",
@@ -529,7 +555,9 @@
        "client_cpu": 0.3086585212065845,
        "wire_bytes_per_second": 1878062536.564561,
        "write_requests_per_second": 115698.82065475796,
-       "keys_per_frame": 4.724158442799612
+       "keys_per_frame": 4.724158442799612,
+       "log_write_bytes": 92950628592,
+       "index_write_bytes": 590432
       },
       {
        "run": "write-c64-r3",
@@ -540,7 +568,9 @@
        "client_cpu": 0.3207182329960138,
        "wire_bytes_per_second": 1942543266.7242253,
        "write_requests_per_second": 119547.3542528359,
-       "keys_per_frame": 4.736953255136389
+       "keys_per_frame": 4.736953255136389,
+       "log_write_bytes": 96186201480,
+       "index_write_bytes": 0
       }
      ]
     },
@@ -557,7 +587,9 @@
        "client_cpu": 0.37485628156944184,
        "wire_bytes_per_second": 3730489372.551083,
        "write_requests_per_second": 68516.67605471113,
-       "keys_per_frame": 19.332130106399497
+       "keys_per_frame": 19.332130106399497,
+       "log_write_bytes": 214880132720,
+       "index_write_bytes": 1980929200
       },
       {
        "run": "write-batch-k16-c16-r2",
@@ -568,7 +600,9 @@
        "client_cpu": 0.38532280276425923,
        "wire_bytes_per_second": 3735661723.97156,
        "write_requests_per_second": 68646.06544284607,
-       "keys_per_frame": 19.329626587666837
+       "keys_per_frame": 19.329626587666837,
+       "log_write_bytes": 215119122746,
+       "index_write_bytes": 1935165756
       },
       {
        "run": "write-batch-k16-c16-r3",
@@ -579,7 +613,9 @@
        "client_cpu": 0.3321940683437942,
        "wire_bytes_per_second": 3735119777.0381737,
        "write_requests_per_second": 68637.70774301501,
-       "keys_per_frame": 19.336072894047202
+       "keys_per_frame": 19.336072894047202,
+       "log_write_bytes": 215025868894,
+       "index_write_bytes": 1871538244
       }
      ]
     }
@@ -696,7 +732,9 @@
        "client_cpu": 0.11449016028831684,
        "wire_bytes_per_second": 1514624043.9667745,
        "write_requests_per_second": 5539.531875976095,
-       "keys_per_frame": 24.53261157061843
+       "keys_per_frame": 24.53261157061843,
+       "log_write_bytes": 89909927950,
+       "index_write_bytes": 9941048
       },
       {
        "run": "write-c64-r2",
@@ -707,7 +745,9 @@
        "client_cpu": 0.1139902884595952,
        "wire_bytes_per_second": 1529060115.7202005,
        "write_requests_per_second": 5599.7717982260765,
-       "keys_per_frame": 24.51485675742838
+       "keys_per_frame": 24.51485675742838,
+       "log_write_bytes": 90768278754,
+       "index_write_bytes": 12239708
       },
       {
        "run": "write-c64-r3",
@@ -718,7 +758,9 @@
        "client_cpu": 0.12208778471122692,
        "wire_bytes_per_second": 1599120502.6772463,
        "write_requests_per_second": 5853.1049841079985,
-       "keys_per_frame": 24.522350873916622
+       "keys_per_frame": 24.522350873916622,
+       "log_write_bytes": 94923129266,
+       "index_write_bytes": 8592476
       }
      ]
     },
@@ -735,7 +777,9 @@
        "client_cpu": 0.11390279449350782,
        "wire_bytes_per_second": 1844520685.3833852,
        "write_requests_per_second": 1971.0862392366303,
-       "keys_per_frame": 89.83097988874626
+       "keys_per_frame": 89.83097988874626,
+       "log_write_bytes": 110367906300,
+       "index_write_bytes": 5947640
       },
       {
        "run": "write-batch-k16-c16-r2",
@@ -746,7 +790,9 @@
        "client_cpu": 0.10871938423376205,
        "wire_bytes_per_second": 1817099345.358999,
        "write_requests_per_second": 1922.87712305318,
-       "keys_per_frame": 90.9145157080649
+       "keys_per_frame": 90.9145157080649,
+       "log_write_bytes": 108729419804,
+       "index_write_bytes": 3937304
       },
       {
        "run": "write-batch-k16-c16-r3",
@@ -757,7 +803,9 @@
        "client_cpu": 0.1184610219989794,
        "wire_bytes_per_second": 1960766481.2902741,
        "write_requests_per_second": 2106.3654040365277,
-       "keys_per_frame": 89.6204412539846
+       "keys_per_frame": 89.6204412539846,
+       "log_write_bytes": 117321694510,
+       "index_write_bytes": 7086452
       }
      ]
     }
@@ -874,7 +922,9 @@
        "client_cpu": 0.2203156281063732,
        "wire_bytes_per_second": 3326610881.356448,
        "write_requests_per_second": 36286.73307518931,
-       "keys_per_frame": 7.997255301763983
+       "keys_per_frame": 7.997255301763983,
+       "log_write_bytes": 194659203636,
+       "index_write_bytes": 1229643232
       },
       {
        "run": "write-c64-r2",
@@ -885,7 +935,9 @@
        "client_cpu": 0.21561377137606846,
        "wire_bytes_per_second": 3381114400.7931294,
        "write_requests_per_second": 37036.18169629137,
-       "keys_per_frame": 7.975732215899964
+       "keys_per_frame": 7.975732215899964,
+       "log_write_bytes": 197813889296,
+       "index_write_bytes": 1229643624
       },
       {
        "run": "write-c64-r3",
@@ -896,7 +948,9 @@
        "client_cpu": 0.22052912399420868,
        "wire_bytes_per_second": 3376055448.268441,
        "write_requests_per_second": 36990.670389872146,
-       "keys_per_frame": 7.970042444872695
+       "keys_per_frame": 7.970042444872695,
+       "log_write_bytes": 197513651448,
+       "index_write_bytes": 1229643904
       }
      ]
     },
@@ -913,7 +967,9 @@
        "client_cpu": 0.16023556106314993,
        "wire_bytes_per_second": 3599092409.2934318,
        "write_requests_per_second": 11982.251147528845,
-       "keys_per_frame": 28.249628773772027
+       "keys_per_frame": 28.249628773772027,
+       "log_write_bytes": 215317495776,
+       "index_write_bytes": 1229643232
       },
       {
        "run": "write-batch-k16-c16-r2",
@@ -924,7 +980,9 @@
        "client_cpu": 0.15924557445654,
        "wire_bytes_per_second": 3617956634.0161557,
        "write_requests_per_second": 12085.840419000764,
-       "keys_per_frame": 28.106906334633823
+       "keys_per_frame": 28.106906334633823,
+       "log_write_bytes": 216391755944,
+       "index_write_bytes": 1229643624
       },
       {
        "run": "write-batch-k16-c16-r3",
@@ -935,7 +993,9 @@
        "client_cpu": 0.14689440875343004,
        "wire_bytes_per_second": 3610817657.158646,
        "write_requests_per_second": 12052.923669395808,
-       "keys_per_frame": 28.158513782495927
+       "keys_per_frame": 28.158513782495927,
+       "log_write_bytes": 215969885184,
+       "index_write_bytes": 1229643904
       }
      ]
     }
@@ -1052,7 +1112,9 @@
        "client_cpu": 0.2649924554844532,
        "wire_bytes_per_second": 3852491861.6658096,
        "write_requests_per_second": 72171.60212392057,
-       "keys_per_frame": 4.61768312796658
+       "keys_per_frame": 4.61768312796658,
+       "log_write_bytes": 220165793314,
+       "index_write_bytes": 1002858104
       },
       {
        "run": "write-c64-r2",
@@ -1063,7 +1125,9 @@
        "client_cpu": 0.254786595013223,
        "wire_bytes_per_second": 3854398145.2696924,
        "write_requests_per_second": 72211.24094336259,
-       "keys_per_frame": 4.615400814627751
+       "keys_per_frame": 4.615400814627751,
+       "log_write_bytes": 220372832100,
+       "index_write_bytes": 1104459696
       },
       {
        "run": "write-c64-r3",
@@ -1074,7 +1138,9 @@
        "client_cpu": 0.25773123850882806,
        "wire_bytes_per_second": 3856202448.2740335,
        "write_requests_per_second": 72245.2077768335,
-       "keys_per_frame": 4.611549963236805
+       "keys_per_frame": 4.611549963236805,
+       "log_write_bytes": 220305022464,
+       "index_write_bytes": 940707416
       }
      ]
     },
@@ -1091,7 +1157,9 @@
        "client_cpu": 0.1703825368323994,
        "wire_bytes_per_second": 3935087263.9762,
        "write_requests_per_second": 22678.7518491203,
-       "keys_per_frame": 19.076004550429897
+       "keys_per_frame": 19.076004550429897,
+       "log_write_bytes": 234262832504,
+       "index_write_bytes": 1211192304
       },
       {
        "run": "write-batch-k16-c16-r2",
@@ -1102,7 +1170,9 @@
        "client_cpu": 0.17043731174632867,
        "wire_bytes_per_second": 3926997149.9407353,
        "write_requests_per_second": 22656.68493501722,
-       "keys_per_frame": 19.04261589470782
+       "keys_per_frame": 19.04261589470782,
+       "log_write_bytes": 233744136466,
+       "index_write_bytes": 1166318640
       },
       {
        "run": "write-batch-k16-c16-r3",
@@ -1113,7 +1183,9 @@
        "client_cpu": 0.16606810293261506,
        "wire_bytes_per_second": 3920705556.629542,
        "write_requests_per_second": 22583.46497628924,
-       "keys_per_frame": 19.03537330860636
+       "keys_per_frame": 19.03537330860636,
+       "log_write_bytes": 233384185996,
+       "index_write_bytes": 1190634936
       }
      ]
     }
