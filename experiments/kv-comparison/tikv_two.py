@@ -22,6 +22,8 @@ SWEEP_SECONDS = 30
 # Each restart is followed by a new client session: the whole read-back would
 # take longer than its cells. The matrix session reads every key again.
 SWEEP_READ_BACK_KEYS = 2_000_000
+# Restart, settle, connect, value preparation and the short read-back.
+SWEEP_SESSION_SECONDS = 600
 
 
 def sweep_cells(name):
@@ -42,7 +44,6 @@ def sweep(job):
     own = job["rereads"][-1]
     job = {**job, "clients": 2,
            "rereads": swept + [{**own, "server_settings": "best-variant"}]}
-    floor = job["fill_floor_keys_per_second"]
-    job["case_limit_seconds"] += len(swept) * store_trial.case_seconds(
-        job["keys"], floor, swept[0]["cells"])
+    cells = sum(cell["seconds"] + 30 for cell in swept[0]["cells"])
+    job["case_limit_seconds"] += len(swept) * (cells + SWEEP_SESSION_SECONDS)
     return job
