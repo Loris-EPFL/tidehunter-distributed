@@ -46,7 +46,6 @@
    "fair_store_matrix_26": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 1051 (user, 2026-12-25; campaign total at most 2485 + 1051 = 3536). A GO sets this fleet's watch_stop_usd to 1051; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_27": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 1051 (user, 2026-12-25; campaign total at most 2485 + 1051 = 3536). A GO sets this fleet's watch_stop_usd to 1051; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_28": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 1051 (user, 2026-12-25; campaign total at most 2485 + 1051 = 3536). A GO sets this fleet's watch_stop_usd to 1051; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
-   "fair_store_matrix_29": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 1051 (user, 2026-12-25; campaign total at most 2485 + 1051 = 3536). A GO sets this fleet's watch_stop_usd to 1051; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_trial": "Approved by the user on 2026-12-25. Ceiling of the 3 h window on four z4m-highmem-16: USD 48.34; one window."
   },
   "selection_caps": {
@@ -159,10 +158,6 @@
     "watch_stop_usd": 0.0
    },
    "fair_store_matrix_28": {
-    "cap_usd": 1051.0,
-    "watch_stop_usd": 0.0
-   },
-   "fair_store_matrix_29": {
     "cap_usd": 1051.0,
     "watch_stop_usd": 0.0
    },

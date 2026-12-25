@@ -18,9 +18,14 @@ VALKEY_FILL = 0.85
 # Per key beside the value: the object, the dictionary entry and the key.
 VALKEY_KEY_OVERHEAD = 128
 # Assumed fill rates in keys per second at 4 KiB, for the time table only.
-ASSUMED_FILL = {"tikv": 45_000}
+# Measured at 4 KiB in the trial of 25 December (one connection per server for
+# the Redis protocol stores: pooled clients should fill faster).
+ASSUMED_FILL = {"tidehunter": 230_000, "tidehunter-tcp": 230_000, "tidehunter-single": 230_000,
+                "kvrocks": 135_000, "kvrocks-blob": 135_000, "tikv": 80_000}
 ASSUMED_FILL_OTHER = 100_000
-# Keys per second of the read-back after a reopen.
+# Keys per second of the read-back after a reopen; TiKV's is its trial rate, the
+# others' an assumption.
+VERIFY_RATES = {"tikv": 115_000}
 VERIFY_RATE = 200_000
 # Start and removal of one store, beside its fill and cells.
 CASE_OVERHEAD_SECONDS = 600
@@ -97,7 +102,8 @@ def case_hours(store, value_size):
         rate = rate * 4096 // value_size
     cells = cells_of(value_size, store)
     # The reopened session reads every key back once before its cells.
-    seconds = (keys_of(store, value_size) // rate + keys_of(store, value_size) // VERIFY_RATE
+    seconds = (keys_of(store, value_size) // rate
+               + keys_of(store, value_size) // VERIFY_RATES.get(store, VERIFY_RATE)
                + CASE_OVERHEAD_SECONDS
                + sum(cell["seconds"] + CELL_GAP_SECONDS for cell in cells))
     return seconds / 3600
