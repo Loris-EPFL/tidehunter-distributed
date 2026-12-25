@@ -44,7 +44,9 @@ COMPARISON = {
     "targets_per_node": 8,
     "rdmabuf_count": 1024,                       # shipped 1024 x 4 MB
     "big_rdmabuf_count": 64,                     # shipped 64 x 64 MB
-    "hot_chunk_cache": "24GB",                   # shipped 4 GB; 3FS reads bypass the page cache
+    # 3FS reads bypass the page cache; with 8 GB of IO buffers this leaves room
+    # for the metadata within 40 GiB.
+    "hot_chunk_cache": "16GB",                   # shipped 4 GB
     "server_memory_mib": 40 * 1024,
     "server_cpus": 16,
     "client_connections": 8,                     # demo 2
@@ -181,6 +183,9 @@ def configs(sources, settings, address, device, nodes):
         storage = sources.load("storage_main.toml")
         groups = storage["server"]["base"]["groups"]
         groups[0]["listener"]["listen_port"], groups[1]["listener"]["listen_port"] = rdma_port, local_port
+        # The demo serves the admin's `Core` service on loopback; the admin runs
+        # on the client host, so it goes over the fabric as the data does.
+        groups[1]["network_type"] = "RDMA"
         server = storage["server"]
         server["targets"].update({"target_num_per_path": settings["targets_per_node"],
                                   "target_paths": ["/data"]})
@@ -479,7 +484,7 @@ class Cluster:
                 "server_settings": settings}
 
     def client(self, binary, sdk, image, value_bytes, keys, kill=None, tag="run", cells=None,
-               deadline_seconds=900):
+               deadline_seconds=900, reopen=False, progress=None):
         """A run of `kv-research` through the adapter; returns its cells, the end
         of its output, the number planned and load samples. Without `cells` it is
         the short correctness set. `kill` = (container, seconds) kills a server
@@ -495,7 +500,9 @@ class Cluster:
                "case_id": f"v{value_bytes}", "repeat": 0, "test_limits": {}, "owner_count": STORAGE_NODES,
                "selection": "smoke", "key_namespace_hex": "ab" * 16}
         options = self.client_options(value_bytes, self.settings)
-        config = store_trial_case.client_config(job, options, "0" * 40, deadline_seconds)
+        # With `reopen` the client reads every key back once before the cells.
+        config = store_trial_case.client_config(job, options, "0" * 40, deadline_seconds,
+                                                cells if reopen else None)
         config["backend"] = {"kind": "3fs", "options": options}
         name = f"{tag}-{value_bytes}"
         (self.config / f"client-{name}.json").write_text(json.dumps(config))
@@ -515,6 +522,8 @@ class Cluster:
                     run(["docker", "kill", kill[0]])
                     kill = None
                 samples.append(self.sample())
+                if progress:
+                    progress(name, samples[-1])
                 time.sleep(3)
         process.wait(timeout=60)
         cells_file = self.config / f"result-{name}/cells.json"
@@ -558,6 +567,18 @@ class Cluster:
             self.on(node, remove, check=False)
         if self.root.exists():
             run(remove, check=False)
+
+    def server_load(self):
+        """Memory of every storage container and bytes its host's local SSDs took."""
+        load = {}
+        for node in self.nodes:
+            memory = self.on(node, ["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}",
+                                    f"{self.PREFIX}-{node}"], check=False).strip()
+            # Sectors of 512 bytes written, over all NVMe namespaces but the partitions.
+            written = self.on(node, ["awk", r'$3 ~ /^nvme[0-9]+n[0-9]+$/ {print $3 ":" $10}',
+                                     "/proc/diskstats"], check=False).split()
+            load[node] = {"memory": memory, "sectors_written": written}
+        return load
 
     def used_bytes(self):
         """Bytes allocated under the data directories of all storage servers."""
@@ -616,7 +637,9 @@ def trial(arguments):
     """Part A: the fabric, the services and verified writes and reads; it stops
     the run when anything is wrong. Part B: the 4 KiB cells of the comparison,
     then one write cell with and without the metadata sync."""
+    import store_matrix
     import store_trial
+    import store_trial_case
     box = mailbox(arguments.mailbox) if arguments.mailbox else None
     settings = copy.deepcopy(COMPARISON)
     # The 4 KiB cells: exact slots of 32 KiB instead of 64 KiB.
@@ -634,10 +657,34 @@ def trial(arguments):
         if box:
             box.put("results/report.json", (out / "report.json").read_bytes())
 
-    def cells_run(tag, keys, cells, deadline):
+    watched = {"at": 0.0, "filled": []}
+
+    def progress(name, sample):
+        """Every half minute: the fill rate, the servers' load and the cells so
+        far, so that a run cut by the VMs' time limit keeps its results."""
+        if time.monotonic() - watched["at"] < 30:
+            return
+        watched["at"] = time.monotonic()
+        result = cluster.config / f"result-{name}"
+        found = {"client": sample, "servers": cluster.server_load()}
+        metrics = result / "live.prom"
+        if metrics.is_file() and (done := store_trial_case.filled_keys(metrics.read_text())):
+            filled = watched["filled"]
+            filled.append((time.monotonic(), done))
+            found["keys_done"] = done
+            if len(filled) > 1:
+                found["fill_keys_per_second"] = int((done - filled[0][1]) / (filled[-1][0] - filled[0][0]))
+        print(json.dumps({"progress": name, **found}), flush=True)
+        if box:
+            box.put(f"results/progress-{name}.json", json.dumps(found).encode())
+            if (result / "cells.json").is_file():
+                box.put(f"results/cells-{name}.json", (result / "cells.json").read_bytes())
+
+    def cells_run(tag, keys, cells, deadline, **how):
+        watched["filled"] = []
         found, output, planned, load = cluster.client(
             arguments.client, arguments.sdk, arguments.client_image, 4096, keys, tag=tag, cells=cells,
-            deadline_seconds=deadline)
+            deadline_seconds=deadline, progress=progress, **how)
         note(**{tag: found, tag + "_load": load})
         if len(found) != planned or any(cell["errors_or_wrong_values"] or cell["timeouts_or_unknown_mutations"]
                                         for cell in found):
@@ -661,23 +708,40 @@ def trial(arguments):
         note(stage="part A passed")
         if arguments.part == "a":
             return
-        cells = [{**cell, "seconds": arguments.cell_seconds} for cell in store_trial.block_cells(4096)
-                 if cell["seconds"] == store_trial.CELL_SECONDS]
-        note(stage="part B: fill and cells", keys=arguments.keys)
-        cells_run("plan", arguments.keys, cells, TRIAL_FILL_SECONDS + len(cells) * 120)
-        note(used_bytes=cluster.used_bytes())
-        # The same write cell on a small set, without and then with the sync.
+        # The list and the order of the other stores, with two repeats for their
+        # three: fill, a reopen that reads every key back, reads, writes. The
+        # write pair of the sync setting and then the long overwrite follow.
+        listed = [cell for cell in store_matrix.cells_of(4096, "aerospike") if not cell["name"].endswith("-r3")]
+        long = [cell for cell in listed if cell["seconds"] >= store_trial.LONG_OVERWRITE_SECONDS]
+        cells = [cell for cell in listed if cell not in long]
+        if arguments.cell_seconds != store_trial.CELL_SECONDS:
+            cells, long = ([{**cell, "seconds": arguments.cell_seconds} for cell in group]
+                           for group in (cells, long))
+        note(stage="part B: fill", keys=arguments.keys, repeats="2 repeats", server_load=cluster.server_load())
+        cells_run("fill", arguments.keys, [store_trial_case.SETTLE_CELL], 2 * TRIAL_FILL_SECONDS)
+        note(used_bytes=cluster.used_bytes(), server_load=cluster.server_load())
+        note(stage="part B: read-back and cells", cells=len(cells))
+        cells_run("plan", arguments.keys, cells, 3 * 3600, reopen=True)
+        note(used_bytes=cluster.used_bytes(), server_load=cluster.server_load())
+        # The same write cell without and then with the sync, over the first
+        # million keys (the client reads a filled set back before it writes).
+        # The long overwrite runs over the whole set, after another read-back.
         write = [{**store_trial._cell("write", 64), "seconds": arguments.cell_seconds}]
         small = min(1_000_000, arguments.keys)
-        cells_run("nosync", small, write, 900)
-        for node in cluster.nodes:
-            cluster.admin("hot-update-config", "--node-id", str(node), "--string",
-                          "server.targets.storage_target.kv_store.sync_when_write=true")
-        cluster.settings = {**cluster.settings, "sync_when_write": True}
-        wrong = cluster.differences()
-        if wrong:
-            raise RuntimeError(f"the sync setting did not take effect: {wrong}")
-        cells_run("sync", small, write, 900)
+        for tag, sync in (("nosync", False), ("sync", True), ("overwrite", False)):
+            for node in cluster.nodes:
+                cluster.admin("hot-update-config", "--node-id", str(node), "--string",
+                              f"server.targets.storage_target.kv_store.sync_when_write={str(sync).lower()}")
+            cluster.settings = {**cluster.settings, "sync_when_write": sync}
+            wrong = cluster.differences()
+            if wrong:
+                raise RuntimeError(f"the sync setting did not take effect: {wrong}")
+            note(stage=f"part B: {tag}", server_load=cluster.server_load())
+            if tag == "overwrite":
+                cells_run(tag, arguments.keys, long, 3600, reopen=True)
+            else:
+                cells_run(tag, small, write, 900, reopen=True)
+            note(used_bytes=cluster.used_bytes(), server_load=cluster.server_load())
         note(stage="done")
     except BaseException as error:
         note(error=f"{type(error).__name__}: {error}"[:4000])
