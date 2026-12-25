@@ -19,12 +19,12 @@ import local
 
 PORT = 16666
 NAME = "kvb-commands"
-KEYS = 5_000_000  # 20 GB of values
+KEYS = 3_000_000  # 12 GB of values
 MEMORY = "4g"
 CALLERS = 16
 BATCHES = (16, 64)
-SECONDS = 20
-WARMUP = 5
+SECONDS = 15
+WARMUP = 3
 ROUNDS = 2
 VALUE_SIZE = 4096
 # `$4096\r\n` + value + `\r\n`
@@ -156,7 +156,7 @@ def server_cpu():
 def cell(mode, batch, device):
     results = multiprocessing.Queue()
     start = time.monotonic() + 1
-    processes = [multiprocessing.Process(target=caller, args=(mode, batch, seed, start, results))
+    processes = [multiprocessing.Process(target=caller, args=(mode, batch, seed, start, results), daemon=True)
                  for seed in range(CALLERS)]
     for process in processes:
         process.start()
@@ -225,7 +225,7 @@ def drop_cache(directory):
 def main():
     root = Path(sys.argv[1]).resolve()
     source = subprocess.run(["findmnt", "-n", "-o", "SOURCE", "-T", str(root.parent)], check=True,
-                            capture_output=True, text=True).stdout.strip()
+                            capture_output=True, text=True).stdout.strip().split("[")[0]
     device = Path(source).name
     rows = []
     for store, extra in (("kvrocks", {}), ("kvrocks-blob", BLOB)):
