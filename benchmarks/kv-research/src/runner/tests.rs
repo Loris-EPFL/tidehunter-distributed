@@ -2575,6 +2575,7 @@ async fn cells_measure_one_prepared_dataset_in_order_without_raw_rows() {
             ..crate::config::OperationMix::default()
         },
         batch_size: None,
+        group: None,
     };
     let mut config = read_test_config();
     config.phases.preload = true;
@@ -2633,6 +2634,7 @@ async fn a_failed_call_stops_its_cell_and_leaves_no_rate() {
             ..crate::config::OperationMix::default()
         },
         batch_size: None,
+        group: None,
     };
     let mut config = read_test_config();
     config.phases.preload = true;
@@ -2687,6 +2689,7 @@ async fn a_corrupted_read_in_a_cell_is_counted_as_a_wrong_value_in_live_metrics(
             ..crate::config::OperationMix::default()
         },
         batch_size: None,
+        group: None,
     }];
     config.dataset.keys = 8;
     config.execution.concurrency = 1;

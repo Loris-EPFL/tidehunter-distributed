@@ -175,6 +175,7 @@ pub struct WorkloadGenerator {
     distribution: KeyDistribution,
     put_key_policy: PutKeyPolicy,
     next_put_index: Arc<AtomicU64>,
+    group: Option<u64>,
 }
 
 impl WorkloadGenerator {
@@ -196,7 +197,16 @@ impl WorkloadGenerator {
             distribution,
             put_key_policy,
             next_put_index,
+            group: None,
         }
+    }
+
+    /// Batched reads stay inside one group of consecutive ids
+    /// (`workload.group`, admitted with `batch_size <= group <= key_count`).
+    #[must_use]
+    pub fn with_group(mut self, group: Option<u64>) -> Self {
+        self.group = group;
+        self
     }
 
     /// Reads stay in the prepared range. Each put uses a new logical id above that range.
@@ -289,6 +299,16 @@ impl WorkloadGenerator {
         } else {
             1
         };
+        if let (OperationKind::GetMany, Some(group)) = (operation, self.group) {
+            // Admitted: the neighbours fit the group and a whole group exists,
+            // so nothing here leaves `0..key_count`.
+            let first = self.rng.gen_range(0..self.key_count / group) * group;
+            let start = first + self.rng.gen_range(0..=group - count as u64);
+            return Ok(WorkItem {
+                operation,
+                keys: (start..start + count as u64).collect(),
+            });
+        }
         let mut keys = Vec::with_capacity(count);
         for _ in 0..count {
             keys.push(if operation == OperationKind::MissingRead {
