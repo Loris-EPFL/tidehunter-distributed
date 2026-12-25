@@ -38,7 +38,7 @@
    "fair_store_matrix_18": "NOT approved. Ceiling of this window: USD 12.10. watch_stop_usd 0 refuses every admission.",
    "fair_store_matrix_19": "NOT approved. Ceiling of this window: USD 8.07. watch_stop_usd 0 refuses every admission.",
    "fair_store_matrix_20": "NOT approved. Ceiling of this window: USD 8.07. watch_stop_usd 0 refuses every admission.",
-   "fair_store_trial": "NOT approved. Ceiling of the 3 h window on four z4m-highmem-16: USD 48.34. watch_stop_usd 0 refuses every admission; the user's yes sets it to 48.34."
+   "fair_store_trial": "Approved by the user on 2026-12-25. Ceiling of the 3 h window on four z4m-highmem-16: USD 48.34; one window."
   },
   "selection_caps": {
    "fair_store_matrix_01": {
@@ -123,7 +123,7 @@
    },
    "fair_store_trial": {
     "cap_usd": 48.34,
-    "watch_stop_usd": 0.0
+    "watch_stop_usd": 48.34
    },
    "fair_sui_restore": {
         "cap_usd": 2500.0,
