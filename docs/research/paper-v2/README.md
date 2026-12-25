@@ -67,6 +67,14 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    The limits hold for the storage servers of all seven stores in the exports of
    3 and 7 November (FoundationDB's separate control process on the coordinator
    had 1 processor and 6144 MiB).
+   Client connections: `benchmarks/kv-research/src/backends/industry.rs` holds one
+   cluster connection (one per server) for Garnet and Kvrocks,
+   `valkey_rdma.rs` (RDMA and TCP, `client = libvalkey`) a pool of 4 per server,
+   and `tikv.rs` one `tikv-client` 0.4.0 `RawClient`, which caches one channel per
+   server; the 16 callers share them (code at `bab3c260d` of 3 November and
+   `84fac3ae6f` of 17 November). A live look on 25 December found Kvrocks using
+   one worker thread per server
+   (`checkpoint-work/research/NIGHT-LOG-2026-12-25.md`).
    Sources, under `checkpoint-work/` of the project root (deployment exports of
    each run unless said otherwise):
    - 3 November: `gcp-manual-run-b35a62e24b47faaf/priority-exports/nofile-recovery-2/controller.tar.gz`

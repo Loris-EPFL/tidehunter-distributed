@@ -61,7 +61,7 @@ mainnet snapshot takes \val{restore.d.minutes} minutes, against
 \val{cmp.read.distributed.1024.p50}~\us{} and a 4~KiB write
 \val{cmp.write.distributed.4096.p50}~\us, against
 \val{cmp.read.valkey_rdma.1024.p50} and \val{cmp.write.valkey_rdma.4096.p50}~\us{}
-for Valkey over RDMA with the settings used here.\caveat{The comparison with one machine uses six machines
+for Valkey over RDMA with the client and settings used here.\caveat{The comparison with one machine uses six machines
 with five data disks against one machine with one disk.}
 \end{abstract}
 
@@ -114,7 +114,7 @@ point read and makes a single writer slower. Under heavy write load, five owners
 write faster than one machine: at 16~KiB with 16 callers, the distributed store
 writes \val{times.16k.write-c16} times as fast. With data in memory, its
 median latency for small values is above that of Valkey over RDMA and below
-that of the disk-based stores we measured, with the settings used here
+that of the disk-based stores we measured, with the client and settings used here
 (Section~\ref{sec:eval-compare}).
 
 This paper makes three contributions:
@@ -1031,7 +1031,10 @@ reader threads. A ring marks a rate that the client, not the store, limited.}
 the sentence and the caption, then set cmpbatchtext}\fi\fi
 \caveat{The other stores ran with 16~GiB of memory per server and with small
 thread pools: two read threads for TiKV and two workers for Kvrocks. In the runs
-of 3 to 7 November they also had only 8 of 16 processors. This comparison will be
+of 3 to 7 November they also had only 8 of 16 processors. The client held one
+connection to each Kvrocks and Garnet server, four to each Valkey server and one
+channel to each TiKV server, which the 16 callers shared; this limits these
+stores' rates and adds waiting to their latencies. This comparison will be
 measured anew.}
 We compare both TideHunter systems with Valkey over RDMA and over TCP, Garnet,
 Kvrocks, Cassandra, TiKV and FoundationDB, each of these with one copy of each
@@ -1128,8 +1131,8 @@ not know.
 has lower median latencies than Distributed TideHunter: by a few microseconds for
 most point reads up to 8~KiB, and by a larger factor for writes and batched reads
 at every size measured for both. Only at 64~KiB are TideHunter's point reads
-faster. The disk-based stores measured here have higher medians with these
-settings. Larger data sets
+faster. The disk-based stores measured here have higher medians with this client
+and these settings. Larger data sets
 were not compared.\caveat{The other stores were measured
 on other dates and machines.}\caveat{Most runs took less than one
 second.}\caveat{Most writes of the other stores wait for a synced log;
