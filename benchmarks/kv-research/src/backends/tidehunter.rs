@@ -6,10 +6,10 @@ mod options;
 use open_record::{OpenKind, OpenRecord};
 // Only the Linux test-utils fixture names the geometry outside this module.
 use crate::backends::engine_shape::{EngineShape, shape_of};
+use crate::backends::relocation_driver::RelocationDriver;
 use options::parse_options;
 #[cfg(all(feature = "test-utils", target_os = "linux"))]
 pub(crate) use options::{FixtureIndexGeometry, LocalGeometry};
-use crate::backends::relocation_driver::RelocationDriver;
 // The replay and test siblings name the parsed option document.
 #[cfg_attr(not(test), allow(unused_imports))]
 use options::Options;
@@ -683,7 +683,10 @@ pub(crate) fn store_counters(registry: Option<&prometheus::Registry>) -> serde_j
         "wal_retired_files",
     ];
     let mut counters = serde_json::Map::new();
-    for family in registry.map(prometheus::Registry::gather).unwrap_or_default() {
+    for family in registry
+        .map(prometheus::Registry::gather)
+        .unwrap_or_default()
+    {
         if NAMES.contains(&family.name())
             && let Some(metric) = family.get_metric().first()
         {
@@ -697,7 +700,9 @@ pub(crate) fn store_counters(registry: Option<&prometheus::Registry>) -> serde_j
     let open_files_limit = std::fs::read_to_string("/proc/self/limits")
         .ok()
         .and_then(|limits| {
-            let row = limits.lines().find(|row| row.starts_with("Max open files"))?;
+            let row = limits
+                .lines()
+                .find(|row| row.starts_with("Max open files"))?;
             row.split_whitespace().nth(3)?.parse::<u64>().ok()
         });
     counters.insert("open_files".to_owned(), serde_json::json!(open_files));
