@@ -130,8 +130,9 @@ pub async fn run<B: KvBackend>(
     )?;
     // A run without preload has no write to record a fingerprint from. Fill the table once
     // here, so every read compares one word and never regenerates a payload.
+    // A fill of a part of the keys records only those, and its cells read all.
     if !config.qualification_only
-        && !config.phases.preload
+        && (!config.phases.preload || config.phases.key_range.is_some())
         && (config.workload.mix.read > 0 || config.workload.mix.get_many > 0)
     {
         oracle.prepare_values(&namespace, config.seed, &config.dataset);
@@ -1463,7 +1464,13 @@ async fn preload<B: KvBackend>(
     let drain_deadline = deadline + Duration::from_secs(config.limits.shutdown_grace_seconds);
     let mut next_snapshot = Instant::now() + Duration::from_secs(1);
     let mut expired = false;
-    for id in 0..config.dataset.keys {
+    // Verification reads one key at a time; a fill may write them in batches.
+    let step = match config.phases.preload_batch {
+        Some(batch) if !verify_existing => batch,
+        _ => 1,
+    };
+    let [first, end] = config.phases.key_range.unwrap_or([0, config.dataset.keys]);
+    for id in (first..end).step_by(step) {
         if Instant::now() >= deadline {
             expired = true;
             break;
@@ -1489,10 +1496,12 @@ async fn preload<B: KvBackend>(
         let work = WorkItem {
             operation: if verify_existing {
                 OperationKind::Read
+            } else if step > 1 {
+                OperationKind::PutBatch
             } else {
                 OperationKind::Put
             },
-            keys: vec![id],
+            keys: (id..end.min(id + step as u64)).collect(),
         };
         let scheduled = duration_ns(origin.elapsed());
         reporter.offered(phase, work.operation.as_str(), 1);
@@ -3078,6 +3087,28 @@ fn export_write_wait_metrics(
     Ok(true)
 }
 
+/// Hold a timed cell until whoever runs both client machines starts it. The
+/// read cannot be cancelled, so there is no time limit here: the end of the
+/// input ends the wait.
+async fn wait_for_cell_go(name: &str) -> BackendResult<()> {
+    {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "cell-ready {name}")?;
+        out.flush()?;
+    }
+    let line = tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).map(|_| line)
+    })
+    .await??;
+    if line.trim_end().strip_prefix("go ") != Some(name) {
+        return Err(invalid(&format!(
+            "cell {name}: no start line for it on standard input, got {line:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn client_generators(config: &RunConfig) -> Vec<WorkloadGenerator> {
     client_stream(config, 0)
 }
@@ -3101,6 +3132,7 @@ fn client_stream(config: &RunConfig, stream: u64) -> Vec<WorkloadGenerator> {
                 config.workload.put_key_policy,
                 Arc::clone(&next_put_index),
             )
+            .with_group(config.workload.group)
         })
         .collect()
 }
@@ -4511,7 +4543,12 @@ async fn run_cells<B: KvBackend>(
     let mut cells = Vec::with_capacity(config.phases.cells.len());
     for (stream, cell) in (1_u64..).zip(&config.phases.cells) {
         let one = config.cell_config(cell);
-        let mut generators = client_stream(&one, stream);
+        // The upper half selects the client machine, the lower the cell.
+        let mut generators = client_stream(&one, stream + (config.execution.generator_stream << 32));
+        if config.phases.cell_gate_stdio {
+            wait_for_cell_go(&cell.name).await?;
+        }
+        let started_unix_s = unix_seconds();
         let thread_cpu = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
         thread_cpu.open();
         let refused_before = backend.refusals();
@@ -4536,8 +4573,12 @@ async fn run_cells<B: KvBackend>(
         result["concurrency"] = serde_json::json!(cell.concurrency);
         result["seconds"] = serde_json::json!(cell.seconds);
         result["batch_size"] = serde_json::json!(one.workload.batch_size);
+        if let Some(group) = cell.group {
+            result["group"] = serde_json::json!(group);
+        }
         result["mix"] = serde_json::to_value(&cell.mix)?;
         result["client_cpu"] = client_cpu;
+        result["started_unix_s"] = serde_json::json!(started_unix_s);
         let refused = backend.refusals();
         result["refused_retries"] = serde_json::json!({
             "retries": refused.retries - refused_before.retries,
@@ -4563,6 +4604,7 @@ async fn run_cells<B: KvBackend>(
                         "completed",
                         "succeeded",
                         "distributions",
+                        "histograms",
                         "steady_state",
                     ] {
                         fields.remove(field);

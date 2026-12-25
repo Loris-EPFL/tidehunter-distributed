@@ -159,12 +159,21 @@ def _matrix_fleets():
 MATRIX_FLEETS = _matrix_fleets()
 MATRIX = tuple(fleet["selection"] for fleet in MATRIX_FLEETS)
 # The next number after the packed fleets: cells the matrix does not have.
+def _custom_fleet(rank, name, value_size, cases):
+    """A fleet of cells the packed matrix does not have, shaped like its first."""
+    base = MATRIX_FLEETS[0]
+    fields = store_matrix.CUSTOM_FLEET_FIELDS.get(name, {})
+    extra = fields.get("application_hosts", 1) - base["application_hosts"]
+    return {**base, "key": name, "selection": f"fair_store_matrix_{name}",
+            "label": f"store-{name}", "group": name.upper(), "window": 100 + rank,
+            "value_size": value_size, "custom": name, **fields,
+            "hosts": base["hosts"] + extra, "owners": base["owners"] + extra,
+            "stores": tuple(dict.fromkeys(case[1] for case in cases())),
+            "reservation_hours": store_matrix.MAX_FLEET_HOURS}
+
+
 CUSTOM_FLEETS = tuple(
-    {**MATRIX_FLEETS[0], "key": name, "selection": f"fair_store_matrix_{name}",
-     "label": f"store-{name}", "group": name.upper(), "window": 100 + rank,
-     "value_size": value_size, "custom": name,
-     "stores": tuple(dict.fromkeys(case[1] for case in cases())),
-     "reservation_hours": store_matrix.MAX_FLEET_HOURS}
+    _custom_fleet(rank, name, value_size, cases)
     for rank, (name, (value_size, cases)) in enumerate(store_matrix.CUSTOM_CASES.items()))
 CUSTOM = tuple(fleet["selection"] for fleet in CUSTOM_FLEETS)
 

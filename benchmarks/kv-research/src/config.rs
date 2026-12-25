@@ -149,6 +149,11 @@ pub struct WorkloadConfig {
     pub mix: OperationMix,
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+    /// A batched read picks one group of this many consecutive logical ids and
+    /// reads `batch_size` neighbours inside it: the keys that a fill with
+    /// `phases.preload_batch` of the same size wrote in one batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
     #[serde(default)]
     pub put_key_policy: PutKeyPolicy,
     /// Absent reads are strict unless a cell opts into the legacy mixed rule.
@@ -200,6 +205,10 @@ pub struct ExecutionConfig {
     /// old and new comparison results stay on the same dispatch path.
     #[serde(default)]
     pub caller_dispatch: bool,
+    /// Which of the client machines of one run this is: each draws its own
+    /// keys in every timed cell. Zero keeps the streams of a single client.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub generator_stream: u64,
 }
 
 impl ExecutionConfig {
@@ -245,6 +254,19 @@ pub enum InterferenceKeyPolicy {
 pub struct PhaseConfig {
     #[serde(default = "default_true")]
     pub preload: bool,
+    /// The fill writes this many consecutive logical ids in one put batch;
+    /// absent: one put for each key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preload_batch: Option<usize>,
+    /// Two client machines on one dataset: the fill or read-back of this
+    /// client covers only these logical ids, `[first, end)`. Reads still check
+    /// every key, because values are a function of the id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_range: Option<[u64; 2]>,
+    /// Before each timed cell print `cell-ready <name>` and wait for the line
+    /// `go <name>` on standard input, so two client machines start it together.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cell_gate_stdio: bool,
     /// Verify every externally prepared key and its deterministic payload instead
     /// of overwriting a sealed, read-only dataset during preload.
     #[serde(default)]
@@ -521,6 +543,9 @@ pub struct CellConfig {
     /// Keys of one batched call; absent: `workload.batch_size`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_size: Option<usize>,
+    /// `workload.group` of this cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
 }
 
 impl RunConfig {
@@ -572,6 +597,7 @@ impl RunConfig {
             .map(|shards| shards.min(cell.concurrency));
         one.workload.mix = cell.mix.clone();
         one.workload.batch_size = cell.batch_size.unwrap_or(self.workload.batch_size);
+        one.workload.group = cell.group;
         one
     }
 
@@ -904,6 +930,26 @@ impl RunConfig {
                     "warmup_key_sweep requires a preloaded closed-loop read-only run and enough warm-up operations to visit every key",
                 );
             }
+        }
+        if let Some(batch) = self.phases.preload_batch
+            && !(1..=1024).contains(&batch)
+        {
+            return invalid("phases.preload_batch must be between 1 and 1024");
+        }
+        if let Some([first, end]) = self.phases.key_range
+            && (first >= end || end > self.dataset.keys)
+        {
+            return invalid("phases.key_range must be a non-empty range of the dataset's keys");
+        }
+        if let Some(group) = self.workload.group
+            && (u64::from(self.workload.mix.get_many) != self.workload.mix.total_weight()
+                || !matches!(self.workload.distribution, KeyDistribution::Uniform)
+                || (self.workload.batch_size as u64) > group
+                || group > self.dataset.keys)
+        {
+            return invalid(
+                "workload.group needs a uniform get_many-only mix and batch_size <= group <= dataset.keys",
+            );
         }
         if self.phases.measurement_key_sweep {
             let only_reads = self.workload.mix.put == 0
