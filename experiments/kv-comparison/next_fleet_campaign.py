@@ -135,14 +135,14 @@ def _matrix_fleets():
     None of them is approved: each budget entry has a watch stop of zero."""
     fleets = []
     for number, packed in enumerate(store_matrix.fleets(), start=1):
-        alone = packed["vms"] == 1
+        alone = packed["vms"] == store_matrix.FLEET_VMS["single"]
         fleets.append({
             "key": f"m{number:02d}", "selection": f"fair_store_matrix_{number:02d}",
             "label": f"store-matrix-{number:02d}", "group": f"MATRIX{number:02d}",
-            "hosts": packed["vms"], "owners": 0 if alone else TRIAL_FLEET["owners"],
+            "hosts": packed["vms"], "owners": 1 if alone else TRIAL_FLEET["owners"],
             "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
             "backend": "native" if alone else "tidehunter_nvme_rdma", "client_backend": None,
-            "mode": "standard" if alone else "standard-with-live-nvmeof",
+            "mode": "standard-with-live-nvmeof",
             "window": 12 + number, "host_setup": None, "fills": (),
             "value_size": packed["value_size"], "stores": tuple(packed["cases"]),
             "reservation_hours": packed["reservation_hours"],
@@ -711,6 +711,17 @@ def _case_deadline_seconds(selection, cells):
     return max(7200, math.ceil(modeled * 1.05))
 
 
+def _store_backends(fleet, cells):
+    """The backends of a store-comparison fleet. A fleet with owner hosts is
+    admitted only with a live NVMe proof between two hosts, and the guests make
+    one for the TideHunter transports their spec lists: a fleet that runs only
+    other stores lists one for that proof."""
+    backends = {cell["backend"] for cell in cells}
+    if fleet["owners"] and not any(name.startswith("tidehunter_nvme_") for name in backends):
+        backends.add("tidehunter_nvme_rdma")
+    return sorted(backends)
+
+
 def cloud_spec(selection, drops=()):
     fleet = FLEET_BY_SELECTION.get(selection)
     if fleet is None:
@@ -723,7 +734,7 @@ def cloud_spec(selection, drops=()):
         "drops": list(drops), "job_count": len(cells), "max_cases": len(cells),
         "seed": 1775, "repeats": 1,
         "backends": ([fleet["backend"], "kvrocks", "tikv"] if fleet["key"] == "trial"
-                     else sorted({cell["backend"] for cell in cells}) if "stores" in fleet
+                     else _store_backends(fleet, cells) if "stores" in fleet
                      else [fleet["backend"]]),
         "keys": 4096, "direct_control_arm": True,
         "machine_type": fleet["machine"],
@@ -741,7 +752,7 @@ def cloud_spec(selection, drops=()):
     # The old store runs took no per-case host snapshots.
     if fleet["key"] != "store" and not _compares_stores(fleet):
         spec["case_telemetry"] = True
-    if _compares_stores(fleet) and fleet["owners"]:
+    if _compares_stores(fleet) and fleet["owners"] and fleet["backend"] != "native":
         import store_trial
         memory = store_trial.memory_plan("tidehunter", fleet.get("value_size", 4096))
         spec["fleet_memory_mib"] = memory["server_memory_mib"]

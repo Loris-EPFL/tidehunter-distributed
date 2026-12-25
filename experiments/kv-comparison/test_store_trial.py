@@ -6,6 +6,7 @@ from pathlib import Path
 
 import cloud_campaign
 import next_fleet_campaign
+import gcp_runtime  # on the path once the campaign modules are imported
 import store_matrix
 import store_trial
 import store_trial_case
@@ -166,6 +167,10 @@ class MatrixFleets(unittest.TestCase):
             next_fleet_campaign.admit_spec(spec)
             jobs = next_fleet_campaign.cells_for(selection)
             self.assertEqual([job["store"] for job in jobs], fleet["cases"])
+            # The launcher refuses a fleet whose guests made no live NVMe proof.
+            if gcp_runtime.live_mode(spec):
+                self.assertTrue([name for name in spec["backends"]
+                                 if name.startswith("tidehunter_nvme_")], selection)
             self.assertEqual(jobs[0]["image_stores"], fleet["cases"])
             campaign = next_fleet_campaign.fair_campaign.fair_budget_document(
                 budget, selection=selection)["campaign"]

@@ -35,7 +35,10 @@ CEILING_FACTOR = 14500 / 11834
 # A fleet starts in about a quarter of an hour and keeps a quarter to export.
 FLEET_OVERHEAD_SECONDS = 1800
 MAX_FLEET_HOURS = 6
-FLEET_VMS = {"single": 1}
+# The single-node line runs on one machine. Its fleets have a second one all the
+# same: a fleet is admitted on a proof between two hosts, and the one-host route
+# belongs to the native twin with its own pinned image receipt.
+FLEET_VMS = {"single": 2}
 
 
 def jemalloc_class(size):
