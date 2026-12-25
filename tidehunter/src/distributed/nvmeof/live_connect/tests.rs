@@ -4167,6 +4167,24 @@ fn only_refusals_that_pass_by_themselves_are_retried() {
 }
 
 #[test]
+fn no_retry_starts_with_less_time_left_than_an_attempt_takes() {
+    let until = Instant::now() + Duration::from_secs(3);
+    let mut connects = 0;
+    let result: io::Result<()> = retry_refused_connect(
+        "nqn",
+        || Some(until),
+        || {
+            connects += 1;
+            // An attempt that takes most of the bound.
+            std::thread::sleep(Duration::from_secs(2));
+            Err(refusal(libc::ECONNRESET))
+        },
+    );
+    assert!(result.is_err_and(|error| is_refused_connect(&error)));
+    assert_eq!(connects, 1, "a second attempt could not finish in time");
+}
+
+#[test]
 fn a_refused_connect_is_retried_until_it_succeeds_or_may_not_start() {
     // (refusals before success, times `until` allows, connects made)
     for (refusals, allowed, expected) in [

@@ -439,14 +439,20 @@ const REFUSED_CONNECT_MAX_BACKOFF: Duration = Duration::from_millis(100);
 /// ([`is_refused_connect`]), with a growing backoff. `until` names the instant
 /// before which another attempt may start, or `None` when none may; it is read
 /// again before and after every wait, so a lease that ends during a wait stops
-/// the retries. The last refusal is returned. Sleeps on the calling thread:
+/// the retries. No attempt starts with less time left than the last one took:
+/// a connect cut by its deadline ends worker-uncertain and quarantines the
+/// controller. The last refusal is returned. Sleeps on the calling thread:
 /// no caller may hold a lock that another path needs.
 pub(crate) fn retry_refused_connect<T>(
     nqn: &str,
     mut until: impl FnMut() -> Option<Instant>,
     mut connect: impl FnMut() -> io::Result<T>,
 ) -> io::Result<T> {
-    let mut result = connect();
+    let mut timed = move || {
+        let started = Instant::now();
+        (connect(), started.elapsed())
+    };
+    let (mut result, mut took) = timed();
     let mut backoff = REFUSED_CONNECT_FIRST_BACKOFF;
     let mut logged = false;
     loop {
@@ -465,11 +471,11 @@ pub(crate) fn retry_refused_connect<T>(
             );
         }
         std::thread::sleep(backoff.min(left));
-        if until().is_none_or(|at| Instant::now() >= at) {
+        if until().is_none_or(|at| at.saturating_duration_since(Instant::now()) <= took) {
             return Err(refusal);
         }
         backoff = (backoff * 2).min(REFUSED_CONNECT_MAX_BACKOFF);
-        result = connect();
+        (result, took) = timed();
     }
 }
 
