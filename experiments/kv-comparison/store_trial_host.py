@@ -22,6 +22,7 @@ import fabric_counters
 import industry_service
 import local
 import store_trial
+import valkey_group
 
 LABEL = "io.tidehunter.store-trial"
 TIKV_REGIONS = 48
@@ -95,12 +96,22 @@ def garnet_args(request):
     return args
 
 
+def valkey_settings(request):
+    """`(processes, settings of each)`: the memory limit is the server's,
+    split over its processes. `processes` is no setting of Valkey's."""
+    settings = dict(request["settings"])
+    count = int(settings.pop("processes", 1))
+    if "maxmemory" in settings:
+        settings["maxmemory"] = str(int(settings["maxmemory"]) // count)
+    return count, settings
+
+
 def valkey_args(request, data):
     address = request["address"]
     args = ["--bind", address, "--port", "6379", "--protected-mode", "no", "--dir", str(data),
             "--cluster-enabled", "yes", "--cluster-config-file", f"{data}/nodes.conf",
             "--cluster-announce-ip", address]
-    for key, value in {**request["settings"], **request["wrong_settings"]}.items():
+    for key, value in {**valkey_settings(request)[1], **request["wrong_settings"]}.items():
         args += [f"--{key}", value]
     return args
 
@@ -117,6 +128,10 @@ def native_valkey(request):
             "--property", f"MemoryMax={request['memory_mib']}M", "--property", "MemorySwapMax=0",
             "--property", f"CPUQuota={request['cpus'] * 100}%",
             "--property", f"LimitNOFILE={local.TIKV_NOFILE}", "--property", "LimitMEMLOCK=infinity",
+            # The launcher pins every process (and the RDMA interrupts) to
+            # `cpus` vCPUs of one NUMA node.
+            sys.executable, "-B", str(Path(__file__).with_name("valkey_group.py")),
+            "--processes", str(valkey_settings(request)[0]), "--cpus", str(request["cpus"]),
             request["valkey_binary"], *valkey_args(request, directory / "data"),
             "--rdma-bind", address, "--rdma-port", "6380"]
 
@@ -156,6 +171,16 @@ def start(request):
             "files": config_files(request)}
 
 
+def restart(request):
+    """Write the config files again and restart the server on its data: some
+    settings are read only at start."""
+    directory = checked(request)
+    for name, text in config_files(request).items():
+        (directory / "config" / name).write_text(text)
+    run(["docker", "restart", "--time", "30", container_name(request)], timeout=180)
+    return {"files": config_files(request)}
+
+
 def http_json(address, path, body=None):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     request = urllib.request.Request(f"http://{address}{path}",
@@ -171,6 +196,7 @@ def settings(request):
     store, address = request["store"], request["address"]
     kind = store_trial.STORES[store]["kind"]
     command, image, limits = None, None, None
+    wanted = valkey_settings(request)[1] if kind == "valkey" else request["settings"]
     if request.get("valkey_binary"):
         shown = dict(line.split("=", 1) for line in run(
             ["systemctl", "show", unit_name(request), "-p", "ActiveState", "-p", "MemoryMax",
@@ -189,7 +215,7 @@ def settings(request):
     if kind in ("kvrocks", "valkey"):
         endpoint = f"{address}:6379"
         observed = {}
-        for key in request["settings"]:
+        for key in wanted:
             value = industry_service.request(endpoint, "CONFIG", "GET", key)
             observed[key] = value[1] if len(value) == 2 and value[0] == key else None
     elif kind == "garnet":
@@ -202,7 +228,7 @@ def settings(request):
         observed = http_json(f"{address}:20180", "/config")
     compare = (aerospike_store.differences if kind == "aerospike"
                else lambda planned, found: store_trial.differences(kind, planned, found))
-    wrong = compare(request["settings"], observed)
+    wrong = compare(wanted, observed)
     if limits != planned_limits:
         wrong.append(f"server limits: {limits}, planned {planned_limits}")
     return {"observed": observed, "differences": wrong, "image": image}
@@ -222,6 +248,10 @@ def cluster(request):
         return {"views": aerospike_store.cluster(addresses, stride=request["port_stride"])}
     if kind != "tikv":
         endpoints = [f"{address}:6379" for address in addresses]
+        if kind == "valkey":
+            count = valkey_settings(request)[0]
+            endpoints = [endpoint for address in addresses
+                         for endpoint in valkey_group.endpoints(address, count)]
         # Garnet and Valkey join by the same CLUSTER commands.
         industry_service.initialize("kvrocks" if kind == "kvrocks" else "garnet", endpoints,
                                     request["run"], 120)
@@ -506,10 +536,17 @@ def activity(request):
         values = [int(x) for x in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
         return sum(values), values[3] + values[4]
 
+    processes = [process]
+    if request.get("valkey_binary"):  # the unit's main process is the launcher
+        processes = Path(f"/proc/{process}/task/{process}/children").read_text().split()
+
+    def ticks():
+        return {thread: row for each in processes for thread, row in thread_ticks(each).items()}
+
     seconds = 2
-    before, total_before = thread_ticks(process), machine()
+    before, total_before = ticks(), machine()
     time.sleep(seconds)
-    after, total_after = thread_ticks(process), machine()
+    after, total_after = ticks(), machine()
     tick = os.sysconf("SC_CLK_TCK")
     threads = {}
     for identity, (name, ticks) in after.items():
@@ -601,8 +638,13 @@ def diagnose(request):
     if request.get("valkey_binary"):
         take("log", lambda: run(["journalctl", "-u", unit_name(request), "-n", "300",
                                  "--no-pager"]).splitlines())
-        take("main_thread", lambda: main_thread(run(
-            ["systemctl", "show", unit_name(request), "-p", "MainPID", "--value"]).strip()))
+        def servers():
+            launcher = run(["systemctl", "show", unit_name(request), "-p", "MainPID",
+                            "--value"]).strip()
+            children = Path(f"/proc/{launcher}/task/{launcher}/children").read_text().split()
+            return [main_thread(child) for child in children]
+
+        take("main_thread", servers)
     else:
         # Exit code, whether it still runs, and whether its limit killed it.
         take("container", lambda: json.loads(run(
@@ -627,7 +669,7 @@ def diagnose(request):
     return found
 
 
-ACTIONS = {"images": images, "start": start, "cluster": cluster, "settings": settings,
+ACTIONS = {"images": images, "start": start, "restart": restart, "cluster": cluster, "settings": settings,
            "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,
            "release": release, "memory": memory, "compaction": compaction, "compact": compact,
            "activity": activity, "diagnose": diagnose}

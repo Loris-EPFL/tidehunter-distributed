@@ -10,6 +10,7 @@ import math
 import re
 import uuid
 
+import fleet_roles
 from gcp_api import ApiError
 
 KEY = 'lifecycle/active-run.json'
@@ -173,6 +174,8 @@ def check_quota(quotas, reservations):
                 ('LOCAL_SSD_TOTAL_GB_PER_VM_FAMILY', 'local_ssd_gib'))
     # Both launchers create private-only NICs, so no IN_USE_ADDRESSES is reserved.
     # Family quotas absent from this API remain enforced by VM creation.
+    if sum(item['instances'] for item in reservations) > fleet_roles.MAX_ACTIVE_MACHINES:
+        raise ValueError(f'more than {fleet_roles.MAX_ACTIVE_MACHINES} machines would be active')
     for metric, field in (*required, *optional):
         rows = [row for row in quotas if row.get('metric') == metric]
         if not rows and (metric, field) in optional:

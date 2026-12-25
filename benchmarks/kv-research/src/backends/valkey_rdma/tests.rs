@@ -8,6 +8,7 @@ fn client_profile_is_bounded_and_preserves_absence() {
         timeout: Duration::from_secs(1),
         rdma: false,
         profile: ClientProfile::default(),
+        calls_on_caller_thread: false,
         info: BackendInfo {
             name: String::new(),
             server_version: String::new(),
@@ -83,6 +84,7 @@ fn profile_sampling_stops_exactly_at_finish_under_concurrent_samplers() {
         timeout: Duration::from_secs(1),
         rdma: false,
         profile: ClientProfile::default(),
+        calls_on_caller_thread: false,
         info: BackendInfo {
             name: String::new(),
             server_version: String::new(),
@@ -385,6 +387,7 @@ fn tcp_backend(address: &str, timeout: Duration) -> ValkeyRdmaBackend {
         timeout,
         rdma: false,
         profile: ClientProfile::default(),
+        calls_on_caller_thread: false,
         info: BackendInfo {
             name: String::new(),
             server_version: String::new(),
@@ -560,6 +563,22 @@ fn static_topology_rejects_gaps_duplicates_and_migration() {
     assert!(topology(&good.replace("8192-16383", "8193-16383"), &ids).is_err());
     assert!(topology(&good.replace("8192-16383", "8191-16383"), &ids).is_err());
     assert!(topology(&good.replace("8192-16383", "8192-16383 [1->-b]"), &ids).is_err());
+}
+#[test]
+fn a_cluster_takes_several_primaries_per_server() {
+    let cluster = |count: usize| {
+        let nodes: Vec<String> = (0..count)
+            .map(|i| format!("10.0.0.1:{}", 6380 + i))
+            .collect();
+        validate_options(
+            &json!({"nodes":nodes,"cluster":true,"required_replication_factor":1,
+            "required_primary_nodes":count,"request_timeout_ms":1000}),
+        )
+    };
+    assert!(cluster(3).is_ok());
+    assert!(cluster(12).is_ok());
+    assert!(cluster(2).is_err());
+    assert!(cluster(21).is_err());
 }
 #[test]
 fn options_require_numeric_distinct_endpoints_and_rf1() {

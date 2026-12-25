@@ -33,6 +33,8 @@ use diagnostics::*;
 pub mod replay;
 
 const POOL_SIZE: usize = super::pool::CONNECTIONS_PER_SERVER;
+/// Five servers with four processes each.
+const MAX_CLUSTER_PRIMARIES: usize = 20;
 const COMMIT: &str = "fe8d406c0b5a64ec897f6455e4de684629883764";
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,7 +60,8 @@ impl Options {
         let o: Self = serde_json::from_value(v.clone())?;
         o.ack_contract.validate_for("valkey_rdma")?;
         let listed = if o.cluster {
-            matches!(o.nodes.len(), 3 | 5)
+            // Three or five servers, each with one or more primary processes.
+            (3..=MAX_CLUSTER_PRIMARIES).contains(&o.nodes.len())
         } else {
             o.nodes.len() == 1
         };
@@ -69,7 +72,7 @@ impl Options {
             || o.request_timeout_ms > 60_000
         {
             return Err(invalid(
-                "Valkey RDMA requires RF1, one standalone or three or five cluster primaries, and timeout 1..=60000 ms",
+                "Valkey RDMA requires RF1, one standalone or 3 to 20 cluster primaries, and timeout 1..=60000 ms",
             ));
         }
         let mut unique = HashSet::new();

@@ -161,7 +161,10 @@ class Matrix(unittest.TestCase):
             keys = store_matrix.valkey_keys(size)
             used = keys * (store_matrix.jemalloc_class(size + 8) + 128)
             self.assertLess(used, 3 * store_trial.VALKEY_MEMORY_MIB * 1024**2 * 0.86)
-            self.assertLess(keys, store_trial.keys_for(size, store_matrix.DATA_BYTES[size]))
+            self.assertLessEqual(keys, store_trial.keys_for(size, store_matrix.DATA_BYTES[size]))
+        # The 4 KiB comparison gives Valkey every key of the others.
+        self.assertEqual(store_matrix.valkey_keys(4096),
+                         store_trial.keys_for(4096, store_matrix.DATA_BYTES[4096]))
 
 
 class EnginePlan(unittest.TestCase):
@@ -263,8 +266,10 @@ class Memory(unittest.TestCase):
             total = 3 * tidehunter["server_memory_mib"] + tidehunter["coordinator_memory_mib"]
             servers = 3 * store_trial.memory_plan("kvrocks", size)["server_memory_mib"]
             self.assertLess(abs(total - servers), servers * 0.01)
+            # One machine holds less than the fleet's total.
             single = store_trial.memory_plan("tidehunter-single", size)
-            self.assertEqual(single["coordinator_memory_mib"], total)
+            self.assertLessEqual(single["coordinator_memory_mib"], total)
+            self.assertLessEqual(single["coordinator_memory_mib"], store_trial.SINGLE_MEMORY_MIB)
         self.assertEqual(store_trial.memory_plan("valkey", 256)["server_memory_mib"],
                          store_trial.memory_plan("valkey", 4096)["server_memory_mib"])
 
