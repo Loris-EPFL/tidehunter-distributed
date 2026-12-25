@@ -53,7 +53,12 @@ def split_config(config, index):
             cells.append({**cell, "concurrency": share})
     if not cells:
         raise ValueError("a client without a cell would run an unbounded measurement")
-    middle = (read_back + 1) // 2
+    # At a multiple of the fill's batch: a group read finds the keys that one
+    # batch wrote.
+    batch = part["phases"].get("preload_batch") or 1
+    middle = ((read_back + 1) // 2 + batch - 1) // batch * batch
+    if not 0 < middle < read_back:
+        raise ValueError("too few keys to split between two clients")
     execution = part["execution"]
     callers = split_callers(execution["concurrency"])[index]
     execution.update(concurrency=callers, client_shards=callers, generator_stream=index)

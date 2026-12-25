@@ -69,6 +69,13 @@ class TwoClientsTest(unittest.TestCase):
         self.assertNotEqual(parts[0]["execution"]["generator_stream"],
                             parts[1]["execution"]["generator_stream"])
 
+    def test_the_key_split_keeps_a_fill_batch_whole(self):
+        config = {"dataset": {"keys": 1000}, "execution": {"concurrency": 64},
+                  "phases": {"preload": True, "preload_batch": 64, "cells": [
+                      {"name": "x-not-measured", "concurrency": 1}]}}
+        parts = [two_clients.split_config(config, index) for index in range(2)]
+        self.assertEqual([p["phases"]["key_range"] for p in parts], [[0, 512], [512, 1000]])
+
     def test_a_short_session_reads_back_the_keys_its_cells_ask_for(self):
         config = {"dataset": {"keys": 100}, "execution": {"concurrency": 64},
                   "phases": {"preload": False, "cells": [
