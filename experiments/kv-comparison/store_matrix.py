@@ -132,7 +132,10 @@ def _memory():
               for repeat in range(1, REPEATS + 1)
               for found in (cell("read", 64), cell("read", 16, batch=16), cell("read", 16, batch=64))]
     faster += [cell("write", callers) for callers in (1, 16, 64)]
-    return ("memory", "tidehunter", MEMORY_KEYS, reads, {}, faster)
+    # Time for a block-device read benchmark of the archive namespaces, run
+    # beside the client from outside: its own data is filled and cached.
+    idle = {**cell("read", 1, 360), "name": "fio-window-not-measured"}
+    return ("memory", "tidehunter", MEMORY_KEYS, [idle] + reads, {}, faster)
 
 
 def _memory_kvrocks():
