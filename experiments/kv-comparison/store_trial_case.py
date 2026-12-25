@@ -364,6 +364,10 @@ class Hosts:
         # A cloud fleet has exactly the storage hosts; a local rehearsal may
         # offer more.
         nodes = fleet["nodes"]
+        if job["backend"] == "native":
+            # The single-machine reference has no storage host.
+            self.servers = []
+            return
         if (len(nodes) < SERVER_HOSTS
                 or len(nodes) != SERVER_HOSTS and controller.local_mode is None):
             raise ValueError(f"the store comparison runs on {SERVER_HOSTS} storage hosts")

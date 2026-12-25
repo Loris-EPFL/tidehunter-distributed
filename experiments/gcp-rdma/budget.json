@@ -18,9 +18,109 @@
     "ceiling_numer": 14500,
     "ceiling_denom": 11834,
   "selection_notes": {
+   "fair_store_matrix_01": "NOT approved. Ceiling of this window: USD 64.45. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_02": "NOT approved. Ceiling of this window: USD 64.45. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_03": "NOT approved. Ceiling of this window: USD 64.45. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_04": "NOT approved. Ceiling of this window: USD 64.45. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_05": "NOT approved. Ceiling of this window: USD 64.45. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_06": "NOT approved. Ceiling of this window: USD 64.45. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_07": "NOT approved. Ceiling of this window: USD 96.68. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_08": "NOT approved. Ceiling of this window: USD 96.68. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_09": "NOT approved. Ceiling of this window: USD 48.34. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_10": "NOT approved. Ceiling of this window: USD 80.57. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_11": "NOT approved. Ceiling of this window: USD 96.68. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_12": "NOT approved. Ceiling of this window: USD 64.45. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_13": "NOT approved. Ceiling of this window: USD 96.68. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_14": "NOT approved. Ceiling of this window: USD 48.34. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_15": "NOT approved. Ceiling of this window: USD 96.68. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_16": "NOT approved. Ceiling of this window: USD 16.12. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_17": "NOT approved. Ceiling of this window: USD 8.07. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_18": "NOT approved. Ceiling of this window: USD 12.10. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_19": "NOT approved. Ceiling of this window: USD 8.07. watch_stop_usd 0 refuses every admission.",
+   "fair_store_matrix_20": "NOT approved. Ceiling of this window: USD 8.07. watch_stop_usd 0 refuses every admission.",
    "fair_store_trial": "NOT approved. Ceiling of the 3 h window on four z4m-highmem-16: USD 48.34. watch_stop_usd 0 refuses every admission; the user's yes sets it to 48.34."
   },
   "selection_caps": {
+   "fair_store_matrix_01": {
+    "cap_usd": 64.45,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_02": {
+    "cap_usd": 64.45,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_03": {
+    "cap_usd": 64.45,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_04": {
+    "cap_usd": 64.45,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_05": {
+    "cap_usd": 64.45,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_06": {
+    "cap_usd": 64.45,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_07": {
+    "cap_usd": 96.68,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_08": {
+    "cap_usd": 96.68,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_09": {
+    "cap_usd": 48.34,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_10": {
+    "cap_usd": 80.57,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_11": {
+    "cap_usd": 96.68,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_12": {
+    "cap_usd": 64.45,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_13": {
+    "cap_usd": 96.68,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_14": {
+    "cap_usd": 48.34,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_15": {
+    "cap_usd": 96.68,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_16": {
+    "cap_usd": 16.12,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_17": {
+    "cap_usd": 8.07,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_18": {
+    "cap_usd": 12.10,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_19": {
+    "cap_usd": 8.07,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_20": {
+    "cap_usd": 8.07,
+    "watch_stop_usd": 0.0
+   },
    "fair_store_trial": {
     "cap_usd": 48.34,
     "watch_stop_usd": 0.0

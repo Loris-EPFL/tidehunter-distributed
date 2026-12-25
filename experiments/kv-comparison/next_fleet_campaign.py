@@ -22,6 +22,7 @@ import manual_campaign
 import paper_campaign
 import parallel_campaign
 import read_allowance
+import store_matrix
 
 W2 = "fair_sui_restore"
 W1A = "fair_nextfleet_w1a"
@@ -127,10 +128,43 @@ QUEUE_TEST_FLEET = {
     **DIST_BASE, "key": "queues", "selection": QUEUE_TEST, "label": "queue-test",
     "group": "QUEUE", "hosts": 2, "owners": 1, "window": 11, "fills": ((4096, False),),
 }
+
+
+def _matrix_fleets():
+    """The full store comparison, one window per packed fleet of the matrix.
+    None of them is approved: each budget entry has a watch stop of zero."""
+    fleets = []
+    for number, packed in enumerate(store_matrix.fleets(), start=1):
+        alone = packed["vms"] == 1
+        fleets.append({
+            "key": f"m{number:02d}", "selection": f"fair_store_matrix_{number:02d}",
+            "label": f"store-matrix-{number:02d}", "group": f"MATRIX{number:02d}",
+            "hosts": packed["vms"], "owners": 0 if alone else TRIAL_FLEET["owners"],
+            "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
+            "backend": "native" if alone else "tidehunter_nvme_rdma", "client_backend": None,
+            "mode": "standard" if alone else "standard-with-live-nvmeof",
+            "window": 12 + number, "host_setup": None, "fills": (),
+            "value_size": packed["value_size"], "stores": tuple(packed["cases"]),
+            "reservation_hours": packed["reservation_hours"],
+        })
+    return tuple(fleets)
+
+
+MATRIX_FLEETS = _matrix_fleets()
+MATRIX = tuple(fleet["selection"] for fleet in MATRIX_FLEETS)
+
+
+def _compares_stores(fleet):
+    """The fleets whose cases are store-comparison cases."""
+    return fleet["key"] == "trial" or "stores" in fleet
+
+
 # Launched by selection, outside the launch order of the six windows.
-ALONE = ("store", "queues", "trial", *(fleet["key"] for fleet in SCALING_FLEETS))
+ALONE = ("store", "queues", "trial", *(fleet["key"] for fleet in SCALING_FLEETS),
+         *(fleet["key"] for fleet in MATRIX_FLEETS))
 FLEETS = (SUI_FLEET, DIST_FLEET, W1B_FLEET, NATIVE_FLEET, W3B_FLEET,
-          SUI_NATIVE_FLEET, STORE_FLEET, QUEUE_TEST_FLEET, *SCALING_FLEETS, TRIAL_FLEET)
+          SUI_NATIVE_FLEET, STORE_FLEET, QUEUE_TEST_FLEET, *SCALING_FLEETS, TRIAL_FLEET,
+          *MATRIX_FLEETS)
 FLEET_BY_KEY = {fleet["key"]: fleet for fleet in FLEETS}
 FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS}
 FILL_RATES = device_tier.DEVICE_FILL_RATES
@@ -451,6 +485,10 @@ def fleet_cells(selection):
         if fleet["key"] == "trial":
             import store_trial_case
             jobs = store_trial_case.trial_jobs(selection)
+        elif "stores" in fleet:
+            jobs = store_matrix.jobs(selection, fleet["value_size"], fleet["stores"])
+            # Minutes into the window: the images the fleet needs are present.
+            jobs[0].update(check_case=True, image_stores=list(fleet["stores"]))
         elif fleet["key"] == "queues":
             jobs = _queue_jobs(fleet)
         elif fleet["key"] == "store":
@@ -558,7 +596,7 @@ def _model_fleet_key(fleet):
 def selection_profile(selection):
     if selection in (W2, W2N):
         return SUI_PROFILE
-    if selection in (STORE, TRIAL):
+    if selection in (STORE, TRIAL, *MATRIX):
         return STORE_PROFILE
     if selection in (*SCALING, QUEUE_TEST):
         return SCALING_PROFILE
@@ -625,6 +663,9 @@ def _modeled_seconds(fleet, cells):
         return 3600
     if fleet["key"] == "trial":
         return TRIAL_RESERVATION_HOURS * 3600
+    if "stores" in fleet:
+        return int(3600 * sum(store_matrix.case_hours(store, fleet["value_size"])
+                              for store in fleet["stores"]))
     return sum(PLAN_PROBE_SECONDS if cell.get("probe") else
                modeled_case_seconds(fleet["selection"], cell["value_size"],
                                     cell["paper"]["workloads"])
@@ -638,6 +679,8 @@ def _reservation_hours(fleet, cells):
         return STORE_RESERVATION_HOURS
     if fleet["key"] == "trial":
         return TRIAL_RESERVATION_HOURS
+    if "stores" in fleet:
+        return fleet["reservation_hours"]
     if fleet["key"] == "queues":
         return 1
     if fleet["selection"] in SCALING:
@@ -660,6 +703,8 @@ def _case_deadline_seconds(selection, cells):
         return STORE_CASE_DEADLINE_SECONDS
     if fleet["key"] == "trial":
         return TRIAL_CASE_DEADLINE_SECONDS
+    if "stores" in fleet:
+        return max(cell["case_limit_seconds"] for cell in cells)
     modeled = max(modeled_case_seconds(selection, cell["value_size"],
                                        cell["paper"]["workloads"])
                   for cell in cells if not cell.get("probe"))
@@ -678,6 +723,7 @@ def cloud_spec(selection, drops=()):
         "drops": list(drops), "job_count": len(cells), "max_cases": len(cells),
         "seed": 1775, "repeats": 1,
         "backends": ([fleet["backend"], "kvrocks", "tikv"] if fleet["key"] == "trial"
+                     else sorted({cell["backend"] for cell in cells}) if "stores" in fleet
                      else [fleet["backend"]]),
         "keys": 4096, "direct_control_arm": True,
         "machine_type": fleet["machine"],
@@ -693,9 +739,9 @@ def cloud_spec(selection, drops=()):
         "continue_on_case_failure": True, "max_failed_cases": len(cells),
     }
     # The old store runs took no per-case host snapshots.
-    if fleet["key"] not in ("store", "trial"):
+    if fleet["key"] != "store" and not _compares_stores(fleet):
         spec["case_telemetry"] = True
-    if fleet["key"] == "trial":
+    if _compares_stores(fleet) and fleet["owners"]:
         import store_trial
         spec["fleet_memory_mib"] = store_trial.TIDEHUNTER_OWNER_MEMORY_MIB
         spec["client_memory_mib"] = store_trial.TIDEHUNTER_COORDINATOR_MEMORY_MIB
@@ -734,7 +780,8 @@ def _window(fleet, drops=()):
     modeled = _modeled_seconds(fleet, cells)
     hours = _reservation_hours(fleet, cells)
     spec = cloud_spec(fleet["selection"], drops)
-    overhead = 0 if fleet["key"] in ("w2", "w2n", "store", "queues", "trial") else PLAN_FLEET_SECONDS
+    overhead = (0 if fleet["key"] in ("w2", "w2n", "store", "queues") or _compares_stores(fleet)
+                else PLAN_FLEET_SECONDS)
     window = {
         "fleet": fleet["selection"], "window": fleet["window"],
         "machine": fleet["machine"], "hosts": fleet["hosts"],
@@ -770,7 +817,7 @@ def _quote(window):
 
 def _estimated_cents(window, campaign):
     seconds = window["modeled_seconds"] + (
-        0 if window["spec"].get("selection") in (W2, W2N, STORE, QUEUE_TEST, TRIAL)
+        0 if window["spec"].get("selection") in (W2, W2N, STORE, QUEUE_TEST, TRIAL, *MATRIX)
         else PLAN_FLEET_SECONDS)
     return parallel_campaign._price_cents(
         seconds, window["hosts"], window["machine"], campaign)

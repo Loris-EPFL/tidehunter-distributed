@@ -1677,6 +1677,9 @@ def selection_owner_hosts(selection):
         return 0
     if selection == "fair_store_trial":
         return 3
+    if selection.startswith("fair_store_matrix_"):
+        import next_fleet_campaign
+        return next_fleet_campaign.FLEET_BY_SELECTION[selection]["owners"]
     if selection == "fair_scaling_queues":
         return 1
     if selection.startswith("fair_scaling_o"):

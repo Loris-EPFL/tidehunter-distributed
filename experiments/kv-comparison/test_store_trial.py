@@ -147,6 +147,22 @@ class Matrix(unittest.TestCase):
             self.assertLess(keys, store_trial.keys_for(size, store_matrix.DATA_BYTES[size]))
 
 
+class MatrixFleets(unittest.TestCase):
+    def test_every_fleet_of_the_matrix_is_registered_and_none_is_approved(self):
+        budget = json.loads((Path(__file__).parent / "../gcp-rdma/budget.json").read_text())
+        packed = store_matrix.fleets()
+        self.assertEqual(len(next_fleet_campaign.MATRIX), len(packed))
+        for selection, fleet in zip(next_fleet_campaign.MATRIX, packed):
+            spec = next_fleet_campaign.cloud_spec(selection)
+            next_fleet_campaign.admit_spec(spec)
+            jobs = next_fleet_campaign.cells_for(selection)
+            self.assertEqual([job["store"] for job in jobs], fleet["cases"])
+            self.assertEqual(jobs[0]["image_stores"], fleet["cases"])
+            campaign = next_fleet_campaign.fair_campaign.fair_budget_document(
+                budget, selection=selection)["campaign"]
+            self.assertEqual(campaign["watch_stop_usd"], 0.0, selection)
+
+
 class Admission(unittest.TestCase):
     def test_a_failing_reread_is_recorded_and_only_wrong_data_fails_the_case(self):
         def fails():
