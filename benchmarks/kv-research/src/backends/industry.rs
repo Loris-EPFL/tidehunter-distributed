@@ -78,6 +78,10 @@ struct Options {
     request_timeout_ms: u64,
     #[serde(default)]
     ack_contract: AckContract,
+    /// Each call runs on the thread that issues it, on a blocking connection
+    /// of its own, without the client library's driver task between them.
+    #[serde(default)]
+    calls_on_caller_thread: bool,
 }
 impl Options {
     fn parse(value: &Value, store: Store) -> BackendResult<Self> {
@@ -138,6 +142,40 @@ async fn direct<T: redis::FromRedisValue>(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "admission request timed out"))?
         .map_err(redis_error)
 }
+type Blocking = std::sync::Mutex<redis::cluster::ClusterConnection>;
+
+/// Blocking connections, one for each call in flight.
+fn blocking_connections(
+    client: &ClusterClient,
+    duration: Duration,
+) -> BackendResult<Vec<Blocking>> {
+    (0..CONNECTIONS_PER_SERVER)
+        .map(|_| {
+            let connection = client.get_connection().map_err(redis_error)?;
+            connection
+                .set_read_timeout(Some(duration))
+                .map_err(redis_error)?;
+            connection
+                .set_write_timeout(Some(duration))
+                .map_err(redis_error)?;
+            Ok(std::sync::Mutex::new(connection))
+        })
+        .collect()
+}
+
+/// A connection that no other call holds; waits for one if all do. A poisoned
+/// lock only says that a call panicked on this connection.
+fn free(connections: &[Blocking]) -> std::sync::MutexGuard<'_, redis::cluster::ClusterConnection> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static HOME: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let home = HOME.with(|home| *home) % connections.len();
+    connections[home]
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 async fn execute<T: redis::FromRedisValue>(
     conn: &ClusterConnection,
     duration: Duration,
@@ -274,6 +312,8 @@ fn topology(nodes: &str, primaries: usize) -> BackendResult<(ClusterView, String
 
 pub struct IndustryBackend {
     connections: Pool<ClusterConnection>,
+    /// Non-empty when calls run on the caller's thread.
+    blocking: Vec<Blocking>,
     timeout: Duration,
     info: BackendInfo,
 }
@@ -391,6 +431,11 @@ impl IndustryBackend {
                     .map_err(redis_error)?,
             );
         }
+        let blocking = if options.calls_on_caller_thread {
+            blocking_connections(&client, duration)?
+        } else {
+            Vec::new()
+        };
         let primaries: Vec<_> = views[0].iter().map(|(id, (address, ranges))| json!({"node_id":id,"address":address,"slots":ranges.iter().map(|(a,b)| b-a+1).sum::<usize>(),"slot_ranges":ranges})).collect();
         let acknowledgement = match store {
             Store::Garnet => {
@@ -418,13 +463,19 @@ impl IndustryBackend {
             consistency: "primary-routed reads/writes; RF1, no replica reads".into(),
             replication_factor: 1,
             measurement_boundary: "async TCP commands through fully materialized responses; OS cache eviction does not guarantee cold-device reads".into(),
-            get_many_strategy: "native MGET through redis-rs cross-slot splitter and ordered response combiner; preserves duplicates and nil misses; not atomic".into(),
+            get_many_strategy: if options.calls_on_caller_thread {
+                "one GET per key in a cluster pipeline on the caller's connection, all sent before the first reply; preserves duplicates and nil misses; not atomic"
+            } else {
+                "native MGET through redis-rs cross-slot splitter and ordered response combiner; preserves duplicates and nil misses; not atomic"
+            }
+            .into(),
             batch_atomicity: BatchAtomicity::Independent,
             topology: json!({"cluster":true,"primary_count":options.nodes.len(),"slot_count":16384,"primaries":primaries,"routing":"redis-rs cluster slot routing and MOVED/ASK"}),
             configuration: json!({"connections_per_server":CONNECTIONS_PER_SERVER,"ack_contract":options.ack_contract,"transport":"plain TCP", "request_timeout_ms":options.request_timeout_ms,"required_replication_factor":1,"node_config":node_config,"node_info":node_info,"storage_tier_evidence":tier,"replica_reads":false,"client_retries":2,"mutation_uncertainty":"transport failures or timeouts can leave mutation outcome unknown; retries may replay SET/DEL"}),
         };
         Ok(Self {
             connections: Pool::new(connections),
+            blocking,
             timeout: duration,
             info,
         })
@@ -449,12 +500,31 @@ impl KvBackend for IndustryBackend {
         self.info.clone()
     }
     async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {
+        if !self.blocking.is_empty() {
+            let value: Option<Vec<u8>> = redis::cmd("GET")
+                .arg(key)
+                .query(&mut *free(&self.blocking))
+                .map_err(redis_error)?;
+            return Ok(value.map(Bytes::from));
+        }
         let connection = self.connections.take().await;
         let value: Option<Vec<u8>> =
             execute(&connection, self.timeout, redis::cmd("GET").arg(key)).await?;
         Ok(value.map(Bytes::from))
     }
     async fn put(&self, key: Bytes, value: Bytes) -> BackendResult<()> {
+        if !self.blocking.is_empty() {
+            let result: String = redis::cmd("SET")
+                .arg(key.as_ref())
+                .arg(value.as_ref())
+                .query(&mut *free(&self.blocking))
+                .map_err(redis_error)?;
+            return if result == "OK" {
+                Ok(())
+            } else {
+                Err(invalid("SET did not return OK"))
+            };
+        }
         let connection = self.connections.take().await;
         set(&connection, self.timeout, &key, &value).await
     }
@@ -471,6 +541,26 @@ impl KvBackend for IndustryBackend {
     async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
         if keys.is_empty() {
             return Ok(Vec::new());
+        }
+        if !self.blocking.is_empty() {
+            // A cluster pipeline takes no MGET: one GET per key, all sent
+            // before the first reply is read.
+            let mut pipeline = redis::cluster::cluster_pipe();
+            for key in keys {
+                pipeline.cmd("GET").arg(key.as_ref());
+            }
+            let values: Vec<Option<Vec<u8>>> = pipeline
+                .query(&mut free(&self.blocking))
+                .map_err(redis_error)?;
+            if values.len() != keys.len() {
+                return Err(invalid(
+                    "pipelined GET result count differs from input key count",
+                ));
+            }
+            return Ok(values
+                .into_iter()
+                .map(|value| value.map(Bytes::from))
+                .collect());
         }
         let mut command = redis::cmd("MGET");
         for key in keys {
@@ -490,6 +580,20 @@ impl KvBackend for IndustryBackend {
     /// pipelines them to each primary, the primaries in parallel. Every reply
     /// is awaited.
     async fn put_batch(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
+        if !self.blocking.is_empty() {
+            let mut pipeline = redis::cluster::cluster_pipe();
+            for (key, value) in entries {
+                pipeline.cmd("SET").arg(key.as_ref()).arg(value.as_ref());
+            }
+            let replies: Vec<String> = pipeline
+                .query(&mut free(&self.blocking))
+                .map_err(redis_error)?;
+            return if replies.len() == entries.len() && replies.iter().all(|reply| reply == "OK") {
+                Ok(())
+            } else {
+                Err(invalid("SET did not return OK"))
+            };
+        }
         let connection = self.connections.take().await;
         let sets = entries
             .iter()

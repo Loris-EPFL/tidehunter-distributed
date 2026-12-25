@@ -1,5 +1,6 @@
 //! Option document of this backend and its admission.
 use super::backend_name;
+use super::relocation_driver::RelocationSchedule;
 use crate::backend::BackendResult;
 use crate::backends::engine_shape::EngineShape;
 use crate::config::DurabilityTier;
@@ -58,6 +59,9 @@ pub(super) struct Options {
     /// Large-table shape and index settings; absent keeps the small shape.
     #[serde(default)]
     pub(super) engine: Option<EngineShape>,
+    /// Relocation passes on an interval; none by default.
+    #[serde(default)]
+    pub(super) relocation: Option<RelocationSchedule>,
 }
 
 /// Local ordinary-file fixture owner WAL geometry. The fixture's default is the
@@ -137,6 +141,13 @@ pub(super) fn parse_options(value: &serde_json::Value) -> BackendResult<Options>
     }
     if let Some(engine) = options.engine {
         engine.validate(name)?;
+    }
+    if options
+        .relocation
+        .as_ref()
+        .is_some_and(|relocation| relocation.interval_seconds == 0)
+    {
+        return Err(format!("{name} relocation.interval_seconds must be positive").into());
     }
     if options.value_cache_size > 1_000_000 {
         return Err(format!(

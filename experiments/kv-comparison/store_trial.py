@@ -40,8 +40,6 @@ _KVROCKS_BLOB = {
     "rocksdb.min_blob_size": "4096",
     "rocksdb.enable_blob_garbage_collection": "yes",
     "rocksdb.blob_garbage_collection_age_cutoff": "25",
-    # The tree holds only keys and blob references: smaller files and levels.
-    "rocksdb.target_file_size_base": "32",
 }
 # TiKV's thread pools stay at their defaults. The keys are the paths of
 # `GET /config`; sizes are written as TiKV prints them.
@@ -81,7 +79,12 @@ _VALKEY = {
     "appendfsync": "everysec",
     "auto-aof-rewrite-percentage": "0",
     "save": "",
-    "io-threads": "8",
+    # One thread: with I/O threads the main thread of Valkey 9.0.7 spun for good
+    # under 64 RDMA connections (reproduced on RoCE with valkey-benchmark, with
+    # and without the append-only file), and RDMA I/O is not threaded anyway.
+    "io-threads": "1",
+    # Events that took longer are kept for `LATENCY DOCTOR` after a failure.
+    "latency-monitor-threshold": "100",
 }
 
 
@@ -150,6 +153,11 @@ STORES = {
                "memory_mib": 110 * 1024, "atomic_batches": False, "reply_after": _PAGE_CACHE},
 }
 TRIAL_STORES = ("tidehunter", "kvrocks", "kvrocks-blob", "tikv")
+
+# How long a call may take before its outcome counts as unknown, which stops the
+# cell. No shorter than a stall a server itself allows (a write held back by an
+# fsync, a write stall of an LSM tree): a stall then shows in the latency.
+CALL_TIMEOUT_MS = 60_000
 
 # The connections each server must have from the client at 64 callers.
 MIN_CONNECTIONS = 16

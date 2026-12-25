@@ -573,10 +573,61 @@ def images(request):
                        for name, image in pinned.items()}}
 
 
+def main_thread(process):
+    """What the server's main thread is doing: its state and kernel stack."""
+    task = Path(f"/proc/{process}/task/{process}")
+    status = (task / "status").read_text()
+    return {"state": [line for line in status.splitlines() if line.startswith("State")],
+            "stack": (task / "stack").read_text().splitlines()}
+
+
+def diagnose(request):
+    """What a failed case leaves to be read about one server: its log, what it
+    says about itself, its main thread and the host's dirty memory. Every part
+    is taken on its own: a server that hangs still gives the others."""
+    checked(request)
+    kind = store_trial.STORES[request["store"]]["kind"]
+    found = {}
+
+    def take(name, value):
+        try:
+            found[name] = value()
+        except Exception as error:  # noqa: BLE001 - the part is named as failed
+            found[name] = f"unavailable: {type(error).__name__}: {error}"[:500]
+
+    if request.get("valkey_binary"):
+        take("log", lambda: run(["journalctl", "-u", unit_name(request), "-n", "300",
+                                 "--no-pager"]).splitlines())
+        take("main_thread", lambda: main_thread(run(
+            ["systemctl", "show", unit_name(request), "-p", "MainPID", "--value"]).strip()))
+    else:
+        # Exit code, whether it still runs, and whether its limit killed it.
+        take("container", lambda: json.loads(run(
+            ["docker", "inspect", "--format", "{{json .State}}", container_name(request)])))
+        take("log", lambda: subprocess.run(
+            ["docker", "logs", "--tail", "300", container_name(request)], check=True,
+            capture_output=True, text=True, timeout=60).stdout.splitlines())
+        take("main_thread", lambda: main_thread(run(
+            ["docker", "inspect", "--format", "{{.State.Pid}}",
+             container_name(request)]).strip()))
+    if kind in ("kvrocks", "valkey", "garnet"):
+        endpoint = f"{request['address']}:6379"
+        take("info", lambda: industry_service.request(endpoint, "INFO"))
+    if kind == "valkey":
+        take("latency", lambda: industry_service.request(endpoint, "LATENCY", "LATEST"))
+        take("latency_doctor", lambda: industry_service.request(endpoint, "LATENCY", "DOCTOR"))
+    take("dirty", lambda: {name: Path(f"/proc/sys/vm/{name}").read_text().strip() for name in
+                           ("dirty_bytes", "dirty_ratio", "dirty_background_ratio")})
+    take("meminfo", lambda: {name: value for name, value in meminfo(Path("/proc/meminfo")).items()
+                             if name in ("MemFree", "Cached", "Dirty", "Writeback")})
+    take("kernel", lambda: run(["dmesg", "--ctime"]).splitlines()[-40:])
+    return found
+
+
 ACTIONS = {"images": images, "start": start, "cluster": cluster, "settings": settings,
            "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,
            "release": release, "memory": memory, "compaction": compaction, "compact": compact,
-           "activity": activity}
+           "activity": activity, "diagnose": diagnose}
 
 
 def main(argv):

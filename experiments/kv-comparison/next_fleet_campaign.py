@@ -152,6 +152,14 @@ def _matrix_fleets():
 
 MATRIX_FLEETS = _matrix_fleets()
 MATRIX = tuple(fleet["selection"] for fleet in MATRIX_FLEETS)
+# The next number after the packed fleets: cells the matrix does not have.
+CUSTOM_FLEETS = tuple(
+    {**MATRIX_FLEETS[0], "key": name, "selection": f"fair_store_matrix_{name}",
+     "label": f"store-{name}", "group": name.upper(), "window": 100 + rank,
+     "value_size": value_size, "custom": name,
+     "stores": tuple(dict.fromkeys(case[1] for case in cases())), "reservation_hours": 5}
+    for rank, (name, (value_size, cases)) in enumerate(store_matrix.CUSTOM_CASES.items()))
+CUSTOM = tuple(fleet["selection"] for fleet in CUSTOM_FLEETS)
 
 
 def _compares_stores(fleet):
@@ -161,10 +169,10 @@ def _compares_stores(fleet):
 
 # Launched by selection, outside the launch order of the six windows.
 ALONE = ("store", "queues", "trial", *(fleet["key"] for fleet in SCALING_FLEETS),
-         *(fleet["key"] for fleet in MATRIX_FLEETS))
+         *(fleet["key"] for fleet in MATRIX_FLEETS), *(fleet["key"] for fleet in CUSTOM_FLEETS))
 FLEETS = (SUI_FLEET, DIST_FLEET, W1B_FLEET, NATIVE_FLEET, W3B_FLEET,
           SUI_NATIVE_FLEET, STORE_FLEET, QUEUE_TEST_FLEET, *SCALING_FLEETS, TRIAL_FLEET,
-          *MATRIX_FLEETS)
+          *MATRIX_FLEETS, *CUSTOM_FLEETS)
 FLEET_BY_KEY = {fleet["key"]: fleet for fleet in FLEETS}
 FLEET_BY_SELECTION = {fleet["selection"]: fleet for fleet in FLEETS}
 FILL_RATES = device_tier.DEVICE_FILL_RATES
@@ -486,7 +494,8 @@ def fleet_cells(selection):
             import store_trial_case
             jobs = store_trial_case.trial_jobs(selection)
         elif "stores" in fleet:
-            jobs = store_matrix.jobs(selection, fleet["value_size"], fleet["stores"])
+            jobs = (store_matrix.custom_jobs(selection, fleet["custom"]) if "custom" in fleet
+                    else store_matrix.jobs(selection, fleet["value_size"], fleet["stores"]))
             # Minutes into the window: the images the fleet needs are present.
             jobs[0].update(check_case=True, image_stores=list(fleet["stores"]))
         elif fleet["key"] == "queues":
@@ -596,7 +605,7 @@ def _model_fleet_key(fleet):
 def selection_profile(selection):
     if selection in (W2, W2N):
         return SUI_PROFILE
-    if selection in (STORE, TRIAL, *MATRIX):
+    if selection in (STORE, TRIAL, *MATRIX, *CUSTOM):
         return STORE_PROFILE
     if selection in (*SCALING, QUEUE_TEST):
         return SCALING_PROFILE
@@ -829,7 +838,7 @@ def _quote(window):
 
 def _estimated_cents(window, campaign):
     seconds = window["modeled_seconds"] + (
-        0 if window["spec"].get("selection") in (W2, W2N, STORE, QUEUE_TEST, TRIAL, *MATRIX)
+        0 if window["spec"].get("selection") in (W2, W2N, STORE, QUEUE_TEST, TRIAL, *MATRIX, *CUSTOM)
         else PLAN_FLEET_SECONDS)
     return parallel_campaign._price_cents(
         seconds, window["hosts"], window["machine"], campaign)

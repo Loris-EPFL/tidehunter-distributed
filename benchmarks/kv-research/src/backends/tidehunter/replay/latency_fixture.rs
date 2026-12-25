@@ -462,6 +462,7 @@ pub async fn run(driver_path: &Path, output: &Path) -> BackendResult<()> {
                 db: Some(db),
                 keyspace,
                 relocation_marker: None,
+                relocation_driver: None,
                 endpoints: configuration
                     .endpoints
                     .iter()
