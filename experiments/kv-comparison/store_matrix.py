@@ -128,7 +128,8 @@ def _memory():
              + [cell("read", 16, batch=size) for size in (4, 16, 64)])
     reads = [{**found, "name": f"{found['name']}-r{repeat}"}
              for repeat in range(1, REPEATS + 1) for found in reads]
-    faster = [{**found, "name": f"{found['name']}-a{MEMORY_QUEUES}"}
+    faster = [{**found, "name": f"{found['name']}-a{MEMORY_QUEUES}-r{repeat}"}
+              for repeat in range(1, REPEATS + 1)
               for found in (cell("read", 64), cell("read", 16, batch=16), cell("read", 16, batch=64))]
     faster += [cell("write", callers) for callers in (1, 16, 64)]
     return ("memory", "tidehunter", MEMORY_KEYS, reads, {}, faster)
