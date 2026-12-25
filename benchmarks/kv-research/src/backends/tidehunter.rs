@@ -3,14 +3,13 @@ mod live_qualification;
 mod live_write_profile;
 mod open_record;
 mod options;
-mod relocation_driver;
 use open_record::{OpenKind, OpenRecord};
 // Only the Linux test-utils fixture names the geometry outside this module.
 use crate::backends::engine_shape::{EngineShape, shape_of};
+use crate::backends::relocation_driver::RelocationDriver;
 use options::parse_options;
 #[cfg(all(feature = "test-utils", target_os = "linux"))]
 pub(crate) use options::{FixtureIndexGeometry, LocalGeometry};
-use relocation_driver::RelocationDriver;
 // The replay and test siblings name the parsed option document.
 #[cfg_attr(not(test), allow(unused_imports))]
 use options::Options;
@@ -668,8 +667,50 @@ pub struct TidehunterBackend {
     open_record: OpenRecord,
     /// Relocation passes on an interval, when the options ask for them.
     relocation_driver: Option<RelocationDriver>,
+    /// The engine's private registry, read for the per-cell store counters.
+    engine_registry: Option<prometheus::Registry>,
     #[cfg(all(feature = "test-utils", target_os = "linux"))]
     local_owners: Vec<crate::leased_fixture::OwnerChild>,
+}
+
+/// Cumulative engine counters of relocation and reclamation, and the client's
+/// open files against its limit. Reclaimed bytes are the retired files times
+/// the owners' `wal_file_bytes`.
+pub(crate) fn store_counters(registry: Option<&prometheus::Registry>) -> serde_json::Value {
+    const NAMES: [&str; 3] = [
+        "relocation_stripes",
+        "relocation_written_bytes",
+        "wal_retired_files",
+    ];
+    let mut counters = serde_json::Map::new();
+    for family in registry
+        .map(prometheus::Registry::gather)
+        .unwrap_or_default()
+    {
+        if NAMES.contains(&family.name())
+            && let Some(metric) = family.get_metric().first()
+        {
+            counters.insert(
+                family.name().to_owned(),
+                serde_json::json!(metric.get_counter().value()),
+            );
+        }
+    }
+    let open_files = std::fs::read_dir("/proc/self/fd").map(Iterator::count).ok();
+    let open_files_limit = std::fs::read_to_string("/proc/self/limits")
+        .ok()
+        .and_then(|limits| {
+            let row = limits
+                .lines()
+                .find(|row| row.starts_with("Max open files"))?;
+            row.split_whitespace().nth(3)?.parse::<u64>().ok()
+        });
+    counters.insert("open_files".to_owned(), serde_json::json!(open_files));
+    counters.insert(
+        "open_files_limit".to_owned(),
+        serde_json::json!(open_files_limit),
+    );
+    serde_json::Value::Object(counters)
 }
 
 pub fn validate_options(value: &serde_json::Value) -> BackendResult<()> {
@@ -1215,11 +1256,21 @@ async fn open_with_shape_and_index(
     let relocation_driver = options
         .relocation
         .clone()
-        .map(|schedule| RelocationDriver::start(db.clone(), schedule))
+        .map(|schedule| {
+            let db = db.clone();
+            RelocationDriver::start(
+                move || {
+                    db.start_relocation()
+                        .map_err(|error| format!("relocation pass refused: {error:?}").into())
+                },
+                schedule,
+            )
+        })
         .transpose()?;
     Ok(TidehunterBackend {
         db: Some(db),
         relocation_driver,
+        engine_registry: isolated_registry,
         keyspace,
         relocation_marker,
         endpoints,
@@ -1437,6 +1488,10 @@ impl KvBackend for TidehunterBackend {
 
     fn set_measurement_window(&self, open: bool) {
         self.owner_sample_gate.set_measuring(open);
+    }
+
+    fn cell_counters(&self) -> Option<serde_json::Value> {
+        Some(store_counters(self.engine_registry.as_ref()))
     }
 
     fn start_relocation(&self) -> BackendResult<()> {

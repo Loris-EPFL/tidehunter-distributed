@@ -463,6 +463,7 @@ pub async fn run(driver_path: &Path, output: &Path) -> BackendResult<()> {
                 keyspace,
                 relocation_marker: None,
                 relocation_driver: None,
+                engine_registry: None,
                 endpoints: configuration
                     .endpoints
                     .iter()
