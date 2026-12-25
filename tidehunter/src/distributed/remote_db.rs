@@ -1894,6 +1894,7 @@ impl RemoteDatabase {
             &reports,
             &config.live_nvme,
             archive_budget,
+            crate::parallelism::available(),
         )
         .map_err(|error| {
             LocalDbError::with_kind(std::io::ErrorKind::OutOfMemory, error.to_string())

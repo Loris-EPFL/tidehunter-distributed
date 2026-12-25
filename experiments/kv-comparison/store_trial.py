@@ -132,6 +132,91 @@ STORES = {
 }
 TRIAL_STORES = ("tidehunter", "kvrocks", "kvrocks-blob", "tikv")
 
+# The connections each server must have from the client at 64 callers.
+MIN_CONNECTIONS = 16
+# The threads of each server that serve the clients' requests: the start of
+# their names and how many the settings give.
+WORKERS = {
+    "kvrocks": ("worker", int(_KVROCKS["workers"])),
+    "kvrocks-blob": ("worker", int(_KVROCKS["workers"])),
+    "tikv": ("grpc-server", 5),
+}
+
+
+def activity_problems(store, rows, judge=True):
+    """Why a server is not at work in a cell of 64 callers. `rows` are the
+    servers' answers: connections, busy threads by name, share of busy CPU."""
+    if not judge:
+        return []
+    problems = []
+    name, count = WORKERS.get(store, (None, 0))
+    for index, row in enumerate(rows):
+        if row["connections"] is not None and row["connections"] < MIN_CONNECTIONS:
+            problems.append(f"server {index + 1} has {row['connections']} connections from the client")
+        if name is None:
+            continue
+        busy = sum(active for thread, (active, _) in row["threads"].items() if thread.startswith(name))
+        if busy < (count + 1) // 2 and row["cpu_busy"] < 0.5:
+            problems.append(f"server {index + 1}: {busy} of {count} {name} threads are busy while "
+                            f"its CPUs are {row['cpu_busy']:.0%} busy")
+    return problems
+
+# What a server host may use beside the store's share, page cache included:
+# the kernel, the OS and the container runtime.
+MEMORY_ALLOWANCE_MIB = 6 * 1024
+# The load generator's own state per key: what it expects to read back. Where
+# the client holds part of the store, this comes on top of the store's share, as
+# it does for a server store, whose client is not limited.
+ORACLE_BYTES_PER_KEY = 24
+# Values this small give each disk store a third of the memory, so that at most
+# about half of the data set fits.
+SMALL_MEMORY_VALUE_SIZE = 256
+
+
+def scale_of(store, value_size):
+    """The divisor of a store's memory at one value size. Valkey keeps its
+    memory: it is the reference that holds everything there."""
+    reference = STORES[store]["kind"] == "valkey"
+    return 3 if value_size == SMALL_MEMORY_VALUE_SIZE and not reference else 1
+
+
+def memory_plan(store, value_size):
+    """The memory of each storage host and of the coordinator, page cache
+    included. TideHunter's three owners and coordinator have together what the
+    three server stores' containers have. The single-machine reference has that
+    total on its one machine."""
+    scale = scale_of(store, value_size)
+    owner = TIDEHUNTER_OWNER_MEMORY_MIB // scale
+    coordinator = TIDEHUNTER_COORDINATOR_MEMORY_MIB // scale
+    kind = STORES[store]["kind"]
+    if kind == "tidehunter":
+        return {"server_memory_mib": owner, "coordinator_memory_mib": coordinator}
+    total = STORAGE_HOSTS * owner + coordinator
+    if kind == "single":
+        return {"server_memory_mib": total, "coordinator_memory_mib": total}
+    server = STORES[store].get("memory_mib", SERVER_MEMORY_MIB) // scale
+    return {"server_memory_mib": server, "coordinator_memory_mib": coordinator}
+
+
+def scaled_settings(store, value_size):
+    """The settings that replace the store's own at a smaller memory: its caches
+    keep their share of it."""
+    if scale_of(store, value_size) == 1:
+        return {}
+    server = memory_plan(store, value_size)["server_memory_mib"]
+    kind = STORES[store]["kind"]
+    if kind == "kvrocks":
+        return {"rocksdb.block_cache_size": str(server // 3)}
+    if kind == "tikv":
+        return {"storage.block-cache.capacity": f"{server * 2 // 5}MiB"}
+    if kind == "garnet":
+        # The index needs about 64 bytes per 7 keys of a server's third.
+        return {"--memory": "8g", "--index": "1g", "--readcache-memory": "1g", "--aof-memory": "256m"}
+    if kind == "aerospike":
+        # Per data file.
+        return {"namespace.storage-engine.max-write-cache": str(128 * 1024**2)}
+    return {}
+
 # Lowest rate, in calls per second, that a correctly set up store reaches in a
 # 64-caller cell; far below the published figures of section 10. A rate below it
 # means wrong settings.
@@ -157,6 +242,14 @@ def limits(test=None, fill_floor=MIN_FILL_KEYS_PER_SECOND, memory_mib=SERVER_MEM
               "blob_wait_seconds": 600,
               # Zero but where the servers share one machine (Aerospike's ports).
               "port_stride": 0,
+              # "" reads and sets the machine's memory; "off" leaves it alone (a
+              # desktop is shared); a directory holds stand-in files.
+              "memory_root": "",
+              # How long a store may take to finish compacting after its fill.
+              "settle_seconds": 900,
+              # The servers' connections and threads are judged this far into the
+              # first cell of 64 callers.
+              "activity_after_seconds": 20, "activity": True,
               "settings": {}, "wrong_settings": {}}
     unknown = set(test or {}) - set(values)
     if unknown:
@@ -209,30 +302,45 @@ def _cell(operation, callers, seconds=CELL_SECONDS, batch=None):
 
 
 def trial_cells():
-    """Reads at 1, 16 and 64 callers, overwrites at 16 and 64."""
+    """Reads at 1, 16 and 64 callers, overwrites at 16 and 64, then reads at 64
+    at once, while the data just written is not yet sealed."""
     return ([_cell("read", callers) for callers in (1, 16, 64)]
-            + [_cell("write", callers) for callers in (16, 64)])
+            + [_cell("write", callers) for callers in (16, 64)]
+            + [{**_cell("read", 64), "name": "read-c64-after-writes"}])
 
 
-# TideHunter reads the filled, overwritten data once more with this many I/O
-# queues per owner, after a reopen. The queues carry reads and writes alike.
-REREAD_IO_QUEUES = 8
+# TideHunter reads sealed files through a controller of their own, with these
+# many I/O queues per owner: the engine's default on RDMA, and half of it. A
+# session reads what it wrote itself over the write queues, so each count is
+# measured after a reopen.
+DEFAULT_ARCHIVE_IO_QUEUES = 8
+COMPARED_ARCHIVE_IO_QUEUES = (DEFAULT_ARCHIVE_IO_QUEUES, 4)
 
 
 def queue_read_cells(queues):
-    """The pair that compares queue counts: single reads and batches of 16."""
-    return [{**cell, "name": f"{cell['name']}-q{queues}"}
+    """The pair that compares archive queue counts: single reads and batches of 16."""
+    return [{**cell, "name": f"{cell['name']}-a{queues}"}
             for cell in (_cell("read", 64), _cell("read", 16, batch=16))]
 
 
+# Read once after the writes without a reopen: the data was just written.
+RECENT_READ = {**_cell("read", 64), "name": "read-c64-recent"}
+
+
 def block_cells(value_size):
-    """The cells of one value size after the trial (plan section 12)."""
-    if value_size != 4096:
-        return ([_cell(op, 16) for op in ("read", "write")]
-                + [_cell(op, 16, batch=16) for op in ("read", "write")])
-    cells = [_cell(op, callers) for op in ("read", "write", "mixed") for callers in (1, 16, 32, 64)]
-    cells += [_cell(op, 16, batch=size) for op in ("read", "write") for size in (4, 16, 32, 64)]
-    return cells + [_cell("write", 64, LONG_OVERWRITE_SECONDS)]
+    """The cells of one value size: the reads first, on the data as filled and
+    settled, then what writes."""
+    if value_size > 4096:
+        return [_cell("read", 16), _cell("read", 16, batch=16),
+                _cell("write", 16), _cell("write", 16, batch=16)]
+    sizes = (4, 16, 32, 64)
+    cells = ([_cell("read", callers) for callers in (1, 16, 32, 64)]
+             + [_cell("read", 16, batch=size) for size in sizes]
+             + [_cell(op, callers) for op in ("write", "mixed") for callers in (1, 16, 32, 64)]
+             + [_cell("write", 16, batch=size) for size in sizes])
+    if value_size == 4096:
+        cells.append(_cell("write", 64, LONG_OVERWRITE_SECONDS))
+    return cells
 
 
 def kvrocks_config(settings, address):

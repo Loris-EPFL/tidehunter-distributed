@@ -26,25 +26,52 @@ pub(crate) struct ArchiveOpenPlan {
     pub writer_subsystems: u64,
 }
 
+/// Archive I/O queues an RDMA host takes without `archive_io_queues`, when it
+/// has the CPUs: the queue count is the read rate limit of an owner.
+const HOST_ARCHIVE_IO_QUEUES: u32 = 8;
+
+/// Up to this count an RDMA archive controller keeps
+/// `DEFAULT_ARCHIVE_QUEUE_SIZE`; above it, [`MANY_QUEUES_ARCHIVE_QUEUE_SIZE`].
+const DEEP_ARCHIVE_MAX_QUEUES: u32 = 4;
+
+/// Archive queue size above [`DEEP_ARCHIVE_MAX_QUEUES`] queues: 8 x 64 has the
+/// tags and the owner memory of 4 x 128.
+const MANY_QUEUES_ARCHIVE_QUEUE_SIZE: u32 = 64;
+
 /// The archive read geometry for `read_geometry` and the optional archive
 /// overrides. The archive controller serves every sealed generation through
-/// one controller, so its I/O queue count defaults to the base read geometry
-/// unless `archive_io_queues` sets it explicitly. Its queue size defaults to
-/// `DEFAULT_ARCHIVE_QUEUE_SIZE` (128) unless `archive_queue_size` sets it.
-/// Lanes above the archive queue count share archive queues round-robin.
-/// `archive_read_io_cap` can only lower the count. The open validates explicit
-/// values against the target limits.
+/// one controller. `host_cpus` is `Some` on a transport with an MR/QP budget
+/// (RDMA) and `None` otherwise (TCP).
+///
+/// I/O queues, without `archive_io_queues`: the read geometry's count, on RDMA
+/// raised to `min(8, host_cpus)`. `archive_read_io_cap` can only lower it.
+///
+/// Queue size, without `archive_queue_size`: 128, on RDMA 64 when the count
+/// after the cap is above 4.
+///
+/// The kernel picks the queue from the CPU that submits the read. The open
+/// validates explicit values against the target limits.
 pub(crate) fn archive_geometry(
     read_geometry: LiveQueueGeometry,
     archive_io_queues: Option<u32>,
     archive_queue_size: Option<u32>,
     configured_cap: Option<u32>,
+    host_cpus: Option<usize>,
 ) -> LiveQueueGeometry {
-    let base_io = archive_io_queues.unwrap_or(read_geometry.io_queues);
+    let default_io = host_cpus.map_or(read_geometry.io_queues, |cpus| {
+        let host_queues = cpus.min(HOST_ARCHIVE_IO_QUEUES as usize) as u32;
+        read_geometry.io_queues.max(host_queues)
+    });
+    let base_io = archive_io_queues.unwrap_or(default_io);
     let io_queues = configured_cap.map_or(base_io, |cap| cap.min(base_io));
+    let default_size = if host_cpus.is_some() && io_queues > DEEP_ARCHIVE_MAX_QUEUES {
+        MANY_QUEUES_ARCHIVE_QUEUE_SIZE
+    } else {
+        DEFAULT_ARCHIVE_QUEUE_SIZE
+    };
     LiveQueueGeometry {
         io_queues,
-        queue_size: archive_queue_size.unwrap_or(DEFAULT_ARCHIVE_QUEUE_SIZE),
+        queue_size: archive_queue_size.unwrap_or(default_size),
     }
 }
 
@@ -56,11 +83,15 @@ pub(crate) fn archive_geometry(
 /// budget gate shrinks the queues only as far as the plan needs (see
 /// [`geometry_candidates`]), and bounds each writer so that the next open fits.
 ///
+/// `host_cpus` is the CPU count of this host, for the default archive queues
+/// (see [`archive_geometry`]).
+///
 /// `reports` are in endpoint order. The returned plans are in the same order.
 pub(crate) fn plan_archive_open(
     reports: &[FencePrepareReport],
     config: &LiveClientConfig,
     budget: Option<ControllerResourceBudget>,
+    host_cpus: usize,
 ) -> Result<Vec<ArchiveOpenPlan>, ControllerBudgetExhausted> {
     let write_geometry = config.queue_geometry;
     let base_geometry = archive_geometry(
@@ -68,6 +99,7 @@ pub(crate) fn plan_archive_open(
         config.archive_io_queues,
         config.archive_queue_size,
         config.archive_read_io_cap,
+        budget.map(|_| host_cpus),
     );
     let mut shard_counts = Vec::with_capacity(reports.len());
     for report in reports {
@@ -126,9 +158,15 @@ pub(crate) fn plan_archive_open(
 /// The smallest queue depth the kernel takes for a fabrics controller.
 const MIN_QUEUE_SIZE: u32 = 16;
 
-/// Write and archive geometries to plan with, the configured ones first: fewer
-/// archive I/O queues, then shallower archive queues, then fewer and shallower
-/// queues of the current controllers.
+/// The gate shallows the archive queues to this size before it takes queues
+/// away: the queue count limits the read rate.
+const DEPTH_STEP_QUEUE_SIZE: u32 = 32;
+
+/// Write and archive geometries to plan with, the configured ones first:
+/// shallower archive queues down to [`DEPTH_STEP_QUEUE_SIZE`], then fewer
+/// archive I/O queues,
+/// then shallower archive queues, then fewer and shallower queues of the
+/// current controllers.
 fn geometry_candidates(
     write: LiveQueueGeometry,
     base: LiveQueueGeometry,
@@ -137,14 +175,16 @@ fn geometry_candidates(
         let next = (geometry.queue_size / 2).max(MIN_QUEUE_SIZE);
         std::mem::replace(&mut geometry.queue_size, next) > next
     };
-    let mut candidates: Vec<_> = (1..=base.io_queues)
-        .rev()
-        .map(|io_queues| (write, LiveQueueGeometry { io_queues, ..base }))
-        .collect();
-    let mut archive = LiveQueueGeometry {
-        io_queues: 1,
-        ..base
-    };
+    let mut candidates = vec![(write, base)];
+    let mut archive = base;
+    while archive.queue_size > DEPTH_STEP_QUEUE_SIZE {
+        archive.queue_size = (archive.queue_size / 2).max(DEPTH_STEP_QUEUE_SIZE);
+        candidates.push((write, archive));
+    }
+    for io_queues in (1..base.io_queues).rev() {
+        archive.io_queues = io_queues;
+        candidates.push((write, archive));
+    }
     while shallower(&mut archive) {
         candidates.push((write, archive));
     }

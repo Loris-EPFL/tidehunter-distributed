@@ -8,7 +8,7 @@ REPEATS = 3
 MEASURED_STORES = ("tidehunter", "tidehunter-tcp", "kvrocks", "kvrocks-blob", "tikv",
                    "aerospike", "garnet", "valkey", "tidehunter-single")
 # Data bytes per value size (plan section 10): 256 B fits in memory.
-DATA_BYTES = {256: 32_000_000_000, 1024: 360_000_000_000, 4096: 360_000_000_000,
+DATA_BYTES = {256: 64_000_000_000, 1024: 360_000_000_000, 4096: 360_000_000_000,
               16384: 360_000_000_000, 65536: 240_000_000_000}
 # Kvrocks separates values from 4 KiB (`min_blob_size`).
 BLOB_FROM = 4096
@@ -18,8 +18,15 @@ VALKEY_FILL = 0.85
 # Per key beside the value: the object, the dictionary entry and the key.
 VALKEY_KEY_OVERHEAD = 128
 # Assumed fill rates in keys per second at 4 KiB, for the time table only.
-ASSUMED_FILL = {"tikv": 45_000}
+# Measured at 4 KiB in the trial of 25 December (one connection per server for
+# the Redis protocol stores: pooled clients should fill faster).
+ASSUMED_FILL = {"tidehunter": 230_000, "tidehunter-tcp": 230_000, "tidehunter-single": 230_000,
+                "kvrocks": 135_000, "kvrocks-blob": 135_000, "tikv": 80_000}
 ASSUMED_FILL_OTHER = 100_000
+# Keys per second of the read-back after a reopen; TiKV's is its trial rate, the
+# others' an assumption.
+VERIFY_RATES = {"tikv": 115_000}
+VERIFY_RATE = 200_000
 # Start and removal of one store, beside its fill and cells.
 CASE_OVERHEAD_SECONDS = 600
 CELL_GAP_SECONDS = 10
@@ -65,18 +72,26 @@ def stores_of(value_size):
 def cells_of(value_size, store):
     """Every cell `REPEATS` times, then, at 4 KiB, the long overwrite once."""
     # Every store runs the write batches; `atomic_batches` marks which are atomic.
+    # All repeats of the reads come before the first write.
     block = store_trial.block_cells(value_size)
     short = [cell for cell in block if cell["seconds"] < store_trial.LONG_OVERWRITE_SECONDS]
-    repeated = [{**cell, "name": f"{cell['name']}-r{repeat}"}
-                for repeat in range(1, REPEATS + 1) for cell in short]
-    return repeated + [cell for cell in block if cell not in short]
+    reads = [cell for cell in short if not (cell["mix"]["put"] or cell["mix"]["put_batch"])]
+    writes = [cell for cell in short if cell not in reads]
+
+    def repeated(cells):
+        return [{**cell, "name": f"{cell['name']}-r{repeat}"}
+                for repeat in range(1, REPEATS + 1) for cell in cells]
+
+    return (repeated(reads) + repeated(writes) + [store_trial.RECENT_READ]
+            + [cell for cell in block if cell not in short])
 
 
 def jobs(selection, value_size, stores=None):
     """The cases of one value size. A store without an adapter yet is left out."""
     import store_trial_case
-    return [store_trial_case.make_job(selection, f"C{value_size}-{store}", store, value_size,
-                                      keys_of(store, value_size), cells_of(value_size, store))
+    return [store_trial_case.reopened(store_trial_case.make_job(
+                selection, f"C{value_size}-{store}", store, value_size,
+                keys_of(store, value_size), cells_of(value_size, store)))
             for store in (stores or stores_of(value_size)) if store in store_trial.STORES]
 
 
@@ -86,7 +101,10 @@ def case_hours(store, value_size):
     if value_size > 4096:
         rate = rate * 4096 // value_size
     cells = cells_of(value_size, store)
-    seconds = (keys_of(store, value_size) // rate + CASE_OVERHEAD_SECONDS
+    # The reopened session reads every key back once before its cells.
+    seconds = (keys_of(store, value_size) // rate
+               + keys_of(store, value_size) // VERIFY_RATES.get(store, VERIFY_RATE)
+               + CASE_OVERHEAD_SECONDS
                + sum(cell["seconds"] + CELL_GAP_SECONDS for cell in cells))
     return seconds / 3600
 

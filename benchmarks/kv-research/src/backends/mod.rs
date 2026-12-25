@@ -9,6 +9,15 @@ pub mod foundationdb;
 #[cfg(any(feature = "garnet", feature = "kvrocks"))]
 pub mod industry;
 pub mod native;
+#[cfg(feature = "test-utils")]
+pub mod null;
+#[cfg(any(
+    feature = "valkey-tcp",
+    feature = "garnet",
+    feature = "kvrocks",
+    feature = "valkey-rdma"
+))]
+mod pool;
 #[cfg(any(feature = "aerospike", feature = "tikv"))]
 mod refused;
 pub mod replay;
@@ -36,6 +45,8 @@ pub fn validate_options(
 ) -> crate::backend::BackendResult<()> {
     match kind {
         "native" => native::validate_options(options),
+        #[cfg(feature = "test-utils")]
+        "null" => Ok(()),
         "valkey_tcp" => {
             #[cfg(feature = "valkey-tcp")]
             {

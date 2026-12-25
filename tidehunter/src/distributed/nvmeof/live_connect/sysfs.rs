@@ -47,7 +47,13 @@ pub(super) fn verify_queue_geometry(
     if count != geometry.io_queues + 1 || size != geometry.queue_size - 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("unexpected controller queue geometry: queue_count={count}, sqsize={size}"),
+            format!(
+                "unexpected controller queue geometry: queue_count={count}, sqsize={size} \
+                 (asked for io_queues={}, queue_size={}); if the kernel grants fewer I/O \
+                 queues, set `archive_io_queues` to the granted count, and \
+                 `queue_geometry.io_queues` too if it is higher",
+                geometry.io_queues, geometry.queue_size
+            ),
         ));
     }
     Ok((count, size))

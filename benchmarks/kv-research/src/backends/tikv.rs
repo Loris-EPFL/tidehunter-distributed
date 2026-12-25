@@ -1,6 +1,11 @@
 //! `TiKV` `RawKV` adapter. `RawKV` batch commands are not treated as transactions.
 
-use std::{collections::HashMap, io, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use prometheus::Registry;
 use reqwest::Client as HttpClient;
@@ -94,12 +99,25 @@ fn default_timeout_ms() -> u64 {
 }
 
 pub struct TikvBackend {
-    client: RawClient,
+    /// Each holds one gRPC channel per store; calls take them in turn.
+    clients: Vec<RawClient>,
+    next: AtomicUsize,
     info: BackendInfo,
     refusals: Refusals,
     /// How long one call may keep repeating a refused request: less than its
     /// deadline, so the refusal itself is what the run reports.
     refusal_limit: Duration,
+}
+
+/// Client instances, so as many gRPC channels to each store: the Rust client
+/// has one per instance, where the maker's Go client keeps four by default.
+const CLIENT_INSTANCES: usize = 16;
+
+impl TikvBackend {
+    fn client(&self) -> &RawClient {
+        // A round-robin counter: it publishes nothing.
+        &self.clients[self.next.fetch_add(1, Ordering::Relaxed) % self.clients.len()]
+    }
 }
 
 /// Run `$call`, repeating it while the server answers that it is busy. A batch
@@ -230,14 +248,21 @@ impl TikvBackend {
                 .unwrap_or("version unreported")
         );
 
-        let client = RawClient::new_with_config(
-            options.pd_endpoints,
-            Config::default().with_timeout(Duration::from_millis(options.request_timeout_ms)),
-        )
-        .await
-        .map_err(normalize_tikv_error)?;
+        let mut clients = Vec::with_capacity(CLIENT_INSTANCES);
+        for _ in 0..CLIENT_INSTANCES {
+            clients.push(
+                RawClient::new_with_config(
+                    options.pd_endpoints.clone(),
+                    Config::default()
+                        .with_timeout(Duration::from_millis(options.request_timeout_ms)),
+                )
+                .await
+                .map_err(normalize_tikv_error)?,
+            );
+        }
         Ok(Self {
-            client,
+            clients,
+            next: AtomicUsize::new(0),
             info: BackendInfo {
                 name: "tikv_raw".to_owned(),
                 server_version,
@@ -267,19 +292,19 @@ impl KvBackend for TikvBackend {
     }
 
     async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {
-        Ok(unless_busy!(self, self.client.get(key.to_vec()))?.map(Bytes::from))
+        Ok(unless_busy!(self, self.client().get(key.to_vec()))?.map(Bytes::from))
     }
 
     async fn put(&self, key: Bytes, value: Bytes) -> BackendResult<()> {
         unless_busy!(
             self,
-            self.client
+            self.client()
                 .put(key.as_ref().to_vec(), value.as_ref().to_vec())
         )
     }
 
     async fn delete(&self, key: Bytes) -> BackendResult<()> {
-        unless_busy!(self, self.client.delete(key.as_ref().to_vec()))
+        unless_busy!(self, self.client().delete(key.as_ref().to_vec()))
     }
 
     async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
@@ -288,7 +313,7 @@ impl KvBackend for TikvBackend {
         }
         let found = unless_busy!(
             self,
-            self.client.batch_get(
+            self.client().batch_get(
                 keys.iter()
                     .map(|key| key.as_ref().to_vec())
                     .collect::<Vec<_>>(),
@@ -311,7 +336,7 @@ impl KvBackend for TikvBackend {
         }
         unless_busy!(
             self,
-            self.client.batch_put(entries.iter().map(|(key, value)| {
+            self.client().batch_put(entries.iter().map(|(key, value)| {
                 tikv_client::KvPair::from((key.as_ref().to_vec(), value.as_ref().to_vec()))
             }))
         )

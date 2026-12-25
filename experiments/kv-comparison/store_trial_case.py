@@ -51,14 +51,20 @@ def make_job(selection, case_id, store, value_size, keys, cells):
     """The case of one store: one data set, filled once, and its cells."""
     plan = store_trial.STORES[store]
     floor = store_trial.fill_floor(store, value_size)
-    job = {"case_id": case_id, "case_kind": "store_trial", "store": store, "selection": selection,
+    job = {**store_trial.memory_plan(store, value_size),
+           "settings_override": store_trial.scaled_settings(store, value_size),
+           "case_id": case_id, "case_kind": "store_trial", "store": store, "selection": selection,
            "value_size": value_size, "keys": keys, "repeat": 0,
            "owner_count": store_trial.STORAGE_HOSTS, "cells": cells,
            "fill_floor_keys_per_second": floor,
            "atomic_batches": plan["atomic_batches"], "reply_after": plan["reply_after"],
            "case_limit_seconds": store_trial.case_seconds(keys, floor, cells)}
+    if plan["kind"] in ("tidehunter", "single"):
+        job["coordinator_memory_mib"] += keys * store_trial.ORACLE_BYTES_PER_KEY // 1024**2 + 1
     if plan["kind"] != "tidehunter":
-        return {**job, "backend": backend_of(store)}
+        # The labels the campaign observer requires of every case.
+        return {**job, "backend": backend_of(store), "profile": "store-comparison",
+                "cohort": "primary_rf1"}
     import store_comparison_rerun
     template = copy.deepcopy(next(
         found for found in store_comparison_rerun.make_new_jobs(1)
@@ -66,11 +72,31 @@ def make_job(selection, case_id, store, value_size, keys, cells):
         and found["profile"] == "write-concurrent"))
     template.pop("repeat_estimate_seconds", None)
     template.update({**job, **plan["job"]}, backend=backend_of(store),
-                    concurrency=store_trial.FILL_CALLERS, client_shards=16,
+                    concurrency=store_trial.FILL_CALLERS,
                     # Sizes the owners' batch history for the overwrite cells.
                     warmup_operations=0, measurement_operations=200_000_000,
                     batch_limits=store_trial.batch_limits(value_size, cells))
     return template
+
+
+# Between the fill and the first measured row: the first session ends, a server
+# store is given time to finish compacting, and a second session reopens, reads
+# every key back once and runs the cells. TideHunter's reads then come from
+# sealed files over the archive queues.
+SETTLE_CELL = {"name": "after-fill-not-measured", "concurrency": 1, "seconds": 1,
+               "mix": {"read": 100, "put": 0, "delete": 0, "missing_read": 0,
+                       "get_many": 0, "put_batch": 0}}
+
+
+def reopened(job):
+    """The job with its cells behind a reopen. Their failure fails the case."""
+    floor = job["fill_floor_keys_per_second"]
+    cells = job["cells"]
+    queues = store_trial.DEFAULT_ARCHIVE_IO_QUEUES
+    limit = (store_trial.case_seconds(job["keys"], floor, cells)
+             + job["keys"] // floor + 2 * store_trial.limits()["settle_seconds"])
+    return {**job, "cells": [SETTLE_CELL], "case_limit_seconds": limit, "contained": False,
+            "rereads": [{"archive_io_queues": None, "queues": queues, "cells": cells}]}
 
 
 def trial_jobs(selection):
@@ -83,10 +109,11 @@ def trial_jobs(selection):
         job["case_limit_seconds"] = store_trial.STORES[store].get("case_seconds",
                                                                   store_trial.STORE_CASE_SECONDS)
         if store == "tidehunter":
-            queues = job["live_io_queues"]
-            job["cells"] = cells + store_trial.queue_read_cells(queues)
-            job["reread"] = {"io_queues": store_trial.REREAD_IO_QUEUES,
-                             "cells": store_trial.queue_read_cells(store_trial.REREAD_IO_QUEUES)}
+            # The default is left unset, so the run shows what the engine takes.
+            job["rereads"] = [
+                {"archive_io_queues": None if queues == store_trial.DEFAULT_ARCHIVE_IO_QUEUES
+                 else queues, "queues": queues, "cells": store_trial.queue_read_cells(queues)}
+                for queues in store_trial.COMPARED_ARCHIVE_IO_QUEUES]
         jobs.append(job)
     # A failure of the first store ends the fleet: nothing else would be proven.
     jobs[0]["check_case"] = True
@@ -97,8 +124,8 @@ def trial_jobs(selection):
 
 def job_limits(job):
     """The server limits and stop rules of one job."""
-    memory = store_trial.STORES[job["store"]].get("memory_mib", store_trial.SERVER_MEMORY_MIB)
-    return store_trial.limits(job.get("test_limits"), job["fill_floor_keys_per_second"], memory)
+    return store_trial.limits(job.get("test_limits"), job["fill_floor_keys_per_second"],
+                              job["server_memory_mib"])
 
 
 def fill_deadline_seconds(job):
@@ -120,10 +147,11 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
     reopen = cells is not None
     cells = cells if reopen else job["cells"]
     mix = {"read": 100, "put": 0, "delete": 0, "missing_read": 0, "get_many": 0, "put_batch": 0}
+    # Each caller issues its own calls on a thread of its own, the same for
+    # every store: handing them over from one dispatcher costs more than a call.
     execution = {"mode": "closed_loop", "concurrency": store_trial.FILL_CALLERS,
-                 "queue_capacity": 128, "request_timeout_ms": 10_000, "offered_ops_per_second": None}
-    if "client_shards" in job:
-        execution["client_shards"] = job["client_shards"]
+                 "queue_capacity": 128, "request_timeout_ms": 10_000, "offered_ops_per_second": None,
+                 "client_shards": store_trial.FILL_CALLERS, "caller_dispatch": True}
     return {
         "schema_version": 1, "case_id": job["case_id"], "source_revision": revision,
         "backend": {"kind": client, "options": options},
@@ -142,32 +170,36 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
     }
 
 
-def requeued_options(options, directory, io_queues):
-    """The options of the same database with another I/O queue count per owner."""
+def requeued_options(options, directory, archive_io_queues):
+    """The options of the same database for a reopen, with another archive queue
+    count per owner unless `None`."""
     changed = copy.deepcopy(options)
-    changed["external_remote_config"]["live_nvme"]["queue_geometry"]["io_queues"] = io_queues
-    changed["evidence"] = str(directory / "read-evidence")
+    if archive_io_queues is not None:
+        changed["external_remote_config"]["live_nvme"]["archive_io_queues"] = archive_io_queues
+    if "external_remote_config" in changed:
+        changed["evidence"] = str(directory / "read-evidence")
     return changed
 
 
-def reread(controller, job, options, floors, directory, environment):
-    """Reopen the database with the queue count of `job["reread"]` and run its
-    cells.
+def reread(controller, job, again, options, floors, directory, environment, each_tick):
+    """Reopen the database as `again` (an entry of `job["rereads"]`) says and
+    run its cells. `each_tick(result)` runs while the client does.
 
     Returns their results. A queue count other than the wanted one, a wrong
     value or a failed call stops the case.
     """
-    queues, cells = job["reread"]["io_queues"], job["reread"]["cells"]
+    queues, cells = again["queues"], again["cells"]
     directory.mkdir()
-    # The first client's controllers must be gone, or their queue count would
+    # The first client's controllers must be gone, or their queue counts would
     # be taken for the reopened one's.
     gone_by = time.monotonic() + 60
-    while controller.local_mode is None and queue_geometry_problems(job)[0]:
+    remote = job["backend"].startswith("tidehunter") and controller.local_mode is None
+    while remote and sum(queue_geometry_problems(job)[0].values()):
         if time.monotonic() >= gone_by:
-            raise RuntimeError("the first client's NVMe controllers did not disconnect")
+            raise RuntimeError("the earlier client's NVMe controllers did not disconnect")
         time.sleep(1)
     deadline_seconds = fill_deadline_seconds({**job, "cells": cells})
-    config = client_config(job, requeued_options(options, directory, queues),
+    config = client_config(job, requeued_options(options, directory, again["archive_io_queues"]),
                            controller.config["source_revision"], deadline_seconds, cells)
     judged = Judge(directory / "result", floors)
     observed = []
@@ -175,21 +207,75 @@ def reread(controller, job, options, floors, directory, environment):
     # The cells are judged after the client ended: it stops itself at a failed
     # call, and only a client that ended on its own has written its last counts.
     def tick():
-        if not observed and controller.local_mode is None:
-            controllers, wrong = queue_geometry_problems({**job, "live_io_queues": queues})
+        if not observed and remote:
+            controllers, wrong = queue_geometry_problems(job, queues)
             if wrong:
                 raise RuntimeError("NVMe queues differ from the plan: " + "; ".join(wrong))
-            if controllers >= SERVER_HOSTS:
+            if controllers["archive"] >= SERVER_HOSTS:
                 observed.append(controllers)
+        # The archive queues are opened before any read.
+        if remote and not observed and measuring(directory / "result"):
+            raise RuntimeError(f"a cell started without the {queues} archive I/O queues")
+        each_tick(directory / "result")
 
     run_client(controller, job, config, directory, deadline_seconds, tick, environment)
     judged()
-    if not observed and controller.local_mode is None:
-        raise RuntimeError(f"the {queues} I/O queues were never observed")
+    if remote and not observed:
+        raise RuntimeError(f"the {queues} archive I/O queues were never observed")
     found = json.loads((directory / "result/cells.json").read_text())
     if [cell["name"] for cell in found] != [cell["name"] for cell in cells]:
         raise RuntimeError("the reopened database has cells without a result")
     return found
+
+
+# The one refusal a reopen is tried again for: an owner's kernel had no
+# contiguous memory for a queue pair. Nothing was written by the failed open.
+REFUSED_CONNECT = "live controller connect rejected: transient fabrics connect failure"
+
+
+def refused_connect(directory):
+    """Whether the client of the session in `directory` ended on that refusal
+    before it started a cell."""
+    log = directory / "client.log"
+    return log.is_file() and REFUSED_CONNECT in log.read_text() and not measuring(directory / "result")
+
+
+def measuring(result):
+    """Whether the client has started a cell."""
+    live = result / "live.prom"
+    return live.is_file() and 'phase="measurement"' in live.read_text()
+
+
+# What happens to a store between its fill and its first measured row.
+BETWEEN_FILL_AND_ROWS = {
+    "tidehunter": "clean close; reopen; every key read back once; reads then come from sealed files",
+    "single": "clean close; reopen; every key read back once",
+    "kvrocks": "wait until no flush or compaction runs; every key read back once",
+    "tikv": "wait until no flush or compaction runs; every key read back once",
+    "aerospike": "wait until the defragmentation queue is empty; every key read back once",
+    "garnet": "nothing to wait for; every key read back once",
+    "valkey": "nothing to wait for; every key read back once",
+}
+
+
+def memory_shares(job, kind):
+    """`(host index, planned MiB)` of every host whose whole memory is judged.
+    Index -1 is the coordinator, the client's machine: it counts only where the
+    client holds part of the store."""
+    shares = [] if kind == "single" else [(index, job["server_memory_mib"])
+                                          for index in range(SERVER_HOSTS)]
+    if kind in ("tidehunter", "single"):
+        shares.append((-1, job["coordinator_memory_mib"]))
+    return shares
+
+
+def memory_problems(rows):
+    """The hosts that hold more than planned, page cache included. `rows` is
+    `[(host index, planned MiB, what the host answered)]`."""
+    return [f"host {index + 1}: {row['used_mib']} MiB in use, page cache included, "
+            f"where {planned} MiB are planned (allowance {store_trial.MEMORY_ALLOWANCE_MIB})"
+            for index, planned, row in rows
+            if "used_mib" in row and row["used_mib"] > planned + store_trial.MEMORY_ALLOWANCE_MIB]
 
 
 def wrong_values(metrics):
@@ -234,20 +320,31 @@ def server_options(store, backend, data_addresses, pd_address, port_stride=0):
             "request_timeout_ms": 10_000, "ack_contract": contract}
 
 
-def queue_geometry_problems(job, sysfs=Path("/sys/class/nvme")):
-    """NVMe-oF controllers whose queues differ from the job's, and how many exist."""
+def queue_geometry_problems(job, archive_queues=store_trial.DEFAULT_ARCHIVE_IO_QUEUES,
+                            sysfs=Path("/sys/class/nvme")):
+    """NVMe-oF controllers whose queues differ from the plan, and how many of
+    each kind exist: `({"write": n, "archive": n}, problems)`.
+
+    The write controllers take the job's geometry. The archive controllers of
+    sealed files take `archive_queues` on RDMA, 64 deep above four queues.
+    """
     transport = job["backend"].rsplit("_", 1)[1]
-    # The kernel counts the admin queue and prints the size zero based.
-    planned = (str(job["live_io_queues"] + 1), str(job["live_io_queue_size"] - 1))
-    wrong, controllers = [], 0
+    write = (job["live_io_queues"], job["live_io_queue_size"])
+    archive = write
+    if transport == "rdma":
+        archive = (archive_queues, 64 if archive_queues > 4 else 128)
+    wrong, controllers = [], {"write": 0, "archive": 0}
     for path in sorted(sysfs.glob("nvme*")):
         if (path / "transport").read_text().strip() != transport:
             continue
-        controllers += 1
+        kind = "archive" if "sub-arch-" in (path / "subsysnqn").read_text() else "write"
+        controllers[kind] += 1
+        io_queues, size = archive if kind == "archive" else write
         queues = (path / "queue_count").read_text().strip()
         depth = (path / "sqsize").read_text().strip()
-        if (queues, depth) != planned:
-            wrong.append(f"{path.name}: queue_count {queues}, sqsize {depth}")
+        # The kernel counts the admin queue and prints the size zero based.
+        if (queues, depth) != (str(io_queues + 1), str(size - 1)):
+            wrong.append(f"{path.name} ({kind}): queue_count {queues}, sqsize {depth}")
     return controllers, wrong
 
 
@@ -380,10 +477,11 @@ class Hosts:
         repository = Path(self.controller.config["repository_root"])
         return {"valkey_binary": str(repository.parent / "runtime/bin/valkey-server")}
 
-    def call(self, index, operation, role="server", timeout=180, export=False):
+    def call(self, index, operation, role="server", timeout=180, export=False, **extra):
         store = self.job["store"]
         root = Path(self.controller.config["fleet"]["data_root"])
-        planned = {**store_trial.STORES[store]["settings"], **self.floors["settings"]}
+        planned = {**store_trial.STORES[store]["settings"], **self.job.get("settings_override", {}),
+                   **self.floors["settings"]}
         request = {"store": store, "role": role, "host": index + 1,
                    "run": self.controller.config["prefix"],
                    "directory": str(root / "store-trial" / f"{store}-{role}-{index + 1}"),
@@ -393,7 +491,8 @@ class Hosts:
                    "settings": planned, "wrong_settings": self.floors["wrong_settings"],
                    "port_stride": self.floors["port_stride"],
                    "image_stores": self.job.get("image_stores", []),
-                   **self.valkey_binary()}
+                   "memory_root": self.floors["memory_root"],
+                   **self.valkey_binary(), **extra}
         result = self.controller.request(index, {"action": "store_trial", "operation": operation,
                                                  "request": request},
                                          case=self.job["case_id"], timeout=timeout, export=export)
@@ -429,8 +528,7 @@ def run_client(controller, job, config, directory, deadline_seconds, watch, envi
     path.write_text(json.dumps(config, indent=2, sort_keys=True))
     argv = [binary, "--config", path, "--output", directory / "result"]
     kind = store_trial.STORES[job["store"]]["kind"]
-    memory = {"tidehunter": store_trial.TIDEHUNTER_COORDINATOR_MEMORY_MIB,
-              "single": store_trial.SERVER_MEMORY_MIB}.get(kind)
+    memory = job["coordinator_memory_mib"] if kind in ("tidehunter", "single") else None
     if memory and controller.local_mode is None:
         limits = ["--property", f"MemoryMax={memory}M", "--property", "MemorySwapMax=0"]
         if kind == "single":
@@ -473,7 +571,7 @@ def run_case(controller, job, api_module):
     fleet = controller.config["fleet"]
     if (kind == "tidehunter" and controller.local_mode is None
             and (fleet["server_cpus"], fleet["server_memory_mib"])
-            != (store_trial.SERVER_CPUS, store_trial.TIDEHUNTER_OWNER_MEMORY_MIB)):
+            != (store_trial.SERVER_CPUS, job["server_memory_mib"])):
         raise api_module.SafetyError("the storage servers' limits differ from the plan")
     directory = controller.root / "cases" / job["case_id"]
     directory.mkdir(parents=True, exist_ok=False)
@@ -486,6 +584,23 @@ def run_case(controller, job, api_module):
         if job.get("check_case"):
             # Minutes into the window, not after the first store's fill.
             receipt["images"] = [hosts.call(index, "images") for index in range(-1, SERVER_HOSTS)]
+        # Before the fill: the same limit holds from the first byte. A server
+        # store's limit is its container's, so nothing may stay reserved.
+        if kind in ("tidehunter", "single"):
+            receipt["reservation"] = [
+                hosts.call(index, "reserve", timeout=900, share_mib=share,
+                           min_free_mib=1024 if index >= 0 else 0)
+                for index, share in memory_shares(job, kind)]
+        else:
+            receipt["released"] = [hosts.call(index, "release", timeout=900)
+                                   for index in range(-1, SERVER_HOSTS)]
+
+        def judge_memory(when):
+            rows = [(index, share, hosts.call(index, "memory"))
+                    for index, share in memory_shares(job, kind)]
+            receipt.setdefault("memory", {})[when] = rows
+            return memory_problems(rows)
+
         if kind == "tidehunter":
             options = controller.prepare_tide(job, directory)
         elif kind == "single":
@@ -497,30 +612,32 @@ def run_case(controller, job, api_module):
 
         def observe_queues():
             # Local rehearsals have no NVMe-oF controller to read.
-            if kind == "tidehunter" and not geometry and controller.local_mode is None:
+            if kind == "tidehunter" and controller.local_mode is None:
                 controllers, wrong = queue_geometry_problems(job)
                 if wrong:
                     raise RuntimeError("NVMe queues differ from the plan: " + "; ".join(wrong))
-                if controllers >= SERVER_HOSTS:
+                if controllers["write"] >= SERVER_HOSTS:
                     geometry.append(controllers)
+                    receipt["nvme_controllers"] = controllers
 
         def fill_checks():
             """What must hold before the first measured row, beside the network
             and the rate: the queues were seen, or the blob files are as planned."""
+            problems = judge_memory("during the fill")
             if kind == "tidehunter":
                 observe_queues()
                 seen = geometry or controller.local_mode is not None
-                return [] if seen else ["the NVMe queue settings were never observed"]
+                return problems + ([] if seen else ["the NVMe queue settings were never observed"])
             if kind == "single":
-                return []
+                return problems
             receipt["blob_bytes_at_fill"] = blobs = [
                 row["blob_bytes"] for row in hosts.servers_call("blobs")]
             problem = store_trial.blob_problem(store, blobs)
             if problem and store_trial.STORES[store]["blobs"]:
                 # The first flush may still be running: look again later.
                 unflushed.append(time.monotonic() + floors["blob_wait_seconds"])
-                return []
-            return [problem] if problem else []
+                return problems
+            return problems + ([problem] if problem else [])
 
         def await_blobs():
             """Fail once a store that separates values has had its time and a
@@ -538,20 +655,77 @@ def run_case(controller, job, api_module):
         watch = Watch(job, kind, floors, directory / "result",
                       lambda: None if kind == "single" else hosts.call(-1, "net"), fill_checks)
         # A long cell shows how the servers' disk use grows.
-        long_cell = any(cell["seconds"] >= floors["long_cell_seconds"] for cell in job["cells"])
+        every_cell = job["cells"] + [cell for again in job.get("rereads", ()) for cell in again["cells"]]
+        long_cell = any(cell["seconds"] >= floors["long_cell_seconds"] for cell in every_cell)
         sampled = [time.monotonic()]
         unflushed = []
 
-        def tick():
-            observe_queues()
-            watch()
-            await_blobs()
+        rows_started = set()
+        current = {"cell": None, "since": 0.0, "judged": False}
+
+        def judge_activity(result):
+            """In the first cell with `FILL_CALLERS` callers: each server has a
+            connection for every caller and its workers are at work."""
+            if current["judged"] or kind in ("tidehunter", "single") or not measuring(result):
+                return
+            done = result / "cells.json"
+            finished = len(json.loads(done.read_text())) if done.is_file() else 0
+            # The cells of this session, in order: a reopened one has its own.
+            cells = job["rereads"][0]["cells"] if result.parent != directory else job["cells"]
+            if finished >= len(cells):
+                return
+            if current["cell"] != (result, finished):
+                current.update(cell=(result, finished), since=time.monotonic())
+                return
+            if (cells[finished]["concurrency"] < store_trial.FILL_CALLERS
+                    or time.monotonic() - current["since"] < floors["activity_after_seconds"]):
+                return
+            current["judged"] = True
+            rows = hosts.servers_call("activity")
+            receipt["activity_at_c64"] = {"cell": cells[finished]["name"], "servers": rows}
+            problems = store_trial.activity_problems(store, rows, floors["activity"])
+            if problems:
+                raise RuntimeError("; ".join(problems))
+
+        def each_row(result):
+            """In the first cell of a session, the hosts' memory and the stores'
+            unfinished work; in a long cell, the disk use."""
+            judge_activity(result)
+            if result not in rows_started and measuring(result):
+                rows_started.add(result)
+                problems = judge_memory(f"in the first row of {result.parent.name}")
+                if problems:
+                    raise RuntimeError("; ".join(problems))
+                if kind not in ("tidehunter", "single"):
+                    receipt.setdefault("activity_in_first_row", {})[result.parent.name] = (
+                        hosts.servers_call("activity"))
+                    receipt.setdefault("compaction_in_first_row", {})[result.parent.name] = (
+                        hosts.servers_call("compaction"))
             if (long_cell and watch.fill and kind not in ("tidehunter", "single")
                     and time.monotonic() - sampled[-1] >= floors["disk_sample_seconds"]):
                 sampled.append(time.monotonic())
                 receipt.setdefault("disk_use", []).append(
                     {"seconds": round(sampled[-1] - sampled[0]),
                      "data_bytes": [row["data_bytes"] for row in hosts.servers_call("blobs")]})
+
+        def tick():
+            observe_queues()
+            watch()
+            await_blobs()
+            each_row(directory / "result")
+
+        def settle():
+            """Wait, for a bounded time, until a server store finishes the work
+            its fill left."""
+            started = time.monotonic()
+            while True:
+                states = hosts.servers_call("compaction")
+                idle = all(state["idle"] for state in states)
+                if idle or time.monotonic() - started >= floors["settle_seconds"]:
+                    return {"seconds": round(time.monotonic() - started), "idle": idle,
+                            "servers": states}
+                controller.guard()
+                time.sleep(10)
 
         deadline_seconds = fill_deadline_seconds(job)
         config = client_config(job, options, controller.config["source_revision"], deadline_seconds)
@@ -562,16 +736,37 @@ def run_case(controller, job, api_module):
         planned = [cell["name"] for cell in job["cells"]]
         receipt["cells"] = cells
         receipt["fill"] = watch.fill
-        if "reread" in job:
-            again, error = contained_reread(
-                lambda: reread(controller, job, options, floors, directory / "reread",
-                               api_module.environment(controller.config)),
-                directory / "reread")
+        contained = job.get("contained", True)
+        if not contained:
+            receipt["between_fill_and_rows"] = BETWEEN_FILL_AND_ROWS[kind]
+            if kind not in ("tidehunter", "single"):
+                receipt["settle"] = settle()
+        for again in job.get("rereads", ()):
+            path = directory / f"reread-a{again['queues']}"
+
+            def run():
+                nonlocal path
+                if kind == "tidehunter":
+                    # Queue pairs need contiguous memory on the owners.
+                    hosts.servers_call("compact")
+                environment = api_module.environment(controller.config)
+                try:
+                    return reread(controller, job, again, options, floors, path, environment, each_row)
+                except RuntimeError as error:
+                    if not (kind == "tidehunter" and refused_connect(path)):
+                        raise
+                    receipt.setdefault("reopen_retried", []).append(f"{path.name}: {error}")
+                    print(f"store-trial {job['case_id']}: reopen refused, trying once more", flush=True)
+                    path = path.with_name(path.name + "-retry")
+                    hosts.servers_call("compact")
+                    return reread(controller, job, again, options, floors, path, environment, each_row)
+
+            found, error = contained_reread(run, path) if contained else (run(), None)
             if error:
-                receipt["reread_error"] = error
+                receipt.setdefault("reread_errors", {})[str(again["queues"])] = error
                 print(f"store-trial {job['case_id']}: reread failed: {error}", flush=True)
-            cells += again
-            planned += [cell["name"] for cell in again]
+            cells += found
+            planned += [cell["name"] for cell in found]
         receipt["time_inside_calls"] = {cell["name"]: store_trial.time_inside_calls(cell)
                                         for cell in cells if cell.get("exposure_ns")}
         receipt["client_limited"] = {cell["name"]: share for cell in cells
@@ -603,6 +798,12 @@ def run_case(controller, job, api_module):
         receipt["error"] = f"{type(error).__name__}: {error}"[:4000]
     finally:
         teardown = []
+        if kind in ("tidehunter", "single"):
+            for index, _ in memory_shares(job, kind):
+                try:
+                    hosts.call(index, "release", timeout=900)
+                except BaseException as error:  # noqa: BLE001 - kept with the case
+                    teardown.append(f"release on host {index + 1}: {error}")
         try:
             if kind == "tidehunter":
                 controller.stop_tide()

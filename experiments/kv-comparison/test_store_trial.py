@@ -129,7 +129,12 @@ class Matrix(unittest.TestCase):
 
     def test_the_4_kib_case_has_every_cell_three_times_and_one_long_overwrite(self):
         cells = store_matrix.cells_of(4096, "tidehunter")
-        self.assertEqual(len(cells), 20 * 3 + 1)
+        self.assertEqual(len(cells), 20 * 3 + 2)
+        # Every read of the settled data comes before the first write.
+        writes = [bool(cell["mix"]["put"] or cell["mix"]["put_batch"]) for cell in cells]
+        self.assertEqual(writes.index(True), 8 * 3)
+        self.assertEqual(cells[-2]["name"], "read-c64-recent")
+        self.assertEqual(store_matrix.cells_of(1024, "tidehunter"), cells[:-1])
         self.assertEqual(cells[-1]["seconds"], 1800)
         self.assertEqual({cell.get("batch_size") for cell in cells}, {None, 4, 16, 32, 64})
         # A store whose batch is not atomic runs the same cells, and says so.
@@ -139,7 +144,7 @@ class Matrix(unittest.TestCase):
 
     def test_valkey_holds_less_than_its_memory_and_only_where_it_must(self):
         self.assertEqual(store_matrix.jemalloc_class(4096 + 8), 5120)
-        self.assertEqual(store_matrix.valkey_keys(256), 125_000_000)
+        self.assertEqual(store_matrix.valkey_keys(256), 250_000_000)
         for size in (1024, 4096, 65536):
             keys = store_matrix.valkey_keys(size)
             used = keys * (store_matrix.jemalloc_class(size + 8) + 128)
@@ -160,7 +165,130 @@ class MatrixFleets(unittest.TestCase):
             self.assertEqual(jobs[0]["image_stores"], fleet["cases"])
             campaign = next_fleet_campaign.fair_campaign.fair_budget_document(
                 budget, selection=selection)["campaign"]
-            self.assertEqual(campaign["watch_stop_usd"], 0.0, selection)
+            # A GO sets the stop to the comparison's cap, for this fleet only.
+            approved = selection in ("fair_store_matrix_01", "fair_store_matrix_03")
+            self.assertEqual((campaign["cap_usd"], campaign["watch_stop_usd"]),
+                             (1051.0, 1051.0 if approved else 0.0), selection)
+
+
+class Observer(unittest.TestCase):
+    def test_the_frozen_observer_accepts_every_trial_and_matrix_job(self):
+        import qualify_observer_matrix
+        for selection in (next_fleet_campaign.TRIAL, *next_fleet_campaign.MATRIX):
+            qualify_observer_matrix.qualify_jobs(next_fleet_campaign.cells_for(selection))
+
+
+class Memory(unittest.TestCase):
+    def stand_in(self, directory, huge_pages):
+        (directory / "meminfo").write_text(
+            "MemTotal: 125178600 kB\nMemFree: 46826752 kB\nCached: 75088444 kB\n"
+            f"HugePages_Total: {huge_pages}\nHugepagesize: 2048 kB\n")
+        return {"memory_root": str(directory), "share_mib": 33 * 1024, "min_free_mib": 1024}
+
+    def test_a_short_reservation_stops_the_case(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            request = self.stand_in(directory, 0)
+            with self.assertRaisesRegex(RuntimeError, "short huge page reservation"):
+                store_trial_host.reserve(request)
+            wanted = int((directory / "nr_hugepages").read_text())
+            # All but the share, the OS's 4 GiB and the free floor.
+            self.assertEqual(wanted, (125178600 - 38 * 1024 * 1024) // 2048)
+            got = store_trial_host.reserve(self.stand_in(directory, wanted))
+            self.assertEqual(got["pages"], wanted)
+
+    def test_page_cache_beyond_the_share_is_found(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            # The owner of the first trial: 75 GiB of cached data, nothing reserved.
+            row = store_trial_host.memory(self.stand_in(Path(temporary), 0))
+        problems = store_trial_case.memory_problems([(0, 33 * 1024, row)])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("host 1", problems[0])
+        self.assertEqual(store_trial_case.memory_problems([(0, 80 * 1024, row)]), [])
+
+    def test_the_stores_have_the_same_memory_in_total(self):
+        for size in (256, 4096):
+            tidehunter = store_trial.memory_plan("tidehunter", size)
+            total = 3 * tidehunter["server_memory_mib"] + tidehunter["coordinator_memory_mib"]
+            servers = 3 * store_trial.memory_plan("kvrocks", size)["server_memory_mib"]
+            self.assertLess(abs(total - servers), servers * 0.01)
+            single = store_trial.memory_plan("tidehunter-single", size)
+            self.assertEqual(single["coordinator_memory_mib"], total)
+        self.assertEqual(store_trial.memory_plan("valkey", 256)["server_memory_mib"],
+                         store_trial.memory_plan("valkey", 4096)["server_memory_mib"])
+
+
+class Report(unittest.TestCase):
+    def test_a_window_of_store_cases_is_complete_when_every_receipt_says_so(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            jobs = next_fleet_campaign.cells_for(next_fleet_campaign.TRIAL)
+            (root / "matrix.json").write_text(json.dumps({"jobs": jobs, "spec": {
+                "selection": next_fleet_campaign.TRIAL}}))
+            for job in jobs:
+                directory = root / "cases" / job["case_id"]
+                directory.mkdir(parents=True)
+                # The runner namespaces the job it records.
+                (directory / "receipt.json").write_text(json.dumps(
+                    {"job": {**job, "key_namespace_hex": "ab" * 16}, "status": "completed"}))
+            found = cloud_campaign.report(root)
+            self.assertEqual((found["complete"], found["completed_cases"], found["planned_cases"]),
+                             (True, 4, 4))
+            (root / "cases" / jobs[1]["case_id"] / "receipt.json").write_text(
+                json.dumps({"status": "failed", "error": "x"}))
+            found = cloud_campaign.report(root)
+            self.assertEqual((found["complete"], found["failed_cases"]),
+                             (False, [jobs[1]["case_id"]]))
+
+
+class Activity(unittest.TestCase):
+    def test_one_busy_worker_on_an_idle_server_stops_the_case(self):
+        # The first trial: one connection, so one of Kvrocks' 16 workers ran.
+        row = {"connections": 1, "threads": {"worker": [1, 16], "rocksdb:low": [0, 8]},
+               "cpu_busy": 0.04}
+        problems = store_trial.activity_problems("kvrocks", [row])
+        self.assertEqual(len(problems), 2)
+        self.assertIn("1 of 16 worker threads", problems[1])
+        at_work = {**row, "connections": 64, "threads": {"worker": [12, 16]}}
+        self.assertEqual(store_trial.activity_problems("kvrocks", [at_work]), [])
+        # A server that is busy elsewhere is not held back by its workers.
+        busy = {**at_work, "threads": {"worker": [2, 16]}, "cpu_busy": 0.9}
+        self.assertEqual(store_trial.activity_problems("kvrocks", [busy]), [])
+
+
+class Reopen(unittest.TestCase):
+    def test_only_a_refused_connect_before_the_first_cell_is_tried_again(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "client.log").write_text("Tidehunter error: a wrong value")
+            self.assertFalse(store_trial_case.refused_connect(directory))
+            (directory / "client.log").write_text(
+                f"stage=live_group: {store_trial_case.REFUSED_CONNECT}: reset by peer")
+            self.assertTrue(store_trial_case.refused_connect(directory))
+            (directory / "result").mkdir()
+            (directory / "result/live.prom").write_text('a{phase="measurement"} 1\n')
+            self.assertFalse(store_trial_case.refused_connect(directory))
+
+
+class Queues(unittest.TestCase):
+    def test_write_and_archive_controllers_are_judged_by_their_own_geometry(self):
+        job = {"backend": "tidehunter_nvme_rdma", "live_io_queues": 4, "live_io_queue_size": 128}
+        with tempfile.TemporaryDirectory() as temporary:
+            sysfs = Path(temporary)
+
+            def controller(name, nqn, queues, sqsize):
+                (sysfs / name).mkdir()
+                for file, text in (("transport", "rdma"), ("subsysnqn", nqn),
+                                   ("queue_count", queues), ("sqsize", sqsize)):
+                    (sysfs / name / file).write_text(f"{text}\n")
+
+            controller("nvme1", "nqn.x:db-sub-0", 5, 127)
+            controller("nvme2", "nqn.x:dbsub-arch-1-s0000", 9, 63)
+            found = store_trial_case.queue_geometry_problems(job, 8, sysfs)
+            self.assertEqual(found, ({"write": 1, "archive": 1}, []))
+            counts, wrong = store_trial_case.queue_geometry_problems(job, 4, sysfs)
+            self.assertEqual(len(wrong), 1)
+            self.assertIn("nvme2 (archive)", wrong[0])
 
 
 class Admission(unittest.TestCase):
@@ -210,11 +338,14 @@ class Admission(unittest.TestCase):
         self.assertEqual(spec["owner_hosts"], 3)
         self.assertEqual(spec["hard_deadline_seconds"], 3 * 3600)
         tidehunter = jobs[0]
-        # The same read pair on the same data with four queues, then with eight.
+        # Reads right after the overwrites, then the read pair after a reopen with
+        # the engine's eight archive queues and with four.
         self.assertEqual([cell["name"] for cell in tidehunter["cells"][-2:]],
-                         ["read-c64-q4", "read-c16-b16-q4"])
-        self.assertEqual([cell["name"] for cell in tidehunter["reread"]["cells"]],
-                         ["read-c64-q8", "read-c16-b16-q8"])
+                         ["write-c64", "read-c64-after-writes"])
+        self.assertEqual([(again["archive_io_queues"], [cell["name"] for cell in again["cells"]])
+                          for again in tidehunter["rereads"]],
+                         [(None, ["read-c64-a8", "read-c16-b16-a8"]),
+                          (4, ["read-c64-a4", "read-c16-b16-a4"])])
         self.assertEqual(cloud_campaign.active_owner_count(tidehunter), 3)
         json.dumps(jobs)
 
