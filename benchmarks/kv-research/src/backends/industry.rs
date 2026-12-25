@@ -32,7 +32,7 @@ impl Store {
     }
     fn version(self) -> &'static str {
         match self {
-            Self::Garnet => "2.2.5",
+            Self::Garnet => "2.2.15",
             Self::Kvrocks => "2.17.0",
         }
     }
