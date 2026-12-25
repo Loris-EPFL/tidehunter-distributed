@@ -166,6 +166,8 @@ fn config() -> RunConfig {
             caller_dispatch: false,
         },
         phases: PhaseConfig {
+            preload_batch: 1,
+            preload_start: 0,
             preload: true,
             verify_existing_dataset: false,
             evict_mapped_wal_before_measurement: false,

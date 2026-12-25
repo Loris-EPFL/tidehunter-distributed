@@ -1463,7 +1463,30 @@ async fn preload<B: KvBackend>(
     let drain_deadline = deadline + Duration::from_secs(config.limits.shutdown_grace_seconds);
     let mut next_snapshot = Instant::now() + Duration::from_secs(1);
     let mut expired = false;
-    for id in 0..config.dataset.keys {
+    let start = config.phases.preload_start;
+    // The keys an earlier preload wrote: only their expected values are needed.
+    for id in 0..start {
+        oracle.record_value(
+            id,
+            value_bytes(
+                namespace,
+                config.seed,
+                id,
+                config.dataset.value_size,
+                config.dataset.entropy,
+            )
+            .as_ref(),
+        );
+    }
+    let batch = u64::from(config.phases.preload_batch);
+    let operation = if verify_existing {
+        OperationKind::Read
+    } else if batch > 1 {
+        OperationKind::PutBatch
+    } else {
+        OperationKind::Put
+    };
+    for first in (start..config.dataset.keys).step_by(batch as usize) {
         if Instant::now() >= deadline {
             expired = true;
             break;
@@ -1487,15 +1510,11 @@ async fn preload<B: KvBackend>(
             }
         }
         let work = WorkItem {
-            operation: if verify_existing {
-                OperationKind::Read
-            } else {
-                OperationKind::Put
-            },
-            keys: vec![id],
+            operation,
+            keys: (first..config.dataset.keys.min(first + batch)).collect(),
         };
         let scheduled = duration_ns(origin.elapsed());
-        reporter.offered(phase, work.operation.as_str(), 1);
+        reporter.offered(phase, work.operation.as_str(), work.keys.len() as u64);
         if let Err(work) = pool.try_dispatch(work, phase, scheduled, deadline, false, None) {
             preparation_failed = true;
             reporter

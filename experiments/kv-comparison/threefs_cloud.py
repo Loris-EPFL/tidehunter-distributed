@@ -9,9 +9,14 @@ policy of the store fleets: one machine per availability domain.
 
 No VM powers itself off. Every step leaves a mark in the bucket, a failed one its
 command. `launch` and `probe` then watch: every minute the state of every VM and
-the objects of the run are read, and the run is deleted as soon as the client
-host has ended, a mark is an error, a VM is not running, or nothing new has
-appeared for five minutes. Logs are collected after the deletion.
+the objects of the run are read, and the run is deleted as soon as the current
+attempt of the client host's trial has ended, a mark is an error, a VM is not
+running, or nothing new has appeared for five minutes. Logs are collected after
+the deletion.
+
+The trial runs as attempt N of a script that leads its own process group and
+ends with the mark `end-N`. `restart` moves the run to the next attempt before it
+kills that group, so no end of an earlier attempt ends the run.
 
     package SOURCE SDK CLIENT OUT   on the build host: images and files in one archive
     plan RUN                        print every command; changes nothing
@@ -19,6 +24,7 @@ appeared for five minutes. Logs are collected after the deletion.
     probe RUN PACKAGE --go          one VM runs the whole trial on a small set
     launch RUN PACKAGE --go         the four VMs; only with the owner's GO
     watch RUN                       watch a launched run and delete it at its end
+    restart RUN KEYS_DONE --go      kill the trial and go on from the keys it had written
     delete RUN --go
 """
 
@@ -118,14 +124,52 @@ def object_url(run):
 SCRIPT = "/opt/3fs/scripts/threefs_store.py"
 
 
-def trial(run, extra):
-    """The client host's trial; its end, with its exit status, ends the run."""
-    return f"""
+TRIAL = "/var/tmp/3fs-trial.sh"
+TRIAL_GROUP = "/var/run/3fs-trial.pid"
+MARKS = "/var/tmp/3fs-marks.sh"
+LOGS = "/var/log/3fs-trial.log /dev/console"
+
+
+def trial_script(command, marks=MARKS, group=TRIAL_GROUP, logs=LOGS):
+    """Attempt `$1` of the trial `command`, further arguments after it. Started
+    with `setsid`: it records the group `restart` kills, and marks its end."""
+    return f"""#!/bin/bash
+exec > >(tee -a {logs}) 2>&1
+echo $$ > {group}
+. {marks}
+attempt=$1
+shift
 status=0
-{PYTHON} {SCRIPT} trial --source /opt/3fs/source --root {BASE}/run --logs /var/tmp/3fs-logs \\
-  --address "$address" --device irdma0 --mailbox {mailbox_url(run)} {extra} \\
-  --client /opt/3fs/client/kv-research --sdk /opt/3fs/sdk --client-image {store.IMAGES["admin-cli"]} || status=$?
-mark end "$status"
+{command} "$@" || status=$?
+mark "end-$attempt" "$status"
+"""
+
+
+def start_attempt(attempt, extra="", script=TRIAL):
+    return f"setsid bash {script} {attempt} {extra} > /dev/null 2>&1 < /dev/null &"
+
+
+def restart_script(attempt, keys_done):
+    """What `restart` runs on the client host."""
+    return f"""set -eu
+kill -KILL -- -"$(cat {TRIAL_GROUP})" || true
+docker ps -q --filter ancestor={store.IMAGES["admin-cli"]} | xargs -r docker kill || true
+{start_attempt(attempt, f"--resume {keys_done}")}
+"""
+
+
+def trial(run, extra):
+    """The client host's trial as attempt 1; its end ends the run."""
+    command = (f'{PYTHON} {SCRIPT} trial --source /opt/3fs/source --root {BASE}/run --logs /var/tmp/3fs-logs '
+               f'--address "$(cat /var/tmp/3fs-address)" --device irdma0 --mailbox {mailbox_url(run)} {extra} '
+               f'--client /opt/3fs/client/kv-research --sdk /opt/3fs/sdk --client-image {store.IMAGES["admin-cli"]}')
+    return f"""
+echo "$address" > /var/tmp/3fs-address
+declare -f token auth mark > {MARKS}
+cat > {TRIAL} <<'TRIAL'
+{trial_script(command)}TRIAL
+{start_attempt(1)}
+wait $! || true
 """
 
 
@@ -210,10 +254,18 @@ def bucket_check(run):
                 sys.exit(1)
 
 
+def current_attempt(run):
+    found, text = storage("cat", f"{mailbox_url(run)}/attempt")
+    return int(text) if found else 1
+
+
 def ended(run, vms, listing):
     """Why the run is over, from its VMs and its bucket objects; None while it runs."""
-    if f"/marks/{vms[-1]}-end" in listing:
-        return "the client host ended"
+    client = vms[-1]
+    if f"/marks/{client}-end-" in listing:
+        end = f"/marks/{client}-end-{current_attempt(run)}"
+        if any(word.endswith(end) for word in listing.split()):
+            return "the client host ended"
     if "-error" in listing:
         return "a startup script failed"
     listed, states = cloud("compute", "instances", "list", f"--filter=name~^{run}",
@@ -223,6 +275,20 @@ def ended(run, vms, listing):
         if missing := sorted(set(vms) - set(running)):
             return f"not running: {', '.join(missing)}"
     return None
+
+
+def restart(run, app, keys_done):
+    """The next attempt of the client host's trial, on the running machines."""
+    attempt = current_attempt(run) + 1
+    with tempfile.NamedTemporaryFile("w") as file:
+        file.write(str(attempt))
+        file.flush()
+        # Before the old attempt is killed: its end must no longer count.
+        if not storage("cp", file.name, f"{mailbox_url(run)}/attempt")[0]:
+            sys.exit("the attempt number could not be written; nothing was killed")
+    print(f"attempt {attempt}", flush=True)
+    subprocess.run([str(Path.home() / "th/bin/vmlive"), app, ZONE], input=restart_script(attempt, keys_done),
+                   text=True, check=True, timeout=200)
 
 
 def watch(run, vms, delete, out):
@@ -283,7 +349,7 @@ def package(source, sdk, client, output):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command",
-                        choices=["package", "plan", "bucket-check", "probe", "launch", "watch", "delete"])
+                        choices=["package", "plan", "bucket-check", "probe", "launch", "watch", "restart", "delete"])
     parser.add_argument("arguments", nargs="+")
     parser.add_argument("--part", choices=["a", "ab"], default="ab")
     parser.add_argument("--go", action="store_true", help="the owner's GO; without it nothing is changed")
@@ -300,6 +366,11 @@ def main():
     vms = names(run)
     if probe:
         vms = [run]
+    if options.command == "restart":
+        if not options.go:
+            sys.exit("refused: --go is needed to change cloud resources")
+        restart(run, vms[-1], int(options.arguments[1]))
+        return
     out = Path.home() / "th/3fs/runs" / run
     with tempfile.TemporaryDirectory() as directory:
         create, delete = commands(run, directory, options.part, probe)

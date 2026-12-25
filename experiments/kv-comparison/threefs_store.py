@@ -28,6 +28,11 @@ FDB_IMAGE = ("foundationdb/foundationdb:7.1.11@sha256:"
              "4993377ef6ac36cf3e49b876a5bf283f97ccecf8cfa36e8a0936a68ccd086f57")
 STORAGE_NODES = 3
 TABLE = "bench_demo"
+# Keys of one `put_batch` of the fill, which is not measured.
+FILL_BATCH = 32
+# More than the keys in flight: a fill that was killed resumes this far before
+# the count it had completed.
+RESUME_OVERLAP = 10_000
 # Our Google `irdma` devices report 14 scatter-gather entries; 3FS asks for 16
 # and aborts.
 MAX_SGE = 14
@@ -42,15 +47,21 @@ COMPARISON = {
     # A cache refuses to overwrite a young value; a store must not. Shipped 30 s.
     "overwrite_existing_after": "0s",
     "targets_per_node": 8,
-    "rdmabuf_count": 1024,                       # shipped 1024 x 4 MB
-    "big_rdmabuf_count": 64,                     # shipped 64 x 64 MB
-    # 3FS reads bypass the page cache; with 8 GB of IO buffers this leaves room
-    # for the metadata within 40 GiB.
-    "hot_chunk_cache": "16GB",                   # shipped 4 GB
-    "server_memory_mib": 40 * 1024,
+    # 35 M values of 4 KiB to 48 GiB of memory in all, about 3 to 1 as for the
+    # other stores; 3FS reads bypass the page cache.
+    "rdmabuf_count": 410,                        # shipped 1024 x 4 MB
+    "big_rdmabuf_count": 26,                     # shipped 64 x 64 MB
+    "hot_chunk_cache": "6400MB",                 # shipped 4 GB
+    "server_memory_mib": 16 * 1024,
     "server_cpus": 16,
     "client_connections": 8,                     # demo 2
     "client_requests_per_server": 32,            # demo admin_cli 2
+    # Each of the client's network pools. Shipped 2. The library runs every
+    # call on the processing threads of its own network client (`client`), not
+    # of the storage client's: two threads then run at full load while the
+    # servers idle.
+    "client_proc_threads": 16,
+    "client_io_threads": 8,
 }
 # What one small machine replaces in a correctness run.
 TEST = {**COMPARISON, "targets_per_node": 4, "rdmabuf_count": 32, "big_rdmabuf_count": 2,
@@ -139,12 +150,23 @@ def table_config(document, settings):
     })
 
 
+def client_pool(document, settings):
+    """The threads of the KVCache library's own network client."""
+    for pool in ("proc", "io"):
+        set_path(document, "client.thread_pool", f"num_{pool}_threads", settings[f"client_{pool}_threads"])
+
 def client_limits(document, path, settings):
-    set_path(document, path + ".net_client.io_worker.transport_pool", "max_connections",
-             settings["client_connections"])
-    set_path(document, path + ".traffic_control.read", "max_concurrent_requests_per_server",
-             settings["client_requests_per_server"])
-    set_path(document, path + ".traffic_control.read", "max_concurrent_requests", 128)
+    # Reads go over `net_client`, writes over `net_client_for_updates`.
+    for net in (".net_client", ".net_client_for_updates"):
+        set_path(document, path + net + ".io_worker.transport_pool", "max_connections",
+                 settings["client_connections"])
+        for pool in ("proc", "io"):
+            set_path(document, path + net + ".thread_pool", f"num_{pool}_threads", settings[f"client_{pool}_threads"])
+    # Writes the same as reads; shipped 32 in flight, 8 per server.
+    for operation in ("read", "write"):
+        set_path(document, f"{path}.traffic_control.{operation}", "max_concurrent_requests_per_server",
+                 settings["client_requests_per_server"])
+        set_path(document, f"{path}.traffic_control.{operation}", "max_concurrent_requests", 128)
 
 
 def configs(sources, settings, address, device, nodes):
@@ -183,9 +205,10 @@ def configs(sources, settings, address, device, nodes):
         storage = sources.load("storage_main.toml")
         groups = storage["server"]["base"]["groups"]
         groups[0]["listener"]["listen_port"], groups[1]["listener"]["listen_port"] = rdma_port, local_port
-        # The demo serves the admin's `Core` service on loopback; the admin runs
-        # on the client host, so it goes over the fabric as the data does.
-        groups[1]["network_type"] = "RDMA"
+        # The demo serves the admin's `Core` service on loopback, and the admin
+        # runs on the client host. TCP, not RDMA: a client that retries a write
+        # takes any RDMA address of the node, and `Core`'s does not know writes.
+        groups[1]["network_type"] = "TCP"
         server = storage["server"]
         server["targets"].update({"target_num_per_path": settings["targets_per_node"],
                                   "target_paths": ["/data"]})
@@ -202,11 +225,13 @@ def configs(sources, settings, address, device, nodes):
     client["mgmtd"]["mgmtd_server_addresses"] = [mgmtd]
     client["ib_devices"] = ib
     sources.sges(client, "storage_main_launcher.toml", settings["max_sge"])
+    client_pool(client, settings)
     files["kvcache_launcher.toml"] = client
 
     runtime = sources.load("kvcache.toml")
     table_config(runtime, settings)
     client_limits(runtime, "storage", settings)
+    client_pool(runtime, settings)
     sources.sges(runtime, "admin_cli.toml", settings["max_sge"], prefix="storage_client.", into="storage.")
     sources.sges(runtime, "storage_main_launcher.toml", settings["max_sge"])
     files["kvcache.toml"] = runtime
@@ -435,6 +460,23 @@ class Cluster:
         self.admin("set-config", "-t", "KVCACHE", "-f", "kvcache.toml")
         return len(targets)
 
+
+    def attach(self):
+        """Take over servers that run and hold data, after the trial that
+        started them was killed: continue its mailbox and give the clients the
+        configuration of this run."""
+        for node, remote in self.remotes.items():
+            while self.box.get(f"node-{node}/order-{remote.sequence + 1}") is not None:
+                remote.sequence += 1
+        written = configs(self.sources, self.settings, self.address, self.device, self.nodes)
+        for name in ("admin_cli.toml", "kvcache.toml", "kvcache_launcher.toml"):
+            old = (self.config / name).read_text()
+            # The admin's token was appended to its file after the start.
+            token = old[old.index("[user_info]"):] if name == "admin_cli.toml" else ""
+            (self.config / name).write_text(written[name] + token)
+        self.admin("set-config", "-t", "KVCACHE", "-f", "kvcache.toml")
+        return len(chain_files(self.settings, list(self.nodes))[2])
+
     def bench(self, size, operation, prefix, extra=()):
         verify = ["--verify"] if operation == "read" else []
         return self.admin("kvcache-bench", "--table", TABLE, "--prefix", prefix, "--bs", size,
@@ -447,6 +489,8 @@ class Cluster:
                       self.settings["sync_when_write"],
                   ("server", "targets", "target_num_per_path"): self.settings["targets_per_node"],
                   ("server", "buffer_pool", "rdmabuf_count"): self.settings["rdmabuf_count"],
+                  ("server", "buffer_pool", "big_rdmabuf_count"): self.settings["big_rdmabuf_count"],
+                  ("server", "hot_chunk_cache", "capacity"): self.settings["hot_chunk_cache"],
                   ("server", "forward_client", "io_worker", "ibsocket", "max_sge"): self.settings["max_sge"]}
         wrong = []
         for node in self.nodes:
@@ -484,7 +528,7 @@ class Cluster:
                 "server_settings": settings}
 
     def client(self, binary, sdk, image, value_bytes, keys, kill=None, tag="run", cells=None,
-               deadline_seconds=900, reopen=False, progress=None):
+               deadline_seconds=900, reopen=False, progress=None, preload_batch=1, preload_start=0):
         """A run of `kv-research` through the adapter; returns its cells, the end
         of its output, the number planned and load samples. Without `cells` it is
         the short correctness set. `kill` = (container, seconds) kills a server
@@ -504,7 +548,15 @@ class Cluster:
         config = store_trial_case.client_config(job, options, "0" * 40, deadline_seconds,
                                                 cells if reopen else None)
         config["backend"] = {"kind": "3fs", "options": options}
+        if preload_batch > 1:
+            config["phases"]["preload_batch"] = preload_batch
+        if preload_start:
+            config["phases"]["preload_start"] = preload_start
         name = f"{tag}-{value_bytes}"
+        # The client wants a fresh output directory; keep a killed attempt's.
+        earlier = self.config / f"result-{name}"
+        if earlier.exists():
+            earlier.rename(earlier.with_name(f"{earlier.name}-{time.time_ns()}"))
         (self.config / f"client-{name}.json").write_text(json.dumps(config))
         argv = container(None, image, self.config)
         argv[-1:-1] = ["-v", f"{Path(binary).resolve().parent}:/client:ro", "-v", f"{sdk}:/sdk:ro",
@@ -629,7 +681,7 @@ def smoke(arguments):
 
 
 # Stop points of the paid test. A fill slower than this cannot finish in time.
-TRIAL_KEYS = 360_000_000_000 // 4096
+TRIAL_KEYS = 35_000_000  # 143 GB of values
 TRIAL_FILL_SECONDS = 1800
 
 
@@ -692,12 +744,13 @@ def trial(arguments):
             raise RuntimeError(f"{tag}: a call failed or a cell is missing")
 
     try:
-        note(stage="part A: services", targets=cluster.start())
+        resumed = arguments.resume is not None
+        note(stage="part A: services", targets=cluster.attach() if resumed else cluster.start())
         wrong = cluster.differences()
         note(differences=wrong)
         if wrong:
             raise RuntimeError("the running settings differ from the plan")
-        for size in ("4KB", "64KB"):
+        for size in () if resumed else ("4KB", "64KB"):
             note(stage=f"part A: verified writes and reads of {size}")
             for operation in ("write", "read"):
                 output = cluster.bench(size, operation, f"a{size}")
@@ -718,8 +771,19 @@ def trial(arguments):
             cells, long = ([{**cell, "seconds": arguments.cell_seconds} for cell in group]
                            for group in (cells, long))
         note(stage="part B: fill", keys=arguments.keys, repeats="2 repeats", server_load=cluster.server_load())
-        cells_run("fill", arguments.keys, [store_trial_case.SETTLE_CELL], 2 * TRIAL_FILL_SECONDS)
+        # A resumed fill repeats the calls that may have been in flight.
+        cells_run("fill", arguments.keys, [store_trial_case.SETTLE_CELL], 2 * TRIAL_FILL_SECONDS,
+                  preload_batch=FILL_BATCH, preload_start=max(0, (arguments.resume or 0) - RESUME_OVERLAP))
         note(used_bytes=cluster.used_bytes(), server_load=cluster.server_load())
+
+        # What the time limit may cut comes last: every kind at every caller
+        # count first, then batches of 4 and 32, then the second repeat.
+        def rank(cell):
+            kind, *_, repeat = cell["name"].split("-")
+            late = any(part in cell["name"] for part in ("-b4-", "-b32-"))
+            return repeat, late, "-b" in cell["name"], ("read", "write", "mixed").index(kind)
+
+        cells.sort(key=rank)
         note(stage="part B: read-back and cells", cells=len(cells))
         cells_run("plan", arguments.keys, cells, 3 * 3600, reopen=True)
         note(used_bytes=cluster.used_bytes(), server_load=cluster.server_load())
@@ -768,6 +832,8 @@ def main():
     parser.add_argument("--node", type=int, help="of `agent`")
     parser.add_argument("--part", choices=["a", "ab"], default="ab")
     parser.add_argument("--keys", type=int, default=TRIAL_KEYS)
+    parser.add_argument("--resume", type=int, metavar="KEYS_DONE",
+                        help="of `trial`: a killed trial's servers run and hold that many keys")
     parser.add_argument("--cell-seconds", type=int, default=60)
     parser.add_argument("--sizes", default="4KB,16KB,64KB")
     parser.add_argument("--settings", default="{}", help="JSON replacing entries of the settings")

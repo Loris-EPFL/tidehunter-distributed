@@ -158,6 +158,14 @@ pub struct WorkloadConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity_step: Option<CapacityStep>,
 }
+fn default_preload_batch() -> u32 {
+    1
+}
+
+fn is_one(value: &u32) -> bool {
+    *value == 1
+}
+
 fn default_batch_size() -> usize {
     32
 }
@@ -245,6 +253,14 @@ pub enum InterferenceKeyPolicy {
 pub struct PhaseConfig {
     #[serde(default = "default_true")]
     pub preload: bool,
+    /// Keys of one preload call; above one the preload writes with `put_batch`.
+    /// The preload is not measured, so only its time depends on it.
+    #[serde(default = "default_preload_batch", skip_serializing_if = "is_one")]
+    pub preload_batch: u32,
+    /// First key the preload writes. The keys before it must already hold the
+    /// values of this namespace and seed, from an earlier preload that stopped.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub preload_start: u64,
     /// Verify every externally prepared key and its deterministic payload instead
     /// of overwriting a sealed, read-only dataset during preload.
     #[serde(default)]
@@ -664,6 +680,15 @@ impl RunConfig {
         {
             return invalid(
                 "key_namespace_hex requires 32 lowercase hex digits and preload or full existing-data verification",
+            );
+        }
+        if !(1..=1024).contains(&self.phases.preload_batch)
+            || self.phases.preload_start > self.dataset.keys
+            || (!self.phases.preload
+                && (self.phases.preload_batch != 1 || self.phases.preload_start != 0))
+        {
+            return invalid(
+                "phases.preload_batch must be 1..=1024, preload_start at most dataset.keys, both only with preload",
             );
         }
         if self.phases.verify_existing_dataset
