@@ -19,6 +19,9 @@ VARIANTS = (
     ("grpc12", {"server.grpc-concurrency": 12}),
 )
 SWEEP_SECONDS = 30
+# Each restart is followed by a new client session: the whole read-back would
+# take longer than its cells. The matrix session reads every key again.
+SWEEP_READ_BACK_KEYS = 2_000_000
 
 
 def sweep_cells(name):
@@ -26,7 +29,8 @@ def sweep_cells(name):
     cell = store_trial._cell
     cells = [cell("read", 16, SWEEP_SECONDS), cell("read", 64, SWEEP_SECONDS),
              cell("read", 16, SWEEP_SECONDS, batch=16)]
-    return [{**found, "name": f"{found['name']}-{name}"} for found in cells]
+    return [{**found, "name": f"{found['name']}-{name}", "read_back_keys": SWEEP_READ_BACK_KEYS}
+            for found in cells]
 
 
 def sweep(job):
