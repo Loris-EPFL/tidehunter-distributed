@@ -422,7 +422,8 @@ async fn relocation_passes_move_and_free_bytes_and_keep_every_value() {
         value[..4].copy_from_slice(&index.to_be_bytes());
         Bytes::from(value)
     }
-    let guard = tempfile::TempDir::with_prefix("kv-research-native-relocation-").expect("test tree");
+    let guard =
+        tempfile::TempDir::with_prefix("kv-research-native-relocation-").expect("test tree");
     let start_file = guard.path().join("start");
     let options = serde_json::json!({
         "path": guard.path().join("database"),

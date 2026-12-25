@@ -85,7 +85,11 @@ fn walk(directory: &Path, found: &mut impl FnMut(PathBuf, &str, u64)) -> io::Res
             walk(&entry.path(), found)?;
         } else {
             let name = entry.file_name();
-            found(entry.path(), &name.to_string_lossy(), metadata.blocks() * 512);
+            found(
+                entry.path(),
+                &name.to_string_lossy(),
+                metadata.blocks() * 512,
+            );
         }
     }
     Ok(())
