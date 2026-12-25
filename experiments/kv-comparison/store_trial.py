@@ -399,7 +399,8 @@ def tikv_config(settings):
     tables = {}
     for path, value in settings.items():
         table, _, key = path.rpartition(".")
-        text = ("true" if value else "false") if isinstance(value, bool) else f'"{value}"'
+        text = (("true" if value else "false") if isinstance(value, bool)
+                else str(value) if isinstance(value, int) else f'"{value}"')
         tables.setdefault(table, []).append(f"{key} = {text}")
     tables.setdefault("raft-engine", []).append('dir = "/data/raft-engine"')
     return "".join(f"[{table}]\n" + "\n".join(lines) + "\n" for table, lines in sorted(tables.items()))

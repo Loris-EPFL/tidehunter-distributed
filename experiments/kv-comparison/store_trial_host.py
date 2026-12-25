@@ -154,6 +154,16 @@ def start(request):
             "files": config_files(request)}
 
 
+def restart(request):
+    """Write the config files again and restart the server on its data: some
+    settings are read only at start."""
+    directory = checked(request)
+    for name, text in config_files(request).items():
+        (directory / "config" / name).write_text(text)
+    run(["docker", "restart", "--time", "30", container_name(request)], timeout=180)
+    return {"files": config_files(request)}
+
+
 def http_json(address, path, body=None):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     request = urllib.request.Request(f"http://{address}{path}",
@@ -624,7 +634,7 @@ def diagnose(request):
     return found
 
 
-ACTIONS = {"images": images, "start": start, "cluster": cluster, "settings": settings,
+ACTIONS = {"images": images, "start": start, "restart": restart, "cluster": cluster, "settings": settings,
            "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,
            "release": release, "memory": memory, "compaction": compaction, "compact": compact,
            "activity": activity, "diagnose": diagnose}
