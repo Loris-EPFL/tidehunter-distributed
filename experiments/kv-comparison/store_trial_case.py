@@ -563,6 +563,10 @@ def run_client(controller, job, config, directory, deadline_seconds, watch, envi
         end = time.monotonic() + min(deadline_seconds + 120, max(60, controller.remaining()))
         try:
             while process.poll() is None:
+                # A store case runs for hours and the launcher waits some
+                # minutes for a stopped window's export: end the case here.
+                if (controller.root / "campaign-stop").is_file():
+                    raise RuntimeError("campaign stop requested by the operator")
                 if time.monotonic() >= end:
                     raise RuntimeError("the fill or a cell was too slow for the case deadline")
                 watch()
