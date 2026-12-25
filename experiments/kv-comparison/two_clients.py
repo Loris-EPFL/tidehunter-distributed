@@ -128,7 +128,8 @@ def merge_cell(parts):
     if len({part["name"] for part in parts}) != 1:
         raise ValueError("the clients' cells are out of step: "
                          + ", ".join(part["name"] for part in parts))
-    merged = {key: parts[0][key] for key in ("name", "seconds", "batch_size", "mix")}
+    merged = {key: parts[0][key] for key in ("name", "seconds", "batch_size", "group", "mix")
+              if key in parts[0]}
     merged["concurrency"] = sum(part["concurrency"] for part in parts)
     for field in SUM_FIELDS:
         if all(field in part for part in parts):
