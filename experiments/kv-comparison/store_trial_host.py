@@ -148,6 +148,8 @@ def start(request):
     (directory / "config").mkdir()
     for name, text in config_files(request).items():
         (directory / "config" / name).write_text(text)
+    if store_trial.STORES[request["store"]]["kind"] == "aerospike":
+        aerospike_store.ensure_image()
     command = native_valkey(request) if request.get("valkey_binary") else container(request)
     identity = run(command, timeout=600).strip()
     return {"server": identity, "command": [str(part) for part in command],
@@ -564,7 +566,8 @@ def images(request):
     for store in request["image_stores"]:
         kind = store_trial.STORES[store]["kind"]
         if kind == "aerospike":
-            pinned["aerospike"] = aerospike_store.IMAGE
+            aerospike_store.ensure_image()
+            pinned["aerospike"] = aerospike_store.TAG
         elif kind in ("kvrocks", "garnet"):
             pinned[kind] = local.IMAGES[kind]
         elif kind == "tikv":
