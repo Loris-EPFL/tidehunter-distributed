@@ -36,7 +36,15 @@ def split_config(config, index):
     """The config of client `index` (0 or 1) of the two-client run of `config`."""
     part = copy.deepcopy(config)
     cells = []
+    # A short session on already verified data may read back fewer keys: its
+    # cells carry `read_back_keys`. Every read in a cell is still checked.
+    read_back = part["dataset"]["keys"]
     for cell in part["phases"]["cells"]:
+        wanted = cell.pop("read_back_keys", None)
+        if wanted is not None:
+            if part["phases"].get("preload"):
+                raise ValueError("a fill writes every key")
+            read_back = min(read_back, wanted)
         if UNMEASURED in cell["name"]:
             cells.append(cell)
             continue
@@ -45,13 +53,17 @@ def split_config(config, index):
             cells.append({**cell, "concurrency": share})
     if not cells:
         raise ValueError("a client without a cell would run an unbounded measurement")
-    keys = part["dataset"]["keys"]
-    middle = (keys + 1) // 2
+    # At a multiple of the fill's batch: a group read finds the keys that one
+    # batch wrote.
+    batch = part["phases"].get("preload_batch") or 1
+    middle = ((read_back + 1) // 2 + batch - 1) // batch * batch
+    if not 0 < middle < read_back:
+        raise ValueError("too few keys to split between two clients")
     execution = part["execution"]
     callers = split_callers(execution["concurrency"])[index]
     execution.update(concurrency=callers, client_shards=callers, generator_stream=index)
     part["phases"].update(cells=cells, cell_gate_stdio=True,
-                          key_range=[0, middle] if index == 0 else [middle, keys])
+                          key_range=[0, middle] if index == 0 else [middle, read_back])
     return part
 
 
@@ -128,7 +140,8 @@ def merge_cell(parts):
     if len({part["name"] for part in parts}) != 1:
         raise ValueError("the clients' cells are out of step: "
                          + ", ".join(part["name"] for part in parts))
-    merged = {key: parts[0][key] for key in ("name", "seconds", "batch_size", "mix")}
+    merged = {key: parts[0][key] for key in ("name", "seconds", "batch_size", "group", "mix")
+              if key in parts[0]}
     merged["concurrency"] = sum(part["concurrency"] for part in parts)
     for field in SUM_FIELDS:
         if all(field in part for part in parts):
