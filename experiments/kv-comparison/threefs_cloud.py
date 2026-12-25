@@ -50,7 +50,9 @@ ACCOUNT = f"bench-guest@{PROJECT}.iam.gserviceaccount.com"
 BUCKET_ACCESS = f"--impersonate-service-account={ACCOUNT}"
 SUBNET = f"projects/{PROJECT}/regions/{REGION}/subnetworks/default"
 RDMA_SUBNET = f"projects/{PROJECT}/regions/{REGION}/subnetworks/falcon-rdma-{ZONE}"
-MAX_RUN = datetime.timedelta(hours=2)
+# Sweep, three value sizes with their fills and read-backs, the long overwrite
+# and the control: about five hours.
+MAX_RUN = datetime.timedelta(hours=6)
 PROBE_MAX_RUN = datetime.timedelta(minutes=20)
 QUIET_SECONDS = 5 * 60
 PYTHON = "/usr/bin/python3.11"
@@ -180,7 +182,8 @@ def startup(run, node=None, part="ab"):
 {PYTHON} {SCRIPT} agent --mailbox {mailbox_url(run)} --node {node}
 mark agent-stopped
 """
-    return common(run) + f"mkdir -p {BASE}/run\n" + trial(run, f"--part {part}")
+    # The client host's configuration and logs are on its local SSD too.
+    return common(run) + LOCAL_SSD + trial(run, f"--part {part}")
 
 
 def probe_startup(run):
@@ -194,7 +197,7 @@ docker run --rm --network host --privileged --ulimit memlock=-1 -v /dev/infiniba
   --entrypoint ibv_devinfo {store.IMAGES["storage"]} -v -d irdma0
 mark verbs
 {agents}
-""" + trial(run, f"--keys 20000 --cell-seconds 2 --settings {shlex.quote(json.dumps(small))}")
+""" + trial(run, f"--keys 20000 --cell-seconds 2 --sweep-seconds 2 --control-seconds 3 --settings {shlex.quote(json.dumps(small))}")
 
 
 def commands(run, directory, part="ab", probe=False):
