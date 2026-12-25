@@ -1,8 +1,8 @@
 //! Option document of this backend and its admission.
 use super::backend_name;
-use crate::backends::relocation_driver::RelocationSchedule;
 use crate::backend::BackendResult;
 use crate::backends::engine_shape::EngineShape;
+use crate::backends::relocation_driver::RelocationSchedule;
 use crate::config::DurabilityTier;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
