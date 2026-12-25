@@ -1,6 +1,7 @@
 //! Native and actual database-client adapters; no middleware or protocol fallback.
 #[cfg(feature = "aerospike")]
 pub mod aerospike;
+mod engine_shape;
 
 #[cfg(feature = "cassandra")]
 pub mod cassandra;

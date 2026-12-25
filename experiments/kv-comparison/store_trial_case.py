@@ -146,6 +146,8 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
     client = {"tidehunter": "tidehunter", "single": "native"}.get(kind, job["backend"])
     reopen = cells is not None
     cells = cells if reopen else job["cells"]
+    if engine := store_trial.STORES[job["store"]].get("engine"):
+        options = {**options, "engine": engine}
     mix = {"read": 100, "put": 0, "delete": 0, "missing_read": 0, "get_many": 0, "put_batch": 0}
     # Each caller issues its own calls on a thread of its own, the same for
     # every store: handing them over from one dispatcher costs more than a call.
@@ -753,6 +755,16 @@ def run_case(controller, job, api_module):
         run_client(controller, job, config, directory, deadline_seconds, tick,
                    api_module.environment(controller.config))
         watch()
+        # The client names what it ran in the manifest it writes at its end:
+        # the fill's run says it before the long cells start.
+        if engine := store_trial.STORES[store].get("engine"):
+            manifest = json.loads((directory / "result/manifest.json").read_text())
+            running = manifest["backend_info"]["configuration"]
+            receipt["engine"] = {name: running.get(name)
+                                 for name in store_trial.ENGINE_READ_BACK.values()}
+            if wrong := store_trial.engine_differences(engine, running):
+                raise RuntimeError("the engine runs other settings than planned: "
+                                   + "; ".join(wrong))
         cells = json.loads((directory / "result/cells.json").read_text())
         planned = [cell["name"] for cell in job["cells"]]
         receipt["cells"] = cells

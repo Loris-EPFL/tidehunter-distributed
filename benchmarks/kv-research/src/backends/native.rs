@@ -8,6 +8,7 @@ mod shard_tests;
 use crate::backend::{
     BackendInfo, BackendResult, BatchAtomicity, KvBackend, native_error, unsupported,
 };
+use crate::backends::engine_shape::{EngineShape, shape_of};
 use group_barrier::GroupBarrier;
 use parallel_get::ParallelGet;
 use serde::Deserialize;
@@ -72,6 +73,9 @@ struct Options {
     /// Per-keyspace value-cache entries; zero disables the cache (the default).
     #[serde(default)]
     value_cache_size: usize,
+    /// Large-table shape and index settings; absent keeps the small shape.
+    #[serde(default)]
+    engine: Option<EngineShape>,
 }
 
 fn default_key_count() -> u64 {
@@ -122,6 +126,7 @@ pub struct NativeBackend {
     path: PathBuf,
     key_count: u64,
     value_cache_size: usize,
+    engine: Option<EngineShape>,
     native_read_width: usize,
     diagnostics: Mutex<NativeWriteDiagnostics>,
 }
@@ -142,6 +147,9 @@ fn parse_options(value: &serde_json::Value) -> BackendResult<Options> {
     }
     if options.value_cache_size > 1_000_000 {
         return Err("native value_cache_size must not exceed 1000000 entries per keyspace".into());
+    }
+    if let Some(engine) = options.engine {
+        engine.validate("native")?;
     }
     usize::try_from(options.key_count).map_err(|_| "native key_count exceeds platform limit")?;
     Ok(options)
@@ -183,26 +191,28 @@ fn shard_index(key: &[u8], shards: usize) -> usize {
     (hash % shards as u64) as usize
 }
 
-const KEYSHAPE_MUTEXES: usize = 16;
-const KEYSHAPE_CELLS_PER_MUTEX: usize = 64;
-const KEYSHAPE_CELLS: usize = KEYSHAPE_MUTEXES * KEYSHAPE_CELLS_PER_MUTEX;
-
 /// The per-cell value LRU capacity of an entries-per-keyspace budget.
 ///
 /// TideHunter keeps one value LRU per large-table cell, each bounded by the
 /// keyspace config's `value_cache_size`. Passing the keyspace budget unchanged
-/// would let the keyspace cache `KEYSHAPE_CELLS` times the budget.
-fn value_cache_entries_per_cell(entries_per_keyspace: usize) -> usize {
-    entries_per_keyspace.div_ceil(KEYSHAPE_CELLS)
+/// would let the keyspace cache one budget per cell.
+fn value_cache_entries_per_cell(entries_per_keyspace: usize, engine: Option<EngineShape>) -> usize {
+    let (mutexes, cells_per_mutex) = shape_of(engine);
+    entries_per_keyspace.div_ceil(mutexes * cells_per_mutex)
 }
 
-fn keyspace_shape(value_cache_entries_per_keyspace: usize) -> KeyShape {
+fn keyspace_shape(
+    value_cache_entries_per_keyspace: usize,
+    engine: Option<EngineShape>,
+) -> KeyShape {
+    let (mutexes, cells_per_mutex) = shape_of(engine);
     KeyShape::new_single_config(
         32,
-        KEYSHAPE_MUTEXES,
-        KeyType::uniform(KEYSHAPE_CELLS_PER_MUTEX),
+        mutexes,
+        KeyType::uniform(cells_per_mutex),
         KeySpaceConfig::default().with_value_cache_size(value_cache_entries_per_cell(
             value_cache_entries_per_keyspace,
+            engine,
         )),
     )
 }
@@ -242,7 +252,14 @@ pub async fn open(
     registry: &prometheus::Registry,
 ) -> BackendResult<NativeBackend> {
     let options = parse_options(options)?;
-    let config = Arc::new(native_config(options.native_wal_geometry));
+    let mut config = native_config(options.native_wal_geometry);
+    if let Some(engine) = options.engine {
+        config.max_dirty_keys = engine.max_dirty_keys;
+        config.snapshot_written_bytes = engine.snapshot_written_bytes;
+        config.snapshot_unload_threshold = engine.snapshot_unload_threshold;
+        config.num_flusher_threads = engine.flushers;
+    }
+    let config = Arc::new(config);
     let mut shards = Vec::with_capacity(options.native_shards);
     let mut shard_filesystem_device_ids = Vec::with_capacity(if options.native_shards > 1 {
         options.native_shards
@@ -265,7 +282,7 @@ pub async fn open(
             shard_filesystem_device_ids.push(fs::metadata(&path)?.dev());
         }
         // `key_count` is the dataset bound, not cells per mutex.
-        let shape = keyspace_shape(options.value_cache_size);
+        let shape = keyspace_shape(options.value_cache_size, options.engine);
         let private_registry = prometheus::Registry::new();
         let engine_registry = if options.native_shards == 1 {
             registry
@@ -293,6 +310,7 @@ pub async fn open(
         path: options.path,
         key_count: options.key_count,
         value_cache_size: options.value_cache_size,
+        engine: options.engine,
         native_read_width: options.native_read_width,
         diagnostics: Mutex::default(),
     })
@@ -469,14 +487,18 @@ impl NativeBackend {
                 "durability": match self.durability { Durability::PageCache => "page_cache", Durability::ValueWalBarrier => "value_wal_barrier", Durability::ValueWalGroupBarrier => "value_wal_group_barrier" },
                 "key_count": self.key_count,
                 "value_cache_entries_per_keyspace": self.value_cache_size,
-                "value_cache_entries_per_cell": value_cache_entries_per_cell(self.value_cache_size),
+                "value_cache_entries_per_cell": value_cache_entries_per_cell(self.value_cache_size, self.engine),
                 "native_shards": self.shards.len(),
                 "native_read_width": self.native_read_width,
                 "native_get_many": if self.parallel.is_some() { "native_parallel_get" } else { "native_sequential_get" },
                 "key_bytes": 32,
-                "keyshape_mutexes": KEYSHAPE_MUTEXES,
-                "keyshape_cells_per_mutex": KEYSHAPE_CELLS_PER_MUTEX,
-                "keyshape_total_cells": KEYSHAPE_CELLS,
+                "keyshape_mutexes": shape_of(self.engine).0,
+                "keyshape_cells_per_mutex": shape_of(self.engine).1,
+                "keyshape_total_cells": shape_of(self.engine).0 * shape_of(self.engine).1,
+                "index_max_dirty_keys": self.config.max_dirty_keys,
+                "index_snapshot_written_bytes": self.config.snapshot_written_bytes,
+                "index_snapshot_unload_threshold_bytes": self.config.snapshot_unload_threshold,
+                "index_flusher_threads": self.config.num_flusher_threads,
                 "native_config_preset": "default",
                 "native_wal_geometry": self.native_wal_geometry.name(),
                 "value_wal_fragment_bytes": self.config.frag_size,

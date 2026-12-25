@@ -157,6 +157,17 @@ class Matrix(unittest.TestCase):
             self.assertLess(keys, store_trial.keys_for(size, store_matrix.DATA_BYTES[size]))
 
 
+class EnginePlan(unittest.TestCase):
+    def test_both_arms_take_the_paper_shape_and_a_run_that_differs_is_named(self):
+        for store in ("tidehunter", "tidehunter-tcp", "tidehunter-single"):
+            self.assertEqual(store_trial.STORES[store]["engine"]["mutexes"], 131072, store)
+        planned = store_trial.ENGINE
+        running = {name: planned[key] for key, name in store_trial.ENGINE_READ_BACK.items()}
+        self.assertEqual(store_trial.engine_differences(planned, running), [])
+        small = {**running, "keyshape_mutexes": 16}
+        self.assertIn("keyshape_mutexes", store_trial.engine_differences(planned, small)[0])
+
+
 class MatrixFleets(unittest.TestCase):
     def test_every_fleet_of_the_matrix_is_registered_and_stops_unless_approved(self):
         budget = json.loads((Path(__file__).parent / "../gcp-rdma/budget.json").read_text())

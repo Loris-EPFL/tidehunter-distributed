@@ -98,12 +98,28 @@ _PAGE_CACHE = "the operating system's page cache"
 # Weaker than a page cache: a crash of the server process alone can lose it.
 _PROCESS_MEMORY = "the server process's own memory"
 
+# The paper's large table and index settings, for both TideHunter arms. One rule
+# for every key count: 131,072 cells of one mutex each, as in the paper's runs
+# (87.9M keys at 4 KiB are 671 keys a cell, 250M keys at 256 B are 1,907). The
+# snapshot every 8 GiB of values, which unloads cells dirtier than 7.5 GiB,
+# writes the index inside each timed cell.
+ENGINE = {"mutexes": 131072, "cells_per_mutex": 1, "flushers": 8, "max_dirty_keys": 1024,
+          "snapshot_written_bytes": 8 * 1024**3,
+          "snapshot_unload_threshold": 15 * 1024**3 // 2}
+# What the client reports for it, by the names of its configuration.
+ENGINE_READ_BACK = {"mutexes": "keyshape_mutexes", "cells_per_mutex": "keyshape_cells_per_mutex",
+                    "flushers": "index_flusher_threads", "max_dirty_keys": "index_max_dirty_keys",
+                    "snapshot_written_bytes": "index_snapshot_written_bytes",
+                    "snapshot_unload_threshold": "index_snapshot_unload_threshold_bytes"}
+
 STORES = {
     "tidehunter": {
         "atomic_batches": True, "reply_after": _PAGE_CACHE,
         # `live_io_queues` carries the reads: 8 gave 2.2 times 4 on one owner.
         "kind": "tidehunter", "chart": "memory", "settings": {},
-        "job": {"owner_wal_geometry": "paper", "live_io_queues": 4, "live_io_queue_size": 128},
+        "engine": ENGINE,
+        "job": {"owner_wal_geometry": "paper", "live_io_queues": 4, "live_io_queue_size": 128,
+                "owner_wal_prewrite": True},
     },
     "kvrocks": {"kind": "kvrocks", "chart": "memory", "settings": _KVROCKS, "blobs": False,
                 "atomic_batches": False, "reply_after": _PAGE_CACHE},
@@ -115,10 +131,13 @@ STORES = {
     "tidehunter-tcp": {
         "atomic_batches": True, "reply_after": _PAGE_CACHE,
         "kind": "tidehunter", "chart": "memory", "settings": {}, "transport": "tcp",
-        "job": {"owner_wal_geometry": "paper", "live_io_queues": 4, "live_io_queue_size": 128},
+        "engine": ENGINE,
+        "job": {"owner_wal_geometry": "paper", "live_io_queues": 4, "live_io_queue_size": 128,
+                "owner_wal_prewrite": True},
     },
     # A reference line: one machine, the client and the engine in one process.
     "tidehunter-single": {"kind": "single", "chart": "memory", "settings": {}, "reference": True,
+                          "engine": ENGINE,
                           "atomic_batches": True, "reply_after": _PAGE_CACHE},
     # `tier_files` must hold data: the SSD tier is in use.
     "garnet": {"kind": "garnet", "chart": "memory", "settings": _GARNET, "blobs": True,
@@ -379,6 +398,13 @@ def garnet_flags(command, planned):
         else:
             found[flag] = None if value is None else command[command.index(flag) + 1]
     return found
+
+
+def engine_differences(planned, configuration):
+    """Where the shape and index settings the client says it runs differ from
+    the plan; empty means equal."""
+    return [f"{name}: planned {planned[key]}, running {configuration.get(name)}"
+            for key, name in ENGINE_READ_BACK.items() if configuration.get(name) != planned[key]]
 
 
 def differences(kind, planned, observed):

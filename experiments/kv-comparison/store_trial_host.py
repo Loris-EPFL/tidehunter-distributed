@@ -359,6 +359,27 @@ def release(request):
     return {"pages": 0}
 
 
+MEMINFO_PARTS = ("Cached", "AnonPages", "Shmem", "Slab", "SReclaimable", "SUnreclaim",
+                 "KernelStack", "PageTables", "Percpu", "Buffers")
+CGROUP_PARTS = ("anon", "file", "kernel", "slab", "sock", "shmem")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+
+def cgroup_memory(root=CGROUP_ROOT, shown=10):
+    """The largest control groups of this host, so that a failed memory check
+    names who holds the memory: a container, a service, or none of them."""
+    groups = []
+    for path in [*root.glob("*"), *root.glob("system.slice/*")]:
+        try:
+            current = int((path / "memory.current").read_text())
+            stat = dict(line.split() for line in (path / "memory.stat").read_text().splitlines())
+        except (OSError, ValueError):
+            continue
+        groups.append({"name": path.relative_to(root).as_posix(), "current_mib": current // 1024**2,
+                       **{f"{part}_mib": int(stat.get(part, 0)) // 1024**2 for part in CGROUP_PARTS}})
+    return sorted(groups, key=lambda group: -group["current_mib"])[:shown]
+
+
 def memory(request):
     """What the whole machine holds: everything but free memory and the
     reserved pages, so page cache and kernel memory count."""
@@ -369,7 +390,9 @@ def memory(request):
     reserved = info["HugePages_Total"] * info["Hugepagesize"]
     return {"used_mib": (info["MemTotal"] - info["MemFree"] - reserved) // 1024,
             "cached_mib": info.get("Cached", 0) // 1024, "huge_pages": info["HugePages_Total"],
-            "total_mib": info["MemTotal"] // 1024}
+            "total_mib": info["MemTotal"] // 1024,
+            "parts_mib": {name: info.get(name, 0) // 1024 for name in MEMINFO_PARTS},
+            "cgroups": cgroup_memory()}
 
 
 def compaction(request):

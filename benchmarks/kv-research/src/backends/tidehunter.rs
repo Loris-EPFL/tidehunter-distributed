@@ -5,6 +5,7 @@ mod open_record;
 mod options;
 use open_record::{OpenKind, OpenRecord};
 // Only the Linux test-utils fixture names the geometry outside this module.
+use crate::backends::engine_shape::{EngineShape, shape_of};
 use options::parse_options;
 #[cfg(all(feature = "test-utils", target_os = "linux"))]
 pub(crate) use options::{FixtureIndexGeometry, LocalGeometry};
@@ -735,13 +736,18 @@ fn marker_keyspace(shape: &KeyShape, declared: bool) -> Option<tidehunter::key_s
         .map(|descriptor| descriptor.id())
 }
 
-fn synthetic_shape(value_cache_size: usize, relocation_marker: bool) -> KeyShape {
+fn synthetic_shape(
+    value_cache_size: usize,
+    relocation_marker: bool,
+    engine: Option<EngineShape>,
+) -> KeyShape {
+    let (mutexes, cells_per_mutex) = shape_of(engine);
     let mut builder = tidehunter::key_shape::KeyShapeBuilder::new();
     builder.add_key_space_config(
         "root",
         32,
-        16,
-        KeyType::uniform(64),
+        mutexes,
+        KeyType::uniform(cells_per_mutex),
         KeySpaceConfig::default().with_value_cache_size(value_cache_size),
     );
     if relocation_marker {
@@ -857,7 +863,11 @@ async fn open_for(
     open_with_shape(
         value,
         registry,
-        synthetic_shape(options.value_cache_size, options.relocation_marker),
+        synthetic_shape(
+            options.value_cache_size,
+            options.relocation_marker,
+            options.engine,
+        ),
     )
     .await
 }
@@ -937,6 +947,13 @@ async fn open_with_shape_and_index(
     };
     if let Some(native) = index_override {
         remote_config = remote_config.with_native_index(&native);
+    }
+    if let Some(engine) = options.engine {
+        let index = &mut remote_config.index;
+        index.max_dirty_keys = engine.max_dirty_keys;
+        index.snapshot_written_bytes = engine.snapshot_written_bytes;
+        index.snapshot_unload_threshold = engine.snapshot_unload_threshold;
+        index.num_flusher_threads = engine.flushers;
     }
     if remote_config.tls.transport != transport {
         return Err(format!(
@@ -1025,9 +1042,13 @@ async fn open_with_shape_and_index(
         "value_cache_entries_per_keyspace": options.value_cache_size,
         "relocation_marker_keyspace": relocation_marker.is_some(),
         "key_bytes": 32,
-        "keyshape_mutexes": 16,
-        "keyshape_cells_per_mutex": 64,
-        "keyshape_total_cells": 1024,
+        "keyshape_mutexes": shape_of(options.engine).0,
+        "keyshape_cells_per_mutex": shape_of(options.engine).1,
+        "keyshape_total_cells": shape_of(options.engine).0 * shape_of(options.engine).1,
+        "index_max_dirty_keys": remote_config.index.max_dirty_keys,
+        "index_snapshot_written_bytes": remote_config.index.snapshot_written_bytes,
+        "index_snapshot_unload_threshold_bytes": remote_config.index.snapshot_unload_threshold,
+        "index_flusher_threads": remote_config.index.num_flusher_threads,
         "owner_storage": "native Tidehunter PartitionLog Value-WAL; not independent Db indexes",
         "placement": if local {
             "supervised loopback owner processes on the same host; no NVMe-oF controller or independent device"

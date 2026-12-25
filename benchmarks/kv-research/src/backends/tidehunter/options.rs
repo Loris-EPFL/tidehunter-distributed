@@ -1,6 +1,7 @@
 //! Option document of this backend and its admission.
 use super::backend_name;
 use crate::backend::BackendResult;
+use crate::backends::engine_shape::EngineShape;
 use crate::config::DurabilityTier;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -54,6 +55,9 @@ pub(super) struct Options {
     /// relocation phase writes a marker into it.
     #[serde(default)]
     pub(super) relocation_marker: bool,
+    /// Large-table shape and index settings; absent keeps the small shape.
+    #[serde(default)]
+    pub(super) engine: Option<EngineShape>,
 }
 
 /// Local ordinary-file fixture owner WAL geometry. The fixture's default is the
@@ -130,6 +134,9 @@ pub(super) fn parse_options(value: &serde_json::Value) -> BackendResult<Options>
             )
             .into());
         }
+    }
+    if let Some(engine) = options.engine {
+        engine.validate(name)?;
     }
     if options.value_cache_size > 1_000_000 {
         return Err(format!(

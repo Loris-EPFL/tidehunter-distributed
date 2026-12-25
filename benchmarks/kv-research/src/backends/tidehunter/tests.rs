@@ -681,7 +681,7 @@ fn coordinator_interval_requires_monotone_complete_boundary_snapshots() {
 #[test]
 fn value_cache_size_reaches_the_synthetic_shape() {
     for cache in [0, 1_000] {
-        let shape = super::synthetic_shape(cache, false);
+        let shape = super::synthetic_shape(cache, false, None);
         let document = serde_json::to_value(&shape).expect("keyspace shape serializes");
         assert_eq!(
             document["key_spaces"][0]["inner"]["config"]["value_cache_size"],
@@ -764,7 +764,7 @@ fn value_cache_option_is_admitted_and_bounded() {
 /// construction); this test pins the harness shape and the option.
 #[test]
 fn only_relocation_cells_declare_the_marker_keyspace() {
-    let plain = super::synthetic_shape(0, false);
+    let plain = super::synthetic_shape(0, false, None);
     let keyspaces: Vec<_> = plain.iter_ks().collect();
     assert_eq!(
         keyspaces.len(),
@@ -773,7 +773,7 @@ fn only_relocation_cells_declare_the_marker_keyspace() {
     );
     assert_eq!(keyspaces[0].name(), "root");
 
-    let marker = super::synthetic_shape(0, true);
+    let marker = super::synthetic_shape(0, true, None);
     let keyspaces: Vec<_> = marker.iter_ks().collect();
     assert_eq!(keyspaces.len(), 2, "the marker shape adds one keyspace");
     assert_eq!(keyspaces[0].name(), "root");
@@ -887,4 +887,28 @@ fn external_preparation_omits_removed_contract_mode_keys() {
         "the prepared document must not name removed modes: {raw}"
     );
     let _: RemoteDatabaseConfig = serde_json::from_value(raw).unwrap();
+}
+
+#[test]
+fn an_engine_shape_reaches_the_large_table_and_bad_ones_are_refused() {
+    let engine = crate::backends::engine_shape::EngineShape {
+        mutexes: 1 << 17,
+        cells_per_mutex: 1,
+        flushers: 8,
+        max_dirty_keys: 1024,
+        snapshot_written_bytes: 8 << 30,
+        snapshot_unload_threshold: 15 << 29,
+    };
+    let shape = serde_json::to_value(super::synthetic_shape(0, false, Some(engine)))
+        .expect("keyspace shape serializes");
+    assert_eq!(
+        shape["key_spaces"][0]["inner"]["mutexes"],
+        serde_json::json!(1 << 17)
+    );
+    assert!(engine.validate("tidehunter").is_ok());
+    let odd = crate::backends::engine_shape::EngineShape {
+        mutexes: 3,
+        ..engine
+    };
+    assert!(odd.validate("tidehunter").is_err());
 }
