@@ -2320,19 +2320,23 @@ fn a_lost_acquire_resumes_the_write() {
         .expect("the pooled lease is released");
 }
 
-/// A definitive target connect rejection with no controller present is a
-/// transient break: with every earlier write completed, the write resumes
-/// through the pool.
-#[test]
-fn a_definitive_acquire_rejection_resumes_the_write() {
+/// A leased writer that acknowledged frame 0 and whose next queue open
+/// connects through a controller pool, as the first write after a reopen does.
+struct PooledWriter {
+    client: Client,
+    released: Vec<(u64, crate::distributed::tcp::Receipts)>,
+    pool: Arc<crate::distributed::nvmeof::live_pool::LiveControllerPool>,
+    _dir: tempdir::TempDir,
+}
+
+fn pooled_writer(fixture: &Fixture) -> PooledWriter {
     use crate::distributed::nvmeof::live_connect::LiveConnectTarget;
     use crate::distributed::nvmeof::live_connect::{LiveConnectionRegistry, RegistryMode};
     use crate::distributed::nvmeof::live_namespace::LiveNamespaceAccess;
     use crate::distributed::nvmeof::live_pool::LiveControllerPool;
-    let fixture = Fixture::new(64 * 1024);
-    let mut client = resumed_writer(&fixture);
+    let mut client = resumed_writer(fixture);
     let mut released = Vec::new();
-    submit(&mut client, &fixture, 0);
+    submit(&mut client, fixture, 0);
     client
         .drain_leased_flights(&mut released, None)
         .expect("the first frame completes");
@@ -2373,38 +2377,148 @@ fn a_definitive_acquire_rejection_resumes_the_write() {
     .expect("the fixture member");
     client.set_live_pool(pool.clone());
     client.live_write_local_fixture = false;
-    submit(&mut client, &fixture, 1);
-    client
-        .drain_leased_flights(&mut released, None)
-        .expect("the second frame completes");
-    let (start, cursor, _, _) = client.leased_test_extent_ends().expect("an open extent");
-    let clean = owned_bytes(&client, start, cursor);
     client.live_writer = None;
-    pool.fail_next_connect_rejected_for_test();
-    submit(&mut client, &fixture, 2);
-    client
-        .drain_leased_flights(&mut released, None)
-        .expect("the definitive acquire rejection is resumed");
-    client
-        .settle_leased_extent(&mut released, None)
-        .expect("the owner adopts both later frames");
-    let counts = counters(&fixture);
-    assert_eq!(counts.resume_attempts, 1, "one resume episode");
-    assert_eq!(counts.resume_refused, 0, "the resume was not refused");
+    PooledWriter {
+        client,
+        released,
+        pool,
+        _dir: dir,
+    }
+}
+
+impl PooledWriter {
+    /// Ends the writer's use of the pool, so that it can shut down.
+    fn close(mut self) {
+        self.client.live_writer = None;
+        self.client.live_pool = None;
+        self.pool
+            .shutdown(Instant::now() + PROGRESS_CAP)
+            .expect("the pooled lease is released");
+    }
+
+    fn submit_refused(&mut self, fixture: &Fixture, sequence: u64) -> TcpError {
+        self.client
+            .submit_leased_group(
+                1,
+                vec![fixture.batch(sequence)],
+                &WriteTimeline::default(),
+                2,
+                true,
+                false,
+            )
+            .map(|_| ())
+            .expect_err("every connect is refused")
+    }
+}
+
+/// The owner refuses a few connects of the first write after a reopen (it
+/// cannot allocate a queue pair for a moment): the connect is retried in place,
+/// with no resume, and the write succeeds.
+#[test]
+fn refused_connects_of_a_write_are_retried_without_a_resume() {
+    for refused in [1, 2, 5] {
+        let fixture = Fixture::new(64 * 1024);
+        let mut writer = pooled_writer(&fixture);
+        writer.pool.fail_connects_rejected_for_test(refused);
+        submit(&mut writer.client, &fixture, 1);
+        writer
+            .client
+            .drain_leased_flights(&mut writer.released, None)
+            .expect("the write after the refusals completes");
+        writer
+            .client
+            .settle_leased_extent(&mut writer.released, None)
+            .expect("the owner adopts both frames");
+        assert_eq!(
+            writer.pool.connect_attempts(),
+            refused + 1,
+            "{refused} refusals"
+        );
+        let counts = counters(&fixture);
+        assert_eq!(counts.resume_attempts, 0, "{refused} refusals: {counts:?}");
+        assert!(!writer.client.live_write_failed, "{refused} refusals");
+        assert_released_read_back(&fixture, &writer.released);
+        writer.close();
+    }
+}
+
+/// An owner that refuses every connect makes the write fail by its connect
+/// deadline, and a new authority reads every acknowledged write.
+#[test]
+fn a_write_whose_connects_stay_refused_fails_and_keeps_acknowledged_writes() {
+    let fixture = Fixture::new(64 * 1024);
+    let mut writer = pooled_writer(&fixture);
+    writer
+        .client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .connect_timeout_ms = 100;
+    writer.pool.fail_connects_rejected_for_test(u32::MAX);
+    let error = writer.submit_refused(&fixture, 1);
     assert!(
-        !client.live_write_failed,
-        "a resumed definitive acquire rejection never poisons the writer"
+        error.to_string().contains("connect rejected"),
+        "the failure names the refusal: {error}"
     );
+    assert!(
+        writer.pool.connect_attempts() > 2,
+        "the connect was retried: {}",
+        writer.pool.connect_attempts()
+    );
+    // A new authority recovers the stream of the failed one.
+    let mut recovery = fixture.client();
+    recovery.fence_to(2, Vec::new()).unwrap();
+    let log = fixture
+        .node
+        .inventory
+        .lock()
+        .live_recovery_log(2, 1)
+        .unwrap()
+        .expect("the stream of the first authority");
+    let [(_, receipts)] = writer.released.as_slice() else {
+        panic!("one acknowledged frame: {}", writer.released.len());
+    };
+    let batch = fixture.batch(0);
+    let reference = batch
+        .record_reference(receipts[0].appended().address(), 0)
+        .expect("record reference");
     assert_eq!(
-        owned_bytes(&client, start, cursor),
-        clean,
-        "the written prefix is unchanged"
+        log.read_record(&reference).unwrap(),
+        batch.mutations()[0],
+        "the acknowledged write is returned"
     );
-    assert_released_read_back(&fixture, &released);
-    client.live_writer = None;
-    client.live_pool = None;
-    pool.shutdown(Instant::now() + PROGRESS_CAP)
-        .expect("the pooled lease is released");
+    writer.close();
+}
+
+/// The retries stop when the coordinator lease ends, long before the connect
+/// deadline.
+#[test]
+fn a_lapsed_lease_ends_the_connect_retries() {
+    use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
+    use std::time::Duration;
+    let fixture = Fixture::new(64 * 1024);
+    let mut writer = pooled_writer(&fixture);
+    writer
+        .client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .connect_timeout_ms = 300_000;
+    let validity = Arc::new(LeaseValidity::fresh_for_test());
+    validity.renew_for_test(Duration::from_secs(1));
+    writer.client.set_lease_validity(Arc::clone(&validity));
+    writer.pool.fail_connects_rejected_for_test(u32::MAX);
+    let started = Instant::now();
+    let error = writer.submit_refused(&fixture, 1);
+    assert!(
+        started.elapsed() < PROGRESS_CAP,
+        "the lease, not the connect deadline, ended the retries: {error}"
+    );
+    assert!(
+        Instant::now() >= validity.admitted_until(),
+        "the write failed only when the lease ended: {error}"
+    );
+    writer.close();
 }
 
 /// The episode's ceiling is not the lease: a stamp renewed after the break

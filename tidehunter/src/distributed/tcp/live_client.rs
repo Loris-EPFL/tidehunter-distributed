@@ -1586,6 +1586,9 @@ pub(super) struct LeasedWriter {
     /// it is negative. Test only: a transient CQE result whose rewrite runs.
     #[cfg(test)]
     next_write_result_once: Option<i32>,
+    /// The end of the caller's bound while a close binds a queue: no connect
+    /// retry starts after it.
+    connect_until: Option<std::time::Instant>,
     /// Fail the next queue open with the typed lost-controller error, which is
     /// what a verify of a deleting controller returns before any EIO exists.
     #[cfg(test)]
@@ -2877,6 +2880,13 @@ impl super::Client {
     /// the #405 namespace/controller event watch when available and otherwise
     /// the degraded exponential backoff; no fixed sleep ignores the deadline.
     fn ensure_leased_queue_until(&mut self, deadline: Instant) -> Result<(), super::TcpError> {
+        self.live_leased.connect_until = Some(deadline);
+        let bound = self.retry_leased_queue_until(deadline);
+        self.live_leased.connect_until = None;
+        bound
+    }
+
+    fn retry_leased_queue_until(&mut self, deadline: Instant) -> Result<(), super::TcpError> {
         let mut retry: Option<crate::distributed::nvmeof::live_connect::ConnectRetryWatch> = None;
         let mut backoff = std::time::Duration::from_millis(1);
         loop {
@@ -2985,13 +2995,32 @@ impl super::Client {
             .as_ref()
             .ok_or_else(|| super::TcpError::new("live controller pool unavailable"))?;
         let deadline = Instant::now() + Duration::from_millis(config.connect_timeout_ms);
-        let acquired = pool.acquire_shared(
-            &target,
-            &config.host_nqn,
-            config.host_id,
-            LiveNamespaceAccess::ReadWrite,
-            Some(self.connected_status().incarnation),
-            deadline,
+        let retry_end = self
+            .live_leased
+            .connect_until
+            .map_or(deadline, |until| deadline.min(until));
+        let incarnation = self.connected_status().incarnation;
+        // A refused connect sent nothing: retry it here, while the lease lets
+        // this writer act as the owner's client.
+        let acquired = crate::distributed::nvmeof::live_connect::retry_refused_connect(
+            &target.nqn,
+            || match &self.lease_validity {
+                Some(validity) => validity
+                    .ensure_writable(self.expected.partition)
+                    .ok()
+                    .map(|()| retry_end.min(validity.admitted_until())),
+                None => Some(retry_end),
+            },
+            || {
+                pool.acquire_shared(
+                    &target,
+                    &config.host_nqn,
+                    config.host_id,
+                    LiveNamespaceAccess::ReadWrite,
+                    Some(incarnation),
+                    deadline,
+                )
+            },
         );
         let (lease, acquisition, _) = match acquired {
             Ok(found) => found,

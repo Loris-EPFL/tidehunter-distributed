@@ -828,8 +828,15 @@ impl LiveControllerPool {
     /// Test only: arm one definitive target rejection on the next connect.
     #[cfg(test)]
     pub(crate) fn fail_next_connect_rejected_for_test(&self) {
+        self.fail_connects_rejected_for_test(1);
+    }
+
+    /// Test only: arm a definitive target rejection on each of the next
+    /// `count` connects; replaces what is still armed.
+    #[cfg(test)]
+    pub(crate) fn fail_connects_rejected_for_test(&self, count: u32) {
         self.inject_connect_rejected
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .store(count, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Retire every durable intent whose target NQN matches `predicate` and

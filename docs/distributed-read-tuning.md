@@ -56,6 +56,26 @@ reads for that long, but not the other owners' own rings.
   `archive_io_queues` to the granted count, and `queue_geometry.io_queues` too
   if it is higher.
 
+### Memory on a storage owner
+
+A new RDMA queue pair needs contiguous memory on the owner: with irdma and
+queue size 128, a 2 MiB block. An owner whose page cache fills memory can lack
+one for a moment. The kernel then logs `nvmet_rdma: failed to create_qp
+ret= -12` and the coordinator sees `Connection reset by peer` on the connect.
+Raise `vm.min_free_kbytes` on the owner to keep such blocks free; no value is
+measured here.
+
+The coordinator retries a refused connect (`ECONNRESET`, `ECONNREFUSED`,
+`ENOMEM`), with a backoff of 1 to 100 ms, and logs `live controller connect
+refused, retrying` once per series:
+
+- writes: at the first write, on a resume and when the writer moves to a new
+  subsystem, until `connect_timeout_ms` passes or the coordinator lease ends;
+- the archive connects of an open, until `connect_timeout_ms` passes.
+
+A refused connect of a read during operation is not retried: that read fails
+with a transient error, and the database stays open.
+
 ## 4. Find the limit
 
 - Network: keys/s x value size against the NIC rate.
