@@ -664,7 +664,6 @@ def verify_fleet(config, clients, *, terminating=False, starting=False):
     r = config['platform']['runtime']
     if not isinstance(r.get('machine_type'), str) or r['machine_type'] not in LOCAL_SSD_COUNTS:
         raise RuntimeSafetyError('machine type must have an admitted local SSD layout')
-    expected_ssds = LOCAL_SSD_COUNTS[r['machine_type']]
     placement = r.get('placement_policy')
     if placement is not None:
         region = r['fleet'][0]['zone'].rsplit('-', 1)[0]
@@ -677,6 +676,8 @@ def verify_fleet(config, clients, *, terminating=False, starting=False):
             raise RuntimeSafetyError('live placement policy differs from admitted identity')
     observed = {}
     for host in r['fleet']:
+        machine = host.get('machine_type', r['machine_type'])
+        expected_ssds = LOCAL_SSD_COUNTS[machine]
         instance = clients['platform'].request('GET', f'beta/zones/{host["zone"]}/instances/{host["name"]}')
         meta = {item['key']: item.get('value') for item in instance.get('metadata', {}).get('items', [])}
         schedule = instance.get('scheduling', {})
@@ -693,7 +694,7 @@ def verify_fleet(config, clients, *, terminating=False, starting=False):
             or _deadline(meta.get('bench-expiry')) != _deadline(r['deadline_utc'])
             or schedule.get('instanceTerminationAction') != 'DELETE'
             or _deadline(schedule.get('terminationTime')) != _deadline(r['deadline_utc'])
-            or instance.get('machineType', '').split('/')[-1] != r['machine_type']
+            or instance.get('machineType', '').split('/')[-1] != machine
             or len(networks) != 2 or networks[0].get('networkIP') != host['internal_ip']
             or networks[1].get('networkIP') != host['rdma_ip']
             or networks[0].get('nicType') != 'GVNIC' or networks[1].get('nicType') != 'IRDMA'
@@ -1209,7 +1210,10 @@ def _controller_config(runtime, *, package_root=None):
                 'rdma_address': item['rdma_ip']}
     nodes = [{**host(item), 'index': i} for i, item in enumerate(raw_hosts[1:])]
     region = raw_hosts[0]['zone'].rsplit('-', 1)[0]
-    cpus = int(runtime['machine_type'].rsplit('-', 1)[-1])
+    # The coordinator is the application machine; the first other host stores.
+    cpus = int(raw_hosts[0].get('machine_type', runtime['machine_type']).rsplit('-', 1)[-1])
+    server_cpus = (int(raw_hosts[1].get('machine_type', runtime['machine_type']).rsplit('-', 1)[-1])
+                   if len(raw_hosts) > 1 else cpus)
     # The W4 paper replica caps no host: an owner gets the host RAM minus the
     # host reserve, not the 16 GiB campaign default. At 16 GiB every owner of
     # the distributed 64 B fill reached its cap, re-read 24-43 GB from disk,
@@ -1223,7 +1227,7 @@ def _controller_config(runtime, *, package_root=None):
     fleet = {'schema_version': 1, 'run_id': runtime['run_id'], 'provider': 'gcp', 'replication_factor': 1,
              'qualification_only': False, 'data_root': RUN_DATA_ROOT + '/' + runtime['run_id'],
              'region': region, 'instance_type': runtime['machine_type'], 'coordinator': host(raw_hosts[0]), 'nodes': nodes,
-             'server_cpus': cpus, 'client_cpus': cpus, 'server_memory_mib': server_memory_mib,
+             'server_cpus': server_cpus, 'client_cpus': cpus, 'server_memory_mib': server_memory_mib,
              'client_memory_mib': client_memory_mib}
     if 'valkey_rdma' in runtime['spec']['backends']:
         fleet['valkey_rdma_package'] = True

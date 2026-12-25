@@ -256,14 +256,17 @@ def fleet_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_s
         address = ipaddress.IPv4Address(member.get('rdma_ip'))
         if address.is_loopback or address.is_multicast or address.is_unspecified:
             raise ValueError('invalid fleet RDMA address')
-        normalized.append({'name': name, 'id': instance_id, 'rdma_ip': str(address)})
+        normalized.append({'name': name, 'id': instance_id, 'rdma_ip': str(address),
+                           **({'machine_type': member['machine_type']}
+                              if 'machine_type' in member else {})})
     for key in ('name', 'id', 'rdma_ip'):
         if len({member[key] for member in normalized}) != len(normalized):
             raise ValueError('fleet members must have distinct identities and RDMA addresses')
     if not solo:
         pair_startup_script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256,
                             normalized[1]['name'], normalized[1]['rdma_ip'], rdma_device,
-                            peer_instance_id=normalized[1]['id'], machine_type=machine_type,
+                            peer_instance_id=normalized[1]['id'],
+                            machine_type=normalized[0].get('machine_type', machine_type),
                             live_transports=live_transports, live_spdk=live_spdk)
     extra = {'qualification_profile': 'focused', 'selection': selection} if qualification_profile == 'focused' else {}
     return _script(bucket, run_id, source_sha256, deadline_utc, manifest_sha256, 'fleet',
@@ -632,6 +635,8 @@ def _fleet_guest(cfg, package, deadline, store, own, identity, metadata):
     index = matches[0]
     host_identity = {**identity, 'instance_name': own, 'instance_id': own_id}
     prefix = 'runs/' + cfg['run_id'] + '/qualification/' + own + '/'
+    # A role-typed fleet's members carry their own machine type.
+    cfg = {**cfg, 'machine_type': cfg['members'][index].get('machine_type', cfg['machine_type'])}
     nvmet_fix = _fleet_phase(deadline, 300,
                              lambda end: _fleet_nvmet_fix(package, cfg, own, own_id, metadata))
     proof = _fleet_phase(deadline, 900, lambda end: _bake(package, cfg, end, store))
