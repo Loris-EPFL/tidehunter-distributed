@@ -2709,6 +2709,9 @@ impl super::Client {
             .live_leased
             .close_deadline
             .unwrap_or_else(|| Instant::now() + self.timeout);
+        // Every queue open of this close, a resumed one included, retries a
+        // refused connect no longer than the close.
+        let outer_deadline = self.live_leased.close_deadline.replace(close_deadline);
         let result = self.leased_step(BreakKind::Session, "close_extent", |client| {
             client.ensure_leased_healthy()?;
             client.drain_leased_flights(released, timeline)?;
@@ -2756,6 +2759,7 @@ impl super::Client {
             }
             Ok(())
         });
+        self.live_leased.close_deadline = outer_deadline;
         // The close owns the control slot: a queued adoption intent is moot.
         self.live_leased.pending_intent = None;
         if result.is_err() {
@@ -2880,6 +2884,8 @@ impl super::Client {
         let mut retry: Option<crate::distributed::nvmeof::live_connect::ConnectRetryWatch> = None;
         let mut backoff = std::time::Duration::from_millis(1);
         loop {
+            // A close whose lease ended connects no more.
+            self.check_lease()?;
             if Instant::now() >= deadline {
                 return Err(super::TcpError::with_kind(
                     std::io::ErrorKind::TimedOut,
@@ -2985,13 +2991,33 @@ impl super::Client {
             .as_ref()
             .ok_or_else(|| super::TcpError::new("live controller pool unavailable"))?;
         let deadline = Instant::now() + Duration::from_millis(config.connect_timeout_ms);
-        let acquired = pool.acquire_shared(
-            &target,
-            &config.host_nqn,
-            config.host_id,
-            LiveNamespaceAccess::ReadWrite,
-            Some(self.connected_status().incarnation),
-            deadline,
+        // A close retries no longer than its own deadline.
+        let retry_end = self
+            .live_leased
+            .close_deadline
+            .map_or(deadline, |close| deadline.min(close));
+        let incarnation = self.connected_status().incarnation;
+        // A refused connect sent nothing: retry it here, while the lease lets
+        // this writer act as the owner's client.
+        let acquired = crate::distributed::nvmeof::live_connect::retry_refused_connect(
+            &target.nqn,
+            || match &self.lease_validity {
+                Some(validity) => validity
+                    .ensure_writable(self.expected.partition)
+                    .ok()
+                    .map(|()| retry_end.min(validity.admitted_until())),
+                None => Some(retry_end),
+            },
+            || {
+                pool.acquire_shared(
+                    &target,
+                    &config.host_nqn,
+                    config.host_id,
+                    LiveNamespaceAccess::ReadWrite,
+                    Some(incarnation),
+                    deadline,
+                )
+            },
         );
         let (lease, acquisition, _) = match acquired {
             Ok(found) => found,
@@ -3187,11 +3213,6 @@ impl super::Client {
         self.ensure_leased_healthy()?;
         let mut attempt = 1u32;
         loop {
-            // Phase 2 self-fence: the lease is the authority on the right to
-            // write, and a resume consumes part of the window the first check
-            // ran in, so every attempt re-reads it. One `Acquire` load, and the
-            // loop runs once on the unresumed path.
-            self.check_lease()?;
             // Binding the queue verifies the opened namespace and controller.
             // A controller the kernel stopped is a data break like a failed
             // submission, so it takes the same resume before any frame exists.
@@ -3222,6 +3243,11 @@ impl super::Client {
                 len,
                 deadline,
             };
+            // Phase 2 self-fence: the lease is the authority on the right to
+            // write. It is read directly before the write, because a resume or
+            // a queue bind that retried its connect consumes the window. One
+            // `Acquire` load, and the loop runs once on the unresumed path.
+            self.check_lease()?;
             match self.write_frame(write, seal) {
                 Ok(()) => {
                     let submitted_at = Instant::now();

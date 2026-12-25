@@ -1242,6 +1242,40 @@ fn definitive_connect_rejection_resolves_absent_and_retry_succeeds() {
     .unwrap();
     let pool = LiveControllerPool::new(registry.clone(), 2, 1).unwrap();
     let target = fixture_target("nqn.2026-01.test:definitive-reject", 1, [1; 16], 4096);
+    // The retry of a refused connect through the real connect path: the errno
+    // of the fabrics write reaches the classification, and a refused attempt
+    // leaves nothing that stops the next one.
+    registry.fail_next_connect_rejected();
+    registry.fail_next_connect_rejected();
+    let mut retries = 1;
+    let refused = crate::distributed::nvmeof::live_connect::retry_refused_connect(
+        &target.nqn,
+        || {
+            // Asked before and after the one wait.
+            retries += 1;
+            (retries <= 3).then(|| Instant::now() + PROGRESS_CAP)
+        },
+        || {
+            pool.acquire_shared(
+                &target,
+                HOST,
+                [2; 16],
+                LiveNamespaceAccess::ReadWrite,
+                None,
+                Instant::now() + PROGRESS_CAP,
+            )
+        },
+    );
+    let refused = match refused {
+        Ok(_) => panic!("both armed connects are refused"),
+        Err(error) => error,
+    };
+    assert!(
+        crate::distributed::nvmeof::live_connect::is_refused_connect(&refused),
+        "{refused}"
+    );
+    assert_eq!(pool.connect_attempts(), 2, "one retry: {refused}");
+
     registry.fail_next_connect_rejected();
     let deadline = Instant::now() + PROGRESS_CAP;
     let error = match pool.acquire_shared(
