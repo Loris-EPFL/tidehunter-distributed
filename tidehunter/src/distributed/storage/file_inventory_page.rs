@@ -11,7 +11,7 @@ use crate::distributed::remote_db::file_inventory::{
 };
 
 /// Stream state that classifies files. Compared before and after enumeration.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 struct StreamSnapshot {
     healthy: bool,
     live: bool,
@@ -23,10 +23,10 @@ struct StreamSnapshot {
     /// File index and adopted end of the open extent.
     open_adopted: Option<(u64, u64)>,
     processed_end: u64,
-    root: Option<(u64, u64, u64)>,
-    /// Retired files of the WAL root; `None` without a root, when no file has
-    /// been retired (the root is the only retirement record).
-    retired: Option<RetiredFiles>,
+    /// The WAL root of the snapshot, the source of everything the page says
+    /// about it: generation, ends, seals and retired files (the root is the
+    /// only retirement record).
+    root: Option<Arc<WalRoot>>,
 }
 
 impl StreamSnapshot {
@@ -38,8 +38,14 @@ impl StreamSnapshot {
             && self.allocator.map(|at| at / wal_file_bytes)
                 == other.allocator.map(|at| at / wal_file_bytes)
             && self.leased == other.leased
-            && self.root.map(|root| root.0) == other.root.map(|root| root.0)
-            && self.retired == other.retired
+            && self
+                .root
+                .as_ref()
+                .map(|root| (root.generation, &root.retired))
+                == other
+                    .root
+                    .as_ref()
+                    .map(|root| (root.generation, &root.retired))
     }
 }
 
@@ -71,11 +77,7 @@ impl PartitionLog {
             leased,
             open_adopted,
             processed_end: state.appended_end,
-            root: state
-                .wal_root
-                .as_ref()
-                .map(|root| (root.generation, root.scan_from, root.synced_end)),
-            retired: state.wal_root.as_ref().map(|root| root.retired.clone()),
+            root: state.wal_root.clone(),
         }
     }
 
@@ -87,6 +89,17 @@ impl PartitionLog {
         &self,
         after: Option<u64>,
         limit: usize,
+    ) -> Result<(FileInventoryReply, Option<u64>), StorageError> {
+        self.file_inventory_page_hooked(after, limit, || {})
+    }
+
+    /// [`Self::file_inventory_page`]; tests run `snapshot_taken` directly after
+    /// the second stream snapshot, where the sealer may run.
+    pub(super) fn file_inventory_page_hooked(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+        snapshot_taken: impl FnOnce(),
     ) -> Result<(FileInventoryReply, Option<u64>), StorageError> {
         if limit == 0
             || limit
@@ -160,17 +173,15 @@ impl PartitionLog {
             ));
         }
         let after_snapshot = self.capacity_snapshot();
+        snapshot_taken();
         let stable = before.same_classification(&after_snapshot, bytes) && !vanished;
-        // Seals are only added between snapshots, and each is durable: an
-        // exact inode match reports a valid seal even if taken later.
-        let seals = self.state.lock().wal_root.clone();
+        // Seals and `wal_synced_end` come from this one root: the sealer may
+        // install a newer one at any time, whose seals end above it.
+        let root = after_snapshot.root.as_deref();
         let mut rows = Vec::with_capacity(observed.len());
         for (offset, device, inode, logical_bytes, allocated_bytes) in observed {
-            let retired = after_snapshot
-                .retired
-                .as_ref()
-                .is_some_and(|retired| retired.contains(offset));
-            let seal = seals.as_ref().and_then(|root| {
+            let retired = root.is_some_and(|root| root.retired.contains(offset));
+            let seal = root.and_then(|root| {
                 root.sealed_files
                     .binary_search_by_key(&offset, |seal| seal.start)
                     .ok()
@@ -203,9 +214,9 @@ impl PartitionLog {
                 partition: config.partition,
                 source_generation: config.inventory.epoch,
                 owner_incarnation: [0; 16],
-                owner_root_generation: after_snapshot.root.map(|root| root.0),
-                wal_scan_from: after_snapshot.root.map(|root| root.1),
-                wal_synced_end: after_snapshot.root.map(|root| root.2),
+                owner_root_generation: root.map(|root| root.generation),
+                wal_scan_from: root.map(|root| root.scan_from),
+                wal_synced_end: root.map(|root| root.synced_end),
                 processed_end: after_snapshot.processed_end,
                 stable,
                 value_wal_unlinks: 0,
