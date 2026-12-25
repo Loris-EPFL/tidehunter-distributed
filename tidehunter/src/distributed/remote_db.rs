@@ -595,6 +595,11 @@ impl RemoteDatabaseConfig {
     /// Without a live route the value is [`Self::timeout`]. This document
     /// requires `live_nvme`, so the configured timeout still shows through
     /// whenever it exceeds the transport budget.
+    ///
+    /// A write whose controller connect the owner refuses retries it for up to
+    /// two `live_nvme.connect_timeout_ms` before it fails. Set
+    /// [`Self::timeout`] above that, or a caller can see an unknown outcome
+    /// while the connect is still retried.
     pub fn effective_outcome_timeout(&self) -> Duration {
         const TRANSPORT_MARGIN: Duration = Duration::from_secs(1);
         self.timeout.max(
