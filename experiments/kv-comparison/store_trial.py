@@ -132,6 +132,58 @@ STORES = {
 }
 TRIAL_STORES = ("tidehunter", "kvrocks", "kvrocks-blob", "tikv")
 
+# What a server host may use beside the store's share, page cache included:
+# the kernel, the OS and the container runtime.
+MEMORY_ALLOWANCE_MIB = 6 * 1024
+# Values this small give each disk store a third of the memory, so that at most
+# about half of the data set fits.
+SMALL_MEMORY_VALUE_SIZE = 256
+
+
+def scale_of(store, value_size):
+    """The divisor of a store's memory at one value size. Valkey keeps its
+    memory: it is the reference that holds everything there."""
+    reference = STORES[store]["kind"] == "valkey"
+    return 3 if value_size == SMALL_MEMORY_VALUE_SIZE and not reference else 1
+
+
+def memory_plan(store, value_size):
+    """The memory of each storage host and of the coordinator, page cache
+    included. TideHunter's three owners and coordinator have together what the
+    three server stores' containers have. The single-machine reference has that
+    total on its one machine."""
+    scale = scale_of(store, value_size)
+    owner = TIDEHUNTER_OWNER_MEMORY_MIB // scale
+    coordinator = TIDEHUNTER_COORDINATOR_MEMORY_MIB // scale
+    kind = STORES[store]["kind"]
+    if kind == "tidehunter":
+        return {"server_memory_mib": owner, "coordinator_memory_mib": coordinator}
+    total = STORAGE_HOSTS * owner + coordinator
+    if kind == "single":
+        return {"server_memory_mib": total, "coordinator_memory_mib": total}
+    server = STORES[store].get("memory_mib", SERVER_MEMORY_MIB) // scale
+    return {"server_memory_mib": server, "coordinator_memory_mib": coordinator}
+
+
+def scaled_settings(store, value_size):
+    """The settings that replace the store's own at a smaller memory: its caches
+    keep their share of it."""
+    if scale_of(store, value_size) == 1:
+        return {}
+    server = memory_plan(store, value_size)["server_memory_mib"]
+    kind = STORES[store]["kind"]
+    if kind == "kvrocks":
+        return {"rocksdb.block_cache_size": str(server // 3)}
+    if kind == "tikv":
+        return {"storage.block-cache.capacity": f"{server * 2 // 5}MiB"}
+    if kind == "garnet":
+        # The index needs about 64 bytes per 7 keys of a server's third.
+        return {"--memory": "8g", "--index": "1g", "--readcache-memory": "1g", "--aof-memory": "256m"}
+    if kind == "aerospike":
+        # Per data file.
+        return {"namespace.storage-engine.max-write-cache": str(128 * 1024**2)}
+    return {}
+
 # Lowest rate, in calls per second, that a correctly set up store reaches in a
 # 64-caller cell; far below the published figures of section 10. A rate below it
 # means wrong settings.
@@ -157,6 +209,11 @@ def limits(test=None, fill_floor=MIN_FILL_KEYS_PER_SECOND, memory_mib=SERVER_MEM
               "blob_wait_seconds": 600,
               # Zero but where the servers share one machine (Aerospike's ports).
               "port_stride": 0,
+              # "" reads and sets the machine's memory; "off" leaves it alone (a
+              # desktop is shared); a directory holds stand-in files.
+              "memory_root": "",
+              # How long a store may take to finish compacting after its fill.
+              "settle_seconds": 900,
               "settings": {}, "wrong_settings": {}}
     unknown = set(test or {}) - set(values)
     if unknown:
@@ -230,14 +287,24 @@ def queue_read_cells(queues):
             for cell in (_cell("read", 64), _cell("read", 16, batch=16))]
 
 
+# Read once after the writes without a reopen: the data was just written.
+RECENT_READ = {**_cell("read", 64), "name": "read-c64-recent"}
+
+
 def block_cells(value_size):
-    """The cells of one value size after the trial (plan section 12)."""
-    if value_size != 4096:
-        return ([_cell(op, 16) for op in ("read", "write")]
-                + [_cell(op, 16, batch=16) for op in ("read", "write")])
-    cells = [_cell(op, callers) for op in ("read", "write", "mixed") for callers in (1, 16, 32, 64)]
-    cells += [_cell(op, 16, batch=size) for op in ("read", "write") for size in (4, 16, 32, 64)]
-    return cells + [_cell("write", 64, LONG_OVERWRITE_SECONDS)]
+    """The cells of one value size: the reads first, on the data as filled and
+    settled, then what writes."""
+    if value_size > 4096:
+        return [_cell("read", 16), _cell("read", 16, batch=16),
+                _cell("write", 16), _cell("write", 16, batch=16)]
+    sizes = (4, 16, 32, 64)
+    cells = ([_cell("read", callers) for callers in (1, 16, 32, 64)]
+             + [_cell("read", 16, batch=size) for size in sizes]
+             + [_cell(op, callers) for op in ("write", "mixed") for callers in (1, 16, 32, 64)]
+             + [_cell("write", 16, batch=size) for size in sizes])
+    if value_size == 4096:
+        cells.append(_cell("write", 64, LONG_OVERWRITE_SECONDS))
+    return cells
 
 
 def kvrocks_config(settings, address):

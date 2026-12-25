@@ -614,7 +614,14 @@ impl RunConfig {
                     "each phases.cells entry needs a distinct file-safe name, positive seconds and a mix without deletes or missing reads",
                 );
             }
-            self.cell_config(cell).validate()?;
+            let mut one = self.cell_config(cell);
+            // Verifying an existing dataset only reads, but the cells that follow
+            // may write what it verified: judge them as after a preload.
+            if one.phases.verify_existing_dataset {
+                one.phases.verify_existing_dataset = false;
+                one.phases.preload = true;
+            }
+            one.validate()?;
         }
         Ok(())
     }

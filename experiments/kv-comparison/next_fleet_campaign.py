@@ -743,8 +743,9 @@ def cloud_spec(selection, drops=()):
         spec["case_telemetry"] = True
     if _compares_stores(fleet) and fleet["owners"]:
         import store_trial
-        spec["fleet_memory_mib"] = store_trial.TIDEHUNTER_OWNER_MEMORY_MIB
-        spec["client_memory_mib"] = store_trial.TIDEHUNTER_COORDINATOR_MEMORY_MIB
+        memory = store_trial.memory_plan("tidehunter", fleet.get("value_size", 4096))
+        spec["fleet_memory_mib"] = memory["server_memory_mib"]
+        spec["client_memory_mib"] = memory["coordinator_memory_mib"]
     if fleet["host_setup"] is not None:
         spec["host_setup"] = {"apply": True,
                               "dirty_bytes": 2 * fair_campaign.GIB,

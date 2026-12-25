@@ -961,6 +961,29 @@ fn existing_dataset_verification_requires_read_only_owned_namespace() {
     );
 }
 
+#[test]
+fn a_cell_may_write_the_dataset_that_was_verified_first() {
+    let mut config = config();
+    config.phases.preload = false;
+    config.phases.verify_existing_dataset = true;
+    config.key_namespace_hex = Some("09090909090909090909090909090909".into());
+    config.phases.warmup_operations = 0;
+    config.phases.cells = vec![CellConfig {
+        name: "overwrite".to_owned(),
+        concurrency: 1,
+        seconds: 1,
+        mix: OperationMix {
+            put: 1,
+            ..OperationMix::default()
+        },
+        batch_size: None,
+    }];
+    config.validate().unwrap();
+    // The run's own mix still may not write.
+    config.workload.mix.put = 1;
+    assert!(config.validate().is_err());
+}
+
 /// Caller dispatch is opt-in per cell and only meaningful in closed loop; the
 /// default keeps every earlier cell on the worker path.
 #[test]

@@ -129,7 +129,12 @@ class Matrix(unittest.TestCase):
 
     def test_the_4_kib_case_has_every_cell_three_times_and_one_long_overwrite(self):
         cells = store_matrix.cells_of(4096, "tidehunter")
-        self.assertEqual(len(cells), 20 * 3 + 1)
+        self.assertEqual(len(cells), 20 * 3 + 2)
+        # Every read of the settled data comes before the first write.
+        writes = [bool(cell["mix"]["put"] or cell["mix"]["put_batch"]) for cell in cells]
+        self.assertEqual(writes.index(True), 8 * 3)
+        self.assertEqual(cells[-2]["name"], "read-c64-recent")
+        self.assertEqual(store_matrix.cells_of(1024, "tidehunter"), cells[:-1])
         self.assertEqual(cells[-1]["seconds"], 1800)
         self.assertEqual({cell.get("batch_size") for cell in cells}, {None, 4, 16, 32, 64})
         # A store whose batch is not atomic runs the same cells, and says so.
@@ -139,7 +144,7 @@ class Matrix(unittest.TestCase):
 
     def test_valkey_holds_less_than_its_memory_and_only_where_it_must(self):
         self.assertEqual(store_matrix.jemalloc_class(4096 + 8), 5120)
-        self.assertEqual(store_matrix.valkey_keys(256), 125_000_000)
+        self.assertEqual(store_matrix.valkey_keys(256), 250_000_000)
         for size in (1024, 4096, 65536):
             keys = store_matrix.valkey_keys(size)
             used = keys * (store_matrix.jemalloc_class(size + 8) + 128)
@@ -160,7 +165,9 @@ class MatrixFleets(unittest.TestCase):
             self.assertEqual(jobs[0]["image_stores"], fleet["cases"])
             campaign = next_fleet_campaign.fair_campaign.fair_budget_document(
                 budget, selection=selection)["campaign"]
-            self.assertEqual(campaign["watch_stop_usd"], 0.0, selection)
+            # A GO sets the stop to the comparison's cap, for this fleet only.
+            self.assertEqual((campaign["cap_usd"], campaign["watch_stop_usd"]),
+                             (1051.0, 0.0), selection)
 
 
 class Observer(unittest.TestCase):
@@ -168,6 +175,60 @@ class Observer(unittest.TestCase):
         import qualify_observer_matrix
         for selection in (next_fleet_campaign.TRIAL, *next_fleet_campaign.MATRIX):
             qualify_observer_matrix.qualify_jobs(next_fleet_campaign.cells_for(selection))
+
+
+class Memory(unittest.TestCase):
+    def stand_in(self, directory, huge_pages):
+        (directory / "meminfo").write_text(
+            "MemTotal: 125178600 kB\nMemFree: 46826752 kB\nCached: 75088444 kB\n"
+            f"HugePages_Total: {huge_pages}\nHugepagesize: 2048 kB\n")
+        return {"memory_root": str(directory), "share_mib": 33 * 1024, "min_free_mib": 1024}
+
+    def test_a_short_reservation_stops_the_case(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            request = self.stand_in(directory, 0)
+            with self.assertRaisesRegex(RuntimeError, "short huge page reservation"):
+                store_trial_host.reserve(request)
+            wanted = int((directory / "nr_hugepages").read_text())
+            # All but the share, the OS's 4 GiB and the free floor.
+            self.assertEqual(wanted, (125178600 - 38 * 1024 * 1024) // 2048)
+            got = store_trial_host.reserve(self.stand_in(directory, wanted))
+            self.assertEqual(got["pages"], wanted)
+
+    def test_page_cache_beyond_the_share_is_found(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            # The owner of the first trial: 75 GiB of cached data, nothing reserved.
+            row = store_trial_host.memory(self.stand_in(Path(temporary), 0))
+        problems = store_trial_case.memory_problems([(0, 33 * 1024, row)])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("host 1", problems[0])
+        self.assertEqual(store_trial_case.memory_problems([(0, 80 * 1024, row)]), [])
+
+    def test_the_stores_have_the_same_memory_in_total(self):
+        for size in (256, 4096):
+            tidehunter = store_trial.memory_plan("tidehunter", size)
+            total = 3 * tidehunter["server_memory_mib"] + tidehunter["coordinator_memory_mib"]
+            servers = 3 * store_trial.memory_plan("kvrocks", size)["server_memory_mib"]
+            self.assertLess(abs(total - servers), servers * 0.01)
+            single = store_trial.memory_plan("tidehunter-single", size)
+            self.assertEqual(single["coordinator_memory_mib"], total)
+        self.assertEqual(store_trial.memory_plan("valkey", 256)["server_memory_mib"],
+                         store_trial.memory_plan("valkey", 4096)["server_memory_mib"])
+
+
+class Reopen(unittest.TestCase):
+    def test_only_a_refused_connect_before_the_first_cell_is_tried_again(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "client.log").write_text("Tidehunter error: a wrong value")
+            self.assertFalse(store_trial_case.refused_connect(directory))
+            (directory / "client.log").write_text(
+                f"stage=live_group: {store_trial_case.REFUSED_CONNECT}: reset by peer")
+            self.assertTrue(store_trial_case.refused_connect(directory))
+            (directory / "result").mkdir()
+            (directory / "result/live.prom").write_text('a{phase="measurement"} 1\n')
+            self.assertFalse(store_trial_case.refused_connect(directory))
 
 
 class Queues(unittest.TestCase):

@@ -4218,7 +4218,8 @@ def guest_operation(config, request, clients, *, local_mode=None):
         return observed
     if action == "store_trial":
         operation = request["operation"]
-        if operation not in ("images", "start", "cluster", "settings", "blobs", "net", "stop"):
+        if operation not in ("images", "start", "cluster", "settings", "blobs", "net", "stop",
+                             "reserve", "release", "memory", "compaction", "compact"):
             raise SafetyError("invalid store comparison operation")
         script = Path(config["repository_root"]) / "experiments/kv-comparison/store_trial_host.py"
         with tempfile.NamedTemporaryFile("w", suffix=".json") as stream:

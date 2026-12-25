@@ -274,6 +274,142 @@ def blob_bytes(request):
                               for path in (directory / "data").rglob("*") if path.is_file())}
 
 
+def memory_files(request):
+    """`(meminfo, huge page knob, is the machine's own)`, or None when this run
+    leaves memory alone."""
+    root = request["memory_root"]
+    if root == "off":
+        return None
+    if root:
+        return Path(root) / "meminfo", Path(root) / "nr_hugepages", False
+    return Path("/proc/meminfo"), Path("/proc/sys/vm/nr_hugepages"), True
+
+
+def meminfo(path):
+    """`/proc/meminfo` in KiB (huge page counts are plain numbers)."""
+    values = {}
+    for line in path.read_text().splitlines():
+        name, _, rest = line.partition(":")
+        values[name] = int(rest.split()[0])
+    return values
+
+
+# Where the value of `vm.min_free_kbytes` from before a reservation is kept.
+MIN_FREE_SAVED = Path("/run/store-trial-min-free")
+MIN_FREE = Path("/proc/sys/vm/min_free_kbytes")
+# Normal memory the kernel and the OS need beside a store's share.
+HOST_OS_MIB = 4 * 1024
+
+
+def drop_caches():
+    subprocess.run(["sync"], check=True, timeout=600)
+    Path("/proc/sys/vm/drop_caches").write_text("3")
+
+
+def reserve(request):
+    """Leave this host `share_mib` of normal memory beside the OS's, page cache
+    included, by reserving the rest as huge pages. A short reservation fails."""
+    files = memory_files(request)
+    if files is None:
+        return {"off": True}
+    info_path, knob, own = files
+    info = meminfo(info_path)
+    min_free = request["min_free_mib"]
+    keep = (request["share_mib"] + HOST_OS_MIB + min_free) * 1024
+    pages = max(0, (info["MemTotal"] - keep) // info["Hugepagesize"])
+    if own:
+        if min_free:
+            if not MIN_FREE_SAVED.exists():
+                MIN_FREE_SAVED.write_text(MIN_FREE.read_text())
+            MIN_FREE.write_text(str(max(min_free * 1024, int(MIN_FREE_SAVED.read_text()))))
+        drop_caches()
+        Path("/proc/sys/vm/compact_memory").write_text("1")
+    knob.write_text(str(pages))
+    got = meminfo(info_path)["HugePages_Total"]
+    if got < 0.98 * pages:
+        raise RuntimeError(f"short huge page reservation: {got} of {pages} pages")
+    return {"pages": pages, "got": got, "share_mib": request["share_mib"]}
+
+
+def compact(request):
+    """Join free memory into large blocks, which new RDMA queue pairs need."""
+    files = memory_files(request)
+    if files is None or not files[2]:
+        return {"off": True}
+    Path("/proc/sys/vm/compact_memory").write_text("1")
+    return {"compacted": True}
+
+
+def release(request):
+    """Give the reserved pages back and empty the page cache."""
+    files = memory_files(request)
+    if files is None:
+        return {"off": True}
+    info_path, knob, own = files
+    knob.write_text("0")
+    if own:
+        if MIN_FREE_SAVED.exists():
+            MIN_FREE.write_text(MIN_FREE_SAVED.read_text())
+            MIN_FREE_SAVED.unlink()
+        drop_caches()
+    left = meminfo(info_path)["HugePages_Total"]
+    if left:
+        raise RuntimeError(f"{left} huge pages stay reserved")
+    return {"pages": 0}
+
+
+def memory(request):
+    """What the whole machine holds: everything but free memory and the
+    reserved pages, so page cache and kernel memory count."""
+    files = memory_files(request)
+    if files is None:
+        return {"off": True}
+    info = meminfo(files[0])
+    reserved = info["HugePages_Total"] * info["Hugepagesize"]
+    return {"used_mib": (info["MemTotal"] - info["MemFree"] - reserved) // 1024,
+            "cached_mib": info.get("Cached", 0) // 1024, "huge_pages": info["HugePages_Total"],
+            "total_mib": info["MemTotal"] // 1024}
+
+
+def compaction(request):
+    """The unfinished background work a running server reports."""
+    checked(request)
+    address = request["address"]
+    kind = store_trial.STORES[request["store"]]["kind"]
+    raw, idle = {}, True
+    if kind == "kvrocks":
+        text = industry_service.request(f"{address}:6379", "INFO")
+        for line in text.splitlines():
+            if ("compaction" in line or "flush" in line) and ":" in line:
+                name, _, value = line.partition(":")
+                raw[name] = value.strip()
+        idle = all(value == "0" for name, value in raw.items() if "running" in name)
+    elif kind == "tikv":
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://{address}:20180/metrics", timeout=30) as response:
+            text = response.read(64 * 1024 * 1024).decode()
+        running = 0.0
+        for line in text.splitlines():
+            if 'db="kv"' in line and line.startswith(("tikv_engine_pending_compaction_bytes",
+                                                      "tikv_engine_num_immutable_mem_table",
+                                                      "tikv_engine_running_compactions",
+                                                      "tikv_engine_running_flushes")):
+                name, _, value = line.rpartition(" ")
+                raw[name] = value
+                if "running" in name:
+                    running += float(value)
+        idle = running == 0
+    elif kind == "aerospike":
+        namespace = f"namespace/{aerospike_store.NAMESPACE}"
+        service_port = aerospike_store.port(aerospike_store.SERVICE_PORT, request["host"],
+                                            request["port_stride"])
+        stored = aerospike_store.pairs(
+            aerospike_store.info(address, namespace, service_port=service_port)[namespace])
+        raw = {name: value for name, value in stored.items() if "defrag" in name and "_q" in name}
+        idle = all(value == "0" for value in raw.values())
+    return {"idle": idle, "raw": raw}
+
+
 def net_counters(request):
     """Bytes each network interface has moved and the RDMA operation counts, to
     prove which network carried the data."""
@@ -327,7 +463,8 @@ def images(request):
 
 
 ACTIONS = {"images": images, "start": start, "cluster": cluster, "settings": settings,
-           "blobs": blob_bytes, "net": net_counters, "stop": stop}
+           "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,
+           "release": release, "memory": memory, "compaction": compaction, "compact": compact}
 
 
 def main(argv):
