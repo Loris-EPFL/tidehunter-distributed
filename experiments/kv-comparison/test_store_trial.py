@@ -161,7 +161,10 @@ class Matrix(unittest.TestCase):
             keys = store_matrix.valkey_keys(size)
             used = keys * (store_matrix.jemalloc_class(size + 8) + 128)
             self.assertLess(used, 3 * store_trial.VALKEY_MEMORY_MIB * 1024**2 * 0.86)
-            self.assertLess(keys, store_trial.keys_for(size, store_matrix.DATA_BYTES[size]))
+            self.assertLessEqual(keys, store_trial.keys_for(size, store_matrix.DATA_BYTES[size]))
+        # The 4 KiB comparison gives Valkey every key of the others.
+        self.assertEqual(store_matrix.valkey_keys(4096),
+                         store_trial.keys_for(4096, store_matrix.DATA_BYTES[4096]))
 
 
 class EnginePlan(unittest.TestCase):

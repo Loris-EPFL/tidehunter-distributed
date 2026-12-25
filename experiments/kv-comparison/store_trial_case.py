@@ -22,6 +22,7 @@ import aerospike_store
 import fabric_counters
 import industry_service
 import store_trial
+import valkey_group
 
 SERVER_HOSTS = store_trial.STORAGE_HOSTS
 CALL_CEILING = 10_000_000_000  # above what a 30 minute cell offers
@@ -366,7 +367,7 @@ def contained_reread(run, directory):
         return [], f"{type(error).__name__}: {error}"[:2000]
 
 
-def server_options(store, backend, data_addresses, pd_address, port_stride=0):
+def server_options(store, backend, data_addresses, pd_address, port_stride=0, processes=1):
     """The client options of a started server store."""
     kind = store_trial.STORES[store]["kind"]
     if kind == "aerospike":
@@ -377,10 +378,11 @@ def server_options(store, backend, data_addresses, pd_address, port_stride=0):
                 "pd_api_endpoints": [f"http://{pd_address}:2379"],
                 "required_replication_factor": 1,
                 "request_timeout_ms": store_trial.CALL_TIMEOUT_MS}
-    port = 6380 if backend == "valkey_rdma" else 6379
     contract = "periodic_sync" if kind == "valkey" else "page_cache"
-    return {"nodes": [f"{address}:{port}" for address in data_addresses], "cluster": True,
-            "required_replication_factor": 1, "required_primary_nodes": len(data_addresses),
+    nodes = [endpoint for address in data_addresses for endpoint in valkey_group.endpoints(
+        address, processes, rdma=backend == "valkey_rdma")]
+    return {"nodes": nodes, "cluster": True,
+            "required_replication_factor": 1, "required_primary_nodes": len(nodes),
             "request_timeout_ms": store_trial.CALL_TIMEOUT_MS, "ack_contract": contract,
             **({"calls_on_caller_thread": True}
                if backend in ("valkey_rdma", "kvrocks", "garnet") else {})}
@@ -586,8 +588,9 @@ def start_servers(hosts, store):
              for line in row["differences"]]
     if wrong:
         raise RuntimeError("running settings differ from the plan: " + "; ".join(wrong))
+    settings = {**store_trial.STORES[store]["settings"], **hosts.job.get("settings_override", {})}
     return server_options(store, hosts.job["backend"], hosts.servers, hosts.coordinator,
-                          hosts.floors["port_stride"])
+                          hosts.floors["port_stride"], int(settings.get("processes", 1)))
 
 
 def run_client(controller, job, config, directory, deadline_seconds, watch, environment):
