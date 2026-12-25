@@ -31,6 +31,7 @@ import gcp_image_receipt
 import gcp_lease
 import gcp_manual_preflight
 import gcp_qualify_bootstrap as qualify
+import fleet_roles
 import gcp_runtime
 import prepare
 import workflow_input
@@ -1090,9 +1091,8 @@ def reservation_quote(spec, machine, seconds=None):
     duration = reservation_seconds(spec) if seconds is None else seconds
     if type(duration) is not int or duration <= 0:
         raise ValueError('a reservation window must be a positive integer')
-    hosts = spec.get('owner_hosts', 5) + 1
-    rate = MACHINE_RATE_NANODOLLARS[machine]
-    compute = (rate * hosts * duration * 100 + 3600 * 10**9 - 1) // (3600 * 10**9)
+    rate = sum(MACHINE_RATE_NANODOLLARS[item] for item in fleet_roles.machine_types(spec, machine))
+    compute = (rate * duration * 100 + 3600 * 10**9 - 1) // (3600 * 10**9)
     ceiling = (compute * CEILING_CENTS + COMPUTE_CENTS - 1) // COMPUTE_CENTS
     return duration, compute, ceiling
 
@@ -1396,6 +1396,8 @@ def _check_config(config, spec, surcharge_cents):
     machine = config.get('machine_type', 'z4m-highmem-16')
     if machine != spec.get('machine_type', 'z4m-highmem-16'):
         raise ValueError('machine type differs from reviewed specification')
+    if spec.get('storage_machine_type', machine) not in MACHINE_RATE_NANODOLLARS:
+        raise ValueError('unreviewed storage machine type')
     if (spec.get('legacy_case_ids') == TWO_TIER_SPEC['legacy_case_ids']
             and reservation_seconds(spec) != TWO_TIER_WINDOW_HOURS * 3600):
         raise ValueError('five-owner matrix requires the reviewed two-and-a-half-hour window')
@@ -3186,6 +3188,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     expected_cases = expected_case_count(spec)
     host_count = spec.get('owner_hosts', 5) + 1
     config = dict(config, machine_type=config.get('machine_type', 'z4m-highmem-16'))
+    slot_types = fleet_roles.machine_types(spec, config['machine_type'])
     if spec.get('native_twin') is not None:
         # One host cannot mint the two-guest RDMA receipt. The native campaign
         # reuses the full-profile receipt of the exact image it boots; the
@@ -3268,7 +3271,8 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
     out.mkdir(parents=True, exist_ok=False)
     # Preflight does not make mutations or allocate and can refresh local credentials.
     await asyncio.to_thread(gcp_manual_preflight.permission_preflight, config, api=preflight_api)
-    image_info = await gcp_manual_preflight.infrastructure_preflight(config, base_image, execute)
+    image_info = await gcp_manual_preflight.infrastructure_preflight(
+        config, base_image, execute, machine_types=sorted(set(slot_types)))
     if (not isinstance(image_info, dict) or str(image_info.get('id')) != str(base_image_id)
             or image_info.get('status') != 'READY'
             or not str(image_info.get('selfLink', '')).endswith('/' + base_image)):
@@ -3284,10 +3288,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                          'non_compute_quote_cents': surcharge_cents, 'weekly_limit_cents': weekly_limit,
                          'reservation_hours': duration / 3600},
               'reservation': {'cents': ceiling, 'region': 'us-central1',
-                              'instances': host_count,
-                              'vcpus': int(config['machine_type'].rsplit('-', 1)[-1]) * host_count,
-                              'local_ssds': gcp_runtime.LOCAL_SSD_COUNTS[config['machine_type']] * host_count,
-                              'local_ssd_gib': gcp_runtime.LOCAL_SSD_COUNTS[config['machine_type']] * host_count * 14000},
+                              **fleet_roles.shape(slot_types)},
               'base_image': {'path': base_image, 'id': str(base_image_id)},
               'package': {'sha256': receipt['sha256'], 'manifest_sha256': receipt['manifest_sha256'],
                           'source_revision': revision, 'source_tree_sha256': frozen_source['tree_sha256'],
@@ -3349,8 +3350,13 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
         gated = _gate(config['bucket'], fleet_state)
         selection = spec.get('selection')
         # A spread policy already puts every VM on hardware of its own.
+        role_typed = fleet_roles.mixed(spec, config['machine_type'])
         candidates = (host_count if config.get('spread_domains')
+                      else host_count + 1 if role_typed
                       else placement_candidates(selection, host_count))
+        if role_typed:
+            fleet_compute.config = dict(config, slot_machine_types=fleet_roles.creation_types(
+                slot_types, candidates))
         # Scaling compares owner counts, so each owner needs its own server;
         # two store owners may share one, as the receipt then shows.
         owners_per_server = None
@@ -3366,9 +3372,16 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
             if candidates > host_count and len(fleet) >= host_count:
                 await fleet_compute.admit_guests()
                 placements = fleet_state['placement_instances']
-                chosen = choose_roles(
-                    {host['name']: placements[host['name']]['physical_host'] for host in fleet},
-                    host_count, owners_per_server)
+                servers = {host['name']: placements[host['name']]['physical_host']
+                           for host in fleet}
+                if role_typed:
+                    chosen = fleet_roles.choose_roles(
+                        servers, {name: fleet_compute.slot_machine(int(name.rsplit('-', 1)[1]))
+                                  for name in servers},
+                        config['machine_type'], spec['storage_machine_type'],
+                        fleet_roles.application_hosts(spec), owners_per_server or 1)
+                else:
+                    chosen = choose_roles(servers, host_count, owners_per_server)
                 if chosen is not None:
                     break
         if candidates > host_count:
@@ -3388,13 +3401,16 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
             admit_placement(fleet, placements, owners_per_server=owners_per_server)
         image = {'path': base_image, 'id': str(base_image_id)}
         await _admit_boot_images(fleet_compute, fleet_state, image)
-        pair_hosts = fleet[:2]
+        # Image qualification compares two hosts of one machine type, so a
+        # role-typed fleet qualifies its first two storage hosts.
+        pair_hosts = fleet[1:3] if role_typed else fleet[:2]
+        members = ([*pair_hosts, fleet[0], *fleet[3:]] if role_typed else fleet)
         live_transports = ([backend.removeprefix('tidehunter_nvme_') for backend in spec['backends']
                             if backend in ('tidehunter_nvme_tcp', 'tidehunter_nvme_rdma')]
                            if gcp_runtime.live_mode(spec) else [])
         script = qualify.fleet_startup_script(
             config['bucket'], fleet_state['run_id'], source, fleet_state['deadline'],
-            receipt['manifest_sha256'], prep_sha, members=fleet, rdma_device=rdma_device,
+            receipt['manifest_sha256'], prep_sha, members=members, rdma_device=rdma_device,
             machine_type=config['machine_type'], lifetime_seconds=lifetime,
             live_transports=live_transports,
             **({'qualification_profile': 'focused', 'selection': spec.get('selection')}
@@ -3432,7 +3448,7 @@ async def run(config, *, package_dir, revision, spec, wheels, base_image,
                 _wait_status(store, fleet_state, host['name'], receipt['manifest_sha256'], host=host)
                 for host in fleet)
             for index, status in enumerate(statuses):
-                expected_pair = not single and index < 2
+                expected_pair = not single and fleet[index] in pair_hosts
                 if (status.get('cleanup_complete') is not True
                         or status.get('pair') is not expected_pair):
                     raise ValueError('guest qualification cleanup proof missing or mismatched')

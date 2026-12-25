@@ -4216,6 +4216,9 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 observed["monitoring"] = {"complete": False, "error": type(exc).__name__ + ": " + str(exc)}
             observed["monitoring"]["elapsed_seconds"] = time.monotonic() - started
         return observed
+    if action == "app_peer":
+        import fleet_app_hosts
+        return fleet_app_hosts.serve(config, request)
     if action == "store_trial":
         operation = request["operation"]
         if operation not in ("images", "start", "cluster", "settings", "blobs", "net", "stop",

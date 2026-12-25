@@ -138,18 +138,35 @@ class Matrix(unittest.TestCase):
 
     def test_the_4_kib_case_has_every_cell_three_times_and_one_long_overwrite(self):
         cells = store_matrix.cells_of(4096, "tidehunter")
-        self.assertEqual(len(cells), 20 * 3 + 2)
+        self.assertEqual(len(cells), 24 * 3 + 2)
         # Every read of the settled data comes before the first write.
         writes = [bool(cell["mix"]["put"] or cell["mix"]["put_batch"]) for cell in cells]
-        self.assertEqual(writes.index(True), 8 * 3)
+        self.assertEqual(writes.index(True), 12 * 3)
         self.assertEqual(cells[-2]["name"], "read-c64-recent")
-        self.assertEqual(store_matrix.cells_of(1024, "tidehunter"), cells[:-1])
+        # The grouped batches are a case of 4 KiB only, on the data filled for them.
+        self.assertEqual({cell["group"] for cell in cells if "group" in cell}, {store_trial.GROUP_KEYS})
+        self.assertEqual(store_matrix.cells_of(1024, "tidehunter"),
+                         [cell for cell in cells[:-1] if "group" not in cell])
         self.assertEqual(cells[-1]["seconds"], 1800)
         self.assertEqual({cell.get("batch_size") for cell in cells}, {None, 4, 16, 32, 64})
         # A store whose batch is not atomic runs the same cells, and says so.
         self.assertEqual(store_matrix.cells_of(4096, "kvrocks"), cells)
         atomic = {name for name, plan in store_trial.STORES.items() if plan["atomic_batches"]}
         self.assertEqual(atomic, {"tidehunter", "tidehunter-tcp", "tidehunter-single"})
+
+    def test_the_process_count_with_the_highest_rate_is_taken(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cases = Path(temporary)
+            sweep = {f"C4096-valkey-p{count}": count for count in (1, 2, 4)}
+            for name, rates, status in (("p1", (100, 100), "completed"),
+                                        ("p2", (400, 100), "completed"),
+                                        ("p4", (900, 900), "failed")):
+                directory = cases / f"C4096-valkey-{name}"
+                directory.mkdir()
+                (directory / "receipt.json").write_text(json.dumps({"status": status, "cells": [
+                    {"name": f"c{i}", "succeeded": rate, "exposure_ns": 10**9}
+                    for i, rate in enumerate(rates)]}))
+            self.assertEqual(store_trial_case.best_processes(cases, sweep)[0], 2)
 
     def test_valkey_holds_less_than_its_memory_and_only_where_it_must(self):
         self.assertEqual(store_matrix.jemalloc_class(4096 + 8), 5120)
@@ -158,7 +175,10 @@ class Matrix(unittest.TestCase):
             keys = store_matrix.valkey_keys(size)
             used = keys * (store_matrix.jemalloc_class(size + 8) + 128)
             self.assertLess(used, 3 * store_trial.VALKEY_MEMORY_MIB * 1024**2 * 0.86)
-            self.assertLess(keys, store_trial.keys_for(size, store_matrix.DATA_BYTES[size]))
+            self.assertLessEqual(keys, store_trial.keys_for(size, store_matrix.DATA_BYTES[size]))
+        # The 4 KiB comparison gives Valkey every key of the others.
+        self.assertEqual(store_matrix.valkey_keys(4096),
+                         store_trial.keys_for(4096, store_matrix.DATA_BYTES[4096]))
 
 
 class EnginePlan(unittest.TestCase):
@@ -195,7 +215,7 @@ class MatrixFleets(unittest.TestCase):
             self.assertTrue(note.startswith(("Approved by ", "NOT approved.")), selection)
             approved = note.startswith("Approved by ")
             self.assertEqual((campaign["cap_usd"], campaign["watch_stop_usd"]),
-                             (1600.0, 1600.0 if approved else 0.0), selection)
+                             (2000.0, 2000.0 if approved else 0.0), selection)
 
 
 class Observer(unittest.TestCase):
@@ -260,8 +280,10 @@ class Memory(unittest.TestCase):
             total = 3 * tidehunter["server_memory_mib"] + tidehunter["coordinator_memory_mib"]
             servers = 3 * store_trial.memory_plan("kvrocks", size)["server_memory_mib"]
             self.assertLess(abs(total - servers), servers * 0.01)
+            # One machine holds less than the fleet's total.
             single = store_trial.memory_plan("tidehunter-single", size)
-            self.assertEqual(single["coordinator_memory_mib"], total)
+            self.assertLessEqual(single["coordinator_memory_mib"], total)
+            self.assertLessEqual(single["coordinator_memory_mib"], store_trial.SINGLE_MEMORY_MIB)
         self.assertEqual(store_trial.memory_plan("valkey", 256)["server_memory_mib"],
                          store_trial.memory_plan("valkey", 4096)["server_memory_mib"])
 

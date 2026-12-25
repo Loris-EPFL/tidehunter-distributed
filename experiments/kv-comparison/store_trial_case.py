@@ -22,6 +22,7 @@ import aerospike_store
 import fabric_counters
 import industry_service
 import store_trial
+import valkey_group
 
 SERVER_HOSTS = store_trial.STORAGE_HOSTS
 CALL_CEILING = 10_000_000_000  # above what a 30 minute cell offers
@@ -238,7 +239,9 @@ def reread(controller, job, again, options, floors, directory, environment, each
             raise RuntimeError("the earlier client's NVMe controllers did not disconnect")
         time.sleep(1)
     deadline_seconds = fill_deadline_seconds({**job, "cells": cells})
-    config = client_config(job, requeued_options(options, directory, again["archive_io_queues"]),
+    config = client_config({**job, "relocation": again.get("relocation", job.get("relocation"))},
+                           {**requeued_options(options, directory, again["archive_io_queues"]),
+                            **again.get("options", {})},
                            controller.config["source_revision"], deadline_seconds, cells)
     judged = Judge(directory / "result", floors)
     observed = []
@@ -364,7 +367,7 @@ def contained_reread(run, directory):
         return [], f"{type(error).__name__}: {error}"[:2000]
 
 
-def server_options(store, backend, data_addresses, pd_address, port_stride=0):
+def server_options(store, backend, data_addresses, pd_address, port_stride=0, processes=1):
     """The client options of a started server store."""
     kind = store_trial.STORES[store]["kind"]
     if kind == "aerospike":
@@ -375,10 +378,11 @@ def server_options(store, backend, data_addresses, pd_address, port_stride=0):
                 "pd_api_endpoints": [f"http://{pd_address}:2379"],
                 "required_replication_factor": 1,
                 "request_timeout_ms": store_trial.CALL_TIMEOUT_MS}
-    port = 6380 if backend == "valkey_rdma" else 6379
     contract = "periodic_sync" if kind == "valkey" else "page_cache"
-    return {"nodes": [f"{address}:{port}" for address in data_addresses], "cluster": True,
-            "required_replication_factor": 1, "required_primary_nodes": len(data_addresses),
+    nodes = [endpoint for address in data_addresses for endpoint in valkey_group.endpoints(
+        address, processes, rdma=backend == "valkey_rdma")]
+    return {"nodes": nodes, "cluster": True,
+            "required_replication_factor": 1, "required_primary_nodes": len(nodes),
             "request_timeout_ms": store_trial.CALL_TIMEOUT_MS, "ack_contract": contract,
             **({"calls_on_caller_thread": True}
                if backend in ("valkey_rdma", "kvrocks", "garnet") else {})}
@@ -497,9 +501,11 @@ class Watch:
         if self.kind == "single":
             moved, problem = {}, None  # no network: client and engine are one process
         else:
+            # Of two client machines this one, whose counters are read, loads half.
             moved, problem = traffic(self.job.get("backend", "").endswith("_rdma"),
                                      self.network_before, self.sample_network(),
-                                     self.floors["data_address"], keys * self.job["value_size"])
+                                     self.floors["data_address"],
+                                     keys * self.job["value_size"] // self.job.get("clients", 1))
         # On one machine all traffic stays on the loopback device and there are
         # no RDMA counters; a test limit says so.
         if not self.floors["network_proof"]:
@@ -529,8 +535,9 @@ class Hosts:
             # The single-machine reference has no storage host.
             self.servers = []
             return
-        if (len(nodes) < SERVER_HOSTS
-                or len(nodes) != SERVER_HOSTS and controller.local_mode is None):
+        # A second application machine comes after the storage hosts.
+        hosts = SERVER_HOSTS + job.get("clients", 1) - 1
+        if len(nodes) < SERVER_HOSTS or len(nodes) != hosts and controller.local_mode is None:
             raise ValueError(f"the store comparison runs on {SERVER_HOSTS} storage hosts")
         self.servers = [node["rdma_address"] for node in nodes[:SERVER_HOSTS]]
 
@@ -581,8 +588,9 @@ def start_servers(hosts, store):
              for line in row["differences"]]
     if wrong:
         raise RuntimeError("running settings differ from the plan: " + "; ".join(wrong))
+    settings = {**store_trial.STORES[store]["settings"], **hosts.job.get("settings_override", {})}
     return server_options(store, hosts.job["backend"], hosts.servers, hosts.coordinator,
-                          hosts.floors["port_stride"])
+                          hosts.floors["port_stride"], int(settings.get("processes", 1)))
 
 
 def run_client(controller, job, config, directory, deadline_seconds, watch, environment):
@@ -590,6 +598,9 @@ def run_client(controller, job, config, directory, deadline_seconds, watch, envi
     binary = Path(controller.config["binary"])
     path = directory / "config.json"
     path.write_text(json.dumps(config, indent=2, sort_keys=True))
+    if job.get("clients") == 2:
+        run_two_clients(controller, job, config, directory, deadline_seconds, watch, environment)
+        return
     argv = [binary, "--config", path, "--output", directory / "result"]
     kind = store_trial.STORES[job["store"]]["kind"]
     memory = job["coordinator_memory_mib"] if kind in ("tidehunter", "single") else None
@@ -625,6 +636,43 @@ def run_client(controller, job, config, directory, deadline_seconds, watch, envi
         raise RuntimeError(f"kv-research ended with code {process.returncode}")
 
 
+def run_two_clients(controller, job, config, directory, deadline_seconds, watch, environment):
+    """As `run_client`, on both application machines at once."""
+    import fleet_app_hosts
+    import two_clients
+    binary = controller.config["binary"]
+    machines = [
+        two_clients.Machine([], binary, directory / "client-a"),
+        two_clients.Machine(fleet_app_hosts.peer_argv(controller, job), binary,
+                            f"/tmp/th-two-clients-{controller.config['prefix']}-{job['case_id']}-{directory.name}")]
+
+    def tick():
+        if (controller.root / "campaign-stop").is_file():
+            raise RuntimeError("campaign stop requested by the operator")
+        watch()
+
+    two_clients.run(machines, config, directory,
+                    min(deadline_seconds, max(60, controller.remaining())), tick, environment)
+
+
+def best_processes(cases, sweep):
+    """The process count whose completed sweep case, `sweep` naming each by its
+    case ID, has the highest geometric mean rate, and every count's score."""
+    scores = {}
+    for case_id, count in sweep.items():
+        path = cases / case_id / "receipt.json"
+        if not path.is_file():
+            continue
+        found = json.loads(path.read_text())
+        rates = [cell["succeeded"] * 1e9 / cell["exposure_ns"] for cell in found.get("cells", ())
+                 if cell.get("exposure_ns") and cell["name"] != SETTLE_CELL["name"]]
+        if found.get("status") == "completed" and rates:
+            scores[count] = geometric_mean(rates)
+    if not scores:
+        raise RuntimeError("no process count of the sweep gave a result")
+    return max(scores, key=scores.get), scores
+
+
 def run_case(controller, job, api_module):
     _job_validate(job)
     if controller.config.get("spec", {}).get("selection") != job["selection"]:
@@ -653,6 +701,10 @@ def run_case(controller, job, api_module):
     hosts = Hosts(controller, job, directory, floors)
     try:
         controller.guard()
+        if job.get("settings_override", {}).get("processes") == "best":
+            count, scores = best_processes(directory.parent, job["processes_sweep"])
+            job["settings_override"] = {**job["settings_override"], "processes": str(count)}
+            receipt["processes"] = {"chosen": count, "scores": scores}
         if job.get("check_case"):
             # Minutes into the window, not after the first store's fill.
             receipt["images"] = [hosts.call(index, "images") for index in range(-1, SERVER_HOSTS)]
@@ -752,8 +804,11 @@ def run_case(controller, job, api_module):
                 return
             done = result / "cells.json"
             finished = len(json.loads(done.read_text())) if done.is_file() else 0
-            if (job.get("relocation") and result.parent != directory
-                    and finished >= job["relocation"]["after_cells"]):
+            wanted = next((again.get("relocation", job.get("relocation"))
+                           for again in job.get("rereads", ())
+                           if result.parent.name.removesuffix("-retry")
+                           == f"reread-a{again['queues']}"), job.get("relocation"))
+            if wanted and result.parent != directory and finished >= wanted["after_cells"]:
                 Path(relocation_start_file(job)).touch()
             if current["judged"]:
                 return
@@ -862,8 +917,26 @@ def run_case(controller, job, api_module):
             if kind not in ("tidehunter", "single"):
                 receipt["settle"] = settle()
         worker_scores = {}
+        variant_scores = {}
+        own_settings = job.get("settings_override", {})
         for again in job.get("rereads", ()):
             path = directory / f"reread-a{again['queues']}"
+            if (variant := again.get("server_settings")) is not None:
+                if variant == "best-variant":
+                    if not variant_scores:
+                        raise RuntimeError("no settings variant of the sweep gave a result")
+                    name = max(variant_scores, key=lambda found: variant_scores[found][0])
+                    variant = variant_scores[name][1]
+                    receipt["best_variant"] = name
+                # Thread pools are read at start: the server restarts on its data.
+                job["settings_override"] = {**own_settings, **variant}
+                hosts.servers_call("restart", timeout=600)
+                hosts.call(-1, "cluster", role="pd", timeout=300)
+                wrong = [line for row in hosts.servers_call("settings")
+                         for line in row["differences"]]
+                if wrong:
+                    raise RuntimeError("running settings differ from the plan: " + "; ".join(wrong))
+                receipt.setdefault("settings_settle", []).append({path.name: settle()})
             if wanted := again.get("server_config"):
                 if wanted == "best-workers":
                     wanted = {"workers": max(worker_scores, key=worker_scores.get, default=None)}
@@ -898,6 +971,11 @@ def run_case(controller, job, api_module):
                 worker_scores[again["server_config"]["workers"]] = geometric_mean(
                     cell["succeeded"] * 1e9 / cell["exposure_ns"] for cell in found)
                 receipt["worker_scores"] = worker_scores
+            if "variant" in again and found:
+                variant_scores[again["variant"]] = (geometric_mean(
+                    cell["succeeded"] * 1e9 / cell["exposure_ns"] for cell in found),
+                    again["server_settings"])
+                receipt["variant_scores"] = {name: score for name, (score, _) in variant_scores.items()}
         receipt["time_inside_calls"] = {cell["name"]: store_trial.time_inside_calls(cell)
                                         for cell in cells if cell.get("exposure_ns")}
         receipt["client_limited"] = {cell["name"]: share for cell in cells
