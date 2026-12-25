@@ -112,7 +112,7 @@ class Settings(unittest.TestCase):
                    "settings": store_trial.STORES["kvrocks"]["settings"], "wrong_settings": {}}
         text = store_trial_host.config_files(request)["kvrocks.conf"]
         self.assertIn("bind 10.0.0.3\n", text)
-        self.assertIn("workers 16\n", text)
+        self.assertIn("workers 64\n", text)
         request["wrong_settings"] = {"workers": "2"}
         self.assertIn("workers 2\n", store_trial_host.config_files(request)["kvrocks.conf"])
 
@@ -313,13 +313,13 @@ class Report(unittest.TestCase):
 
 class Activity(unittest.TestCase):
     def test_one_busy_worker_on_an_idle_server_is_reported(self):
-        # The first trial: one connection, so one of Kvrocks' 16 workers ran.
-        row = {"connections": 1, "threads": {"worker": [1, 16], "rocksdb:low": [0, 8]},
+        # The first trial: one connection, so one of Kvrocks' workers ran.
+        row = {"connections": 1, "threads": {"worker": [1, 64], "rocksdb:low": [0, 8]},
                "cpu_busy": 0.04}
         problems = store_trial.activity_problems("kvrocks", [row])
         self.assertEqual(len(problems), 2)
-        self.assertIn("1 of 16 worker threads", problems[1])
-        at_work = {**row, "connections": 64, "threads": {"worker": [12, 16]}}
+        self.assertIn("1 of 64 worker threads", problems[1])
+        at_work = {**row, "connections": 64, "threads": {"worker": [48, 64]}}
         self.assertEqual(store_trial.activity_problems("kvrocks", [at_work]), [])
         # A server that is busy elsewhere is not held back by its workers.
         busy = {**at_work, "threads": {"worker": [2, 16]}, "cpu_busy": 0.9}

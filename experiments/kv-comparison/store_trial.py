@@ -24,7 +24,9 @@ LONG_OVERWRITE_SECONDS = 1800
 
 # Kvrocks 2.17 sizes its caches and buffers in MiB.
 _KVROCKS = {
-    "workers": "16",
+    # Measured 16, 32, 64 before the 4 KiB matrix: 89k, 96k, 105k calls/s (geometric
+    # mean of the sweep cells).
+    "workers": "64",
     "rocksdb.block_cache_size": str(SERVER_MEMORY_MIB // 3),
     "rocksdb.max_background_jobs": "8",
     "rocksdb.write_buffer_size": "256",
