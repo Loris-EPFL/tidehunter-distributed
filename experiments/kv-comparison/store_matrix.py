@@ -119,22 +119,36 @@ MEMORY_QUEUES = 16
 RELOCATION_INTERVAL_SECONDS = 60
 
 
-def _relocation():
-    """TideHunter over RDMA: first all reads from the owners' page cache, then,
-    on a fresh database, overwrites with relocation passes beside them."""
+def _memory():
+    """TideHunter over RDMA with everything in the owners' page cache: every
+    read repeat first, then more archive queues, the writes last, so that no
+    read follows data that pushed values out of the cache."""
     cell = store_trial._cell
-    memory = ([cell("read", callers) for callers in (1, 16, 32, 64)]
-              + [cell("read", 16, batch=size) for size in (4, 16, 64)]
-              + [cell("write", callers) for callers in (1, 16, 64)])
-    memory = [{**found, "name": f"{found['name']}-r{repeat}"}
-              for repeat in (1, 2) for found in memory]
-    faster = [{**cell("read", 64), "name": f"read-c64-a{MEMORY_QUEUES}"}]
+    reads = ([cell("read", callers) for callers in (1, 16, 32, 64)]
+             + [cell("read", 16, batch=size) for size in (4, 16, 64)])
+    reads = [{**found, "name": f"{found['name']}-r{repeat}"}
+             for repeat in range(1, REPEATS + 1) for found in reads]
+    faster = [{**found, "name": f"{found['name']}-a{MEMORY_QUEUES}"}
+              for found in (cell("read", 64), cell("read", 16, batch=16), cell("read", 16, batch=64))]
+    faster += [cell("write", callers) for callers in (1, 16, 64)]
+    return ("memory", "tidehunter", MEMORY_KEYS, reads, {}, faster)
+
+
+def _tcp_memory():
+    """The TCP rows at 4 KiB, and on the same machines the memory-only rows."""
+    return (("tidehunter-tcp", "tidehunter-tcp", keys_of("tidehunter-tcp", 4096),
+             cells_of(4096, "tidehunter-tcp"), {}, ()),
+            _memory())
+
+
+def _relocation():
+    """Overwrites of TideHunter over RDMA with relocation passes beside them."""
+    cell = store_trial._cell
     writes = [cell("write", 64), cell("write", 16, batch=16), cell("mixed", 64)]
     writes = [{**found, "name": f"{found['name']}-r{repeat}"}
               for repeat in range(1, REPEATS + 1) for found in writes]
     writes += [cell("write", 64, store_trial.LONG_OVERWRITE_SECONDS), cell("read", 64)]
     return (
-        ("memory", "tidehunter", MEMORY_KEYS, memory, {}, faster),
         ("relocation", "tidehunter", keys_of("tidehunter", 4096), writes,
          # Passes start once the first cell has overwritten a part of the data.
          {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 1}},
@@ -142,7 +156,8 @@ def _relocation():
     )
 
 
-CUSTOM_CASES = {"kvrocks-lean": (4096, _kvrocks_lean), "relocation": (4096, _relocation)}
+CUSTOM_CASES = {"kvrocks-lean": (4096, _kvrocks_lean), "relocation": (4096, _relocation),
+                "tcp-memory": (4096, _tcp_memory)}
 
 
 def custom_jobs(selection, name):
