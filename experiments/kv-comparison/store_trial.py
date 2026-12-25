@@ -40,8 +40,6 @@ _KVROCKS_BLOB = {
     "rocksdb.min_blob_size": "4096",
     "rocksdb.enable_blob_garbage_collection": "yes",
     "rocksdb.blob_garbage_collection_age_cutoff": "25",
-    # The tree holds only keys and blob references: smaller files and levels.
-    "rocksdb.target_file_size_base": "32",
 }
 # TiKV's thread pools stay at their defaults. The keys are the paths of
 # `GET /config`; sizes are written as TiKV prints them.
