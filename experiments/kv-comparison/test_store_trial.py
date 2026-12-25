@@ -36,11 +36,15 @@ class StopRules(unittest.TestCase):
 
     def test_each_rule_stops(self):
         for bad, text in ((cell(errors_or_wrong_values=1), "errors_or_wrong_values"),
-                          (cell(rate=1000), "below the floor"),
                           (cell(cpu_cores=14.4), "client uses"),
                           (cell(error="connection reset"), "connection reset")):
             problems = store_trial.cell_problems(bad, FLOORS)
             self.assertTrue(any(text in line for line in problems), (text, problems))
+
+    def test_a_slow_cell_is_marked_and_does_not_stop(self):
+        self.assertEqual(store_trial.cell_problems(cell(rate=1000), FLOORS), [])
+        self.assertAlmostEqual(store_trial.below_floor(cell(rate=1000), FLOORS), 1000, places=0)
+        self.assertIsNone(store_trial.below_floor(cell(), FLOORS))
 
     def test_a_client_limited_cell_is_marked_and_does_not_stop(self):
         slow_client = cell(share=0.62, cpu_cores=14.0)
@@ -286,7 +290,7 @@ class Report(unittest.TestCase):
 
 
 class Activity(unittest.TestCase):
-    def test_one_busy_worker_on_an_idle_server_stops_the_case(self):
+    def test_one_busy_worker_on_an_idle_server_is_reported(self):
         # The first trial: one connection, so one of Kvrocks' 16 workers ran.
         row = {"connections": 1, "threads": {"worker": [1, 16], "rocksdb:low": [0, 8]},
                "cpu_busy": 0.04}

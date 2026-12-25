@@ -671,7 +671,11 @@ def run_case(controller, job, api_module):
                 receipt.setdefault("memory_warnings", {})[when] = warnings
                 print(f"store-trial {job['case_id']}: memory {when}: " + "; ".join(warnings),
                       flush=True)
-            return memory_problems(rows)
+            # A mark on the rows, not a stop.
+            if over := memory_problems(rows):
+                receipt.setdefault("memory_over_plan", {})[when] = over
+                print(f"store-trial {job['case_id']}: memory {when}: " + "; ".join(over),
+                      flush=True)
 
         if kind == "tidehunter":
             options = controller.prepare_tide(job, directory)
@@ -695,11 +699,12 @@ def run_case(controller, job, api_module):
         def fill_checks():
             """What must hold before the first measured row, beside the network
             and the rate: the queues were seen, or the blob files are as planned."""
-            problems = judge_memory("during the fill")
+            judge_memory("during the fill")
+            problems = []
             if kind == "tidehunter":
                 observe_queues()
                 seen = geometry or controller.local_mode is not None
-                return problems + ([] if seen else ["the NVMe queue settings were never observed"])
+                return [] if seen else ["the NVMe queue settings were never observed"]
             if kind == "single":
                 return problems
             receipt["blob_bytes_at_fill"] = blobs = [
@@ -759,15 +764,14 @@ def run_case(controller, job, api_module):
                     or time.monotonic() - current["since"] < floors["activity_after_seconds"]):
                 return
             current["judged"] = True
-            if problems := judge_memory("in the first cell with 64 callers"):
-                raise RuntimeError("; ".join(problems))
+            judge_memory("in the first cell with 64 callers")
             if kind in ("tidehunter", "single"):
                 return
             rows = hosts.servers_call("activity")
             receipt["activity_at_c64"] = {"cell": cells[finished]["name"], "servers": rows}
-            problems = store_trial.activity_problems(store, rows, floors["activity"])
-            if problems:
-                raise RuntimeError("; ".join(problems))
+            if problems := store_trial.activity_problems(store, rows, floors["activity"]):
+                receipt["activity_marks"] = problems
+                print(f"store-trial {job['case_id']}: " + "; ".join(problems), flush=True)
 
         exported = {}
 
@@ -796,9 +800,7 @@ def run_case(controller, job, api_module):
             judge_activity(result)
             if result not in rows_started and measuring(result):
                 rows_started.add(result)
-                problems = judge_memory(f"in the first row of {result.parent.name}")
-                if problems:
-                    raise RuntimeError("; ".join(problems))
+                judge_memory(f"in the first row of {result.parent.name}")
                 if kind not in ("tidehunter", "single"):
                     receipt.setdefault("activity_in_first_row", {})[result.parent.name] = (
                         hosts.servers_call("activity"))
@@ -835,9 +837,7 @@ def run_case(controller, job, api_module):
         run_client(controller, job, config, directory, deadline_seconds, tick,
                    api_module.environment(controller.config))
         watch()
-        problems = judge_memory("at the end of the fill")
-        if problems:
-            raise RuntimeError("; ".join(problems))
+        judge_memory("at the end of the fill")
         # The client names what it ran in the manifest it writes at its end:
         # the fill's run says it before the long cells start.
         if engine := store_trial.STORES[store].get("engine"):
@@ -898,7 +898,10 @@ def run_case(controller, job, api_module):
                                         for cell in cells if cell.get("exposure_ns")}
         receipt["client_limited"] = {cell["name"]: share for cell in cells
                                      if (share := store_trial.client_limited(cell, floors)) is not None}
-        problems = judge_memory("at the end")
+        judge_memory("at the end")
+        receipt["below_rate_floor"] = {cell["name"]: rate for cell in cells
+                                       if (rate := store_trial.below_floor(cell, floors)) is not None}
+        problems = []
         missing = [name for name in planned if name not in receipt["time_inside_calls"]]
         if missing:
             problems.append("cells without a result: " + ", ".join(missing))

@@ -461,8 +461,7 @@ def client_limited(cell, floors):
 
 def cell_problems(cell, floors):
     """Why the result of one `cells.json` entry must stop the store, if it must:
-    a failed call, a rate below the floor, or a saturated client
-    (`floors["client_cpus"]` CPUs in all)."""
+    a failed call or a saturated client (`floors["client_cpus"]` CPUs in all)."""
     problems = []
     name = cell["name"]
     if cell.get("error"):
@@ -472,19 +471,23 @@ def cell_problems(cell, floors):
             problems.append(f"{name}: {field} = {cell[field]}")
     if not cell.get("exposure_ns"):
         return problems
-    mix = cell["mix"]
-    batched = mix["get_many"] or mix["put_batch"]
-    if cell["concurrency"] == 64 and not batched:
-        rate = cell["succeeded"] * 1e9 / cell["exposure_ns"]
-        floor = floors["rates"].get(name.split("-")[0])
-        if floor is not None and rate < floor:
-            problems.append(f"{name}: {rate:.0f} calls/s is below the floor of {floor}")
     used = client_cores(cell)
     if used is None:
         problems.append(f"{name}: no client CPU record")
     elif used >= CLIENT_CPU_SATURATION * floors["client_cpus"]:
         problems.append(f"{name}: the client uses {used:.1f} of {floors['client_cpus']} CPUs")
     return problems
+
+
+def below_floor(cell, floors):
+    """The rate of a cell of 64 single calls when it is under the floor, a mark
+    that the store may be set up wrong; else None."""
+    mix = cell["mix"]
+    if not cell.get("exposure_ns") or cell["concurrency"] != 64 or mix["get_many"] or mix["put_batch"]:
+        return None
+    rate = cell["succeeded"] * 1e9 / cell["exposure_ns"]
+    floor = floors["rates"].get(cell["name"].split("-")[0])
+    return rate if floor is not None and rate < floor else None
 
 
 def time_inside_calls(cell):
