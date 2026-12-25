@@ -676,7 +676,7 @@ pub struct TidehunterBackend {
 /// Cumulative engine counters of relocation and reclamation, and the client's
 /// open files against its limit. Reclaimed bytes are the retired files times
 /// the owners' `wal_file_bytes`.
-fn store_counters(registry: Option<&prometheus::Registry>) -> serde_json::Value {
+pub(crate) fn store_counters(registry: Option<&prometheus::Registry>) -> serde_json::Value {
     const NAMES: [&str; 3] = [
         "relocation_stripes",
         "relocation_written_bytes",
