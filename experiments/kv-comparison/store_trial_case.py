@@ -83,10 +83,11 @@ def trial_jobs(selection):
         job["case_limit_seconds"] = store_trial.STORES[store].get("case_seconds",
                                                                   store_trial.STORE_CASE_SECONDS)
         if store == "tidehunter":
-            queues = job["live_io_queues"]
-            job["cells"] = cells + store_trial.queue_read_cells(queues)
-            job["reread"] = {"io_queues": store_trial.REREAD_IO_QUEUES,
-                             "cells": store_trial.queue_read_cells(store_trial.REREAD_IO_QUEUES)}
+            # The default is left unset, so the run shows what the engine takes.
+            job["rereads"] = [
+                {"archive_io_queues": None if queues == store_trial.DEFAULT_ARCHIVE_IO_QUEUES
+                 else queues, "queues": queues, "cells": store_trial.queue_read_cells(queues)}
+                for queues in store_trial.COMPARED_ARCHIVE_IO_QUEUES]
         jobs.append(job)
     # A failure of the first store ends the fleet: nothing else would be proven.
     jobs[0]["check_case"] = True
@@ -142,32 +143,34 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
     }
 
 
-def requeued_options(options, directory, io_queues):
-    """The options of the same database with another I/O queue count per owner."""
+def requeued_options(options, directory, archive_io_queues):
+    """The options of the same database for a reopen, with another archive queue
+    count per owner unless `None`."""
     changed = copy.deepcopy(options)
-    changed["external_remote_config"]["live_nvme"]["queue_geometry"]["io_queues"] = io_queues
+    if archive_io_queues is not None:
+        changed["external_remote_config"]["live_nvme"]["archive_io_queues"] = archive_io_queues
     changed["evidence"] = str(directory / "read-evidence")
     return changed
 
 
-def reread(controller, job, options, floors, directory, environment):
-    """Reopen the database with the queue count of `job["reread"]` and run its
-    cells.
+def reread(controller, job, again, options, floors, directory, environment):
+    """Reopen the database as `again` (an entry of `job["rereads"]`) says and
+    run its cells.
 
     Returns their results. A queue count other than the wanted one, a wrong
     value or a failed call stops the case.
     """
-    queues, cells = job["reread"]["io_queues"], job["reread"]["cells"]
+    queues, cells = again["queues"], again["cells"]
     directory.mkdir()
-    # The first client's controllers must be gone, or their queue count would
+    # The first client's controllers must be gone, or their queue counts would
     # be taken for the reopened one's.
     gone_by = time.monotonic() + 60
-    while controller.local_mode is None and queue_geometry_problems(job)[0]:
+    while controller.local_mode is None and sum(queue_geometry_problems(job)[0].values()):
         if time.monotonic() >= gone_by:
-            raise RuntimeError("the first client's NVMe controllers did not disconnect")
+            raise RuntimeError("the earlier client's NVMe controllers did not disconnect")
         time.sleep(1)
     deadline_seconds = fill_deadline_seconds({**job, "cells": cells})
-    config = client_config(job, requeued_options(options, directory, queues),
+    config = client_config(job, requeued_options(options, directory, again["archive_io_queues"]),
                            controller.config["source_revision"], deadline_seconds, cells)
     judged = Judge(directory / "result", floors)
     observed = []
@@ -176,16 +179,16 @@ def reread(controller, job, options, floors, directory, environment):
     # call, and only a client that ended on its own has written its last counts.
     def tick():
         if not observed and controller.local_mode is None:
-            controllers, wrong = queue_geometry_problems({**job, "live_io_queues": queues})
+            controllers, wrong = queue_geometry_problems(job, queues)
             if wrong:
                 raise RuntimeError("NVMe queues differ from the plan: " + "; ".join(wrong))
-            if controllers >= SERVER_HOSTS:
+            if controllers["archive"] >= SERVER_HOSTS:
                 observed.append(controllers)
 
     run_client(controller, job, config, directory, deadline_seconds, tick, environment)
     judged()
     if not observed and controller.local_mode is None:
-        raise RuntimeError(f"the {queues} I/O queues were never observed")
+        raise RuntimeError(f"the {queues} archive I/O queues were never observed")
     found = json.loads((directory / "result/cells.json").read_text())
     if [cell["name"] for cell in found] != [cell["name"] for cell in cells]:
         raise RuntimeError("the reopened database has cells without a result")
@@ -234,20 +237,31 @@ def server_options(store, backend, data_addresses, pd_address, port_stride=0):
             "request_timeout_ms": 10_000, "ack_contract": contract}
 
 
-def queue_geometry_problems(job, sysfs=Path("/sys/class/nvme")):
-    """NVMe-oF controllers whose queues differ from the job's, and how many exist."""
+def queue_geometry_problems(job, archive_queues=store_trial.DEFAULT_ARCHIVE_IO_QUEUES,
+                            sysfs=Path("/sys/class/nvme")):
+    """NVMe-oF controllers whose queues differ from the plan, and how many of
+    each kind exist: `({"write": n, "archive": n}, problems)`.
+
+    The write controllers take the job's geometry. The archive controllers of
+    sealed files take `archive_queues` on RDMA, 64 deep above four queues.
+    """
     transport = job["backend"].rsplit("_", 1)[1]
-    # The kernel counts the admin queue and prints the size zero based.
-    planned = (str(job["live_io_queues"] + 1), str(job["live_io_queue_size"] - 1))
-    wrong, controllers = [], 0
+    write = (job["live_io_queues"], job["live_io_queue_size"])
+    archive = write
+    if transport == "rdma":
+        archive = (archive_queues, 64 if archive_queues > 4 else 128)
+    wrong, controllers = [], {"write": 0, "archive": 0}
     for path in sorted(sysfs.glob("nvme*")):
         if (path / "transport").read_text().strip() != transport:
             continue
-        controllers += 1
+        kind = "archive" if "sub-arch-" in (path / "subsysnqn").read_text() else "write"
+        controllers[kind] += 1
+        io_queues, size = archive if kind == "archive" else write
         queues = (path / "queue_count").read_text().strip()
         depth = (path / "sqsize").read_text().strip()
-        if (queues, depth) != planned:
-            wrong.append(f"{path.name}: queue_count {queues}, sqsize {depth}")
+        # The kernel counts the admin queue and prints the size zero based.
+        if (queues, depth) != (str(io_queues + 1), str(size - 1)):
+            wrong.append(f"{path.name} ({kind}): queue_count {queues}, sqsize {depth}")
     return controllers, wrong
 
 
@@ -497,12 +511,13 @@ def run_case(controller, job, api_module):
 
         def observe_queues():
             # Local rehearsals have no NVMe-oF controller to read.
-            if kind == "tidehunter" and not geometry and controller.local_mode is None:
+            if kind == "tidehunter" and controller.local_mode is None:
                 controllers, wrong = queue_geometry_problems(job)
                 if wrong:
                     raise RuntimeError("NVMe queues differ from the plan: " + "; ".join(wrong))
-                if controllers >= SERVER_HOSTS:
+                if controllers["write"] >= SERVER_HOSTS:
                     geometry.append(controllers)
+                    receipt["nvme_controllers"] = controllers
 
         def fill_checks():
             """What must hold before the first measured row, beside the network
@@ -562,16 +577,16 @@ def run_case(controller, job, api_module):
         planned = [cell["name"] for cell in job["cells"]]
         receipt["cells"] = cells
         receipt["fill"] = watch.fill
-        if "reread" in job:
-            again, error = contained_reread(
-                lambda: reread(controller, job, options, floors, directory / "reread",
-                               api_module.environment(controller.config)),
-                directory / "reread")
+        for again in job.get("rereads", ()):
+            path = directory / f"reread-a{again['queues']}"
+            found, error = contained_reread(
+                lambda: reread(controller, job, again, options, floors, path,
+                               api_module.environment(controller.config)), path)
             if error:
-                receipt["reread_error"] = error
+                receipt.setdefault("reread_errors", {})[str(again["queues"])] = error
                 print(f"store-trial {job['case_id']}: reread failed: {error}", flush=True)
-            cells += again
-            planned += [cell["name"] for cell in again]
+            cells += found
+            planned += [cell["name"] for cell in found]
         receipt["time_inside_calls"] = {cell["name"]: store_trial.time_inside_calls(cell)
                                         for cell in cells if cell.get("exposure_ns")}
         receipt["client_limited"] = {cell["name"]: share for cell in cells

@@ -209,19 +209,24 @@ def _cell(operation, callers, seconds=CELL_SECONDS, batch=None):
 
 
 def trial_cells():
-    """Reads at 1, 16 and 64 callers, overwrites at 16 and 64."""
+    """Reads at 1, 16 and 64 callers, overwrites at 16 and 64, then reads at 64
+    at once, while the data just written is not yet sealed."""
     return ([_cell("read", callers) for callers in (1, 16, 64)]
-            + [_cell("write", callers) for callers in (16, 64)])
+            + [_cell("write", callers) for callers in (16, 64)]
+            + [{**_cell("read", 64), "name": "read-c64-after-writes"}])
 
 
-# TideHunter reads the filled, overwritten data once more with this many I/O
-# queues per owner, after a reopen. The queues carry reads and writes alike.
-REREAD_IO_QUEUES = 8
+# TideHunter reads sealed files through a controller of their own, with these
+# many I/O queues per owner: the engine's default on RDMA, and half of it. A
+# session reads what it wrote itself over the write queues, so each count is
+# measured after a reopen.
+DEFAULT_ARCHIVE_IO_QUEUES = 8
+COMPARED_ARCHIVE_IO_QUEUES = (DEFAULT_ARCHIVE_IO_QUEUES, 4)
 
 
 def queue_read_cells(queues):
-    """The pair that compares queue counts: single reads and batches of 16."""
-    return [{**cell, "name": f"{cell['name']}-q{queues}"}
+    """The pair that compares archive queue counts: single reads and batches of 16."""
+    return [{**cell, "name": f"{cell['name']}-a{queues}"}
             for cell in (_cell("read", 64), _cell("read", 16, batch=16))]
 
 

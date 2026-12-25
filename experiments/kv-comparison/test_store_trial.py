@@ -163,6 +163,27 @@ class MatrixFleets(unittest.TestCase):
             self.assertEqual(campaign["watch_stop_usd"], 0.0, selection)
 
 
+class Queues(unittest.TestCase):
+    def test_write_and_archive_controllers_are_judged_by_their_own_geometry(self):
+        job = {"backend": "tidehunter_nvme_rdma", "live_io_queues": 4, "live_io_queue_size": 128}
+        with tempfile.TemporaryDirectory() as temporary:
+            sysfs = Path(temporary)
+
+            def controller(name, nqn, queues, sqsize):
+                (sysfs / name).mkdir()
+                for file, text in (("transport", "rdma"), ("subsysnqn", nqn),
+                                   ("queue_count", queues), ("sqsize", sqsize)):
+                    (sysfs / name / file).write_text(f"{text}\n")
+
+            controller("nvme1", "nqn.x:db-sub-0", 5, 127)
+            controller("nvme2", "nqn.x:dbsub-arch-1-s0000", 9, 63)
+            found = store_trial_case.queue_geometry_problems(job, 8, sysfs)
+            self.assertEqual(found, ({"write": 1, "archive": 1}, []))
+            counts, wrong = store_trial_case.queue_geometry_problems(job, 4, sysfs)
+            self.assertEqual(len(wrong), 1)
+            self.assertIn("nvme2 (archive)", wrong[0])
+
+
 class Admission(unittest.TestCase):
     def test_a_failing_reread_is_recorded_and_only_wrong_data_fails_the_case(self):
         def fails():
@@ -210,11 +231,14 @@ class Admission(unittest.TestCase):
         self.assertEqual(spec["owner_hosts"], 3)
         self.assertEqual(spec["hard_deadline_seconds"], 3 * 3600)
         tidehunter = jobs[0]
-        # The same read pair on the same data with four queues, then with eight.
+        # Reads right after the overwrites, then the read pair after a reopen with
+        # the engine's eight archive queues and with four.
         self.assertEqual([cell["name"] for cell in tidehunter["cells"][-2:]],
-                         ["read-c64-q4", "read-c16-b16-q4"])
-        self.assertEqual([cell["name"] for cell in tidehunter["reread"]["cells"]],
-                         ["read-c64-q8", "read-c16-b16-q8"])
+                         ["write-c64", "read-c64-after-writes"])
+        self.assertEqual([(again["archive_io_queues"], [cell["name"] for cell in again["cells"]])
+                          for again in tidehunter["rereads"]],
+                         [(None, ["read-c64-a8", "read-c16-b16-a8"]),
+                          (4, ["read-c64-a4", "read-c16-b16-a4"])])
         self.assertEqual(cloud_campaign.active_owner_count(tidehunter), 3)
         json.dumps(jobs)
 
