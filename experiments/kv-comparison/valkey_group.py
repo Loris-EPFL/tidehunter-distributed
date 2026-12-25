@@ -10,9 +10,10 @@ node, so that only the memory differs from the other stores' servers. The unit
 ends, with all of them, when one of them ends.
 
 The unit's journal also records what the RDMA device sent (egress of the
-server): every `LIMIT_GBIT` breach as it happens, and the highest rate of each
-minute and of the whole run, so that a cell without a breach line in its time
-stayed below the limit.
+server): a line a minute, and at the end, so that the tail of the journal holds
+it, the bytes of each counter, its highest rate and every interval at or above
+`LIMIT_GBIT`. A counter proves a cell stayed below the limit only if its bytes
+cover the payload the cell read from this server; some count no RDMA data.
 """
 from __future__ import annotations
 
@@ -102,30 +103,47 @@ def gbit_rates(before, after, seconds):
             for key, value in after.items() if key in before and value >= before[key]}
 
 
-def record_egress(interval=5.0, report=60.0, say=lambda line: print(line, flush=True)):
-    """Print the egress of this host until the process ends; returns the highest
-    rate of each counter so far, which the caller prints at the end."""
-    highest, minute = {}, {}
+class Egress:
+    """What this host's RDMA devices have sent since it was made."""
 
-    def run():
-        before, since, last = sent_bytes(), time.monotonic(), time.monotonic()
+    def __init__(self):
+        self.first = self.before = sent_bytes()
+        self.since = time.time()
+        self.highest, self.minute, self.over = {}, {}, {}
+
+    def sample(self):
+        after, now = sent_bytes(), time.time()
+        for name, rate in gbit_rates(self.before, after, now - self.since).items():
+            self.highest[name] = max(rate, self.highest.get(name, 0))
+            self.minute[name] = max(rate, self.minute.get(name, 0))
+            if rate >= LIMIT_GBIT:
+                # Samples that follow one another are one interval.
+                episodes = self.over.setdefault(name, [])
+                if episodes and episodes[-1][1] >= self.since:
+                    episodes[-1][1] = now
+                else:
+                    episodes.append([self.since, now])
+        self.before, self.since = after, now
+
+    def summary(self):
+        return {
+            "sent_bytes": {" ".join(key): value - self.first[key]
+                           for key, value in self.before.items() if key in self.first},
+            "highest_gbit": {name: round(rate, 2) for name, rate in self.highest.items()},
+            "over_limit": {name: [[round(start), round(end)] for start, end in episodes]
+                           for name, episodes in self.over.items()},
+        }
+
+    def run(self, interval=5.0, report=60.0):
+        last = time.time()
         while True:
             time.sleep(interval)
-            after, now = sent_bytes(), time.monotonic()
-            for name, rate in gbit_rates(before, after, now - since).items():
-                highest[name] = max(rate, highest.get(name, 0))
-                minute[name] = max(rate, minute.get(name, 0))
-                if rate >= LIMIT_GBIT:
-                    say(f"valkey-group: egress over {LIMIT_GBIT} Gbit/s: {name} {rate:.1f}")
-            before, since = after, now
-            if now - last >= report and minute:
-                say("valkey-group: egress peak Gbit/s " + json.dumps(
-                    {name: round(rate, 2) for name, rate in minute.items()}))
-                minute.clear()
-                last = now
-
-    threading.Thread(target=run, daemon=True).start()
-    return highest
+            self.sample()
+            if self.since - last >= report:
+                print("valkey-group: egress peak Gbit/s " + json.dumps(
+                    {name: round(rate, 2) for name, rate in self.minute.items()}), flush=True)
+                self.minute.clear()
+                last = self.since
 
 
 def server_args(args, index):
@@ -173,7 +191,8 @@ def main(argv=None):
                 pass
 
     signal.signal(signal.SIGTERM, stop)
-    highest = record_egress()
+    egress = Egress()
+    threading.Thread(target=egress.run, daemon=True).start()
     child, status = os.wait()
     index = children.pop(child)
     print(f"valkey-group: server {index} ended with status {status}", flush=True)
@@ -181,8 +200,8 @@ def main(argv=None):
     while children:
         done, _ = os.wait()
         children.pop(done, None)
-    print("valkey-group: egress highest Gbit/s " + json.dumps(
-        {name: round(rate, 2) for name, rate in highest.items()}), flush=True)
+    egress.sample()
+    print("valkey-group: egress of the run " + json.dumps(egress.summary()), flush=True)
     return 1
 
 
