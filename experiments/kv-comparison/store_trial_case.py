@@ -238,7 +238,9 @@ def reread(controller, job, again, options, floors, directory, environment, each
             raise RuntimeError("the earlier client's NVMe controllers did not disconnect")
         time.sleep(1)
     deadline_seconds = fill_deadline_seconds({**job, "cells": cells})
-    config = client_config(job, requeued_options(options, directory, again["archive_io_queues"]),
+    config = client_config({**job, "relocation": again.get("relocation", job.get("relocation"))},
+                           {**requeued_options(options, directory, again["archive_io_queues"]),
+                            **again.get("options", {})},
                            controller.config["source_revision"], deadline_seconds, cells)
     judged = Judge(directory / "result", floors)
     observed = []
@@ -777,8 +779,11 @@ def run_case(controller, job, api_module):
                 return
             done = result / "cells.json"
             finished = len(json.loads(done.read_text())) if done.is_file() else 0
-            if (job.get("relocation") and result.parent != directory
-                    and finished >= job["relocation"]["after_cells"]):
+            wanted = next((again.get("relocation", job.get("relocation"))
+                           for again in job.get("rereads", ())
+                           if result.parent.name.removesuffix("-retry")
+                           == f"reread-a{again['queues']}"), job.get("relocation"))
+            if wanted and result.parent != directory and finished >= wanted["after_cells"]:
                 Path(relocation_start_file(job)).touch()
             if current["judged"]:
                 return

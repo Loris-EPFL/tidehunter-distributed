@@ -263,8 +263,10 @@ class Memory(unittest.TestCase):
             total = 3 * tidehunter["server_memory_mib"] + tidehunter["coordinator_memory_mib"]
             servers = 3 * store_trial.memory_plan("kvrocks", size)["server_memory_mib"]
             self.assertLess(abs(total - servers), servers * 0.01)
+            # One machine holds less than the fleet's total.
             single = store_trial.memory_plan("tidehunter-single", size)
-            self.assertEqual(single["coordinator_memory_mib"], total)
+            self.assertLessEqual(single["coordinator_memory_mib"], total)
+            self.assertLessEqual(single["coordinator_memory_mib"], store_trial.SINGLE_MEMORY_MIB)
         self.assertEqual(store_trial.memory_plan("valkey", 256)["server_memory_mib"],
                          store_trial.memory_plan("valkey", 4096)["server_memory_mib"])
 

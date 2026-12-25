@@ -167,7 +167,8 @@ def _custom_fleet(rank, name, value_size, cases):
     return {**base, "key": name, "selection": f"fair_store_matrix_{name}",
             "label": f"store-{name}", "group": name.upper(), "window": 100 + rank,
             "value_size": value_size, "custom": name, **fields,
-            "hosts": base["hosts"] + extra, "owners": base["owners"] + extra,
+            "hosts": fields.get("hosts", base["hosts"] + extra),
+            "owners": fields.get("owners", base["owners"] + extra),
             "stores": tuple(dict.fromkeys(case[1] for case in cases())),
             "reservation_hours": store_matrix.MAX_FLEET_HOURS}
 

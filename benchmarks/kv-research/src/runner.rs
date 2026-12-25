@@ -4584,6 +4584,9 @@ async fn run_cells<B: KvBackend>(
             "retries": refused.retries - refused_before.retries,
             "waited_ns": refused.waited_ns - refused_before.waited_ns,
         });
+        if let Some(counters) = backend.cell_counters() {
+            result["store_counters"] = counters;
+        }
         let failure = match &phase {
             Err(error) => Some(error.to_string()),
             Ok(_) if reporter.halted() => Some("a store call failed".to_owned()),

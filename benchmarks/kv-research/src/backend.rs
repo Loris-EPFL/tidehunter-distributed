@@ -243,6 +243,10 @@ pub trait KvBackend: Send + Sync + 'static {
     fn dispatches_on_caller(&self) -> bool {
         false
     }
+    /// Cumulative store counters, sampled when a measured cell ends.
+    fn cell_counters(&self) -> Option<serde_json::Value> {
+        None
+    }
     /// Retries of calls the server refused as busy without applying them, since
     /// the client was opened. Zero for a backend that retries none.
     fn refusals(&self) -> RefusalCounts {
