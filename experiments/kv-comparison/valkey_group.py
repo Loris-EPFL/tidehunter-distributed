@@ -202,7 +202,9 @@ def main(argv=None):
         children.pop(done, None)
     egress.sample()
     print("valkey-group: egress of the run " + json.dumps(egress.summary()), flush=True)
-    return 1
+    # A failed transient unit stays loaded and the next case could not take its
+    # name; a server that ended is seen by the unit no longer being active.
+    return 0
 
 
 if __name__ == "__main__":
