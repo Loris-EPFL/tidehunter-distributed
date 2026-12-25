@@ -157,7 +157,7 @@ class Matrix(unittest.TestCase):
 
 
 class MatrixFleets(unittest.TestCase):
-    def test_every_fleet_of_the_matrix_is_registered_and_none_is_approved(self):
+    def test_every_fleet_of_the_matrix_is_registered_and_stops_unless_approved(self):
         budget = json.loads((Path(__file__).parent / "../gcp-rdma/budget.json").read_text())
         packed = store_matrix.fleets()
         self.assertEqual(len(next_fleet_campaign.MATRIX), len(packed))
@@ -169,8 +169,11 @@ class MatrixFleets(unittest.TestCase):
             self.assertEqual(jobs[0]["image_stores"], fleet["cases"])
             campaign = next_fleet_campaign.fair_campaign.fair_budget_document(
                 budget, selection=selection)["campaign"]
-            # A GO sets the stop to the comparison's cap, for this fleet only.
-            approved = selection in ("fair_store_matrix_01", "fair_store_matrix_03")
+            # A GO sets the stop to the comparison's cap, for this fleet only,
+            # and writes who approved it.
+            note = budget["fair"]["selection_notes"][selection]
+            self.assertTrue(note.startswith(("Approved by ", "NOT approved.")), selection)
+            approved = note.startswith("Approved by ")
             self.assertEqual((campaign["cap_usd"], campaign["watch_stop_usd"]),
                              (1051.0, 1051.0 if approved else 0.0), selection)
 
