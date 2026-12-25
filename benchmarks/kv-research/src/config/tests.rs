@@ -165,9 +165,12 @@ fn config() -> RunConfig {
             request_timeout_ms: 1000,
             offered_ops_per_second: None,
             caller_dispatch: false,
+            generator_stream: 0,
         },
         phases: PhaseConfig {
             preload_batch: None,
+            key_range: None,
+            cell_gate_stdio: false,
             preload: true,
             verify_existing_dataset: false,
             evict_mapped_wal_before_measurement: false,

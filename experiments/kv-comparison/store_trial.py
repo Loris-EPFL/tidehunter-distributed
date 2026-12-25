@@ -71,7 +71,9 @@ _GARNET = {
 }
 # Valkey 9.0.7, everything in memory: no eviction, no snapshot and no rewrite of
 # the append-only file, both of which would fork and could swap.
-VALKEY_MEMORY_MIB = 100 * 1024
+# 87.9M keys of 4 KiB over three servers cost 5,207 bytes each (measured), so
+# 142 GiB of data per server; 85% of this limit holds them.
+VALKEY_MEMORY_MIB = 170 * 1024
 _VALKEY = {
     "maxmemory": str(VALKEY_MEMORY_MIB * 1024**2),
     "maxmemory-policy": "noeviction",
@@ -150,7 +152,7 @@ STORES = {
                   "atomic_batches": False, "reply_after": _PROCESS_MEMORY},
     # A reference in memory: a smaller data set, more memory per server.
     "valkey": {"kind": "valkey", "chart": "memory", "settings": _VALKEY, "reference": True,
-               "memory_mib": 110 * 1024, "atomic_batches": False, "reply_after": _PAGE_CACHE},
+               "memory_mib": 205 * 1024, "atomic_batches": False, "reply_after": _PAGE_CACHE},
 }
 TRIAL_STORES = ("tidehunter", "kvrocks", "kvrocks-blob", "tikv")
 
@@ -209,6 +211,11 @@ def scale_of(store, value_size):
     return 3 if value_size == SMALL_MEMORY_VALUE_SIZE and not reference else 1
 
 
+# The single machine: the fleet's total less 5 GiB, which does not fit its
+# 119.4 GiB of memory.
+SINGLE_MEMORY_MIB = 114 * 1024
+
+
 def memory_plan(store, value_size):
     """The memory of each storage host and of the coordinator, page cache
     included. TideHunter's three owners and coordinator have together what the
@@ -222,7 +229,8 @@ def memory_plan(store, value_size):
         return {"server_memory_mib": owner, "coordinator_memory_mib": coordinator}
     total = STORAGE_HOSTS * owner + coordinator
     if kind == "single":
-        return {"server_memory_mib": total, "coordinator_memory_mib": total}
+        single = SINGLE_MEMORY_MIB // scale
+        return {"server_memory_mib": single, "coordinator_memory_mib": single}
     server = STORES[store].get("memory_mib", SERVER_MEMORY_MIB) // scale
     return {"server_memory_mib": server, "coordinator_memory_mib": coordinator}
 
@@ -399,7 +407,8 @@ def tikv_config(settings):
     tables = {}
     for path, value in settings.items():
         table, _, key = path.rpartition(".")
-        text = ("true" if value else "false") if isinstance(value, bool) else f'"{value}"'
+        text = (("true" if value else "false") if isinstance(value, bool)
+                else str(value) if isinstance(value, int) else f'"{value}"')
         tables.setdefault(table, []).append(f"{key} = {text}")
     tables.setdefault("raft-engine", []).append('dir = "/data/raft-engine"')
     return "".join(f"[{table}]\n" + "\n".join(lines) + "\n" for table, lines in sorted(tables.items()))
