@@ -59,6 +59,8 @@ def make_job(selection, case_id, store, value_size, keys, cells):
            "case_id": case_id, "case_kind": "store_trial", "store": store, "selection": selection,
            "value_size": value_size, "keys": keys, "repeat": 0,
            "owner_count": store_trial.STORAGE_HOSTS, "cells": cells,
+           **({"preload_batch": store_trial.GROUP_KEYS}
+              if value_size == store_trial.GROUPED_VALUE_SIZE else {}),
            "fill_floor_keys_per_second": floor,
            "atomic_batches": plan["atomic_batches"], "reply_after": plan["reply_after"],
            "case_limit_seconds": store_trial.case_seconds(keys, floor, cells)}
@@ -178,6 +180,8 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
         "workload": {"kind": "synthetic", "distribution": "uniform", "mix": mix, "batch_size": 16},
         "execution": execution,
         "phases": {"preload": not reopen, "verify_existing_dataset": reopen,
+                   **({"preload_batch": job["preload_batch"]}
+                      if "preload_batch" in job and not reopen else {}),
                    "warmup_operations": 0, "aging_operations": 0,
                    "measurement_operations": CALL_CEILING, "cells": cells},
         "limits": {"max_keys": job["keys"], "max_bytes": job["keys"] * job["value_size"] + 1,

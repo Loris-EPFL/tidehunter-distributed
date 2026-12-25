@@ -352,6 +352,20 @@ def queue_read_cells(queues):
             for cell in (_cell("read", 64), _cell("read", 16, batch=16))]
 
 
+# The values of 4 KiB are filled in put batches of this many consecutive ids,
+# so that a group of neighbouring keys was written together: every store's
+# data set is this one. Smaller and larger values are filled key by key.
+GROUP_KEYS = 64
+GROUPED_VALUE_SIZE = 4096
+
+
+def grouped_cells():
+    """A call picks a random group and reads neighbouring keys of it; the random
+    batches on the same data are the control."""
+    return [{**_cell("read", 16, batch=size), "name": f"read-c16-g{size}", "group": GROUP_KEYS}
+            for size in (4, 16, 32, 64)]
+
+
 # Read once after the writes without a reopen: the data was just written.
 RECENT_READ = {**_cell("read", 64), "name": "read-c64-recent"}
 
@@ -365,6 +379,7 @@ def block_cells(value_size):
     sizes = (4, 16, 32, 64)
     cells = ([_cell("read", callers) for callers in (1, 16, 32, 64)]
              + [_cell("read", 16, batch=size) for size in sizes]
+             + (grouped_cells() if value_size == GROUPED_VALUE_SIZE else [])
              + [_cell(op, callers) for op in ("write", "mixed") for callers in (1, 16, 32, 64)]
              + [_cell("write", 16, batch=size) for size in sizes])
     if value_size == 4096:
