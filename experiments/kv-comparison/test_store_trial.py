@@ -138,12 +138,15 @@ class Matrix(unittest.TestCase):
 
     def test_the_4_kib_case_has_every_cell_three_times_and_one_long_overwrite(self):
         cells = store_matrix.cells_of(4096, "tidehunter")
-        self.assertEqual(len(cells), 20 * 3 + 2)
+        self.assertEqual(len(cells), 24 * 3 + 2)
         # Every read of the settled data comes before the first write.
         writes = [bool(cell["mix"]["put"] or cell["mix"]["put_batch"]) for cell in cells]
-        self.assertEqual(writes.index(True), 8 * 3)
+        self.assertEqual(writes.index(True), 12 * 3)
         self.assertEqual(cells[-2]["name"], "read-c64-recent")
-        self.assertEqual(store_matrix.cells_of(1024, "tidehunter"), cells[:-1])
+        # The grouped batches are a case of 4 KiB only, on the data filled for them.
+        self.assertEqual({cell["group"] for cell in cells if "group" in cell}, {store_trial.GROUP_KEYS})
+        self.assertEqual(store_matrix.cells_of(1024, "tidehunter"),
+                         [cell for cell in cells[:-1] if "group" not in cell])
         self.assertEqual(cells[-1]["seconds"], 1800)
         self.assertEqual({cell.get("batch_size") for cell in cells}, {None, 4, 16, 32, 64})
         # A store whose batch is not atomic runs the same cells, and says so.
