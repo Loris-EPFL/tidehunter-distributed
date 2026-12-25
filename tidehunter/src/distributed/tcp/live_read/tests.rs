@@ -95,6 +95,154 @@ fn direct_control_cache_with_grant(
     cache
 }
 
+/// A controller pool for `fixture` whose only member is `target`, backed by
+/// the fixture's first file.
+fn fixture_pool(
+    fixture: &mut DirectFixture,
+    target: &LiveConnectTarget,
+) -> Arc<LiveControllerPool> {
+    let registry = LiveConnectionRegistry::open(
+        &fixture.dir.path().join("refused-connect-registry"),
+        RegistryMode::Retire,
+    )
+    .expect("registry");
+    let pool = Arc::new(LiveControllerPool::new(registry, 8, 4).expect("pool"));
+    pool.register_local_target(
+        target,
+        LiveNamespaceAccess::ReadShared,
+        fixture.dir.path().join("wal-0"),
+    )
+    .expect("local target");
+    fixture.client.set_live_pool(Arc::clone(&pool));
+    pool
+}
+
+fn read_target(
+    fixture: &DirectFixture,
+    nqn: String,
+    uuid: [u8; 16],
+    nsid: u32,
+) -> LiveConnectTarget {
+    LiveConnectTarget {
+        nqn,
+        uuid,
+        nsid,
+        bytes: 8192,
+        block_size: 4096,
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: NvmeofTransport::Tcp,
+        geometry: fixture
+            .client
+            .live_config
+            .as_ref()
+            .expect("live config")
+            .queue_geometry,
+    }
+}
+
+/// The archive connects of an open retry a refused connect: no read waits yet.
+#[test]
+fn the_archive_prefetch_of_an_open_retries_refused_connects() {
+    use crate::distributed::tcp::live_control::ClientLiveArchive;
+    use crate::distributed::tcp::live_wire::{
+        ArchiveShardState, LiveArchiveEntry, LiveArchiveShard,
+    };
+    let mut fixture = fixture();
+    fixture.client.expected.wal_file_bytes = 8192;
+    let target = read_target(
+        &fixture,
+        "nqn.2026-01.test:archive-shard".into(),
+        [3; 16],
+        1,
+    );
+    let pool = fixture_pool(&mut fixture, &target);
+    let shard = LiveArchiveShard {
+        shard: 0,
+        nqn: target.nqn.clone(),
+        address: target.address.clone(),
+        service: target.service,
+        transport: target.transport,
+        geometry: target.geometry,
+        allocated_namespaces: 1,
+        live_namespaces: 1,
+        state: ArchiveShardState::Active,
+    };
+    let entry = LiveArchiveEntry {
+        generation: 0,
+        file_index: 0,
+        shard: 0,
+        archive_nqn: target.nqn.clone(),
+        nsid: target.nsid,
+        uuid: target.uuid,
+        bytes: target.bytes,
+        readonly: true,
+    };
+    fixture
+        .client
+        .share_live_archive(Arc::new(ClientLiveArchive::for_test(
+            1,
+            vec![shard],
+            vec![entry],
+        )));
+    let mut cache = LiveReadCache::for_control();
+    cache.set_wal_file_bytes(8192);
+    cache.set_grant_capacity(4);
+    pool.fail_connects_rejected_for_test(2);
+    cache
+        .prefetch_archive_grants(&mut fixture.client, 1, Duration::from_secs(30))
+        .expect("the open retries the refused connects");
+    assert_eq!(pool.connect_attempts(), 3, "two refusals, then the connect");
+}
+
+/// A read during operation does not retry: a wait would stall the other reads
+/// of the owner.
+#[test]
+fn a_read_fails_on_the_first_refused_connect() {
+    let mut fixture = fixture();
+    fixture.client.synthetic_permanent_pin = true;
+    fixture.client.expected.wal_file_bytes = 8192;
+    let partition = fixture.client.expected.partition;
+    let database = fixture.client.expected.inventory.database;
+    let name = wal_export_name(FILES_PER_SUBSYSTEM, database, partition, 1, 0);
+    let target = read_target(&fixture, name.nqn, name.uuid, name.nsid);
+    let pool = fixture_pool(&mut fixture, &target);
+    fixture.client.live_exports = Some((
+        1,
+        crate::distributed::tcp::LiveExportInfo {
+            address: "127.0.0.1".into(),
+            service: 4420,
+            transport: NvmeofTransport::Tcp,
+            wal_file_bytes: 8192,
+            block_size: 4096,
+            exported_files: 1,
+        },
+        1,
+    ));
+    let mut cache = LiveReadCache::for_control();
+    cache.set_wal_file_bytes(8192);
+    cache.set_grant_capacity(4);
+    pool.fail_next_connect_rejected_for_test();
+    let position = PhysicalValueAddress {
+        partition,
+        segment_generation: 1,
+        offset: 0,
+        len: 64,
+    };
+    let error = cache
+        .resolve_direct(
+            &mut fixture.client,
+            1,
+            position,
+            Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(30),
+        )
+        .map(|slot| slot.is_some())
+        .expect_err("a refused read connect is the read's error");
+    assert!(error.is_connect_rejected(), "{error}");
+    assert_eq!(pool.connect_attempts(), 1, "the read did not retry");
+}
+
 #[test]
 fn a_file_read_since_the_last_release_is_passed_over() {
     let mut fixture = fixture();

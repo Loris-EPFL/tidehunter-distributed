@@ -2709,6 +2709,9 @@ impl super::Client {
             .live_leased
             .close_deadline
             .unwrap_or_else(|| Instant::now() + self.timeout);
+        // Every queue open of this close, a resumed one included, retries a
+        // refused connect no longer than the close.
+        let outer_deadline = self.live_leased.close_deadline.replace(close_deadline);
         let result = self.leased_step(BreakKind::Session, "close_extent", |client| {
             client.ensure_leased_healthy()?;
             client.drain_leased_flights(released, timeline)?;
@@ -2756,6 +2759,7 @@ impl super::Client {
             }
             Ok(())
         });
+        self.live_leased.close_deadline = outer_deadline;
         // The close owns the control slot: a queued adoption intent is moot.
         self.live_leased.pending_intent = None;
         if result.is_err() {
