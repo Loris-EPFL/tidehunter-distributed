@@ -98,6 +98,31 @@ def jobs(selection, value_size, stores=None):
             for store in (stores or stores_of(value_size)) if store in store_trial.STORES]
 
 
+# Fleets outside the packed matrix.
+def _kvrocks_lean():
+    """What the leaner client changes, at 4 KiB: Kvrocks without blob files,
+    one repeat of the kinds of cell; then with them, every cell that writes."""
+    cell = store_trial._cell
+    check = [cell("read", 1), cell("read", 16), cell("read", 64), cell("read", 16, batch=16),
+             cell("write", 16), cell("write", 64), cell("write", 16, batch=16), cell("mixed", 64)]
+    writes = [found for found in cells_of(4096, "kvrocks-blob")
+              if found["mix"]["put"] or found["mix"]["put_batch"]]
+    return (("kvrocks", [{**found, "name": f"{found['name']}-r1"} for found in check]),
+            ("kvrocks-blob", writes))
+
+
+CUSTOM_CASES = {"kvrocks-lean": (4096, _kvrocks_lean)}
+
+
+def custom_jobs(selection, name):
+    import store_trial_case
+    value_size, cases = CUSTOM_CASES[name]
+    return [store_trial_case.reopened(store_trial_case.make_job(
+                selection, f"C{value_size}-{store}", store, value_size,
+                keys_of(store, value_size), cells))
+            for store, cells in cases()]
+
+
 def case_hours(store, value_size):
     """Estimated hours of one store at one value size (see the assumptions)."""
     rate = ASSUMED_FILL.get(store, ASSUMED_FILL_OTHER)

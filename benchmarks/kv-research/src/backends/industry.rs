@@ -463,7 +463,12 @@ impl IndustryBackend {
             consistency: "primary-routed reads/writes; RF1, no replica reads".into(),
             replication_factor: 1,
             measurement_boundary: "async TCP commands through fully materialized responses; OS cache eviction does not guarantee cold-device reads".into(),
-            get_many_strategy: "native MGET through redis-rs cross-slot splitter and ordered response combiner; preserves duplicates and nil misses; not atomic".into(),
+            get_many_strategy: if options.calls_on_caller_thread {
+                "one GET per key in a cluster pipeline on the caller's connection, all sent before the first reply; preserves duplicates and nil misses; not atomic"
+            } else {
+                "native MGET through redis-rs cross-slot splitter and ordered response combiner; preserves duplicates and nil misses; not atomic"
+            }
+            .into(),
             batch_atomicity: BatchAtomicity::Independent,
             topology: json!({"cluster":true,"primary_count":options.nodes.len(),"slot_count":16384,"primaries":primaries,"routing":"redis-rs cluster slot routing and MOVED/ASK"}),
             configuration: json!({"connections_per_server":CONNECTIONS_PER_SERVER,"ack_contract":options.ack_contract,"transport":"plain TCP", "request_timeout_ms":options.request_timeout_ms,"required_replication_factor":1,"node_config":node_config,"node_info":node_info,"storage_tier_evidence":tier,"replica_reads":false,"client_retries":2,"mutation_uncertainty":"transport failures or timeouts can leave mutation outcome unknown; retries may replay SET/DEL"}),
@@ -536,6 +541,24 @@ impl KvBackend for IndustryBackend {
     async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
         if keys.is_empty() {
             return Ok(Vec::new());
+        }
+        if !self.blocking.is_empty() {
+            // A cluster pipeline takes no MGET: one GET per key, all sent
+            // before the first reply is read.
+            let mut pipeline = redis::cluster::cluster_pipe();
+            for key in keys {
+                pipeline.cmd("GET").arg(key.as_ref());
+            }
+            let values: Vec<Option<Vec<u8>>> = pipeline
+                .query(&mut free(&self.blocking))
+                .map_err(redis_error)?;
+            if values.len() != keys.len() {
+                return Err(invalid("pipelined GET result count differs from input key count"));
+            }
+            return Ok(values
+                .into_iter()
+                .map(|value| value.map(Bytes::from))
+                .collect());
         }
         let mut command = redis::cmd("MGET");
         for key in keys {
