@@ -26,7 +26,8 @@
    "fair_store_matrix_06": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 1300 (user, 2026-12-25 evening: nothing is cut, all stores and all value sizes; campaign stop USD 3785 = 2485 + 1300). A GO sets this fleet's watch_stop_usd to 1300; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_kvrocks-lean": "Approved by Main for the user (2026-12-25 evening): Kvrocks with the leaner client. Real spending of the whole store comparison stays at most USD 1300.",
    "fair_store_matrix_relocation": "Approved by Main for the user (2026-12-25 evening): memory-only and relocation rows of TideHunter. Real spending of the whole store comparison stays at most USD 1300.",
-   "fair_store_matrix_tcp-memory": "Approved by Main for the user (2026-12-25 evening): the TCP rows and the memory-only rows of TideHunter. Real spending of the whole store comparison stays at most USD 1300.",
+   "fair_store_matrix_memory-kvrocks": "Approved by Main for the user (2026-12-25 evening): the memory-only rows of TideHunter and Kvrocks with the leaner client. Real spending of the whole store comparison stays at most USD 1300.",
+   "fair_store_matrix_tcp": "Approved by Main for the user (2026-12-25 evening): the TCP rows. Real spending of the whole store comparison stays at most USD 1300.",
    "fair_store_matrix_07": "Approved by Main for the user. Real spending of the whole store comparison, the trial included, stays at most USD 1300 (user, 2026-12-25 evening: nothing is cut, all stores and all value sizes; campaign stop USD 3785 = 2485 + 1300). A GO sets this fleet's watch_stop_usd to 1300; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_08": "Approved by Main for the user. Real spending of the whole store comparison, the trial included, stays at most USD 1300 (user, 2026-12-25 evening: nothing is cut, all stores and all value sizes; campaign stop USD 3785 = 2485 + 1300). A GO sets this fleet's watch_stop_usd to 1300; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_09": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 1300 (user, 2026-12-25 evening: nothing is cut, all stores and all value sizes; campaign stop USD 3785 = 2485 + 1300). A GO sets this fleet's watch_stop_usd to 1300; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
@@ -68,7 +69,11 @@
     "cap_usd": 1300.0,
     "watch_stop_usd": 1300.0
    },
-   "fair_store_matrix_tcp-memory": {
+   "fair_store_matrix_memory-kvrocks": {
+    "cap_usd": 1300.0,
+    "watch_stop_usd": 1300.0
+   },
+   "fair_store_matrix_tcp": {
     "cap_usd": 1300.0,
     "watch_stop_usd": 1300.0
    },

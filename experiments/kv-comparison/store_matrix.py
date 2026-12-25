@@ -135,11 +135,17 @@ def _memory():
     return ("memory", "tidehunter", MEMORY_KEYS, reads, {}, faster)
 
 
-def _tcp_memory():
-    """The TCP rows at 4 KiB, and on the same machines the memory-only rows."""
+def _memory_kvrocks():
+    """The memory-only rows, then Kvrocks without blob files again with the
+    leaner client."""
+    return (_memory(),
+            ("kvrocks", "kvrocks", keys_of("kvrocks", 4096), cells_of(4096, "kvrocks"), {}, ()))
+
+
+def _tcp():
+    """The TCP rows at 4 KiB."""
     return (("tidehunter-tcp", "tidehunter-tcp", keys_of("tidehunter-tcp", 4096),
-             cells_of(4096, "tidehunter-tcp"), {}, ()),
-            _memory())
+             cells_of(4096, "tidehunter-tcp"), {}, ()),)
 
 
 def _relocation():
@@ -158,7 +164,7 @@ def _relocation():
 
 
 CUSTOM_CASES = {"kvrocks-lean": (4096, _kvrocks_lean), "relocation": (4096, _relocation),
-                "tcp-memory": (4096, _tcp_memory)}
+                "memory-kvrocks": (4096, _memory_kvrocks), "tcp": (4096, _tcp)}
 
 
 def custom_jobs(selection, name):

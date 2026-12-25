@@ -152,7 +152,9 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
     kind = store_trial.STORES[job["store"]]["kind"]
     client = {"tidehunter": "tidehunter", "single": "native"}.get(kind, job["backend"])
     if job.get("relocation"):
-        options = {**options, "relocation_marker": True,
+        # No marker keyspace: its filter would make every pass read every
+        # record instead of copying the live ones below the target.
+        options = {**options,
                    "relocation": {"interval_seconds": job["relocation"]["interval_seconds"],
                                   "start_file": relocation_start_file(job)}}
     reopen = cells is not None
