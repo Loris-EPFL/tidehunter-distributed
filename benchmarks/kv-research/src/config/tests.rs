@@ -152,6 +152,7 @@ fn config() -> RunConfig {
                 ..OperationMix::default()
             },
             batch_size: 32,
+            group: None,
             put_key_policy: PutKeyPolicy::Overwrite,
             oracle_presence: OraclePresence::Strict,
             capacity_step: None,
@@ -166,7 +167,7 @@ fn config() -> RunConfig {
             caller_dispatch: false,
         },
         phases: PhaseConfig {
-            preload_batch: 1,
+            preload_batch: None,
             preload_start: 0,
             preload: true,
             verify_existing_dataset: false,
@@ -208,6 +209,7 @@ fn cells_validate_each_cell_and_budget_every_cells_calls() {
             ..OperationMix::default()
         },
         batch_size: Some(4),
+        group: None,
     };
     let mut two = config();
     two.phases.cells = vec![cell("batch-c2", 2), cell("batch-c4", 4)];
@@ -979,6 +981,7 @@ fn a_cell_may_write_the_dataset_that_was_verified_first() {
             ..OperationMix::default()
         },
         batch_size: None,
+        group: None,
     }];
     config.validate().unwrap();
     // The run's own mix still may not write.

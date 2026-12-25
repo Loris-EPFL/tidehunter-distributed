@@ -119,22 +119,66 @@ MEMORY_QUEUES = 16
 RELOCATION_INTERVAL_SECONDS = 60
 
 
-def _relocation():
-    """TideHunter over RDMA: first all reads from the owners' page cache, then,
-    on a fresh database, overwrites with relocation passes beside them."""
+def _memory():
+    """TideHunter over RDMA with everything in the owners' page cache: every
+    read repeat first, then more archive queues, the writes last, so that no
+    read follows data that pushed values out of the cache."""
     cell = store_trial._cell
-    memory = ([cell("read", callers) for callers in (1, 16, 32, 64)]
-              + [cell("read", 16, batch=size) for size in (4, 16, 64)]
-              + [cell("write", callers) for callers in (1, 16, 64)])
-    memory = [{**found, "name": f"{found['name']}-r{repeat}"}
-              for repeat in (1, 2) for found in memory]
-    faster = [{**cell("read", 64), "name": f"read-c64-a{MEMORY_QUEUES}"}]
+    reads = ([cell("read", callers) for callers in (1, 16, 32, 64)]
+             + [cell("read", 16, batch=size) for size in (4, 16, 64)])
+    reads = [{**found, "name": f"{found['name']}-r{repeat}"}
+             for repeat in range(1, REPEATS + 1) for found in reads]
+    faster = [{**found, "name": f"{found['name']}-a{MEMORY_QUEUES}-r{repeat}"}
+              for repeat in range(1, REPEATS + 1)
+              for found in (cell("read", 64), cell("read", 16, batch=16), cell("read", 16, batch=64))]
+    faster += [cell("write", callers) for callers in (1, 16, 64)]
+    # Time for a block-device read benchmark of the archive namespaces, run
+    # beside the client from outside: its own data is filled and cached.
+    idle = {**cell("read", 1, 360), "name": "fio-window-not-measured"}
+    return ("memory", "tidehunter", MEMORY_KEYS, [idle] + reads, {}, faster)
+
+
+def _memory_kvrocks():
+    """The memory-only rows, then Kvrocks without blob files again with the
+    leaner client."""
+    return (_memory(),
+            ("kvrocks", "kvrocks", keys_of("kvrocks", 4096), cells_of(4096, "kvrocks"),
+             {"worker_sweep": list(KVROCKS_WORKERS)}, ()))
+
+
+# A worker of Kvrocks blocks in its device read and its connections wait for it,
+# so the worker count is measured before the matrix runs with the best one.
+KVROCKS_WORKERS = (16, 32, 64)
+
+
+def _sweep(job):
+    """The reread of each worker count, then the job's own with the best."""
+    cell = store_trial._cell
+    cells = [cell("read", 16), cell("read", 64), cell("read", 16, batch=16), cell("write", 64),
+             cell("mixed", 64)]
+    swept = [{"archive_io_queues": None, "queues": f"w{count}", "server_config": {"workers": count},
+              "cells": [{**found, "name": f"{found['name']}-w{count}"} for found in cells]}
+             for count in job["worker_sweep"]]
+    job["rereads"][-1]["server_config"] = "best-workers"
+    job["rereads"][:0] = swept
+    floor = job["fill_floor_keys_per_second"]
+    job["case_limit_seconds"] += len(swept) * (store_trial.case_seconds(job["keys"], floor, cells))
+
+
+def _tcp():
+    """The TCP rows at 4 KiB."""
+    return (("tidehunter-tcp", "tidehunter-tcp", keys_of("tidehunter-tcp", 4096),
+             cells_of(4096, "tidehunter-tcp"), {}, ()),)
+
+
+def _relocation():
+    """Overwrites of TideHunter over RDMA with relocation passes beside them."""
+    cell = store_trial._cell
     writes = [cell("write", 64), cell("write", 16, batch=16), cell("mixed", 64)]
     writes = [{**found, "name": f"{found['name']}-r{repeat}"}
               for repeat in range(1, REPEATS + 1) for found in writes]
     writes += [cell("write", 64, store_trial.LONG_OVERWRITE_SECONDS), cell("read", 64)]
     return (
-        ("memory", "tidehunter", MEMORY_KEYS, memory, {}, faster),
         ("relocation", "tidehunter", keys_of("tidehunter", 4096), writes,
          # Passes start once the first cell has overwritten a part of the data.
          {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 1}},
@@ -142,7 +186,8 @@ def _relocation():
     )
 
 
-CUSTOM_CASES = {"kvrocks-lean": (4096, _kvrocks_lean), "relocation": (4096, _relocation)}
+CUSTOM_CASES = {"kvrocks-lean": (4096, _kvrocks_lean), "relocation": (4096, _relocation),
+                "memory-kvrocks": (4096, _memory_kvrocks), "tcp": (4096, _tcp)}
 
 
 def custom_jobs(selection, name):
@@ -153,6 +198,8 @@ def custom_jobs(selection, name):
         job = store_trial_case.make_job(selection, f"C{value_size}-{label}", store, value_size,
                                         keys, cells)
         job = store_trial_case.reopened({**job, **extra})
+        if job.get("worker_sweep"):
+            _sweep(job)
         if more_queues:
             job["rereads"].append({"archive_io_queues": MEMORY_QUEUES, "queues": MEMORY_QUEUES,
                                    "cells": list(more_queues)})

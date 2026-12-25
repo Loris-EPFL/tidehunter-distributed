@@ -10,6 +10,7 @@ mostly inside calls is only marked as limited by the client.
 import copy
 import hashlib
 import json
+import math
 import os
 import resource
 import shutil
@@ -19,6 +20,7 @@ from pathlib import Path
 
 import aerospike_store
 import fabric_counters
+import industry_service
 import store_trial
 
 SERVER_HOSTS = store_trial.STORAGE_HOSTS
@@ -57,6 +59,8 @@ def make_job(selection, case_id, store, value_size, keys, cells):
            "case_id": case_id, "case_kind": "store_trial", "store": store, "selection": selection,
            "value_size": value_size, "keys": keys, "repeat": 0,
            "owner_count": store_trial.STORAGE_HOSTS, "cells": cells,
+           **({"preload_batch": store_trial.GROUP_KEYS}
+              if value_size == store_trial.GROUPED_VALUE_SIZE else {}),
            "fill_floor_keys_per_second": floor,
            "atomic_batches": plan["atomic_batches"], "reply_after": plan["reply_after"],
            "case_limit_seconds": store_trial.case_seconds(keys, floor, cells)}
@@ -152,7 +156,9 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
     kind = store_trial.STORES[job["store"]]["kind"]
     client = {"tidehunter": "tidehunter", "single": "native"}.get(kind, job["backend"])
     if job.get("relocation"):
-        options = {**options, "relocation_marker": True,
+        # No marker keyspace: its filter would make every pass read every
+        # record instead of copying the live ones below the target.
+        options = {**options,
                    "relocation": {"interval_seconds": job["relocation"]["interval_seconds"],
                                   "start_file": relocation_start_file(job)}}
     reopen = cells is not None
@@ -174,6 +180,8 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
         "workload": {"kind": "synthetic", "distribution": "uniform", "mix": mix, "batch_size": 16},
         "execution": execution,
         "phases": {"preload": not reopen, "verify_existing_dataset": reopen,
+                   **({"preload_batch": job["preload_batch"]}
+                      if "preload_batch" in job and not reopen else {}),
                    "warmup_operations": 0, "aging_operations": 0,
                    "measurement_operations": CALL_CEILING, "cells": cells},
         "limits": {"max_keys": job["keys"], "max_bytes": job["keys"] * job["value_size"] + 1,
@@ -192,6 +200,24 @@ def requeued_options(options, directory, archive_io_queues):
     if "external_remote_config" in changed:
         changed["evidence"] = str(directory / "read-evidence")
     return changed
+
+
+def set_server_config(endpoints, wanted):
+    """`CONFIG SET` on every server, read back from each."""
+    seen = {}
+    for name, value in wanted.items():
+        for endpoint in endpoints:
+            industry_service.request(endpoint, "CONFIG", "SET", name, value)
+            found = industry_service.request(endpoint, "CONFIG", "GET", name)
+            if found[-1] != str(value):
+                raise RuntimeError(f"{endpoint}: CONFIG {name} is {found[-1]!r}, not {value}")
+        seen[name] = value
+    return seen
+
+
+def geometric_mean(rates):
+    logs = [math.log(max(rate, 1.0)) for rate in rates]
+    return math.exp(sum(logs) / len(logs))
 
 
 def reread(controller, job, again, options, floors, directory, environment, each_tick):
@@ -649,7 +675,11 @@ def run_case(controller, job, api_module):
                 receipt.setdefault("memory_warnings", {})[when] = warnings
                 print(f"store-trial {job['case_id']}: memory {when}: " + "; ".join(warnings),
                       flush=True)
-            return memory_problems(rows)
+            # A mark on the rows, not a stop.
+            if over := memory_problems(rows):
+                receipt.setdefault("memory_over_plan", {})[when] = over
+                print(f"store-trial {job['case_id']}: memory {when}: " + "; ".join(over),
+                      flush=True)
 
         if kind == "tidehunter":
             options = controller.prepare_tide(job, directory)
@@ -673,11 +703,12 @@ def run_case(controller, job, api_module):
         def fill_checks():
             """What must hold before the first measured row, beside the network
             and the rate: the queues were seen, or the blob files are as planned."""
-            problems = judge_memory("during the fill")
+            judge_memory("during the fill")
+            problems = []
             if kind == "tidehunter":
                 observe_queues()
                 seen = geometry or controller.local_mode is not None
-                return problems + ([] if seen else ["the NVMe queue settings were never observed"])
+                return [] if seen else ["the NVMe queue settings were never observed"]
             if kind == "single":
                 return problems
             receipt["blob_bytes_at_fill"] = blobs = [
@@ -737,15 +768,14 @@ def run_case(controller, job, api_module):
                     or time.monotonic() - current["since"] < floors["activity_after_seconds"]):
                 return
             current["judged"] = True
-            if problems := judge_memory("in the first cell with 64 callers"):
-                raise RuntimeError("; ".join(problems))
+            judge_memory("in the first cell with 64 callers")
             if kind in ("tidehunter", "single"):
                 return
             rows = hosts.servers_call("activity")
             receipt["activity_at_c64"] = {"cell": cells[finished]["name"], "servers": rows}
-            problems = store_trial.activity_problems(store, rows, floors["activity"])
-            if problems:
-                raise RuntimeError("; ".join(problems))
+            if problems := store_trial.activity_problems(store, rows, floors["activity"]):
+                receipt["activity_marks"] = problems
+                print(f"store-trial {job['case_id']}: " + "; ".join(problems), flush=True)
 
         exported = {}
 
@@ -774,9 +804,7 @@ def run_case(controller, job, api_module):
             judge_activity(result)
             if result not in rows_started and measuring(result):
                 rows_started.add(result)
-                problems = judge_memory(f"in the first row of {result.parent.name}")
-                if problems:
-                    raise RuntimeError("; ".join(problems))
+                judge_memory(f"in the first row of {result.parent.name}")
                 if kind not in ("tidehunter", "single"):
                     receipt.setdefault("activity_in_first_row", {})[result.parent.name] = (
                         hosts.servers_call("activity"))
@@ -813,9 +841,7 @@ def run_case(controller, job, api_module):
         run_client(controller, job, config, directory, deadline_seconds, tick,
                    api_module.environment(controller.config))
         watch()
-        problems = judge_memory("at the end of the fill")
-        if problems:
-            raise RuntimeError("; ".join(problems))
+        judge_memory("at the end of the fill")
         # The client names what it ran in the manifest it writes at its end:
         # the fill's run says it before the long cells start.
         if engine := store_trial.STORES[store].get("engine"):
@@ -835,8 +861,15 @@ def run_case(controller, job, api_module):
             receipt["between_fill_and_rows"] = BETWEEN_FILL_AND_ROWS[kind]
             if kind not in ("tidehunter", "single"):
                 receipt["settle"] = settle()
+        worker_scores = {}
         for again in job.get("rereads", ()):
             path = directory / f"reread-a{again['queues']}"
+            if wanted := again.get("server_config"):
+                if wanted == "best-workers":
+                    wanted = {"workers": max(worker_scores, key=worker_scores.get, default=None)}
+                    if wanted["workers"] is None:
+                        raise RuntimeError("no worker count of the sweep gave a result")
+                receipt["server_config"] = set_server_config(options["nodes"], wanted)
 
             def run():
                 nonlocal path
@@ -861,11 +894,18 @@ def run_case(controller, job, api_module):
                 print(f"store-trial {job['case_id']}: reread failed: {error}", flush=True)
             cells += found
             planned += [cell["name"] for cell in found]
+            if "workers" in (again.get("server_config") or {}) and found:
+                worker_scores[again["server_config"]["workers"]] = geometric_mean(
+                    cell["succeeded"] * 1e9 / cell["exposure_ns"] for cell in found)
+                receipt["worker_scores"] = worker_scores
         receipt["time_inside_calls"] = {cell["name"]: store_trial.time_inside_calls(cell)
                                         for cell in cells if cell.get("exposure_ns")}
         receipt["client_limited"] = {cell["name"]: share for cell in cells
                                      if (share := store_trial.client_limited(cell, floors)) is not None}
-        problems = judge_memory("at the end")
+        judge_memory("at the end")
+        receipt["below_rate_floor"] = {cell["name"]: rate for cell in cells
+                                       if (rate := store_trial.below_floor(cell, floors)) is not None}
+        problems = []
         missing = [name for name in planned if name not in receipt["time_inside_calls"]]
         if missing:
             problems.append("cells without a result: " + ", ".join(missing))

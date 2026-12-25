@@ -149,6 +149,11 @@ pub struct WorkloadConfig {
     pub mix: OperationMix,
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+    /// A batched read picks one group of this many consecutive logical ids and
+    /// reads `batch_size` neighbours inside it: the keys that a fill with
+    /// `phases.preload_batch` of the same size wrote in one batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
     #[serde(default)]
     pub put_key_policy: PutKeyPolicy,
     /// Absent reads are strict unless a cell opts into the legacy mixed rule.
@@ -158,14 +163,6 @@ pub struct WorkloadConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity_step: Option<CapacityStep>,
 }
-fn default_preload_batch() -> u32 {
-    1
-}
-
-fn is_one(value: &u32) -> bool {
-    *value == 1
-}
-
 fn default_batch_size() -> usize {
     32
 }
@@ -253,12 +250,13 @@ pub enum InterferenceKeyPolicy {
 pub struct PhaseConfig {
     #[serde(default = "default_true")]
     pub preload: bool,
-    /// Keys of one preload call; above one the preload writes with `put_batch`.
-    /// The preload is not measured, so only its time depends on it.
-    #[serde(default = "default_preload_batch", skip_serializing_if = "is_one")]
-    pub preload_batch: u32,
-    /// First key the preload writes. The keys before it must already hold the
-    /// values of this namespace and seed, from an earlier preload that stopped.
+    /// The fill writes this many consecutive logical ids in one put batch;
+    /// absent: one put for each key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preload_batch: Option<usize>,
+    /// First key the preload writes, rounded down to a whole batch. The keys
+    /// before it must already hold the values of this namespace and seed, from
+    /// an earlier preload that stopped.
     #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub preload_start: u64,
     /// Verify every externally prepared key and its deterministic payload instead
@@ -537,6 +535,9 @@ pub struct CellConfig {
     /// Keys of one batched call; absent: `workload.batch_size`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_size: Option<usize>,
+    /// `workload.group` of this cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
 }
 
 impl RunConfig {
@@ -588,6 +589,7 @@ impl RunConfig {
             .map(|shards| shards.min(cell.concurrency));
         one.workload.mix = cell.mix.clone();
         one.workload.batch_size = cell.batch_size.unwrap_or(self.workload.batch_size);
+        one.workload.group = cell.group;
         one
     }
 
@@ -682,14 +684,10 @@ impl RunConfig {
                 "key_namespace_hex requires 32 lowercase hex digits and preload or full existing-data verification",
             );
         }
-        if !(1..=1024).contains(&self.phases.preload_batch)
-            || self.phases.preload_start > self.dataset.keys
-            || (!self.phases.preload
-                && (self.phases.preload_batch != 1 || self.phases.preload_start != 0))
+        if self.phases.preload_start > self.dataset.keys
+            || (!self.phases.preload && self.phases.preload_start != 0)
         {
-            return invalid(
-                "phases.preload_batch must be 1..=1024, preload_start at most dataset.keys, both only with preload",
-            );
+            return invalid("phases.preload_start is at most dataset.keys and needs preload");
         }
         if self.phases.verify_existing_dataset
             && (self.phases.preload
@@ -929,6 +927,21 @@ impl RunConfig {
                     "warmup_key_sweep requires a preloaded closed-loop read-only run and enough warm-up operations to visit every key",
                 );
             }
+        }
+        if let Some(batch) = self.phases.preload_batch
+            && !(1..=1024).contains(&batch)
+        {
+            return invalid("phases.preload_batch must be between 1 and 1024");
+        }
+        if let Some(group) = self.workload.group
+            && (u64::from(self.workload.mix.get_many) != self.workload.mix.total_weight()
+                || !matches!(self.workload.distribution, KeyDistribution::Uniform)
+                || (self.workload.batch_size as u64) > group
+                || group > self.dataset.keys)
+        {
+            return invalid(
+                "workload.group needs a uniform get_many-only mix and batch_size <= group <= dataset.keys",
+            );
         }
         if self.phases.measurement_key_sweep {
             let only_reads = self.workload.mix.put == 0

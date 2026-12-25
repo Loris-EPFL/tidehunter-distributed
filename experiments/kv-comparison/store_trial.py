@@ -352,6 +352,20 @@ def queue_read_cells(queues):
             for cell in (_cell("read", 64), _cell("read", 16, batch=16))]
 
 
+# The values of 4 KiB are filled in put batches of this many consecutive ids,
+# so that a group of neighbouring keys was written together: every store's
+# data set is this one. Smaller and larger values are filled key by key.
+GROUP_KEYS = 64
+GROUPED_VALUE_SIZE = 4096
+
+
+def grouped_cells():
+    """A call picks a random group and reads neighbouring keys of it; the random
+    batches on the same data are the control."""
+    return [{**_cell("read", 16, batch=size), "name": f"read-c16-g{size}", "group": GROUP_KEYS}
+            for size in (4, 16, 32, 64)]
+
+
 # Read once after the writes without a reopen: the data was just written.
 RECENT_READ = {**_cell("read", 64), "name": "read-c64-recent"}
 
@@ -365,6 +379,7 @@ def block_cells(value_size):
     sizes = (4, 16, 32, 64)
     cells = ([_cell("read", callers) for callers in (1, 16, 32, 64)]
              + [_cell("read", 16, batch=size) for size in sizes]
+             + (grouped_cells() if value_size == GROUPED_VALUE_SIZE else [])
              + [_cell(op, callers) for op in ("write", "mixed") for callers in (1, 16, 32, 64)]
              + [_cell("write", 16, batch=size) for size in sizes])
     if value_size == 4096:
@@ -461,8 +476,7 @@ def client_limited(cell, floors):
 
 def cell_problems(cell, floors):
     """Why the result of one `cells.json` entry must stop the store, if it must:
-    a failed call, a rate below the floor, or a saturated client
-    (`floors["client_cpus"]` CPUs in all)."""
+    a failed call or a saturated client (`floors["client_cpus"]` CPUs in all)."""
     problems = []
     name = cell["name"]
     if cell.get("error"):
@@ -472,19 +486,23 @@ def cell_problems(cell, floors):
             problems.append(f"{name}: {field} = {cell[field]}")
     if not cell.get("exposure_ns"):
         return problems
-    mix = cell["mix"]
-    batched = mix["get_many"] or mix["put_batch"]
-    if cell["concurrency"] == 64 and not batched:
-        rate = cell["succeeded"] * 1e9 / cell["exposure_ns"]
-        floor = floors["rates"].get(name.split("-")[0])
-        if floor is not None and rate < floor:
-            problems.append(f"{name}: {rate:.0f} calls/s is below the floor of {floor}")
     used = client_cores(cell)
     if used is None:
         problems.append(f"{name}: no client CPU record")
     elif used >= CLIENT_CPU_SATURATION * floors["client_cpus"]:
         problems.append(f"{name}: the client uses {used:.1f} of {floors['client_cpus']} CPUs")
     return problems
+
+
+def below_floor(cell, floors):
+    """The rate of a cell of 64 single calls when it is under the floor, a mark
+    that the store may be set up wrong; else None."""
+    mix = cell["mix"]
+    if not cell.get("exposure_ns") or cell["concurrency"] != 64 or mix["get_many"] or mix["put_batch"]:
+        return None
+    rate = cell["succeeded"] * 1e9 / cell["exposure_ns"]
+    floor = floors["rates"].get(cell["name"].split("-")[0])
+    return rate if floor is not None and rate < floor else None
 
 
 def time_inside_calls(cell):

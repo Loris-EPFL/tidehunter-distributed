@@ -1463,7 +1463,12 @@ async fn preload<B: KvBackend>(
     let drain_deadline = deadline + Duration::from_secs(config.limits.shutdown_grace_seconds);
     let mut next_snapshot = Instant::now() + Duration::from_secs(1);
     let mut expired = false;
-    let start = config.phases.preload_start;
+    // Verification reads one key at a time; a fill may write them in batches.
+    let step = match config.phases.preload_batch {
+        Some(batch) if !verify_existing => batch,
+        _ => 1,
+    };
+    let start = config.phases.preload_start / step as u64 * step as u64;
     // The keys an earlier preload wrote: only their expected values are needed.
     for id in 0..start {
         oracle.record_value(
@@ -1478,15 +1483,7 @@ async fn preload<B: KvBackend>(
             .as_ref(),
         );
     }
-    let batch = u64::from(config.phases.preload_batch);
-    let operation = if verify_existing {
-        OperationKind::Read
-    } else if batch > 1 {
-        OperationKind::PutBatch
-    } else {
-        OperationKind::Put
-    };
-    for first in (start..config.dataset.keys).step_by(batch as usize) {
+    for id in (start..config.dataset.keys).step_by(step) {
         if Instant::now() >= deadline {
             expired = true;
             break;
@@ -1510,8 +1507,14 @@ async fn preload<B: KvBackend>(
             }
         }
         let work = WorkItem {
-            operation,
-            keys: (first..config.dataset.keys.min(first + batch)).collect(),
+            operation: if verify_existing {
+                OperationKind::Read
+            } else if step > 1 {
+                OperationKind::PutBatch
+            } else {
+                OperationKind::Put
+            },
+            keys: (id..config.dataset.keys.min(id + step as u64)).collect(),
         };
         let scheduled = duration_ns(origin.elapsed());
         reporter.offered(phase, work.operation.as_str(), work.keys.len() as u64);
@@ -3120,6 +3123,7 @@ fn client_stream(config: &RunConfig, stream: u64) -> Vec<WorkloadGenerator> {
                 config.workload.put_key_policy,
                 Arc::clone(&next_put_index),
             )
+            .with_group(config.workload.group)
         })
         .collect()
 }
@@ -4555,6 +4559,9 @@ async fn run_cells<B: KvBackend>(
         result["concurrency"] = serde_json::json!(cell.concurrency);
         result["seconds"] = serde_json::json!(cell.seconds);
         result["batch_size"] = serde_json::json!(one.workload.batch_size);
+        if let Some(group) = cell.group {
+            result["group"] = serde_json::json!(group);
+        }
         result["mix"] = serde_json::to_value(&cell.mix)?;
         result["client_cpu"] = client_cpu;
         let refused = backend.refusals();

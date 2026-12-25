@@ -345,3 +345,31 @@ fn value_fingerprints_detect_bytes_length_and_another_keys_value() {
         "an id above the key count is not tracked"
     );
 }
+
+#[test]
+fn grouped_batch_reads_stay_inside_one_group_of_neighbours() {
+    let mix = OperationMix {
+        get_many: 100,
+        ..OperationMix::default()
+    };
+    for batch in [4_u64, 64] {
+        let mut generator = WorkloadGenerator::new(
+            7,
+            // The last, partial group is never read.
+            64 * 10 + 5,
+            mix.clone(),
+            usize::try_from(batch).unwrap(),
+            KeyDistribution::Uniform,
+            PutKeyPolicy::default(),
+            Arc::default(),
+        )
+        .with_group(Some(64));
+        for _ in 0..1000 {
+            let keys = generator.next_item().unwrap().keys;
+            assert_eq!(keys.len() as u64, batch);
+            assert!(keys.windows(2).all(|pair| pair[1] == pair[0] + 1));
+            assert_eq!(keys[0] / 64, keys[keys.len() - 1] / 64);
+            assert!(keys[keys.len() - 1] < 64 * 10);
+        }
+    }
+}
