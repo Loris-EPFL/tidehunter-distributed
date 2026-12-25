@@ -997,9 +997,14 @@ impl Reporter {
             .is_some_and(|halt| halt.load(Ordering::Relaxed))
     }
 
-    fn note_failure(&self) {
-        if let Some(halt) = &self.halt {
-            halt.store(true, Ordering::Relaxed);
+    /// The first failure of a run that stops at it is printed with its cause:
+    /// the counts alone do not say what a store answered.
+    fn note_failure(&self, operation: &str, outcome: &str, cause: &str) {
+        if let Some(halt) = &self.halt
+            // A lone flag that publishes nothing.
+            && !halt.swap(true, Ordering::Relaxed)
+        {
+            eprintln!("first failed call: {operation} {outcome}: {cause}");
         }
     }
 
@@ -1146,7 +1151,7 @@ impl Reporter {
                 histogram.observe(Duration::from_nanos(sample.response_ns).as_secs_f64());
             }
         }
-        self.note_failure();
+        self.note_failure(sample.operation, "rejected", &sample.error_kind);
         self.rejected_total += 1;
         self.phase_totals.entry(sample.phase).or_default().rejected += 1;
         self.keys_rejected_total += sample.logical_keys;
@@ -1184,7 +1189,7 @@ impl Reporter {
         identity: Option<ReplayIdentity>,
     ) -> BackendResult<()> {
         if sample.outcome != "success" {
-            self.note_failure();
+            self.note_failure(sample.operation, sample.outcome, &sample.error_kind);
         }
         self.record_metrics(&sample);
         self.write_sample_with_identity(sample, identity).await

@@ -55,6 +55,7 @@ def make_job(selection, case_id, store, value_size, keys, cells):
            "value_size": value_size, "keys": keys, "repeat": 0,
            "owner_count": store_trial.STORAGE_HOSTS, "cells": cells,
            "fill_floor_keys_per_second": floor,
+           "atomic_batches": plan["atomic_batches"], "reply_after": plan["reply_after"],
            "case_limit_seconds": store_trial.case_seconds(keys, floor, cells)}
     if plan["kind"] != "tidehunter":
         return {**job, "backend": backend_of(store)}
@@ -511,17 +512,36 @@ def run_case(controller, job, api_module):
             receipt["blob_bytes_at_fill"] = blobs = [
                 row["blob_bytes"] for row in hosts.servers_call("blobs")]
             problem = store_trial.blob_problem(store, blobs)
+            if problem and store_trial.STORES[store]["blobs"]:
+                # The first flush may still be running: look again later.
+                unflushed.append(time.monotonic() + floors["blob_wait_seconds"])
+                return []
             return [problem] if problem else []
+
+        def await_blobs():
+            """Fail once a store that separates values has had its time and a
+            server still holds no blob file."""
+            if not unflushed or time.monotonic() - sampled[-1] < floors["disk_sample_seconds"]:
+                return
+            sampled.append(time.monotonic())
+            blobs = [row["blob_bytes"] for row in hosts.servers_call("blobs")]
+            problem = store_trial.blob_problem(store, blobs)
+            if not problem:
+                unflushed.clear()
+            elif time.monotonic() > unflushed[0]:
+                raise RuntimeError(problem)
 
         watch = Watch(job, kind, floors, directory / "result",
                       lambda: None if kind == "single" else hosts.call(-1, "net"), fill_checks)
         # A long cell shows how the servers' disk use grows.
         long_cell = any(cell["seconds"] >= floors["long_cell_seconds"] for cell in job["cells"])
         sampled = [time.monotonic()]
+        unflushed = []
 
         def tick():
             observe_queues()
             watch()
+            await_blobs()
             if (long_cell and watch.fill and kind not in ("tidehunter", "single")
                     and time.monotonic() - sampled[-1] >= floors["disk_sample_seconds"]):
                 sampled.append(time.monotonic())
@@ -559,9 +579,16 @@ def run_case(controller, job, api_module):
         if watch.fill is None:
             problems.append("the fill was never judged")
         if kind not in ("tidehunter", "single"):
-            blobs = [row["blob_bytes"] for row in hosts.servers_call("blobs")]
+            deadline = time.monotonic() + floors["blob_wait_seconds"]
+            while True:
+                blobs = [row["blob_bytes"] for row in hosts.servers_call("blobs")]
+                problem = store_trial.blob_problem(store, blobs)
+                if (not problem or not store_trial.STORES[store].get("blobs")
+                        or time.monotonic() > deadline):
+                    break
+                controller.guard()
+                time.sleep(floors["disk_sample_seconds"])
             receipt["blob_bytes"] = blobs
-            problem = store_trial.blob_problem(store, blobs)
             if problem:
                 problems.append(problem)
         if problems:

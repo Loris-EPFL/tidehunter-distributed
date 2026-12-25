@@ -4516,6 +4516,7 @@ async fn run_cells<B: KvBackend>(
         let mut generators = client_stream(&one, stream);
         let thread_cpu = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
         thread_cpu.open();
+        let refused_before = backend.refusals();
         let phase = run_phase(
             backend,
             &one,
@@ -4539,6 +4540,11 @@ async fn run_cells<B: KvBackend>(
         result["batch_size"] = serde_json::json!(one.workload.batch_size);
         result["mix"] = serde_json::to_value(&cell.mix)?;
         result["client_cpu"] = client_cpu;
+        let refused = backend.refusals();
+        result["refused_retries"] = serde_json::json!({
+            "retries": refused.retries - refused_before.retries,
+            "waited_ns": refused.waited_ns - refused_before.waited_ns,
+        });
         let failure = match &phase {
             Err(error) => Some(error.to_string()),
             Ok(_) if reporter.halted() => Some("a store call failed".to_owned()),

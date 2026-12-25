@@ -5,8 +5,10 @@
 //! parallel, and each record succeeds or fails by itself.
 //!
 //! The client makes no retry, so a failed command is an error of the call and
-//! is never counted as an operation. It enforces its own deadline, so no call
-//! is cancelled from outside while a connection is in use.
+//! is never counted as an operation. The one exception is a write refused with
+//! `DeviceOverload`, which the server did not apply: it is repeated with backoff
+//! within the call's time (see `refused`). The client enforces its own deadline,
+//! so no call is cancelled from outside while a connection is in use.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -18,12 +20,14 @@ use client::{
     AdminPolicy, BatchOperation, BatchPolicy, BatchReadPolicy, BatchWritePolicy, Bin, Bins,
     ClientPolicy, IndexMap, Key, ReadPolicy, RecordExistsAction, ResultCode, Value, WritePolicy,
 };
+
+use super::refused::Refusals;
 use serde::Deserialize;
 use serde_json::json;
 use tidehunter::minibytes::Bytes;
 use tokio::time::timeout;
 
-use crate::backend::{BackendInfo, BackendResult, BatchAtomicity, KvBackend};
+use crate::backend::{BackendInfo, BackendResult, BatchAtomicity, KvBackend, RefusalCounts};
 
 pub const SERVER_VERSION: &str = "8.2.0.2";
 const CLIENT_VERSION: &str = "aerospike 3.1.0 (Apache-2.0)";
@@ -83,7 +87,10 @@ fn invalid(message: &str) -> Box<dyn std::error::Error + Send + Sync> {
 
 /// Timeouts stay recognizable as `io::ErrorKind::TimedOut`, cause retained.
 fn client_error(error: client::Error) -> Box<dyn std::error::Error + Send + Sync> {
-    if error.is_client_timeout() || error.server_result_code() == Some(ResultCode::Timeout) {
+    // A refusal that outlasted its retries is reported as what it is.
+    if !overloaded(&error)
+        && (error.is_client_timeout() || error.server_result_code() == Some(ResultCode::Timeout))
+    {
         io::Error::new(io::ErrorKind::TimedOut, error).into()
     } else {
         error.into()
@@ -113,6 +120,13 @@ fn value_of(mut bins: IndexMap<String, Value>) -> BackendResult<Bytes> {
         Some(Value::Blob(value)) => Ok(Bytes::from(value)),
         _ => Err(invalid("record has no blob value bin")),
     }
+}
+
+/// The server's definite "not applied": its queue to the device is full. With no
+/// client retry the answer arrives wrapped as "retries exceeded", so the whole
+/// cause chain is searched.
+fn overloaded(error: &client::Error) -> bool {
+    error.matches(&[ResultCode::DeviceOverload])
 }
 
 /// `None` only for the server's "key not found"; every other failure is an error.
@@ -197,6 +211,10 @@ pub struct AerospikeBackend {
     batch_read: BatchReadPolicy,
     batch_write: BatchWritePolicy,
     info: BackendInfo,
+    refusals: Refusals,
+    /// How long one call may keep repeating a refused write: less than its
+    /// deadline, so the refusal itself is what the run reports.
+    refusal_limit: Duration,
 }
 
 impl AerospikeBackend {
@@ -208,6 +226,9 @@ impl AerospikeBackend {
             timeout: deadline,
             conn_pools_per_node: CONNECTION_POOLS_PER_NODE,
             fail_if_not_connected: true,
+            // Its breaker counts refused writes and then fails calls on its own,
+            // which would cut the retries short.
+            max_error_rate: 0,
             ..ClientPolicy::default()
         };
         let seeds = options.nodes.join(",");
@@ -292,12 +313,13 @@ impl AerospikeBackend {
             replication_factor: options.required_replication_factor,
             measurement_boundary: "async TCP commands through fully materialized responses".into(),
             get_many_strategy: "client batch read: one request per node, in parallel; not atomic".into(),
-            batch_atomicity: BatchAtomicity::Unsupported,
+            batch_atomicity: BatchAtomicity::Independent,
             topology: json!({"nodes": options.nodes.len(), "partitions": 4096, "routing": "client partition map"}),
             configuration: json!({
                 "transport": "plain TCP",
                 "request_timeout_ms": deadline,
                 "client_retries": 0,
+                "refused_write_retry": "DeviceOverload only: backoff 1 to 50 ms for at most four fifths of the request timeout, inside the call's latency",
                 "connection_pools_per_node": CONNECTION_POOLS_PER_NODE,
                 "put_batch_strategy": "client batch write: one request per node, in parallel; each record independent",
                 "mutation_uncertainty": "a failed or timed out write, or a failed batch, can have stored some records",
@@ -313,6 +335,8 @@ impl AerospikeBackend {
             batch_read: BatchReadPolicy::default(),
             batch_write,
             info,
+            refusals: Refusals::default(),
+            refusal_limit: duration * 4 / 5,
         })
     }
 
@@ -345,20 +369,31 @@ impl KvBackend for AerospikeBackend {
         }
     }
 
+    fn refusals(&self) -> RefusalCounts {
+        self.refusals.counts()
+    }
+
     async fn put(&self, key: Bytes, value: Bytes) -> BackendResult<()> {
-        self.client
-            .put(&self.write, &self.key(&key)?, &[Self::bin(&value)])
-            .await
-            .map_err(client_error)
+        let (key, bins) = (self.key(&key)?, [Self::bin(&value)]);
+        let mut refused = self.refusals.call(self.refusal_limit);
+        loop {
+            match self.client.put(&self.write, &key, &bins).await {
+                Err(error) if overloaded(&error) && refused.wait().await => {}
+                outcome => return outcome.map_err(client_error),
+            }
+        }
     }
 
     async fn delete(&self, key: Bytes) -> BackendResult<()> {
-        // `false` means the record did not exist, which is not a failure.
-        self.client
-            .delete(&self.write, &self.key(&key)?)
-            .await
-            .map(|_| ())
-            .map_err(client_error)
+        let key = self.key(&key)?;
+        let mut refused = self.refusals.call(self.refusal_limit);
+        loop {
+            // `false` means the record did not exist, which is not a failure.
+            match self.client.delete(&self.write, &key).await {
+                Err(error) if overloaded(&error) && refused.wait().await => {}
+                outcome => return outcome.map(|_| ()).map_err(client_error),
+            }
+        }
     }
 
     async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
@@ -389,28 +424,44 @@ impl KvBackend for AerospikeBackend {
         if entries.is_empty() {
             return Ok(());
         }
-        let mut rows = entries
-            .iter()
-            .map(|(key, value)| {
-                Ok(BatchOperation::write(
-                    &self.batch_write,
-                    self.key(key)?,
-                    vec![operations::put(&Self::bin(value))],
-                ))
-            })
-            .collect::<BackendResult<Vec<_>>>()?;
-        self.client
-            .batch(&self.batch, &mut rows)
-            .await
-            .map_err(client_error)?;
-        // A successful batch call can still carry failed rows.
-        for row in &rows {
-            let row = row.batch_record();
-            if row.result_code() != Some(ResultCode::Ok) {
-                return Err(row_error(row.result_code(), row.error()));
+        let mut pending: Vec<&(Bytes, Bytes)> = entries.iter().collect();
+        let mut refused = self.refusals.call(self.refusal_limit);
+        loop {
+            let mut rows = pending
+                .iter()
+                .map(|(key, value)| {
+                    Ok(BatchOperation::write(
+                        &self.batch_write,
+                        self.key(key)?,
+                        vec![operations::put(&Self::bin(value))],
+                    ))
+                })
+                .collect::<BackendResult<Vec<_>>>()?;
+            match self.client.batch(&self.batch, &mut rows).await {
+                Err(error) if overloaded(&error) && refused.wait().await => continue,
+                outcome => outcome.map_err(client_error)?,
+            }
+            // A successful batch call can still carry failed rows. Only the
+            // refused ones are sent again.
+            let mut busy = Vec::new();
+            let mut refusal = None;
+            for (row, entry) in rows.iter().zip(&pending) {
+                let row = row.batch_record();
+                match row.result_code() {
+                    Some(ResultCode::Ok) => {}
+                    code @ Some(ResultCode::DeviceOverload) => {
+                        busy.push(*entry);
+                        refusal = Some(row_error(code, row.error()));
+                    }
+                    code => return Err(row_error(code, row.error())),
+                }
+            }
+            match refusal {
+                None => return Ok(()),
+                Some(error) if !refused.wait().await => return Err(error),
+                Some(_) => pending = busy,
             }
         }
-        Ok(())
     }
 
     async fn shutdown(self) -> BackendResult<()> {

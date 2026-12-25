@@ -2141,6 +2141,7 @@ dependencies = [
  "blake2",
  "crc32fast",
  "foundationdb",
+ "futures-util",
  "libc",
  "prometheus 0.14.0",
  "rand 0.8.8",

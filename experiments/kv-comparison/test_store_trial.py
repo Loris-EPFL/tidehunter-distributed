@@ -132,10 +132,10 @@ class Matrix(unittest.TestCase):
         self.assertEqual(len(cells), 20 * 3 + 1)
         self.assertEqual(cells[-1]["seconds"], 1800)
         self.assertEqual({cell.get("batch_size") for cell in cells}, {None, 4, 16, 32, 64})
-        # A store without an atomic batch write has the batched reads only.
-        others = store_matrix.cells_of(4096, "kvrocks")
-        self.assertEqual(len(others), 16 * 3 + 1)
-        self.assertFalse(any(cell["mix"]["put_batch"] for cell in others))
+        # A store whose batch is not atomic runs the same cells, and says so.
+        self.assertEqual(store_matrix.cells_of(4096, "kvrocks"), cells)
+        atomic = {name for name, plan in store_trial.STORES.items() if plan["atomic_batches"]}
+        self.assertEqual(atomic, {"tidehunter", "tidehunter-tcp", "tidehunter-single"})
 
     def test_valkey_holds_less_than_its_memory_and_only_where_it_must(self):
         self.assertEqual(store_matrix.jemalloc_class(4096 + 8), 5120)

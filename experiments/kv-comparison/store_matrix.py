@@ -7,10 +7,6 @@ import store_trial
 REPEATS = 3
 MEASURED_STORES = ("tidehunter", "tidehunter-tcp", "kvrocks", "kvrocks-blob", "tikv",
                    "aerospike", "garnet", "valkey", "tidehunter-single")
-# Only these write a batch atomically. The others have no such call (RawKV and
-# cluster slots split a batch), and the client refuses to present a split batch
-# as one; their write-batch cells do not exist.
-ATOMIC_BATCH_STORES = ("tidehunter", "tidehunter-tcp")
 # Data bytes per value size (plan section 10): 256 B fits in memory.
 DATA_BYTES = {256: 32_000_000_000, 1024: 360_000_000_000, 4096: 360_000_000_000,
               16384: 360_000_000_000, 65536: 240_000_000_000}
@@ -68,8 +64,8 @@ def stores_of(value_size):
 
 def cells_of(value_size, store):
     """Every cell `REPEATS` times, then, at 4 KiB, the long overwrite once."""
-    block = [cell for cell in store_trial.block_cells(value_size)
-             if store in ATOMIC_BATCH_STORES or not cell["mix"]["put_batch"]]
+    # Every store runs the write batches; `atomic_batches` marks which are atomic.
+    block = store_trial.block_cells(value_size)
     short = [cell for cell in block if cell["seconds"] < store_trial.LONG_OVERWRITE_SECONDS]
     repeated = [{**cell, "name": f"{cell['name']}-r{repeat}"}
                 for repeat in range(1, REPEATS + 1) for cell in short]

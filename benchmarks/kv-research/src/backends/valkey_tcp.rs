@@ -10,7 +10,6 @@ use tokio::time::timeout;
 
 use crate::backend::{
     AckContract, BackendInfo, BackendResult, BackendTransportError, BatchAtomicity, KvBackend,
-    unsupported,
 };
 
 #[cfg(test)]
@@ -511,7 +510,15 @@ impl KvBackend for ValkeyTcpBackend {
             .collect())
     }
 
-    async fn put_batch(&self, _entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
-        Err(unsupported("Valkey cross-slot atomic put_batch"))
+    /// One SET per entry, all in flight at once: the multiplexed connections
+    /// pipeline them to each primary. Every reply is awaited.
+    async fn put_batch(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
+        let sets = entries
+            .iter()
+            .map(|(key, value)| self.put(key.clone(), value.clone()));
+        futures_util::future::join_all(sets)
+            .await
+            .into_iter()
+            .collect()
     }
 }

@@ -79,6 +79,9 @@ pub(crate) fn is_backend_transport_error(error: &(dyn std::error::Error + 'stati
 #[serde(rename_all = "snake_case")]
 pub enum BatchAtomicity {
     Unsupported,
+    /// Many writes in one call, each applied on its own: the call ends when all
+    /// are confirmed and fails if one does, and some may then be stored.
+    Independent,
     CrashRecovery,
     SerializableTransaction,
 }
@@ -217,6 +220,13 @@ pub const RELOCATION_MARKER_KEY_ID: u64 = u64::MAX;
 /// and that keyspace's relocation filter stops at every entry in it.
 pub const RELOCATION_MARKER_VALUE: &[u8] = b"kv-relocation-stop-v1";
 
+/// Calls repeated after a definite "busy, not applied" answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RefusalCounts {
+    pub retries: u64,
+    pub waited_ns: u64,
+}
+
 /// Generic dispatch avoids a boxed future/allocation on every local cache hit.
 /// A timed-out mutation has an unknown outcome; cancellation is not rollback.
 /// `get_many` returns exactly one entry per key, in caller order, or an error.
@@ -232,6 +242,11 @@ pub trait KvBackend: Send + Sync + 'static {
     /// thread can then hold only one call in flight.
     fn dispatches_on_caller(&self) -> bool {
         false
+    }
+    /// Retries of calls the server refused as busy without applying them, since
+    /// the client was opened. Zero for a backend that retries none.
+    fn refusals(&self) -> RefusalCounts {
+        RefusalCounts::default()
     }
     /// Cold, nonblocking local engine health observation. `None` means that
     /// this backend exposes no local background-thread health capability.

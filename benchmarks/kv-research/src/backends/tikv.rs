@@ -9,7 +9,8 @@ use serde_json::Value as JsonValue;
 use tidehunter::minibytes::Bytes;
 use tikv_client::{Config, RawClient};
 
-use crate::backend::{BackendInfo, BackendResult, BatchAtomicity, KvBackend, unsupported};
+use super::refused::Refusals;
+use crate::backend::{BackendInfo, BackendResult, BatchAtomicity, KvBackend, RefusalCounts};
 use reqwest::Url;
 use tonic::Code;
 
@@ -56,6 +57,19 @@ fn normalize_tikv_error(error: tikv_client::Error) -> Box<dyn std::error::Error 
     }
 }
 
+/// TiKV's definite "not applied": it answered that it is too busy. The client
+/// returns this region error without a retry of its own.
+fn server_busy(error: &tikv_client::Error) -> bool {
+    match error {
+        tikv_client::Error::RegionError(region) => region.server_is_busy.is_some(),
+        tikv_client::Error::ExtractedErrors(errors)
+        | tikv_client::Error::MultipleKeyErrors(errors) => {
+            !errors.is_empty() && errors.iter().all(server_busy)
+        }
+        _ => false,
+    }
+}
+
 fn normalize_http_error(error: reqwest::Error) -> Box<dyn std::error::Error + Send + Sync> {
     if error.is_timeout() {
         io::Error::new(io::ErrorKind::TimedOut, error).into()
@@ -82,6 +96,24 @@ fn default_timeout_ms() -> u64 {
 pub struct TikvBackend {
     client: RawClient,
     info: BackendInfo,
+    refusals: Refusals,
+    /// How long one call may keep repeating a refused request: less than its
+    /// deadline, so the refusal itself is what the run reports.
+    refusal_limit: Duration,
+}
+
+/// Run `$call`, repeating it while the server answers that it is busy. A batch
+/// spanning regions may have stored some entries; they are put again unchanged.
+macro_rules! unless_busy {
+    ($backend:ident, $call:expr) => {{
+        let mut refused = $backend.refusals.call($backend.refusal_limit);
+        loop {
+            match $call.await {
+                Err(error) if server_busy(&error) && refused.wait().await => {}
+                outcome => break outcome.map_err(normalize_tikv_error),
+            }
+        }
+    }};
 }
 
 async fn pd_json(http: &HttpClient, endpoints: &[String], path: &str) -> BackendResult<JsonValue> {
@@ -215,10 +247,12 @@ impl TikvBackend {
                 replication_factor: observed_rf,
                 measurement_boundary: "RawClient API call through fully materialized response value".to_owned(),
                 get_many_strategy: "TiKV native RawKV batch_get; missing keys are restored as None and results reordered to caller order".to_owned(),
-                batch_atomicity: BatchAtomicity::Unsupported,
+                batch_atomicity: BatchAtomicity::Independent,
                 topology: serde_json::json!({"pd_endpoint_count": api_endpoints.len(), "observed_pd_replication_config": replication, "store_metadata": stores, "region_peer_count": "not observed; PD max-replicas is a configuration ceiling"}),
-                configuration: serde_json::json!({"required_replication_factor": options.required_replication_factor, "observed_max_replicas": observed_rf, "rawkv_consistency": "server-defined", "transport_security": "plaintext; client TLS not configured", "acknowledgement_policy": "server-defined; disk persistence unverified", "compaction": "TiKV store config not queried", "value_separation_titan": "not queried; unverified"}),
+                configuration: serde_json::json!({"refused_call_retry": "ServerIsBusy only: backoff 1 to 50 ms for at most four fifths of the request timeout, inside the call's latency", "required_replication_factor": options.required_replication_factor, "observed_max_replicas": observed_rf, "rawkv_consistency": "server-defined", "transport_security": "plaintext; client TLS not configured", "acknowledgement_policy": "server-defined; disk persistence unverified", "compaction": "TiKV store config not queried", "value_separation_titan": "not queried; unverified"}),
             },
+            refusals: Refusals::default(),
+            refusal_limit: Duration::from_millis(options.request_timeout_ms) * 4 / 5,
         })
     }
 }
@@ -228,44 +262,38 @@ impl KvBackend for TikvBackend {
         self.info.clone()
     }
 
+    fn refusals(&self) -> RefusalCounts {
+        self.refusals.counts()
+    }
+
     async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {
-        Ok(self
-            .client
-            .get(key.to_vec())
-            .await
-            .map_err(normalize_tikv_error)?
-            .map(Bytes::from))
+        Ok(unless_busy!(self, self.client.get(key.to_vec()))?.map(Bytes::from))
     }
 
     async fn put(&self, key: Bytes, value: Bytes) -> BackendResult<()> {
-        self.client
-            .put(key.as_ref().to_vec(), value.as_ref().to_vec())
-            .await
-            .map_err(normalize_tikv_error)?;
-        Ok(())
+        unless_busy!(
+            self,
+            self.client
+                .put(key.as_ref().to_vec(), value.as_ref().to_vec())
+        )
     }
 
     async fn delete(&self, key: Bytes) -> BackendResult<()> {
-        self.client
-            .delete(key.as_ref().to_vec())
-            .await
-            .map_err(normalize_tikv_error)?;
-        Ok(())
+        unless_busy!(self, self.client.delete(key.as_ref().to_vec()))
     }
 
     async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let found = self
-            .client
-            .batch_get(
+        let found = unless_busy!(
+            self,
+            self.client.batch_get(
                 keys.iter()
                     .map(|key| key.as_ref().to_vec())
                     .collect::<Vec<_>>(),
             )
-            .await
-            .map_err(normalize_tikv_error)?;
+        )?;
         let mut by_key = HashMap::with_capacity(found.len());
         for tikv_client::KvPair(key, value) in found {
             let key: Vec<u8> = key.into();
@@ -277,10 +305,16 @@ impl KvBackend for TikvBackend {
             .collect())
     }
 
-    async fn put_batch(&self, _entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
-        Err(unsupported(
-            "atomic put_batch for TiKV RawKV; use the transactional API, which this RawKV adapter intentionally does not conflate with RawKV",
-        ))
+    async fn put_batch(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        unless_busy!(
+            self,
+            self.client.batch_put(entries.iter().map(|(key, value)| {
+                tikv_client::KvPair::from((key.as_ref().to_vec(), value.as_ref().to_vec()))
+            }))
+        )
     }
 }
 pub async fn open(options: &JsonValue, registry: &Registry) -> BackendResult<TikvBackend> {

@@ -39,7 +39,7 @@ fn acknowledgement_contract_is_checked_for_the_selected_store() {
         input["ack_contract"] = json!(contract);
         assert_eq!(
             validate_options(&input, Store::Garnet).is_ok(),
-            contract == AckContract::Synced
+            matches!(contract, AckContract::Synced | AckContract::PageCache)
         );
         assert_eq!(
             validate_options(&input, Store::Kvrocks).is_ok(),
@@ -48,7 +48,7 @@ fn acknowledgement_contract_is_checked_for_the_selected_store() {
         #[cfg(feature = "garnet")]
         assert_eq!(
             crate::backends::validate_options("garnet", &input).is_ok(),
-            contract == AckContract::Synced
+            matches!(contract, AckContract::Synced | AckContract::PageCache)
         );
         #[cfg(feature = "kvrocks")]
         assert_eq!(

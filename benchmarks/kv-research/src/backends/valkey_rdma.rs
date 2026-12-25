@@ -3,7 +3,6 @@
 
 use crate::backend::{
     AckContract, BackendInfo, BackendResult, BackendTransportError, BatchAtomicity, KvBackend,
-    unsupported,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -666,6 +665,7 @@ impl ValkeyRdmaBackend {
     }
     async fn pipeline_group(
         &self,
+        operation: &'static str,
         owner: usize,
         groups: Vec<SlotGroup>,
         deadline: Instant,
@@ -680,7 +680,7 @@ impl ValkeyRdmaBackend {
         progress[owner].assign(index);
         let conn = node.connections[index].clone();
         let ctx = Arc::clone(&node.ctx);
-        let sample = self.begin_client_sample(id, "get_many", owner, index);
+        let sample = self.begin_client_sample(id, operation, owner, index);
         let _outcome = SampleOutcome(sample.clone());
         let lock_start = sample.as_ref().map(|_| Instant::now());
         let guard = conn.lock_owned().await;
@@ -808,11 +808,11 @@ impl ValkeyRdmaBackend {
             }
             let [a, b, c, d, e] = owners;
             let (a, b, c, d, e) = tokio::try_join!(
-                self.pipeline_group(0, a, deadline, id, &progress),
-                self.pipeline_group(1, b, deadline, id, &progress),
-                self.pipeline_group(2, c, deadline, id, &progress),
-                self.pipeline_group(3, d, deadline, id, &progress),
-                self.pipeline_group(4, e, deadline, id, &progress)
+                self.pipeline_group("get_many", 0, a, deadline, id, &progress),
+                self.pipeline_group("get_many", 1, b, deadline, id, &progress),
+                self.pipeline_group("get_many", 2, c, deadline, id, &progress),
+                self.pipeline_group("get_many", 3, d, deadline, id, &progress),
+                self.pipeline_group("get_many", 4, e, deadline, id, &progress)
             )?;
             let mut output = vec![None; keys.len()];
             for (indices, response) in a.into_iter().chain(b).chain(c).chain(d).chain(e) {
@@ -835,6 +835,41 @@ impl ValkeyRdmaBackend {
         .await
         .map_err(|_| self.mget_timeout(keys, &progress))?
     }
+    /// The SETs of one batch, pipelined per primary with the primaries in
+    /// parallel. Every reply is awaited; nothing is atomic.
+    async fn put_many(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let progress: Arc<MgetProgress> = Arc::new(std::array::from_fn(|_| RequestProgress::new()));
+        let deadline = Instant::now() + self.timeout;
+        timeout(self.timeout, async {
+            let mut owners: [Vec<SlotGroup>; 5] = std::array::from_fn(|_| Vec::new());
+            for (index, (key, value)) in entries.iter().enumerate() {
+                let args = vec![b"SET".to_vec(), key.to_vec(), value.to_vec()];
+                owners[self.slots[slot(key)]].push((args, vec![index]));
+            }
+            let [a, b, c, d, e] = owners;
+            let (a, b, c, d, e) = tokio::join!(
+                self.pipeline_group("put_batch", 0, a, deadline, None, &progress),
+                self.pipeline_group("put_batch", 1, b, deadline, None, &progress),
+                self.pipeline_group("put_batch", 2, c, deadline, None, &progress),
+                self.pipeline_group("put_batch", 3, d, deadline, None, &progress),
+                self.pipeline_group("put_batch", 4, e, deadline, None, &progress)
+            );
+            for replies in [a, b, c, d, e] {
+                for (_, response) in replies? {
+                    if !matches!(&response, Response::Bytes(reply) if reply == b"OK") {
+                        return Err(invalid("invalid SET response"));
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Valkey pipelined SET timed out"))?
+    }
+
     pub async fn traced_get(&self, key: &[u8], id: u64) -> BackendResult<Option<Bytes>> {
         match self
             .execute_traced(self.slots[slot(key)], ScalarCommand::Get, &[key], id)
@@ -957,8 +992,8 @@ impl KvBackend for ValkeyRdmaBackend {
     async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
         self.get_many_inner(keys, None).await
     }
-    async fn put_batch(&self, _: &[(Bytes, Bytes)]) -> BackendResult<()> {
-        Err(unsupported("Valkey cross-slot atomic put_batch"))
+    async fn put_batch(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
+        self.put_many(entries).await
     }
     async fn shutdown(self) -> BackendResult<()> {
         // A cancelled spawn_blocking task still holds its guard. Wait for every

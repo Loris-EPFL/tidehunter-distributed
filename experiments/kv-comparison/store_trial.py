@@ -92,30 +92,43 @@ _VALKEY = {
 # window.
 STORE_CASE_SECONDS = 2700
 
+# For the captions, per store: whether one batched write is atomic, and what
+# holds a write when its reply leaves.
+_PAGE_CACHE = "the operating system's page cache"
+# Weaker than a page cache: a crash of the server process alone can lose it.
+_PROCESS_MEMORY = "the server process's own memory"
+
 STORES = {
     "tidehunter": {
+        "atomic_batches": True, "reply_after": _PAGE_CACHE,
         # `live_io_queues` carries the reads: 8 gave 2.2 times 4 on one owner.
         "kind": "tidehunter", "chart": "memory", "settings": {},
         "job": {"owner_wal_geometry": "paper", "live_io_queues": 4, "live_io_queue_size": 128},
     },
-    "kvrocks": {"kind": "kvrocks", "chart": "memory", "settings": _KVROCKS, "blobs": False},
-    "kvrocks-blob": {"kind": "kvrocks", "chart": "memory", "settings": _KVROCKS_BLOB, "blobs": True},
+    "kvrocks": {"kind": "kvrocks", "chart": "memory", "settings": _KVROCKS, "blobs": False,
+                "atomic_batches": False, "reply_after": _PAGE_CACHE},
+    "kvrocks-blob": {"kind": "kvrocks", "chart": "memory", "settings": _KVROCKS_BLOB, "blobs": True,
+                     "atomic_batches": False, "reply_after": _PAGE_CACHE},
     "tikv": {"kind": "tikv", "chart": "synced", "settings": _TIKV, "blobs": True,
+             "atomic_batches": False, "reply_after": "a synced Raft log",
              "fill_floor": 45_000, "case_seconds": 3000},
     "tidehunter-tcp": {
+        "atomic_batches": True, "reply_after": _PAGE_CACHE,
         "kind": "tidehunter", "chart": "memory", "settings": {}, "transport": "tcp",
         "job": {"owner_wal_geometry": "paper", "live_io_queues": 4, "live_io_queue_size": 128},
     },
     # A reference line: one machine, the client and the engine in one process.
-    "tidehunter-single": {"kind": "single", "chart": "memory", "settings": {}, "reference": True},
+    "tidehunter-single": {"kind": "single", "chart": "memory", "settings": {}, "reference": True,
+                          "atomic_batches": True, "reply_after": _PAGE_CACHE},
     # `tier_files` must hold data: the SSD tier is in use.
     "garnet": {"kind": "garnet", "chart": "memory", "settings": _GARNET, "blobs": True,
-               "tier_files": "*hlog*"},
+               "tier_files": "*hlog*", "atomic_batches": False, "reply_after": _PROCESS_MEMORY},
     # Community Edition: the index in memory, records on the SSD.
-    "aerospike": {"kind": "aerospike", "chart": "memory", "settings": aerospike_store.SETTINGS},
+    "aerospike": {"kind": "aerospike", "chart": "memory", "settings": aerospike_store.SETTINGS,
+                  "atomic_batches": False, "reply_after": _PROCESS_MEMORY},
     # A reference in memory: a smaller data set, more memory per server.
     "valkey": {"kind": "valkey", "chart": "memory", "settings": _VALKEY, "reference": True,
-               "memory_mib": 110 * 1024},
+               "memory_mib": 110 * 1024, "atomic_batches": False, "reply_after": _PAGE_CACHE},
 }
 TRIAL_STORES = ("tidehunter", "kvrocks", "kvrocks-blob", "tikv")
 
@@ -140,6 +153,8 @@ def limits(test=None, fill_floor=MIN_FILL_KEYS_PER_SECOND, memory_mib=SERVER_MEM
               "fill_report_seconds": FILL_REPORT_SECONDS, "network_proof": True,
               # A cell at least this long records the servers' disk use, this often.
               "long_cell_seconds": 600, "disk_sample_seconds": 60,
+              # A store that separates values may not have flushed any yet.
+              "blob_wait_seconds": 600,
               # Zero but where the servers share one machine (Aerospike's ports).
               "port_stride": 0,
               "settings": {}, "wrong_settings": {}}

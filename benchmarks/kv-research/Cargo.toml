@@ -29,6 +29,7 @@ rocksdb = { version = "0.21", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-pemfile = { version = "2", optional = true }
 redis = { version = "=1.8.0", default-features = false, features = ["cluster-async", "tokio-comp"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 # Official Aerospike client (Apache-2.0); TLS, serialization and discovery are not used.
 aerospike = { version = "=3.1.0", default-features = false, features = ["async", "rt-tokio"], optional = true }
 
@@ -42,9 +43,9 @@ default = []
 tikv = ["dep:tikv-client", "dep:reqwest", "dep:tonic"]
 cassandra = ["dep:scylla", "dep:rustls", "dep:rustls-pemfile"]
 foundationdb = ["dep:foundationdb"]
-valkey-tcp = ["dep:redis"]
-garnet = ["dep:redis"]
-kvrocks = ["dep:redis"]
+valkey-tcp = ["dep:redis", "dep:futures-util"]
+garnet = ["dep:redis", "dep:futures-util"]
+kvrocks = ["dep:redis", "dep:futures-util"]
 aerospike = ["dep:aerospike"]
 valkey-rdma = ["dep:redis"]
 rocksdb = ["dep:rocksdb"]

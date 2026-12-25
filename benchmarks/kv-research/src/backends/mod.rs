@@ -9,6 +9,8 @@ pub mod foundationdb;
 #[cfg(any(feature = "garnet", feature = "kvrocks"))]
 pub mod industry;
 pub mod native;
+#[cfg(any(feature = "aerospike", feature = "tikv"))]
+mod refused;
 pub mod replay;
 #[cfg(any(
     feature = "valkey-tcp",

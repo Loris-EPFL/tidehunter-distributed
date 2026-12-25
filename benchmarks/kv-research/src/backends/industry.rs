@@ -2,7 +2,6 @@
 
 use crate::backend::{
     AckContract, BackendInfo, BackendResult, BackendTransportError, BatchAtomicity, KvBackend,
-    unsupported,
 };
 use redis::{aio::MultiplexedConnection, cluster::ClusterClient, cluster_async::ClusterConnection};
 use serde::Deserialize;
@@ -411,7 +410,7 @@ impl IndustryBackend {
             replication_factor: 1,
             measurement_boundary: "async TCP commands through fully materialized responses; OS cache eviction does not guarantee cold-device reads".into(),
             get_many_strategy: "native MGET through redis-rs cross-slot splitter and ordered response combiner; preserves duplicates and nil misses; not atomic".into(),
-            batch_atomicity: BatchAtomicity::Unsupported,
+            batch_atomicity: BatchAtomicity::Independent,
             topology: json!({"cluster":true,"primary_count":options.nodes.len(),"slot_count":16384,"primaries":primaries,"routing":"redis-rs cluster slot routing and MOVED/ASK"}),
             configuration: json!({"ack_contract":options.ack_contract,"transport":"plain TCP", "request_timeout_ms":options.request_timeout_ms,"required_replication_factor":1,"node_config":node_config,"node_info":node_info,"storage_tier_evidence":tier,"replica_reads":false,"client_retries":2,"mutation_uncertainty":"transport failures or timeouts can leave mutation outcome unknown; retries may replay SET/DEL"}),
         };
@@ -470,7 +469,15 @@ impl KvBackend for IndustryBackend {
             .map(|value| value.map(Bytes::from))
             .collect())
     }
-    async fn put_batch(&self, _entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
-        Err(unsupported("cross-slot atomic put_batch"))
+    /// One SET per entry, all in flight at once: the multiplexed connections
+    /// pipeline them to each primary. Every reply is awaited.
+    async fn put_batch(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
+        let sets = entries
+            .iter()
+            .map(|(key, value)| self.put(key.clone(), value.clone()));
+        futures_util::future::join_all(sets)
+            .await
+            .into_iter()
+            .collect()
     }
 }
