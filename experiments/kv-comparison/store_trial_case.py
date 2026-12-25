@@ -10,6 +10,7 @@ mostly inside calls is only marked as limited by the client.
 import copy
 import hashlib
 import json
+import math
 import os
 import resource
 import shutil
@@ -19,6 +20,7 @@ from pathlib import Path
 
 import aerospike_store
 import fabric_counters
+import industry_service
 import store_trial
 
 SERVER_HOSTS = store_trial.STORAGE_HOSTS
@@ -194,6 +196,24 @@ def requeued_options(options, directory, archive_io_queues):
     if "external_remote_config" in changed:
         changed["evidence"] = str(directory / "read-evidence")
     return changed
+
+
+def set_server_config(endpoints, wanted):
+    """`CONFIG SET` on every server, read back from each."""
+    seen = {}
+    for name, value in wanted.items():
+        for endpoint in endpoints:
+            industry_service.request(endpoint, "CONFIG", "SET", name, value)
+            found = industry_service.request(endpoint, "CONFIG", "GET", name)
+            if found[-1] != str(value):
+                raise RuntimeError(f"{endpoint}: CONFIG {name} is {found[-1]!r}, not {value}")
+        seen[name] = value
+    return seen
+
+
+def geometric_mean(rates):
+    logs = [math.log(max(rate, 1.0)) for rate in rates]
+    return math.exp(sum(logs) / len(logs))
 
 
 def reread(controller, job, again, options, floors, directory, environment, each_tick):
@@ -837,8 +857,15 @@ def run_case(controller, job, api_module):
             receipt["between_fill_and_rows"] = BETWEEN_FILL_AND_ROWS[kind]
             if kind not in ("tidehunter", "single"):
                 receipt["settle"] = settle()
+        worker_scores = {}
         for again in job.get("rereads", ()):
             path = directory / f"reread-a{again['queues']}"
+            if wanted := again.get("server_config"):
+                if wanted == "best-workers":
+                    wanted = {"workers": max(worker_scores, key=worker_scores.get, default=None)}
+                    if wanted["workers"] is None:
+                        raise RuntimeError("no worker count of the sweep gave a result")
+                receipt["server_config"] = set_server_config(options["nodes"], wanted)
 
             def run():
                 nonlocal path
@@ -863,6 +890,10 @@ def run_case(controller, job, api_module):
                 print(f"store-trial {job['case_id']}: reread failed: {error}", flush=True)
             cells += found
             planned += [cell["name"] for cell in found]
+            if "workers" in (again.get("server_config") or {}) and found:
+                worker_scores[again["server_config"]["workers"]] = geometric_mean(
+                    cell["succeeded"] * 1e9 / cell["exposure_ns"] for cell in found)
+                receipt["worker_scores"] = worker_scores
         receipt["time_inside_calls"] = {cell["name"]: store_trial.time_inside_calls(cell)
                                         for cell in cells if cell.get("exposure_ns")}
         receipt["client_limited"] = {cell["name"]: share for cell in cells

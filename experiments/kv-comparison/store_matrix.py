@@ -142,7 +142,27 @@ def _memory_kvrocks():
     """The memory-only rows, then Kvrocks without blob files again with the
     leaner client."""
     return (_memory(),
-            ("kvrocks", "kvrocks", keys_of("kvrocks", 4096), cells_of(4096, "kvrocks"), {}, ()))
+            ("kvrocks", "kvrocks", keys_of("kvrocks", 4096), cells_of(4096, "kvrocks"),
+             {"worker_sweep": list(KVROCKS_WORKERS)}, ()))
+
+
+# A worker of Kvrocks blocks in its device read and its connections wait for it,
+# so the worker count is measured before the matrix runs with the best one.
+KVROCKS_WORKERS = (16, 32, 64)
+
+
+def _sweep(job):
+    """The reread of each worker count, then the job's own with the best."""
+    cell = store_trial._cell
+    cells = [cell("read", 16), cell("read", 64), cell("read", 16, batch=16), cell("write", 64),
+             cell("mixed", 64)]
+    swept = [{"archive_io_queues": None, "queues": f"w{count}", "server_config": {"workers": count},
+              "cells": [{**found, "name": f"{found['name']}-w{count}"} for found in cells]}
+             for count in job["worker_sweep"]]
+    job["rereads"][-1]["server_config"] = "best-workers"
+    job["rereads"][:0] = swept
+    floor = job["fill_floor_keys_per_second"]
+    job["case_limit_seconds"] += len(swept) * (store_trial.case_seconds(job["keys"], floor, cells))
 
 
 def _tcp():
@@ -178,6 +198,8 @@ def custom_jobs(selection, name):
         job = store_trial_case.make_job(selection, f"C{value_size}-{label}", store, value_size,
                                         keys, cells)
         job = store_trial_case.reopened({**job, **extra})
+        if job.get("worker_sweep"):
+            _sweep(job)
         if more_queues:
             job["rereads"].append({"archive_io_queues": MEMORY_QUEUES, "queues": MEMORY_QUEUES,
                                    "cells": list(more_queues)})
