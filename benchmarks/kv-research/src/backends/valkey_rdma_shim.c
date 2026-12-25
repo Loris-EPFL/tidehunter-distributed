@@ -111,6 +111,24 @@ int kv_set_timeout(valkeyContext *c, uint64_t ms) {
     struct timeval tv = { (long)(ms / 1000), (long)((ms % 1000) * 1000) };
     return valkeySetTimeout(c, tv);
 }
+/* Put every appended command on the wire, so that a caller can send to several
+ * servers before it waits for the first reply. */
+int kv_flush(valkeyContext *c, int rdma, uint64_t remaining_ms, int *timed_out) {
+    struct timespec now;
+    int done = 0;
+    *timed_out = 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return VALKEY_ERR;
+    int64_t deadline = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec + (int64_t)remaining_ms * 1000000;
+    do {
+        if (kv_set_deadline_timeout(c, deadline, timed_out) != VALKEY_OK) goto error;
+        errno = 0;
+        if (valkeyBufferWrite(c, &done) != VALKEY_OK) goto error;
+    } while (!done);
+    return VALKEY_OK;
+error:
+    if (!*timed_out) *timed_out = kv_timed_out(c, rdma, errno);
+    return VALKEY_ERR;
+}
 /* valkeyGetReply resets its timeout on every buffer read. Use the same public
  * upstream buffer/parser APIs with a shrinking timeout to bound slow replies. */
 valkeyReply *kv_get_reply(valkeyContext *c, int rdma, uint64_t remaining_ms, int *timed_out) {

@@ -343,7 +343,8 @@ def server_options(store, backend, data_addresses, pd_address, port_stride=0):
     contract = "periodic_sync" if kind == "valkey" else "page_cache"
     return {"nodes": [f"{address}:{port}" for address in data_addresses], "cluster": True,
             "required_replication_factor": 1, "required_primary_nodes": len(data_addresses),
-            "request_timeout_ms": store_trial.CALL_TIMEOUT_MS, "ack_contract": contract}
+            "request_timeout_ms": store_trial.CALL_TIMEOUT_MS, "ack_contract": contract,
+            **({"calls_on_caller_thread": True} if backend == "valkey_rdma" else {})}
 
 
 def queue_geometry_problems(job, archive_queues=store_trial.DEFAULT_ARCHIVE_IO_QUEUES,
