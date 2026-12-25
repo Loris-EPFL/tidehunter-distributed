@@ -8,6 +8,11 @@ and its own directory below `--dir`. The servers, and on a cloud host the RDMA
 interrupts, run on `--cpus` vCPUs that are whole physical cores of one NUMA
 node, so that only the memory differs from the other stores' servers. The unit
 ends, with all of them, when one of them ends.
+
+The unit's journal also records what the RDMA device sent (egress of the
+server): every `LIMIT_GBIT` breach as it happens, and the highest rate of each
+minute and of the whole run, so that a cell without a breach line in its time
+stayed below the limit.
 """
 from __future__ import annotations
 
@@ -17,7 +22,10 @@ import os
 from pathlib import Path
 import signal
 import sys
+import threading
+import time
 
+LIMIT_GBIT = 32
 PORT_STRIDE = 100
 PORT = 6379
 RDMA_PORT = 6380
@@ -70,6 +78,56 @@ def pin_interrupts(cpus, proc=Path("/proc")):
     return moved
 
 
+def sent_bytes(root=Path("/sys/class/infiniband")):
+    """The bytes each RDMA device has sent, by every counter it has; which one
+    counts RDMA data differs between drivers. `{(device, counter): bytes}`."""
+    found = {}
+    for device in sorted(root.glob("*")):
+        port = device / "ports" / "1"
+        paths = {"port_xmit_data": (port / "counters" / "port_xmit_data", 4),
+                 "ip4OutOctets": (port / "hw_counters" / "ip4OutOctets", 1),
+                 **{f"netdev {net.name}": (net / "statistics" / "tx_bytes", 1)
+                    for net in (device / "device" / "net").glob("*")}}
+        for name, (path, unit) in paths.items():
+            try:
+                found[(device.name, name)] = int(path.read_text()) * unit
+            except (OSError, ValueError):
+                pass  # this driver has no such counter
+    return found
+
+
+def gbit_rates(before, after, seconds):
+    """The rate of each counter between two samples; a reset counter is left out."""
+    return {" ".join(key): (value - before[key]) * 8 / 1e9 / seconds
+            for key, value in after.items() if key in before and value >= before[key]}
+
+
+def record_egress(interval=5.0, report=60.0, say=lambda line: print(line, flush=True)):
+    """Print the egress of this host until the process ends; returns the highest
+    rate of each counter so far, which the caller prints at the end."""
+    highest, minute = {}, {}
+
+    def run():
+        before, since, last = sent_bytes(), time.monotonic(), time.monotonic()
+        while True:
+            time.sleep(interval)
+            after, now = sent_bytes(), time.monotonic()
+            for name, rate in gbit_rates(before, after, now - since).items():
+                highest[name] = max(rate, highest.get(name, 0))
+                minute[name] = max(rate, minute.get(name, 0))
+                if rate >= LIMIT_GBIT:
+                    say(f"valkey-group: egress over {LIMIT_GBIT} Gbit/s: {name} {rate:.1f}")
+            before, since = after, now
+            if now - last >= report and minute:
+                say("valkey-group: egress peak Gbit/s " + json.dumps(
+                    {name: round(rate, 2) for name, rate in minute.items()}))
+                minute.clear()
+                last = now
+
+    threading.Thread(target=run, daemon=True).start()
+    return highest
+
+
 def server_args(args, index):
     """The arguments of process `index`."""
     result = list(args)
@@ -115,6 +173,7 @@ def main(argv=None):
                 pass
 
     signal.signal(signal.SIGTERM, stop)
+    highest = record_egress()
     child, status = os.wait()
     index = children.pop(child)
     print(f"valkey-group: server {index} ended with status {status}", flush=True)
@@ -122,6 +181,8 @@ def main(argv=None):
     while children:
         done, _ = os.wait()
         children.pop(done, None)
+    print("valkey-group: egress highest Gbit/s " + json.dumps(
+        {name: round(rate, 2) for name, rate in highest.items()}), flush=True)
     return 1
 
 
