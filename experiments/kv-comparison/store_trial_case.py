@@ -673,6 +673,29 @@ def best_processes(cases, sweep):
     return max(scores, key=scores.get), scores
 
 
+# The keys and the cell of the check before a fill of two client machines.
+PAIR_CHECK_KEYS = 10_000
+PAIR_CHECK_SECONDS = 5
+
+
+def check_client_pair(controller, job, options, directory, environment):
+    """Both application machines run one short cell before the long fill, so a
+    broken channel to the second one ends the case in its first minutes. The
+    few keys have a namespace of their own."""
+    path = directory / "client-pair-check"
+    path.mkdir()
+    small = {**job, "keys": PAIR_CHECK_KEYS,
+             "cells": [store_trial._cell("read", 16, PAIR_CHECK_SECONDS)],
+             "key_namespace_hex": hashlib.sha256(job["key_namespace_hex"].encode()).hexdigest()[:32]}
+    config = client_config(small, options, controller.config["source_revision"], 600)
+    run_two_clients(controller, small, config, path, 600, lambda: None, environment)
+    cells = json.loads((path / "result/cells.json").read_text())
+    floors = {"client_cpus": os.cpu_count()}
+    if problems := [found for cell in cells for found in store_trial.cell_problems(cell, floors)]:
+        raise RuntimeError("the check of the two clients failed: " + "; ".join(problems))
+    return cells
+
+
 def run_case(controller, job, api_module):
     _job_validate(job)
     if controller.config.get("spec", {}).get("selection") != job["selection"]:
@@ -891,6 +914,10 @@ def run_case(controller, job, api_module):
                 controller.guard()
                 time.sleep(10)
 
+        if job.get("clients") == 2:
+            receipt["client_pair_check"] = check_client_pair(
+                controller, job, options, directory, api_module.environment(controller.config))
+            print(f"store-trial {job['case_id']}: both client machines ran the check cell", flush=True)
         deadline_seconds = fill_deadline_seconds(job)
         config = client_config(job, options, controller.config["source_revision"], deadline_seconds)
         run_client(controller, job, config, directory, deadline_seconds, tick,
