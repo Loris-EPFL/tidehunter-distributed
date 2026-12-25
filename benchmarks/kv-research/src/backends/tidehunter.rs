@@ -3,10 +3,12 @@ mod live_qualification;
 mod live_write_profile;
 mod open_record;
 mod options;
+mod relocation_driver;
 use open_record::{OpenKind, OpenRecord};
 // Only the Linux test-utils fixture names the geometry outside this module.
 use crate::backends::engine_shape::{EngineShape, shape_of};
 use options::parse_options;
+use relocation_driver::RelocationDriver;
 #[cfg(all(feature = "test-utils", target_os = "linux"))]
 pub(crate) use options::{FixtureIndexGeometry, LocalGeometry};
 // The replay and test siblings name the parsed option document.
@@ -664,6 +666,8 @@ pub struct TidehunterBackend {
     coordinator_interval_baseline: std::sync::Mutex<Option<BTreeMap<&'static str, u64>>>,
     live_write_profile: std::sync::Mutex<Option<live_write_profile::Window>>,
     open_record: OpenRecord,
+    /// Relocation passes on an interval, when the options ask for them.
+    relocation_driver: Option<RelocationDriver>,
     #[cfg(all(feature = "test-utils", target_os = "linux"))]
     local_owners: Vec<crate::leased_fixture::OwnerChild>,
 }
@@ -1197,13 +1201,25 @@ async fn open_with_shape_and_index(
         "scope": "configured routes only; actual payload transport requires independent live I/O counters",
         "live_route_verified": false
     });
+    effective_configuration["relocation_interval_seconds"] = serde_json::json!(
+        options
+            .relocation
+            .as_ref()
+            .map(|relocation| relocation.interval_seconds)
+    );
     effective_configuration["durability_tier"] =
         serde_json::json!(options.durability_tier.as_str());
     effective_configuration["durability"] = durability_receipt;
     effective_configuration["live_write"] = live_write_evidence.clone();
     effective_configuration["durability"]["live_write"] = live_write_evidence;
+    let relocation_driver = options
+        .relocation
+        .clone()
+        .map(|schedule| RelocationDriver::start(db.clone(), schedule))
+        .transpose()?;
     Ok(TidehunterBackend {
         db: Some(db),
+        relocation_driver,
         keyspace,
         relocation_marker,
         endpoints,
@@ -1926,6 +1942,11 @@ impl TidehunterBackend {
         let mut errors = Vec::new();
         if let Err(error) = self.write_read_evidence() {
             errors.push(format!("read evidence export failed: {error}"));
+        }
+        if let Some(driver) = self.relocation_driver.take()
+            && let Err(error) = driver.stop()
+        {
+            errors.push(error.to_string());
         }
         if let Some(db) = self.db.take()
             && let Err(error) = db.wait_for_background_threads_to_finish()
