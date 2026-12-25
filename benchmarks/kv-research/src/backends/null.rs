@@ -16,13 +16,15 @@ pub struct NullBackend {
     shards: Vec<RwLock<HashMap<Bytes, Bytes>>>,
 }
 
-impl NullBackend {
-    pub fn new() -> Self {
+impl Default for NullBackend {
+    fn default() -> Self {
         Self {
             shards: (0..SHARDS).map(|_| RwLock::default()).collect(),
         }
     }
+}
 
+impl NullBackend {
     fn shard(&self, key: &[u8]) -> &RwLock<HashMap<Bytes, Bytes>> {
         &self.shards[usize::from(key.first().copied().unwrap_or(0)) % SHARDS]
     }

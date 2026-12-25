@@ -2052,9 +2052,8 @@ impl<B: KvBackend> WorkerPool<B> {
         // their results stay comparable with every store. A shard that admits
         // more than one call keeps its workers: one thread cannot hold two
         // blocking engine calls at once.
-        let direct = config.execution.caller_dispatch
-            && closed_loop
-            && config.execution.concurrency == 1;
+        let direct =
+            config.execution.caller_dispatch && closed_loop && config.execution.concurrency == 1;
         thread_cpu.note_pool(direct);
         let (completion_tx, completions) = mpsc::channel(config.execution.queue_capacity.max(1));
         if direct {

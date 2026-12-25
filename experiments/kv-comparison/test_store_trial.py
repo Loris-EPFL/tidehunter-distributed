@@ -217,6 +217,29 @@ class Memory(unittest.TestCase):
                          store_trial.memory_plan("valkey", 4096)["server_memory_mib"])
 
 
+class Report(unittest.TestCase):
+    def test_a_window_of_store_cases_is_complete_when_every_receipt_says_so(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            jobs = next_fleet_campaign.cells_for(next_fleet_campaign.TRIAL)
+            (root / "matrix.json").write_text(json.dumps({"jobs": jobs, "spec": {
+                "selection": next_fleet_campaign.TRIAL}}))
+            for job in jobs:
+                directory = root / "cases" / job["case_id"]
+                directory.mkdir(parents=True)
+                # The runner namespaces the job it records.
+                (directory / "receipt.json").write_text(json.dumps(
+                    {"job": {**job, "key_namespace_hex": "ab" * 16}, "status": "completed"}))
+            found = cloud_campaign.report(root)
+            self.assertEqual((found["complete"], found["completed_cases"], found["planned_cases"]),
+                             (True, 4, 4))
+            (root / "cases" / jobs[1]["case_id"] / "receipt.json").write_text(
+                json.dumps({"status": "failed", "error": "x"}))
+            found = cloud_campaign.report(root)
+            self.assertEqual((found["complete"], found["failed_cases"]),
+                             (False, [jobs[1]["case_id"]]))
+
+
 class Activity(unittest.TestCase):
     def test_one_busy_worker_on_an_idle_server_stops_the_case(self):
         # The first trial: one connection, so one of Kvrocks' 16 workers ran.

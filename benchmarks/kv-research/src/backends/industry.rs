@@ -460,7 +460,12 @@ impl KvBackend for IndustryBackend {
     }
     async fn delete(&self, key: Bytes) -> BackendResult<()> {
         let connection = self.connections.take().await;
-        let _: i64 = execute(&connection, self.timeout, redis::cmd("DEL").arg(key.as_ref())).await?;
+        let _: i64 = execute(
+            &connection,
+            self.timeout,
+            redis::cmd("DEL").arg(key.as_ref()),
+        )
+        .await?;
         Ok(())
     }
     async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {

@@ -237,7 +237,8 @@ fn entry() -> BackendResult<()> {
             }
             #[cfg(feature = "test-utils")]
             "null" => {
-                runner::run(backends::null::NullBackend::new(), config, &output, registry).await
+                let backend = backends::null::NullBackend::default();
+                runner::run(backend, config, &output, registry).await
             }
             "tidehunter" => {
                 let backend =
