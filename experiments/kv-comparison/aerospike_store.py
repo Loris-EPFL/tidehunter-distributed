@@ -202,6 +202,16 @@ def differences(planned, observed):
     return wrong
 
 
+def apply(addresses, settings, stride=0):
+    """Set dynamic `service.` settings on every running server."""
+    for host, address in enumerate(addresses, 1):
+        for key, value in settings.items():
+            command = f"set-config:context=service;{key.removeprefix('service.')}={value}"
+            answer = info(address, command, service_port=port(SERVICE_PORT, host, stride))[command]
+            if answer != "ok":
+                raise RuntimeError(f"{address}: {command}: {answer}")
+
+
 def cluster(addresses, timeout=120, stride=0):
     """Wait until the servers, which join by their mesh seeds, form one cluster
     of one copy with no migration left. Returns each server's view."""
