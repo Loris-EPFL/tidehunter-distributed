@@ -19,6 +19,7 @@ import cloud_campaign
 import device_tier_campaign as device_tier
 import fair_campaign
 import manual_campaign
+import fleet_roles
 import paper_campaign
 import parallel_campaign
 import read_allowance
@@ -136,11 +137,16 @@ def _matrix_fleets():
     fleets = []
     for number, packed in enumerate(store_matrix.fleets(), start=1):
         alone = packed["vms"] == store_matrix.FLEET_VMS["single"]
+        # A second application machine is one more host after the storage hosts.
+        extra = packed.get("application_hosts", 1) - 1
+        machine = packed.get("machine", "z4m-highmem-16")
         fleets.append({
             "key": f"m{number:02d}", "selection": f"fair_store_matrix_{number:02d}",
             "label": f"store-matrix-{number:02d}", "group": f"MATRIX{number:02d}",
-            "hosts": packed["vms"], "owners": 1 if alone else TRIAL_FLEET["owners"],
-            "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
+            "hosts": packed["vms"] + extra,
+            "owners": 1 if alone else TRIAL_FLEET["owners"] + extra,
+            "machine": machine, "storage_machine": packed.get("storage_machine", machine),
+            "application_hosts": extra + 1, "local_ssds": 1, "native": False,
             "backend": "native" if alone else "tidehunter_nvme_rdma", "client_backend": None,
             "mode": "standard-with-live-nvmeof",
             "window": 12 + number, "host_setup": None, "fills": (),
@@ -762,6 +768,10 @@ def cloud_spec(selection, drops=()):
     # The old store runs took no per-case host snapshots.
     if fleet["key"] != "store" and not _compares_stores(fleet):
         spec["case_telemetry"] = True
+    if fleet.get("storage_machine", fleet["machine"]) != fleet["machine"]:
+        spec["storage_machine_type"] = fleet["storage_machine"]
+    if fleet.get("application_hosts", 1) != 1:
+        spec["application_hosts"] = fleet["application_hosts"]
     if _compares_stores(fleet) and fleet["owners"] and fleet["backend"] != "native":
         import store_trial
         memory = store_trial.memory_plan("tidehunter", fleet.get("value_size", 4096))
@@ -809,7 +819,9 @@ def _window(fleet, drops=()):
         "machine": fleet["machine"], "hosts": fleet["hosts"],
         "owners": fleet["owners"], "native": fleet["native"],
         "local_ssds": fleet["local_ssds"],
-        "local_ssd_gib": fleet["hosts"] * fleet["local_ssds"] * 14_000,
+        "local_ssd_gib": (fleet_roles.shape(fleet_roles.machine_types(spec))["local_ssd_gib"]
+                          if "storage_machine_type" in spec
+                          else fleet["hosts"] * fleet["local_ssds"] * 14_000),
         "reservation_hours": hours,
         "cases": [cell["case_id"] for cell in cells],
         "skip_case_ids": [], "case_count": len(cells),
@@ -841,6 +853,9 @@ def _estimated_cents(window, campaign):
     seconds = window["modeled_seconds"] + (
         0 if window["spec"].get("selection") in (W2, W2N, STORE, QUEUE_TEST, TRIAL, *MATRIX, *CUSTOM)
         else PLAN_FLEET_SECONDS)
+    if "storage_machine_type" in window["spec"]:
+        return sum(parallel_campaign._price_cents(seconds, 1, machine, campaign)
+                   for machine in fleet_roles.machine_types(window["spec"]))
     return parallel_campaign._price_cents(
         seconds, window["hosts"], window["machine"], campaign)
 
