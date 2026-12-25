@@ -909,7 +909,7 @@ def run_case(controller, job, api_module):
                 # Thread pools are read at start: the server restarts on its data.
                 job["settings_override"] = {**own_settings, **variant}
                 hosts.servers_call("restart", timeout=600)
-                hosts.call(-1, "cluster", role="pd", timeout=300)
+                hosts.call(-1, "cluster", role="pd", timeout=300, restarted=True)
                 wrong = [line for row in hosts.servers_call("settings")
                          for line in row["differences"]]
                 if wrong:

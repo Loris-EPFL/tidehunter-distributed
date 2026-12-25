@@ -240,7 +240,8 @@ def cluster(request):
     """
     checked(request)
     addresses, store = request["addresses"], request["store"]
-    deadline = time.monotonic() + 120
+    # After a restart a server opens all its regions before they elect.
+    deadline = time.monotonic() + (600 if request.get("restarted") else 120)
     kind = store_trial.STORES[store]["kind"]
     if kind == "aerospike":
         return {"views": aerospike_store.cluster(addresses, stride=request["port_stride"])}
@@ -277,22 +278,41 @@ def cluster(request):
         time.sleep(2)
     if http_json(pd, "/pd/api/v1/config/replicate").get("max-replicas") != 1:
         raise RuntimeError("the placement driver does not keep one copy")
-    # 32-byte keys are uniform hashes: equal prefixes give equal regions.
-    keys = [f"{i * 256 // TIKV_REGIONS:02X}" for i in range(1, TIKV_REGIONS)]
-    http_json(pd, "/pd/api/v1/regions/split", {"split_keys": keys, "retry_limit": 3})
-    regions = http_json(pd, "/pd/api/v1/regions")["regions"]
-    http_json(pd, "/pd/api/v1/regions/scatter",
-              {"regions_id": [row["id"] for row in regions], "group": request["run"], "retry_limit": 3})
+    # Restarted servers hold their regions already: moving them again would run
+    # beside the client's first calls.
+    if not request.get("restarted"):
+        # 32-byte keys are uniform hashes: equal prefixes give equal regions.
+        keys = [f"{i * 256 // TIKV_REGIONS:02X}" for i in range(1, TIKV_REGIONS)]
+        http_json(pd, "/pd/api/v1/regions/split", {"split_keys": keys, "retry_limit": 3})
+        regions = http_json(pd, "/pd/api/v1/regions")["regions"]
+        http_json(pd, "/pd/api/v1/regions/scatter",
+                  {"regions_id": [row["id"] for row in regions], "group": request["run"],
+                   "retry_limit": 3})
     identities = {row["store"]["id"] for row in up}
     while True:
         regions = http_json(pd, "/pd/api/v1/regions")["regions"]
         leaders = [row.get("leader", {}).get("store_id") for row in regions]
-        if set(leaders) == identities:
+        # PD keeps the leaders of before a restart until new heartbeats come:
+        # ask the stores themselves how many regions they lead now.
+        if set(leaders) == identities and sum(map(tikv_leader_count, addresses)) == len(regions):
             return {"regions": len(regions),
                     "leaders_per_store": {str(store_id): leaders.count(store_id) for store_id in identities}}
         if time.monotonic() > deadline:
-            raise RuntimeError("not every TiKV store leads a region")
+            raise RuntimeError(f"not every TiKV store leads a region: {len(regions)} regions, "
+                               f"PD says {[leaders.count(store_id) for store_id in identities]}, "
+                               f"the stores say {[tikv_leader_count(found) for found in addresses]}")
         time.sleep(2)
+
+
+def tikv_leader_count(address):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://{address}:20180/metrics", timeout=30) as response:
+            text = response.read(64 * 1024 * 1024).decode()
+    except OSError:
+        return 0
+    return int(sum(float(line.rsplit(" ", 1)[1]) for line in text.splitlines()
+                   if line.startswith('tikv_raftstore_region_count{type="leader"}')))
 
 
 def blob_bytes(request):
