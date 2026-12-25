@@ -154,6 +154,20 @@ class Matrix(unittest.TestCase):
         atomic = {name for name, plan in store_trial.STORES.items() if plan["atomic_batches"]}
         self.assertEqual(atomic, {"tidehunter", "tidehunter-tcp", "tidehunter-single"})
 
+    def test_the_process_count_with_the_highest_rate_is_taken(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cases = Path(temporary)
+            sweep = {f"C4096-valkey-p{count}": count for count in (1, 2, 4)}
+            for name, rates, status in (("p1", (100, 100), "completed"),
+                                        ("p2", (400, 100), "completed"),
+                                        ("p4", (900, 900), "failed")):
+                directory = cases / f"C4096-valkey-{name}"
+                directory.mkdir()
+                (directory / "receipt.json").write_text(json.dumps({"status": status, "cells": [
+                    {"name": f"c{i}", "succeeded": rate, "exposure_ns": 10**9}
+                    for i, rate in enumerate(rates)]}))
+            self.assertEqual(store_trial_case.best_processes(cases, sweep)[0], 2)
+
     def test_valkey_holds_less_than_its_memory_and_only_where_it_must(self):
         self.assertEqual(store_matrix.jemalloc_class(4096 + 8), 5120)
         self.assertEqual(store_matrix.valkey_keys(256), 250_000_000)

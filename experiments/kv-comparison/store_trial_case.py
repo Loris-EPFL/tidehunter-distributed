@@ -655,6 +655,24 @@ def run_two_clients(controller, job, config, directory, deadline_seconds, watch,
                     min(deadline_seconds, max(60, controller.remaining())), tick, environment)
 
 
+def best_processes(cases, sweep):
+    """The process count whose completed sweep case, `sweep` naming each by its
+    case ID, has the highest geometric mean rate, and every count's score."""
+    scores = {}
+    for case_id, count in sweep.items():
+        path = cases / case_id / "receipt.json"
+        if not path.is_file():
+            continue
+        found = json.loads(path.read_text())
+        rates = [cell["succeeded"] * 1e9 / cell["exposure_ns"] for cell in found.get("cells", ())
+                 if cell.get("exposure_ns") and cell["name"] != SETTLE_CELL["name"]]
+        if found.get("status") == "completed" and rates:
+            scores[count] = geometric_mean(rates)
+    if not scores:
+        raise RuntimeError("no process count of the sweep gave a result")
+    return max(scores, key=scores.get), scores
+
+
 def run_case(controller, job, api_module):
     _job_validate(job)
     if controller.config.get("spec", {}).get("selection") != job["selection"]:
@@ -683,6 +701,10 @@ def run_case(controller, job, api_module):
     hosts = Hosts(controller, job, directory, floors)
     try:
         controller.guard()
+        if job.get("settings_override", {}).get("processes") == "best":
+            count, scores = best_processes(directory.parent, job["processes_sweep"])
+            job["settings_override"] = {**job["settings_override"], "processes": str(count)}
+            receipt["processes"] = {"chosen": count, "scores": scores}
         if job.get("check_case"):
             # Minutes into the window, not after the first store's fill.
             receipt["images"] = [hosts.call(index, "images") for index in range(-1, SERVER_HOSTS)]
