@@ -621,7 +621,8 @@ class Cluster:
             run(remove, check=False)
 
     def server_load(self):
-        """Memory of every storage container and bytes its host's local SSDs took."""
+        """Memory and busiest threads of every storage server and bytes its host's
+        local SSDs took."""
         load = {}
         for node in self.nodes:
             memory = self.on(node, ["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}",
@@ -629,7 +630,14 @@ class Cluster:
             # Sectors of 512 bytes written, over all NVMe namespaces but the partitions.
             written = self.on(node, ["awk", r'$3 ~ /^nvme[0-9]+n[0-9]+$/ {print $3 ":" $10}',
                                      "/proc/diskstats"], check=False).split()
-            load[node] = {"memory": memory, "sectors_written": written}
+            pid = self.on(node, ["docker", "inspect", "--format", "{{.State.Pid}}", f"{self.PREFIX}-{node}"],
+                          check=False).strip()
+            # Columns of `top -H`: the thread's share of one CPU is the ninth, its name the rest.
+            listed = self.on(node, ["top", "-H", "-bn1", "-d1", "-p", pid], check=False).splitlines()
+            threads = [[" ".join(row[11:]), float(row[8])] for row in map(str.split, listed)
+                       if len(row) > 11 and row[0].isdigit()]
+            load[node] = {"memory": memory, "sectors_written": written,
+                          "busiest_threads": sorted(threads, key=lambda thread: -thread[1])[:6]}
         return load
 
     def used_bytes(self):
