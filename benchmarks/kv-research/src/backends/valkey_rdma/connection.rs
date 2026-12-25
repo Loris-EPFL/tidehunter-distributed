@@ -300,9 +300,7 @@ impl Connection {
         }
         let remaining = deadline
             .checked_duration_since(Instant::now())
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::TimedOut, "Valkey pipeline timed out")
-            })?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "Valkey pipeline timed out"))?;
         let remaining_ms =
             u64::try_from(remaining.as_millis().saturating_add(1)).unwrap_or(u64::MAX);
         let mut timed_out = 0;

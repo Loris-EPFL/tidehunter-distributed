@@ -178,7 +178,10 @@ fn main() {
         .arg(&vectors)
         .status()
         .expect("C compiler required for valkey-rdma");
-    assert!(status.success(), "failed to compile the completion-vector wrapper");
+    assert!(
+        status.success(),
+        "failed to compile the completion-vector wrapper"
+    );
     println!("cargo:rerun-if-changed=src/backends/valkey_rdma_vectors.c");
     println!("cargo:rustc-link-arg=-Wl,--wrap=ibv_create_cq");
     println!("cargo:rustc-link-arg={}", vectors.display());

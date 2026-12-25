@@ -1,7 +1,7 @@
 //! Option document of this backend and its admission.
 use super::backend_name;
-use crate::backend::BackendResult;
 use super::relocation_driver::RelocationSchedule;
+use crate::backend::BackendResult;
 use crate::backends::engine_shape::EngineShape;
 use crate::config::DurabilityTier;
 use serde::{Deserialize, Serialize};

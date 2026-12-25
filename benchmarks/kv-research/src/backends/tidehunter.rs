@@ -8,9 +8,9 @@ use open_record::{OpenKind, OpenRecord};
 // Only the Linux test-utils fixture names the geometry outside this module.
 use crate::backends::engine_shape::{EngineShape, shape_of};
 use options::parse_options;
-use relocation_driver::RelocationDriver;
 #[cfg(all(feature = "test-utils", target_os = "linux"))]
 pub(crate) use options::{FixtureIndexGeometry, LocalGeometry};
+use relocation_driver::RelocationDriver;
 // The replay and test siblings name the parsed option document.
 #[cfg_attr(not(test), allow(unused_imports))]
 use options::Options;
