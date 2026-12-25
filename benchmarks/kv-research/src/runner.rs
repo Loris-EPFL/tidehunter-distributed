@@ -4544,7 +4544,8 @@ async fn run_cells<B: KvBackend>(
     for (stream, cell) in (1_u64..).zip(&config.phases.cells) {
         let one = config.cell_config(cell);
         // The upper half selects the client machine, the lower the cell.
-        let mut generators = client_stream(&one, stream + (config.execution.generator_stream << 32));
+        let mut generators =
+            client_stream(&one, stream + (config.execution.generator_stream << 32));
         if config.phases.cell_gate_stdio {
             wait_for_cell_go(&cell.name).await?;
         }

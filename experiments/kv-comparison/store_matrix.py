@@ -227,13 +227,47 @@ def _split_single(job):
     job["case_limit_seconds"] += 2 * store_trial.case_seconds(job["keys"], floor, [])
 
 
+# Valkey's process count is measured first: it serves one main thread per
+# process, so one, two and four processes on the same eight cores fill 15M keys
+# and run a few cells; the matrix then takes the count with the highest
+# geometric mean of their rates.
+VALKEY_PROCESSES = (1, 2, 4)
+VALKEY_SWEEP_KEYS = 15_000_000
+
+
+def _valkey():
+    cell = store_trial._cell
+    check = [cell("read", 16), cell("read", 64), cell("write", 64), cell("mixed", 64),
+             cell("read", 16, batch=16)]
+    sweep = tuple(
+        (f"valkey-p{count}", "valkey", VALKEY_SWEEP_KEYS,
+         [{**found, "name": f"{found['name']}-p{count}"} for found in check],
+         {"settings_override": {"processes": str(count)}}, ())
+        for count in VALKEY_PROCESSES)
+    return sweep + (("valkey", "valkey", keys_of("valkey", 4096), cells_of(4096, "valkey"),
+                     {"settings_override": {"processes": "best"},
+                      "processes_sweep": {f"C4096-valkey-p{count}": count
+                                          for count in VALKEY_PROCESSES}}, ()),)
+
+
 # Fields a fleet of these cases carries beside the matrix's own.
-CUSTOM_FLEET_FIELDS = {"tikv-two": {"application_hosts": 2},
+CUSTOM_FLEET_FIELDS = {"valkey": {"storage_machine": "z4m-highmem-32"},
+                       "tikv-two": {"application_hosts": 2},
                        "single": {"hosts": FLEET_VMS["single"], "owners": 1, "backend": "native"}}
 
 
-CUSTOM_CASES = {"single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
-                "memory-kvrocks": (4096, _memory_kvrocks)}
+def _kvrocks_4k():
+    """Every cell of Kvrocks with blob files, then, on a fill of its own, the
+    random and grouped read batches without them."""
+    extra = [cell for cell in cells_of(4096, "kvrocks")
+             if cell["name"].startswith(("read-c16-b", "read-c16-g"))]
+    return (("kvrocks-blob", "kvrocks-blob", keys_of("kvrocks-blob", 4096),
+             cells_of(4096, "kvrocks-blob"), {}, ()),
+            ("kvrocks", "kvrocks", keys_of("kvrocks", 4096), extra, {}, ()))
+
+
+CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
+                "memory-kvrocks": (4096, _memory_kvrocks), "valkey": (4096, _valkey)}
 
 
 def custom_jobs(selection, name):
