@@ -1,9 +1,11 @@
 """3FS (branch vnext, KVCache client) of the store comparison: pins, settings as
 data, config files, and the cluster setup on one or several hosts.
 
-`python3 threefs_store.py smoke --source DIR --device rocep3s0f0 --address IP`
-runs the whole setup on one host with real RDMA and checks writes and reads with
-`kvcache-bench`. It is a correctness run, not a measurement.
+`smoke` runs the whole setup on one host with real RDMA and checks writes and
+reads: a correctness run, not a measurement. `trial` is the paid test on several
+hosts, in two parts with a stop after the first. `agent` is what a storage host
+of a trial runs: it takes commands from a mailbox (a bucket, or a directory in a
+local rehearsal), because the guests have no SSH path.
 """
 
 import argparse
@@ -15,6 +17,9 @@ import shutil
 import subprocess
 import time
 import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 COMMIT = "20e7166e210ee281e4a9994f148545c1e6a21006"
@@ -234,6 +239,102 @@ def container(name, image, config_dir, data_dir=None, settings=None):
     return argv + [image]
 
 
+class DirectoryMailbox:
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def put(self, name, data):
+        target = self.path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.with_name(target.name + ".partial")
+        partial.write_bytes(data)
+        partial.rename(target)
+
+    def get(self, name):
+        target = self.path / name
+        return target.read_bytes() if target.is_file() else None
+
+
+class BucketMailbox:
+    """`gs://bucket/prefix` through the JSON API with the guest's own token."""
+
+    def __init__(self, url):
+        self.bucket, _, self.prefix = url.removeprefix("gs://").partition("/")
+
+    def _send(self, url, data=None):
+        token = urllib.request.urlopen(urllib.request.Request(
+            "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+            headers={"Metadata-Flavor": "Google"}), timeout=10)
+        request = urllib.request.Request(url, data=data, headers={
+            "Authorization": "Bearer " + json.load(token)["access_token"],
+            "Content-Type": "application/octet-stream"})
+        with urllib.request.urlopen(request, timeout=600) as response:
+            return response.read()
+
+    def put(self, name, data):
+        query = urllib.parse.urlencode({"uploadType": "media", "name": f"{self.prefix}/{name}"})
+        self._send(f"https://storage.googleapis.com/upload/storage/v1/b/{self.bucket}/o?{query}", data)
+
+    def get(self, name):
+        item = urllib.parse.quote(f"{self.prefix}/{name}", safe="")
+        try:
+            return self._send(f"https://storage.googleapis.com/storage/v1/b/{self.bucket}/o/{item}?alt=media")
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return None
+            raise
+
+
+def mailbox(url):
+    return BucketMailbox(url) if url.startswith("gs://") else DirectoryMailbox(url)
+
+
+class Remote:
+    """One storage host behind its mailbox agent."""
+
+    def __init__(self, box, node):
+        self.box, self.node, self.sequence = box, node, 0
+
+    def run(self, argv, files=None, timeout=300, check=True):
+        self.sequence += 1
+        order = {"argv": [str(part) for part in argv], "files": files or {}, "timeout": timeout}
+        self.box.put(f"node-{self.node}/order-{self.sequence}", json.dumps(order).encode())
+        deadline = time.monotonic() + timeout + 60
+        while (found := self.box.get(f"node-{self.node}/answer-{self.sequence}")) is None:
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"storage host {self.node} did not answer: {order['argv'][:6]}")
+            time.sleep(1)
+        answer = json.loads(found)
+        if check and answer["code"]:
+            raise RuntimeError(f"storage host {self.node}: {order['argv'][:8]}: {answer['output'][-3000:]}")
+        return answer["output"]
+
+
+def agent(box, node):
+    """Execute the orders for one storage host, in order, until `stop`."""
+    sequence = 1
+    while True:
+        found = box.get(f"node-{node}/order-{sequence}")
+        if found is None:
+            time.sleep(1)
+            continue
+        order = json.loads(found)
+        if order["argv"] == ["stop"]:
+            box.put(f"node-{node}/answer-{sequence}", json.dumps({"code": 0, "output": ""}).encode())
+            return
+        for path, text in order["files"].items():
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text(text)
+        try:
+            done = subprocess.run(order["argv"], capture_output=True, text=True, errors="replace",
+                                  timeout=order["timeout"])
+            answer = {"code": done.returncode, "output": (done.stdout + done.stderr)[-200_000:]}
+        except (OSError, subprocess.TimeoutExpired) as error:
+            answer = {"code": -1, "output": str(error)}
+        box.put(f"node-{node}/answer-{sequence}", json.dumps(answer).encode())
+        sequence += 1
+
+
 def run(argv, timeout=120, check=True):
     done = subprocess.run([str(part) for part in argv], capture_output=True, text=True, timeout=timeout)
     if check and done.returncode:
@@ -247,13 +348,24 @@ class Cluster:
 
     PREFIX = "threefs-smoke"
 
-    def __init__(self, source, root, address, device, settings, wrong_settings=None):
+    def __init__(self, source, root, address, device, settings, wrong_settings=None, box=None):
         self.sources, self.root = Sources(source, address), Path(root)
+        # Without a mailbox every storage server runs on this host.
+        self.box = box
         self.address, self.device, self.settings = address, device, settings
         # Reach the server files only: the read-back must reject them.
         self.wrong_settings = wrong_settings or {}
         self.nodes = {10001 + index: (8002 + 10 * index, 9002 + 10 * index) for index in range(STORAGE_NODES)}
         self.config = self.root / "cfg"
+        self.remotes = {node: Remote(box, node) for node in self.nodes} if box else {}
+
+    def on(self, node, argv, **options):
+        """Run `argv` where storage server `node` runs."""
+        remote = self.remotes.get(node)
+        if remote:
+            return remote.run(argv, **options)
+        options.pop("files", None)
+        return run(argv, **options)
 
     def admin(self, *command, timeout=120, check=True):
         argv = container(None, IMAGES["admin-cli"], self.config)
@@ -298,10 +410,12 @@ class Cluster:
         self.wait_nodes("PRIMARY_MGMTD", 1)
         for node in self.nodes:
             data = self.root / f"data-{node}"
-            data.mkdir()
+            files = {str(self.config / name): (self.config / name).read_text()
+                     for name in ("fdb.cluster", f"server_launcher_{node}.toml", f"storage_main_{node}.toml")}
+            self.on(node, ["mkdir", "-p", data], files=files)
             storage = container(f"{self.PREFIX}-{node}", IMAGES["storage"], self.config, data, self.settings)
-            run(storage + [f"--app_config.node_id={node}", "--launcher_cfg", f"server_launcher_{node}.toml",
-                           "--cfg", f"storage_main_{node}.toml"])
+            self.on(node, storage + [f"--app_config.node_id={node}", "--launcher_cfg",
+                                     f"server_launcher_{node}.toml", "--cfg", f"storage_main_{node}.toml"])
         self.wait_nodes("HEARTBEAT_CONNECTED", len(self.nodes))
         for chain, node, target in targets:
             self.admin("create-target", "--node-id", str(node), "--disk-index", "0",
@@ -364,35 +478,37 @@ class Cluster:
                 "max_batch": 64, "request_timeout_ms": 10_000, "required_replication_factor": 1,
                 "server_settings": settings}
 
-    def client(self, binary, sdk, image, value_bytes, keys, kill=None, tag="run"):
-        """A correctness run of `kv-research` through the adapter; returns its
-        cells, the end of its output, the number planned and load samples.
-        `kill` = (container, seconds) kills a server during the run."""
+    def client(self, binary, sdk, image, value_bytes, keys, kill=None, tag="run", cells=None,
+               deadline_seconds=900):
+        """A run of `kv-research` through the adapter; returns its cells, the end
+        of its output, the number planned and load samples. Without `cells` it is
+        the short correctness set. `kill` = (container, seconds) kills a server
+        during the run."""
         import store_trial
         import store_trial_case
-        batch = [store_trial._cell("read", 16, 5, batch=16), store_trial._cell("write", 16, 5, batch=16)]
-        cells = [store_trial._cell("read", 16, 5), store_trial._cell("write", 16, 5),
-                 store_trial._cell("mixed", 16, 5), *batch, store_trial._cell("read", 64, 5)]
+        if cells is None:
+            batch = [store_trial._cell("read", 16, 5, batch=16), store_trial._cell("write", 16, 5, batch=16)]
+            cells = [store_trial._cell("read", 16, 5), store_trial._cell("write", 16, 5),
+                     store_trial._cell("mixed", 16, 5), *batch, store_trial._cell("read", 64, 5)]
         job = {"store": "kvrocks", "backend": "kvrocks", "value_size": value_bytes, "keys": keys,
-               "cells": cells, "case_limit_seconds": 900, "fill_floor_keys_per_second": 100,
+               "cells": cells, "case_limit_seconds": deadline_seconds, "fill_floor_keys_per_second": 100,
                "case_id": f"v{value_bytes}", "repeat": 0, "test_limits": {}, "owner_count": STORAGE_NODES,
                "selection": "smoke", "key_namespace_hex": "ab" * 16}
         options = self.client_options(value_bytes, self.settings)
-        config = store_trial_case.client_config(job, options, "0" * 40, 600)
+        config = store_trial_case.client_config(job, options, "0" * 40, deadline_seconds)
         config["backend"] = {"kind": "3fs", "options": options}
         name = f"{tag}-{value_bytes}"
         (self.config / f"client-{name}.json").write_text(json.dumps(config))
         argv = container(None, image, self.config)
         argv[-1:-1] = ["-v", f"{Path(binary).resolve().parent}:/client:ro", "-v", f"{sdk}:/sdk:ro",
-                       "-e", "LD_LIBRARY_PATH=/sdk"]
-        argv += [f"/client/{Path(binary).name}", "--config", f"client-{name}.json",
-                 "--output", f"result-{name}"]
+                       "-e", "LD_LIBRARY_PATH=/sdk", "--entrypoint", f"/client/{Path(binary).name}"]
+        argv += ["--config", f"client-{name}.json", "--output", f"result-{name}"]
         log = self.config / f"client-{name}.out"
         samples, started = [], time.monotonic()
         with log.open("w") as output:
             process = subprocess.Popen([str(part) for part in argv], stdout=output, stderr=subprocess.STDOUT)
             while process.poll() is None:
-                if time.monotonic() - started > 900:
+                if time.monotonic() - started > deadline_seconds:
                     process.kill()
                     break
                 if kill and time.monotonic() - started > kill[1]:
@@ -419,20 +535,34 @@ class Cluster:
     def logs(self, directory):
         directory.mkdir(parents=True, exist_ok=True)
         for name in self.names():
-            state = run(["docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", name], check=False)
+            node = next((node for node in self.nodes if name.endswith(f"-{node}")), None)
+            state = self.on(node, ["docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", name],
+                            check=False)
             (directory / f"{name}.log").write_text(
-                state + run(["docker", "logs", "--tail", "400", name], check=False))
+                state + self.on(node, ["docker", "logs", "--tail", "400", name], check=False))
         # The servers write their logs beside their configuration.
         for path in self.config.glob("*.log"):
             shutil.copyfile(path, directory / path.name)
+        for node in self.remotes:
+            (directory / f"storage-{node}.err.log").write_text(
+                self.on(node, ["tail", "-n", "400", self.config / "Storage.err.log"], check=False))
 
     def stop(self):
         for name in self.names():
-            run(["docker", "rm", "--force", "--volumes", name], check=False)
+            node = next((node for node in self.nodes if name.endswith(f"-{node}")), None)
+            self.on(node, ["docker", "rm", "--force", "--volumes", name], check=False)
+        # The servers run as root inside their containers.
+        remove = ["docker", "run", "--rm", "-v", f"{self.root.parent}:/parent", "--entrypoint", "rm",
+                  IMAGES["storage"], "-rf", f"/parent/{self.root.name}"]
+        for node in self.remotes:
+            self.on(node, remove, check=False)
         if self.root.exists():
-            # The servers run as root inside their containers.
-            run(["docker", "run", "--rm", "-v", f"{self.root.parent}:/parent", "--entrypoint", "rm",
-                 IMAGES["storage"], "-rf", f"/parent/{self.root.name}"], check=False)
+            run(remove, check=False)
+
+    def used_bytes(self):
+        """Bytes allocated under the data directories of all storage servers."""
+        return sum(int(self.on(node, ["du", "-s", "--block-size=1", self.root / f"data-{node}"],
+                               check=False).split()[0]) for node in self.nodes)
 
 
 def smoke(arguments):
@@ -454,9 +584,7 @@ def smoke(arguments):
         for size in arguments.sizes.split(","):
             for operation in ("write", "read"):
                 print(f"== {size} {operation}\n" + cluster.bench(size, operation, f"s{size}")[-1500:], flush=True)
-            used = run(["du", "-sc", "--block-size=1", *(cluster.root / f"data-{n}" for n in cluster.nodes)],
-                       check=False).split()
-            print(f"== {size} data directory bytes {used[-2]}", flush=True)
+            print(f"== {size} data directory bytes {cluster.used_bytes()}", flush=True)
         if arguments.client:
             for size, keys in ((4096, 20_000), (16_384, 10_000), (65_536, 2_000)):
                 cells, output, planned, load = cluster.client(arguments.client, arguments.sdk,
@@ -479,14 +607,104 @@ def smoke(arguments):
         cluster.stop()
 
 
+# Stop points of the paid test. A fill slower than this cannot finish in time.
+TRIAL_KEYS = 360_000_000_000 // 4096
+TRIAL_FILL_SECONDS = 1800
+
+
+def trial(arguments):
+    """Part A: the fabric, the services and verified writes and reads; it stops
+    the run when anything is wrong. Part B: the 4 KiB cells of the comparison,
+    then one write cell with and without the metadata sync."""
+    import store_trial
+    box = mailbox(arguments.mailbox) if arguments.mailbox else None
+    settings = copy.deepcopy(COMPARISON)
+    # The 4 KiB cells: exact slots of 32 KiB instead of 64 KiB.
+    settings["exact_chunk_size"] = True
+    settings.update(json.loads(arguments.settings))
+    cluster = Cluster(arguments.source, arguments.root, arguments.address, arguments.device, settings, box=box)
+    out = Path(arguments.logs)
+    out.mkdir(parents=True, exist_ok=True)
+    report = {"settings": settings, "stage": "setup"}
+
+    def note(**found):
+        report.update(found)
+        (out / "report.json").write_text(json.dumps(report, indent=1, sort_keys=True))
+        print(json.dumps(found, sort_keys=True), flush=True)
+        if box:
+            box.put("results/report.json", (out / "report.json").read_bytes())
+
+    def cells_run(tag, keys, cells, deadline):
+        found, output, planned, load = cluster.client(
+            arguments.client, arguments.sdk, arguments.client_image, 4096, keys, tag=tag, cells=cells,
+            deadline_seconds=deadline)
+        note(**{tag: found, tag + "_load": load})
+        if len(found) != planned or any(cell["errors_or_wrong_values"] or cell["timeouts_or_unknown_mutations"]
+                                        for cell in found):
+            note(**{tag + "_output": output})
+            raise RuntimeError(f"{tag}: a call failed or a cell is missing")
+
+    try:
+        note(stage="part A: services", targets=cluster.start())
+        wrong = cluster.differences()
+        note(differences=wrong)
+        if wrong:
+            raise RuntimeError("the running settings differ from the plan")
+        for size in ("4KB", "64KB"):
+            note(stage=f"part A: verified writes and reads of {size}")
+            for operation in ("write", "read"):
+                output = cluster.bench(size, operation, f"a{size}")
+                summary = re.findall(r"--- summary: (.*?) ---", output)
+                note(**{f"bench_{operation}_{size}": summary})
+                if not summary or " 0 errors" not in summary[-1] or " 0 not_found" not in summary[-1]:
+                    raise RuntimeError(f"kvcache-bench {operation} {size} failed: {output[-2000:]}")
+        note(stage="part A passed")
+        if arguments.part == "a":
+            return
+        cells = [{**cell, "seconds": arguments.cell_seconds} for cell in store_trial.block_cells(4096)
+                 if cell["seconds"] == store_trial.CELL_SECONDS]
+        note(stage="part B: fill and cells", keys=arguments.keys)
+        cells_run("plan", arguments.keys, cells, TRIAL_FILL_SECONDS + len(cells) * 120)
+        note(used_bytes=cluster.used_bytes())
+        # The same write cell on a small set, without and then with the sync.
+        write = [{**store_trial._cell("write", 64), "seconds": arguments.cell_seconds}]
+        small = min(1_000_000, arguments.keys)
+        cells_run("nosync", small, write, 900)
+        for node in cluster.nodes:
+            cluster.admin("hot-update-config", "--node-id", str(node), "--string",
+                          "server.targets.storage_target.kv_store.sync_when_write=true")
+        cluster.settings = {**cluster.settings, "sync_when_write": True}
+        wrong = cluster.differences()
+        if wrong:
+            raise RuntimeError(f"the sync setting did not take effect: {wrong}")
+        cells_run("sync", small, write, 900)
+        note(stage="done")
+    except BaseException as error:
+        note(error=f"{type(error).__name__}: {error}"[:4000])
+        raise
+    finally:
+        cluster.logs(out / "logs")
+        if box:
+            for path in (out / "logs").iterdir():
+                box.put(f"results/logs/{path.name}", path.read_bytes()[-2_000_000:])
+        cluster.stop()
+        for remote in cluster.remotes.values():
+            remote.run(["stop"], check=False)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["smoke"])
-    parser.add_argument("--source", required=True, help="pinned 3FS checkout with runtime/configs")
+    parser.add_argument("command", choices=["smoke", "trial", "agent"])
+    parser.add_argument("--source", help="pinned 3FS checkout with runtime/configs")
     parser.add_argument("--root", default=os.path.expanduser("~/th/3fs/smoke"))
     parser.add_argument("--logs", default=os.path.expanduser("~/th/3fs/smoke-logs"))
-    parser.add_argument("--address", required=True, help="IPv4 address of the RDMA interface")
-    parser.add_argument("--device", required=True)
+    parser.add_argument("--address", help="IPv4 address of the RDMA interface of the management host")
+    parser.add_argument("--device")
+    parser.add_argument("--mailbox", help="gs://bucket/prefix or a directory; storage servers run behind it")
+    parser.add_argument("--node", type=int, help="of `agent`")
+    parser.add_argument("--part", choices=["a", "ab"], default="ab")
+    parser.add_argument("--keys", type=int, default=TRIAL_KEYS)
+    parser.add_argument("--cell-seconds", type=int, default=60)
     parser.add_argument("--sizes", default="4KB,16KB,64KB")
     parser.add_argument("--settings", default="{}", help="JSON replacing entries of the settings")
     parser.add_argument("--client", help="a `kv-research` built with the `threefs` feature")
@@ -495,7 +713,13 @@ def main():
                         help="an image with the client's shared libraries")
     parser.add_argument("--wrong-settings", default="{}",
                         help="JSON written to the servers but not planned; the run ends at the read-back")
-    smoke(parser.parse_args())
+    arguments = parser.parse_args()
+    if arguments.command == "agent":
+        agent(mailbox(arguments.mailbox), arguments.node)
+        return
+    if not (arguments.source and arguments.address and arguments.device):
+        parser.error("--source, --address and --device are needed")
+    {"smoke": smoke, "trial": trial}[arguments.command](arguments)
 
 
 if __name__ == "__main__":
