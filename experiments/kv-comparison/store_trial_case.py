@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 import os
+import resource
 import shutil
 import subprocess
 import time
@@ -557,6 +558,10 @@ def run_client(controller, job, config, directory, deadline_seconds, watch, envi
         if kind == "single":
             limits += ["--property", f"CPUQuota={store_trial.SERVER_CPUS * 100}%"]
         argv = ["systemd-run", "--scope", "--quiet", *limits, *argv]
+    # The client holds an open file per namespace of the owners' WALs, which a
+    # long overwrite adds to: the default soft limit of 1024 ran out.
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
     with (directory / "client.log").open("w") as log:
         process = subprocess.Popen([str(part) for part in argv], stdout=log, stderr=subprocess.STDOUT,
                                    env=environment)
