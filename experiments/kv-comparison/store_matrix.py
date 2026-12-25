@@ -186,7 +186,16 @@ def _relocation():
     )
 
 
-CUSTOM_CASES = {"kvrocks-lean": (4096, _kvrocks_lean), "relocation": (4096, _relocation),
+def _tikv_two():
+    """TiKV at 4 KiB driven from two application machines."""
+    return (("tikv-two", "tikv", keys_of("tikv", 4096), cells_of(4096, "tikv"), {}, ()),)
+
+
+# Fields a fleet of these cases carries beside the matrix's own.
+CUSTOM_FLEET_FIELDS = {"tikv-two": {"application_hosts": 2}}
+
+
+CUSTOM_CASES = {"tikv-two": (4096, _tikv_two), "kvrocks-lean": (4096, _kvrocks_lean), "relocation": (4096, _relocation),
                 "memory-kvrocks": (4096, _memory_kvrocks), "tcp": (4096, _tcp)}
 
 
@@ -198,6 +207,9 @@ def custom_jobs(selection, name):
         job = store_trial_case.make_job(selection, f"C{value_size}-{label}", store, value_size,
                                         keys, cells)
         job = store_trial_case.reopened({**job, **extra})
+        if label == "tikv-two":
+            import tikv_two
+            job = tikv_two.sweep(job)
         if job.get("worker_sweep"):
             _sweep(job)
         if more_queues:
