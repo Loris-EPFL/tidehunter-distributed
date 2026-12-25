@@ -107,9 +107,9 @@ STORES = {
     },
     "kvrocks": {"kind": "kvrocks", "chart": "memory", "settings": _KVROCKS, "blobs": False,
                 "atomic_batches": False, "reply_after": _PAGE_CACHE},
-    "kvrocks-blob": {"kind": "kvrocks", "chart": "memory", "settings": _KVROCKS_BLOB, "blobs": True,
+    "kvrocks-blob": {"kind": "kvrocks", "chart": "memory", "settings": _KVROCKS_BLOB, "blobs": True, "blob_min": 4096,
                      "atomic_batches": False, "reply_after": _PAGE_CACHE},
-    "tikv": {"kind": "tikv", "chart": "synced", "settings": _TIKV, "blobs": True,
+    "tikv": {"kind": "tikv", "chart": "synced", "settings": _TIKV, "blobs": True, "blob_min": 1024,
              "atomic_batches": False, "reply_after": "a synced Raft log",
              "fill_floor": 45_000, "case_seconds": 3000},
     "tidehunter-tcp": {
@@ -395,9 +395,16 @@ def differences(kind, planned, observed):
     return wrong
 
 
-def blob_problem(store, blob_bytes_per_server):
-    """Blob files must hold data exactly in the stores that separate values."""
-    separates = STORES[store].get("blobs")
+def separates_values(store, value_size):
+    """Whether this store writes values of this size outside its index; None
+    where blob files are not looked at."""
+    blobs = STORES[store].get("blobs")
+    return blobs and value_size >= STORES[store].get("blob_min", 0)
+
+
+def blob_problem(store, blob_bytes_per_server, value_size):
+    """Blob files must hold data exactly where the store separates values."""
+    separates = separates_values(store, value_size)
     if separates is None:
         return None
     if separates and not all(size > 0 for size in blob_bytes_per_server):

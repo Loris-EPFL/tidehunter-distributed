@@ -48,10 +48,14 @@ class StopRules(unittest.TestCase):
         self.assertIsNone(store_trial.client_limited(cell(), FLOORS))
 
     def test_blob_files_must_exist_exactly_where_values_are_separated(self):
-        self.assertIsNone(store_trial.blob_problem("kvrocks-blob", [1, 2, 3]))
-        self.assertIsNone(store_trial.blob_problem("kvrocks", [0, 0, 0]))
-        self.assertIn("no blob file", store_trial.blob_problem("kvrocks-blob", [1, 0, 3]))
-        self.assertIn("blob files off", store_trial.blob_problem("kvrocks", [0, 5, 0]))
+        problem = store_trial.blob_problem
+        self.assertIsNone(problem("kvrocks-blob", [1, 2, 3], 4096))
+        self.assertIsNone(problem("kvrocks", [0, 0, 0], 4096))
+        self.assertIn("no blob file", problem("kvrocks-blob", [1, 0, 3], 4096))
+        self.assertIn("blob files off", problem("kvrocks", [0, 5, 0], 4096))
+        # A value below TiKV's smallest blob stays in the index: no file.
+        self.assertIsNone(problem("tikv", [0, 0, 0], 256))
+        self.assertIn("no blob file", problem("tikv", [0, 0, 0], 1024))
 
     def test_the_fill_stops_on_a_slow_rate_or_a_silent_data_network(self):
         job = {"case_id": "T", "keys": 1000, "value_size": 4096}

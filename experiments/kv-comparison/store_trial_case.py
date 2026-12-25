@@ -632,8 +632,8 @@ def run_case(controller, job, api_module):
                 return problems
             receipt["blob_bytes_at_fill"] = blobs = [
                 row["blob_bytes"] for row in hosts.servers_call("blobs")]
-            problem = store_trial.blob_problem(store, blobs)
-            if problem and store_trial.STORES[store]["blobs"]:
+            problem = store_trial.blob_problem(store, blobs, job["value_size"])
+            if problem and store_trial.separates_values(store, job["value_size"]):
                 # The first flush may still be running: look again later.
                 unflushed.append(time.monotonic() + floors["blob_wait_seconds"])
                 return problems
@@ -646,7 +646,7 @@ def run_case(controller, job, api_module):
                 return
             sampled.append(time.monotonic())
             blobs = [row["blob_bytes"] for row in hosts.servers_call("blobs")]
-            problem = store_trial.blob_problem(store, blobs)
+            problem = store_trial.blob_problem(store, blobs, job["value_size"])
             if not problem:
                 unflushed.clear()
             elif time.monotonic() > unflushed[0]:
@@ -781,8 +781,8 @@ def run_case(controller, job, api_module):
             deadline = time.monotonic() + floors["blob_wait_seconds"]
             while True:
                 blobs = [row["blob_bytes"] for row in hosts.servers_call("blobs")]
-                problem = store_trial.blob_problem(store, blobs)
-                if (not problem or not store_trial.STORES[store].get("blobs")
+                problem = store_trial.blob_problem(store, blobs, job["value_size"])
+                if (not problem or not store_trial.separates_values(store, job["value_size"])
                         or time.monotonic() > deadline):
                     break
                 controller.guard()
