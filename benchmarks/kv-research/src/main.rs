@@ -235,6 +235,10 @@ fn entry() -> BackendResult<()> {
                     backends::aerospike::AerospikeBackend::open(&config.backend.options).await?;
                 runner::run(backend, config, &output, registry).await
             }
+            #[cfg(feature = "test-utils")]
+            "null" => {
+                runner::run(backends::null::NullBackend::new(), config, &output, registry).await
+            }
             "tidehunter" => {
                 let backend =
                     backends::tidehunter::open(&config.backend.options, &registry).await?;

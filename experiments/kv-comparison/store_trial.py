@@ -132,6 +132,35 @@ STORES = {
 }
 TRIAL_STORES = ("tidehunter", "kvrocks", "kvrocks-blob", "tikv")
 
+# The connections each server must have from the client at 64 callers.
+MIN_CONNECTIONS = 16
+# The threads of each server that serve the clients' requests: the start of
+# their names and how many the settings give.
+WORKERS = {
+    "kvrocks": ("worker", int(_KVROCKS["workers"])),
+    "kvrocks-blob": ("worker", int(_KVROCKS["workers"])),
+    "tikv": ("grpc-server", 5),
+}
+
+
+def activity_problems(store, rows, judge=True):
+    """Why a server is not at work in a cell of 64 callers. `rows` are the
+    servers' answers: connections, busy threads by name, share of busy CPU."""
+    if not judge:
+        return []
+    problems = []
+    name, count = WORKERS.get(store, (None, 0))
+    for index, row in enumerate(rows):
+        if row["connections"] is not None and row["connections"] < MIN_CONNECTIONS:
+            problems.append(f"server {index + 1} has {row['connections']} connections from the client")
+        if name is None:
+            continue
+        busy = sum(active for thread, (active, _) in row["threads"].items() if thread.startswith(name))
+        if busy < (count + 1) // 2 and row["cpu_busy"] < 0.5:
+            problems.append(f"server {index + 1}: {busy} of {count} {name} threads are busy while "
+                            f"its CPUs are {row['cpu_busy']:.0%} busy")
+    return problems
+
 # What a server host may use beside the store's share, page cache included:
 # the kernel, the OS and the container runtime.
 MEMORY_ALLOWANCE_MIB = 6 * 1024
@@ -214,6 +243,9 @@ def limits(test=None, fill_floor=MIN_FILL_KEYS_PER_SECOND, memory_mib=SERVER_MEM
               "memory_root": "",
               # How long a store may take to finish compacting after its fill.
               "settle_seconds": 900,
+              # The servers' connections and threads are judged this far into the
+              # first cell of 64 callers.
+              "activity_after_seconds": 20, "activity": True,
               "settings": {}, "wrong_settings": {}}
     unknown = set(test or {}) - set(values)
     if unknown:

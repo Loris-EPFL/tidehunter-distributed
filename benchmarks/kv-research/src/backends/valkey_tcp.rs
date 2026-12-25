@@ -8,6 +8,7 @@ use serde_json::{Value as JsonValue, json};
 use tidehunter::minibytes::Bytes;
 use tokio::time::timeout;
 
+use super::pool::{CONNECTIONS_PER_SERVER, Pool};
 use crate::backend::{
     AckContract, BackendInfo, BackendResult, BackendTransportError, BatchAtomicity, KvBackend,
 };
@@ -92,7 +93,7 @@ enum Connection {
 }
 
 pub struct ValkeyTcpBackend {
-    connection: Connection,
+    connections: Pool<Connection>,
     timeout: Duration,
     info: BackendInfo,
 }
@@ -391,34 +392,10 @@ impl ValkeyTcpBackend {
         } else {
             json!({"primary_count": 1, "slot_count": null, "primaries": [{"address": options.nodes[0]}]})
         };
-        let connection = if options.cluster {
-            let builder = ClusterClient::builder(options.urls())
-                .retries(2)
-                .min_retry_wait(1)
-                .max_retry_wait(25)
-                .connection_timeout(request_timeout)
-                .response_timeout(request_timeout);
-            let client = builder.build().map_err(redis_error)?;
-            let connection = timeout(request_timeout, client.get_async_connection())
-                .await
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "Valkey cluster connection timed out",
-                    )
-                })?
-                .map_err(redis_error)?;
-            Connection::Cluster(connection)
-        } else {
-            let client = redis::Client::open(format!("redis://{}/", options.nodes[0]))?;
-            let connection = timeout(request_timeout, client.get_multiplexed_async_connection())
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "Valkey connection timed out")
-                })?
-                .map_err(redis_error)?;
-            Connection::Standalone(connection)
-        };
+        let mut connections = Vec::with_capacity(CONNECTIONS_PER_SERVER);
+        for _ in 0..CONNECTIONS_PER_SERVER {
+            connections.push(connect(&options, request_timeout).await?);
+        }
         let info = BackendInfo {
             name: "valkey_tcp".to_owned(),
             server_version: version,
@@ -435,6 +412,7 @@ impl ValkeyTcpBackend {
             batch_atomicity: BatchAtomicity::Unsupported,
             topology: json!({"cluster": options.cluster, "required_primary_nodes": options.required_primary_nodes, "observed_primary_nodes": topology["primary_count"], "slot_count": topology["slot_count"], "cluster_state": topology.get("cluster_state"), "primaries": topology["primaries"], "routing": if options.cluster { "redis-rs CLUSTER SLOTS slot map; MOVED/ASK redirect handling" } else { "direct standalone TCP connection" }}),
             configuration: json!({
+                "connections_per_server": CONNECTIONS_PER_SERVER,
                 "ack_contract": options.ack_contract,
                 "transport": "plain TCP",
                 "request_timeout_ms": options.request_timeout_ms,
@@ -453,10 +431,55 @@ impl ValkeyTcpBackend {
             }),
         };
         Ok(Self {
-            connection,
+            connections: Pool::new(connections),
             timeout: request_timeout,
             info,
         })
+    }
+}
+
+async fn set(
+    connection: &Connection,
+    request_timeout: Duration,
+    key: &[u8],
+    value: &[u8],
+) -> BackendResult<()> {
+    let mut cmd = redis::cmd("SET");
+    cmd.arg(key).arg(value);
+    let reply: String = execute(connection, request_timeout, &mut cmd).await?;
+    if reply != "OK" {
+        return Err(invalid("Valkey SET did not return OK"));
+    }
+    Ok(())
+}
+
+/// One connection, with its own socket to every primary.
+async fn connect(options: &Options, request_timeout: Duration) -> BackendResult<Connection> {
+    if options.cluster {
+        let builder = ClusterClient::builder(options.urls())
+            .retries(2)
+            .min_retry_wait(1)
+            .max_retry_wait(25)
+            .connection_timeout(request_timeout)
+            .response_timeout(request_timeout);
+        let client = builder.build().map_err(redis_error)?;
+        let connection = timeout(request_timeout, client.get_async_connection())
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Valkey cluster connection timed out",
+                )
+            })?
+            .map_err(redis_error)?;
+        Ok(Connection::Cluster(connection))
+    } else {
+        let client = redis::Client::open(format!("redis://{}/", options.nodes[0]))?;
+        let connection = timeout(request_timeout, client.get_multiplexed_async_connection())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Valkey connection timed out"))?
+            .map_err(redis_error)?;
+        Ok(Connection::Standalone(connection))
     }
 }
 
@@ -466,26 +489,23 @@ impl KvBackend for ValkeyTcpBackend {
     }
 
     async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {
+        let connection = self.connections.take().await;
         let mut cmd = redis::cmd("GET");
         cmd.arg(key);
-        let value: Option<Vec<u8>> = execute(&self.connection, self.timeout, &mut cmd).await?;
+        let value: Option<Vec<u8>> = execute(&connection, self.timeout, &mut cmd).await?;
         Ok(value.map(Bytes::from))
     }
 
     async fn put(&self, key: Bytes, value: Bytes) -> BackendResult<()> {
-        let mut cmd = redis::cmd("SET");
-        cmd.arg(key.as_ref()).arg(value.as_ref());
-        let reply: String = execute(&self.connection, self.timeout, &mut cmd).await?;
-        if reply != "OK" {
-            return Err(invalid("Valkey SET did not return OK"));
-        }
-        Ok(())
+        let connection = self.connections.take().await;
+        set(&connection, self.timeout, &key, &value).await
     }
 
     async fn delete(&self, key: Bytes) -> BackendResult<()> {
+        let connection = self.connections.take().await;
         let mut cmd = redis::cmd("DEL");
         cmd.arg(key.as_ref());
-        let _: i64 = execute(&self.connection, self.timeout, &mut cmd).await?;
+        let _: i64 = execute(&connection, self.timeout, &mut cmd).await?;
         Ok(())
     }
 
@@ -497,8 +517,8 @@ impl KvBackend for ValkeyTcpBackend {
         for key in keys {
             cmd.arg(key.as_ref());
         }
-        let values: Vec<Option<Vec<u8>>> =
-            execute(&self.connection, self.timeout, &mut cmd).await?;
+        let connection = self.connections.take().await;
+        let values: Vec<Option<Vec<u8>>> = execute(&connection, self.timeout, &mut cmd).await?;
         if values.len() != keys.len() {
             return Err(invalid(
                 "Valkey MGET result count differs from input key count",
@@ -510,12 +530,13 @@ impl KvBackend for ValkeyTcpBackend {
             .collect())
     }
 
-    /// One SET per entry, all in flight at once: the multiplexed connections
-    /// pipeline them to each primary. Every reply is awaited.
+    /// One SET per entry, all in flight at once on the caller's connection: it
+    /// pipelines them to each primary. Every reply is awaited.
     async fn put_batch(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
+        let connection = self.connections.take().await;
         let sets = entries
             .iter()
-            .map(|(key, value)| self.put(key.clone(), value.clone()));
+            .map(|(key, value)| set(&connection, self.timeout, key, value));
         futures_util::future::join_all(sets)
             .await
             .into_iter()

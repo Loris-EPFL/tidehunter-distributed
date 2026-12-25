@@ -32,7 +32,7 @@ use diagnostics::*;
 
 pub mod replay;
 
-const POOL_SIZE: usize = 4;
+const POOL_SIZE: usize = super::pool::CONNECTIONS_PER_SERVER;
 const COMMIT: &str = "fe8d406c0b5a64ec897f6455e4de684629883764";
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -273,6 +273,19 @@ struct Node {
     connections: Vec<Arc<Mutex<Connection>>>,
     next: AtomicUsize,
     ctx: Arc<NodeCtx>,
+}
+impl Node {
+    /// A connection that no call holds, so none waits behind another's; the
+    /// next in turn when all are taken.
+    fn free_connection(&self) -> usize {
+        // A counter for the rotation: it publishes nothing.
+        let start = self.next.fetch_add(1, Ordering::Relaxed);
+        let count = self.connections.len();
+        (0..count)
+            .map(|step| (start + step) % count)
+            .find(|&index| self.connections[index].try_lock().is_ok())
+            .unwrap_or(start % count)
+    }
 }
 pub struct ValkeyRdmaBackend {
     nodes: Vec<Node>,
@@ -557,7 +570,7 @@ impl ValkeyRdmaBackend {
         let progress = Arc::new(RequestProgress::new());
         let deadline = Instant::now() + self.timeout;
         let node = &self.nodes[owner];
-        let index = node.next.fetch_add(1, Ordering::Relaxed) % node.connections.len();
+        let index = node.free_connection();
         progress.assign(index);
         let conn = node.connections[index].clone();
         let ctx = Arc::clone(&node.ctx);
@@ -629,7 +642,7 @@ impl ValkeyRdmaBackend {
         let progress = Arc::new(RequestProgress::new());
         let deadline = Instant::now() + self.timeout;
         let node = &self.nodes[owner];
-        let index = node.next.fetch_add(1, Ordering::Relaxed) % node.connections.len();
+        let index = node.free_connection();
         progress.assign(index);
         let conn = node.connections[index].clone();
         let ctx = Arc::clone(&node.ctx);
@@ -676,7 +689,7 @@ impl ValkeyRdmaBackend {
             return Ok(Vec::new());
         }
         let node = &self.nodes[owner];
-        let index = node.next.fetch_add(1, Ordering::Relaxed) % node.connections.len();
+        let index = node.free_connection();
         progress[owner].assign(index);
         let conn = node.connections[index].clone();
         let ctx = Arc::clone(&node.ctx);

@@ -217,6 +217,21 @@ class Memory(unittest.TestCase):
                          store_trial.memory_plan("valkey", 4096)["server_memory_mib"])
 
 
+class Activity(unittest.TestCase):
+    def test_one_busy_worker_on_an_idle_server_stops_the_case(self):
+        # The first trial: one connection, so one of Kvrocks' 16 workers ran.
+        row = {"connections": 1, "threads": {"worker": [1, 16], "rocksdb:low": [0, 8]},
+               "cpu_busy": 0.04}
+        problems = store_trial.activity_problems("kvrocks", [row])
+        self.assertEqual(len(problems), 2)
+        self.assertIn("1 of 16 worker threads", problems[1])
+        at_work = {**row, "connections": 64, "threads": {"worker": [12, 16]}}
+        self.assertEqual(store_trial.activity_problems("kvrocks", [at_work]), [])
+        # A server that is busy elsewhere is not held back by its workers.
+        busy = {**at_work, "threads": {"worker": [2, 16]}, "cpu_busy": 0.9}
+        self.assertEqual(store_trial.activity_problems("kvrocks", [busy]), [])
+
+
 class Reopen(unittest.TestCase):
     def test_only_a_refused_connect_before_the_first_cell_is_tried_again(self):
         with tempfile.TemporaryDirectory() as temporary:

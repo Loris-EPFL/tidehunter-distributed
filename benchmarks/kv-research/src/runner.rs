@@ -881,7 +881,7 @@ pub async fn run<B: KvBackend>(
         "caller_dispatch": {
             "requested": config.execution.caller_dispatch,
             "pools": dispatch_pools,
-            "rule": "a closed-loop shard with one in-flight call issues it on its own dispatch thread only when execution.caller_dispatch is true and the adapter completes each call on its caller; every other shard and store uses the worker pool",
+            "rule": "a closed-loop shard with one in-flight call issues it on its own dispatch thread when execution.caller_dispatch is true, for every store alike; every other shard uses the worker pool",
         },
         "client_pool_final": client_pool_final,
         "request_timeout_ms": config.execution.request_timeout_ms,
@@ -2053,7 +2053,6 @@ impl<B: KvBackend> WorkerPool<B> {
         // more than one call keeps its workers: one thread cannot hold two
         // blocking engine calls at once.
         let direct = config.execution.caller_dispatch
-            && backend.dispatches_on_caller()
             && closed_loop
             && config.execution.concurrency == 1;
         thread_cpu.note_pool(direct);

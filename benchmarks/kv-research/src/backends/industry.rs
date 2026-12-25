@@ -1,5 +1,6 @@
 //! Redis-cluster protocol clients for Garnet and Apache Kvrocks, with store-specific admission.
 
+use super::pool::{CONNECTIONS_PER_SERVER, Pool};
 use crate::backend::{
     AckContract, BackendInfo, BackendResult, BackendTransportError, BatchAtomicity, KvBackend,
 };
@@ -272,7 +273,7 @@ fn topology(nodes: &str, primaries: usize) -> BackendResult<(ClusterView, String
 }
 
 pub struct IndustryBackend {
-    connection: ClusterConnection,
+    connections: Pool<ClusterConnection>,
     timeout: Duration,
     info: BackendInfo,
 }
@@ -378,10 +379,18 @@ impl IndustryBackend {
             .response_timeout(duration)
             .build()
             .map_err(redis_error)?;
-        let connection = timeout(duration, client.get_async_connection())
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "cluster connection timed out"))?
-            .map_err(redis_error)?;
+        let mut connections = Vec::with_capacity(CONNECTIONS_PER_SERVER);
+        for _ in 0..CONNECTIONS_PER_SERVER {
+            // Each has its own socket to every primary.
+            connections.push(
+                timeout(duration, client.get_async_connection())
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "cluster connection timed out")
+                    })?
+                    .map_err(redis_error)?,
+            );
+        }
         let primaries: Vec<_> = views[0].iter().map(|(id, (address, ranges))| json!({"node_id":id,"address":address,"slots":ranges.iter().map(|(a,b)| b-a+1).sum::<usize>(),"slot_ranges":ranges})).collect();
         let acknowledgement = match store {
             Store::Garnet => {
@@ -412,43 +421,46 @@ impl IndustryBackend {
             get_many_strategy: "native MGET through redis-rs cross-slot splitter and ordered response combiner; preserves duplicates and nil misses; not atomic".into(),
             batch_atomicity: BatchAtomicity::Independent,
             topology: json!({"cluster":true,"primary_count":options.nodes.len(),"slot_count":16384,"primaries":primaries,"routing":"redis-rs cluster slot routing and MOVED/ASK"}),
-            configuration: json!({"ack_contract":options.ack_contract,"transport":"plain TCP", "request_timeout_ms":options.request_timeout_ms,"required_replication_factor":1,"node_config":node_config,"node_info":node_info,"storage_tier_evidence":tier,"replica_reads":false,"client_retries":2,"mutation_uncertainty":"transport failures or timeouts can leave mutation outcome unknown; retries may replay SET/DEL"}),
+            configuration: json!({"connections_per_server":CONNECTIONS_PER_SERVER,"ack_contract":options.ack_contract,"transport":"plain TCP", "request_timeout_ms":options.request_timeout_ms,"required_replication_factor":1,"node_config":node_config,"node_info":node_info,"storage_tier_evidence":tier,"replica_reads":false,"client_retries":2,"mutation_uncertainty":"transport failures or timeouts can leave mutation outcome unknown; retries may replay SET/DEL"}),
         };
         Ok(Self {
-            connection,
+            connections: Pool::new(connections),
             timeout: duration,
             info,
         })
     }
 }
+async fn set(
+    connection: &ClusterConnection,
+    duration: Duration,
+    key: &[u8],
+    value: &[u8],
+) -> BackendResult<()> {
+    let result: String =
+        execute(connection, duration, redis::cmd("SET").arg(key).arg(value)).await?;
+    if result != "OK" {
+        return Err(invalid("SET did not return OK"));
+    }
+    Ok(())
+}
+
 impl KvBackend for IndustryBackend {
     fn info(&self) -> BackendInfo {
         self.info.clone()
     }
     async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {
+        let connection = self.connections.take().await;
         let value: Option<Vec<u8>> =
-            execute(&self.connection, self.timeout, redis::cmd("GET").arg(key)).await?;
+            execute(&connection, self.timeout, redis::cmd("GET").arg(key)).await?;
         Ok(value.map(Bytes::from))
     }
     async fn put(&self, key: Bytes, value: Bytes) -> BackendResult<()> {
-        let result: String = execute(
-            &self.connection,
-            self.timeout,
-            redis::cmd("SET").arg(key.as_ref()).arg(value.as_ref()),
-        )
-        .await?;
-        if result != "OK" {
-            return Err(invalid("SET did not return OK"));
-        }
-        Ok(())
+        let connection = self.connections.take().await;
+        set(&connection, self.timeout, &key, &value).await
     }
     async fn delete(&self, key: Bytes) -> BackendResult<()> {
-        let _: i64 = execute(
-            &self.connection,
-            self.timeout,
-            redis::cmd("DEL").arg(key.as_ref()),
-        )
-        .await?;
+        let connection = self.connections.take().await;
+        let _: i64 = execute(&connection, self.timeout, redis::cmd("DEL").arg(key.as_ref())).await?;
         Ok(())
     }
     async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
@@ -459,8 +471,8 @@ impl KvBackend for IndustryBackend {
         for key in keys {
             command.arg(key.as_ref());
         }
-        let values: Vec<Option<Vec<u8>>> =
-            execute(&self.connection, self.timeout, &mut command).await?;
+        let connection = self.connections.take().await;
+        let values: Vec<Option<Vec<u8>>> = execute(&connection, self.timeout, &mut command).await?;
         if values.len() != keys.len() {
             return Err(invalid("MGET result count differs from input key count"));
         }
@@ -469,12 +481,14 @@ impl KvBackend for IndustryBackend {
             .map(|value| value.map(Bytes::from))
             .collect())
     }
-    /// One SET per entry, all in flight at once: the multiplexed connections
-    /// pipeline them to each primary. Every reply is awaited.
+    /// One SET per entry, all in flight at once on the caller's connection: it
+    /// pipelines them to each primary, the primaries in parallel. Every reply
+    /// is awaited.
     async fn put_batch(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
+        let connection = self.connections.take().await;
         let sets = entries
             .iter()
-            .map(|(key, value)| self.put(key.clone(), value.clone()));
+            .map(|(key, value)| set(&connection, self.timeout, key, value));
         futures_util::future::join_all(sets)
             .await
             .into_iter()

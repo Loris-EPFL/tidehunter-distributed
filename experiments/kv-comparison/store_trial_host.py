@@ -10,6 +10,7 @@ local SSD and a label that marks the containers of this run. Every action prints
 one JSON object.
 """
 import json
+import os
 import subprocess
 import sys
 import time
@@ -410,6 +411,61 @@ def compaction(request):
     return {"idle": idle, "raw": raw}
 
 
+def thread_ticks(process):
+    """`{thread id: (name, CPU ticks)}` of a process."""
+    found = {}
+    for task in Path(f"/proc/{process}/task").iterdir():
+        try:
+            text = (task / "stat").read_text()
+        except OSError:
+            continue  # the thread ended
+        name = text[text.index("(") + 1:text.rindex(")")]
+        fields = text[text.rindex(")") + 2:].split()
+        found[task.name] = (name, int(fields[11]) + int(fields[12]))
+    return found
+
+
+def activity(request):
+    """The client's connections to this server, how many of its threads of each
+    name used a tenth of a CPU over two seconds, and the machine's busy share."""
+    checked(request)
+    kind = store_trial.STORES[request["store"]]["kind"]
+    port = {"tikv": 20160, "aerospike": None}.get(kind, 6379)
+    if kind == "aerospike":
+        port = aerospike_store.port(aerospike_store.SERVICE_PORT, request["host"],
+                                    request["port_stride"])
+    connections = None
+    if not request.get("valkey_binary"):  # RDMA connections are not TCP sockets
+        rows = run(["ss", "-Htn", "state", "established", f"( sport = :{port} )"]).splitlines()
+        # The local column; a dual-stack listener shows `[::ffff:address]:port`.
+        connections = sum(request["address"] in row.split()[2] for row in rows)
+    if request.get("valkey_binary"):
+        process = run(["systemctl", "show", unit_name(request), "-p", "MainPID", "--value"]).strip()
+    else:
+        process = run(["docker", "inspect", "--format", "{{.State.Pid}}",
+                       container_name(request)]).strip()
+
+    def machine():
+        values = [int(x) for x in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
+        return sum(values), values[3] + values[4]
+
+    seconds = 2
+    before, total_before = thread_ticks(process), machine()
+    time.sleep(seconds)
+    after, total_after = thread_ticks(process), machine()
+    tick = os.sysconf("SC_CLK_TCK")
+    threads = {}
+    for identity, (name, ticks) in after.items():
+        used = ticks - before.get(identity, (name, ticks))[1]
+        entry = threads.setdefault(name, [0, 0])
+        entry[0] += used >= tick * seconds / 10
+        entry[1] += 1
+    total, idle = (after_value - before_value
+                   for after_value, before_value in zip(total_after, total_before))
+    return {"connections": connections, "threads": threads,
+            "cpu_busy": round(1 - idle / max(1, total), 3)}
+
+
 def net_counters(request):
     """Bytes each network interface has moved and the RDMA operation counts, to
     prove which network carried the data."""
@@ -464,7 +520,8 @@ def images(request):
 
 ACTIONS = {"images": images, "start": start, "cluster": cluster, "settings": settings,
            "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,
-           "release": release, "memory": memory, "compaction": compaction, "compact": compact}
+           "release": release, "memory": memory, "compaction": compaction, "compact": compact,
+           "activity": activity}
 
 
 def main(argv):

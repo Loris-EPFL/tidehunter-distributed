@@ -70,7 +70,7 @@ def make_job(selection, case_id, store, value_size, keys, cells):
         and found["profile"] == "write-concurrent"))
     template.pop("repeat_estimate_seconds", None)
     template.update({**job, **plan["job"]}, backend=backend_of(store),
-                    concurrency=store_trial.FILL_CALLERS, client_shards=16,
+                    concurrency=store_trial.FILL_CALLERS,
                     # Sizes the owners' batch history for the overwrite cells.
                     warmup_operations=0, measurement_operations=200_000_000,
                     batch_limits=store_trial.batch_limits(value_size, cells))
@@ -145,10 +145,11 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
     reopen = cells is not None
     cells = cells if reopen else job["cells"]
     mix = {"read": 100, "put": 0, "delete": 0, "missing_read": 0, "get_many": 0, "put_batch": 0}
+    # Each caller issues its own calls on a thread of its own, the same for
+    # every store: handing them over from one dispatcher costs more than a call.
     execution = {"mode": "closed_loop", "concurrency": store_trial.FILL_CALLERS,
-                 "queue_capacity": 128, "request_timeout_ms": 10_000, "offered_ops_per_second": None}
-    if "client_shards" in job:
-        execution["client_shards"] = job["client_shards"]
+                 "queue_capacity": 128, "request_timeout_ms": 10_000, "offered_ops_per_second": None,
+                 "client_shards": store_trial.FILL_CALLERS, "caller_dispatch": True}
     return {
         "schema_version": 1, "case_id": job["case_id"], "source_revision": revision,
         "backend": {"kind": client, "options": options},
@@ -658,16 +659,44 @@ def run_case(controller, job, api_module):
         unflushed = []
 
         rows_started = set()
+        current = {"cell": None, "since": 0.0, "judged": False}
+
+        def judge_activity(result):
+            """In the first cell with `FILL_CALLERS` callers: each server has a
+            connection for every caller and its workers are at work."""
+            if current["judged"] or kind in ("tidehunter", "single") or not measuring(result):
+                return
+            done = result / "cells.json"
+            finished = len(json.loads(done.read_text())) if done.is_file() else 0
+            # The cells of this session, in order: a reopened one has its own.
+            cells = job["rereads"][0]["cells"] if result.parent != directory else job["cells"]
+            if finished >= len(cells):
+                return
+            if current["cell"] != (result, finished):
+                current.update(cell=(result, finished), since=time.monotonic())
+                return
+            if (cells[finished]["concurrency"] < store_trial.FILL_CALLERS
+                    or time.monotonic() - current["since"] < floors["activity_after_seconds"]):
+                return
+            current["judged"] = True
+            rows = hosts.servers_call("activity")
+            receipt["activity_at_c64"] = {"cell": cells[finished]["name"], "servers": rows}
+            problems = store_trial.activity_problems(store, rows, floors["activity"])
+            if problems:
+                raise RuntimeError("; ".join(problems))
 
         def each_row(result):
             """In the first cell of a session, the hosts' memory and the stores'
             unfinished work; in a long cell, the disk use."""
+            judge_activity(result)
             if result not in rows_started and measuring(result):
                 rows_started.add(result)
                 problems = judge_memory(f"in the first row of {result.parent.name}")
                 if problems:
                     raise RuntimeError("; ".join(problems))
                 if kind not in ("tidehunter", "single"):
+                    receipt.setdefault("activity_in_first_row", {})[result.parent.name] = (
+                        hosts.servers_call("activity"))
                     receipt.setdefault("compaction_in_first_row", {})[result.parent.name] = (
                         hosts.servers_call("compaction"))
             if (long_cell and watch.fill and kind not in ("tidehunter", "single")

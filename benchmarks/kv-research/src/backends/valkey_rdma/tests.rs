@@ -465,7 +465,7 @@ async fn timeouts_waiting_for_a_connection_name_the_request_but_not_its_payload(
             format!(
                 "Valkey TCP MGET timed out after 50 ms: 2 keys, 1 slot commands; {}, \
                      1 commands, 2 keys; read-only command; no mutation",
-                location(0)
+                location(4)
             ),
         ),
     ];

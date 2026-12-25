@@ -588,7 +588,6 @@ impl RunConfig {
         if !(self.phases.preload || self.phases.verify_existing_dataset)
             || self.qualification_only
             || self.execution.mode != ExecutionMode::ClosedLoop
-            || self.execution.caller_dispatch
             || self.phases.measurement_seconds != 0
             || self.phases.measurement_key_sweep
             || self.phases.relocation.requested()
