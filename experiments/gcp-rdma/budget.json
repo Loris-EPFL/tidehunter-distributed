@@ -18,9 +18,9 @@
     "ceiling_numer": 14500,
     "ceiling_denom": 11834,
   "selection_notes": {
-   "fair_store_matrix_01": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 1051 (user, 2026-12-25; campaign total at most 2485 + 1051 = 3536). A GO sets this fleet's watch_stop_usd to 1051; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_01": "Approved by Main on 2026-12-25 (wave 1) for the user. Real spending of the whole store comparison, the trial included, stays at most USD 1051 (user, 2026-12-25; campaign total at most 2485 + 1051 = 3536). A GO sets this fleet's watch_stop_usd to 1051; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_02": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 1051 (user, 2026-12-25; campaign total at most 2485 + 1051 = 3536). A GO sets this fleet's watch_stop_usd to 1051; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
-   "fair_store_matrix_03": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 1051 (user, 2026-12-25; campaign total at most 2485 + 1051 = 3536). A GO sets this fleet's watch_stop_usd to 1051; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_03": "Approved by Main on 2026-12-25 (wave 1) for the user. Real spending of the whole store comparison, the trial included, stays at most USD 1051 (user, 2026-12-25; campaign total at most 2485 + 1051 = 3536). A GO sets this fleet's watch_stop_usd to 1051; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_04": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 1051 (user, 2026-12-25; campaign total at most 2485 + 1051 = 3536). A GO sets this fleet's watch_stop_usd to 1051; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_05": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 1051 (user, 2026-12-25; campaign total at most 2485 + 1051 = 3536). A GO sets this fleet's watch_stop_usd to 1051; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_06": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 1051 (user, 2026-12-25; campaign total at most 2485 + 1051 = 3536). A GO sets this fleet's watch_stop_usd to 1051; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
@@ -51,7 +51,7 @@
   "selection_caps": {
    "fair_store_matrix_01": {
     "cap_usd": 1051.0,
-    "watch_stop_usd": 0.0
+    "watch_stop_usd": 1051.0
    },
    "fair_store_matrix_02": {
     "cap_usd": 1051.0,
@@ -59,7 +59,7 @@
    },
    "fair_store_matrix_03": {
     "cap_usd": 1051.0,
-    "watch_stop_usd": 0.0
+    "watch_stop_usd": 1051.0
    },
    "fair_store_matrix_04": {
     "cap_usd": 1051.0,

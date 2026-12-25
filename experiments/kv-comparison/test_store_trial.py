@@ -166,8 +166,9 @@ class MatrixFleets(unittest.TestCase):
             campaign = next_fleet_campaign.fair_campaign.fair_budget_document(
                 budget, selection=selection)["campaign"]
             # A GO sets the stop to the comparison's cap, for this fleet only.
+            approved = selection in ("fair_store_matrix_01", "fair_store_matrix_03")
             self.assertEqual((campaign["cap_usd"], campaign["watch_stop_usd"]),
-                             (1051.0, 0.0), selection)
+                             (1051.0, 1051.0 if approved else 0.0), selection)
 
 
 class Observer(unittest.TestCase):
