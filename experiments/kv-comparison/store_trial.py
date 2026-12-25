@@ -81,7 +81,10 @@ _VALKEY = {
     "appendfsync": "everysec",
     "auto-aof-rewrite-percentage": "0",
     "save": "",
-    "io-threads": "8",
+    # One thread: with I/O threads the main thread of Valkey 9.0.7 spun for good
+    # under 64 RDMA connections (reproduced on RoCE with valkey-benchmark, with
+    # and without the append-only file), and RDMA I/O is not threaded anyway.
+    "io-threads": "1",
     # Events that took longer are kept for `LATENCY DOCTOR` after a failure.
     "latency-monitor-threshold": "100",
 }
