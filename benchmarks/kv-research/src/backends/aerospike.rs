@@ -25,7 +25,7 @@ use super::refused::Refusals;
 use serde::Deserialize;
 use serde_json::json;
 use tidehunter::minibytes::Bytes;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::backend::{BackendInfo, BackendResult, BatchAtomicity, KvBackend, RefusalCounts};
 
@@ -36,6 +36,11 @@ const BIN: &str = "v";
 /// The client's advice for hosts with many processors: several small pools per
 /// node instead of one contended pool.
 const CONNECTION_POOLS_PER_NODE: u8 = 8;
+/// How long the open keeps trying to reach the cluster. A connect has once
+/// failed on a healthy cluster for unknown reasons; a cluster that stays
+/// unreachable must still fail the case soon.
+const OPEN_WAIT: Duration = Duration::from_secs(60);
+const OPEN_PAUSE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +117,32 @@ fn row_error(
         None => format!("{code:?}"),
     };
     io::Error::new(kind, format!("batch row failed: {cause}")).into()
+}
+
+/// Repeat `attempt` until it succeeds or `wait` has passed, and count the tries.
+/// The error returned is that of the last one.
+async fn within<T, F>(
+    wait: Duration,
+    pause: Duration,
+    mut attempt: impl FnMut() -> F,
+) -> BackendResult<(T, u32)>
+where
+    F: Future<Output = BackendResult<T>>,
+{
+    let started = Instant::now();
+    let mut attempts = 1;
+    loop {
+        match attempt().await {
+            Ok(value) => return Ok((value, attempts)),
+            Err(error) if started.elapsed() >= wait => {
+                return Err(invalid(&format!(
+                    "no cluster connection after {attempts} attempts: {error}"
+                )));
+            }
+            Err(_) => sleep(pause).await,
+        }
+        attempts += 1;
+    }
 }
 
 /// The value bin of a record that the server returned.
@@ -232,10 +263,15 @@ impl AerospikeBackend {
             ..ClientPolicy::default()
         };
         let seeds = options.nodes.join(",");
-        let client = timeout(duration, client::Client::new(&policy, &seeds))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "cluster connection timed out"))?
-            .map_err(client_error)?;
+        let (client, open_attempts) = within(OPEN_WAIT, OPEN_PAUSE, || async {
+            timeout(duration, client::Client::new(&policy, &seeds))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "cluster connection timed out")
+                })?
+                .map_err(client_error)
+        })
+        .await?;
 
         let admin = AdminPolicy { timeout: deadline };
         let commands = info_commands(&options.namespace);
@@ -319,6 +355,7 @@ impl AerospikeBackend {
                 "transport": "plain TCP",
                 "request_timeout_ms": deadline,
                 "client_retries": 0,
+                "open_attempts": open_attempts,
                 "refused_write_retry": "DeviceOverload only: backoff 1 to 50 ms for at most four fifths of the request timeout, inside the call's latency",
                 "connection_pools_per_node": CONNECTION_POOLS_PER_NODE,
                 "put_batch_strategy": "client batch write: one request per node, in parallel; each record independent",
