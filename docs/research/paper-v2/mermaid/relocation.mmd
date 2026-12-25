@@ -1,0 +1,16 @@
+flowchart LR
+  A["Wait for Owner<br/>Durability at<br/>Pass Cut"] --> B["Copy Live Values<br/>&amp; CAS Re-point<br/>Index"]
+  B --> C["Sync Copies &amp;<br/>Persist Control<br/>Region"]
+  A -.->|"Timed out"| DEFA["Defer Pass<br/>(next trigger)"]
+  C -.->|"Timed out"| DEFC["Defer Pass<br/>(next trigger)"]
+  C --> R["Raise Relocation<br/>Start R<sub>s</sub>"]
+  R --> D["Delete Files Ending<br/>at or below<br/>min(R<sub>s</sub>, P<sub>s</sub>)"]
+  D -->|"Free"| E["Owner Deletes<br/>File &amp; Syncs<br/>Directory"]
+  D -.->|"Held by<br/>reader"| CAP["Keep File Until<br/>Later Retirement"]
+
+  classDef co fill:#eef3f7,stroke:#5b6b76,color:#152028
+  classDef own fill:#f7f2ea,stroke:#8a7458,color:#2a2418
+  classDef warn fill:#f9f1e7,stroke:#a37648,color:#3d2914
+  class A,B,C,R,D co
+  class E own
+  class DEFA,DEFC,CAP warn

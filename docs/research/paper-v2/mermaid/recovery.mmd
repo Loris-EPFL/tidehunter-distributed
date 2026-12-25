@@ -1,0 +1,16 @@
+flowchart LR
+  A["Coordinator:<br/>Control Region<br/>Cell positions,<br/>log offsets<br/>&amp; replay cut"] --> B["Load Last<br/>Durable Index<br/>Snapshot"]
+  B --> C["Merge Owner<br/>Logs in Global<br/>Version Order"]
+  C --> D["Apply from Cut<br/>to First Gap,<br/>Record Dropped<br/>Ends &amp; Serve"]
+
+  A -->|"Fence,<br/>replay<br/>position"| J
+  J["Owner: Fence<br/>&amp; Drain<br/>Old Generation"] --> K["Keep Whole<br/>Frames, Drop<br/>Torn Tail"]
+  K --> L["Sync, Seal<br/>&amp; Report<br/>Log End"]
+  L -.->|"Records,<br/>no values"| C
+
+  classDef co fill:#eef3f7,stroke:#5b6b76,color:#152028
+  classDef own fill:#f7f2ea,stroke:#8a7458,color:#2a2418
+  classDef ok fill:#eaf4ee,stroke:#4f7d60,color:#183322
+  class A,B,C co
+  class D ok
+  class J,K,L own
