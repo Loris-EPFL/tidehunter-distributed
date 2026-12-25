@@ -25,7 +25,7 @@ IMAGES = {
     "cassandra": "library/cassandra:5.0.9@sha256:3ea9333712c5692f3fe91d6c4dcc262df9e36338c4fdd1bc00a5e53f1137a1a0",
     "foundationdb": "foundationdb/foundationdb:7.3.77@sha256:559b178a137bbe09272ad6e3752531aa04e2ddacab8ccfa4ffa86467db033bea",
     "valkey_tcp": "valkey/valkey:9.0.7@sha256:7e1deda01b64ece3167d370ab5be3452d29734feec22cbcbc69b3a64f6859d6d",
-    "garnet": "ghcr.io/microsoft/garnet:2.2.5@sha256:ef84a729cc054b048d8ed17113475890dc6389a8ea8725c34771efe785841137",
+    "garnet": "ghcr.io/microsoft/garnet:2.2.15@sha256:f6d69d6a298794a98760f2e0fd06ab9f4787aea85a1058d78dd8946f9a68405f",
     "kvrocks": "apache/kvrocks:2.17.0@sha256:a1e99b3653fb900d5a17b80a9487f74079edc6d5e9b70e3103c01cbfc0d5146a",
 }
 # TiKV 8.5.4 rejects the hosted runner's inherited 65,536-descriptor limit.

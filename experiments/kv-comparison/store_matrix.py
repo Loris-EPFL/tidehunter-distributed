@@ -156,6 +156,32 @@ def _each(cells):
             for repeat in range(1, REPEATS + 1) for found in cells]
 
 
+# Aerospike's `service-threads` around its default of 80. A read holds a thread
+# while it reads the device; the matrix runs with the best count.
+AEROSPIKE_THREADS = ("80", "160", "320")
+
+
+def _thread_sweep(job):
+    """A short reread of each thread count, then the job's own with the best:
+    the highest geometric mean of the sweep's rates."""
+    cell = store_trial._cell
+    cells = [cell("read", 64, 30), cell("read", 16, 30, batch=16)]
+    swept = [{"archive_io_queues": None, "queues": f"t{count}", "variant": f"t{count}",
+              "server_settings": {"service.service-threads": count},
+              "cells": [{**found, "name": f"{found['name']}-t{count}"} for found in cells]}
+             for count in job["thread_sweep"]]
+    job["rereads"][-1]["server_settings"] = "best-variant"
+    job["rereads"][:0] = swept
+    floor = job["fill_floor_keys_per_second"]
+    job["case_limit_seconds"] += len(swept) * (store_trial.case_seconds(job["keys"], floor, cells))
+
+
+def _aerospike():
+    """The matrix of Aerospike at 4 KiB behind a sweep of its service threads."""
+    return (("aerospike", "aerospike", keys_of("aerospike", 4096), cells_of(4096, "aerospike"),
+             {"thread_sweep": list(AEROSPIKE_THREADS)}, ()),)
+
+
 def _reloc_tcp():
     """TideHunter: reads of settled data, then overwrites with relocation passes
     beside them, over RDMA and over TCP; and on the same machines the grouped
@@ -267,7 +293,8 @@ def _kvrocks_4k():
 
 
 CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
-                "memory-kvrocks": (4096, _memory_kvrocks), "valkey": (4096, _valkey)}
+                "memory-kvrocks": (4096, _memory_kvrocks), "valkey": (4096, _valkey),
+                "aerospike": (4096, _aerospike)}
 
 
 def custom_jobs(selection, name):
@@ -283,6 +310,8 @@ def custom_jobs(selection, name):
             job = tikv_two.sweep(job)
         if job.get("worker_sweep"):
             _sweep(job)
+        if job.get("thread_sweep"):
+            _thread_sweep(job)
         if label == "tidehunter-single":
             _split_single(job)
         if more_queues:

@@ -30,6 +30,7 @@
    "fair_store_matrix_single": "Approved by Main for the user (2026-12-25 22:10): single-node TideHunter at 4 KiB. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_matrix_kvrocks-4k": "Approved by Main for the user (2026-12-25): Kvrocks with blob files and the batches without. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_matrix_valkey": "Approved by Main for the user (2026-12-25): Valkey on z4m-highmem-32 servers. Real spending of the whole store comparison stays at most USD 2000.",
+   "fair_store_matrix_aerospike": "Approved by Main for the user (2026-12-25): Aerospike at 4 KiB with a service-thread sweep before its matrix. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_matrix_07": "Approved by Main for the user. Real spending of the whole store comparison, the trial included, stays at most USD 2000 (user, 2026-12-25 22:10: use the budget needed; a technical guard against runaway spending; campaign stop USD 4485 = 2485 + 2000). A GO sets this fleet's watch_stop_usd to 2000; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_08": "Approved by Main for the user. Real spending of the whole store comparison, the trial included, stays at most USD 2000 (user, 2026-12-25 22:10: use the budget needed; a technical guard against runaway spending; campaign stop USD 4485 = 2485 + 2000). A GO sets this fleet's watch_stop_usd to 2000; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_09": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2000 (user, 2026-12-25 22:10: use the budget needed; a technical guard against runaway spending; campaign stop USD 4485 = 2485 + 2000). A GO sets this fleet's watch_stop_usd to 2000; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
@@ -84,6 +85,10 @@
     "watch_stop_usd": 2000.0
    },
    "fair_store_matrix_valkey": {
+    "cap_usd": 2000.0,
+    "watch_stop_usd": 2000.0
+   },
+   "fair_store_matrix_aerospike": {
     "cap_usd": 2000.0,
     "watch_stop_usd": 2000.0
    },
