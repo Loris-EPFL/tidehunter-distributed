@@ -153,7 +153,7 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
     # Each caller issues its own calls on a thread of its own, the same for
     # every store: handing them over from one dispatcher costs more than a call.
     execution = {"mode": "closed_loop", "concurrency": store_trial.FILL_CALLERS,
-                 "queue_capacity": 128, "request_timeout_ms": 10_000, "offered_ops_per_second": None,
+                 "queue_capacity": 128, "request_timeout_ms": store_trial.CALL_TIMEOUT_MS, "offered_ops_per_second": None,
                  "client_shards": store_trial.FILL_CALLERS, "caller_dispatch": True}
     return {
         "schema_version": 1, "case_id": job["case_id"], "source_revision": revision,
@@ -332,16 +332,18 @@ def server_options(store, backend, data_addresses, pd_address, port_stride=0):
     """The client options of a started server store."""
     kind = store_trial.STORES[store]["kind"]
     if kind == "aerospike":
-        return aerospike_store.client_options(data_addresses, stride=port_stride)
+        return aerospike_store.client_options(data_addresses, store_trial.CALL_TIMEOUT_MS,
+                                              stride=port_stride)
     if kind == "tikv":
         return {"pd_endpoints": [f"{pd_address}:2379"],
                 "pd_api_endpoints": [f"http://{pd_address}:2379"],
-                "required_replication_factor": 1, "request_timeout_ms": 10_000}
+                "required_replication_factor": 1,
+                "request_timeout_ms": store_trial.CALL_TIMEOUT_MS}
     port = 6380 if backend == "valkey_rdma" else 6379
     contract = "periodic_sync" if kind == "valkey" else "page_cache"
     return {"nodes": [f"{address}:{port}" for address in data_addresses], "cluster": True,
             "required_replication_factor": 1, "required_primary_nodes": len(data_addresses),
-            "request_timeout_ms": 10_000, "ack_contract": contract}
+            "request_timeout_ms": store_trial.CALL_TIMEOUT_MS, "ack_contract": contract}
 
 
 def queue_geometry_problems(job, archive_queues=store_trial.DEFAULT_ARCHIVE_IO_QUEUES,
@@ -871,6 +873,14 @@ def run_case(controller, job, api_module):
     except BaseException as error:
         failure = error
         receipt["error"] = f"{type(error).__name__}: {error}"[:4000]
+        if kind not in ("tidehunter", "single"):
+            # Before the servers go: without this a failure teaches nothing.
+            for index in range(SERVER_HOSTS):
+                try:
+                    hosts.call(index, "diagnose", timeout=300)
+                except BaseException as cause:  # noqa: BLE001 - kept with the case
+                    receipt.setdefault("diagnose_errors", []).append(
+                        f"host {index + 1}: {cause}"[:400])
     finally:
         teardown = []
         if kind in ("tidehunter", "single"):

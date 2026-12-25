@@ -82,6 +82,8 @@ _VALKEY = {
     "auto-aof-rewrite-percentage": "0",
     "save": "",
     "io-threads": "8",
+    # Events that took longer are kept for `LATENCY DOCTOR` after a failure.
+    "latency-monitor-threshold": "100",
 }
 
 
@@ -150,6 +152,11 @@ STORES = {
                "memory_mib": 110 * 1024, "atomic_batches": False, "reply_after": _PAGE_CACHE},
 }
 TRIAL_STORES = ("tidehunter", "kvrocks", "kvrocks-blob", "tikv")
+
+# How long a call may take before its outcome counts as unknown, which stops the
+# cell. No shorter than a stall a server itself allows (a write held back by an
+# fsync, a write stall of an LSM tree): a stall then shows in the latency.
+CALL_TIMEOUT_MS = 60_000
 
 # The connections each server must have from the client at 64 callers.
 MIN_CONNECTIONS = 16
