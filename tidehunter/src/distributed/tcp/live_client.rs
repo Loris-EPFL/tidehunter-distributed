@@ -51,7 +51,8 @@ pub struct LiveInitiatorIdentity {
     pub host_id: [u8; 16],
 }
 
-/// Default archive controller queue size when `archive_queue_size` is unset.
+/// Default archive controller queue size when `archive_queue_size` is unset;
+/// RDMA uses 64 above 4 archive I/O queues.
 ///
 /// All namespaces of one archive controller share one blk-mq tag set, with
 /// `queue_size - 1` tags per hardware context. The old per-generation layout
@@ -85,13 +86,16 @@ pub struct LiveClientConfig {
     #[serde(default)]
     pub queue_geometry: LiveQueueGeometry,
     /// Optional explicit archive I/O queue count. Absent uses
-    /// `queue_geometry.io_queues`. The value must be in `1..=16`; the open
-    /// rejects an invalid value.
+    /// `queue_geometry.io_queues`; on RDMA, at least `min(8, CPUs)`. The value
+    /// must be in `1..=16`; the open rejects an invalid value. The RDMA MR/QP
+    /// budget gate can lower the queues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_io_queues: Option<u32>,
     /// Optional explicit archive queue size. Absent uses
-    /// `DEFAULT_ARCHIVE_QUEUE_SIZE` (128). The value must be in `2..=128`; the
-    /// open rejects an invalid value.
+    /// `DEFAULT_ARCHIVE_QUEUE_SIZE` (128); on RDMA, 64 when the archive queue
+    /// count, after `archive_read_io_cap`, is above 4. This also applies to an
+    /// explicit `archive_io_queues`. The value must be in `2..=128`; the open
+    /// rejects an invalid value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_queue_size: Option<u32>,
     /// Optional cap on the archive read I/O queue count. The archive geometry
