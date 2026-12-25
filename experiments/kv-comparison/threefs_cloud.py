@@ -62,18 +62,29 @@ exec > >(tee -a /var/log/3fs-trial.log /dev/console) 2>&1
 token() {{ curl -sf -H 'Metadata-Flavor: Google' \\
   http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token \\
   | {PYTHON} -c 'import json,sys; print(json.load(sys.stdin)["access_token"])'; }}
-mark() {{ curl -sf --retry 3 -X POST -H "Authorization: Bearer $(token)" -H 'Content-Type: text/plain' \\
+# The token stays out of the trace, which goes to the serial console.
+auth() {{ set +x; echo "Authorization: Bearer $(token)"; }}
+mark() {{ curl -sf --retry 3 -X POST -H @<(auth) -H 'Content-Type: text/plain' \\
   --data-binary "${{2:-}}" "{mark}$(hostname -s)-$1" >/dev/null || echo "mark $1 failed"; }}
 trap 'mark error "line $LINENO: $BASH_COMMAND"' ERR
 mark boot
 sysctl -w kernel.io_uring_disabled=0 || true
 mkdir -p {BASE}
-curl -sf --retry 5 -H "Authorization: Bearer $(token)" -o /var/tmp/{PACKAGE} "{object_url(run)}"
+curl -sf --retry 5 -H @<(auth) -o /var/tmp/{PACKAGE} "{object_url(run)}"
 mkdir -p /opt/3fs && tar -C /opt/3fs -xzf /var/tmp/{PACKAGE}
 mark fetched
 systemctl start docker
 docker load -i /opt/3fs/images.tar
 mark images
+# The image names the RDMA interface `rdma0` on most boots and `enp0s5` on some,
+# so it is found through its device; its address comes some time after the boot.
+for _ in $(seq 120); do
+  nic=$(rdma link show irdma0/1 | sed -n 's/.* netdev \\([^ ]*\\).*/\\1/p')
+  address=$(ip -4 -o addr show "${{nic:-none}}" | awk '{{print $4}}' | cut -d/ -f1) || true
+  [ -n "$address" ] && break
+  sleep 1
+done
+[ -n "$address" ]
 """
 
 
@@ -110,7 +121,6 @@ SCRIPT = "/opt/3fs/scripts/threefs_store.py"
 def trial(run, extra):
     """The client host's trial; its end, with its exit status, ends the run."""
     return f"""
-address=$(ip -4 -o addr show rdma0 | awk '{{print $4}}' | cut -d/ -f1)
 status=0
 {PYTHON} {SCRIPT} trial --source /opt/3fs/source --root {BASE}/run --logs /var/tmp/3fs-logs \\
   --address "$address" --device irdma0 --mailbox {mailbox_url(run)} {extra} \\
