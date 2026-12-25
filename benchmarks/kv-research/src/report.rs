@@ -204,6 +204,26 @@ impl<const S: u32> Histogram<S> {
         Some(self.max_ns)
     }
 
+    /// The whole population, so that the populations of two client machines
+    /// can be added: their quantiles cannot be.
+    fn export(&self) -> serde_json::Value {
+        let bins: Vec<(usize, u64)> = self
+            .bins
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, count)| count > 0)
+            .collect();
+        serde_json::json!({
+            "sub_bucket_bits": S,
+            "count": self.count,
+            "sum_ns": self.sum_ns,
+            "min_ns": self.min_ns,
+            "max_ns": self.max_ns,
+            "bins": bins,
+        })
+    }
+
     fn summary(&self) -> DistributionSummary {
         DistributionSummary {
             count: self.count,
@@ -1012,13 +1032,13 @@ impl Reporter {
     /// per-second trace, which then leave the run-wide measurement state.
     pub(crate) fn end_cell(&mut self, name: &str) -> BackendResult<serde_json::Value> {
         let mut distributions = serde_json::Map::new();
+        let mut histograms = serde_json::Map::new();
         self.distributions
             .retain(|(phase, _, operation, metric, outcome), values| {
                 if *phase == "measurement" {
-                    distributions.insert(
-                        format!("{operation}.{metric}.{outcome}"),
-                        serde_json::json!(values.summary()),
-                    );
+                    let population = format!("{operation}.{metric}.{outcome}");
+                    histograms.insert(population.clone(), values.export());
+                    distributions.insert(population, serde_json::json!(values.summary()));
                 }
                 *phase != "measurement"
             });
@@ -1036,6 +1056,7 @@ impl Reporter {
             "timeouts_or_unknown_mutations": totals.timeout,
             "errors_or_wrong_values": totals.error,
             "distributions": distributions,
+            "histograms": histograms,
             "steady_state": trace.as_ref().and_then(RateTrace::steady_state),
         }))
     }

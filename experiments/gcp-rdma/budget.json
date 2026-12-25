@@ -24,10 +24,10 @@
    "fair_store_matrix_04": "Approved by Main for the user. Real spending of the whole store comparison, the trial included, stays at most USD 1600 (user, 2026-12-25 22:10: use the budget needed; a technical guard against runaway spending; campaign stop USD 4085 = 2485 + 1600). A GO sets this fleet's watch_stop_usd to 1600; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_05": "Approved by Main for the user. Real spending of the whole store comparison, the trial included, stays at most USD 1600 (user, 2026-12-25 22:10: use the budget needed; a technical guard against runaway spending; campaign stop USD 4085 = 2485 + 1600). A GO sets this fleet's watch_stop_usd to 1600; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_06": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 1600 (user, 2026-12-25 22:10: use the budget needed; a technical guard against runaway spending; campaign stop USD 4085 = 2485 + 1600). A GO sets this fleet's watch_stop_usd to 1600; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
-   "fair_store_matrix_kvrocks-lean": "Approved by Main for the user (2026-12-25 evening): Kvrocks with the leaner client. Real spending of the whole store comparison stays at most USD 1600.",
-   "fair_store_matrix_relocation": "Approved by Main for the user (2026-12-25 evening): memory-only and relocation rows of TideHunter. Real spending of the whole store comparison stays at most USD 1600.",
+   "fair_store_matrix_reloc-tcp": "Approved by Main for the user (2026-12-25 evening): memory-only and relocation rows of TideHunter. Real spending of the whole store comparison stays at most USD 1600.",
    "fair_store_matrix_memory-kvrocks": "Approved by Main for the user (2026-12-25 evening): the memory-only rows of TideHunter and Kvrocks with the leaner client. Real spending of the whole store comparison stays at most USD 1600.",
-   "fair_store_matrix_tcp": "Approved by Main for the user (2026-12-25 evening): the TCP rows. Real spending of the whole store comparison stays at most USD 1600.",
+   "fair_store_matrix_tikv-two": "Approved by Main for the user (2026-12-25 22:10): TiKV with two client machines. Real spending of the whole store comparison stays at most USD 1600.",
+   "fair_store_matrix_single": "Approved by Main for the user (2026-12-25 22:10): single-node TideHunter at 4 KiB. Real spending of the whole store comparison stays at most USD 1600.",
    "fair_store_matrix_07": "Approved by Main for the user. Real spending of the whole store comparison, the trial included, stays at most USD 1600 (user, 2026-12-25 22:10: use the budget needed; a technical guard against runaway spending; campaign stop USD 4085 = 2485 + 1600). A GO sets this fleet's watch_stop_usd to 1600; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_08": "Approved by Main for the user. Real spending of the whole store comparison, the trial included, stays at most USD 1600 (user, 2026-12-25 22:10: use the budget needed; a technical guard against runaway spending; campaign stop USD 4085 = 2485 + 1600). A GO sets this fleet's watch_stop_usd to 1600; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_09": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 1600 (user, 2026-12-25 22:10: use the budget needed; a technical guard against runaway spending; campaign stop USD 4085 = 2485 + 1600). A GO sets this fleet's watch_stop_usd to 1600; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
@@ -61,11 +61,7 @@
     "cap_usd": 1600.0,
     "watch_stop_usd": 0.0
    },
-   "fair_store_matrix_kvrocks-lean": {
-    "cap_usd": 1600.0,
-    "watch_stop_usd": 1600.0
-   },
-   "fair_store_matrix_relocation": {
+   "fair_store_matrix_reloc-tcp": {
     "cap_usd": 1600.0,
     "watch_stop_usd": 1600.0
    },
@@ -73,7 +69,11 @@
     "cap_usd": 1600.0,
     "watch_stop_usd": 1600.0
    },
-   "fair_store_matrix_tcp": {
+   "fair_store_matrix_tikv-two": {
+    "cap_usd": 1600.0,
+    "watch_stop_usd": 1600.0
+   },
+   "fair_store_matrix_single": {
     "cap_usd": 1600.0,
     "watch_stop_usd": 1600.0
    },

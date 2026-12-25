@@ -393,7 +393,8 @@ def _reviewed_extra(values, reserved, kind):
 
 
 def instance_body(config, c, state, i, startup, disk_token, *, extra_labels=None, extra_metadata=None):
-    if not isinstance(config.get('machine_type'), str) or config['machine_type'] not in LOCAL_SSD_COUNTS:
+    if any(not isinstance(value, str) or value not in LOCAL_SSD_COUNTS
+           for value in [config.get('machine_type'), *(config.get('slot_machine_types') or ())]):
         raise ValueError('machine type must have an admitted local SSD layout')
     if config.get('service_account') != GUEST_SERVICE_ACCOUNT:
         raise ValueError('config service_account must be ' + GUEST_SERVICE_ACCOUNT)
@@ -402,6 +403,8 @@ def instance_body(config, c, state, i, startup, disk_token, *, extra_labels=None
                               or fleet_hosts(config))):
         raise ValueError('invalid fleet instance identity')
     zone, run_id, source, deadline = c['zone'], state['run_id'], state['source_sha256'], state['deadline']
+    machine = (config['slot_machine_types'][i] if config.get('slot_machine_types')
+               else config['machine_type'])
     name = f'{run_id}-{i}'
     if not re.fullmatch(r'[0-9a-f]{32}', disk_token):
         raise ValueError('invalid boot disk creation token')
@@ -410,7 +413,7 @@ def instance_body(config, c, state, i, startup, disk_token, *, extra_labels=None
         'startup-script', 'bench-run', 'bench-source', 'bench-expiry',
         'tidehunter-run-id', 'tidehunter-source-sha256', 'tidehunter-deadline-utc'}, 'metadata')
     disk_description = json.dumps({'run': run_id, 'source': source, 'expiry': deadline, 'token': disk_token}, sort_keys=True)
-    return {'name': name, 'machineType': f'zones/{zone}/machineTypes/{config["machine_type"]}',
+    return {'name': name, 'machineType': f'zones/{zone}/machineTypes/{machine}',
             'networkInterfaces': [{'subnetwork': c['ordinary_subnet'], 'nicType': 'GVNIC'}, {'subnetwork': c['rdma_subnet'], 'nicType': 'IRDMA'}],
             # Both admitted shapes automatically attach their fixed Local SSDs.
             # https://docs.cloud.google.com/compute/docs/disks/add-local-ssd

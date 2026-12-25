@@ -209,6 +209,11 @@ def scale_of(store, value_size):
     return 3 if value_size == SMALL_MEMORY_VALUE_SIZE and not reference else 1
 
 
+# The single machine: the fleet's total less 5 GiB, which does not fit its
+# 119.4 GiB of memory.
+SINGLE_MEMORY_MIB = 114 * 1024
+
+
 def memory_plan(store, value_size):
     """The memory of each storage host and of the coordinator, page cache
     included. TideHunter's three owners and coordinator have together what the
@@ -222,7 +227,8 @@ def memory_plan(store, value_size):
         return {"server_memory_mib": owner, "coordinator_memory_mib": coordinator}
     total = STORAGE_HOSTS * owner + coordinator
     if kind == "single":
-        return {"server_memory_mib": total, "coordinator_memory_mib": total}
+        single = SINGLE_MEMORY_MIB // scale
+        return {"server_memory_mib": single, "coordinator_memory_mib": single}
     server = STORES[store].get("memory_mib", SERVER_MEMORY_MIB) // scale
     return {"server_memory_mib": server, "coordinator_memory_mib": coordinator}
 
@@ -399,7 +405,8 @@ def tikv_config(settings):
     tables = {}
     for path, value in settings.items():
         table, _, key = path.rpartition(".")
-        text = ("true" if value else "false") if isinstance(value, bool) else f'"{value}"'
+        text = (("true" if value else "false") if isinstance(value, bool)
+                else str(value) if isinstance(value, int) else f'"{value}"')
         tables.setdefault(table, []).append(f"{key} = {text}")
     tables.setdefault("raft-engine", []).append('dir = "/data/raft-engine"')
     return "".join(f"[{table}]\n" + "\n".join(lines) + "\n" for table, lines in sorted(tables.items()))
