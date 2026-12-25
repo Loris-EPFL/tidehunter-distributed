@@ -1,0 +1,14 @@
+diff --git a/src/common/net/Listener.cc b/src/common/net/Listener.cc
+index 5bf7eed..3b6eb49 100644
+--- a/src/common/net/Listener.cc
++++ b/src/common/net/Listener.cc
+@@ -38,7 +38,8 @@ static bool checkNicType(std::string_view nic, Address::Type type) {
+     case Address::IPoIB:
+       return nic.starts_with("ib");
+     case Address::RDMA:
+-      return nic.starts_with("en") || nic.starts_with("eth");
++      // Google `irdma` names its interface `rdma0`.
++      return nic.starts_with("en") || nic.starts_with("eth") || nic.starts_with("rdma");
+     case Address::LOCAL:
+       return nic.starts_with("lo");
+     default:

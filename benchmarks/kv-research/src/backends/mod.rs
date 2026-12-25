@@ -31,6 +31,8 @@ pub mod replay;
 pub mod resp_replay;
 #[cfg(feature = "rocksdb")]
 pub mod rocks;
+#[cfg(feature = "threefs")]
+pub mod threefs;
 pub mod tidehunter;
 #[cfg(feature = "tikv")]
 pub mod tikv;
@@ -76,6 +78,8 @@ pub fn validate_options(
         "kvrocks" => industry::validate_options(options, industry::Store::Kvrocks),
         kind if matches!(kind, "garnet" | "kvrocks") => Err(format!("backend {kind} is unavailable; enable Cargo feature {kind}").into()),
         "tidehunter" => tidehunter::validate_options(options),
+        #[cfg(feature = "threefs")]
+        "3fs" => threefs::validate_options(options),
         #[cfg(feature = "aerospike")]
         "aerospike" => aerospike::validate_options(options),
         #[cfg(feature = "rocksdb")]

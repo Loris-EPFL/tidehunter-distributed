@@ -240,6 +240,11 @@ fn entry() -> BackendResult<()> {
                 let backend = backends::null::NullBackend::default();
                 runner::run(backend, config, &output, registry).await
             }
+            #[cfg(feature = "threefs")]
+            "3fs" => {
+                let backend = backends::threefs::ThreeFsBackend::open(&config.backend.options)?;
+                runner::run(backend, config, &output, registry).await
+            }
             "tidehunter" => {
                 let backend =
                     backends::tidehunter::open(&config.backend.options, &registry).await?;

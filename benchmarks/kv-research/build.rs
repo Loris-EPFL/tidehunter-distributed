@@ -1,6 +1,56 @@
 use std::{env, path::PathBuf, process::Command};
 
+/// The 3FS shim against the KVCache library of a pinned build: `THREEFS_SDK_DIR`
+/// holds `include/`, `libhf3fs_kvcache.so` and `COMMIT`.
+fn threefs() {
+    println!("cargo:rerun-if-env-changed=THREEFS_SDK_DIR");
+    println!("cargo:rerun-if-changed=src/backends/threefs_shim.cpp");
+    if env::var_os("CARGO_FEATURE_THREEFS").is_none() {
+        return;
+    }
+    let sdk = PathBuf::from(
+        env::var_os("THREEFS_SDK_DIR").expect("threefs requires THREEFS_SDK_DIR of a pinned build"),
+    );
+    let commit = std::fs::read_to_string(sdk.join("COMMIT")).expect("SDK COMMIT file");
+    assert_eq!(
+        commit.trim(),
+        "20e7166e210ee281e4a9994f148545c1e6a21006",
+        "THREEFS_SDK_DIR must be the pinned 3FS build"
+    );
+    println!("cargo:rerun-if-changed={}", sdk.display());
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let object = out.join("threefs_shim.o");
+    let status = Command::new(env::var_os("CXX").unwrap_or_else(|| "c++".into()))
+        .args([
+            "-std=c++20",
+            "-O2",
+            "-fPIC",
+            "-c",
+            "src/backends/threefs_shim.cpp",
+            "-I",
+        ])
+        .arg(sdk.join("include"))
+        .arg("-o")
+        .arg(&object)
+        .status()
+        .expect("C++ compiler required for threefs");
+    assert!(status.success(), "failed to compile the 3FS shim");
+    let status = Command::new(env::var_os("AR").unwrap_or_else(|| "ar".into()))
+        .arg("crs")
+        .arg(out.join("libkv_threefs_shim.a"))
+        .arg(object)
+        .status()
+        .expect("ar required for threefs");
+    assert!(status.success(), "failed to archive the 3FS shim");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-search=native={}", sdk.display());
+    println!("cargo:rustc-link-lib=static=kv_threefs_shim");
+    println!("cargo:rustc-link-lib=dylib=hf3fs_kvcache");
+    println!("cargo:rustc-link-lib=stdc++");
+}
+
 fn main() {
+    threefs();
     println!("cargo:rerun-if-env-changed=VALKEY_SOURCE_DIR");
     println!("cargo:rerun-if-changed=src/backends/valkey_rdma_shim.c");
     println!("cargo:rustc-check-cfg=cfg(valkey_cq_hook)");

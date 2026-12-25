@@ -151,6 +151,16 @@ Options: `nodes` (all storage servers, `host:port`), `namespace`, `required_repl
 
 Server files, settings, join and read-back: `experiments/kv-comparison/aerospike_store.py`.
 
+### 3FS (feature `threefs`)
+
+The KVCache library of [3FS](https://github.com/deepseek-ai/3FS) (MIT, branch `vnext`, commit `20e7166`) through a C interface (`threefs_shim.cpp`); built only with `THREEFS_SDK_DIR` naming `include/`, `libhf3fs_kvcache.so` and `COMMIT` of that build, so no other build needs it. It is the only way to reach 3FS's value store without its file system, and it needs RDMA. Services: FoundationDB 7.1.11 (Apache-2.0), one management daemon, the storage servers. One chain per target and one copy.
+
+- A write returns after the value is on the device (direct IO) and its metadata is in RocksDB; the shipped server setting also syncs the metadata log first.
+- A batch is one library call; each key stands alone (`batch_atomicity` `Independent`). Reads do not update access times.
+- It is a cache: as shipped it refuses to overwrite a value younger than 30 s (`overwrite_existing_after`), which the setup sets to zero.
+
+Settings, config files and a one-host correctness run: `experiments/kv-comparison/threefs_store.py`; the build needs `threefs-rdma-netdev.patch` on Google `irdma`.
+
 ### Valkey TCP
 
 - `valkey_tcp` requires `nodes`, `cluster`, `required_replication_factor=1`, `required_primary_nodes`, and positive `request_timeout_ms`. Only unauthenticated host:port TCP endpoints are admitted. Standalone qualification uses one endpoint/primary; the distributed comparator requires exactly five distinct configured primaries and all 16,384 hash slots. Replica reads and replicas are not enabled.
