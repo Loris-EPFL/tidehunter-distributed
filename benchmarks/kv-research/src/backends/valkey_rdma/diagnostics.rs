@@ -202,7 +202,8 @@ impl RequestProgress {
 }
 
 /// Per-owner progress of one MGET, indexed by owner.
-pub(super) type MgetProgress = [RequestProgress; 5];
+/// One entry per primary.
+pub(super) type MgetProgress = [RequestProgress];
 
 pub(super) const READ_ONLY_OUTCOME: &str = "read-only command; no mutation";
 

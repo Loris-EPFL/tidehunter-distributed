@@ -404,6 +404,77 @@ fn tcp_backend(address: &str, timeout: Duration) -> ValkeyRdmaBackend {
     }
 }
 
+/// A primary that answers `SET` with OK and `MGET` with a nil per key, on one connection.
+fn fake_primary() -> String {
+    use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut input = std::io::BufReader::new(stream.try_clone().unwrap());
+        let mut output = stream;
+        loop {
+            let mut header = String::new();
+            if input.read_line(&mut header).unwrap() == 0 {
+                return;
+            }
+            let count: usize = header.trim()[1..].parse().unwrap();
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut length = String::new();
+                input.read_line(&mut length).unwrap();
+                let mut arg = vec![0; length.trim()[1..].parse::<usize>().unwrap() + 2];
+                input.read_exact(&mut arg).unwrap();
+                arg.truncate(arg.len() - 2);
+                args.push(arg);
+            }
+            let reply = if args[0] == b"MGET" {
+                format!("*{}\r\n{}", count - 1, "$-1\r\n".repeat(count - 1))
+            } else {
+                "+OK\r\n".to_owned()
+            };
+            output.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    address
+}
+
+#[tokio::test]
+async fn a_batch_reaches_every_primary_of_twelve() {
+    for calls_on_caller_thread in [false, true] {
+        let addresses: Vec<String> = (0..12).map(|_| fake_primary()).collect();
+        let mut backend = tcp_backend(&fake_primary(), Duration::from_secs(10));
+        backend.nodes = addresses
+            .iter()
+            .map(|address| Node {
+                connections: vec![Arc::new(Mutex::new(
+                    Connection::connect(address, 10_000, false).unwrap(),
+                ))],
+                next: AtomicUsize::new(0),
+                ctx: Arc::new(tcp_ctx(address)),
+            })
+            .collect();
+        backend.slots = (0..16384).map(|s| s * 12 / 16384).collect();
+        backend.cluster = true;
+        backend.calls_on_caller_thread = calls_on_caller_thread;
+        let entries: Vec<(Bytes, Bytes)> = (0..256_u32)
+            .map(|i| (Bytes::from(i.to_be_bytes().to_vec()), Bytes::from(vec![1])))
+            .collect();
+        let keys: Vec<Bytes> = entries.iter().map(|(key, _)| key.clone()).collect();
+        assert_eq!(
+            backend
+                .slot_groups(&keys)
+                .keys()
+                .map(|&s| backend.slots[s])
+                .collect::<HashSet<_>>()
+                .len(),
+            12
+        );
+        backend.put_batch(&entries).await.unwrap();
+        assert_eq!(backend.get_many(&keys).await.unwrap(), vec![None; 256]);
+    }
+}
+
 #[tokio::test]
 async fn timeouts_waiting_for_a_connection_name_the_request_but_not_its_payload() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
