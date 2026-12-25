@@ -2884,6 +2884,8 @@ impl super::Client {
         let mut retry: Option<crate::distributed::nvmeof::live_connect::ConnectRetryWatch> = None;
         let mut backoff = std::time::Duration::from_millis(1);
         loop {
+            // A close whose lease ended connects no more.
+            self.check_lease()?;
             if Instant::now() >= deadline {
                 return Err(super::TcpError::with_kind(
                     std::io::ErrorKind::TimedOut,
@@ -3211,11 +3213,6 @@ impl super::Client {
         self.ensure_leased_healthy()?;
         let mut attempt = 1u32;
         loop {
-            // Phase 2 self-fence: the lease is the authority on the right to
-            // write, and a resume consumes part of the window the first check
-            // ran in, so every attempt re-reads it. One `Acquire` load, and the
-            // loop runs once on the unresumed path.
-            self.check_lease()?;
             // Binding the queue verifies the opened namespace and controller.
             // A controller the kernel stopped is a data break like a failed
             // submission, so it takes the same resume before any frame exists.
@@ -3246,6 +3243,11 @@ impl super::Client {
                 len,
                 deadline,
             };
+            // Phase 2 self-fence: the lease is the authority on the right to
+            // write. It is read directly before the write, because a resume or
+            // a queue bind that retried its connect consumes the window. One
+            // `Acquire` load, and the loop runs once on the unresumed path.
+            self.check_lease()?;
             match self.write_frame(write, seal) {
                 Ok(()) => {
                     let submitted_at = Instant::now();

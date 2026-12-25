@@ -71,6 +71,8 @@ refused, retrying` once per series:
 
 - writes: at the first write, on a resume and when the writer moves to a new
   subsystem, until `connect_timeout_ms` passes or the coordinator lease ends;
+  one write can do this twice, so set the database `timeout` above
+  `2 x connect_timeout_ms`;
 - the archive connects of an open, until `connect_timeout_ms` passes.
 
 A refused connect of a read during operation is not retried: that read fails

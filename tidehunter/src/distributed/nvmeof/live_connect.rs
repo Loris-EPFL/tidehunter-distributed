@@ -434,14 +434,18 @@ pub(crate) fn is_refused_connect(error: &io::Error) -> bool {
 
 const REFUSED_CONNECT_FIRST_BACKOFF: Duration = Duration::from_millis(1);
 const REFUSED_CONNECT_MAX_BACKOFF: Duration = Duration::from_millis(100);
+/// Time a retry needs beyond twice the last attempt, so that a slower attempt
+/// is not cut by its deadline.
+const REFUSED_CONNECT_MARGIN: Duration = Duration::from_millis(10);
 
 /// Run `connect`, and run it again while it is refused
 /// ([`is_refused_connect`]), with a growing backoff. `until` names the instant
 /// before which another attempt may start, or `None` when none may; it is read
 /// again before and after every wait, so a lease that ends during a wait stops
-/// the retries. No attempt starts with less time left than the last one took:
-/// a connect cut by its deadline ends worker-uncertain and quarantines the
-/// controller. The last refusal is returned. Sleeps on the calling thread:
+/// the retries. An attempt starts only with more time left than twice the last
+/// one plus [`REFUSED_CONNECT_MARGIN`]: a connect cut by its deadline ends
+/// worker-uncertain and quarantines the controller. The last refusal is
+/// returned. Sleeps on the calling thread:
 /// no caller may hold a lock that another path needs.
 pub(crate) fn retry_refused_connect<T>(
     nqn: &str,
@@ -471,7 +475,8 @@ pub(crate) fn retry_refused_connect<T>(
             );
         }
         std::thread::sleep(backoff.min(left));
-        if until().is_none_or(|at| at.saturating_duration_since(Instant::now()) <= took) {
+        let needed = took * 2 + REFUSED_CONNECT_MARGIN;
+        if until().is_none_or(|at| at.saturating_duration_since(Instant::now()) <= needed) {
             return Err(refusal);
         }
         backoff = (backoff * 2).min(REFUSED_CONNECT_MAX_BACKOFF);

@@ -2521,6 +2521,87 @@ fn a_lapsed_lease_ends_the_connect_retries() {
     writer.close();
 }
 
+/// A queue open made for one frame can outlast the lease, through its retries
+/// or a slow connect: the frame is refused, not written.
+#[test]
+fn no_frame_is_written_after_a_connect_that_outlasts_the_lease() {
+    use crate::distributed::remote_db::coordinator_lease::LeaseValidity;
+    use std::time::Duration;
+    let fixture = Fixture::new(64 * 1024);
+    let mut writer = pooled_writer(&fixture);
+    let (start, _, _, _) = writer
+        .client
+        .leased_test_extent_ends()
+        .expect("an open extent");
+    let end = start + 64 * 1024;
+    let before = owned_bytes(&writer.client, start, end);
+    let validity = Arc::new(LeaseValidity::fresh_for_test());
+    validity.renew_for_test(Duration::from_secs(1));
+    writer.client.set_lease_validity(Arc::clone(&validity));
+    writer.pool.fail_connects_rejected_for_test(2);
+    let lease = Arc::clone(&validity);
+    writer
+        .client
+        .leased_test_late_namespace_wait(Arc::new(move |_| {
+            std::thread::sleep(
+                lease
+                    .admitted_until()
+                    .saturating_duration_since(Instant::now()),
+            );
+            Ok(())
+        }));
+    let error = writer
+        .client
+        .write_leased_skip()
+        .expect_err("the lease ended while the queue was bound");
+    assert!(error.to_string().contains("lease lapsed"), "{error}");
+    assert_eq!(
+        writer.pool.connect_attempts(),
+        3,
+        "two refusals, then bound"
+    );
+    assert_eq!(writer.client.leased_test_slots_len(), 0, "no flight");
+    assert!(
+        owned_bytes(&writer.client, start, end) == before,
+        "no frame reached the extent"
+    );
+    writer.close();
+}
+
+/// A close whose queue connects are refused ends by its own deadline, not by the
+/// longer connect deadline.
+#[test]
+fn refused_connects_end_a_close_by_its_deadline() {
+    use std::time::Duration;
+    let fixture = Fixture::new(64 * 1024);
+    let mut writer = pooled_writer(&fixture);
+    writer
+        .client
+        .live_config
+        .as_mut()
+        .expect("a configured writer")
+        .connect_timeout_ms = 300_000;
+    writer.pool.fail_connects_rejected_for_test(u32::MAX);
+    let started = Instant::now();
+    let error = writer
+        .client
+        .close_live_writer_until(
+            &mut writer.released,
+            None,
+            Instant::now() + Duration::from_millis(500),
+        )
+        .expect_err("the close cannot bind its queue");
+    assert!(
+        started.elapsed() < PROGRESS_CAP,
+        "the close deadline ended the retries: {error}"
+    );
+    assert!(
+        writer.pool.connect_attempts() > 1,
+        "the connect was retried: {error}"
+    );
+    writer.close();
+}
+
 /// The episode's ceiling is not the lease: a stamp renewed after the break
 /// admits a step the copy taken at break detection would refuse. The frozen
 /// deadline is passed as a ceiling on purpose, so the contrast is observable
