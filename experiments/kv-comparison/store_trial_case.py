@@ -59,6 +59,8 @@ def make_job(selection, case_id, store, value_size, keys, cells):
            "fill_floor_keys_per_second": floor,
            "atomic_batches": plan["atomic_batches"], "reply_after": plan["reply_after"],
            "case_limit_seconds": store_trial.case_seconds(keys, floor, cells)}
+    if plan["kind"] in ("tidehunter", "single"):
+        job["coordinator_memory_mib"] += keys * store_trial.ORACLE_BYTES_PER_KEY // 1024**2 + 1
     if plan["kind"] != "tidehunter":
         # The labels the campaign observer requires of every case.
         return {**job, "backend": backend_of(store), "profile": "store-comparison",
