@@ -383,6 +383,60 @@ fn budget_gate_gives_up_archive_depth_before_queues() {
     }
 }
 
+/// The documented worst case: with many archive shards the kept archive queues
+/// leave a writer only its current subsystem and the spare.
+#[test]
+fn many_archive_shards_can_leave_a_writer_one_spare_subsystem() {
+    // (owners, shards per owner, write, default room, smaller archive
+    // setting, its room)
+    let cases = [
+        (2, 34, geometry(4, 32), 2, (1, 64), 23),
+        (1, 24, geometry(4, 128), 2, (3, 128), 5),
+    ];
+    for (owners, shards, write, room, (io_queues, queue_size), smaller_room) in cases {
+        let reports: Vec<_> = (0..owners).map(|_| report(shards * 1024, 1)).collect();
+        let room_of = |config: &LiveClientConfig| {
+            plan(&reports, config, irdma()).expect("fits")[0].writer_subsystems
+        };
+        assert_eq!(
+            room_of(&config(write)),
+            room,
+            "{owners} owners, {shards} shards"
+        );
+        let mut smaller = config(write);
+        smaller.archive_io_queues = Some(io_queues);
+        smaller.archive_queue_size = Some(queue_size);
+        assert_eq!(
+            room_of(&smaller),
+            smaller_room,
+            "{owners} owners, {shards} shards, {io_queues} x {queue_size}"
+        );
+    }
+}
+
+/// With at most one archive shard per owner the default leaves the writers no
+/// less room than 4 archive queues of 128.
+#[test]
+fn one_archive_shard_leaves_the_writers_no_less_room() {
+    for write in [geometry(4, 32), geometry(4, 128)] {
+        for owners in 1..=16 {
+            for files in [0, 1024] {
+                let reports: Vec<_> = (0..owners).map(|_| report(files, 1)).collect();
+                let room_of = |config: &LiveClientConfig| {
+                    plan(&reports, config, irdma()).expect("fits")[0].writer_subsystems
+                };
+                let mut before = config(write);
+                before.archive_io_queues = Some(4);
+                before.archive_queue_size = Some(128);
+                assert!(
+                    room_of(&config(write)) >= room_of(&before),
+                    "{owners} owners, {files} files, {write:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn geometry_candidates_order_depth_then_queues_then_the_write_side() {
     let at = |write, write_depth, archive, archive_depth| {

@@ -49,9 +49,9 @@ pub(super) fn verify_queue_geometry(
             io::ErrorKind::InvalidData,
             format!(
                 "unexpected controller queue geometry: queue_count={count}, sqsize={size} \
-                 (asked for io_queues={}, queue_size={}); to ask for other I/O queues set \
-                 `queue_geometry.io_queues` (current controllers) or `archive_io_queues` \
-                 (archive controllers)",
+                 (asked for io_queues={}, queue_size={}); if the kernel grants fewer I/O \
+                 queues, set `archive_io_queues` to the granted count, and \
+                 `queue_geometry.io_queues` too if it is higher",
                 geometry.io_queues, geometry.queue_size
             ),
         ));

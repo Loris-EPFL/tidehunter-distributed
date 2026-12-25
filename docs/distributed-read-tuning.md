@@ -53,7 +53,8 @@ reads for that long, but not the other owners' own rings.
   A host that must use few queues sets `archive_io_queues`, or
   `archive_read_io_cap`; a low `queue_geometry.io_queues` alone does not.
 - A kernel that grants fewer queues than asked fails the open. Set
-  `archive_io_queues` or `queue_geometry.io_queues` to the granted count.
+  `archive_io_queues` to the granted count, and `queue_geometry.io_queues` too
+  if it is higher.
 
 ## 4. Find the limit
 
@@ -78,10 +79,10 @@ owner that cannot read its limits does not start. On irdma the limits are
 16,383 MRs and 2,044 QPs. A TCP owner checks no budget.
 
 When the plan does not fit, the open shrinks the queues only as far as needed:
-fewer archive I/O queues, then shallower archive queues down to 16, then fewer
-and shallower queues of the current controllers. It logs `live archive budget
-gate reduced the queues`. It fails only when one queue of 16 for every
-controller does not fit.
+shallower archive queues down to 32, then fewer archive I/O queues, then
+archive queues of 16, then fewer and shallower queues of the current
+controllers. It logs `live archive budget gate reduced the queues`. It fails
+only when one queue of 16 for every controller does not fit.
 
 ### Writes per open under an RDMA budget
 
@@ -113,6 +114,15 @@ The refusal starts one write reserve, `4 x (max_pending_bytes +
 fragment_bytes)`, before these sizes. Archived data takes controllers from the
 same budget, so the limit falls as the archive grows. To raise it, use a larger
 `wal_file_bytes` or fewer owners per RDMA device. TCP has no such limit.
+
+The gate keeps as many archive queues as fit, and the writers get what is left.
+With many archive shards this can leave an owner only its current subsystem and
+one spare (2,048 WAL files) until a reopen: 2 instead of 23 subsystems for 2
+owners with 34 shards each at write queues 4 x 32, and 2 instead of 5 for 1
+owner with 24 shards at 4 x 128. The refusal is the `StorageFull` error above.
+A smaller `archive_io_queues` or `archive_queue_size` leaves the writers more.
+With 0 or 1 archive shard per owner the writers get no less than with 4 archive
+queues of 128.
 
 Each open also bounds the writers so that the next open fits with everything
 they write archived: what an open accepted can always be opened again. As the

@@ -49,8 +49,8 @@ const MANY_QUEUES_ARCHIVE_QUEUE_SIZE: u32 = 64;
 /// Queue size, without `archive_queue_size`: 128, on RDMA 64 when the count
 /// after the cap is above 4.
 ///
-/// Lanes above the archive queue count share archive queues round-robin. The
-/// open validates explicit values against the target limits.
+/// The kernel picks the queue from the CPU that submits the read. The open
+/// validates explicit values against the target limits.
 pub(crate) fn archive_geometry(
     read_geometry: LiveQueueGeometry,
     archive_io_queues: Option<u32>,
