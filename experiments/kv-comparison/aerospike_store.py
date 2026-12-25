@@ -9,8 +9,10 @@ running server's answers are compared with them.
 import socket
 import time
 
-IMAGE = ("aerospike/aerospike-server:8.2.0.2@sha256:"
-         "efc554e47965cc8a27f89398f2316d736e7c28ca9c8abb009b891e905f84f75c")
+import local
+
+# Listed with the other stores, so the golden image holds it.
+IMAGE = local.IMAGES["aerospike"]
 SERVER_VERSION = "8.2.0.2"
 NAMESPACE = "kv"
 SERVICE_PORT, FABRIC_PORT, HEARTBEAT_PORT, ADMIN_PORT = 3000, 3001, 3002, 3003
