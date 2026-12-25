@@ -483,6 +483,16 @@ class Cluster:
             path.write_text(text + old[old.find("[user_info]"):] if "[user_info]" in old else text)
         self.admin("set-config", "-t", "KVCACHE", "-f", "kvcache.toml")
 
+    def save(self, **found):
+        """What a resumed trial needs: the settings in use and the value size."""
+        path = self.root / "resume.json"
+        saved = json.loads(path.read_text()) if path.is_file() else {}
+        path.write_text(json.dumps({**saved, "settings": self.settings, **found}))
+        return saved
+
+    def saved(self):
+        return json.loads((self.root / "resume.json").read_text())
+
     def attach(self):
         """Take over servers that run and hold data, after the trial that
         started them was killed: continue its mailbox and give the clients the
@@ -490,6 +500,7 @@ class Cluster:
         for node, remote in self.remotes.items():
             while self.box.get(f"node-{node}/order-{remote.sequence + 1}") is not None:
                 remote.sequence += 1
+        self.settings = self.saved()["settings"]
         self.rewrite()
         return len(chain_files(self.settings, list(self.nodes))[2])
 
@@ -796,6 +807,9 @@ def trial(arguments):
             arguments.client, arguments.sdk, arguments.client_image, value_bytes, keys, tag=tag, cells=cells,
             deadline_seconds=deadline, progress=progress, **how)
         note(**{tag: found, tag + "_load": load})
+        cells_file = cluster.config / f"result-{tag}-{value_bytes}/cells.json"
+        if box and cells_file.is_file():
+            box.put(f"results/cells-{tag}-{value_bytes}.json", cells_file.read_bytes())
         if len(found) != planned or any(cell["errors_or_wrong_values"] or cell["timeouts_or_unknown_mutations"]
                                         for cell in found):
             note(**{tag + "_output": output})
@@ -808,28 +822,37 @@ def trial(arguments):
         return [{**cell, "seconds": arguments.cell_seconds} for cell in cells]
 
     def sweep():
-        best, best_score, rows = settings, None, []
-        cells = [{**store_trial._cell("read", 1), "seconds": arguments.sweep_seconds},
-                 {**store_trial._cell("read", 64), "seconds": arguments.sweep_seconds},
-                 {**store_trial._cell("read", 16, batch=16), "seconds": arguments.sweep_seconds}]
-        for number, (label, change) in enumerate(SWEEP):
-            candidate = {**best, **change}
+        seconds = arguments.sweep_seconds
+        cells = [{**cell, "seconds": seconds} for cell in (
+            store_trial._cell("read", 1), store_trial._cell("read", 64),
+            store_trial._cell("read", 16, batch=16), store_trial._cell("write", 64))]
+        rows = []
+
+        def measure(number, label, candidate):
             cluster.retune(candidate)
             if wrong := cluster.differences():
                 raise RuntimeError(f"sweep {label}: settings differ: {wrong}")
             keys = min(SWEEP_KEYS, arguments.keys or SWEEP_KEYS)
             found = cells_run(f"sweep{number}", 4096, keys, cells, 900, preload_batch=store_trial.GROUP_KEYS)
-            rates = [row["succeeded"] / arguments.sweep_seconds for row in found]
-            score = math.prod(rates) ** (1 / len(rates))
-            taken = best_score is None or score > best_score * SWEEP_GAIN
-            rows.append({"setting": label, "c1_us": round(1e6 / rates[0]), "c64_per_second": round(rates[1]),
-                         "b16_values_per_second": round(rates[2] * 16), "taken": taken})
+            rates = {row["name"]: row["succeeded"] / seconds for row in found}
+            c1, c64, b16, write = (rates[cell["name"]] for cell in cells)
+            rows.append({"setting": label, "c1_us": round(1e6 / c1), "c64_per_second": round(c64),
+                         "b16_values_per_second": round(b16 * 16), "write_c64_per_second": round(write)})
             note(sweep=rows)
-            if taken:
+            return math.prod(rates.values()) ** (1 / len(rates))
+
+        best = settings
+        first, second = measure(0, SWEEP[0][0], best), measure(1, SWEEP[0][0] + ", again", best)
+        best_score = max(first, second)
+        # A change counts only above what the same settings differ by.
+        gain = max(SWEEP_GAIN, best_score / min(first, second))
+        for number, (label, change) in enumerate(SWEEP[1:], 2):
+            candidate = {**best, **change}
+            score = measure(number, label, candidate)
+            rows[-1]["taken"] = score > best_score * gain
+            if rows[-1]["taken"]:
                 best, best_score = candidate, score
-        cluster.retune(best)
-        report["settings"] = best
-        note(stage="sweep done", differences=cluster.differences())
+        note(sweep=rows, sweep_gain_needed=round(gain, 3), settings=best)
         return best
 
     @contextlib.contextmanager
@@ -839,8 +862,11 @@ def trial(arguments):
 
         def beat():
             while not done.wait(60):
-                if box:
-                    box.put("results/heartbeat.json", json.dumps({"at": time.time(), "in": label}).encode())
+                try:
+                    if box:
+                        box.put("results/heartbeat.json", json.dumps({"at": time.time(), "in": label}).encode())
+                except OSError as error:  # the next beat tries again
+                    print(f"heartbeat failed: {error}", flush=True)
 
         thread = threading.Thread(target=beat)
         thread.start()
@@ -889,21 +915,34 @@ def trial(arguments):
         note(stage="part A passed")
         if arguments.part == "a":
             return
-        if not resumed:
-            sweep()
-        for index, value_bytes in enumerate(int(value) for value in arguments.values.split(",")):
+        sizes = [int(value) for value in arguments.values.split(",")]
+        if resumed:
+            sizes = sizes[sizes.index(cluster.saved()["value_bytes"]):]
+            settings.update(cluster.settings)
+        else:
+            settings.update(sweep())
+        for index, value_bytes in enumerate(sizes):
             keys = arguments.keys or store_matrix.keys_of("aerospike", value_bytes)
             cells = timed(store_matrix.cells_of(value_bytes, "aerospike"))
-            batch = store_trial.GROUP_KEYS
-            note(stage=f"{value_bytes}: fill", **{f"keys_{value_bytes}": keys}, server_load=cluster.server_load())
+            batch = store_trial.GROUP_KEYS if value_bytes == store_trial.GROUPED_VALUE_SIZE else 1
+            if not (resumed and index == 0):
+                # Every size fills an empty store, as for the other stores.
+                cluster.stop()
+                cluster.settings = dict(settings)
+                cluster.start()
+            cluster.save(value_bytes=value_bytes)
+            note(stage=f"{value_bytes}: fill", **{f"keys_{value_bytes}": keys,
+                                                  f"server_load_empty_{value_bytes}": cluster.server_load()})
             # A resumed fill repeats the calls that may have been in flight.
             start = max(0, arguments.resume - RESUME_OVERLAP) if resumed and index == 0 else 0
             cells_run(f"fill-{value_bytes}", value_bytes, keys, [store_trial_case.SETTLE_CELL],
                       2 * TRIAL_FILL_SECONDS, preload_batch=batch, preload_start=start)
-            note(used_bytes=cluster.used_bytes(), server_load=cluster.server_load())
+            note(**{f"used_bytes_{value_bytes}": cluster.used_bytes(),
+                    f"server_load_filled_{value_bytes}": cluster.server_load()})
             note(stage=f"{value_bytes}: read-back and cells", cells=len(cells))
             cells_run(f"plan-{value_bytes}", value_bytes, keys, cells, 4 * 3600, reopen=True)
-            note(used_bytes=cluster.used_bytes(), server_load=cluster.server_load())
+            note(**{f"used_bytes_after_{value_bytes}": cluster.used_bytes(),
+                    f"server_load_after_{value_bytes}": cluster.server_load()})
             if value_bytes != 4096:
                 continue
             # One write cell with the metadata sync, over the first million
@@ -916,12 +955,16 @@ def trial(arguments):
                 raise RuntimeError(f"the sync setting did not take effect: {wrong}")
             write = timed([store_trial._cell("write", 64)])
             cells_run("sync", value_bytes, min(SWEEP_KEYS, keys), write, 900, reopen=True)
-            cluster.settings = {**cluster.settings, "sync_when_write": False}
-            for node in cluster.nodes:
-                cluster.admin("hot-update-config", "--node-id", str(node), "--string",
-                              "server.targets.storage_target.kv_store.sync_when_write=false")
+        # 3FS's own tool last, on an empty store: whatever it does cannot cost
+        # a result of the matrix.
+        try:
             note(stage="control: 3FS's own tool")
-            control(keys)
+            cluster.stop()
+            cluster.settings = dict(settings)
+            cluster.start()
+            control(arguments.keys or store_matrix.keys_of("aerospike", 4096))
+        except Exception as error:
+            note(control_error=f"{type(error).__name__}: {error}"[:2000])
         note(stage="done")
     except BaseException as error:
         note(error=f"{type(error).__name__}: {error}"[:4000])
