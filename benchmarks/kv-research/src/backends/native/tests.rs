@@ -405,6 +405,75 @@ fn fixture_tree_is_removed_when_a_test_panics() {
     );
 }
 
+/// What the comparison claims for its write cells: passes on the client's
+/// schedule move live values and free value WAL files, and every key still
+/// reads its newest value.
+#[tokio::test]
+async fn relocation_passes_move_and_free_bytes_and_keep_every_value() {
+    const KEYS: u32 = 2_000;
+    const VALUE: usize = 64 * 1024;
+    fn key(index: u32) -> Bytes {
+        let mut key = [0_u8; 32];
+        key[..4].copy_from_slice(&index.wrapping_mul(0x9E37_79B9).to_be_bytes());
+        Bytes::copy_from_slice(&key)
+    }
+    fn value(index: u32, round: u8) -> Bytes {
+        let mut value = vec![round; VALUE];
+        value[..4].copy_from_slice(&index.to_be_bytes());
+        Bytes::from(value)
+    }
+    let guard = tempfile::TempDir::with_prefix("kv-research-native-relocation-").expect("test tree");
+    let start_file = guard.path().join("start");
+    let options = serde_json::json!({
+        "path": guard.path().join("database"),
+        "native_wal_geometry": "small",
+        "relocation": {"interval_seconds": 1, "start_file": start_file},
+        "engine": {"mutexes": 16, "cells_per_mutex": 4, "flushers": 2, "max_dirty_keys": 64,
+                   "snapshot_written_bytes": 8 * 1024 * 1024,
+                   "snapshot_unload_threshold": 8 * 1024 * 1024},
+    });
+    let backend = open(&options, &prometheus::Registry::new()).await.unwrap();
+    for index in 0..KEYS {
+        backend.put(key(index), value(index, 1)).await.unwrap();
+    }
+    // Every second key is overwritten: the old files hold dead and live values.
+    for index in (0..KEYS).step_by(2) {
+        backend.put(key(index), value(index, 2)).await.unwrap();
+    }
+    let before = backend.cell_counters().expect("one database");
+    assert_eq!(before["wal_retired_files"], 0);
+    fs::write(&start_file, b"").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    // A pass finds its end only behind a writer: the client's writers go on.
+    let mut index = 0;
+    let after = loop {
+        let round = if index % 2 == 0 { 2 } else { 1 };
+        backend.put(key(index), value(index, round)).await.unwrap();
+        index = (index + 1) % KEYS;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let counters = backend.cell_counters().expect("one database");
+        if counters["relocation_written_bytes"].as_f64() > Some(0.0)
+            && counters["wal_retired_files"].as_u64() > Some(0)
+        {
+            break counters;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "nothing moved and freed: {counters}"
+        );
+    };
+    assert!(after["wal_retired_bytes"].as_u64() > Some(0), "{after}");
+    for index in 0..KEYS {
+        let round = if index % 2 == 0 { 2 } else { 1 };
+        assert_eq!(
+            backend.get(&key(index)).await.unwrap(),
+            Some(value(index, round)),
+            "key {index}"
+        );
+    }
+    backend.shutdown().await.unwrap();
+}
+
 #[test]
 fn value_cache_budget_is_split_across_the_keyspace_cells() {
     // TideHunter bounds each of the 1024 cell LRUs separately; the keyspace
