@@ -129,7 +129,7 @@ def _memory_kvrocks():
 # The memory-only rows: 60 GB, 20 GB per owner, stays in the owners' page cache.
 MEMORY_KEYS = 15_000_000
 MEMORY_QUEUES = 16
-RELOCATION_INTERVAL_SECONDS = 60
+RELOCATION_INTERVAL_SECONDS = 10  # a pass reclaims about a file per owner
 
 
 # A worker of Kvrocks blocks in its device read and its connections wait for it,
