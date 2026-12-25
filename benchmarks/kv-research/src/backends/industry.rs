@@ -553,7 +553,9 @@ impl KvBackend for IndustryBackend {
                 .query(&mut free(&self.blocking))
                 .map_err(redis_error)?;
             if values.len() != keys.len() {
-                return Err(invalid("pipelined GET result count differs from input key count"));
+                return Err(invalid(
+                    "pipelined GET result count differs from input key count",
+                ));
             }
             return Ok(values
                 .into_iter()
