@@ -928,10 +928,14 @@ def run_case(controller, job, api_module):
                     name = max(variant_scores, key=lambda found: variant_scores[found][0])
                     variant = variant_scores[name][1]
                     receipt["best_variant"] = name
-                # Thread pools are read at start: the server restarts on its data.
                 job["settings_override"] = {**own_settings, **variant}
-                hosts.servers_call("restart", timeout=600)
-                hosts.call(-1, "cluster", role="pd", timeout=300)
+                if kind == "aerospike":
+                    # Its thread count is dynamic: no restart and no cold start.
+                    aerospike_store.apply(hosts.servers, variant, hosts.floors["port_stride"])
+                else:
+                    # Thread pools are read at start: the server restarts on its data.
+                    hosts.servers_call("restart", timeout=600)
+                    hosts.call(-1, "cluster", role="pd", timeout=300)
                 wrong = [line for row in hosts.servers_call("settings")
                          for line in row["differences"]]
                 if wrong:

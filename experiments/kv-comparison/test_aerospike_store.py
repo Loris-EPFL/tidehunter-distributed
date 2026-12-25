@@ -1,6 +1,8 @@
 import socket
 import threading
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import aerospike_store as store
 
@@ -37,6 +39,19 @@ class Settings(unittest.TestCase):
                            ("build", "8.1.2.6"), ("edition", "Aerospike Enterprise Edition")):
             found = store.differences(store.SETTINGS, {**observed(store.SETTINGS), key: wrong})
             self.assertEqual(len(found), 1, (key, found))
+
+
+class Image(unittest.TestCase):
+    def test_only_the_pinned_image_is_accepted_from_either_docker_store(self):
+        def docker(identity):
+            return lambda *args, **kwargs: identity if args[0] == "image" else ""
+
+        with patch.object(store, "docker", docker("sha256:" + "0" * 64)):
+            with self.assertRaises(RuntimeError):
+                store.ensure_image(Path("/nonexistent"))
+        for identity in store.IMAGE_IDS:
+            with patch.object(store, "docker", docker(identity)):
+                self.assertEqual(store.ensure_image(Path("/nonexistent")), identity)
 
 
 class Info(unittest.TestCase):

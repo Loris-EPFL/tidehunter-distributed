@@ -50,9 +50,12 @@ _TIKV = {
     "raft-engine.enable": True,
 }
 
-# Garnet 2.2.5: the log of values spills to the SSD, the index stays in memory,
+# Garnet 2.2.15: the log of values spills to the SSD, the index stays in memory,
 # the append-only file is committed at once and no reply waits for the commit.
 _GARNET = {
+    # Log, index and read cache outside the GC heap, whose limit is 75% of the
+    # container's memory: 24g+4g+4g+1g do not fit.
+    "--use-native-allocator": None,
     "--cluster": None,
     "--storage-tier": None,
     "--memory": "24g",
