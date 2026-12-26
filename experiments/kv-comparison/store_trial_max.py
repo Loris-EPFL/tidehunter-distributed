@@ -17,7 +17,7 @@ import shlex
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import fleet_app_hosts
@@ -44,6 +44,54 @@ LOADS = (
     Load("group16", "read", 16, store_trial.GROUP_KEYS, BATCH_CALLERS),
     Load("put1", "write", None, None, SINGLE_CALLERS),
 )
+
+
+@dataclass(frozen=True)
+class Fixed:
+    """A load run `FIXED_REPEATS` times as it is, without a search."""
+    name: str
+    operation: str  # "read", "write" or "mixed" (half of each)
+    callers: int  # total; the workers that serve an offered rate
+    zipf: float | None = None
+    # Offered rate: the share `share` of the maximum of the load `of`, or `rate`
+    # calls per second where that is well below this store's maximum.
+    of: str | None = None
+    share: float | None = None
+    rate: int | None = None
+
+
+ZIPF_EXPONENT = 0.99
+# Enough that the client's concurrency does not set an offered load's latency.
+LATENCY_WORKERS = 512
+SHARES = (("p50", 0.5), ("p80", 0.8))
+# One rate for every store: a share of each store's own maximum is another load
+# for each.
+COMMON_RATES = {"get1": 200_000, "put1": 80_000}
+COMMON_BELOW = 0.95
+
+
+def _latency(of, operation):
+    return (tuple(Fixed(f"lat-{of}-{tag}", operation, LATENCY_WORKERS, of=of, share=share)
+                  for tag, share in SHARES)
+            + (Fixed(f"lat-{of}-common", operation, LATENCY_WORKERS, of=of,
+                     rate=COMMON_RATES[of]),))
+
+
+FIXED = (Fixed("zipf-get1", "read", 64, zipf=ZIPF_EXPONENT),
+         *_latency("get1", "read"),
+         Fixed("zipf-mixed", "mixed", 64, zipf=ZIPF_EXPONENT),
+         *_latency("put1", "write"))
+FIXED_SECONDS = 60
+FIXED_REPEATS = 2
+# The kinds of call a cell may hold, as its mix and histograms name them.
+OPERATIONS = ("read", "get_many", "put", "put_batch")
+NOTES = (
+    f"Zipfian {ZIPF_EXPONENT}: rank is the key id, so the hot keys are the ids written first in "
+    "the fill, together; keys are hashed, so they are spread over the servers",
+    "latency at an offered rate: from each call's planned start to its return; a call is handed "
+    "from its process's pacing threads to a worker (the closed-loop cells call from the caller's "
+    "own thread)",
+)
 SECONDS = 30
 # A doubling of the callers that brings less than this counts as flat.
 GAIN = 1.05
@@ -64,7 +112,10 @@ RULE = (f"per load, {SECONDS} s steps of rising total callers until two doubling
         f"(at most {REPEAT_TRIES} tries); the maximum is the median of those {REPEATS}. A call "
         f"that fails, times out, is rejected or returns a wrong value makes its cell unusable. "
         f"The maximum is marked 'client still full' when a client machine was above {FULL:.0%} "
-        f"CPU on average over the repeats")
+        f"CPU on average over the repeats. The Zipfian loads and the latency at offered rates "
+        f"({', '.join(f'{share:.0%}' for _, share in SHARES)} of the store's own maximum and one "
+        f"common rate, run only below {COMMON_BELOW:.0%} of that maximum) are {FIXED_REPEATS} "
+        f"runs of {FIXED_SECONDS} s each")
 
 PROCESSES_PER_MACHINE = 4
 CALLERS_PER_PROCESS = 64
@@ -72,6 +123,9 @@ CLIENT_MACHINES = 2
 # z4m-highmem-16; `server_nic_gbit` of a job's settings overrides it.
 NIC_GBIT = 32
 MAX_SESSIONS = 6
+# The client's largest: arrivals wait here while every worker is busy, and a
+# call that finds no room ends the cell.
+QUEUE_CAPACITY = 65536
 # How long the other processes get to reach their gate after one failed.
 FAILURE_GRACE_SECONDS = 90
 # Beyond a cell's seconds, for its drain and the collection of its results.
@@ -96,9 +150,19 @@ def cell_of(load, callers, seconds, name):
     return cell
 
 
-def plan(loads, seconds):
-    """Every cell a session of `loads` may run, in gate order, and per name its
-    `(load, callers, kind, number)`."""
+def fixed_cell(fixed, seconds, name):
+    cell = {**store_trial._cell(fixed.operation, fixed.callers, seconds), "name": name}
+    if fixed.zipf:
+        cell["distribution"] = {"zipf": {"exponent": fixed.zipf}}
+    if fixed.of:
+        # The gate gives the rate, which the maximum decides.
+        cell["offered_ops_per_second"] = 1.0
+    return cell
+
+
+def plan(loads, seconds, fixed=(), fixed_seconds=FIXED_SECONDS):
+    """Every cell a session of `loads` and `fixed` may run, in gate order, and
+    per name its `(load, callers, kind, number)`, or `(fixed, number)`."""
     cells, table = [], {}
     for load in loads:
         for kind, tries in (("s", SEARCH_TRIES), ("r", REPEAT_TRIES)):
@@ -107,7 +171,61 @@ def plan(loads, seconds):
                     name = cell_name(load, callers, kind, number)
                     cells.append(cell_of(load, callers, seconds, name))
                     table[name] = (load, callers, kind, number)
+    for number in range(1, FIXED_REPEATS + 1):
+        for found in fixed:
+            name = f"max-{found.name}-r{number}"
+            cells.append(fixed_cell(found, fixed_seconds, name))
+            table[name] = (found, number)
     return cells, table
+
+
+def load_named(name):
+    return next(load for load in LOADS if load.name == name)
+
+
+def offered_rate(fixed, records):
+    """`(calls per second, None)` of a load with an offered rate, or `(None,
+    why it is not run)`. `records` are all loads' records by name."""
+    maximum = summarize(load_named(fixed.of), records[fixed.of]).get("calls_per_second")
+    if maximum is None:
+        return None, f"no maximum of {fixed.of}"
+    if fixed.rate is None:
+        return fixed.share * maximum, None
+    if fixed.rate > COMMON_BELOW * maximum:
+        return None, (f"{fixed.rate} calls/s are above {COMMON_BELOW:.0%} of this store's "
+                      f"maximum of {maximum:.0f}")
+    return float(fixed.rate), None
+
+
+def fixed_pending(fixed, records):
+    """Whether `fixed` has a run left that a later session could make."""
+    if len(records[fixed.name]) >= FIXED_REPEATS:
+        return False
+    if not fixed.of or wanted(load_named(fixed.of), records[fixed.of]):
+        return True
+    return offered_rate(fixed, records)[0] is not None
+
+
+def summarize_fixed(fixed, records):
+    """What the runs of `fixed` gave: rates and latencies, or why there is none."""
+    runs = records[fixed.name]
+    valid = [found for found in runs if found["status"] == "valid"]
+    result = {"cells": [found["name"] for found in runs],
+              "statuses": [found["status"] for found in runs]}
+    if fixed.of:
+        rate, reason = offered_rate(fixed, records)
+        if reason:
+            return {**result, "no_result": reason}
+        result["offered_calls_per_second"] = rate
+    if not valid:
+        return {**result, "no_result": "no valid run"}
+    result["calls_per_second"] = [found["rate"] for found in valid]
+    result["latency"] = {
+        operation: {key: [found["latency"][operation][key] for found in valid]
+                    for key in valid[0]["latency"][operation]}
+        for operation in valid[0]["latency"]}
+    result["full"] = sorted({line for found in valid for line in found["full"]})
+    return result
 
 
 def best(records):
@@ -216,11 +334,25 @@ def full_resources(record, server_nic_gbit):
     return found
 
 
-def measure(load, parts, machine_of, value_size):
+def percentiles(histogram):
+    return {"p50_ns": two_clients.quantile(histogram, 50, 100),
+            "p99_ns": two_clients.quantile(histogram, 99, 100),
+            "p999_ns": two_clients.quantile(histogram, 999, 1000),
+            "max_ns": histogram["max_ns"]}
+
+
+def measure(parts, machine_of, value_size):
     """The record of one cell from its processes' `cells.json` entries; process
     `i` ran on client machine `machine_of[i]`."""
     merged = two_clients.merge_cell(parts)
-    keys_per_call = load.batch or 1
+    for key in ("distribution", "offered_ops_per_second"):
+        if key in parts[0]:
+            merged[key] = parts[0][key]
+    offered = "offered_ops_per_second" in merged
+    if offered:
+        merged["offered_ops_per_second"] = sum(part["offered_ops_per_second"] for part in parts)
+    operations = [name for name in OPERATIONS if merged["mix"].get(name)]
+    keys_per_call = merged["batch_size"] if operations[0] in ("get_many", "put_batch") else 1
     record = {"keys_per_call": keys_per_call,
               "errors": merged.get("errors_or_wrong_values", 0),
               "timeouts": merged.get("timeouts_or_unknown_mutations", 0),
@@ -234,23 +366,29 @@ def measure(load, parts, machine_of, value_size):
         used = [store_trial.client_cores(part)
                 for part, on in zip(parts, machine_of) if on == machine]
         row["process_cores"] = None if None in used else round(sum(used), 2)
-    operation = ("get_many" if load.batch else "read") if load.operation == "read" else "put"
-    histogram = merged["histograms"][f"{operation}.api.success"]
+    # At an offered rate the latency runs from the planned start of each call.
+    kind = "response" if offered else "api"
+    latency = {name: percentiles(merged["histograms"][f"{name}.{kind}.success"])
+               for name in operations}
     rate = merged["succeeded"] * 1e9 / merged["exposure_ns"]
     shared = overlap(parts)
-    caller_time = sum(part["exposure_ns"] * part["concurrency"] for part in parts)
     record.update(
-        rate=rate, values_per_second=rate * keys_per_call,
-        p50_ns=two_clients.quantile(histogram, 50, 100),
-        p99_ns=two_clients.quantile(histogram, 99, 100),
-        p999_ns=two_clients.quantile(histogram, 999, 1000), max_ns=histogram["max_ns"],
-        overlap=round(shared, 4),
-        share_in_calls=sum(store_trial.time_inside_calls(part)
-                           * part["exposure_ns"] * part["concurrency"]
-                           for part in parts) / caller_time,
+        rate=rate, values_per_second=rate * keys_per_call, latency=latency,
+        **latency[operations[0]], overlap=round(shared, 4),
         payload_gbit_s=rate * keys_per_call * (value_size + store_trial.KEY_BYTES) * 8 / 1e9,
         started_unix_s=max(part["started_unix_s"] for part in parts),
         ended_unix_s=min(part["started_unix_s"] + part["exposure_ns"] / 1e9 for part in parts))
+    if offered:
+        record["offered_calls_per_second"] = merged["offered_ops_per_second"]
+        # From the planned start until a worker began the call.
+        for name in operations:
+            latency[name]["wait_p99_ns"] = two_clients.quantile(
+                merged["histograms"][f"{name}.scheduling.success"], 99, 100)
+    else:
+        caller_time = sum(part["exposure_ns"] * part["concurrency"] for part in parts)
+        record["share_in_calls"] = sum(store_trial.time_inside_calls(part)
+                                       * part["exposure_ns"] * part["concurrency"]
+                                       for part in parts) / caller_time
     bad = record["errors"] or record["timeouts"] or record["rejected"]
     record["status"] = ("error" if bad else "overlap" if shared < MIN_OVERLAP else "valid")
     return record, merged
@@ -272,7 +410,7 @@ def split(config, index, processes):
         part["phases"]["key_range"] = [keys * index // processes,
                                        keys * (index + 1) // processes]
     part["execution"].update(concurrency=callers, client_shards=callers,
-                             queue_capacity=max(128, 2 * callers), generator_stream=index)
+                             queue_capacity=QUEUE_CAPACITY, generator_stream=index)
     part["phases"]["cell_gate_stdio"] = True
     return part
 
@@ -453,8 +591,8 @@ class MaxRun:
     def __init__(self, controller, job, hosts, options, directory, api_module, receipt,
                  judge_memory, before_writes):
         settings = job["max_throughput"] if isinstance(job["max_throughput"], dict) else {}
-        if "seconds" in settings and "test_limits" not in job:
-            raise ValueError("only a rehearsal shortens the cells")
+        if settings.keys() & {"seconds", "fixed_seconds", "common_rates"} and "test_limits" not in job:
+            raise ValueError("only a rehearsal changes the cells")
         kind = store_trial.STORES[job["store"]]["kind"]
         if kind == "single":
             raise ValueError("the single-node engine has no client to add")
@@ -464,19 +602,25 @@ class MaxRun:
         self.directory, self.api, self.receipt = directory, api_module, receipt
         self.judge_memory, self.before_writes, self.kind = judge_memory, before_writes, kind
         self.seconds = settings.get("seconds", SECONDS)
+        self.fixed_seconds = settings.get("fixed_seconds", FIXED_SECONDS)
+        common = settings.get("common_rates", COMMON_RATES)
+        self.fixed = tuple(replace(found, rate=common[found.of]) if found.rate else found
+                           for found in FIXED)
         self.server_nic_gbit = settings.get("server_nic_gbit", NIC_GBIT)
-        self.records = {load.name: [] for load in LOADS}
+        self.records = {load.name: [] for load in (*LOADS, *FIXED)}
         self.sessions = 0
         self.exported = 0
-        self.report = {"rule": RULE, "loads": {}, "cells": [], "errors": []}
+        self.report = {"rule": RULE, "notes": list(NOTES), "loads": {}, "fixed": {},
+                       "cells": [], "errors": []}
         receipt["max_throughput"] = self.report
 
     def reads(self):
-        self._guarded(lambda: self._loads([load for load in LOADS if load.operation == "read"]))
+        self._guarded(lambda: self._loads(("read",)))
 
     def writes(self):
+        """The loads that write, mixed ones among them."""
         self._guarded(self._default_server_link)
-        self._guarded(lambda: self._loads([load for load in LOADS if load.operation == "write"]))
+        self._guarded(lambda: self._loads(("write", "mixed")))
         self._guarded(self._read_back)
 
     def _default_server_link(self):
@@ -501,12 +645,16 @@ class MaxRun:
             self.report["errors"].append(text)
             print(f"store-trial {self.job['case_id']}: max throughput: {text}", flush=True)
 
-    def _loads(self, loads):
+    def _loads(self, operations):
+        """Every load of these operations, in as many sessions as errors need."""
+        loads = [load for load in LOADS if load.operation in operations]
+        fixed = [found for found in self.fixed if found.operation in operations]
         for _ in range(MAX_SESSIONS):
             pending = [load for load in loads if wanted(load, self.records[load.name])]
-            if not pending:
+            left = [found for found in fixed if fixed_pending(found, self.records)]
+            if not pending and not left:
                 break
-            self._session(pending)
+            self._session(pending, left)
         else:
             self.report["errors"].append(f"gave up after {MAX_SESSIONS} sessions")
         for load in loads:
@@ -515,6 +663,8 @@ class MaxRun:
             print(f"store-trial {self.job['case_id']}: max {load.name}: "
                   + (found.get("no_maximum") or f"{found['calls_per_second']:.0f} calls/s at "
                                                f"{found['callers']} callers"), flush=True)
+        for each in fixed:
+            self.report["fixed"][each.name] = summarize_fixed(each, self.records)
 
     def _machines(self, directory, processes):
         """Per process its `two_clients.Machine` and its client machine number."""
@@ -581,18 +731,34 @@ class MaxRun:
             raise CaseError(f"the read-back failed: {logs[-2000:]}")
         raise RuntimeError(f"the clients ended before their first cell: {logs[-2000:]}")
 
-    def _session(self, loads):
-        cells, table = plan(loads, self.seconds)
+    def _go(self, entry, name):
+        """What the gate of `name` is answered: `None` to skip it, else the line's
+        rest after `go`, with the calls per second of one process where the cell
+        offers a rate."""
+        if isinstance(entry[0], Load):
+            load = entry[0]
+            return name if wanted(load, self.records[load.name]) == name else None
+        fixed, number = entry
+        if len(self.records[fixed.name]) != number - 1:
+            return None
+        if not fixed.of:
+            return name
+        rate, _ = offered_rate(fixed, self.records)
+        processes = 1 if self.kind == "tidehunter" else CLIENT_MACHINES * PROCESSES_PER_MACHINE
+        return None if rate is None else f"{name} {rate / processes!r}"
+
+    def _session(self, loads, fixed):
+        cells, table = plan(loads, self.seconds, fixed, self.fixed_seconds)
         session, directory, machines, numbers, deadline = self._open(cells)
         client_machines = [machines[numbers.index(number)] for number in sorted(set(numbers))]
         script = (Path(self.controller.config["repository_root"])
                   / "experiments/kv-comparison/store_trial_max_sample.py")
         running, samples, merged_cells, over, writing = None, None, [], None, False
+        by_name = {cell["name"]: cell for cell in cells}
         try:
             seconds = deadline
             for name in [*table, None]:
                 status = session.wait(name, seconds)
-                seconds = self.seconds + CELL_DRAIN_SECONDS
                 if running is not None:
                     merged_cells.append(self._record(session, directory, running, table[running],
                                                      numbers, samples, over))
@@ -606,19 +772,22 @@ class MaxRun:
                         self._ended_early(directory, session)
                     session.live()
                     return
-                load = table[name][0]
-                if wanted(load, self.records[load.name]) != name:
+                answer = self._go(table[name], name)
+                if answer is None:
                     session.answer("skip", name)
                     continue
-                if load.operation == "write" and not writing:
+                cell = by_name[name]
+                if (cell["mix"]["put"] or cell["mix"]["put_batch"]) and not writing:
                     writing = True
                     self._start_writes(directory)
-                lead = max(0.2, self.seconds / 10)
+                length = cell["seconds"]
+                seconds = length + CELL_DRAIN_SECONDS
+                lead = max(0.2, length / 10)
                 now = time.time()
                 first = samples is None
                 samples = Samples(self.hosts, client_machines, script, now + lead,
-                                  now + self.seconds - lead)
-                session.answer("go", name)
+                                  now + length - lead)
+                session.answer("go", answer)
                 running = name
                 if first:
                     over = self._judge(f"in the first row of {directory.name}")
@@ -635,15 +804,19 @@ class MaxRun:
             Path(store_trial_case.relocation_start_file(self.job)).touch()
 
     def _record(self, session, directory, name, entry, numbers, samples, over):
-        load, callers, kind, number = entry
+        if isinstance(entry[0], Load):
+            load, callers, kind, number = entry
+        else:
+            load, number = entry
+            callers, kind = load.callers, "f"
         session.live()
         parts = [process.entry(name) for process in session.processes]
         if None in parts:
             record = {"status": "error", "error": "a client process left no result",
-                      "clients": [], "servers": [], "keys_per_call": load.batch or 1}
+                      "clients": [], "servers": []}
             merged = {"name": name, "error": record["error"]}
         else:
-            record, merged = measure(load, parts, numbers, self.job["value_size"])
+            record, merged = measure(parts, numbers, self.job["value_size"])
         record = {"name": name, "load": load.name, "callers": callers, "kind": kind,
                   "number": number, "session": directory.name, **record}
         samples.attach(record)
@@ -709,7 +882,8 @@ def add_cases(cases, fleet_fields, keys_of, relocation_interval_seconds):
         size, build = cases[planned]
 
         def replacing(build=build, name=f"max-{suffix}"):
-            return tuple((name, store, keys, cells, {**extra, "max_throughput": True}, more)
+            added = {"max_throughput": True, "restart_test": True}
+            return tuple((name, store, keys, cells, {**extra, **added}, more)
                          for _, store, keys, cells, extra, more in build())
 
         cases[f"max-{suffix}"] = (size, replacing)
@@ -717,7 +891,7 @@ def add_cases(cases, fleet_fields, keys_of, relocation_interval_seconds):
     for suffix, (store, fields) in CASES.items():
         name = f"max-{suffix}"
         tidehunter = store_trial.STORES[store]["kind"] == "tidehunter"
-        extra = {"max_throughput": True, **fields}
+        extra = {"max_throughput": True, "restart_test": True, **fields}
         if tidehunter:
             extra["relocation"] = {"interval_seconds": relocation_interval_seconds,
                                    "after_cells": NO_RELOCATION_BY_THE_CASE}
@@ -739,4 +913,5 @@ def extra_seconds(job):
     key back, and the cells."""
     reopen = job["keys"] // max(1, job["fill_floor_keys_per_second"]) + 900
     cells = sum(len(load.callers) + REPEATS for load in LOADS)
-    return 3 * reopen + cells * (SECONDS + 30) + 900
+    fixed = len(FIXED) * FIXED_REPEATS
+    return 3 * reopen + cells * (SECONDS + 30) + fixed * (FIXED_SECONDS + 30) + 900
