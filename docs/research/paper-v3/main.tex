@@ -1085,8 +1085,8 @@ in memory, on larger machines that give it up to
 \val{c4.mem.valkey.server}~GiB each; its server processes held
 \val{c4.mem.valkey.rss.total}~GiB of resident memory in total, about
 \val{c4.mem.valkey.rss.server}~GiB each. It is a reference. For batched reads we
-also run TideHunter from the page cache, on Valkey's machines with its memory
-limit. One client program drives every store with the same keys and calls and
+also run TideHunter from the page cache, on Valkey's machines with the same
+memory limit per server, page cache included. One client program drives every store with the same keys and calls and
 checks every value it reads. Each case runs three times for 60~seconds, and we report the
 median.\caveat{No store's row is final until it is complete in the fairness
 audit.}

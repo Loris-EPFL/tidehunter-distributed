@@ -424,8 +424,10 @@ SETTINGS_4K = {
     "c4.keys": "87.9", "c4.gb": "360", "c4.mem.fleet": "120", "c4.mem.single": "114",
     "c4.cellkeys": "700", "c4.snapshot.gib": "8", "c4.limited.pct": "95",
     "c4.equal.pct": "10", "c4.reclaim.pct": "5", "c4.reclaim.long.pct": "100",
-    # Valkey's memory limit per server, z4m-highmem-32 (store_trial.py); the
-    # page-cache run of TideHunter uses the same.
+    # Valkey's memory limit per server, z4m-highmem-32 (store_trial.py). The
+    # page-cache run of TideHunter gives each owner the same, page cache
+    # included, by reserving the rest of the host as huge pages
+    # (store_matrix.py PAGE_CACHE_OWNER_MIB, store_trial_host.py reserve).
     "c4.mem.valkey.server": "205",
 }
 # Measured outside the result rows, reported by Main on 26 December and not yet
