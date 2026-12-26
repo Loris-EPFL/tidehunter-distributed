@@ -25,6 +25,8 @@
    "fair_store_matrix_05": "Approved by Main for the user. Real spending of the whole store comparison, the trial included, stays at most USD 2000 (user, 2026-12-25 22:10: use the budget needed; a technical guard against runaway spending; campaign stop USD 4485 = 2485 + 2000). A GO sets this fleet's watch_stop_usd to 2000; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_06": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2000 (user, 2026-12-25 22:10: use the budget needed; a technical guard against runaway spending; campaign stop USD 4485 = 2485 + 2000). A GO sets this fleet's watch_stop_usd to 2000; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_reloc-tcp": "Approved by Main for the user (2026-12-25 evening): memory-only and relocation rows of TideHunter. Real spending of the whole store comparison stays at most USD 2000.",
+   "fair_store_matrix_garnet-two": "Approved by Main for the user (2026-12-26 13:00): the client-limited single writes with two client machines. Real spending of the whole store comparison stays at most USD 2000.",
+   "fair_store_matrix_aerospike-two": "Approved by Main for the user (2026-12-26 13:00): the client-limited single writes with two client machines. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_matrix_reloc-tcp-loss": "Approved by Main for the user (2026-12-26): find why TideHunter's NVMe/TCP reads lose packets, at most USD 20. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_matrix_memory-kvrocks": "Approved by Main for the user (2026-12-25 evening): the memory-only rows of TideHunter and Kvrocks with the leaner client. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_matrix_tikv-two": "Approved by Main for the user (2026-12-25 22:10): TiKV with two client machines. Real spending of the whole store comparison stays at most USD 2000.",
@@ -90,6 +92,14 @@
     "watch_stop_usd": 0.0
    },
    "fair_store_matrix_reloc-tcp": {
+    "cap_usd": 2000.0,
+    "watch_stop_usd": 2000.0
+   },
+   "fair_store_matrix_garnet-two": {
+    "cap_usd": 2000.0,
+    "watch_stop_usd": 2000.0
+   },
+   "fair_store_matrix_aerospike-two": {
     "cap_usd": 2000.0,
     "watch_stop_usd": 2000.0
    },

@@ -2,6 +2,7 @@
 
     python3 store_matrix.py            prints the case list and the cost table
 """
+import re
 import store_trial
 
 REPEATS = 3
@@ -215,6 +216,21 @@ def _tikv_two():
     return (("tikv-two", "tikv", keys_of("tikv", 4096), cells_of(4096, "tikv"), {}, ()),)
 
 
+# The stores whose single writes were client-limited: one client machine spent
+# under 95% of its callers' time inside their calls.
+TWO_CLIENT_WRITE_STORES = ("aerospike", "garnet")
+
+
+def _two_writes(store):
+    """The single writes of the matrix at 16 to 64 callers, driven from two
+    application machines."""
+    def cases():
+        cells = [found for found in cells_of(4096, store)
+                 if re.fullmatch(r"write-c(16|32|64)-r\d+", found["name"])]
+        return ((f"{store}-two", store, keys_of(store, 4096), cells, {"clients": 2}, ()),)
+    return cases
+
+
 # The batched reads that run again with 16 reader threads per call.
 SINGLE_WIDE_CELLS = ("read-c16-b16", "read-c16-b64", "read-c16-g16", "read-c16-g64")
 
@@ -287,6 +303,8 @@ def _valkey():
 CUSTOM_FLEET_FIELDS = {"valkey": {"storage_machine": "z4m-highmem-32"},
                        "tikv-two": {"application_hosts": 2},
                        "single": {"hosts": FLEET_VMS["single"], "owners": 1, "backend": "native"}}
+CUSTOM_FLEET_FIELDS.update({f"{store}-two": {"application_hosts": 2}
+                            for store in TWO_CLIENT_WRITE_STORES})
 
 
 def _kvrocks_4k():
@@ -502,6 +520,10 @@ def _reloc_tcp_loss():
 CUSTOM_CASES["reloc-tcp-loss"] = (4096, _reloc_tcp_loss)
 
 
+CUSTOM_CASES.update({f"{store}-two": (4096, _two_writes(store))
+                     for store in TWO_CLIENT_WRITE_STORES})
+
+
 def custom_jobs(selection, name):
     import store_trial_case
     value_size, cases = CUSTOM_CASES[name]
@@ -515,6 +537,8 @@ def custom_jobs(selection, name):
             job["settings_override"] = {**SIZE_SETTINGS.get(store, {}), **job["settings_override"]}
             if store == "tikv":
                 job["clients"] = 2
+        if extra.get("clients"):
+            job["settings_override"] = {**job["settings_override"], **SIZE_SETTINGS.get(store, {})}
         job = store_trial_case.reopened({**job, **extra})
         if label == "tikv-two":
             import tikv_two
