@@ -208,10 +208,12 @@ def _reloc_tcp():
     tcp = cells_of(4096, "tidehunter-tcp")
     reading = sum(1 for found in tcp
                   if not (found["mix"]["put"] or found["mix"]["put_batch"]))
-    return (("tidehunter-tcp", "tidehunter-tcp", keys_of("tidehunter-tcp", 4096), tcp,
-             relocation(reading), ()),
-            ("memory-grouped", "tidehunter", MEMORY_KEYS, memory, {}, faster),
-            ("relocation", "tidehunter", keys_of("tidehunter", 4096), writes, relocation(0), ()))
+    # TCP comes last: a fleet ends at its first failed case, and a TCP fill has
+    # twice stopped a fleet.
+    return (("memory-grouped", "tidehunter", MEMORY_KEYS, memory, {}, faster),
+            ("relocation", "tidehunter", keys_of("tidehunter", 4096), writes, relocation(0), ()),
+            ("tidehunter-tcp", "tidehunter-tcp", keys_of("tidehunter-tcp", 4096), tcp,
+             relocation(reading), ()))
 
 
 def _tikv_two():
