@@ -825,19 +825,31 @@ def trial(arguments):
             rows.append({"setting": label, "c1_us": round(1e6 / c1), "c64_per_second": round(c64),
                          "b16_values_per_second": round(b16 * 16), "write_c64_per_second": round(write)})
             note(sweep=rows)
-            return math.prod(rates.values()) ** (1 / len(rates))
+            each = [c1, c64, b16, write]
+            return math.prod(each) ** (1 / len(each)), each
 
         best = settings
-        first, second = measure(0, SWEEP[0][0], best), measure(1, SWEEP[0][0] + ", again", best)
+        first, one = measure(0, SWEEP[0][0], best)
+        second, two = measure(1, SWEEP[0][0] + ", again", best)
         best_score = max(first, second)
         # A change counts only above what the same settings differ by.
         gain = max(SWEEP_GAIN, best_score / min(first, second))
+        spread = [max(SWEEP_GAIN, max(pair) / min(pair)) for pair in zip(one, two)]
         for number, (label, change) in enumerate(SWEEP[1:], 2):
             candidate = {**best, **change}
-            score = measure(number, label, candidate)
+            score, _ = measure(number, label, candidate)
             rows[-1]["taken"] = score > best_score * gain
             if rows[-1]["taken"]:
                 best, best_score = candidate, score
+        if best != settings:
+            # Once more, back to back: the winner stays only if it wins again
+            # and no cell falls by more than the base runs differed.
+            base_score, base = measure(len(rows), SWEEP[0][0] + ", to confirm", settings)
+            score, won = measure(len(rows), "winner, to confirm", best)
+            rows[-1]["taken"] = (score > base_score * gain
+                                 and all(new * noise >= old for new, old, noise in zip(won, base, spread)))
+            if not rows[-1]["taken"]:
+                best = settings
         note(sweep=rows, sweep_gain_needed=round(gain, 3), settings=best)
         return best
 
