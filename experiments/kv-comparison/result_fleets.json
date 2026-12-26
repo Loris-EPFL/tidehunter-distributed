@@ -7,6 +7,12 @@
         "C4096-tidehunter-main": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["relocation requested every 10 s from the first write on"], "freed": "1.03 TB of 2.09 TB written in the 30 min overwrite at 5 %, 2.19 of 2.32 TB at 100 %"}
       }
     },
+    "out-mtidehunter-memory-1702": {
+      "why": "TideHunter reads from the owners' page cache on Valkey's machines (d197f506), 205 GiB per owner, 3 rounds; every cell read 0 bytes from SSD (the residency sample showed 96.8 % resident, below the harness line, so its own mark is set)",
+      "cases": {
+        "C4096-tidehunter-memory": {"store": "TideHunter", "variant": "page cache", "transport": "NVMe-oF/RDMA", "series": "th-pagecache", "use": ["callers", "batches", "grouped"], "marks": ["page cache on Valkey machines, 205 GiB per owner", "0 bytes read from SSD"]}
+      }
+    },
     "out-mreloc-tcp-1011": {
       "why": "TideHunter over TCP on rdma0 (2800ada5); fleet failed, partial cells; reads and batches 3 rounds, writes 1",
       "cases": {
@@ -105,8 +111,7 @@
   "pending": {
     "out-msingle-1k-1134": "single-node 1 KiB, running",
     "tidehunter-tcp": "TideHunter over TCP, full matrix with wq_unbound=1 on the client, reads also with fq on the owners (-fq cells become series th-tcp-fq; replaces mreloc-tcp-1011)",
-    "tikv-two": "TiKV with two client machines",
-    "tidehunter-memory": "TideHunter reads from the page cache on Valkey's machines (series th-pagecache)"
+    "tikv-two": "TiKV with two client machines"
   },
   "excluded": {
     "out-m01-1329": "superseded by mtidehunter-main-1512",
