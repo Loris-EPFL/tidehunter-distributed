@@ -180,7 +180,7 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
         if suffix == "fq":
             # The reads repeated with `fq` on the servers are a row of their own.
             series, suffix, cell = series + "-fq", "", key.removesuffix("-fq")
-            variant = "fq on the owners"
+            variant = "single root fq on the owners"
         rows.append({
             "store": spec["store"], "transport": spec["transport"],
             "value_bytes": value_bytes, "cell": cell,

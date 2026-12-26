@@ -20,10 +20,10 @@
         "C65536-tidehunter": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["callers", "batches", "sizes"], "marks": ["default settings", "relocation requested every 10 s from the first write on"]}
       }
     },
-    "out-mreloc-tcp-1011": {
-      "why": "TideHunter over TCP on rdma0 (2800ada5); fleet failed, partial cells; reads and batches 3 rounds, writes 1",
+    "out-mtidehunter-tcp-1825": {
+      "why": "TideHunter over NVMe/TCP (d197f506), nvme_tcp wq_unbound=1 on the client, 3 rounds; the reads once more with a single root fq on the owners; 30 min overwrite; replaces the failed mreloc-tcp-1011",
       "cases": {
-        "C4096-tidehunter-tcp": {"store": "TideHunter", "transport": "NVMe-oF/TCP", "series": "th-tcp", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["provisional (fleet failed)"]}
+        "C4096-tidehunter-tcp-main": {"store": "TideHunter", "transport": "NVMe-oF/TCP", "series": "th-tcp", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["wq_unbound=1 on the client"]}
       }
     },
     "out-mrelocation-2045": {
@@ -117,10 +117,10 @@
   },
   "pending": {
     "out-msingle-1k-1134": "single-node 1 KiB, running",
-    "tidehunter-tcp": "TideHunter over TCP, full matrix with wq_unbound=1 on the client, reads also with fq on the owners (-fq cells become series th-tcp-fq; replaces mreloc-tcp-1011)",
     "tikv-two": "TiKV with two client machines"
   },
   "excluded": {
+    "out-mreloc-tcp-1011": "failed fleet, superseded by mtidehunter-tcp-1825",
     "out-m01-1329": "superseded by mtidehunter-main-1512",
     "out-mreloc-tcp-0537": "failed fleet, superseded by mtidehunter-main-1512",
     "out-mreloc-tcp-loss-1339": "TCP stall diagnosis with settings changed live, not a matrix",
