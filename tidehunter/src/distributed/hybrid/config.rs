@@ -26,8 +26,9 @@
 //! The index blob cache rows (`index_blob_cache_bytes`,
 //! `index_blob_cache_min_bytes`) pass through unchanged and drive the same
 //! [`crate::index_blob_cache::IndexBlobCache`] in the hybrid loader: the
-//! coordinator's index WAL is the native index WAL, so its blobs age out of
-//! the mmap window in the same way.
+//! coordinator's index WAL is the native index WAL, so a blob that ages out of
+//! the mmap window is cached in the same way. The default window
+//! ([`INDEX_MAPS`]) keeps every live fragment mapped, so none ages out.
 
 use crate::compressed_batch::BatchCodec;
 use crate::config::Config;
@@ -39,11 +40,23 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::time::Duration;
 
+/// The default `max_index_maps`: index WAL fragments the coordinator may keep
+/// mapped. A lookup `pread`s the blob of a fragment that is not mapped, so the
+/// window covers every live fragment instead of Sui's 3 maps, which hold the
+/// writer's fragment and its lookahead only.
+///
+/// It is a bound, not an allocation: the mapper maps a fragment when the writer
+/// reaches it, or at open when it holds live data, and drops the maps of a file
+/// before it deletes it. At 1 GiB fragments it covers 1 TiB of index WAL. Each
+/// GiB read through the mappings takes about 2 MiB of page tables.
+const INDEX_MAPS: usize = 1024;
+
 /// Index configuration of one hybrid coordinator database.
 ///
 /// Defaults are Sui's production values from `tidehunter_util::thdb_config`
-/// (1 GiB fragments, 8 index maps, 1,024 dirty keys, 8 GiB root cadence,
-/// 7.5 GiB unload threshold, 4 flusher threads, 10 GiB index WAL files).
+/// (1 GiB fragments, 8 maps, 1,024 dirty keys, 8 GiB root cadence, 7.5 GiB
+/// unload threshold, 4 flusher threads, 10 GiB index WAL files), except the
+/// index window, [`INDEX_MAPS`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HybridIndexConfig {
@@ -109,7 +122,7 @@ impl Default for HybridIndexConfig {
         Self {
             frag_size: 1024 * 1024 * 1024,
             max_maps: 8,
-            max_index_maps: Some(3),
+            max_index_maps: Some(INDEX_MAPS),
             max_dirty_keys: 1024,
             l0_max_entries: None,
             snapshot_written_bytes: 8 * 1024 * 1024 * 1024,

@@ -3,14 +3,19 @@
 use super::HybridIndexConfig;
 use crate::compressed_batch::BatchCodec;
 use crate::config::Config;
+use crate::context::ReadType;
+use crate::metrics::Metrics;
+use crate::wal::layout::WalKind;
+use crate::wal::position::{WalFileId, WalPosition};
+use crate::wal::{PreparedWalWrite, Wal, WalWriter};
 use std::time::Duration;
 
 #[test]
-fn defaults_are_suis_production_values() {
+fn defaults_are_suis_production_values_but_the_index_window() {
     let config = HybridIndexConfig::default();
     assert_eq!(config.frag_size, 1024 * 1024 * 1024);
     assert_eq!(config.max_maps, 8);
-    assert_eq!(config.max_index_maps, Some(3));
+    assert_eq!(config.max_index_maps, Some(1024));
     assert_eq!(config.max_dirty_keys, 1024);
     assert_eq!(config.snapshot_written_bytes, 8 * 1024 * 1024 * 1024);
     assert_eq!(
@@ -29,6 +34,70 @@ fn defaults_are_suis_production_values() {
     assert!(config.metrics_enabled);
     assert_eq!(config.memory_gauge_interval_secs, 0);
     assert!(!config.batch_compression_requested());
+}
+
+/// With the default window a lookup reads every live index fragment through
+/// its mapping: while the writer advances, after a reopen and after further
+/// writes. A deleted file loses its maps.
+#[test]
+fn the_default_index_window_keeps_live_fragments_mapped() {
+    // Four frames of 1,000 bytes fill a fragment, four fragments a file.
+    const FRAGMENT: u64 = 4096;
+    let layout = HybridIndexConfig {
+        frag_size: FRAGMENT,
+        wal_file_size: 4 * FRAGMENT,
+        ..HybridIndexConfig::default()
+    }
+    .to_native_config()
+    .wal_layout(WalKind::Index);
+    let dir = tempdir::TempDir::new("hybrid-index-maps").unwrap();
+    let write = |writer: &WalWriter, frames: usize| -> Vec<WalPosition> {
+        let positions = (0..frames)
+            .map(|_| {
+                writer
+                    .write(&PreparedWalWrite::new(&vec![7u8; 1000]))
+                    .unwrap()
+                    .into_wal_position()
+            })
+            .collect();
+        // The mapper has handled every finalized fragment before the reads.
+        writer.wal_tracker_barrier();
+        writer.gc(0).unwrap();
+        positions
+    };
+    let assert_mapped = |wal: &Wal, positions: &[WalPosition], when: &str| {
+        for &position in positions {
+            let read = wal.random_reader_at(position, 0).unwrap().read_type();
+            assert_eq!(
+                read,
+                ReadType::Mapped,
+                "{when}: fragment {}",
+                position.offset() / FRAGMENT
+            );
+        }
+    };
+
+    let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+    let writer = wal.writer_after(None).unwrap();
+    let mut live = write(&writer, 48);
+    assert_mapped(&wal, &live, "while the writer advances");
+    drop(writer);
+    drop(wal);
+
+    let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+    let writer = wal
+        .writer_after_premapped(live.last().copied(), live.iter().copied())
+        .unwrap();
+    assert_mapped(&wal, &live, "after a reopen");
+    live.extend(write(&writer, 32));
+    assert_mapped(&wal, &live, "after further writes");
+
+    let mapped = wal.mapped_fragments();
+    writer.delete_files(vec![WalFileId::from_u64(0)]).unwrap();
+    assert_eq!(wal.mapped_fragments(), mapped - 4, "a deleted file's maps");
+    let (deleted, kept) = live.split_at(16);
+    assert!(deleted.iter().all(|&position| !wal.is_reachable(position)));
+    assert_mapped(&wal, kept, "after a file is deleted");
 }
 
 #[test]
