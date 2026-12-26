@@ -504,23 +504,6 @@ class Cluster:
         self.rewrite()
         return len(chain_files(self.settings, list(self.nodes))[2])
 
-    def retune(self, settings):
-        """Restart the storage servers on their data with `settings`."""
-        self.settings = settings
-        self.rewrite()
-        for node in self.nodes:
-            files = {str(self.config / name): (self.config / name).read_text()
-                     for name in (f"server_launcher_{node}.toml", f"storage_main_{node}.toml")}
-            self.on(node, ["docker", "rm", "--force", f"{self.PREFIX}-{node}"], files=files)
-            self.start_server(node)
-        targets = len(chain_files(self.settings, list(self.nodes))[2])
-        deadline = time.monotonic() + 180
-        time.sleep(10)
-        while self.admin("list-chains", check=False).count("SERVING-UPTODATE") < targets:
-            if time.monotonic() > deadline:
-                raise RuntimeError("not every chain serves:\n" + self.admin("list-chains")[-3000:])
-            time.sleep(3)
-
     def start_server(self, node):
         storage = container(f"{self.PREFIX}-{node}", IMAGES["storage"], self.config, self.root / f"data-{node}",
                             self.settings)
@@ -829,7 +812,10 @@ def trial(arguments):
         rows = []
 
         def measure(number, label, candidate):
-            cluster.retune(candidate)
+            # A fresh store: restarted servers take minutes to serve their chains again.
+            cluster.stop()
+            cluster.settings = candidate
+            cluster.start()
             if wrong := cluster.differences():
                 raise RuntimeError(f"sweep {label}: settings differ: {wrong}")
             keys = min(SWEEP_KEYS, arguments.keys or SWEEP_KEYS)
