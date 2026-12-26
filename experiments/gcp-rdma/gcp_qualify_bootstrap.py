@@ -629,7 +629,8 @@ def _fleet_nvmet_fix(package, cfg, own, own_id, metadata):
 def _load_client_modules(deadline):
     """Pair qualification loads these; a role-typed fleet's coordinator is not
     in its pair, and without them it cannot open an RDMA or NVMe connection."""
-    for module in ('irdma', 'rdma_cm', 'rdma_ucm', 'nvme_fabrics', 'nvme_rdma'):
+    for module in ('irdma', 'idpf', 'rdma_cm', 'rdma_ucm', 'nvme', 'nvmet', 'nvme_fabrics',
+                   'nvme_rdma', 'nvmet_rdma'):
         _call(['modprobe', module], deadline)
 
 
