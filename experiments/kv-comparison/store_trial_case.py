@@ -253,7 +253,12 @@ def reread(controller, job, again, options, floors, directory, environment, each
     # call, and only a client that ended on its own has written its last counts.
     def tick():
         if not observed and remote:
-            controllers, wrong = queue_geometry_problems(job, queues)
+            # A named step keeps its queue count in `archive_io_queues`.
+            count = again["archive_io_queues"]
+            controllers, wrong = queue_geometry_problems(
+                job, count or (queues if isinstance(queues, int)
+                               else store_trial.DEFAULT_ARCHIVE_IO_QUEUES),
+                tcp_archive_queues=count)
             if wrong:
                 raise RuntimeError("NVMe queues differ from the plan: " + "; ".join(wrong))
             if controllers["archive"] >= SERVER_HOSTS:
@@ -442,7 +447,7 @@ def server_options(store, backend, data_addresses, pd_address, port_stride=0, pr
 
 
 def queue_geometry_problems(job, archive_queues=store_trial.DEFAULT_ARCHIVE_IO_QUEUES,
-                            sysfs=Path("/sys/class/nvme")):
+                            sysfs=Path("/sys/class/nvme"), tcp_archive_queues=None):
     """NVMe-oF controllers whose queues differ from the plan, and how many of
     each kind exist: `({"write": n, "archive": n}, problems)`.
 
@@ -451,7 +456,7 @@ def queue_geometry_problems(job, archive_queues=store_trial.DEFAULT_ARCHIVE_IO_Q
     """
     transport = job["backend"].rsplit("_", 1)[1]
     write = (job["live_io_queues"], job["live_io_queue_size"])
-    archive = write
+    archive = write if tcp_archive_queues is None else (tcp_archive_queues, 128)
     if transport == "rdma":
         archive = (archive_queues, 64 if archive_queues > 4 else 128)
     wrong, controllers = [], {"write": 0, "archive": 0}
@@ -1057,6 +1062,10 @@ def run_case(controller, job, api_module):
                 receipt["server_config"] = set_server_config(options["nodes"], wanted)
             if again.get("settle"):
                 receipt.setdefault("settled_before", {})[path.name] = settle()
+
+            if wanted := again.get("link"):
+                for index in (-1, *range(len(hosts.servers))):
+                    hosts.call(index, "link", role="link", **wanted)
 
             def session(plan, path):
                 if kind == "tidehunter":
