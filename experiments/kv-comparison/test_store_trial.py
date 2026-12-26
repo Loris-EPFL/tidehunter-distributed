@@ -526,6 +526,130 @@ class FirstStepsOfACase(unittest.TestCase):
                 self.assertLessEqual({index for index, _ in called}, set(range(-1, hosts)))
 
 
+def fake_host(argv, **_):
+    """What `store_trial_host.py OPERATION REQUEST` prints on a healthy host."""
+    script, operation, request = Path(argv[-3]), argv[-2], json.loads(Path(argv[-1]).read_text())
+    if script.name != "store_trial_host.py" or operation not in store_trial_host.ACTIONS:
+        raise AssertionError(f"no such host operation: {argv}")
+    disk = store_trial.separates_values(request["store"], FAKE_VALUE_SIZE[0]) is not False
+    answers = {
+        "settings": {"differences": [], "observed": {}, "image": ""},
+        "blobs": {"blob_bytes": 10**9 if disk else 0, "data_bytes": 10**9},
+        "compaction": {"idle": True, "raw": {}},
+        "activity": {"connections": None, "threads": {}, "cpu_busy": 1.0},
+        "memory": {"off": True},
+        "net": {},
+    }
+    return json.dumps(answers.get(operation, {}))
+
+
+FAKE_VALUE_SIZE = [0]
+
+
+def fake_client(controller, job, config, directory, deadline_seconds, watch, environment):
+    """A `kv-research` run in which every call succeeds."""
+    result = directory / "result"
+    result.mkdir(parents=True, exist_ok=True)
+    (result / "live.prom").write_text(
+        f'kv_comparison_keys_completed_total{{phase="preload"}} {job["keys"]}\n')
+    watch()
+    cells = []
+    for cell in config["phases"]["cells"]:
+        used = [name for name, share in cell["mix"].items() if share]
+        cells.append({**cell, "succeeded": 10**6, "exposure_ns": 10**9, "errors_or_wrong_values": 0,
+                      "distributions": {f"{name}.api.success": {"count": 10**6, "mean_ns": 10**5}
+                                        for name in used},
+                      "client_cpu": {"process": {"cpu_ticks": 10}, "clock_ticks_per_second": 100}})
+    (result / "cells.json").write_text(json.dumps(cells))
+    # What the client reports it ran: the engine settings of the plan.
+    engine = store_trial.STORES[job["store"]].get("engine", {})
+    (result / "manifest.json").write_text(json.dumps({"backend_info": {"configuration": {
+        store_trial.ENGINE_READ_BACK[name]: value for name, value in engine.items()}}}))
+    watch()
+
+
+class Healthy:
+    """The in-process stand-in for the guests: every request goes through the
+    controller's own `guest_operation`."""
+
+    def __init__(self, config):
+        self.config = config
+
+    def identity(self, index):
+        return {}
+
+    def guard(self):
+        pass
+
+    def request(self, index, request, **_):
+        return cloud_controller.guest_operation(
+            self.config, {**request, "operation_timeout": 60}, {}, local_mode=self)
+
+
+class FleetController:
+    request = cloud_controller.Controller.request
+
+    def __init__(self, root, selection, job):
+        servers = 0 if job["backend"] == "native" else store_trial.STORAGE_HOSTS
+        hosts = servers + job.get("clients", 1) - 1
+        self.root = root
+        self.config = {
+            "spec": {"selection": selection}, "prefix": "bench-path", "source_revision": "0" * 40,
+            "binary_blake2b512": "", "binary": "kv-research", "repository_root": str(root),
+            "fdb_library_dir": str(root),
+            "fleet": {"data_root": str(root), "coordinator": {"rdma_address": "10.0.0.1"},
+                      # The single-machine fleet has a second, unused machine.
+                      "nodes": [{"rdma_address": f"10.0.0.{host + 2}"} for host in range(max(1, hosts))]}}
+        self.local_mode = Healthy(self.config)
+
+    def remaining(self, export=False):
+        return 10**6
+
+    def guard(self):
+        pass
+
+    def export_cell(self, *_):
+        pass
+
+
+class ControllerPath(unittest.TestCase):
+    def test_every_case_of_every_launched_fleet_reaches_its_end(self):
+        fleets = [next_fleet_campaign.FLEET_BY_KEY["m07"],
+                  *(fleet for fleet in next_fleet_campaign.CUSTOM_FLEETS
+                    # The distributed TideHunter needs its owners.
+                    if not any(store_trial.STORES[store]["kind"] == "tidehunter"
+                               for store in fleet["stores"]))]
+        for fleet in fleets:
+            jobs = next_fleet_campaign.fleet_cells(fleet["selection"])
+            with tempfile.TemporaryDirectory() as temporary:
+                for job in jobs:
+                    with (self.subTest(fleet=fleet["key"], case=job["case_id"]),
+                          mock.patch.object(cloud_controller, "command", fake_host),
+                          mock.patch.object(cloud_controller, "guarded", lambda path, *_, **__: Path(path)),
+                          mock.patch.object(cloud_controller, "case_owner_job", lambda *_: {}),
+                          mock.patch.object(store_trial_case, "run_client", fake_client),
+                          mock.patch.object(store_trial_case, "run_two_clients", fake_client),
+                          mock.patch.object(store_trial_case, "traffic", lambda *_: ({}, None)),
+                          mock.patch.object(store_trial_case.aerospike_store, "apply", lambda *_: None),
+                          mock.patch.object(store_trial_case.industry_service, "request",
+                                            fake_config_command({})),
+                          mock.patch.object(store_trial_case.time, "sleep", lambda _: None)):
+                        FAKE_VALUE_SIZE[0] = job["value_size"]
+                        controller = FleetController(Path(temporary), fleet["selection"], job)
+                        receipt = store_trial_case.run_case(controller, dict(job), cloud_controller)
+                        self.assertEqual(receipt["status"], "completed")
+
+
+def fake_config_command(values):
+    """`CONFIG SET` and `CONFIG GET` of one server."""
+    def request(endpoint, _config, operation, name, value=None):
+        if operation == "SET":
+            values[endpoint, name] = str(value)
+            return "OK"
+        return [name, values[endpoint, name]]
+    return request
+
+
 class LaunchableFleets(unittest.TestCase):
     def test_every_case_is_the_reviewed_case_of_its_id(self):
         # A window is refused at emission when another fleet uses one of its
