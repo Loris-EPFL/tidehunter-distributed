@@ -306,31 +306,34 @@ def _split_single(job):
                                   + store_trial.case_seconds(job["keys"], floor, reclaim))
 
 
-# Valkey's process count is measured first: it serves one main thread per
-# process, so one, two and four processes on the same eight cores fill 15M keys
-# and run a few cells; the matrix then takes the count with the highest
-# geometric mean of their rates.
-VALKEY_PROCESSES = (1, 2, 4)
-VALKEY_SWEEP_KEYS = 15_000_000
+# Two processes per server: the sweep of mvalkey-1248 gave 410k (p2) against 415k
+# (p4) and 332k (p1) ops/s over read c64, b16, write c64 and mixed c64, and half
+# of p4's connections.
+VALKEY_PROCESSES = "2"
 
 
-def _valkey():
-    cell = store_trial._cell
-    check = [cell("read", 16), cell("read", 64), cell("write", 64), cell("mixed", 64),
-             cell("read", 16, batch=16)]
-    sweep = tuple(
-        (f"valkey-p{count}", "valkey", VALKEY_SWEEP_KEYS,
-         [{**found, "name": f"{found['name']}-p{count}"} for found in check],
-         {"settings_override": {"processes": str(count)}}, ())
-        for count in VALKEY_PROCESSES)
-    return sweep + (("valkey", "valkey", keys_of("valkey", 4096), cells_of(4096, "valkey"),
-                     {"settings_override": {"processes": "best"},
-                      "processes_sweep": {f"C4096-valkey-p{count}": count
-                                          for count in VALKEY_PROCESSES}}, ()),)
+def _valkey_cells():
+    """Every cell of the 4 KiB matrix; after the read-back, the first round of the
+    batched and grouped reads comes first."""
+    cells = cells_of(4096, "valkey")
+    first = [cell for cell in cells
+             if cell["name"].startswith(("read-c16-b", "read-c16-g")) and cell["name"].endswith("-r1")]
+    return first + [cell for cell in cells if cell not in first]
+
+
+def _valkey(backend="valkey_rdma", name="valkey"):
+    return ((name, "valkey", keys_of("valkey", 4096), _valkey_cells(),
+             {"backend": backend, "settings_override": {"processes": VALKEY_PROCESSES}}, ()),)
+
+
+def _valkey_tcp():
+    """The same matrix over TCP, the network of the other stores."""
+    return _valkey("valkey_tcp", "valkey-tcp")
 
 
 # Fields a fleet of these cases carries beside the matrix's own.
 CUSTOM_FLEET_FIELDS = {"valkey": {"storage_machine": "z4m-highmem-32"},
+                       "valkey-tcp": {"storage_machine": "z4m-highmem-32"},
                        "tikv-two": {"application_hosts": 2},
                        "single": {"hosts": FLEET_VMS["single"], "owners": 1, "backend": "native"}}
 CUSTOM_FLEET_FIELDS.update({f"{store}-two": {"application_hosts": 2}
@@ -521,6 +524,7 @@ CUSTOM_FLEET_FIELDS.update({name: {"storage_machine": "z4m-highmem-32"} for name
 LOSS_KEYS = 16_000_000
 CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
                 "memory-kvrocks": (4096, _memory_kvrocks), "valkey": (4096, _valkey),
+                "valkey-tcp": (4096, _valkey_tcp),
                 "aerospike": (4096, _aerospike), "kvrocks-tune": (4096, _kvrocks_tune("kvrocks")),
                 "kvrocks-blob-tune": (4096, _kvrocks_tune("kvrocks-blob")),
                 **SIZE_CASES, **REDO_CASES}

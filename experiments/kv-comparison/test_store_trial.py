@@ -170,33 +170,6 @@ class Matrix(unittest.TestCase):
         atomic = {name for name, plan in store_trial.STORES.items() if plan["atomic_batches"]}
         self.assertEqual(atomic, {"tidehunter", "tidehunter-tcp", "tidehunter-single"})
 
-    def test_the_process_count_with_the_highest_rate_over_the_four_cells_is_taken(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            cases = Path(temporary)
-            sweep = {f"C4096-valkey-p{count}": count for count in (1, 2, 4)}
-            cells = store_trial_case.PROCESS_CELLS
-
-            def write(count, rate, other=1, status="completed", names=cells):
-                directory = cases / f"C4096-valkey-p{count}"
-                directory.mkdir(exist_ok=True)
-                rows = [{"name": f"{name}-p{count}", "succeeded": rate, "exposure_ns": 10**9}
-                        for name in names]
-                rows.append({"name": f"read-c16-p{count}", "succeeded": other,
-                             "exposure_ns": 10**9})
-                (directory / "receipt.json").write_text(
-                    json.dumps({"status": status, "cells": rows}))
-
-            write(1, 100)
-            # read-c16 is not scored: it would make 1 process the best.
-            write(2, 200)
-            write(4, 150)
-            write(1, 100, other=10**9)
-            self.assertEqual(store_trial_case.best_processes(cases, sweep)[0], 2)
-            for broken in ({"status": "failed"}, {"names": cells[:-1]}):
-                write(4, 900, **broken)
-                with self.assertRaisesRegex(RuntimeError, "4 processes"):
-                    store_trial_case.best_processes(cases, sweep)
-
     def test_valkey_holds_less_than_its_memory_and_only_where_it_must(self):
         self.assertEqual(store_matrix.jemalloc_class(4096 + 8), 5120)
         self.assertEqual(store_matrix.valkey_keys(256), 250_000_000)

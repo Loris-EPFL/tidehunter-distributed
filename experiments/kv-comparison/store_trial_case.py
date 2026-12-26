@@ -36,10 +36,11 @@ def _job_validate(job):
         raise ValueError("a store-comparison case needs cells and a key count")
     plan = store_trial.STORES[job["store"]]
     expected = backend_of(job["store"])
-    allowed = (expected,)
-    if "test_limits" in job:
-        # One machine has only the TCP route to NVMe targets and to Valkey.
-        allowed += {"tidehunter": ("tidehunter_nvme_tcp",), "valkey": ("valkey_tcp",)}.get(plan["kind"], ())
+    # Valkey also runs over TCP, the network of the other stores.
+    allowed = (expected, "valkey_tcp") if plan["kind"] == "valkey" else (expected,)
+    if "test_limits" in job and plan["kind"] == "tidehunter":
+        # One machine has only the TCP route to NVMe targets.
+        allowed += ("tidehunter_nvme_tcp",)
     if job.get("backend") not in allowed:
         raise ValueError(f"{job['store']} runs on backend {expected}")
 
@@ -454,7 +455,9 @@ def server_options(store, backend, data_addresses, pd_address, port_stride=0, pr
             "required_replication_factor": 1, "required_primary_nodes": len(nodes),
             "request_timeout_ms": store_trial.CALL_TIMEOUT_MS, "ack_contract": contract,
             **({"calls_on_caller_thread": True}
-               if backend in ("valkey_rdma", "kvrocks", "garnet") else {})}
+               if backend in ("valkey_rdma", "valkey_tcp", "kvrocks", "garnet") else {}),
+            # Valkey over TCP takes the client of its RDMA case, over its TCP.
+            **({"client": "libvalkey"} if backend == "valkey_tcp" else {})}
 
 
 def queue_geometry_problems(job, archive_queues=store_trial.DEFAULT_ARCHIVE_IO_QUEUES,
@@ -624,8 +627,11 @@ class Hosts:
         self.servers = [node["rdma_address"] for node in nodes[:SERVER_HOSTS]]
 
     def valkey_binary(self):
-        """The package's RDMA server, when the case's Valkey speaks RDMA."""
-        if self.job["backend"] != "valkey_rdma":
+        """The package's server, when the case's Valkey speaks RDMA, or TCP on a
+        cloud fleet, which has no Valkey image."""
+        backend = self.job["backend"]
+        if backend != "valkey_rdma" and not (backend == "valkey_tcp"
+                                             and self.controller.local_mode is None):
             return {}
         repository = Path(self.controller.config["repository_root"])
         return {"valkey_binary": str(repository.parent / "runtime/bin/valkey-server")}
@@ -737,31 +743,6 @@ def run_two_clients(controller, job, config, directory, deadline_seconds, watch,
                     min(deadline_seconds, max(60, controller.remaining())), tick, environment)
 
 
-# The cells whose geometric mean picks Valkey's process count; the sweep names
-# them `<cell>-p<count>`.
-PROCESS_CELLS = ("read-c64", "read-c16-b16", "write-c64", "mixed-c64")
-
-
-def best_processes(cases, sweep):
-    """The process count whose sweep case, `sweep` naming each by its case ID,
-    has the highest geometric mean rate over `PROCESS_CELLS`, and every count's
-    score. Every count needs its completed result: a choice among fewer would
-    not be the one asked for."""
-    scores = {}
-    for case_id, count in sweep.items():
-        path = cases / case_id / "receipt.json"
-        found = json.loads(path.read_text()) if path.is_file() else {}
-        rates = {cell["name"].rsplit("-p", 1)[0]: cell["succeeded"] * 1e9 / cell["exposure_ns"]
-                 for cell in found.get("cells", ()) if cell.get("exposure_ns")}
-        missing = [name for name in PROCESS_CELLS if not rates.get(name)]
-        if found.get("status") != "completed" or missing:
-            raise RuntimeError(f"the sweep of {count} processes gave no result: "
-                               f"{case_id} is {found.get('status', 'absent')}, "
-                               f"without {', '.join(missing) or 'no cell'}")
-        scores[count] = geometric_mean(rates[name] for name in PROCESS_CELLS)
-    return max(scores, key=scores.get), scores
-
-
 # The keys and the cell of the check before a fill of two client machines.
 PAIR_CHECK_KEYS = 10_000
 PAIR_CHECK_SECONDS = 5
@@ -813,10 +794,6 @@ def run_case(controller, job, api_module):
     hosts = Hosts(controller, job, directory, floors)
     try:
         controller.guard()
-        if job.get("settings_override", {}).get("processes") == "best":
-            count, scores = best_processes(directory.parent, job["processes_sweep"])
-            job["settings_override"] = {**job["settings_override"], "processes": str(count)}
-            receipt["processes"] = {"chosen": count, "scores": scores}
         if job.get("check_case"):
             # Minutes into the window, not after the first store's fill.
             # The single-node fleet has no storage host.
