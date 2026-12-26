@@ -1,7 +1,12 @@
-# Distributed TideHunter paper, conference version
+# Distributed TideHunter paper, conference version 3 (draft)
 
 Two-column USENIX-format paper on Distributed TideHunter. It is self-contained:
-nothing here reads from `../paper/`, which holds the version of 18 December 2026.
+nothing here reads from `../paper/`, which holds the version of 18 December 2026,
+or from `../paper-v2/` (tag `paper-v2-backup-2026-12-26`), of which it was copied
+on 26 December. It differs from version 2 in the comparison with other stores:
+Section Q8 and its figures are the 4 KiB comparison of 25 and 26 December, with
+the abstract and introduction sentences that rest on it. A number without a row
+yet is a red gap; open points are red notes.
 
 ## Build
 
@@ -40,55 +45,18 @@ nothing here reads from `../paper/`, which holds the version of 18 December 2026
    69cf3e5c as in the first run, benchmark client 0cdac3e9, another machine of
    the same type, one run per case. The batched-read text and figure describe
    this series; the build stops without it.
-4. Comparison with other stores: `plots/extract_comparison.py --nov10
-   <curve-runs.csv> --memory <cross-figure-manifest-v3.json>
-   --limits <client-limit.csv> --new <merged.csv>
-   --configs <r6/results/controller.tar.gz>
-   --configs <r7/results/controller.tar.gz>` writes
-   `data/comparison-rows.json` with the SHA-256 of every source, and
-   `make_figures.py` draws `figures/eval-compare-{read,write,batch}.pdf`;
-   `make_numbers.py` checks the claims of Section Q7 against the rows.
-   New rows carry `set=new` and the labels `th_distributed`, `th_single` and, for
-   the batched reads of single-node TideHunter in parallel,
-   `native_parallel_get`; both TideHunter systems need two runs per case.
-
-   Client scheduling: the 3 to 7 November runs issued calls from one loop of the
-   client; the 17 November runs (memory writes and reads at 512 B and 4 KiB) and
-   single-node TideHunter from 16; each distributed TideHunter case used the
-   count of the rows it is set against (1 for its point and batched reads at 64
-   B, 256 B, 1, 8 and 64 KiB; 16 for writes and for reads at 512 B and 4 KiB).
-   The client build of the TideHunter runs differs from that of the other
-   stores. A point is marked client-limited when the client kept fewer than 14
-   of its 16 calls in flight. The client times a call until its task resumes, so
-   a marked latency may include delay inside the client. The 17 November reads
-   at 512 B and 4 KiB of Valkey over RDMA and Kvrocks are quoted in the text,
-   beside the distributed reads at those sizes, and are not drawn.
-
-   Settings of the other stores (the red note in Q8). Machines: z4m-highmem-16.
-   Each server had 16384 MiB and, in the runs of 3, 4 and 7 November, 8 of the
-   16 processors; in the run of 17 November, 16. TiKV ran with
-   `readpool.unified max-thread-count = 2` and `apply-pool-size = 1`, Kvrocks
-   with `workers 2` (`experiments/kv-comparison/industry_service.py`, since
-   `bab3c260d` of 3 November; the same line is in the 17 November package).
-   The limits hold for the storage servers of all seven stores in the exports of
-   3 and 7 November (FoundationDB's separate control process on the coordinator
-   had 1 processor and 6144 MiB).
-   Client connections: `benchmarks/kv-research/src/backends/industry.rs` holds one
-   cluster connection (one per server) for Garnet and Kvrocks,
-   `valkey_rdma.rs` (RDMA and TCP, `client = libvalkey`) a pool of 4 per server,
-   and `tikv.rs` one `tikv-client` 0.4.0 `RawClient`, which caches one channel per
-   server; the 16 callers share them (code at `bab3c260d` of 3 November and
-   `84fac3ae6f` of 17 November). A live look on 25 December found Kvrocks using
-   one worker thread per server
-   (`checkpoint-work/research/NIGHT-LOG-2026-12-25.md`).
-   Sources, under `checkpoint-work/` of the project root (deployment exports of
-   each run unless said otherwise):
-   - 3 November: `gcp-manual-run-b35a62e24b47faaf/priority-exports/nofile-recovery-2/controller.tar.gz`
-   - 4 November: `gcp-manual-combined-prep-20261104/manual-live-nvmeof-read-observation-20261104T142730Z/canonical-terminal/expanded/deployments/`
-   - 7 November: `benchmark-results/spdk-matched-storage-20261105T004442Z/A.tar.zst`,
-     folder `gcp-full-matrix-campaign-20261106T213227Z-direct/extract/deployments/`
-   - 17 November: `p13-cross-store-mid-CI-db1cd37/fleet-output/results/controller.tar.gz`
-     and the package `package-root/package/bundle.tar.gz` of the same folder
+4. Comparison with other stores at 4 KiB: `plots/extract_store4k.py --csv
+   <results.csv> --resources <resources.csv>` writes
+   `data/comparison-4k-rows.json` with the SHA-256 of both files. The CSVs come
+   from `experiments/kv-comparison/result_table.py` (branch
+   `feat/result-tables`), which reads the valid fleets listed in its
+   `result_fleets.json` on the desktop; the copies used are in
+   `checkpoint-work/research/results-store/draft/`. `make_figures.py` draws
+   `figures/eval-4k-{reads,writes,batches,single}.pdf`. `make_numbers.py` fills
+   the `c4.*` numbers that `main.tex` uses, prints a missing one as a red gap,
+   and stops the build when the rows no longer support a comparison the text
+   states. A new run enters through `result_fleets.json`, the CSVs and these two
+   scripts.
 
 5. Throughput over owners, from `scratch/W4/scaling-evidence/` of the project
    root (not in this repository):

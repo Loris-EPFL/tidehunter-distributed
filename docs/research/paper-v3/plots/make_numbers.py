@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import statistics
 from pathlib import Path
 
@@ -23,10 +24,6 @@ ARMS = {"d": "w1-rows.json", "s": "w3-rows.json", "c": "wc-rows.json"}
 # Single-node batched reads in parallel, when that series exists.
 PARALLEL = "batch-parallel-rows.json"
 ARM_KEYS = {"distributed": "d", "single-node": "s"}
-OTHER_STORES = ("valkey_rdma", "valkey_tcp", "garnet", "kvrocks", "cassandra", "tikv",
-                "foundationdb")
-# The disk-based stores the comparison text sets apart from Valkey.
-DISK_STORES = ("cassandra", "foundationdb", "kvrocks", "tikv", "garnet")
 WRITE_NAMES = ["write-c1", "write-c8", "write-c16", "sweep-write-c64"]
 
 
@@ -54,143 +51,6 @@ def single_node(rows: dict, size: str, name: str) -> dict:
     if name.startswith("read-batch") and ("p", size, name) in rows:
         return rows["p", size, name]
     return rows["s", size, name]
-
-
-def comparison_values(rows: list, text_rows: list) -> dict:
-    """Numbers of the comparison text, once both TideHunter systems are in. The
-    text's claims are checked here: a change in the data stops the build."""
-    by_key = {(r["store"], r["operation"], r["ack"], r["value_size"]): r
-              for r in rows + text_rows}
-    new = [r for r in rows if r["store"] in ("distributed", "single-node")]
-    if not any(r["store"] == "single-node" for r in new):
-        return {}
-
-    def get(store: str, operation: str, size: int) -> dict | None:
-        # Reads do not depend on how writes are acknowledged.
-        acks = (("memory",) if operation == "write" or store in ("distributed", "single-node")
-                else ("synced",))
-        return next((by_key[store, operation, a, size] for a in acks
-                     if (store, operation, a, size) in by_key), None)
-
-    def check(condition: bool, claim: str) -> None:
-        if not condition:
-            raise ValueError(f"the data no longer says that {claim}: rewrite Section Q8")
-
-    # Distributed cases used the client scheduling of the rows they are set
-    # against.
-    for (store, operation, ack, size), row in by_key.items():
-        if store != "distributed":
-            continue
-        for other in OTHER_STORES:
-            partner = get(other, operation, size)
-            if partner:
-                check(partner["client_shards"] == row["client_shards"],
-                      f"client scheduling matches {other} at {operation} {size}")
-
-    values = {}
-    for (store, operation, ack, size), row in by_key.items():
-        if operation == "write" and ack != "memory":
-            continue
-        key = f"cmp.{operation}.{store}.{size}"
-        values[f"{key}.p50"] = thousands(row["p50_micros"])
-        values[f"{key}.p99"] = thousands(row["p99_micros"])
-        values[f"{key}.kops"] = f"{row['calls_per_second'] / 1000:.0f}"
-
-    for operation in ("read", "write", "read-batch"):
-        for (store, o, ack, size) in [k for k in by_key if k[0] == "distributed" and k[1] == operation]:
-            ours = by_key[store, o, ack, size]
-            for other in DISK_STORES:
-                partner = get(other, operation, size)
-                if partner:
-                    check(partner["p50_micros"] > ours["p50_micros"],
-                          f"{other} has a higher median at {operation} {size}")
-            valkey = get("valkey_rdma", operation, size)
-            if operation == "read-batch":
-                check(valkey["p50_micros"] < ours["p50_micros"],
-                      f"Valkey over RDMA reads batches faster at {size}")
-    for size in (512, 4096):
-        ours = get("distributed", "read", size)
-        for other in ("valkey_rdma", "kvrocks"):
-            check(ours["p99_micros"] > get(other, "read", size)["p99_micros"],
-                  f"our 99th percentile at {size} is above {other}")
-    for size in (512, 4096):
-        ours, valkey = get("distributed", "read", size), get("valkey_rdma", "read", size)
-        check(valkey["calls_per_second"] > ours["calls_per_second"]
-              and valkey["client_limited"],
-              f"Valkey over RDMA reads more at {size}, client-limited")
-    others = [get(s, "read", 65536) for s in OTHER_STORES]
-    check(min(others, key=lambda r: r["p50_micros"]) is get("valkey_rdma", "read", 65536),
-          "Valkey over RDMA is the next store at 64 KiB reads")
-    disk3 = [get(s, "read", 1024)["p50_micros"] for s in ("garnet", "kvrocks", "cassandra")]
-    values["cmp.read.disk3.min"], values["cmp.read.disk3.max"] = (
-        f"{min(disk3):.0f}", f"{max(disk3):.0f}")
-    for size in (64, 256, 1024, 8192, 65536):
-        batch = [get(s, "read-batch", size)["p50_micros"] for s in DISK_STORES]
-        values[f"cmp.batch.disk.{size}.min"] = thousands(min(batch))
-        values[f"cmp.batch.disk.{size}.max"] = thousands(max(batch))
-
-    ringed = [r["inflight"] for r in rows
-              if r["client_limited"] and r["store"] != "single-node"
-              and not r["store"].startswith("valkey")]
-    valkey = [r["inflight"] for r in rows if r["store"].startswith("valkey") and r["client_limited"]]
-    single = [r["inflight"] for r in rows if r["store"] == "single-node"]
-    values["cmp.ring.min"] = f"{min(ringed):.0f}"
-    values["cmp.ring.valkey.min"] = f"{min(valkey):.0f}"
-    values["cmp.single.inflight.min"] = f"{min(single):.1f}"
-    values["cmp.single.inflight.max"] = f"{max(single):.0f}"
-    ours = {r["runs"] for r in new}
-    check(len(ours) == 1, "both TideHunter systems ran each case equally often")
-    values["cmp.runs.new"] = str(ours.pop())
-    theirs = [r["runs"] for r in rows if r["store"] in OTHER_STORES]
-    values["cmp.runs.others.min"] = str(min(theirs))
-    values["cmp.runs.others.max"] = str(max(theirs))
-    values.update(tail_values(get, check))
-    return values
-
-
-def tail_values(get, check) -> dict:
-    """The write run length and the long tails the comparison text names."""
-    values = {}
-    writes = [get("distributed", "write", size) for size in (64, 256, 512, 1024, 4096, 8192, 65536)]
-    values["cmp.write.run.ms.min"] = f"{1000 * min(r['run_seconds_min'] for r in writes):.0f}"
-    values["cmp.write.run.ms.max"] = f"{1000 * max(r['run_seconds_max'] for r in writes):.0f}"
-    calls = {r["calls_per_run"] for r in writes}
-    check(len(calls) == 1, "every distributed write run made the same number of calls")
-    calls = calls.pop()
-    values["cmp.write.calls"] = thousands(calls)
-    values["cmp.write.tail"] = str(math.ceil(calls / 100))
-
-    # Linux TCP's minimum retransmission timeout. A loss that fast retransmit or
-    # a tail-loss probe does not repair waits at least this long.
-    rto_ms = 200
-    values["tcp.rto.min.ms"] = str(rto_ms)
-
-    def ms(row, field):
-        return f"{row[field] / 1000:.0f}"
-
-    for size in (8192, 65536):
-        row = get("valkey_tcp", "read-batch", size)
-        check(row["p99_micros_min"] > 0.95 * rto_ms * 1000,
-              f"every Valkey TCP batched run at {size} had a 99th percentile near {rto_ms} ms")
-        values[f"cmp.stall.valkey_tcp.{size}.min"] = ms(row, "p99_micros_min")
-        values[f"cmp.stall.valkey_tcp.{size}.max"] = ms(row, "p99_micros_max")
-        values[f"cmp.stall.valkey_tcp.{size}.runs"] = str(row["runs"])
-    for store in ("kvrocks", "cassandra"):
-        row = get(store, "read-batch", 65536)
-        check(row["p99_micros_max"] > 0.95 * rto_ms * 1000 and row["p99_micros_min"] < 100_000,
-              f"{store} had such a 99th percentile in one run at 64 KiB")
-        values[f"cmp.stall.{store}.65536.max"] = ms(row, "p99_micros_max")
-    rdma = get("valkey_rdma", "read-batch", 65536)
-    check(rdma["p99_micros_min"] > 30_000 and rdma["p99_micros_max"] < 60_000,
-          "Valkey over RDMA had tens of milliseconds in every batched run at 64 KiB")
-    for field, name in (("p99_micros_min", "min"), ("p99_micros_max", "max")):
-        values[f"cmp.stall.valkey_rdma.65536.{name}"] = ms(rdma, field)
-    values["cmp.stall.valkey_rdma.65536.runs"] = str(rdma["runs"])
-    point = get("valkey_rdma", "read", 65536)
-    check(point["p99_micros_max"] < 1000, "Valkey over RDMA point reads had no stall at 64 KiB")
-    values["cmp.read.valkey_rdma.65536.p50.min"] = f"{point['p50_micros_min']:.0f}"
-    values["cmp.read.valkey_rdma.65536.p50.max"] = f"{point['p50_micros_max']:.0f}"
-    return values
 
 
 def row_values(rows: dict) -> dict:
@@ -552,6 +412,121 @@ def queue_values(data: dict) -> dict:
     return values
 
 
+# Store comparison at 4 KiB: keys c4.<store>.<cell>.<kops|mvps|gbit|p50|p99>.
+STORES_4K = {"th": "th-rdma", "tcp": "th-tcp", "tcpfq": "th-tcp-fq", "single": "th-single",
+             "kv": "kvrocks", "kvb": "kvrocks-blob", "tikv": "tikv", "aero": "aerospike",
+             "garnet": "garnet", "valkey": "valkey"}
+# Disk-based stores other than TideHunter; Valkey and single-node are references.
+DISK_RIVALS = ("kv", "kvb", "tikv", "aero", "garnet")
+# Settings the comparison text names. Data and memory: FAIRNESS-AUDIT section 1;
+# cells: 87.9M keys over 131,072; snapshot and relocation: store_trial.py.
+SETTINGS_4K = {
+    "c4.keys": "87.9", "c4.gb": "360", "c4.mem.fleet": "120", "c4.mem.single": "114",
+    "c4.cellkeys": "700", "c4.snapshot.gib": "8", "c4.limited.pct": "95",
+    "c4.equal.pct": "10", "c4.reclaim.pct": "5", "c4.reclaim.long.pct": "100",
+}
+# A number without a row yet.
+GAP = r"\textcolor{red}{[gap]}"
+
+
+class Store4k:
+    """The rows of data/comparison-4k-rows.json by series and cell."""
+
+    def __init__(self, data: dict):
+        self.rows = data["rows"]
+        self.disk = data["disk_end_gb"]
+
+    def get(self, series: str, cell: str, use: str | None = None) -> dict | None:
+        found = [r for r in self.rows if r["series"] == series and r["cell"] == cell
+                 and (use is None or use in r["use"])]
+        if len(found) > 1:
+            raise ValueError(f"{series} {cell}: rows from {[r['fleet'] for r in found]}")
+        return found[0] if found else None
+
+    def grouped_tidehunter(self) -> str:
+        """The TideHunter RDMA series that holds the grouped reads."""
+        if self.get("th-rdma", "read-c16-g16", "grouped"):
+            return "th-rdma"
+        return "th-rdma-reloc"
+
+    def provisional(self, series: str) -> bool:
+        return any("provisional" in r["marks"] for r in self.rows if r["series"] == series)
+
+    def mixed_engines(self, series: str) -> bool:
+        return any("two engine versions" in r["marks"]
+                   for r in self.rows if r["series"] == series)
+
+    def value(self, store: str, cell: str, metric: str) -> float | None:
+        series = STORES_4K[store]
+        use = None
+        if "-b" in cell or "-g" in cell:
+            # Random and grouped batches come from the same run, so they compare.
+            if store == "th":
+                series = self.grouped_tidehunter()
+            if store != "single":
+                use = "grouped"
+        row = self.get(series, cell, use)
+        if row is None:
+            return None
+        if metric == "kops":
+            return row["calls_per_s"] / 1e3
+        if metric == "mvps":
+            return row["values_per_s"] / 1e6
+        if metric == "gbit":
+            # Value bytes into the application machine, without keys or framing.
+            return row["values_per_s"] * 4096 * 8 / 1e9
+        if metric in ("p50", "p99"):
+            return row[f"{metric}_us"]
+        raise ValueError(f"unknown metric {metric}")
+
+    def ratio_g16(self) -> float | None:
+        own = self.value("th", "read-c16-g16", "mvps")
+        rivals = [v for s in DISK_RIVALS
+                  if (v := self.value(s, "read-c16-g16", "mvps")) is not None]
+        return None if own is None or not rivals else own / max(rivals)
+
+
+def store4k_values(data: dict, text: str) -> dict:
+    """The c4.* numbers main.tex uses; a number without a row is a red gap. The
+    comparisons the text states are checked against the rows."""
+    store = Store4k(data)
+    values = {}
+    for key in sorted(set(re.findall(r"\\val\{(c4\.[^}]*)\}", text))):
+        if key in SETTINGS_4K:
+            values[key] = SETTINGS_4K[key]
+        elif key == "c4.ratio.g16":
+            found = store.ratio_g16()
+            values[key] = GAP if found is None else f"{found:.1f}"
+        elif key == "c4.garnet.disk.tb":
+            end = store.disk.get("garnet")
+            values[key] = GAP if end is None else f"{end / 1000:.0f}"
+        else:
+            _, name, cell, metric = key.split(".")
+            found = store.value(name, cell, metric)
+            values[key] = GAP if found is None else (
+                f"{found:.2f}" if metric == "mvps" else f"{found:.0f}")
+
+    def check(a: str, b: str, cell: str, metric: str, test, claim: str) -> None:
+        x, y = store.value(a, cell, metric), store.value(b, cell, metric)
+        if x is not None and y is not None and not test(x, y):
+            raise ValueError(f"the data no longer says that {claim}: rewrite Section Q8")
+
+    equal = float(SETTINGS_4K["c4.equal.pct"]) / 100
+    check("th", "aero", "read-c64", "kops", lambda x, y: abs(x - y) <= equal * max(x, y),
+          "TideHunter and Aerospike read single values equally fast")
+    for rival in DISK_RIVALS:
+        check("th", rival, "read-c16-g16", "mvps", lambda x, y: x > y,
+              f"TideHunter reads groups of 16 faster than {rival}")
+        check("th", rival, "read-c64", "kops", lambda x, y: y <= x / (1 - equal),
+              f"no disk store ({rival}) reads single values much faster")
+    for rival in ("aero", "garnet"):
+        check(rival, "th", "write-c64", "kops", lambda x, y: x > y,
+              f"{rival} writes faster than TideHunter")
+    check("single", "th", "read-c64", "kops", lambda x, y: x > y,
+          "single-node TideHunter reads faster than the distributed store")
+    return values
+
+
 def main() -> int:
     rows = rows_by_key()
     cases = load("cases.json")
@@ -565,19 +540,10 @@ def main() -> int:
     values.update(scaling_values(load("scaling-rows.json")))
     values.update(index_values(rows, load("scaling-rows.json")))
     values.update(queue_values(load("queue-rows.json")))
-
-    comparison = DATA / "comparison-rows.json"
-    single_batch = "none"
-    if comparison.exists():
-        data = load(comparison.name)
-        single_batch = data["single_node_batch"]
-        runs = sorted({r["runs"] for r in data["rows"]
-                       if r["store"] in ("distributed", "single-node")})
-        values.update(comparison_values(data["rows"], data["text_rows"]))
+    values.update(store4k_values(load("comparison-4k-rows.json"),
+                                 (ROOT / "main.tex").read_text()))
     macros = [
         "% Generated by plots/make_numbers.py from data/. Do not edit.",
-        # main.tex stops the build if its text describes another way of reading.
-        f"\\def\\cmpsinglebatch{{{single_batch}}}",
         "\\newcommand{\\val}[1]{\\ifcsname val@#1\\endcsname\\csname val@#1\\endcsname",
         "\\else\\errmessage{undefined value #1}\\fi}",
     ]

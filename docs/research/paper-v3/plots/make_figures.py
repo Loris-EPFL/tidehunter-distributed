@@ -9,9 +9,10 @@ It writes line charts as vector PDFs into figures/ and then runs
 plots/make_numbers.py, which writes the numbers of the text into data/. Every
 panel says its better direction above its top-left corner.
 
-The comparison with other stores is drawn when data/comparison-rows.json exists
-(written by plots/extract_comparison.py): reads, overwrites by acknowledgement
-and batched reads with 16 callers over the value size, one line per store.
+The store comparison at 4 KiB is drawn from data/comparison-4k-rows.json
+(written by plots/extract_store4k.py): reads and overwrites over the callers,
+random against grouped batches, and single-node against distributed TideHunter.
+A store without a row is a gap, never zero.
 """
 
 from __future__ import annotations
@@ -53,22 +54,6 @@ WRITE_NAMES = ["write-c1", "write-c8", "write-c16", "sweep-write-c64"]
 MIX_NAMES = ["mix50-c8", "mix50-c16"]
 OPERATIONS = [("Reads", READ_NAMES), ("Writes", WRITE_NAMES), ("50/50 mix", MIX_NAMES)]
 
-# Comparison with other stores: a colour and a marker of its own for each, so the
-# lines stay apart without colour. The two TideHunter systems keep the paper's
-# colours and are drawn thicker; no other store uses a blue, orange or yellow.
-TIDEHUNTER = ("distributed", "single-node")
-STORES = {
-    "distributed": ("Distributed TideHunter", COLORS["distributed"], "o", COLORS["distributed"]),
-    "single-node": ("Single-node TideHunter (reference)", COLORS["single-node"], "s",
-                    "white"),
-    "valkey_rdma": ("Valkey (RDMA)", "#009E73", "^", "#009E73"),
-    "valkey_tcp": ("Valkey (TCP)", "#009E73", "<", "white"),
-    "garnet": ("Garnet", "#8B0000", "v", "white"),
-    "kvrocks": ("Kvrocks", "#CC79A7", "D", "#CC79A7"),
-    "cassandra": ("Cassandra", "#7B3294", "P", "white"),
-    "tikv": ("TiKV", "#000000", "X", "#000000"),
-    "foundationdb": ("FoundationDB", "#777777", "*", "white"),
-}
 HIGHER, LOWER = "↑ higher is better", "↓ lower is better"
 SOONER = "← sooner is better"
 
@@ -475,123 +460,205 @@ def plot_sui_restore(runs: list):
     save(fig, "eval-sui-restore.pdf")
 
 
-def size_tick(value_size: int) -> str:
-    return f"{value_size // 1024}Ki" if value_size >= 1024 else str(value_size)
-
-
 CLIENT_LIMITED = {"linestyle": "none", "marker": "o", "markersize": 10.0,
                   "markerfacecolor": "none", "markeredgecolor": "0.15",
                   "markeredgewidth": 0.8, "zorder": 4,
                   "clip_on": False}
 
 
-def store_width(store: str) -> dict:
-    if store == "single-node":
-        # A reference, not a ranked store: an in-process call with no network hop.
-        return {"linewidth": 2.2, "markersize": 6.0, "zorder": 3, "linestyle": "--"}
-    if store in TIDEHUNTER:
-        return {"linewidth": 2.6, "markersize": 6.0, "zorder": 3}
-    return {"linewidth": 1.0, "markersize": 4.0, "zorder": 2}
+# Store comparison at 4 KiB: series -> label, colour, marker, face, line. A store
+# keeps its colour (Okabe-Ito); its variants differ by fill and line.
+BLUE, ORANGE = COLORS["distributed"], COLORS["single-node"]
+STORES_4K = {
+    "th-rdma": ("Distributed TideHunter (RDMA)", BLUE, "o", BLUE, "-"),
+    "th-rdma-reloc": ("Distributed TideHunter (RDMA)", BLUE, "o", BLUE, "-"),
+    "th-tcp": ("Distributed TideHunter (TCP)", BLUE, "s", "white", "--"),
+    "th-tcp-fq": ("Distributed TideHunter (TCP, fair queuing)", BLUE, "d", "white", ":"),
+    "th-single": ("Single-node TideHunter (reference)", ORANGE, "s", "white", "-"),
+    "valkey": ("Valkey (RDMA)", "#009E73", "^", "#009E73", "-"),
+    "kvrocks": ("Kvrocks", "#CC79A7", "D", "#CC79A7", "-"),
+    "kvrocks-blob": ("Kvrocks, value files", "#CC79A7", "D", "white", "--"),
+    "tikv": ("TiKV", "#000000", "X", "#000000", "-"),
+    "aerospike": ("Aerospike", "#56B4E9", "P", "#56B4E9", "-"),
+    "garnet": ("Garnet", "#D55E00", "v", "#D55E00", "-"),
+}
+ALL_4K = ("th-rdma", "th-tcp", "th-tcp-fq", "th-single", "valkey", "kvrocks",
+          "kvrocks-blob", "tikv", "aerospike", "garnet")
+CALLERS_4K, BATCHES_4K = (1, 16, 32, 64), (4, 16, 32, 64)
+WRITE_GUARANTEES = (
+    ("page cache", ("th-rdma", "th-tcp", "th-tcp-fq", "th-single", "kvrocks",
+                    "kvrocks-blob")),
+    ("process memory", ("aerospike", "garnet")),
+    ("synced each second", ("valkey",)),
+    ("synced log", ("tikv",)),
+)
+STARS = {"linestyle": "none", "marker": "*", "markersize": 8.0, "color": ORANGE}
+# Rounds further apart than this share of their median are drawn as a bar.
+SPREAD = 0.05
 
 
-# Runs of a point that differ by more than this are drawn as a range.
-WIDE_RANGE = 2.0
-# A distributed point measured with other engine settings than the line's: not
-# joined to it.
-OTHER_SETTINGS = {"linestyle": "none", "marker": "o", "markersize": 6.0,
-                  "markerfacecolor": "white", "markeredgecolor": COLORS["distributed"],
-                  "markeredgewidth": 1.4, "zorder": 3}
+def label_4k(store: make_numbers.Store4k, series: str) -> str:
+    label = STORES_4K[series][0]
+    if series == "th-tcp" and store.provisional(series):
+        label += ", provisional"
+    if series.startswith("th-rdma") and store.mixed_engines(series):
+        label += ", two runs"
+    return label
 
 
-def other_settings(rows: dict) -> set:
-    """Keys of the distributed rows whose engine settings differ from most."""
-    settings = {k: (r["io_queues"], r["queue_depth"], r["fragment_bytes"])
-                for k, r in rows.items() if k[0] == "distributed" and "io_queues" in r}
-    if not settings:
-        return set()
-    values = list(settings.values())
-    usual = max(set(values), key=values.count)
-    return {k for k, v in settings.items() if v != usual}
+def ring(ax, x: float, y: float, row: dict):
+    if row["client_share"] < 0.95:
+        ax.plot([x], [y], **{**CLIENT_LIMITED, "markersize": 8.0})
 
 
-def compare_row(fig, axes, rows: dict, operation: str, ack: str | None, keys_per_call: int):
-    """p50 and p99 latency, then throughput, of one operation over the value size.
-    A ring marks a throughput point where the client, not the store, set the rate.
-    A thin vertical line shows the range of runs that differ by more than 2x."""
-    apart = other_settings(rows)
-    columns = [("p50_micros", "p50, µs (log)", 1, LOWER),
-               ("p99_micros", "p99, µs (log)", 1, LOWER),
-               ("calls_per_second", "kkeys/s (log)" if keys_per_call > 1 else "kops/s (log)",
-                keys_per_call / 1000, HIGHER)]
-    ticks = [64, 256, 1024, 4096, 16384, 65536]
-    for ax, (metric, ylabel, scale, note) in zip(axes, columns):
-        for store, (_, color, marker, face) in STORES.items():
-            mine = {k: row for k, row in rows.items()
-                    if k[0] == store and k[1] == operation and (ack is None or k[2] == ack)}
-            points = sorted((k[3], row[metric] * scale) for k, row in mine.items() if k not in apart)
-            if points:
-                ax.plot(*zip(*points), color=color, marker=marker, markerfacecolor=face,
-                        **store_width(store))
-            alone = [(k[3], row[metric] * scale) for k, row in mine.items() if k in apart]
-            if alone:
-                ax.plot(*zip(*alone), **OTHER_SETTINGS)
-            for k, row in mine.items():
-                low, high = row[f"{metric}_min"], row[f"{metric}_max"]
-                if high > WIDE_RANGE * low:
-                    ax.plot([k[3], k[3]], [low * scale, high * scale], color=color,
-                            linewidth=0.8, marker="_", markersize=5.0, zorder=2)
-            limited = [(size, row[metric] * scale) for (s, o, a, size), row in rows.items()
-                       if metric == "calls_per_second" and s == store and o == operation
-                       and (ack is None or a == ack) and row.get("client_limited")]
-            if limited:
-                ax.plot(*zip(*limited), **CLIENT_LIMITED)
-        ax.set_xscale("log", base=2)
-        ax.set_xticks(ticks)
-        ax.set_xticklabels([size_tick(t) for t in ticks])
-        ax.xaxis.set_minor_locator(NullLocator())
-        ax.set_yscale("log")
-        plain_log(ax.yaxis)
-        better(ax, note)
-        ax.set_ylabel(ylabel)
-        ax.set_xlabel("Value size (bytes)")
+def line_4k(ax, x: list, rows: list, metric: str, scale: float, series: str, **over):
+    """One series over categories; a missing row leaves a gap."""
+    _, color, marker, face, style = STORES_4K[series]
+    y = [r[metric] * scale if r else np.nan for r in rows]
+    if all(np.isnan(y)):
+        return
+    ax.plot(x, y, color=color, marker=marker, markerfacecolor=face,
+            linestyle=over.get("linestyle", style))
+    for at, value, row in zip(x, y, rows):
+        if not row:
+            continue
+        low, high = (row["calls_per_s_min"] * row["batch"], row["calls_per_s_max"] * row["batch"]
+                     ) if metric == "values_per_s" else (row[f"{metric}_min"], row[f"{metric}_max"])
+        if high - low > SPREAD * row[metric]:
+            ax.errorbar([at], [value], yerr=[[value - low * scale], [high * scale - value]],
+                        fmt="none", ecolor=color, elinewidth=0.9, capsize=2.0)
+        ring(ax, at, value, row)
 
 
-def plot_comparison(data: dict):
-    """Reads, overwrites by acknowledgement and batched reads of every store."""
-    rows: dict = {}
-    for row in data["rows"]:
-        key = (row["store"], row["operation"], row["ack"], row["value_size"])
-        if row["store"] not in STORES or row["operation"] not in ("read", "write", "read-batch"):
-            raise ValueError(f"unknown store or operation in comparison rows: {key}")
-        if key in rows:
-            raise ValueError(f"duplicate comparison row: {key}")
-        rows[key] = row
-    handles = [Line2D([0], [0], color=color, marker=marker, markerfacecolor=face, label=label,
-                      **store_width(store))
-               for store, (label, color, marker, face) in STORES.items()
-               if any(k[0] == store for k in rows)]
-    if any(row.get("client_limited") for row in rows.values()):
-        handles.append(Line2D([0], [0], label="client-limited rate", **CLIENT_LIMITED))
-    for operation, name, keys in (("read", "read", 1), ("read-batch", "batch", 32)):
-        fig, axes = plt.subplots(1, 3, figsize=(FULL, 2.4))
-        compare_row(fig, axes, rows, operation, None, keys)
-        figure_legend(fig, handles, 4)
-        save(fig, f"eval-compare-{name}.pdf")
-    # Only the write lines carry points measured with other engine settings.
-    if any(k[1] == "write" for k in other_settings(rows)):
-        handles.append(Line2D([0], [0], label="other engine settings", **OTHER_SETTINGS))
-    fig = plt.figure(figsize=(FULL, 4.3))
-    parts = fig.subfigures(2, 1)
-    for part, ack, title in zip(parts, ("memory", "synced"),
-                                ("Confirmed from memory", "Confirmed after a log sync or commit")):
-        axes = part.subplots(1, 3)
-        part.suptitle(title, fontsize=8.5)
-        # TideHunter writes are confirmed from memory: never in the synced row.
-        if ack == "synced" and any(k[0] in TIDEHUNTER and k[1:3] == ("write", ack) for k in rows):
-            raise ValueError("TideHunter rows among the synced writes")
-        compare_row(part, axes, rows, "write", ack, 1)
-    figure_legend(fig, handles, 4)
-    save(fig, "eval-compare-write.pdf")
+def panel_4k(ax, ticks: tuple, xlabel: str | None, note: str, title: str | None = None):
+    category_axis(ax, list(ticks), xlabel)
+    ax.set_xlim(ticks[0] / 1.4, ticks[-1] * 1.4)
+    if title:
+        ax.set_title(title, pad=11)
+    better(ax, note)
+
+
+def log_axis(ax):
+    ax.set_yscale("log")
+    plain_log(ax.yaxis)
+
+
+def legend_4k(fig, store: make_numbers.Store4k, series: tuple, extra: tuple = (), ncol: int = 3):
+    handles = []
+    for s in series:
+        _, color, marker, face, style = STORES_4K[s]
+        present = any(r["series"] == s for r in store.rows)
+        handles.append(Line2D([0], [0], color=color, marker=marker, markerfacecolor=face,
+                              linestyle=style,
+                              label=label_4k(store, s) + ("" if present else ": not yet")))
+    handles.append(Line2D([0], [0], label="client below 95% inside calls",
+                          **{**CLIENT_LIMITED, "markersize": 8.0}))
+    figure_legend(fig, handles + list(extra), ncol)
+
+
+def plot_4k_reads(store: make_numbers.Store4k):
+    fig, axes = plt.subplots(1, 3, figsize=(FULL, 3.0))
+    for ax, (metric, scale, title, note) in zip(axes, (
+            ("calls_per_s", 1e-3, "thousand reads per second", HIGHER),
+            ("p50_us", 1, "median latency (µs)", LOWER),
+            ("p99_us", 1, "99th percentile (µs)", LOWER))):
+        for s in ALL_4K:
+            rows = [store.get(s, f"read-c{c}", "callers") for c in CALLERS_4K]
+            line_4k(ax, list(CALLERS_4K), rows, metric, scale, s)
+        panel_4k(ax, CALLERS_4K, "callers", note, title)
+        if metric == "calls_per_s":
+            ax.set_ylim(bottom=0)
+        else:
+            log_axis(ax)
+    legend_4k(fig, store, ALL_4K)
+    save(fig, "eval-4k-reads.pdf")
+
+
+def plot_4k_writes(store: make_numbers.Store4k):
+    fig, axes = plt.subplots(3, len(WRITE_GUARANTEES), figsize=(FULL, 6.0), sharey="row",
+                             gridspec_kw={"width_ratios": [1.3, 1, 1, 1]})
+    for j, (guarantee, series) in enumerate(WRITE_GUARANTEES):
+        for i, (metric, scale, ylabel, note) in enumerate((
+                ("calls_per_s", 1e-3, "thousand writes per second", HIGHER),
+                ("p50_us", 1, "median (µs)", LOWER),
+                ("p99_us", 1, "99th percentile (µs)", LOWER))):
+            ax = axes[i][j]
+            for s in series:
+                rows = [store.get(s, f"write-c{c}", "callers") for c in CALLERS_4K]
+                line_4k(ax, list(CALLERS_4K), rows, metric, scale, s)
+            panel_4k(ax, CALLERS_4K, "callers" if i == 2 else None, note,
+                     guarantee if i == 0 else None)
+            if j == 0:
+                ax.set_ylabel(ylabel)
+            if i:
+                log_axis(ax)
+            if not ax.lines:
+                ax.text(0.5, 0.5, "not yet", transform=ax.transAxes, ha="center", color="0.45")
+    axes[0][0].set_ylim(bottom=0)
+    legend_4k(fig, store, tuple(s for _, group in WRITE_GUARANTEES for s in group))
+    save(fig, "eval-4k-writes.pdf")
+
+
+def plot_4k_batches(store: make_numbers.Store4k):
+    grouped_run = store.grouped_tidehunter()
+    series = (grouped_run, "th-tcp", "kvrocks", "kvrocks-blob", "aerospike", "garnet",
+              "valkey", "tikv")
+    fig, axes = plt.subplots(2, 4, figsize=(FULL, 4.2), sharey=True)
+    for ax, s in zip(axes.flat, series):
+        for grouped, style in (("b", "-"), ("g", "--")):
+            rows = [store.get(s, f"read-c16-{grouped}{n}", "grouped") for n in BATCHES_4K]
+            line_4k(ax, list(BATCHES_4K), rows, "values_per_s", 1e-3, s, linestyle=style)
+            if s == "th-tcp":
+                fq = [store.get("th-tcp-fq", f"read-c16-{grouped}{n}", "grouped")
+                      for n in BATCHES_4K]
+                line_4k(ax, list(BATCHES_4K), fq, "values_per_s", 1e-3, "th-tcp-fq")
+        title = STORES_4K[s][0].replace("Distributed ", "")
+        if s.startswith("th-rdma") and store.provisional(s):
+            title = "TideHunter (RDMA), provisional"
+        panel_4k(ax, BATCHES_4K, "values per call", HIGHER, title)
+        if not ax.lines:
+            ax.text(0.5, 0.5, "not yet", transform=ax.transAxes, ha="center", color="0.45")
+    axes[0][0].set_ylim(bottom=0)
+    for ax in axes[:, 0]:
+        ax.set_ylabel("thousand values per second")
+    figure_legend(fig, [Line2D([0], [0], color="0.3", label="random keys"),
+                        Line2D([0], [0], color="0.3", linestyle="--",
+                               label="keys written together"),
+                        Line2D([0], [0], label="client below 95% inside calls",
+                               **{**CLIENT_LIMITED, "markersize": 8.0})], 3)
+    save(fig, "eval-4k-batches.pdf")
+
+
+def plot_4k_single(store: make_numbers.Store4k):
+    series = ("th-rdma", "th-tcp", "th-tcp-fq", "th-single")
+    fig, axes = plt.subplots(2, 3, figsize=(FULL, 4.4))
+    for row_axes, op in zip(axes, ("read", "write")):
+        for ax, metric, scale, title, note in (
+                (row_axes[0], "calls_per_s", 1e-3, f"thousand {op}s per second", HIGHER),
+                (row_axes[1], "p50_us", 1, f"median {op} latency (µs)", LOWER)):
+            for s in series:
+                rows = [store.get(s, f"{op}-c{c}", "callers") for c in CALLERS_4K]
+                line_4k(ax, list(CALLERS_4K), rows, metric, scale, s)
+            panel_4k(ax, CALLERS_4K, "callers", note, title)
+    for ax, kind, title in ((axes[0][2], "b", "random batches (thousand values/s)"),
+                            (axes[1][2], "g", "grouped batches (thousand values/s)")):
+        for s in series:
+            # Random and grouped batches come from the same run, so they compare.
+            own = store.grouped_tidehunter() if s == "th-rdma" else s
+            rows = [store.get(own, f"read-c16-{kind}{n}", "grouped") for n in BATCHES_4K]
+            line_4k(ax, list(BATCHES_4K), rows, "values_per_s", 1e-3, own)
+        # 16 reader threads ran for 16 and 64 values only: points, no line.
+        for n in BATCHES_4K:
+            row = store.get("th-single", f"read-c16-{kind}{n}-w16", "grouped")
+            if row:
+                ax.plot([n], [row["values_per_s"] / 1e3], **STARS)
+                ring(ax, n, row["values_per_s"] / 1e3, row)
+        panel_4k(ax, BATCHES_4K, "values per call", HIGHER, title)
+    for ax in axes.flat:
+        ax.set_ylim(bottom=0)
+    legend_4k(fig, store, series,
+              (Line2D([0], [0], label="single node, 16 reader threads", **STARS),), ncol=2)
+    save(fig, "eval-4k-single.pdf")
 
 
 def main() -> int:
@@ -610,9 +677,11 @@ def main() -> int:
     plot_sui_restore(load("restores.json"))
     plot_owner_scaling(load("scaling-rows.json"))
     plot_queues(load("queue-rows.json"))
-    comparison = DATA / "comparison-rows.json"
-    if comparison.exists():
-        plot_comparison(load(comparison.name))
+    store = make_numbers.Store4k(load("comparison-4k-rows.json"))
+    plot_4k_reads(store)
+    plot_4k_writes(store)
+    plot_4k_batches(store)
+    plot_4k_single(store)
     return make_numbers.main()
 
 
