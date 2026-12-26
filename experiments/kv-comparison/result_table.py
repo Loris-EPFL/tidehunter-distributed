@@ -49,7 +49,14 @@ COLUMNS = (
     "variant", "durability", "op", "callers", "batch", "grouped", "suffix",
     "calls_per_s_min", "calls_per_s_max", "write_p50_us", "write_p99_us",
     "errors", "client_cores", "series", "use",
+    "p50_us_min", "p50_us_max", "p99_us_min", "p99_us_max",
 )
+RESOURCE_COLUMNS = (
+    "fleet", "case", "store", "variant", "series", "value_bytes", "servers",
+    "server_memory_gib", "coordinator_memory_gib", "memory_total_gib",
+    "disk_start_gb", "disk_end_gb", "written_gb", "written_30min_gb", "freed",
+)
+GIB_PER_MIB = 1 / 1024
 
 
 def load_cells(fleet: Path, case: str) -> list:
@@ -138,8 +145,11 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
                         median([r["latency"][op][1] for r in found]))
                    for op in found[0]["latency"]}
         # A mixed cell reports reads in p50/p99 and writes beside them.
-        first = latency.get("read") or latency["write"]
+        main_op = "read" if "read" in latency else "write"
+        first = latency[main_op]
         second = latency["write"] if len(latency) == 2 else (None, None)
+        p50s = [r["latency"][main_op][0] for r in found]
+        p99s = [r["latency"][main_op][1] for r in found]
         share = median([r["share"] for r in found])
         errors = sum(r["errors"] for r in found)
         marks = list(spec["marks"])
@@ -169,8 +179,63 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
             "client_cores": None if (c := median([r["cores"] for r in found])) is None
                             else round(c, 2),
             "series": spec["series"], "use": " ".join(spec["use"]),
+            "p50_us_min": round(min(p50s), 1), "p50_us_max": round(max(p50s), 1),
+            "p99_us_min": round(min(p99s), 1), "p99_us_max": round(max(p99s), 1),
         })
     return rows
+
+
+def written_bytes(cells: list, value_bytes: int) -> float:
+    """Logical bytes the cells wrote: put calls, times the batch for batches."""
+    total = 0
+    for cell in cells:
+        for name, found in cell.get("distributions", {}).items():
+            if name == "put.api.success":
+                total += found["count"]
+            elif name == "put_batch.api.success":
+                batch = CELL.fullmatch(ROUND.sub("", cell["name"]))
+                total += found["count"] * int(batch["batch"])
+    return total * value_bytes
+
+
+def resource_row(fleet: str, case: str, spec: dict, fleet_dir: Path, cells: list) -> dict | None:
+    """Memory limits and disk use of a case from its receipt; None without one."""
+    archive = fleet_dir / "checkpoints" / f"{case}.tar.gz"
+    if not archive.is_file():
+        return None
+    with tarfile.open(archive) as tf:
+        member = next((m for m in tf.getmembers()
+                       if m.name.removeprefix("./") == "receipt.json"), None)
+        if member is None:
+            return None
+        receipt = json.load(tf.extractfile(member))
+    job = receipt["job"]
+    single = job["backend"] == "native"
+    server = job["server_memory_mib"] * GIB_PER_MIB
+    servers = 1 if single else len({entry[0] for found in receipt["memory"].values()
+                                    for entry in found
+                                    if entry[1] == job["server_memory_mib"]})
+    # Only distributed TideHunter keeps part of the store (its index) on the client.
+    coordinator = (job["coordinator_memory_mib"] * GIB_PER_MIB
+                   if job["backend"].startswith("tidehunter") else 0)
+    value_bytes = int(re.match(r"C(\d+)-", case).group(1))
+    disk = receipt.get("disk_use") or []
+    long_cells = [c for c in cells if ROUND.sub("", c["name"]) == "write-c64-1800s"
+                  and round_result(c)]
+    return {
+        "fleet": fleet.removeprefix("out-"), "case": case, "store": spec["store"],
+        "variant": spec.get("variant", ""), "series": spec["series"],
+        "value_bytes": value_bytes, "servers": servers,
+        "server_memory_gib": round(server, 1),
+        "coordinator_memory_gib": round(coordinator, 1),
+        "memory_total_gib": round(server * servers + coordinator, 1),
+        "disk_start_gb": round(sum(disk[0]["data_bytes"]) / 1e9) if disk else None,
+        "disk_end_gb": round(sum(disk[-1]["data_bytes"]) / 1e9) if disk else None,
+        "written_gb": round(written_bytes(cells, value_bytes) / 1e9),
+        "written_30min_gb": round(written_bytes(long_cells, value_bytes) / 1e9)
+                            if long_cells else None,
+        "freed": spec.get("freed", ""),
+    }
 
 
 def report_unlisted(fleets: Path, listed: dict) -> None:
@@ -190,14 +255,19 @@ def main() -> int:
     parser.add_argument("--list", type=Path,
                         default=Path(__file__).with_name("result_fleets.json"))
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--resources", type=Path,
+                        help="also write memory limits and disk use per case")
     args = parser.parse_args()
     listed = json.loads(args.list.read_text())
 
-    rows = []
+    rows, resources = [], []
     for fleet, entry in listed["valid"].items():
         for case, spec in entry["cases"].items():
             cells = load_cells(args.fleets / fleet, case)
             rows += case_rows(fleet, case, spec, cells)
+            found = resource_row(fleet, case, spec, args.fleets / fleet, cells)
+            if found:
+                resources.append(found)
     report_unlisted(args.fleets, listed)
     rows.sort(key=lambda r: (r["value_bytes"], r["store"], r["variant"], r["transport"],
                              r["op"], r["grouped"], r["batch"], r["callers"],
@@ -207,6 +277,12 @@ def main() -> int:
         writer.writeheader()
         writer.writerows(rows)
     print(f"wrote {len(rows)} rows to {args.out}", file=sys.stderr)
+    if args.resources:
+        with args.resources.open("w", newline="") as out:
+            writer = csv.DictWriter(out, fieldnames=RESOURCE_COLUMNS)
+            writer.writeheader()
+            writer.writerows(resources)
+        print(f"wrote {len(resources)} cases to {args.resources}", file=sys.stderr)
     return 0
 
 

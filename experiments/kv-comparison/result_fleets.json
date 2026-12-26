@@ -4,13 +4,13 @@
     "out-m01-1329": {
       "why": "TideHunter RDMA 4 KiB matrix, paper key space, 3 rounds; the 30 min overwrite stopped at 1,024 open files (failed cell)",
       "cases": {
-        "C4096-tidehunter": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["callers", "batches", "sizes"], "marks": ["writes without cleaning (no relocation)"]}
+        "C4096-tidehunter": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["callers", "batches", "sizes"], "marks": ["writes without cleaning (no relocation)", "two runs, two engine versions"], "freed": "none: no relocation ran"}
       }
     },
     "out-mreloc-tcp-0537": {
       "why": "RDMA case with relocation 5 % and #719 + #721, 3 rounds, 0 errors; TCP cases did not run (fleet lost in the 30 min overwrite)",
       "cases": {
-        "C4096-relocation": {"store": "TideHunter", "variant": "relocation on", "transport": "NVMe-oF/RDMA", "series": "th-rdma-reloc", "use": ["grouped"], "marks": ["relocation requested every 10 s by the client"]}
+        "C4096-relocation": {"store": "TideHunter", "variant": "relocation on", "transport": "NVMe-oF/RDMA", "series": "th-rdma-reloc", "use": ["grouped"], "marks": ["relocation requested every 10 s by the client", "two runs, two engine versions"]}
       }
     },
     "out-mreloc-tcp-1011": {
@@ -22,7 +22,7 @@
     "out-mrelocation-2045": {
       "why": "30 min overwrite of TideHunter RDMA; relocation was requested but freed nothing; its other cells are superseded by m01-1329",
       "cases": {
-        "C4096-relocation": {"store": "TideHunter", "variant": "relocation requested, nothing freed", "transport": "NVMe-oF/RDMA", "series": "th-rdma-nofree", "use": [], "only": ["write-c64-1800s"], "marks": ["no space freed: disk use only grew"]}
+        "C4096-relocation": {"store": "TideHunter", "variant": "relocation requested, nothing freed", "transport": "NVMe-oF/RDMA", "series": "th-rdma-nofree", "use": [], "only": ["write-c64-1800s"], "marks": ["no space freed: disk use only grew"], "freed": "0: relocation freed nothing"}
       }
     },
     "out-mmemory-kvrocks-2247": {
@@ -54,7 +54,7 @@
     "out-m07-0840": {
       "why": "Garnet 4 KiB complete (compaction None), 3 rounds, 0 wrong or missing",
       "cases": {
-        "C4096-garnet": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["no disk cleaning (compaction none; garnet#2510)"]}
+        "C4096-garnet": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["no disk cleaning (compaction none; garnet#2510)"], "freed": "0: no compaction"}
       }
     },
     "out-msingle-large-1053": {
@@ -65,6 +65,9 @@
       }
     }
   },
+  "planned_memory": [
+    {"store": "Valkey", "servers": 3, "server_memory_gib": 205, "note": "data limit 170 GiB, z4m-highmem-32 (store_trial.py); run pending"}
+  ],
   "invalid": {
     "out-m01-1049": "client gave TideHunter a 16 x 64 key space (not comparable)",
     "out-m03-1050": "failed before any case",

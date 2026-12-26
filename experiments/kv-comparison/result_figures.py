@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 from pathlib import Path
 
@@ -27,8 +28,10 @@ from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter, NullLoca
 BLUE, ORANGE, GREEN, PINK, SKY, RED, BLACK = (
     "#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#000000")
 SERIES = {
-    "th-rdma": ("TideHunter (RDMA)", BLUE, "o", BLUE, "-"),
-    "th-rdma-reloc": ("TideHunter (RDMA, relocation on)", BLUE, "o", "white", "-"),
+    # Until one full run of the current engine replaces both (Main, 26 Dec).
+    "th-rdma": ("TideHunter (RDMA; two runs, two engine versions)", BLUE, "o", BLUE, "-"),
+    "th-rdma-reloc": ("TideHunter (RDMA, relocation on; two runs, two engine versions)",
+                      BLUE, "o", "white", "-"),
     "th-tcp": ("TideHunter (TCP, provisional)", BLUE, "s", "white", "--"),
     "th-single": ("TideHunter single node (reference)", ORANGE, "s", "white", "-"),
     "valkey": ("Valkey (RDMA)", GREEN, "^", GREEN, "-"),
@@ -89,15 +92,32 @@ def size_label(size: int) -> str:
     return f"{size} B" if size < 1024 else f"{size // 1024} KiB"
 
 
+def spread(row: dict, column: str) -> tuple | None:
+    """(min, max) of the rounds in the column's unit, or None when they differ
+    by at most 5 % of the median or there is one round."""
+    if column == "values_per_s":
+        low, high = (float(row[f"calls_per_s_{end}"]) * int(row["batch"])
+                     for end in ("min", "max"))
+    else:
+        low, high = (float(row[f"{column}_{end}"]) for end in ("min", "max"))
+    return (low, high) if high - low > 0.05 * float(row[column]) else None
+
+
 def line(ax, x: list, rows: list, column: str, scale: float, series: str, **over):
     """One series over categories x; a missing row leaves a gap; rings mark rows
-    whose client share is below 95 %."""
+    whose client share is below 95 %; bars show min and max where rounds differ
+    by more than 5 %."""
     label, colour, marker, face, style = SERIES[series]
     y = [float(r[column]) / scale if r and r[column] else math.nan for r in rows]
     if all(math.isnan(v) for v in y):
         return
     ax.plot(x, y, color=colour, marker=marker, markerfacecolor=face,
             linestyle=over.get("linestyle", style))
+    for at, value, row in zip(x, y, rows):
+        if row and not math.isnan(value) and (bounds := spread(row, column)):
+            low, high = (b / scale for b in bounds)
+            ax.errorbar([at], [value], yerr=[[value - low], [high - value]], fmt="none",
+                        ecolor=colour, elinewidth=0.9, capsize=2.0)
     ringed = [(a, b) for a, b, r in zip(x, y, rows)
               if r and float(r["client_share"]) < 0.95 and not math.isnan(b)]
     if ringed:
@@ -204,7 +224,7 @@ def fig_batches(data: Data, out: Path):
                     for b in BATCHES]
             line(ax, list(BATCHES), rows, "values_per_s", 1e3, s, linestyle=style)
         categories(ax, list(BATCHES), [str(b) for b in BATCHES], "values per call")
-        ax.set_title(SERIES[s][0])
+        ax.set_title(SERIES[s][0].replace("; ", ";\n"))
         empty_note(ax)
         if ax.lines and all(r is None for r in rows):
             ax.text(0.5, 0.9, "grouped: no data yet", transform=ax.transAxes,
@@ -416,6 +436,43 @@ DURABILITY_OF = {"valkey": "synced 1 s", "tikv": "synced log",
                  "aerospike": "process memory", "garnet": "process memory"}
 
 
+def setup_tables(resources: list, planned: list) -> str:
+    """Memory per server and in total; disk use and bytes written."""
+    names = {s: v[0] for s, v in SERIES.items()} | TABLE_ONLY
+    memory = {}
+    for r in resources:
+        key = (names[r["series"]], r["servers"], r["server_memory_gib"],
+               r["coordinator_memory_gib"], r["memory_total_gib"])
+        memory.setdefault(key, None)
+    body = [[tex(store), servers, f"{float(server):.0f}",
+             f"{float(coordinator):.0f}" if float(coordinator) else "--",
+             f"{float(total):.0f}"]
+            for store, servers, server, coordinator, total in memory]
+    body += [[tex(f"{p['store']} (planned: {p['note']})"), str(p["servers"]),
+              str(p["server_memory_gib"]), "--",
+              str(p["servers"] * p["server_memory_gib"])] for p in planned]
+    out = table("Memory limit of each store, page cache included (GiB).",
+                ["store", "servers", "per server", "on the client", "total"], body)
+
+    def amount(value: str) -> str:
+        return f"{float(value):,.0f}".replace(",", r"\,") if value else "--"
+
+    # One row per case that wrote; the disk is sampled for the server stores only.
+    body = [[tex(names[r["series"]]),
+             tex(f"{r['fleet']}, {size_label(int(r['value_bytes']))}"),
+             amount(r["disk_start_gb"]),
+             amount(r["written_gb"]), amount(r["written_30min_gb"]),
+             amount(r["disk_end_gb"]), tex(r["freed"] or "not measured")]
+            for r in resources if float(r["written_gb"])]
+    out += table("Disk space over all servers (GB): in use at the first and the last disk "
+                 "sample of the measured cells, logical bytes written by the write cells (all, "
+                 "and the 30 min overwrite), and space freed. TideHunter's disk use is not "
+                 "sampled.",
+                 ["store", "run", "first sample", "written", "30 min", "last sample",
+                  "freed"], body)
+    return out
+
+
 # --- captions and gaps ---
 
 SETUP = (
@@ -423,9 +480,10 @@ SETUP = (
     "machine (z4m-highmem-16), one zone, one copy of each value, 87.9M random 32-byte keys "
     "with 4~KiB values (360~GB). Each disk store had 120~GiB of server memory over the fleet, "
     "page cache included, so part of the reads come from memory; the share was not measured "
-    "per cell. Each cell is the median of three rounds of 60~s unless marked. A ring (or "
+    "per cell. Each cell is the median of three rounds of 60~s unless marked; bars show "
+    "minimum and maximum where the rounds differ by more than 5~\\%. A ring (or "
     "$^{\\ast}$) marks a client share below 95~\\%: the client, not only the store, may set "
-    "that value.")
+    "that value. TideHunter over RDMA comes from two runs with two engine versions.")
 TRANSPORT = (
     "Transport: TideHunter and Valkey over RDMA (TideHunter also over TCP, a provisional "
     "run of a fleet that failed), Kvrocks, TiKV, Aerospike and Garnet over TCP; single-node "
@@ -448,9 +506,8 @@ FIGURES = tuple((name, what + " " + LABELS_TEXT) for name, what in (
     ("fig-writes-callers", "Overwrites over callers, 4~KiB, one column per durability class; "
      "do not compare across columns as if they promised the same."),
     ("fig-batches-grouped", "Batched reads with 16 callers, 4~KiB: random keys against keys "
-     "that were written together. Grouping favours a design that keeps them together on disk "
-     "(TideHunter writes them in one frame on one owner); the hash-placed stores split them "
-     "over their servers."),
+     "that were written together: TideHunter writes them in one frame on one owner; the "
+     "hash-placed stores split them over their servers."),
     ("fig-sizes-reads", "Reads by value size. Only single-node TideHunter has other sizes "
      "than 4~KiB so far (16 and 64~KiB; batches as sequential gets); its runs use 16 or "
      "64~KiB values, not the 4~KiB setup below."),
@@ -528,12 +585,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--csv", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--list", type=Path,
+                        default=Path(__file__).with_name("result_fleets.json"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     data = Data(args.csv)
     for draw in (fig_reads, fig_writes, fig_batches, fig_sizes, fig_single):
         draw(data, args.out)
-    (args.out / "tables.tex").write_text(tables(data))
+    with (args.csv.with_name("resources.csv")).open() as f:
+        resources = list(csv.DictReader(f))
+    listed = json.loads(args.list.read_text())
+    (args.out / "tables.tex").write_text(
+        setup_tables(resources, listed["planned_memory"]) + tables(data))
     (args.out / "draft.tex").write_text(draft_tex())
     (args.out / "gaps.md").write_text(gaps(data))
     print(f"wrote figures, tables.tex, draft.tex and gaps.md to {args.out}")
