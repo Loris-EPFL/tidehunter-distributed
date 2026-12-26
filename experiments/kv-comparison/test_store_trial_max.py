@@ -30,7 +30,7 @@ def drive(load, rates, *, failing=(), skewed=()):
         status = "error" if name in failing else "overlap" if name in skewed else "valid"
         records.append({"name": name, "callers": callers, "kind": kind, "number": number,
                         "status": status, "rate": float(rates[callers]), "keys_per_call": 1,
-                        "clients": [{"host": {"cpu_busy": 0.5}}], "full": []})
+                        "client": {"host": {"cpu_busy": 0.5}}, "full": []})
     return run, records
 
 
@@ -121,12 +121,14 @@ class NumbersTest(unittest.TestCase):
         self.assertAlmostEqual(max_test.overlap(parts), 27 / 33)
 
     def test_full_names_the_machine_and_what_is_full_on_it(self):
-        record = {"clients": [{"host": {"cpu_busy": 0.95, "cpus": 16, "cores_full": 16}}],
+        record = {"client": {"host": {"cpu_busy": 0.95, "cpus": 48, "cores_full": 48,
+                                      "net_rx_bytes_s": 11.5e9}},
                   "servers": [{"cpu_busy": 0.2, "cpus": 16, "cores_full": 2, "disk_busy": 0.99,
                                "net_tx_bytes_s": 3.7e9}]}
+        # The client's interface is rated 100 Gbit/s, a server's 32.
         self.assertEqual(max_test.full_resources(record, 32),
-                         ["client 1 CPU", "server 1: 2 of 16 cores", "server 1 SSD busy",
-                          "server 1 network tx"])
+                         ["client CPU", "client network rx", "server 1: 2 of 16 cores",
+                          "server 1 SSD busy", "server 1 network tx"])
         self.assertNotIn("server 1 network tx", max_test.full_resources(record, None))
 
     def test_the_sampler_gives_rates_between_two_snapshots(self):
@@ -146,19 +148,26 @@ class NumbersTest(unittest.TestCase):
 
 
 class JobsTest(unittest.TestCase):
-    def test_every_store_has_a_case_and_the_replaced_fleets_keep_their_cells(self):
+    def test_every_store_has_a_case_on_one_machine_with_its_pinned_cells_first(self):
         for suffix, (store, _) in max_test.CASES.items():
             job, = store_matrix.custom_jobs("x", f"max-{suffix}")
             self.assertEqual(job["store"], store)
             self.assertTrue(job["max_throughput"] and job["restart_test"])
-            kind = store_trial.STORES[store]["kind"]
-            self.assertEqual(job.get("clients"), None if kind == "tidehunter" else 2)
-        for suffix, replaced in max_test.REPLACED.items():
+            self.assertNotIn("clients", job)
+            pinned, = job["rereads"]
+            self.assertEqual(pinned["client_cpus"], store_matrix.NET_CLIENT_CPUS)
+            self.assertEqual(pinned["cells"], store_matrix.pinned_cells(store))
+            self.assertEqual(store_matrix.CUSTOM_FLEET_FIELDS[f"max-{suffix}"]["machine"],
+                             store_matrix.NET_CLIENT_MACHINE)
+
+    def test_the_replaced_fleets_keep_their_cells_after_the_pinned_ones(self):
+        for suffix, (replaced, _) in max_test.REPLACED.items():
             job, = store_matrix.custom_jobs("x", f"max-{suffix}")
             planned, = store_matrix.custom_jobs("x", replaced)
-            self.assertTrue(job["max_throughput"])
-            self.assertEqual(job["clients"], 2)
-            self.assertEqual(job["rereads"], planned["rereads"])
+            self.assertNotIn("clients", job)
+            self.assertEqual(job["settings_override"], planned["settings_override"])
+            self.assertEqual(job["rereads"][0]["queues"], "pinned")
+            self.assertEqual(job["rereads"][1:], planned["rereads"])
             self.assertNotIn("max_throughput", planned)
 
 
@@ -202,7 +211,7 @@ class StandInProcess:
         self._gate()
 
     def _entry(self, cell, rate=None):
-        processes = max_test.CLIENT_MACHINES * max_test.PROCESSES_PER_MACHINE
+        processes = max_test.PROCESSES
         total = cell["concurrency"] * processes
         per_second = rate or 1000 * min(total, STAND_IN_CALLERS) // processes
         succeeded = round(per_second * cell["seconds"])
@@ -232,7 +241,7 @@ class StandInProcess:
 
 
 class CaseTest(unittest.TestCase):
-    def test_a_two_client_case_keeps_its_cells_and_measures_reads_before_writes(self):
+    def test_a_case_keeps_its_cells_and_measures_reads_before_writes(self):
         job, = next(case_test.next_fleet_campaign.fleet_cells(fleet["selection"])
                     for fleet in case_test.next_fleet_campaign.CUSTOM_FLEETS
                     if fleet["key"].endswith("max-aerospike"))

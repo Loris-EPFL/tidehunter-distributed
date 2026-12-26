@@ -805,9 +805,10 @@ CUSTOM_CASES["tidehunter-memory"] = (4096, _tidehunter_memory)
 CUSTOM_FLEET_FIELDS["tidehunter-memory"] = {
     "storage_machine": CUSTOM_FLEET_FIELDS["valkey"]["storage_machine"],
     "owner_memory_mib": PAGE_CACHE_OWNER_MIB, "owner_cpus": store_trial.SERVER_CPUS}
-# Callers are added until each store's rate stops rising: `max-*` fleets, and
-# the two-client fleets of Aerospike and Garnet.
-store_trial_max.add_cases(CUSTOM_CASES, CUSTOM_FLEET_FIELDS, keys_of, RELOCATION_INTERVAL_SECONDS)
+# Callers are added until each store's rate stops rising: the `max-*` fleets,
+# which also replace the two-client fleets of Aerospike and Garnet.
+store_trial_max.add_cases(CUSTOM_CASES, CUSTOM_FLEET_FIELDS, keys_of, RELOCATION_INTERVAL_SECONDS,
+                          NET_FIELDS, pinned_cells, NET_CLIENT_CPUS)
 
 
 # `(target_inflight, archive_io_queues)` from `tidehunter-window`, for the
@@ -996,7 +997,7 @@ def custom_jobs(selection, name):
             job["settings_override"] = {**job["settings_override"], **SIZE_SETTINGS.get(store, {})}
         job = store_trial_case.reopened({**job, **extra})
         if job.get("max_throughput"):
-            job["case_limit_seconds"] += store_trial_max.extra_seconds(job)
+            store_trial_max.finish_job(job)
         if name == "tikv-large" and not jobs:
             import tikv_two
             job = tikv_two.sweep(job, tikv_two.SIZE_VARIANTS)
