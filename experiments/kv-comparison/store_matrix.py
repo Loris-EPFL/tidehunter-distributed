@@ -198,13 +198,12 @@ def _reloc_tcp():
     return (("relocation", "tidehunter", keys_of("tidehunter", 4096), writes, relocation, ()),)
 
 
-def _tidehunter_main():
-    """TideHunter over RDMA, the whole 4 KiB matrix in one session: the reads,
-    the first round of the writes, the long overwrite (early, so that a late
-    failure loses little), the other rounds and the recent read. Relocation
-    runs beside everything that writes, at the engine's 5 percent. A last
-    session overwrites once more with relocation free to reclaim all it can."""
-    cells = cells_of(4096, "tidehunter")
+def _matrix_in_one_session(label, store):
+    """TideHunter's whole 4 KiB matrix in one session: the reads, the first
+    round of the writes, the long overwrite (early, so that a late failure
+    loses little), the other rounds and the recent read. Relocation runs beside
+    everything that writes, at the engine's 5 percent."""
+    cells = cells_of(4096, store)
     reads = [found for found in cells if found is not store_trial.RECENT_READ
              and not (found["mix"]["put"] or found["mix"]["put_batch"])]
     long = [found for found in cells if found["seconds"] >= store_trial.LONG_OVERWRITE_SECONDS]
@@ -215,8 +214,19 @@ def _tidehunter_main():
                + [store_trial.RECENT_READ])
     relocation = {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
                                  "after_cells": len(reads)}}
-    return (("tidehunter-main", "tidehunter", keys_of("tidehunter", 4096), ordered,
-             {**relocation, "reclaim_last": 100}, ()),)
+    return (label, store, keys_of(store, 4096), ordered, relocation, ())
+
+
+def _tidehunter_main():
+    """Over RDMA, and a last session that overwrites once more with relocation
+    free to reclaim all it can."""
+    label, store, keys, cells, extra, more = _matrix_in_one_session("tidehunter-main", "tidehunter")
+    return ((label, store, keys, cells, {**extra, "reclaim_last": 100}, more),)
+
+
+def _tidehunter_tcp():
+    """The same matrix over NVMe/TCP."""
+    return (_matrix_in_one_session("tidehunter-tcp-main", "tidehunter-tcp"),)
 
 
 def _reclaim_last(job):
@@ -257,23 +267,16 @@ def _two_writes(store):
 INDEX_FORMATS = ("header", "uniform-744")
 
 
-def _index_ab(label, store, sizes, grouped):
-    """Point and batch reads of `store` under each index format, over its own
-    fill; no writes. `grouped` adds the grouped batch of 64 keys."""
-    def cases():
-        cell = store_trial._cell
-        cells = [cell("read", 16), cell("read", 64), cell("read", 16, batch=64)]
-        if grouped:
-            cells += [found for found in store_trial.grouped_cells()
-                      if found["name"] == "read-c16-g64"]
-        else:
-            cells.insert(0, cell("read", 1))
-        cells = [{**found, "name": f"{found['name']}-r{repeat}"}
-                 for repeat in range(1, REPEATS + 1) for found in cells]
-        return tuple((f"{label}-{form}", store, keys_of(store, size), cells,
-                      {"engine_override": {"index_format": form}, "value_size": size}, ())
-                     for size in sizes for form in INDEX_FORMATS)
-    return cases
+def _index_ab_single():
+    """Point and batch reads of single-node TideHunter under each index format,
+    over its own fill; no writes."""
+    cell = store_trial._cell
+    cells = [cell("read", 1), cell("read", 16), cell("read", 64), cell("read", 16, batch=64)]
+    cells = [{**found, "name": f"{found['name']}-r{repeat}"}
+             for repeat in range(1, REPEATS + 1) for found in cells]
+    return tuple((f"index-single-{form}", "tidehunter-single", keys_of("tidehunter-single", 4096),
+                  cells, {"engine_override": {"index_format": form}}, ())
+                 for form in INDEX_FORMATS)
 
 
 # The batched reads that run again with 16 reader threads per call.
@@ -583,12 +586,11 @@ CUSTOM_CASES.update({f"{store}-two": (4096, _two_writes(store))
                      for store in TWO_CLIENT_WRITE_STORES})
 
 
-CUSTOM_CASES["index-ab"] = (4096, _index_ab("index", "tidehunter", (4096,), True))
-# 256 B waits until the single-node client's memory per key is explained.
-CUSTOM_CASES["index-ab-single"] = (4096, _index_ab("index-single", "tidehunter-single", (4096,), False))
+CUSTOM_CASES["index-ab-single"] = (4096, _index_ab_single)
 
 
 CUSTOM_CASES["tidehunter-main"] = (4096, _tidehunter_main)
+CUSTOM_CASES["tidehunter-tcp"] = (4096, _tidehunter_tcp)
 
 
 def custom_jobs(selection, name):

@@ -26,8 +26,8 @@
    "fair_store_matrix_06": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_reloc-tcp": "Approved by Main for the user (2026-12-25 evening): memory-only and relocation rows of TideHunter. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
    "fair_store_matrix_tidehunter-main": "Approved by Main for the user (2026-12-26): TideHunter's main row over RDMA. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_tidehunter-tcp": "Approved by Main for the user (2026-12-26): TideHunter's 4 KiB matrix over NVMe/TCP. Real spending of the whole store comparison stays at most USD 2500.",
    "fair_store_matrix_index-ab-single": "Approved by Main for the user (2026-12-26): index format comparison on one machine, 4 KiB only. Real spending of the whole store comparison stays at most USD 2500.",
-   "fair_store_matrix_index-ab": "NOT approved. Index format comparison, prepared; Main decides after the desktop result.",
    "fair_store_matrix_garnet-two": "Approved by Main for the user (2026-12-26 13:00): the client-limited single writes with two client machines. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
    "fair_store_matrix_aerospike-two": "Approved by Main for the user (2026-12-26 13:00): the client-limited single writes with two client machines. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
    "fair_store_matrix_reloc-tcp-loss": "Approved by Main for the user (2026-12-26): find why TideHunter's NVMe/TCP reads lose packets, at most USD 20. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
@@ -103,13 +103,13 @@
     "cap_usd": 2500.0,
     "watch_stop_usd": 2500.0
    },
-   "fair_store_matrix_index-ab-single": {
+   "fair_store_matrix_tidehunter-tcp": {
     "cap_usd": 2500.0,
     "watch_stop_usd": 2500.0
    },
-   "fair_store_matrix_index-ab": {
+   "fair_store_matrix_index-ab-single": {
     "cap_usd": 2500.0,
-    "watch_stop_usd": 0.0
+    "watch_stop_usd": 2500.0
    },
    "fair_store_matrix_garnet-two": {
     "cap_usd": 2500.0,
