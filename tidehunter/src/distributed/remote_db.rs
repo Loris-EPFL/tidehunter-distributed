@@ -1275,8 +1275,9 @@ pub struct PipelineStats {
     pub owner_drain_stop_fence: u64,
     pub owner_drain_stop_limit: u64,
     pub owner_drain_stop_credit: u64,
-    /// Owner-worker extent-queue cap hits: each one widens the snapshot's replay
-    /// table instead of tracking an extent individually.
+    /// Owner-worker extent-queue cap hits: extents merged into the newest queue
+    /// entry instead of being tracked individually, which makes the snapshot's
+    /// replay table coarser.
     pub allocation_cap_hits: u64,
 }
 
