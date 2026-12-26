@@ -416,6 +416,87 @@ fn observe(db: &Db) -> RelocationObservation {
         .0
 }
 
+/// Waits until the index applied everything published: the scan cut a pass
+/// freezes then has no record above it.
+fn wait_until_caught_up(db: &Db) {
+    db.flush().unwrap();
+    let core = db.remote_for_test().write_core();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let q = core.table.last_processed();
+        if q.epoch == core.epoch && q.sequence == core.published_next() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the index never caught up");
+        std::thread::yield_now();
+    }
+}
+
+/// A pass whose publisher was caught up at its freeze still reclaims the whole
+/// files below its budget end when something is written while it scans, as
+/// native does on its live WAL. An idle store reclaims nothing and copies
+/// nothing again.
+#[test]
+fn a_write_during_the_scan_of_a_caught_up_publisher_lets_the_pass_reclaim() {
+    const KEYS: u64 = 32;
+    const WRITES: u64 = 448;
+    let policy = Policy::new();
+    let mut builder = KeyShapeBuilder::new();
+    builder.add_key_space("a", 8, 1, KeyType::uniform(1));
+    // Its filter call parks the pass inside the scan.
+    let filter = Arc::clone(&policy);
+    builder.add_key_space_config(
+        "f",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new()
+            .with_relocation_filter(move |_: &[u8], value: &[u8]| filter.decide(value)),
+    );
+    let fixture = Fixture::new(2, builder.build());
+    let db = fixture.open();
+    let (a, f) = (db.ks("a"), db.ks("f"));
+    write(&db, WRITES, &[f]);
+    // Each owner gets several files of mostly dead values.
+    for sequence in 0..WRITES {
+        write(&db, sequence % KEYS, &[a, a]);
+    }
+    wait_until_caught_up(&db);
+    let generation = address(&db, a, 0).segment_generation;
+    let (entered, waiting) = mpsc::sync_channel(1);
+    let (resume, gate) = mpsc::sync_channel(1);
+    *policy.pause.lock() = Some((entered, gate));
+    let parked = {
+        let db = Arc::clone(&db);
+        thread::spawn(move || observe(&db))
+    };
+    waiting.recv_timeout(Duration::from_secs(60)).unwrap();
+    write(&db, KEYS, &[a]);
+    resume.send(()).unwrap();
+    let observation = parked.join().unwrap();
+    assert_eq!(
+        observation.gate,
+        crate::RelocationGate::DidWork,
+        "{observation:?}"
+    );
+    for partition in 0..2 {
+        assert!(
+            !fixture.wal_file_exists(partition, generation, 0),
+            "partition {partition}: the first file is retired: {observation:?}"
+        );
+    }
+    for _ in 0..3 {
+        wait_until_caught_up(&db);
+        let idle = observe(&db);
+        assert_eq!(idle.gate, crate::RelocationGate::NoWork, "{idle:?}");
+        assert_eq!(idle.copied_survivors, 0);
+    }
+    for sequence in 0..KEYS {
+        assert!(exists(&db, a, sequence, 0) && exists(&db, a, sequence, 1));
+    }
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
 /// A relocation page reply holds at most one TCP frame: a batch of many tiny
 /// puts splits over several replies, and the pass still filters its members in
 /// order, stops at the Stop member inside it, reclaims the files before it and
