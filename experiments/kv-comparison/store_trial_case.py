@@ -497,6 +497,19 @@ def filled_keys(metrics):
                    and 'phase="preload"' in line))
 
 
+def cells_so_far(result):
+    """The finished cells of a running client. It rewrites `cells.json` in
+    place after each cell, and a long case's file is megabytes: a read that
+    meets the writer finds none, and the next one does."""
+    path = result / "cells.json"
+    if not path.is_file():
+        return []
+    try:
+        return json.loads(path.read_text())
+    except json.JSONDecodeError:
+        return []
+
+
 class Judge:
     """Applies the per-cell stop rules to each new entry of `cells.json`."""
 
@@ -505,14 +518,11 @@ class Judge:
         self.judged_cells = 0
 
     def __call__(self):
-        path = self.result / "cells.json"
-        if not path.is_file():
-            return
-        cells = json.loads(path.read_text())
+        cells = cells_so_far(self.result)
         problems = []
         for cell in cells[self.judged_cells:]:
             problems += store_trial.cell_problems(cell, self.floors)
-        self.judged_cells = len(cells)
+        self.judged_cells = max(self.judged_cells, len(cells))
         if problems:
             raise RuntimeError("; ".join(problems))
 
@@ -896,9 +906,7 @@ def run_case(controller, job, api_module):
             are at work."""
             if not measuring(result):
                 return
-            done = result / "cells.json"
-            finished = (done_before.get(result, 0)
-                        + (len(json.loads(done.read_text())) if done.is_file() else 0))
+            finished = done_before.get(result, 0) + len(cells_so_far(result))
             wanted = next((again.get("relocation", job.get("relocation"))
                            for again in job.get("rereads", ())
                            if re.sub(r"-(retry|restart\d+)$", "", result.parent.name)
@@ -932,10 +940,7 @@ def run_case(controller, job, api_module):
         def export_cells(result):
             """Send each finished cell to the bucket. A failed upload is recorded
             and tried again; it does not stop the case."""
-            path = result / "cells.json"
-            if not path.is_file():
-                return
-            found = json.loads(path.read_text())
+            found = cells_so_far(result)
             for number in range(exported.get(result, 0), len(found)):
                 try:
                     controller.export_cell(job["case_id"], result.parent.name, number,

@@ -526,6 +526,20 @@ class FirstStepsOfACase(unittest.TestCase):
                 self.assertLessEqual({index for index, _ in called}, set(range(-1, hosts)))
 
 
+class CellsBeingRewritten(unittest.TestCase):
+    def test_a_read_that_meets_the_writer_is_judged_the_next_time(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            result = Path(temporary)
+            judge = store_trial_case.Judge(result, FLOORS)
+            done = [cell(), cell("read-c1", 1)]
+            (result / "cells.json").write_text(json.dumps(done)[:-40])
+            judge()
+            self.assertEqual(store_trial_case.cells_so_far(result), [])
+            (result / "cells.json").write_text(json.dumps([*done, cell(errors_or_wrong_values=1)]))
+            with self.assertRaisesRegex(RuntimeError, "errors_or_wrong_values"):
+                judge()
+
+
 class TimedOutReads(unittest.TestCase):
     def cell(self, name, **failure):
         return {"name": name, "mix": {"put": 0, "put_batch": 0}, **failure}
