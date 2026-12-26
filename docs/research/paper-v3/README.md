@@ -56,7 +56,9 @@ yet is a red gap; open points are red notes.
    the `c4.*` numbers that `main.tex` uses, prints a missing one as a red gap,
    and stops the build when the rows no longer support a comparison the text
    states. A new run enters through `result_fleets.json`, the CSVs and these two
-   scripts.
+   scripts. The page-cache run of TideHunter (`tidehunter-memory`) enters as the
+   series `th-pagecache`. A few measured numbers that are in no result file yet
+   are in `MEASURED_4K` in `make_numbers.py`, with their source.
 
 5. Throughput over owners, from `scratch/W4/scaling-evidence/` of the project
    root (not in this repository):

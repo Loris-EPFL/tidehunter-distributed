@@ -475,6 +475,8 @@ STORES_4K = {
     "th-tcp": ("Distributed TideHunter (TCP)", BLUE, "s", "white", "--"),
     "th-tcp-fq": ("Distributed TideHunter (TCP, fair queuing)", BLUE, "d", "white", ":"),
     "th-single": ("Single-node TideHunter (reference)", ORANGE, "s", "white", "-"),
+    "th-pagecache": ("TideHunter from page cache, 205 GiB per server", BLUE, "h",
+                     "white", "-"),
     "valkey": ("Valkey (RDMA)", "#009E73", "^", "#009E73", "-"),
     "kvrocks": ("Kvrocks", "#CC79A7", "D", "#CC79A7", "-"),
     "kvrocks-blob": ("Kvrocks, value files", "#CC79A7", "D", "white", "--"),
@@ -613,19 +615,32 @@ def plot_4k_batches(store: make_numbers.Store4k):
                       for n in BATCHES_4K]
                 line_4k(ax, list(BATCHES_4K), fq, "values_per_s", 1e-3, "th-tcp-fq")
         title = STORES_4K[s][0].replace("Distributed ", "")
-        if s.startswith("th-rdma") and store.provisional(s):
-            title = "TideHunter (RDMA), provisional"
+        if s.startswith("th-rdma"):
+            for grouped, style in (("b", "-"), ("g", "--")):
+                cached = [store.get("th-pagecache", f"read-c16-{grouped}{n}", "grouped")
+                          for n in BATCHES_4K]
+                line_4k(ax, list(BATCHES_4K), cached, "values_per_s", 1e-3, "th-pagecache",
+                        linestyle=style)
+            if store.provisional(s):
+                title = "TideHunter (RDMA), provisional"
         panel_4k(ax, BATCHES_4K, "values per call", HIGHER, title)
         if not ax.lines:
             ax.text(0.5, 0.5, "not yet", transform=ax.transAxes, ha="center", color="0.45")
     axes[0][0].set_ylim(bottom=0)
     for ax in axes[:, 0]:
         ax.set_ylabel("thousand values per second")
+    cached = any(r["series"] == "th-pagecache" for r in store.rows)
     figure_legend(fig, [Line2D([0], [0], color="0.3", label="random keys"),
                         Line2D([0], [0], color="0.3", linestyle="--",
                                label="keys written together"),
                         Line2D([0], [0], label="client below 95% inside calls",
-                               **{**CLIENT_LIMITED, "markersize": 8.0})], 3)
+                               **{**CLIENT_LIMITED, "markersize": 8.0}),
+                        Line2D([0], [0], linestyle="none", marker="o", color=BLUE,
+                               label="TideHunter mostly from SSD, 120 GiB in total"),
+                        Line2D([0], [0], linestyle="none", marker="h", color=BLUE,
+                               markerfacecolor="white",
+                               label=STORES_4K["th-pagecache"][0]
+                               + ("" if cached else ": not yet"))], 2)
     save(fig, "eval-4k-batches.pdf")
 
 

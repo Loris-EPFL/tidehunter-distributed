@@ -63,11 +63,12 @@ callers at \val{c4.th.read-c64.kops}{,}000 per second over RDMA, as fast as the
 fastest disk-based store we compared, Aerospike over TCP
 (\val{c4.aero.read-c64.kops}{,}000), and reads values written together in groups
 of 16 at \val{c4.ratio.g16} times the rate of the next disk-based store, over
-RDMA against TCP. Valkey, which holds every value in memory on larger machines
-with \val{c4.mem.valkey.server}~GiB each, reads such groups faster: TideHunter
-reaches \val{c4.pct.valkey.g16}\% of its rate with 16 values per call and
-\val{c4.pct.valkey.g64}\% with 64, with most values on SSD and
-\val{c4.mem.fleet}~GiB of memory in total.\caveat{Draft: the grouped reads come
+RDMA against TCP. Valkey, which holds every value in memory on larger machines,
+\val{c4.mem.valkey.rss.total}~GiB resident in total under a limit of
+\val{c4.mem.valkey.server}~GiB per machine, reads such groups faster:
+TideHunter, reading mostly from SSD with a memory limit of
+\val{c4.mem.fleet}~GiB in total, reaches \val{c4.pct.valkey.g16}\% of its rate
+with 16 values per call and \val{c4.pct.valkey.g64}\% with 64.\caveat{Draft: the grouped reads come
 from a run with relocation on that failed later; a new full run replaces it.}\caveat{The comparison with one machine uses six machines
 with five data disks against one machine with one disk.}
 \end{abstract}
@@ -987,7 +988,8 @@ process memory (Aerospike, Garnet), synced every second (Valkey), in a synced lo
 \caption{Reads of 4 to 64 keys per call with 16 callers, random keys (solid) and
 keys written together (dashed). TideHunter writes the keys of one call into one
 frame on one owner; the other stores place them by their hash, TiKV by their
-order.}
+order. Filled marks: TideHunter's reads mostly from SSD; open marks in its
+panel: from the page cache on Valkey's machines.}
 \label{fig:cmp-batch}
 \end{figure*}
 
@@ -1076,10 +1078,16 @@ holds the same \val{c4.keys} million random 32-byte keys with values of 4~KiB,
 application machine, each in an availability domain of its own. Each store may
 use \val{c4.mem.fleet}~GiB of memory over its machines, page cache included;
 TideHunter's share includes the memory of its index on the application machine.
-Valkey keeps every value in memory, on larger machines that give it
-\val{c4.mem.valkey.server}~GiB each, and is a reference. One
-client program drives every store with the same keys and calls and checks every
-value it reads. Each case runs three times for 60~seconds, and we report the
+TideHunter's reads in this comparison come mostly from the
+SSD.\caveat{In the run shown, about \val{c4.cache.hit.pct}\% of them hit the
+owners' page cache; the share of the new run follows.} Valkey keeps every value
+in memory, on larger machines that give it up to
+\val{c4.mem.valkey.server}~GiB each; its server processes held
+\val{c4.mem.valkey.rss.total}~GiB of resident memory in total, about
+\val{c4.mem.valkey.rss.server}~GiB each. It is a reference. For batched reads we
+also run TideHunter from the page cache, on Valkey's machines with its memory
+limit. One client program drives every store with the same keys and calls and
+checks every value it reads. Each case runs three times for 60~seconds, and we report the
 median.\caveat{No store's row is final until it is complete in the fairness
 audit.}
 
@@ -1159,7 +1167,12 @@ value in memory, reads batches faster: with 16 values per call
 \val{c4.valkey.read-c16-g16.mvps} million for keys written together, and with 64
 \val{c4.valkey.read-c16-g64.mvps} million grouped. TideHunter over RDMA reaches
 \val{c4.pct.valkey.g16}\% of Valkey's grouped rate with 16 values per call and
-\val{c4.pct.valkey.g64}\% with 64. With 32 and 64 values
+\val{c4.pct.valkey.g64}\% with 64, reading mostly from SSD. From the page
+cache, on Valkey's machines with \val{c4.mem.valkey.server}~GiB per server,
+TideHunter returns \val{c4.cached.read-c16-b16.mvps} million values per second
+for random keys and \val{c4.cached.read-c16-g16.mvps} million for keys written
+together with 16 values per call, and \val{c4.cached.read-c16-g64.mvps} million
+grouped with 64. With 32 and 64 values
 per call the rates of Aerospike and Garnet level off. With 64 grouped values per
 call, TideHunter over RDMA returns \val{c4.th.read-c16-g64.mvps} million values
 per second, and over TCP Garnet \val{c4.garnet.read-c16-g64.mvps} and Aerospike
@@ -1180,7 +1193,7 @@ written together. Its writes ran with relocation, which did not keep up with the
 overwrites, so its write rates do not compare with those above.
 
 \smallskip\noindent\textbf{Answer:} With data larger than memory, Distributed
-TideHunter over RDMA reads single 4~KiB values as fast as the fastest disk-based
+TideHunter over RDMA, reading mostly from SSD, reads single 4~KiB values as fast as the fastest disk-based
 store we measured and reads values written together faster than all of the
 disk-based stores, which run over TCP. Valkey, with every value in memory, reads
 grouped batches faster than TideHunter. Aerospike and Garnet write faster than

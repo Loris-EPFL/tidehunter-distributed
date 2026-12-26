@@ -414,8 +414,8 @@ def queue_values(data: dict) -> dict:
 
 # Store comparison at 4 KiB: keys c4.<store>.<cell>.<kops|mvps|gbit|p50|p99>.
 STORES_4K = {"th": "th-rdma", "tcp": "th-tcp", "tcpfq": "th-tcp-fq", "single": "th-single",
-             "kv": "kvrocks", "kvb": "kvrocks-blob", "tikv": "tikv", "aero": "aerospike",
-             "garnet": "garnet", "valkey": "valkey"}
+             "cached": "th-pagecache", "kv": "kvrocks", "kvb": "kvrocks-blob",
+             "tikv": "tikv", "aero": "aerospike", "garnet": "garnet", "valkey": "valkey"}
 # Disk-based stores other than TideHunter; Valkey and single-node are references.
 DISK_RIVALS = ("kv", "kvb", "tikv", "aero", "garnet")
 # Settings the comparison text names. Data and memory: FAIRNESS-AUDIT section 1;
@@ -424,8 +424,17 @@ SETTINGS_4K = {
     "c4.keys": "87.9", "c4.gb": "360", "c4.mem.fleet": "120", "c4.mem.single": "114",
     "c4.cellkeys": "700", "c4.snapshot.gib": "8", "c4.limited.pct": "95",
     "c4.equal.pct": "10", "c4.reclaim.pct": "5", "c4.reclaim.long.pct": "100",
-    # Valkey's memory limit per server, z4m-highmem-32 (store_trial.py).
+    # Valkey's memory limit per server, z4m-highmem-32 (store_trial.py); the
+    # page-cache run of TideHunter uses the same.
     "c4.mem.valkey.server": "205",
+}
+# Measured outside the result rows, reported by Main on 26 December and not yet
+# in a result file: resident memory of Valkey's server processes on mvalkey-1449
+# (153.9 GB each, 461.7 GB over three servers, in GiB), and the share of
+# TideHunter's reads that hit the owners' page cache in mreloc-tcp-0537.
+MEASURED_4K = {
+    "c4.mem.valkey.rss.server": "143", "c4.mem.valkey.rss.total": "430",
+    "c4.cache.hit.pct": "28",
 }
 # A number without a row yet.
 GAP = r"\textcolor{red}{[gap]}"
@@ -499,8 +508,8 @@ def store4k_values(data: dict, text: str) -> dict:
     store = Store4k(data)
     values = {}
     for key in sorted(set(re.findall(r"\\val\{(c4\.[^}]*)\}", text))):
-        if key in SETTINGS_4K:
-            values[key] = SETTINGS_4K[key]
+        if key in SETTINGS_4K or key in MEASURED_4K:
+            values[key] = SETTINGS_4K.get(key) or MEASURED_4K[key]
         elif key == "c4.ratio.g16":
             found = store.ratio_g16()
             values[key] = GAP if found is None else f"{found:.1f}"
