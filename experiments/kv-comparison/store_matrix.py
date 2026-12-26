@@ -315,11 +315,9 @@ SIZE_SETTINGS = {
     "garnet": {},
     # Best of 48/80/160 at 4 KiB (maerospike-0705), within noise of 80.
     "aerospike": {"service.service-threads": "160"},
-    # Provisional: no thread result yet, so TiKV's own thread pools. The best
-    # variant of `tikv-two` at 4 KiB (`tikv_two.VARIANTS`, read cells) replaces
-    # this entry when it exists. The other settings are the 4 KiB ones
-    # (`store_trial._TIKV`); at 256 B the block cache follows the memory.
-    "tikv": {},
+    # No "tikv" entry until `tikv-two` has named its best thread settings
+    # (`tikv_two.VARIANTS`); its size fleets would add them to
+    # `store_trial._TIKV`, with the block cache cut with the memory at 256 B.
 }
 
 
