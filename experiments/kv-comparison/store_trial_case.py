@@ -1042,7 +1042,8 @@ def run_case(controller, job, api_module):
                 else:
                     # Thread pools are read at start: the server restarts on its data.
                     hosts.servers_call("restart", timeout=600)
-                    hosts.call(-1, "cluster", role="pd", timeout=300, restarted=True)
+                    # Above the 600 s the operation itself waits for the leaders.
+                hosts.call(-1, "cluster", role="pd", timeout=660, restarted=True)
                 wrong = [line for row in hosts.servers_call("settings")
                          for line in row["differences"]]
                 if wrong:
