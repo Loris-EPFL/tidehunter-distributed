@@ -798,10 +798,30 @@ def resident(request):
             "device_read_bytes": int(stat.read_text().split()[2]) * 512 if stat.exists() else None}
 
 
+# What stays for the kernel and the OS when the client may take the machine.
+CLIENT_KERNEL_RESERVE_MIB = 8 * 1024
+
+
+def writes_memory(request):
+    """Give the free reserved pages back, without dropping the page cache, and
+    say how large the client's limit may be: the machine less the huge pages
+    still in use and the kernel's reserve."""
+    files = memory_files(request)
+    if files is None:
+        return {"off": True}
+    info_path, knob, _ = files
+    knob.write_text("0")
+    info = meminfo(info_path)
+    held = info["HugePages_Total"] * info["Hugepagesize"]
+    return {"huge_pages_in_use": info["HugePages_Total"],
+            "limit_mib": (info["MemTotal"] - held) // 1024 - CLIENT_KERNEL_RESERVE_MIB}
+
+
 ACTIONS = {"images": images, "start": start, "restart": restart, "cluster": cluster, "settings": settings,
            "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,
            "release": release, "memory": memory, "compaction": compaction, "compact": compact,
-           "activity": activity, "diagnose": diagnose, "link": link, "resident": resident}
+           "activity": activity, "diagnose": diagnose, "link": link, "resident": resident,
+           "writes_memory": writes_memory}
 
 
 def main(argv):

@@ -26,6 +26,8 @@ import store_trial
 import valkey_group
 
 SERVER_HOSTS = store_trial.STORAGE_HOSTS
+# The largest value size whose overwrites need the client limit raised.
+SMALL_WRITE_VALUE_SIZE = 1024
 CALL_CEILING = 10_000_000_000  # above what a 30 minute cell offers
 
 
@@ -69,6 +71,10 @@ def make_job(selection, case_id, store, value_size, keys, cells):
            "case_limit_seconds": store_trial.case_seconds(keys, floor, cells)}
     if plan["kind"] in ("tidehunter", "single"):
         job["coordinator_memory_mib"] += keys * store_trial.ORACLE_BYTES_PER_KEY // 1024**2 + 1
+        # Small values are so many keys that the index's unflushed versions of
+        # the overwrite cells outgrow the client's limit; its reads keep it.
+        if value_size <= SMALL_WRITE_VALUE_SIZE:
+            job["write_memory"] = True
     if plan["kind"] != "tidehunter":
         # The labels the campaign observer requires of every case.
         return {**job, "backend": backend_of(store), "profile": "store-comparison",
@@ -225,7 +231,12 @@ def geometric_mean(rates):
     return math.exp(sum(logs) / len(logs))
 
 
-def reread(controller, job, again, options, floors, directory, environment, each_tick):
+def writes(cell):
+    return bool(cell["mix"]["put"] or cell["mix"]["put_batch"])
+
+
+def reread(controller, job, again, options, floors, directory, environment, each_tick,
+           before_writes=lambda result: None):
     """Reopen the database as `again` (an entry of `job["rereads"]`) says and
     run its cells. `each_tick(result)` runs while the client does.
 
@@ -249,6 +260,7 @@ def reread(controller, job, again, options, floors, directory, environment, each
                            controller.config["source_revision"], deadline_seconds, cells)
     judged = Judge(directory / "result", floors)
     observed = []
+    raised = []
 
     # The cells are judged after the client ended: it stops itself at a failed
     # call, and only a client that ended on its own has written its last counts.
@@ -268,6 +280,11 @@ def reread(controller, job, again, options, floors, directory, environment, each
         if remote and not observed and measuring(directory / "result"):
             raise RuntimeError(f"a cell started without the {queues} archive I/O queues")
         each_tick(directory / "result")
+        if job.get("write_memory") and not raised and measuring(directory / "result"):
+            done = len(cells_so_far(directory / "result"))
+            if done < len(cells) and writes(cells[done]):
+                before_writes(directory / "result")
+                raised.append(done)
 
     run_client(controller, job, config, directory, deadline_seconds, tick, environment)
     judged()
@@ -713,6 +730,11 @@ def start_servers(hosts, store):
                           hosts.floors["port_stride"], int(settings.get("processes", 1)))
 
 
+def client_scope(job, directory):
+    """The unit of the client of the session in `directory`."""
+    return f"th-store-client-{job['case_id']}-{directory.name}.scope"
+
+
 def run_client(controller, job, config, directory, deadline_seconds, watch, environment):
     """Run `kv-research`; `watch()` may raise to stop it."""
     binary = Path(controller.config["binary"])
@@ -728,7 +750,8 @@ def run_client(controller, job, config, directory, deadline_seconds, watch, envi
         limits = ["--property", f"MemoryMax={memory}M", "--property", "MemorySwapMax=0"]
         if kind == "single":
             limits += ["--property", f"CPUQuota={store_trial.SERVER_CPUS * 100}%"]
-        argv = ["systemd-run", "--scope", "--quiet", *limits, *argv]
+        argv = ["systemd-run", "--scope", "--quiet", "--collect",
+                f"--unit={client_scope(job, directory)}", *limits, *argv]
     # The client holds an open file per namespace of the owners' WALs, which a
     # long overwrite adds to: the default soft limit of 1024 ran out.
     hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
@@ -984,6 +1007,20 @@ def run_case(controller, job, api_module):
                     return
                 exported[result] = number + 1
 
+        def raise_client_memory(result):
+            """Before the first write cell of a session: the client's scope may
+            take the machine."""
+            found = hosts.call(-1, "writes_memory")
+            if controller.local_mode is None:
+                if "off" in found:
+                    raise RuntimeError("the client's memory limit cannot be raised")
+                subprocess.run(["systemctl", "set-property", "--runtime",
+                                client_scope(job, result.parent),
+                                f"MemoryMax={found['limit_mib']}M"],
+                               check=True, capture_output=True, timeout=60)
+            receipt.setdefault("client_memory_raised", {})[result.parent.name] = found
+            print(f"store-trial {job['case_id']}: client memory for the writes: {found}", flush=True)
+
         samples = {}
 
         def sample_resident(result, finished):
@@ -1123,7 +1160,8 @@ def run_case(controller, job, api_module):
                     hosts.servers_call("compact")
                 environment = api_module.environment(controller.config)
                 try:
-                    return reread(controller, job, plan, options, floors, path, environment, each_row)
+                    return reread(controller, job, plan, options, floors, path, environment, each_row,
+                                  raise_client_memory)
                 except RuntimeError as error:
                     if not (kind == "tidehunter" and refused_connect(path)):
                         raise
@@ -1131,7 +1169,8 @@ def run_case(controller, job, api_module):
                     print(f"store-trial {job['case_id']}: reopen refused, trying once more", flush=True)
                     path = path.with_name(path.name + "-retry")
                     hosts.servers_call("compact")
-                    return reread(controller, job, plan, options, floors, path, environment, each_row)
+                    return reread(controller, job, plan, options, floors, path, environment, each_row,
+                                  raise_client_memory)
 
             def run():
                 return read_past_timeouts(session, again, path, failed_cells, done_before)
