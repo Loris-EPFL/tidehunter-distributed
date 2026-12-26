@@ -614,10 +614,8 @@ REDO_CASES = {
 
 SMALL_SIZES = (1024, 256)
 LARGE_SIZES = (16384, 65536)
-# name -> (first size, cases). One fleet per store for the small and one for the
-# large sizes; only Kvrocks' two small sizes fit one window with room to spare.
+# name -> (first size, cases). One fleet per store and size, one for the large sizes.
 SIZE_CASES = {
-    "kvrocks-small": _sizes(("kvrocks",), SMALL_SIZES),
     "kvrocks-1k": _sizes(("kvrocks",), (1024,)),
     "kvrocks-large": _sizes(("kvrocks", "kvrocks-blob"), LARGE_SIZES),
     "tikv-1k": _sizes(("tikv",), (1024,)),
