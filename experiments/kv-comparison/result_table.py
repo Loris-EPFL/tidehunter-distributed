@@ -8,7 +8,8 @@ Run on the machine that holds the fleet folders:
 The fleets and cases come from result_fleets.json beside this script; only the
 "valid" ones are read. A rate is succeeded calls over the measured time, a row
 is the median over the rounds (with min and max), latencies are the median over
-the rounds of each round's p50 and p99, client share is the mean time inside
+the rounds of each round's p50, p99 and p99.9 and the largest max of any round
+(all from the same histograms), client share is the mean time inside
 store calls over measured time times callers, client cores are the client
 process's CPU seconds per second (the formulas of cellsum and store_table.py).
 A row whose client share is below 95 % is marked client-limited. A failed cell
@@ -50,7 +51,10 @@ COLUMNS = (
     "calls_per_s_min", "calls_per_s_max", "write_p50_us", "write_p99_us",
     "errors", "client_cores", "series", "use",
     "p50_us_min", "p50_us_max", "p99_us_min", "p99_us_max",
+    "p999_us", "max_us", "write_p999_us", "write_max_us", "p999_us_min", "p999_us_max",
 )
+# Latency statistics of one operation in one round, as round_result stores them.
+QUANTILES = ("p50_upper_bound_ns", "p99_upper_bound_ns", "p999_upper_bound_ns", "max_ns")
 RESOURCE_COLUMNS = (
     "fleet", "case", "store", "variant", "series", "value_bytes", "servers",
     "server_memory_gib", "coordinator_memory_gib", "memory_total_gib",
@@ -101,7 +105,7 @@ def round_result(cell: dict) -> dict | None:
     return {
         "calls": cell["succeeded"] * 1e9 / exposure,
         "latency": {"write" if op.startswith("put") else "read":
-                    (d["p50_upper_bound_ns"] / 1e3, d["p99_upper_bound_ns"] / 1e3)
+                    tuple(d[name] / 1e3 for name in QUANTILES)
                     for op, d in calls.items()},
         "share": sum(d["mean_ns"] * d["count"] for d in calls.values())
                  / (exposure * cell["concurrency"]),
@@ -141,15 +145,14 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
             raise SystemExit(f"{fleet}/{case}: unknown cell name {key}")
         batch = int(parts["batch"] or 1)
         rates = [r["calls"] for r in found]
-        latency = {op: (median([r["latency"][op][0] for r in found]),
-                        median([r["latency"][op][1] for r in found]))
+        latency = {op: (*(median([r["latency"][op][i] for r in found]) for i in range(3)),
+                        max(r["latency"][op][3] for r in found))
                    for op in found[0]["latency"]}
         # A mixed cell reports reads in p50/p99 and writes beside them.
         main_op = "read" if "read" in latency else "write"
         first = latency[main_op]
-        second = latency["write"] if len(latency) == 2 else (None, None)
-        p50s = [r["latency"][main_op][0] for r in found]
-        p99s = [r["latency"][main_op][1] for r in found]
+        second = latency["write"] if len(latency) == 2 else (None,) * len(QUANTILES)
+        p50s, p99s, p999s = ([r["latency"][main_op][i] for r in found] for i in range(3))
         share = median([r["share"] for r in found])
         errors = sum(r["errors"] for r in found)
         marks = list(spec["marks"])
@@ -187,6 +190,10 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
             "series": series, "use": " ".join(spec["use"]),
             "p50_us_min": round(min(p50s), 1), "p50_us_max": round(max(p50s), 1),
             "p99_us_min": round(min(p99s), 1), "p99_us_max": round(max(p99s), 1),
+            "p999_us": round(first[2], 1), "max_us": round(first[3], 1),
+            "write_p999_us": None if second[2] is None else round(second[2], 1),
+            "write_max_us": None if second[3] is None else round(second[3], 1),
+            "p999_us_min": round(min(p999s), 1), "p999_us_max": round(max(p999s), 1),
         })
     return rows
 
