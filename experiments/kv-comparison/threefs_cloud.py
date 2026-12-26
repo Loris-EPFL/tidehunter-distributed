@@ -237,9 +237,12 @@ def commands(run, directory, part="ab", probe=False):
 
 
 def cloud(*arguments):
-    """(succeeded, output) of a read-only gcloud call."""
-    done = subprocess.run(["gcloud", *arguments, f"--project={PROJECT}"], capture_output=True, text=True,
-                          timeout=120)
+    """(succeeded, output) of a read-only gcloud call; a call that hangs failed."""
+    try:
+        done = subprocess.run(["gcloud", *arguments, f"--project={PROJECT}"], capture_output=True, text=True,
+                              timeout=120)
+    except subprocess.TimeoutExpired:
+        return False, ""
     return done.returncode == 0, done.stdout
 
 
@@ -271,7 +274,9 @@ def ended(run, vms, listing):
     if f"/marks/{client}-end-" in listing:
         end = f"/marks/{client}-end-{current_attempt(run)}"
         if any(word.endswith(end) for word in listing.split()):
-            return ENDED
+            read, status = storage("cat", f"{mailbox_url(run)}{end}")
+            if read:
+                return ENDED if status.strip() == "0" else f"the trial failed with status {status.strip()}"
     if "-error" in listing:
         return "a startup script failed"
     listed, states = cloud("compute", "instances", "list", f"--filter=name~^{run}",
@@ -299,7 +304,8 @@ def restart(run, app, keys_done):
 
 def collect(run, vms, live):
     """Copy what the run has left so far, so that a lost machine loses nothing."""
-    storage("rsync", "-r", mailbox_url(run), str(live / "box"))
+    if not storage("rsync", "-r", mailbox_url(run), str(live / "box"))[0]:
+        print("the live copy of the bucket failed", flush=True)
     for name in vms:
         read, serial = cloud("compute", "instances", "get-serial-port-output", name, f"--zone={ZONE}")
         if read:
@@ -310,8 +316,8 @@ def watch(run, vms, delete, out):
     """Until the run is over, then delete it, then collect what it left."""
     listing, changed, reason = "", time.monotonic(), "the watch was interrupted"
     live = Path.home() / "th" / "live" / run
-    live.mkdir(parents=True, exist_ok=True)
     try:
+        live.mkdir(parents=True, exist_ok=True)
         while True:
             collect(run, vms, live)
             listed, found = storage("ls", "-l", f"{mailbox_url(run)}/**")
