@@ -157,9 +157,10 @@ def _each(cells):
             for repeat in range(1, REPEATS + 1) for found in cells]
 
 
-# Aerospike's `service-threads` around its default of 80. A read holds a thread
-# while it reads the device; the matrix runs with the best count.
-AEROSPIKE_THREADS = ("80", "160", "320")
+# Aerospike's `service-threads`: its default of 80 (5 per processor) against the
+# least it advises for SSD (3 per processor) and twice the default. A read holds
+# a thread while it reads the device; the matrix runs with the best count.
+AEROSPIKE_THREADS = ("48", "80", "160")
 
 
 def _thread_sweep(job):
