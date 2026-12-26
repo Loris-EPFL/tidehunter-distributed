@@ -168,6 +168,18 @@ pub(crate) fn expected_controller_nqns(
     (expected, scope_prefixes)
 }
 
+/// The module parameter that `open` warns about when it is off.
+const NVME_TCP_WQ_UNBOUND: &str = "/sys/module/nvme_tcp/parameters/wq_unbound";
+
+/// The warning for an NVMe/TCP host whose `wq_unbound` reads off. `None` when it
+/// is on, and on a kernel without the parameter.
+fn bound_nvme_tcp_warning(wq_unbound: std::io::Result<String>) -> Option<&'static str> {
+    (wq_unbound.ok()?.trim_end() == "N").then_some(
+        "warning: nvme_tcp runs with wq_unbound=N, its I/O worker starves beside busy callers; \
+         see docs/distributed-read-tuning.md, NVMe/TCP host settings",
+    )
+}
+
 /// Distinct packed page writes in flight per extent when `target_inflight` is
 /// absent: the design's §19.2 default. Two lets a rewrite of an open page
 /// overlap a write of the fresh page above it; one reproduces the
@@ -1872,6 +1884,12 @@ impl RemoteDatabase {
                 Ok(client.live_fabric())
             })?;
             if let Some((transport, address, service)) = fabrics.into_iter().flatten().next() {
+                if transport == super::nvmeof::NvmeofTransport::Tcp
+                    && let Some(warning) =
+                        bound_nvme_tcp_warning(std::fs::read_to_string(NVME_TCP_WQ_UNBOUND))
+                {
+                    eprintln!("{warning}");
+                }
                 archive_budget = pool
                     .resource_budget(transport, (&address, service))
                     .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;

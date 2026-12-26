@@ -152,3 +152,51 @@ archive fills the device, the limit falls to zero; the database then opens and
 reads, and every write is refused, relocation and cell drops too, so nothing
 in the database shrinks the archive. Only a device with more MRs, or fewer
 owners per device, raises the limit again.
+
+## 6. NVMe/TCP host settings
+
+The engine changes no host setting. Set these two before a database serves load
+over NVMe/TCP.
+
+### Application host: `nvme_tcp wq_unbound=1`
+
+By default the kernel's `nvme_tcp` I/O worker of a queue is bound to one CPU.
+Callers that keep that CPU busy starve it, and replies wait in the socket. In a
+diagnosis run (three storage hosts, 4 KiB values, 64 callers, el9 5.14 kernel)
+the unbound worker raised single reads from 242,000 to 440,000 per second and
+lowered their p99 from 3.9 ms to 0.64 ms.
+
+The kernel reads the parameter when the module loads. Set it before the first
+connection:
+
+```text
+# /etc/modprobe.d/nvme-tcp.conf
+options nvme_tcp wq_unbound=1
+```
+
+On a running host, with no NVMe/TCP controller connected:
+
+```sh
+modprobe -r nvme_tcp && modprobe nvme_tcp wq_unbound=1
+```
+
+A later write to `/sys/module/nvme_tcp/parameters/wq_unbound` does not change
+the workqueue. When the parameter reads `N`, the open of a database over
+NVMe/TCP logs a warning. The open does not fail.
+
+### Storage hosts: qdisc `fq`
+
+With the image's qdisc, large batches stall for 205 ms: the owners send bursts,
+packets are lost, and TCP waits for its retransmission timeout. `fq` on the
+data interface of each storage host removes the stalls:
+
+```sh
+tc qdisc replace dev <data interface> root fq
+```
+
+The command replaces the root qdisc and does not survive a reboot. It has a
+price: in the diagnosis run single reads at 64 callers fell from 440,000 to
+380,000 per second.
+
+**NUMBERS PENDING: random batches, grouped batches and single reads with the
+image's qdisc and with `fq` (measurement of 26 December 2026).**
