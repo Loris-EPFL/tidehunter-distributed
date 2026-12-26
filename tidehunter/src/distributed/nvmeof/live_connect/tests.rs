@@ -219,11 +219,13 @@ fn fewer_granted_queues_are_kept_down_to_the_floor() {
         ("explicit", None, 12, false),
         ("explicit-all", None, 16, true),
     ] {
-        let registry =
-            LiveConnectionRegistry::open(&temp.path().join(name), RegistryMode::Retire).unwrap();
-        if let Some(floor) = floor {
-            registry.accept_fewer_io_queues(floor);
-        }
+        let registry = LiveConnectionRegistry::open_with_keep_alive(
+            &temp.path().join(name),
+            RegistryMode::Retire,
+            KEEP_ALIVE_TMO_SECS,
+            floor,
+        )
+        .unwrap();
         std::fs::write(
             temp.path().join("queue_count"),
             format!("{}\n", granted + 1),
@@ -2877,6 +2879,44 @@ fn a_crash_after_reconcile_leaves_the_adoptable_controller_and_intent() {
         !intent_path.exists(),
         "the recovered adoption removes its intent at disconnect"
     );
+}
+
+/// A restart keeps a leftover controller that got fewer queues than asked: the
+/// floor is known when the open reconciles.
+#[test]
+fn reopen_keeps_a_controller_with_fewer_granted_queues() {
+    let temp = tempdir::TempDir::new("adopt-fewer-queues").unwrap();
+    let mut target = adoption_target("nqn.2026-01.test:archive", 1);
+    target.geometry.io_queues = 16;
+    let (registry, root) = adoption_registry(temp.path());
+    let controller_dir = fixture_controller(
+        &root,
+        9,
+        &target,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        LiveQueueGeometry {
+            io_queues: 12,
+            ..target.geometry
+        },
+    );
+    let intent_path = registry.reserve(&adoption_intent(&target)).unwrap();
+    drop(registry);
+    let _registry = LiveConnectionRegistry::open_rooted(
+        &temp.path().join("registry"),
+        &root,
+        &temp.path().join("no-udev-queue"),
+        RegistryMode::Adopt,
+        KEEP_ALIVE_TMO_SECS,
+        Some(8),
+    )
+    .unwrap();
+    assert!(
+        controller_dir.exists() && !controller_dir.join("delete_controller").exists(),
+        "the controller with 12 of 16 queues survives the reconcile"
+    );
+    assert!(intent_path.exists(), "its intent remains for the adoption");
 }
 
 #[test]

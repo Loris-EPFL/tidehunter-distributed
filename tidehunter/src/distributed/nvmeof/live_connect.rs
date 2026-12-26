@@ -1595,7 +1595,7 @@ impl LiveController {
     /// Checks the geometry under `path` and keeps what it observed. Recorded
     /// once per controller lifetime: a reconnect creates a new resolver.
     fn record_queue_geometry(&self, path: &Path) -> io::Result<()> {
-        let floor = self.registry.inner.io_queue_floor.get().copied();
+        let floor = self.registry.inner.io_queue_floor;
         let observed = verify_queue_geometry(path, self.resolver.target.geometry, floor)?;
         self.resolver
             .queue

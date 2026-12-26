@@ -73,9 +73,9 @@ pub(super) struct RegistryInner {
     pub(super) mode: RegistryMode,
     /// The keep-alive every connect through this registry requests.
     pub(super) keep_alive_tmo: u32,
-    /// The fewest I/O queues a connect that asked for more accepts. Unset, a
-    /// controller must have the queues it asked for.
-    pub(super) io_queue_floor: std::sync::OnceLock<u32>,
+    /// The fewest I/O queues a controller that asked for more may have. `None`:
+    /// it must have the queues it asked for.
+    pub(super) io_queue_floor: Option<u32>,
     pub(super) _lock: File,
     /// Subsystems limited to the default in-capsule size, see [`InlineGate`].
     pub(super) write_capped: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -164,31 +164,28 @@ impl LiveConnectionRegistry {
             directory,
             mode,
             crate::distributed::nvmeof::live_connect::KEEP_ALIVE_TMO_SECS,
+            None,
         )
     }
 
     /// Opens a registry whose connects request `keep_alive_tmo`, derived from
-    /// the configured resume budget.
+    /// the configured resume budget. With `io_queue_floor`, a controller that
+    /// asked for more queues than that, and that the host or target gave fewer,
+    /// is kept down to the floor, also at the reconcile of this open.
     pub(crate) fn open_with_keep_alive(
         directory: &Path,
         mode: RegistryMode,
         keep_alive_tmo: u32,
+        io_queue_floor: Option<u32>,
     ) -> io::Result<Self> {
-        Self::open_at(
+        Self::open_rooted(
             directory,
             Path::new("/sys/class/nvme"),
             Path::new("/run/udev/queue"),
             mode,
             keep_alive_tmo,
+            io_queue_floor,
         )
-    }
-
-    /// Lets a connect that asks for more than `floor` I/O queues keep a
-    /// controller the host or target gave fewer, down to `floor`. Set once,
-    /// before the first connect.
-    pub(crate) fn accept_fewer_io_queues(&self, floor: u32) {
-        let first = self.inner.io_queue_floor.set(floor).is_ok();
-        debug_assert!(first, "the I/O queue floor of a registry was set twice");
     }
 
     /// Test only: a second descriptor on the registry lock's open file
@@ -199,13 +196,33 @@ impl LiveConnectionRegistry {
     }
 
     /// Testable constructor with the controller sysfs root and udev queue
-    /// explicitly named. Production passes the kernel paths above.
+    /// explicitly named, and no queue floor.
+    #[cfg(test)]
     pub(super) fn open_at(
         directory: &Path,
         controller_root: &Path,
         udev_queue: &Path,
         mode: RegistryMode,
         keep_alive_tmo: u32,
+    ) -> io::Result<Self> {
+        Self::open_rooted(
+            directory,
+            controller_root,
+            udev_queue,
+            mode,
+            keep_alive_tmo,
+            None,
+        )
+    }
+
+    /// Every constructor ends here. Production passes the kernel paths above.
+    pub(super) fn open_rooted(
+        directory: &Path,
+        controller_root: &Path,
+        udev_queue: &Path,
+        mode: RegistryMode,
+        keep_alive_tmo: u32,
+        io_queue_floor: Option<u32>,
     ) -> io::Result<Self> {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -233,7 +250,7 @@ impl LiveConnectionRegistry {
                 udev_queue: udev_queue.to_owned(),
                 mode,
                 keep_alive_tmo,
-                io_queue_floor: std::sync::OnceLock::new(),
+                io_queue_floor,
                 _lock: lock,
                 write_capped: Arc::default(),
                 admission: Mutex::new(()),
