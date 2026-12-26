@@ -1,0 +1,106 @@
+{
+  "note": "Every fleet of the comparison of 25 and 26 December 2026. Sources: NIGHT-LOG-2026-12-25.md and FAIRNESS-AUDIT-2026-12-25.md (section 8) in checkpoint-work/research. result_table.py takes only the cases of fleets in state valid and reports every fleet with data that is missing here. To drop in a finished fleet, set its state to valid and name its cases.",
+  "valid": {
+    "out-m01-1329": {
+      "why": "TideHunter RDMA 4 KiB matrix, paper key space, 3 rounds; the 30 min overwrite stopped at 1,024 open files (failed cell)",
+      "cases": {
+        "C4096-tidehunter": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["callers", "batches", "sizes"], "marks": ["writes without cleaning (no relocation)"]}
+      }
+    },
+    "out-mreloc-tcp-0537": {
+      "why": "RDMA case with relocation 5 % and #719 + #721, 3 rounds, 0 errors; TCP cases did not run (fleet lost in the 30 min overwrite)",
+      "cases": {
+        "C4096-relocation": {"store": "TideHunter", "variant": "relocation on", "transport": "NVMe-oF/RDMA", "series": "th-rdma-reloc", "use": ["grouped"], "marks": ["relocation requested every 10 s by the client"]}
+      }
+    },
+    "out-mreloc-tcp-1011": {
+      "why": "TideHunter over TCP on rdma0 (2800ada5); fleet failed, partial cells; reads and batches 3 rounds, writes 1",
+      "cases": {
+        "C4096-tidehunter-tcp": {"store": "TideHunter", "transport": "NVMe-oF/TCP", "series": "th-tcp", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["provisional (fleet failed)"]}
+      }
+    },
+    "out-mrelocation-2045": {
+      "why": "30 min overwrite of TideHunter RDMA; relocation was requested but freed nothing; its other cells are superseded by m01-1329",
+      "cases": {
+        "C4096-relocation": {"store": "TideHunter", "variant": "relocation requested, nothing freed", "transport": "NVMe-oF/RDMA", "series": "th-rdma-nofree", "use": [], "only": ["write-c64-1800s"], "marks": ["no space freed: disk use only grew"]}
+      }
+    },
+    "out-mmemory-kvrocks-2247": {
+      "why": "Kvrocks blob off full matrix (64 workers) and TideHunter memory-only reads; read-c1-r1 and read-c16-r1 of the memory case overlapped fio",
+      "cases": {
+        "C4096-kvrocks": {"store": "Kvrocks", "variant": "blob off", "transport": "TCP", "series": "kvrocks", "use": ["callers", "batches", "sizes"], "marks": ["64 workers"]},
+        "C4096-memory": {"store": "TideHunter", "variant": "memory only, 15M keys", "transport": "NVMe-oF/RDMA", "series": "th-memory", "use": [], "drop": ["read-c1-r1", "read-c16-r1"], "marks": ["not the common data set", "all reads from memory"]}
+      }
+    },
+    "out-mkvrocks-4k-0405": {
+      "why": "Kvrocks blob on full matrix (128 workers) and blob off batch and grouped cells (96 workers, own fill)",
+      "cases": {
+        "C4096-kvrocks-blob": {"store": "Kvrocks", "variant": "blob on", "transport": "TCP", "series": "kvrocks-blob", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["128 workers", "writes stall in blob cleaning"]},
+        "C4096-kvrocks-batches": {"store": "Kvrocks", "variant": "blob off", "transport": "TCP", "series": "kvrocks", "use": ["grouped"], "marks": ["96 workers, own fill"]}
+      }
+    },
+    "out-m05-1406": {
+      "why": "TiKV 4 KiB matrix, one client machine, 3 rounds",
+      "cases": {
+        "C4096-tikv": {"store": "TiKV", "transport": "TCP", "series": "tikv", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["one client machine, near its CPU limit"]}
+      }
+    },
+    "out-maerospike-0705": {
+      "why": "Aerospike 4 KiB complete, 3 rounds, 0 errors",
+      "cases": {
+        "C4096-aerospike": {"store": "Aerospike", "transport": "TCP", "series": "aerospike", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["page cache (direct-files false)"]}
+      }
+    },
+    "out-m07-0840": {
+      "why": "Garnet 4 KiB complete (compaction None), 3 rounds, 0 wrong or missing",
+      "cases": {
+        "C4096-garnet": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["no disk cleaning (compaction none; garnet#2510)"]}
+      }
+    },
+    "out-msingle-large-1053": {
+      "why": "single-node 16 and 64 KiB with the snapshot thread fix (b334345f)",
+      "cases": {
+        "C16384-tidehunter-single": {"store": "TideHunter single-node", "transport": "none (one process)", "series": "th-single", "use": ["callers", "batches", "sizes"], "marks": ["one machine, reference"]},
+        "C65536-tidehunter-single": {"store": "TideHunter single-node", "transport": "none (one process)", "series": "th-single", "use": ["callers", "batches", "sizes"], "marks": ["one machine, reference"]}
+      }
+    }
+  },
+  "invalid": {
+    "out-m01-1049": "client gave TideHunter a 16 x 64 key space (not comparable)",
+    "out-m03-1050": "failed before any case",
+    "out-m03-1208": "stopped after the fill, no usable row",
+    "out-m03-1330": "Kvrocks rows of the old client, not valid",
+    "out-m04-1545": "Kvrocks blob on with the old client, superseded by mkvrocks-4k-0405",
+    "out-m07-0125": "no VM",
+    "out-m07-0219": "ended before any cell (image check)",
+    "out-m07-0349": "Garnet compaction Lookup returned live keys as missing (garnet#2510)",
+    "out-m07-0632": "no usable data",
+    "out-m07-1602": "Garnet memory setting of ours ran out of memory",
+    "out-m08-1543": "Valkey fill stalled",
+    "out-m08-1758": "Valkey client limit, stopped, no rows",
+    "out-m08-1935": "Valkey with 52M keys, not the common data set; the 87.9M run is pending",
+    "out-maerospike-0115": "ended in the image check",
+    "out-maerospike-0219": "ended by the harness image list",
+    "out-maerospike-0348": "failed after qualification",
+    "out-maerospike-0519": "Aerospike servers exited (direct-files)",
+    "out-msingle-0219": "ended by the harness image list",
+    "out-msingle-0318": "no snapshot thread; failed",
+    "out-msingle-0404": "no snapshot thread",
+    "out-msingle-1k-0632": "no snapshot thread",
+    "out-msingle-256-0636": "no snapshot thread; client needs more memory per key",
+    "out-msingle-rest-0810": "no snapshot thread",
+    "out-mreloc-tcp-0822": "TideHunter TCP over eth0 (before 2800ada5)",
+    "out-mreloc-tcp-0924": "TideHunter TCP before 2800ada5",
+    "out-mtikv-two-0104": "stopped before any VM",
+    "out-mtikv-two-0320": "failed after its fill"
+  },
+  "pending": {
+    "out-mvalkey-1248": "Valkey 87.9M keys on z4m-highmem-32: process-count sweep done, matrix running",
+    "out-msingle-1055": "single-node 4 KiB, running",
+    "out-msingle-1k-1134": "single-node 1 KiB, running"
+  },
+  "excluded": {
+    "out-mkvrocks-lean-2100": "one-round check of the lean client, superseded by mmemory-kvrocks-2247",
+    "out-mkvrocks-tune-0945": "tuning sweep, no matrix"
+  }
+}
