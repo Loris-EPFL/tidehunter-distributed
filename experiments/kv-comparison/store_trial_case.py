@@ -746,6 +746,11 @@ def run_case(controller, job, api_module):
             rows = [(index, share, hosts.call(index, "memory"))
                     for index, share in memory_shares(job, kind)]
             receipt.setdefault("memory", {})[when] = rows
+            if store == "garnet":
+                for index, share, row in rows:
+                    if index >= 0 and (held := store_memory_mib(row)) >= floors["garnet_stop_mib"]:
+                        raise RuntimeError(f"Garnet server {index + 1} holds {held} MiB of {share}: "
+                                           f"stopped before the kernel kills it ({when})")
             if warnings := memory_warnings(rows):
                 receipt.setdefault("memory_warnings", {})[when] = warnings
                 print(f"store-trial {job['case_id']}: memory {when}: " + "; ".join(warnings),
