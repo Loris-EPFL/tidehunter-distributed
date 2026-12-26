@@ -135,6 +135,8 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
             print(f"failed cell left out: {fleet}/{case} {name}: {cell.get('error')}",
                   file=sys.stderr)
             continue
+        # A round whose p99.9 and max do not count, for example a paused client.
+        result["tail"] = name not in spec.get("drop_tail", ())
         rounds.setdefault(key, []).append(result)
 
     value_bytes = int(re.match(r"C(\d+)-", case).group(1))
@@ -145,14 +147,17 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
             raise SystemExit(f"{fleet}/{case}: unknown cell name {key}")
         batch = int(parts["batch"] or 1)
         rates = [r["calls"] for r in found]
-        latency = {op: (*(median([r["latency"][op][i] for r in found]) for i in range(3)),
-                        max(r["latency"][op][3] for r in found))
+        tails = [r for r in found if r["tail"]]
+        latency = {op: (*(median([r["latency"][op][i] for r in found]) for i in range(2)),
+                        median([r["latency"][op][2] for r in tails]),
+                        max(r["latency"][op][3] for r in tails))
                    for op in found[0]["latency"]}
         # A mixed cell reports reads in p50/p99 and writes beside them.
         main_op = "read" if "read" in latency else "write"
         first = latency[main_op]
         second = latency["write"] if len(latency) == 2 else (None,) * len(QUANTILES)
-        p50s, p99s, p999s = ([r["latency"][main_op][i] for r in found] for i in range(3))
+        p50s, p99s = ([r["latency"][main_op][i] for r in found] for i in range(2))
+        p999s = [r["latency"][main_op][2] for r in tails]
         share = median([r["share"] for r in found])
         errors = sum(r["errors"] for r in found)
         marks = list(spec["marks"])

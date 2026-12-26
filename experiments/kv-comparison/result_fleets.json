@@ -60,7 +60,7 @@
     "out-mvalkey-1449": {
       "why": "Valkey over RDMA 4 KiB complete (4574ebfa), 2 processes per server, 3 rounds, 0 errors; mixed-c16-r1 was paused by the watcher",
       "cases": {
-        "C4096-valkey": {"store": "Valkey", "transport": "RDMA", "series": "valkey", "use": ["callers", "batches", "grouped", "sizes"], "drop": ["mixed-c16-r1"], "marks": ["all data in memory, z4m-highmem-32 servers", "2 processes per server"]}
+        "C4096-valkey": {"store": "Valkey", "transport": "RDMA", "series": "valkey", "use": ["callers", "batches", "grouped", "sizes"], "drop_tail": ["mixed-c16-r1"], "marks": ["all data in memory, z4m-highmem-32 servers", "2 processes per server"]}
       }
     },
     "out-msingle-1055": {
