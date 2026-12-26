@@ -485,7 +485,10 @@ def traffic(rdma, before, after, address, minimum_bytes):
     if name is None:
         return {}, f"no interface holds {address}"
     moved = sum(after["counters"][name][way] - before["counters"][name][way] for way in ("rx", "tx"))
-    problem = (None if moved >= minimum_bytes
+    # This shows which interface the data took, not how much of it: TideHunter
+    # over TCP filled 360 GB with 353.5 GB counted on the NIC that carried it,
+    # and another interface carries about a hundredth.
+    problem = (None if moved >= minimum_bytes * 9 // 10
                else f"{name} moved {moved} bytes, the data alone is {minimum_bytes}")
     return {"interface": name, "bytes": moved}, problem
 
