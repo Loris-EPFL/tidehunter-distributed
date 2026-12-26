@@ -526,6 +526,48 @@ class FirstStepsOfACase(unittest.TestCase):
                 self.assertLessEqual({index for index, _ in called}, set(range(-1, hosts)))
 
 
+class TimedOutReads(unittest.TestCase):
+    def cell(self, name, **failure):
+        return {"name": name, "mix": {"put": 0, "put_batch": 0}, **failure}
+
+    def run_sessions(self, timing_out, names=("a", "b", "c", "d", "e"), wrong=0):
+        """`names` read by a client that stops at each cell in `timing_out`."""
+        again = {"cells": [{"name": name} for name in names]}
+        failed, asked = {}, []
+
+        def session(plan, path):
+            asked.append([cell["name"] for cell in plan["cells"]])
+            done = []
+            for name in asked[-1]:
+                if name in timing_out:
+                    done.append(self.cell(name, error="a store call failed",
+                                          timeouts_or_unknown_mutations=16,
+                                          errors_or_wrong_values=wrong))
+                    (path / "result").mkdir(parents=True)
+                    (path / "result/cells.json").write_text(json.dumps(done))
+                    (path / "result/live.prom").write_text("")
+                    raise RuntimeError("kv-research ended with code 1")
+                done.append(self.cell(name))
+            return done
+
+        with tempfile.TemporaryDirectory() as temporary:
+            found = store_trial_case.read_past_timeouts(
+                session, again, Path(temporary) / "reread-a8", failed, {})
+        return found, failed, asked
+
+    def test_the_case_goes_on_with_the_cell_after_the_one_that_timed_out(self):
+        found, failed, asked = self.run_sessions({"b", "e"})
+        self.assertEqual([cell["name"] for cell in found], ["a", "b", "c", "d", "e"])
+        self.assertEqual(sorted(failed), ["b", "e"])
+        self.assertEqual(asked, [["a", "b", "c", "d", "e"], ["c", "d", "e"]])
+
+    def test_a_fourth_timed_out_cell_or_a_wrong_value_ends_the_case(self):
+        with self.assertRaises(RuntimeError):
+            self.run_sessions({"a", "b", "c", "d"})
+        with self.assertRaises(RuntimeError):
+            self.run_sessions({"b"}, wrong=1)
+
+
 def fake_host(argv, **_):
     """What `store_trial_host.py OPERATION REQUEST` prints on a healthy host."""
     script, operation, request = Path(argv[-3]), argv[-2], json.loads(Path(argv[-1]).read_text())

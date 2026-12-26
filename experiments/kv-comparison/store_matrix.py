@@ -341,6 +341,24 @@ def _sizes(stores, sizes):
     return sizes[0], cases
 
 
+def _redo(store, size, first_missing):
+    """A fill and the cells of `store` from `first_missing` on: what a case that
+    stopped there did not measure. Cells run in their usual order."""
+    def cases():
+        cells = cells_of(size, store)
+        names = [cell["name"] for cell in cells]
+        return ((f"{store}-redo", store, keys_of(store, size), cells[names.index(first_missing):],
+                 {}, ()),)
+    return size, cases
+
+
+# Repeats of the cells a stopped case is missing.
+REDO_CASES = {
+    # Stopped by timeouts in this cell (m07-0349).
+    "garnet-redo": _redo("garnet", 4096, "read-c16-b64-r3"),
+}
+
+
 SMALL_SIZES = (1024, 256)
 LARGE_SIZES = (16384, 65536)
 # name -> (first size, cases). One fleet per store for the small and one for the
@@ -381,7 +399,7 @@ CUSTOM_FLEET_FIELDS.update({name: {"storage_machine": "z4m-highmem-32"} for name
 
 CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
                 "memory-kvrocks": (4096, _memory_kvrocks), "valkey": (4096, _valkey),
-                "aerospike": (4096, _aerospike), **SIZE_CASES}
+                "aerospike": (4096, _aerospike), **SIZE_CASES, **REDO_CASES}
 
 
 def custom_jobs(selection, name):

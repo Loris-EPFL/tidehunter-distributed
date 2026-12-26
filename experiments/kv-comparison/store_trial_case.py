@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import resource
 import shutil
 import subprocess
@@ -100,7 +101,9 @@ def reopened(job):
     cells = job["cells"]
     queues = store_trial.DEFAULT_ARCHIVE_IO_QUEUES
     limit = (store_trial.case_seconds(job["keys"], floor, cells)
-             + job["keys"] // floor + 2 * store_trial.limits()["settle_seconds"])
+             # One read-back, and one more after each cell that timed out.
+             + (1 + MAX_TIMED_OUT_CELLS) * (job["keys"] // floor)
+             + 2 * store_trial.limits()["settle_seconds"])
     return {**job, "cells": [SETTLE_CELL], "case_limit_seconds": limit, "contained": False,
             "rereads": [{"archive_io_queues": None, "queues": queues, "cells": cells}]}
 
@@ -365,6 +368,56 @@ def contained_reread(run, directory):
         if result.exists() and (not metrics.is_file() or wrong_values(metrics.read_text())):
             raise
         return [], f"{type(error).__name__}: {error}"[:2000]
+
+
+# A read cell whose calls time out is a result of the store: it is marked and the
+# case goes on with the next cell in a new client. More than this many end it.
+MAX_TIMED_OUT_CELLS = 3
+
+
+def timed_out_cell(directory):
+    """`(cells, last)` of the session in `directory` when its client stopped only
+    because calls of its last cell, a read, timed out; else None."""
+    result = directory / "result"
+    if not ((result / "cells.json").is_file() and (result / "live.prom").is_file()):
+        return None
+    cells = json.loads((result / "cells.json").read_text())
+    last = cells[-1] if cells else {}
+    if (not last.get("error") or not last.get("timeouts_or_unknown_mutations")
+            or last.get("errors_or_wrong_values") or last.get("rejected")
+            or last["mix"]["put"] or last["mix"]["put_batch"]
+            or wrong_values((result / "live.prom").read_text())):
+        return None
+    return cells, last
+
+
+def read_past_timeouts(session, again, directory, failed, done_before):
+    """The cells of `session(again, directory)`, continued after each read cell
+    that timed out in a session of the cells that are left.
+
+    `failed` collects the case's marked cells; `done_before` says for each
+    session's result directory how many of `again`'s cells ran before it.
+    """
+    found, path = [], directory
+    while True:
+        rest = again["cells"][len(found):]
+        done_before[path / "result"] = len(found)
+        try:
+            return found + session({**again, "cells": rest}, path)
+        except RuntimeError:
+            stopped = timed_out_cell(path)
+            if stopped is None or len(failed) >= MAX_TIMED_OUT_CELLS:
+                raise
+            cells, last = stopped
+            if [cell["name"] for cell in cells] != [cell["name"] for cell in rest[:len(cells)]]:
+                raise
+            failed[last["name"]] = (f"{last['error']}: {last['timeouts_or_unknown_mutations']} "
+                                    "calls timed out")
+            print(f"store-trial: {last['name']} failed, going on: {failed[last['name']]}", flush=True)
+            found += cells
+            if len(found) == len(again["cells"]):
+                return found
+            path = directory.with_name(f"{directory.name}-restart{len(failed)}")
 
 
 def server_options(store, backend, data_addresses, pd_address, port_stride=0, processes=1):
@@ -831,6 +884,9 @@ def run_case(controller, job, api_module):
         sampled = [time.monotonic()]
         unflushed = []
 
+        # Read cells that timed out, and where each continued session began.
+        failed_cells = {}
+        done_before = {}
         rows_started = set()
         current = {"cell": None, "since": 0.0, "judged": False}
 
@@ -841,10 +897,11 @@ def run_case(controller, job, api_module):
             if not measuring(result):
                 return
             done = result / "cells.json"
-            finished = len(json.loads(done.read_text())) if done.is_file() else 0
+            finished = (done_before.get(result, 0)
+                        + (len(json.loads(done.read_text())) if done.is_file() else 0))
             wanted = next((again.get("relocation", job.get("relocation"))
                            for again in job.get("rereads", ())
-                           if result.parent.name.removesuffix("-retry")
+                           if re.sub(r"-(retry|restart\d+)$", "", result.parent.name)
                            == f"reread-a{again['queues']}"), job.get("relocation"))
             if wanted and result.parent != directory and finished >= wanted["after_cells"]:
                 Path(relocation_start_file(job)).touch()
@@ -990,14 +1047,13 @@ def run_case(controller, job, api_module):
                         raise RuntimeError("no worker count of the sweep gave a result")
                 receipt["server_config"] = set_server_config(options["nodes"], wanted)
 
-            def run():
-                nonlocal path
+            def session(plan, path):
                 if kind == "tidehunter":
                     # Queue pairs need contiguous memory on the owners.
                     hosts.servers_call("compact")
                 environment = api_module.environment(controller.config)
                 try:
-                    return reread(controller, job, again, options, floors, path, environment, each_row)
+                    return reread(controller, job, plan, options, floors, path, environment, each_row)
                 except RuntimeError as error:
                     if not (kind == "tidehunter" and refused_connect(path)):
                         raise
@@ -1005,7 +1061,10 @@ def run_case(controller, job, api_module):
                     print(f"store-trial {job['case_id']}: reopen refused, trying once more", flush=True)
                     path = path.with_name(path.name + "-retry")
                     hosts.servers_call("compact")
-                    return reread(controller, job, again, options, floors, path, environment, each_row)
+                    return reread(controller, job, plan, options, floors, path, environment, each_row)
+
+            def run():
+                return read_past_timeouts(session, again, path, failed_cells, done_before)
 
             found, error = contained_reread(run, path) if contained else (run(), None)
             if error:
@@ -1015,12 +1074,13 @@ def run_case(controller, job, api_module):
             planned += [cell["name"] for cell in found]
             if isinstance(again.get("server_config"), dict) and found:
                 worker_scores[again["server_config"]["workers"]] = geometric_mean(
-                    cell["succeeded"] * 1e9 / cell["exposure_ns"] for cell in found)
+                    cell["succeeded"] * 1e9 / cell["exposure_ns"]
+                    for cell in found if cell.get("exposure_ns"))
                 receipt["worker_scores"] = worker_scores
             if "variant" in again and found:
                 variant_scores[again["variant"]] = (geometric_mean(
-                    cell["succeeded"] * 1e9 / cell["exposure_ns"] for cell in found),
-                    again["server_settings"])
+                    cell["succeeded"] * 1e9 / cell["exposure_ns"]
+                    for cell in found if cell.get("exposure_ns")), again["server_settings"])
                 receipt["variant_scores"] = {name: score for name, (score, _) in variant_scores.items()}
         receipt["time_inside_calls"] = {cell["name"]: store_trial.time_inside_calls(cell)
                                         for cell in cells if cell.get("exposure_ns")}
@@ -1030,7 +1090,10 @@ def run_case(controller, job, api_module):
         receipt["below_rate_floor"] = {cell["name"]: rate for cell in cells
                                        if (rate := store_trial.below_floor(cell, floors)) is not None}
         problems = []
-        missing = [name for name in planned if name not in receipt["time_inside_calls"]]
+        if failed_cells:
+            receipt["failed_cells"] = failed_cells
+        missing = [name for name in planned
+                   if name not in receipt["time_inside_calls"] and name not in failed_cells]
         if missing:
             problems.append("cells without a result: " + ", ".join(missing))
         if watch.fill is None:
