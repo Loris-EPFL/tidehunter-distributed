@@ -721,6 +721,32 @@ if TUNED:
                                 for name in TUNED_REPEATS if name in CUSTOM_FLEET_FIELDS})
 
 
+# The queueing of the owners' data interface: the arms of the tuned TCP case.
+QDISC_ARMS = (("default", "default"), ("rootfq", "fq"), ("mqfq", "mq+fq"))
+
+
+def _qdisc_arms(job):
+    """Before the matrix, short reads under each queueing of the owners' data
+    interface; the matrix then runs with the arm of the highest geometric mean
+    of its cells' rates. The session of the matrix's reads with `fq` goes: an
+    arm measures it."""
+    cell = store_trial._cell
+    reads = [cell("read", 64, 30), cell("read", 16, 30, batch=64),
+             {**cell("read", 16, 30, batch=64), "name": "read-c16-g64-30s",
+              "group": store_trial.GROUP_KEYS}]
+    matrix = [again for again in job["rereads"] if again["queues"] != "fq"]
+    matrix[0] = {**matrix[0], "server_link": "best-link"}
+    job["rereads"] = [
+        {"archive_io_queues": None, "queues": arm, "relocation": None, "link_arm": arm,
+         "server_link": {"qdisc": qdisc},
+         "cells": [{**found, "name": f"{found['name']}-{arm}-r{repeat}"}
+                   for repeat in (1, 2) for found in reads]}
+        for arm, qdisc in QDISC_ARMS] + matrix
+    job["case_limit_seconds"] += sum(
+        store_trial.case_seconds(job["keys"], job["fill_floor_keys_per_second"], again["cells"])
+        for again in job["rereads"][:len(QDISC_ARMS)])
+
+
 def _tuned(job, settings):
     """Every session of `job` with the write window and archive queues of
     `settings`; the engine is the same."""
@@ -775,6 +801,8 @@ def custom_jobs(selection, name):
         if more_queues:
             job["rereads"].append({"archive_io_queues": MEMORY_QUEUES, "queues": MEMORY_QUEUES,
                                    "cells": list(more_queues)})
+        if name == "tidehunter-tcp-tuned":
+            _qdisc_arms(job)
         if TUNED and (name.endswith("-tuned") or name in TUNED_SIZES):
             _tuned(job, TUNED)
         jobs.append(job)

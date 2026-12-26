@@ -1154,6 +1154,7 @@ def run_case(controller, job, api_module):
                 receipt["settle"] = settle()
         worker_scores = {}
         variant_scores = {}
+        link_scores = {}
         own_settings = job.get("settings_override", {})
         for again in job.get("rereads", ()):
             path = directory / f"reread-a{again['queues']}"
@@ -1191,6 +1192,12 @@ def run_case(controller, job, api_module):
                 for index in (-1, *range(len(hosts.servers))):
                     hosts.call(index, "link", role="link", **wanted)
             if wanted := again.get("server_link"):
+                if wanted == "best-link":
+                    if not link_scores:
+                        raise RuntimeError("no queueing arm gave a result")
+                    arm = max(link_scores, key=lambda found: link_scores[found][0])
+                    wanted = link_scores[arm][1]
+                    receipt["best_link"] = arm
                 rows = [hosts.call(index, "link", role="link", **wanted)
                         for index in range(len(hosts.servers))]
                 if controller.local_mode is None and any("skipped" in row for row in rows):
@@ -1261,6 +1268,11 @@ def run_case(controller, job, api_module):
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]
                     for cell in found if cell.get("exposure_ns"))
                 receipt["worker_scores"] = worker_scores
+            if "link_arm" in again and found:
+                link_scores[again["link_arm"]] = (geometric_mean(
+                    cell["succeeded"] * 1e9 / cell["exposure_ns"]
+                    for cell in found if cell.get("exposure_ns")), again["server_link"])
+                receipt["link_scores"] = {name: score for name, (score, _) in link_scores.items()}
             if "variant" in again and found:
                 variant_scores[again["variant"]] = (geometric_mean(
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]

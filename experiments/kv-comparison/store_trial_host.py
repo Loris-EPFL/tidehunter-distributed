@@ -604,6 +604,30 @@ def net_counters(request):
     return {"counters": counters, "addresses": named, "fabric": fabric_counters.sample()}
 
 
+def set_qdisc(name, wanted):
+    """Set the queueing of `name` and read every queue back. `fq` replaces the
+    root, so one queue with one lock serves all hardware queues; `mq+fq` keeps
+    the multi-queue root and gives each of its queues an `fq`; `default` is
+    what the image set: the multi-queue root and its default children."""
+    queues = len(list(Path("/sys/class/net", name, "queues").glob("tx-*")))
+    # From an `fq` root a new `mq` starts with the default children again.
+    run(["tc", "qdisc", "replace", "dev", name, "root", "fq"])
+    if wanted != "fq":
+        run(["tc", "qdisc", "replace", "dev", name, "root", "handle", "100:", "mq"])
+    if wanted == "mq+fq":
+        for queue in range(1, queues + 1):
+            run(["tc", "qdisc", "replace", "dev", name, "parent", f"100:{queue:x}", "fq"])
+    rows = run(["tc", "qdisc", "show", "dev", name]).splitlines()
+    root = next((row.split()[1] for row in rows if " root " in row), None)
+    children = [row.split()[1] for row in rows if " parent " in row]
+    held = (root == "fq" if wanted == "fq" else
+            root == "mq" and len(children) == queues
+            and all((child == "fq") == (wanted == "mq+fq") for child in children))
+    if not held:
+        raise RuntimeError(f"{name} does not run the qdisc {wanted}: {rows}")
+    return rows
+
+
 def link(request):
     """Network settings of one host, each set only when asked and read back:
     `rx` (receive ring) with `rto_min_ms` for the TCP loss test, `qdisc` of the
@@ -630,11 +654,7 @@ def link(request):
             raise RuntimeError(f"nvme_tcp wq_unbound reads {value}")
         found["nvme_tcp_wq_unbound"] = value
     if qdisc := request.get("qdisc"):
-        run(["tc", "qdisc", "replace", "dev", name, "root", qdisc])
-        rows = run(["tc", "qdisc", "show", "dev", name]).splitlines()
-        if not rows or not rows[0].startswith(f"qdisc {qdisc} "):
-            raise RuntimeError(f"{name} runs another qdisc than {qdisc}: {rows[:1]}")
-        found["qdisc"] = rows
+        found["qdisc"] = set_qdisc(name, qdisc)
     if "rx" not in request:
         return found
 
