@@ -1661,6 +1661,10 @@ impl RemoteDatabase {
                     &path.join("live-nvme-connections"),
                     super::nvmeof::live_connect::RegistryMode::Adopt,
                     super::nvmeof::live_connect::keep_alive_tmo(config.live_nvme.io_timeout_ms),
+                    super::tcp::live_archive::archive_queue_floor(
+                        &config.live_nvme,
+                        crate::parallelism::available(),
+                    ),
                 )
                 .map_err(|error| {
                     LocalDbError::with_kind(error.kind(), format!("connection registry: {error}"))

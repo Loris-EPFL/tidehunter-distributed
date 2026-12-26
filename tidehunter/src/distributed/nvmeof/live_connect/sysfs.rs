@@ -26,9 +26,12 @@ pub(super) fn vanished(error: &io::Error) -> bool {
 }
 
 /// Verifies the queue geometry and returns the observed `(queue_count, sqsize)`.
+/// The queue count is the one asked for; with a `floor` below it, any count
+/// from the floor up to it.
 pub(super) fn verify_queue_geometry(
     path: &Path,
     geometry: LiveQueueGeometry,
+    floor: Option<u32>,
 ) -> io::Result<(u32, u32)> {
     geometry.validate().map_err(invalid)?;
     let count_path = path.join("queue_count");
@@ -44,7 +47,9 @@ pub(super) fn verify_queue_geometry(
         .parse::<u32>()
         .map_err(|_| invalid("invalid controller queue size"))?;
     // queue_count includes the admin queue; sqsize is zero-based.
-    if count != geometry.io_queues + 1 || size != geometry.queue_size - 1 {
+    let asked = geometry.io_queues;
+    let least = floor.map_or(asked, |floor| floor.min(asked));
+    if !(least + 1..=asked + 1).contains(&count) || size != geometry.queue_size - 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
