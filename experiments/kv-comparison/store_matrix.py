@@ -349,6 +349,12 @@ SIZE_SETTINGS = {
     # this entry when it exists. The other settings are the 4 KiB ones
     # (`store_trial._TIKV`); at 256 B the block cache follows the memory.
     "tikv": {},
+    # Four processes per server: the best geometric mean of read c64, b16, write
+    # c64 and mixed c64 of 1/2/4 at 4 KiB (mvalkey-1248, 415k against 410k and
+    # 332k ops/s). Memory per key measured with valkey-server 9.0.7: 396 B at
+    # 256 B, 1,360 B at 1 KiB, 20,599 B at 16 KiB, 82,109 B at 64 KiB; 170 GiB
+    # maxmemory per server holds 250M, 330M (of 351.6M), 21.97M and 3.66M keys.
+    "valkey": {"processes": "4"},
 }
 
 
@@ -486,8 +492,11 @@ CUSTOM_FLEET_FIELDS["single-rest"] = CUSTOM_FLEET_FIELDS["single"]
 # servers at every size).
 CUSTOM_FLEET_FIELDS.update({name: {"application_hosts": 2} for name in SIZE_CASES
                             if name.startswith("tikv-")})
+# 256 B needs 31 GiB of data a server, so it runs on the servers of the other
+# stores (16 vCPUs, one SSD) with the same limits; the other sizes need 93 to
+# 141 GiB and take z4m-highmem-32 with 16 of 32 vCPUs.
 CUSTOM_FLEET_FIELDS.update({name: {"storage_machine": "z4m-highmem-32"} for name in SIZE_CASES
-                            if name.startswith("valkey-")})
+                            if name.startswith("valkey-") and name != "valkey-256"})
 
 
 # 16M keys of 4 KiB: the fill and each step's read-back stay short.
