@@ -663,6 +663,19 @@ CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "t
                 **SIZE_CASES, **REDO_CASES}
 
 
+def _tidehunter_large_tcp():
+    """The cases of `tidehunter-large` over NVMe/TCP, on the image's qdisc with
+    the initiator's work queue unbound: the other TCP stores are capped by the
+    client's network at these sizes, so RDMA would compare transports."""
+    _, cases = SIZE_CASES["tidehunter-large"]
+    return tuple(("tidehunter-tcp-large", "tidehunter-tcp", keys, cells,
+                  {**extra, "client_link": {"nvme_tcp_wq_unbound": True}}, more)
+                 for _, _, keys, cells, extra, more in cases())
+
+
+CUSTOM_CASES["tidehunter-large-tcp"] = (LARGE_SIZES[0], _tidehunter_large_tcp)
+
+
 # The measured step of the TCP loss test: what holds on every host's data
 # interface, and the client's archive queues. The settings under test are then
 # changed by hand while the case holds the filled database open.
@@ -928,7 +941,7 @@ def custom_jobs(selection, name):
             _reopen_batches(job)
         if name == "tidehunter-tcp-tuned":
             _qdisc_arms(job)
-        if TUNED and (name.endswith("-tuned") or name in TUNED_SIZES):
+        if TUNED and (name.endswith("-tuned") or name in (*TUNED_SIZES, "tidehunter-large-tcp")):
             _tuned(job, TUNED)
         if name == "tidehunter-main-tuned":
             _index_map_arms(job)
