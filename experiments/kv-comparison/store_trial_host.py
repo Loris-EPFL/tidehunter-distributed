@@ -25,6 +25,7 @@ import fabric_counters
 import industry_service
 import local
 import store_trial
+import store_trial_max_sample
 import valkey_group
 
 LABEL = "io.tidehunter.store-trial"
@@ -856,7 +857,8 @@ def writes_memory(request):
             "limit_mib": (info["MemTotal"] - held) // 1024 - CLIENT_KERNEL_RESERVE_MIB}
 
 
-ACTIONS = {"images": images, "start": start, "restart": restart, "cluster": cluster, "settings": settings,
+ACTIONS = {"max_sample": store_trial_max_sample.sample,
+           "images": images, "start": start, "restart": restart, "cluster": cluster, "settings": settings,
            "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,
            "release": release, "memory": memory, "compaction": compaction, "compact": compact,
            "activity": activity, "diagnose": diagnose, "link": link, "resident": resident,

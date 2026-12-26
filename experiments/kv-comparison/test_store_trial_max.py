@@ -1,0 +1,263 @@
+"""The rule of the max-throughput loads, the numbers it is fed, and a case that
+runs them through the controller with stand-in clients."""
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import cloud_controller
+import store_matrix
+import store_trial
+import store_trial_case
+import store_trial_max as max_test
+import store_trial_max_sample
+import test_store_trial as case_test
+
+GET1 = max_test.LOADS[0]
+GET16 = max_test.LOADS[1]
+
+
+def drive(load, rates, *, failing=(), skewed=()):
+    """Run the gate over the plan of `load` as a session does: `rates[callers]`
+    is every run's rate; `failing` and `skewed` are cell names."""
+    records, run = [], []
+    _, table = max_test.plan([load], 30)
+    for name, (_, callers, kind, number) in table.items():
+        if max_test.wanted(load, records) != name:
+            continue
+        run.append(name)
+        status = "error" if name in failing else "overlap" if name in skewed else "valid"
+        records.append({"name": name, "callers": callers, "kind": kind, "number": number,
+                        "status": status, "rate": float(rates[callers]), "keys_per_call": 1,
+                        "clients": [{"host": {"cpu_busy": 0.5}}], "full": []})
+    return run, records
+
+
+def steps(run, kind):
+    return [int(name.split("-c")[1].split("-")[0]) for name in run if f"-{kind}" in name]
+
+
+class RuleTest(unittest.TestCase):
+    def test_two_flat_doublings_end_the_search_and_the_best_step_is_repeated(self):
+        run, records = drive(GET1, {32: 100, 64: 200, 128: 208, 256: 207, 512: 900})
+        self.assertEqual(steps(run, "s"), [32, 64, 128, 256])
+        self.assertEqual(steps(run, "r"), [128, 128, 128])
+        self.assertIsNone(max_test.wanted(GET1, records))
+        found = max_test.summarize(GET1, records)
+        self.assertEqual((found["callers"], found["calls_per_second"]), (128, 208.0))
+        self.assertFalse(found["still_rising_at_last_step"])
+        self.assertFalse(found["client_still_full"])
+
+    def test_one_flat_doubling_does_not_end_the_search(self):
+        run, records = drive(GET1, {32: 100, 64: 101, 128: 200, 256: 300, 512: 400})
+        self.assertEqual(steps(run, "s"), [32, 64, 128, 256, 512])
+        found = max_test.summarize(GET1, records)
+        self.assertEqual(found["callers"], 512)
+        self.assertTrue(found["still_rising_at_last_step"])
+
+    def test_a_failed_step_ends_the_search_and_an_earlier_step_is_repeated(self):
+        run, _ = drive(GET16, {8: 10, 16: 20, 32: 40, 64: 0, 128: 0},
+                       failing={"max-get16-c64-s1"})
+        self.assertEqual(steps(run, "s"), [8, 16, 32, 64])
+        self.assertEqual(steps(run, "r"), [32, 32, 32])
+
+    def test_a_failed_first_step_gives_no_maximum(self):
+        run, records = drive(GET1, {32: 1}, failing={"max-get1-c32-s1"})
+        self.assertEqual(run, ["max-get1-c32-s1"])
+        self.assertIn("no_maximum", max_test.summarize(GET1, records))
+
+    def test_a_step_without_a_common_window_runs_once_more(self):
+        rates = {32: 100, 64: 200, 128: 200, 256: 200, 512: 200}
+        run, _ = drive(GET1, rates, skewed={"max-get1-c64-s1", "max-get1-c64-r2"})
+        self.assertEqual([name for name in run if "-c64-s" in name],
+                         ["max-get1-c64-s1", "max-get1-c64-s2"])
+        # Step 64 is the best; its invalid repeat does not count.
+        self.assertEqual([name for name in run if "-r" in name],
+                         [f"max-get1-c64-r{number}" for number in (1, 2, 3, 4)])
+
+    def test_two_failed_repeats_give_no_maximum(self):
+        _, records = drive(GET1, {32: 100, 64: 101, 128: 102},
+                           failing={"max-get1-c128-r1", "max-get1-c128-r2"})
+        self.assertIsNone(max_test.wanted(GET1, records))
+        self.assertIn("no_maximum", max_test.summarize(GET1, records))
+
+
+class SplitTest(unittest.TestCase):
+    CONFIG = {"dataset": {"keys": 1000},
+              "execution": {"concurrency": 64},
+              "phases": {"cells": [{"name": "a", "concurrency": 32},
+                                   {"name": "b", "concurrency": 512}]}}
+
+    def test_eight_processes_share_callers_and_keys_without_overlap(self):
+        parts = [max_test.split(self.CONFIG, index, 8) for index in range(8)]
+        for cell in range(2):
+            self.assertEqual(sum(part["phases"]["cells"][cell]["concurrency"] for part in parts),
+                             self.CONFIG["phases"]["cells"][cell]["concurrency"])
+        ranges = [part["phases"]["key_range"] for part in parts]
+        self.assertEqual([first for first, _ in ranges[1:]], [end for _, end in ranges[:-1]])
+        self.assertEqual((ranges[0][0], ranges[-1][1]), (0, 1000))
+        self.assertEqual({part["execution"]["concurrency"] for part in parts}, {64})
+        self.assertEqual([part["execution"]["generator_stream"] for part in parts], list(range(8)))
+
+    def test_one_process_gets_a_thread_per_caller_of_its_widest_cell(self):
+        part = max_test.split(self.CONFIG, 0, 1)
+        execution = part["execution"]
+        self.assertEqual((execution["concurrency"], execution["client_shards"]), (512, 512))
+        self.assertGreaterEqual(execution["queue_capacity"], 512)
+        self.assertNotIn("key_range", part["phases"])
+
+    def test_the_planned_steps_divide_among_the_processes(self):
+        cells, _ = max_test.plan(max_test.LOADS, 30)
+        self.assertEqual(len({cell["name"] for cell in cells}), len(cells))
+        for cell in cells:
+            self.assertEqual(cell["concurrency"] % 8, 0, cell["name"])
+
+
+class NumbersTest(unittest.TestCase):
+    def test_the_overlap_is_the_shared_part_of_all_windows(self):
+        parts = [{"started_unix_s": 100.0, "exposure_ns": 30 * 10**9},
+                 {"started_unix_s": 103.0, "exposure_ns": 30 * 10**9}]
+        self.assertAlmostEqual(max_test.overlap(parts), 27 / 33)
+
+    def test_full_names_the_machine_and_what_is_full_on_it(self):
+        record = {"clients": [{"host": {"cpu_busy": 0.95, "cpus": 16, "cores_full": 16}}],
+                  "servers": [{"cpu_busy": 0.2, "cpus": 16, "cores_full": 2, "disk_busy": 0.99,
+                               "net_tx_bytes_s": 3.7e9}]}
+        self.assertEqual(max_test.full_resources(record, 32),
+                         ["client 1 CPU", "server 1: 2 of 16 cores", "server 1 SSD busy",
+                          "server 1 network tx"])
+        self.assertNotIn("server 1 network tx", max_test.full_resources(record, None))
+
+    def test_the_sampler_gives_rates_between_two_snapshots(self):
+        before = {"time": 10.0, "cpu": {"cpu": (1000, 900), "cpu0": (500, 500),
+                                        "cpu1": (500, 400)},
+                  "devices": {"nvme0n1": (0, 0, 0)}, "net": (0, 0), "fabric": None}
+        after = {"time": 12.0, "cpu": {"cpu": (1400, 1100), "cpu0": (700, 700),
+                                       "cpu1": (700, 400)},
+                 "devices": {"nvme0n1": (4096, 8, 1900), "new": (1, 1, 1)},
+                 "net": (2000, 4000), "fabric": None}
+        found = store_trial_max_sample.difference(before, after)
+        self.assertEqual((found["cpu_busy"], found["cpus"], found["cores_full"]), (0.5, 2, 1))
+        self.assertEqual(found["disk_read_bytes_s"], 4096 * 512 / 2)
+        self.assertEqual(found["disk_written_bytes_s"], 8 * 512 / 2)
+        self.assertEqual(found["disk_busy"], 0.95)
+        self.assertEqual((found["net_rx_bytes_s"], found["net_tx_bytes_s"]), (1000, 2000))
+
+
+class JobsTest(unittest.TestCase):
+    def test_every_store_has_a_case_and_the_replaced_fleets_keep_their_cells(self):
+        for suffix, (store, _) in max_test.CASES.items():
+            job, = store_matrix.custom_jobs("x", f"max-{suffix}")
+            self.assertEqual(job["store"], store)
+            self.assertTrue(job["max_throughput"])
+            kind = store_trial.STORES[store]["kind"]
+            self.assertEqual(job.get("clients"), None if kind == "tidehunter" else 2)
+        for suffix, replaced in max_test.REPLACED.items():
+            job, = store_matrix.custom_jobs("x", f"max-{suffix}")
+            planned, = store_matrix.custom_jobs("x", replaced)
+            self.assertTrue(job["max_throughput"])
+            self.assertEqual(job["clients"], 2)
+            self.assertEqual(job["rereads"], planned["rereads"])
+            self.assertNotIn("max_throughput", planned)
+
+
+# Calls per second of a stand-in store: it rises with the callers up to here.
+STAND_IN_CALLERS = 128
+
+
+class StandInProcess:
+    """A `kv-research` run behind the gate in which every call succeeds; its
+    store's rate is flat from `STAND_IN_CALLERS` total callers."""
+
+    started = []
+
+    def __init__(self, machine, config, log, environment, events, index, launch):
+        self.machine, self.config, self.events, self.index = self, config, events, index
+        self.cells, self.done, self.at, self.child = config["phases"]["cells"], [], 0, self
+        self.code = None
+        type(self).started.append(self)
+        self._gate()
+
+    def _gate(self):
+        if self.at == len(self.cells):
+            self.code = 0
+        else:
+            self.events.put((self.index, self.cells[self.at]["name"]))
+
+    def poll(self):
+        return self.code
+
+    def read(self, _name):
+        return ""
+
+    def answer(self, verb, name):
+        cell = self.cells[self.at]
+        assert cell["name"] == name, (name, cell["name"])
+        if verb == "go":
+            self.done.append(self._entry(cell))
+        self.at += 1
+        self._gate()
+
+    def _entry(self, cell):
+        processes = max_test.CLIENT_MACHINES * max_test.PROCESSES_PER_MACHINE
+        total = cell["concurrency"] * processes
+        per_second = 1000 * min(total, STAND_IN_CALLERS) // processes
+        succeeded = per_second * cell["seconds"]
+        operation = next(name for name, share in cell["mix"].items() if share)
+        histogram = {"sub_bucket_bits": 7, "count": succeeded, "sum_ns": succeeded * 1000,
+                     "min_ns": 1000, "max_ns": 1000, "bins": [[1000, succeeded]]}
+        return {**cell, "batch_size": cell.get("batch_size", 16), "offered": succeeded,
+                "completed": succeeded, "succeeded": succeeded,
+                "exposure_ns": cell["seconds"] * 10**9, "started_unix_s": time.time(),
+                "rejected": 0, "timeouts_or_unknown_mutations": 0, "errors_or_wrong_values": 0,
+                "end": "time", "drain_seconds": 0.0,
+                "refused_retries": {"retries": 0, "waited_ns": 0},
+                "histograms": {f"{operation}.api.success": histogram},
+                "distributions": {f"{operation}.api.success": {"count": succeeded,
+                                                               "mean_ns": 1000}},
+                "client_cpu": {"process": {"cpu_ticks": 100}, "clock_ticks_per_second": 100}}
+
+    def entry(self, name):
+        return next((cell for cell in self.done if cell["name"] == name), None)
+
+    def stop(self):
+        pass
+
+
+class CaseTest(unittest.TestCase):
+    def test_a_two_client_case_keeps_its_cells_and_measures_reads_before_writes(self):
+        job, = next(case_test.next_fleet_campaign.fleet_cells(fleet["selection"])
+                    for fleet in case_test.next_fleet_campaign.CUSTOM_FLEETS
+                    if fleet["key"].endswith("max-aerospike"))
+        StandInProcess.started = []
+        with (tempfile.TemporaryDirectory() as temporary,
+              mock.patch.object(cloud_controller, "command", case_test.fake_host),
+              mock.patch.object(cloud_controller, "guarded",
+                                lambda path, *_, **__: Path(path)),
+              mock.patch.object(cloud_controller, "case_owner_job", lambda *_: {}),
+              mock.patch.object(store_trial_case, "run_client", case_test.fake_client),
+              mock.patch.object(store_trial_case, "run_two_clients", case_test.fake_client),
+              mock.patch.object(store_trial_case, "traffic", lambda *_: ({}, None)),
+              mock.patch.object(store_trial_case.aerospike_store, "apply", lambda *_: None),
+              mock.patch.object(store_trial_case.time, "sleep", lambda _: None),
+              mock.patch.object(max_test, "Process", StandInProcess)):
+            case_test.FAKE_VALUE_SIZE[0] = job["value_size"]
+            controller = case_test.FleetController(Path(temporary), job["selection"], job)
+            receipt = store_trial_case.run_case(controller, dict(job), cloud_controller)
+        self.assertEqual(receipt["status"], "completed")
+        found = receipt["max_throughput"]
+        self.assertEqual(found["errors"], [])
+        # Two flat doublings after the knee end the ladder.
+        self.assertEqual({name: load.get("callers") for name, load in found["loads"].items()},
+                         {"get1": 128, "get16": 128, "group16": 128, "put1": 128})
+        self.assertEqual([step["callers"] for step in found["loads"]["get1"]["search"]],
+                         [32, 64, 128, 256, 512])
+        order = [cell["load"] for cell in found["cells"]]
+        self.assertEqual(order, sorted(order, key=[load.name for load in max_test.LOADS].index))
+        self.assertTrue(receipt["cells"])
+        self.assertEqual(found["read_back_after_writes"], job["keys"])
+
+
+if __name__ == "__main__":
+    unittest.main()
