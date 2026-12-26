@@ -176,6 +176,9 @@ pub struct WorkloadGenerator {
     put_key_policy: PutKeyPolicy,
     next_put_index: Arc<AtomicU64>,
     group: Option<u64>,
+    /// The first logical id that existing keys are drawn from; `key_count`
+    /// follows it.
+    first_key: u64,
 }
 
 impl WorkloadGenerator {
@@ -198,7 +201,19 @@ impl WorkloadGenerator {
             put_key_policy,
             next_put_index,
             group: None,
+            first_key: 0,
         }
+    }
+
+    /// Draw existing keys from `[first, end)` only (`workload.key_range`,
+    /// admitted for uniform keys without missing reads).
+    #[must_use]
+    pub fn with_key_range(mut self, range: Option<[u64; 2]>) -> Self {
+        if let Some([first, end]) = range {
+            self.first_key = first;
+            self.key_count = end - first;
+        }
+        self
     }
 
     /// Batched reads stay inside one group of consecutive ids
@@ -303,7 +318,7 @@ impl WorkloadGenerator {
             // Admitted: the neighbours fit the group and a whole group exists,
             // so nothing here leaves `0..key_count`.
             let first = self.rng.gen_range(0..self.key_count / group) * group;
-            let start = first + self.rng.gen_range(0..=group - count as u64);
+            let start = self.first_key + first + self.rng.gen_range(0..=group - count as u64);
             return Ok(WorkItem {
                 operation,
                 keys: (start..start + count as u64).collect(),
@@ -342,7 +357,7 @@ impl WorkloadGenerator {
 
     fn next_key(&mut self) -> crate::backend::BackendResult<u64> {
         match &self.distribution {
-            KeyDistribution::Uniform => Ok(self.rng.gen_range(0..self.key_count)),
+            KeyDistribution::Uniform => Ok(self.first_key + self.rng.gen_range(0..self.key_count)),
             KeyDistribution::Zipf { exponent } => {
                 zipf_rejection_inversion(&mut self.rng, self.key_count, *exponent)
             }

@@ -3139,6 +3139,7 @@ fn client_stream(config: &RunConfig, stream: u64) -> Vec<WorkloadGenerator> {
                 Arc::clone(&next_put_index),
             )
             .with_group(config.workload.group)
+            .with_key_range(config.workload.key_range)
         })
         .collect()
 }
