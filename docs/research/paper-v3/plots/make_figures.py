@@ -175,10 +175,11 @@ def scaling_grid(rows_of: dict, series: list, scale: float, ylabel: str, name: s
 def plot_scaling(rows_of: dict):
     scaling_grid(rows_of, [("calls_per_second", "-")], 1000,
                  "kops/s (log)", "eval-throughput.pdf", [], HIGHER)
-    scaling_grid(rows_of, [("p50_micros", "-"), ("p99_micros", "--")], 1,
-                 "latency, µs (log)", "eval-latency.pdf",
+    scaling_grid(rows_of, [("p50_micros", "-"), ("p99_micros", "--"), ("p999_micros", ":")],
+                 1, "latency, µs (log)", "eval-latency.pdf",
                  [Line2D([0], [0], color="0.3", label="p50"),
-                  Line2D([0], [0], color="0.3", linestyle="--", label="p99")], LOWER)
+                  Line2D([0], [0], color="0.3", linestyle="--", label="p99"),
+                  Line2D([0], [0], color="0.3", linestyle=":", label="p99.9")], LOWER)
 
 
 def size_lines(ax, rows: list, workload: str, metric: str, scale: float, **style):
@@ -192,13 +193,15 @@ def plot_batches(rows_of: dict, single_batch_reads: list):
     parts = fig.subfigures(2, 1)
     columns = [("keys_per_second", "kkeys/s (log)", 1000, HIGHER),
                ("p50_micros", "p50 per call, µs (log)", 1, LOWER),
-               ("p99_micros", "p99 per call, µs (log)", 1, LOWER)]
+               ("p99_micros", "p99 per call, µs (log)", 1, LOWER),
+               ("p999_micros", "p99.9 per call, µs (log)", 1, LOWER)]
     for i, (kind, one, many) in enumerate([
         ("Writes", "write-c16", "write-batch-k16-c16"),
         ("Reads", "read-c16", "read-batch-k16-c16"),
     ]):
         parts[i].suptitle(kind, fontsize=8.5)
-        for ax, (metric, ylabel, scale, note) in zip(parts[i].subplots(1, 3), columns):
+        for ax, (metric, ylabel, scale, note) in zip(parts[i].subplots(1, len(columns)),
+                                                     columns):
             for arm in ARMS:
                 batched = rows_of[arm]
                 if arm == "single-node" and many == "read-batch-k16-c16":
@@ -577,18 +580,19 @@ def plot_4k_reads(store: make_numbers.Store4k):
 
 
 def plot_4k_writes(store: make_numbers.Store4k):
-    fig, axes = plt.subplots(3, len(WRITE_GUARANTEES), figsize=(FULL, 6.0), sharey="row",
-                             gridspec_kw={"width_ratios": [1.3, 1, 1, 1]})
+    metrics = (("calls_per_s", 1e-3, "thousand writes per second", HIGHER),
+               ("p50_us", 1, "median (µs)", LOWER),
+               ("p99_us", 1, "99th percentile (µs)", LOWER),
+               ("p999_us", 1, "99.9th percentile (µs)", LOWER))
+    fig, axes = plt.subplots(len(metrics), len(WRITE_GUARANTEES), figsize=(FULL, 7.6),
+                             sharey="row", gridspec_kw={"width_ratios": [1.3, 1, 1, 1]})
     for j, (guarantee, series) in enumerate(WRITE_GUARANTEES):
-        for i, (metric, scale, ylabel, note) in enumerate((
-                ("calls_per_s", 1e-3, "thousand writes per second", HIGHER),
-                ("p50_us", 1, "median (µs)", LOWER),
-                ("p99_us", 1, "99th percentile (µs)", LOWER))):
+        for i, (metric, scale, ylabel, note) in enumerate(metrics):
             ax = axes[i][j]
             for s in series:
                 rows = [store.get(s, f"write-c{c}", "callers") for c in CALLERS_4K]
                 line_4k(ax, list(CALLERS_4K), rows, metric, scale, s)
-            panel_4k(ax, CALLERS_4K, "callers" if i == 2 else None, note,
+            panel_4k(ax, CALLERS_4K, "callers" if i == len(metrics) - 1 else None, note,
                      guarantee if i == 0 else None)
             if j == 0:
                 ax.set_ylabel(ylabel)

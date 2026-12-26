@@ -21,7 +21,8 @@ from pathlib import Path
 OUTPUT = Path(__file__).resolve().parents[1] / "data" / "comparison-4k-rows.json"
 LEFT_OUT = {"th-memory", "th-rdma-nofree"}
 NUMBERS = ("calls_per_s", "values_per_s", "calls_per_s_min", "calls_per_s_max", "p50_us",
-           "p99_us", "p50_us_min", "p50_us_max", "p99_us_min", "p99_us_max", "client_share")
+           "p99_us", "p50_us_min", "p50_us_max", "p99_us_min", "p99_us_max", "client_share",
+           "p999_us", "p999_us_min", "p999_us_max", "max_us")
 
 
 def source(path: Path) -> dict:

@@ -14,6 +14,10 @@ phrase (million, billion, thousand, fold, percent), or a comparative rate word
 Every exempted config line is printed verbatim, and a '% config' marker outside
 the Experimental Setup subsection is reported as a violation.
 
+A sentence that gives the 99th percentile of a write cell whose 99.9th is more
+than TAIL_RATIO times higher must give the 99.9th too (data/write-tails.json,
+written by make_numbers.py). A write p99 without a known p99.9 is refused.
+
 Run from the paper directory:
 
     python3 plots/check_text_numbers.py [main.tex]
@@ -21,12 +25,18 @@ Run from the paper directory:
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TEX = ROOT / "main.tex"
+TAILS = ROOT / "data" / "write-tails.json"
+TAIL_RATIO = 20
+WRITE_P99 = re.compile(r"\\val\{([^}]*\bwrite[\w-]*)\.p99(?:ms)?\}")
+# Sentence ends: punctuation before a capital or a command, or a blank line.
+SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z\\])|\n\s*\n")
 
 # Number followed by a listed unit, multiplier, magnitude, fold, or percent
 # token. Keep the unit boundary tight so words such as "bytes" do not match.
@@ -81,6 +91,31 @@ def strip_todo_segments(line: str, depth: int):
                 depth -= 1
             i += 1
     return "".join(out), depth
+
+
+def tail_violations(lines: list, tails: dict) -> list:
+    """(line, key, sentence) of every write p99 that hides its 99.9th."""
+    body = "\n".join(strip_latex_comments(line) for line in lines)
+    body = re.sub(r"\\begin\{(figure\*?|table\*?)\}.*?\\end\{\1\}",
+                  lambda m: "\n" * m.group(0).count("\n"), body, flags=re.S)
+    found, start = [], 0
+    for end in [m.start() for m in SENTENCE_END.finditer(body)] + [len(body)]:
+        sentence = body[start:end]
+        for match in WRITE_P99.finditer(sentence):
+            key = match.group(1)
+            line = body.count("\n", 0, start + match.start()) + 1
+            if key not in tails:
+                found.append((line, f"no p99.9 known for {key}", sentence.strip()))
+                continue
+            values = tails[key]
+            if values is None:
+                continue
+            p99, p999 = values
+            named = re.search(rf"\\val\{{{re.escape(key)}\.p999(?:ms)?\}}", sentence)
+            if (p999 is None or p999 > TAIL_RATIO * p99) and not named:
+                found.append((line, f"write p99 of {key} without its p99.9", sentence.strip()))
+        start = end
+    return found
 
 
 def main(argv=None) -> int:
@@ -151,6 +186,8 @@ def main(argv=None) -> int:
         else:
             for match in matches:
                 violations.append((idx, match.group(0), raw.rstrip()))
+
+    violations += tail_violations(lines, json.loads(TAILS.read_text()))
 
     print(f"scanned: {tex_path}")
     print(f"violations: {len(violations)}")

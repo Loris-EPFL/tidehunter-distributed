@@ -95,6 +95,7 @@ def workload_row(phase: dict, value_size: int, case_id: str) -> dict:
         "keys_per_second": phase["keys_per_second"],
         "p50_micros": phase["latency_micros"]["p50"],
         "p99_micros": phase["latency_micros"]["p99"],
+        "p999_micros": phase["latency_micros"]["p99.9"],
         "value_bytes_written": phase.get("value_bytes_written") or 0,
         # Coordinator (or single-node) benchmark process, anonymous memory.
         "peak_anon_kib": phase["client_peak_rss_anon_kib"],

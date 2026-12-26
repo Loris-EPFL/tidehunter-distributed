@@ -546,8 +546,8 @@ of one machine level off early while the distributed store keeps growing.}
 \begin{figure*}[t]
 \centering
 \includegraphics{figures/eval-latency.pdf}
-\caption{Median (solid) and 99th-percentile (dashed) latency per call for the
-runs of Figure~\ref{fig:throughput}. The distributed store adds a near-constant
+\caption{Median (solid), 99th-percentile (dashed) and 99.9th-percentile (dotted)
+latency per call for the runs of Figure~\ref{fig:throughput}. The distributed store adds a near-constant
 amount to reads up to 64 callers and has a lower write tail at the highest number
 of callers.}
 \label{fig:latency}
@@ -997,7 +997,9 @@ panel: from the page cache on Valkey's machines.}
 \centering
 \includegraphics{figures/eval-4k-single.pdf}
 \caption{Single-node against Distributed TideHunter, 4~KiB values. Single-node
-batches are sequential reads; the stars spread them over 16 reader threads.}
+batches are sequential reads; the stars spread them over 16 reader threads. The
+panels show median latencies; Figure~\ref{fig:cmp-write} shows the write tails,
+which for single-node TideHunter lie far above its median.}
 \label{fig:cmp-single}
 \end{figure*}
 
@@ -1148,6 +1150,27 @@ overwrites, TideHunter completes \val{c4.th.write-c64-1800s.kops}{,}000 writes
 per second, and \val{c4.th.write-c64-1800s-reclaim100.kops}{,}000 with a share of
 \val{c4.reclaim.long.pct}\%.\caveat{In the run shown TideHunter wrote without
 relocation, while Kvrocks compacted inside its runs.}
+
+\paragraph{Write tails.} A 99th percentile can hide a long tail, so
+Figure~\ref{fig:cmp-write} also shows the 99.9th. In the 30-minute overwrite the
+99th percentile, the 99.9th and the longest write call took, in milliseconds:
+\val{c4.aero.write-c64-1800s.p99ms}, \val{c4.aero.write-c64-1800s.p999ms} and
+\val{c4.aero.write-c64-1800s.maxms} for Aerospike;
+\val{c4.garnet.write-c64-1800s.p99ms}, \val{c4.garnet.write-c64-1800s.p999ms}
+and \val{c4.garnet.write-c64-1800s.maxms} for Garnet;
+\val{c4.kv.write-c64-1800s.p99ms}, \val{c4.kv.write-c64-1800s.p999ms} and
+\val{c4.kv.write-c64-1800s.maxms} for Kvrocks;
+\val{c4.kvb.write-c64-1800s.p99ms}, \val{c4.kvb.write-c64-1800s.p999ms} and
+\val{c4.kvb.write-c64-1800s.maxms} for Kvrocks with value files;
+\val{c4.tikv.write-c64-1800s.p99ms}, \val{c4.tikv.write-c64-1800s.p999ms} and
+\val{c4.tikv.write-c64-1800s.maxms} for TiKV;
+\val{c4.valkey.write-c64-1800s.p99ms}, \val{c4.valkey.write-c64-1800s.p999ms}
+and \val{c4.valkey.write-c64-1800s.maxms} for Valkey;
+\val{c4.th.write-c64-1800s.p99ms}, \val{c4.th.write-c64-1800s.p999ms} and
+\val{c4.th.write-c64-1800s.maxms} for Distributed TideHunter; and
+\val{c4.single.write-c64-1800s.p99ms}, \val{c4.single.write-c64-1800s.p999ms} and
+\val{c4.single.write-c64-1800s.maxms} for single-node TideHunter, whose median
+write took \val{c4.single.write-c64-1800s.p50}~\us.
 
 \paragraph{Batched reads (Figure~\ref{fig:cmp-batch}).} With 16 callers and 16
 random keys per call, TideHunter returns \val{c4.th.read-c16-b16.mvps} million

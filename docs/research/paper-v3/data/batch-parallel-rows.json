@@ -12,7 +12,8 @@
   "source_case": "NXW3-paper-next-w3-1024-r0-732bb5bd46ba4ef3511b",
   "width": 16,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 208
  },
  {
   "workload": "read-batch-k16-c1-seq",
@@ -27,7 +28,8 @@
   "source_case": "NXW3-paper-next-w3-1024-r0-732bb5bd46ba4ef3511b",
   "width": 1,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 1494
  },
  {
   "workload": "read-batch-k16-c1-w4",
@@ -42,7 +44,8 @@
   "source_case": "NXW3-paper-next-w3-1024-r0-732bb5bd46ba4ef3511b",
   "width": 4,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 485
  },
  {
   "workload": "read-batch-k16-c16",
@@ -57,7 +60,8 @@
   "source_case": "NXW3-paper-next-w3-1024-r0-732bb5bd46ba4ef3511b",
   "width": 16,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 1623
  },
  {
   "workload": "read-batch-k16-c16-seq",
@@ -72,7 +76,8 @@
   "source_case": "NXW3-paper-next-w3-1024-r0-732bb5bd46ba4ef3511b",
   "width": 1,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 1457
  },
  {
   "workload": "read-batch-k16-c16-w4",
@@ -87,7 +92,8 @@
   "source_case": "NXW3-paper-next-w3-1024-r0-732bb5bd46ba4ef3511b",
   "width": 4,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 736
  },
  {
   "workload": "read-c1",
@@ -102,7 +108,8 @@
   "source_case": "NXW3-paper-next-w3-1024-r0-732bb5bd46ba4ef3511b",
   "width": 1,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 100
  },
  {
   "workload": "read-batch-k16-c1",
@@ -117,7 +124,8 @@
   "source_case": "NXW3-paper-next-w3-4096-r0-97fe743d73e6b7bdcbfc",
   "width": 16,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 236
  },
  {
   "workload": "read-batch-k16-c1-seq",
@@ -132,7 +140,8 @@
   "source_case": "NXW3-paper-next-w3-4096-r0-97fe743d73e6b7bdcbfc",
   "width": 1,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 1698
  },
  {
   "workload": "read-batch-k16-c1-w4",
@@ -147,7 +156,8 @@
   "source_case": "NXW3-paper-next-w3-4096-r0-97fe743d73e6b7bdcbfc",
   "width": 4,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 557
  },
  {
   "workload": "read-batch-k16-c16",
@@ -162,7 +172,8 @@
   "source_case": "NXW3-paper-next-w3-4096-r0-97fe743d73e6b7bdcbfc",
   "width": 16,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 1692
  },
  {
   "workload": "read-batch-k16-c16-seq",
@@ -177,7 +188,8 @@
   "source_case": "NXW3-paper-next-w3-4096-r0-97fe743d73e6b7bdcbfc",
   "width": 1,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 1668
  },
  {
   "workload": "read-batch-k16-c16-w4",
@@ -192,7 +204,8 @@
   "source_case": "NXW3-paper-next-w3-4096-r0-97fe743d73e6b7bdcbfc",
   "width": 4,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 635
  },
  {
   "workload": "read-c1",
@@ -207,7 +220,8 @@
   "source_case": "NXW3-paper-next-w3-4096-r0-97fe743d73e6b7bdcbfc",
   "width": 1,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 116
  },
  {
   "workload": "read-batch-k16-c1",
@@ -222,7 +236,8 @@
   "source_case": "NXW3-paper-next-w3-16384-r0-7d0dd6bb585c75997e4a",
   "width": 16,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 303
  },
  {
   "workload": "read-batch-k16-c1-seq",
@@ -237,7 +252,8 @@
   "source_case": "NXW3-paper-next-w3-16384-r0-7d0dd6bb585c75997e4a",
   "width": 1,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 1879
  },
  {
   "workload": "read-batch-k16-c1-w4",
@@ -252,7 +268,8 @@
   "source_case": "NXW3-paper-next-w3-16384-r0-7d0dd6bb585c75997e4a",
   "width": 4,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 605
  },
  {
   "workload": "read-batch-k16-c16",
@@ -267,7 +284,8 @@
   "source_case": "NXW3-paper-next-w3-16384-r0-7d0dd6bb585c75997e4a",
   "width": 16,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 1536
  },
  {
   "workload": "read-batch-k16-c16-seq",
@@ -282,7 +300,8 @@
   "source_case": "NXW3-paper-next-w3-16384-r0-7d0dd6bb585c75997e4a",
   "width": 1,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 2058
  },
  {
   "workload": "read-batch-k16-c16-w4",
@@ -297,7 +316,8 @@
   "source_case": "NXW3-paper-next-w3-16384-r0-7d0dd6bb585c75997e4a",
   "width": 4,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 1174
  },
  {
   "workload": "read-c1",
@@ -312,6 +332,7 @@
   "source_case": "NXW3-paper-next-w3-16384-r0-7d0dd6bb585c75997e4a",
   "width": 1,
   "runs": 1,
-  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537"
+  "engine_revision": "69cf3e5c10d9602acadfea052b52f97b72df1537",
+  "p999_micros": 133
  }
 ]

@@ -39,7 +39,9 @@ yet is a red gap; open points are red notes.
    virtual environment (`.venv/bin/python`, matplotlib and numpy).
 3. `data/batch-parallel-rows.json` holds the single-node batched reads with
    reader threads (`read-batch-k16-c{1,16}`, width 16; `-w4` width 4; `-seq` and
-   `read-c1` as controls), copied from
+   `read-c1` as controls), written by `plots/extract_batch_parallel.py
+   --evidence-root <evidence-2026-12-24-batch>`, which adds the 99.9th
+   percentile to the rows of
    `checkpoint-work/research/evidence-2026-12-24-batch/` (SHA-256
    `9d5cde5bc557ea3dbe95ad784a106d252f0c5e5c4f86f3087d4b8db92853667a`): engine
    69cf3e5c as in the first run, benchmark client 0cdac3e9, another machine of
