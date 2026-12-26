@@ -57,6 +57,12 @@
         "C4096-garnet": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["no disk cleaning (compaction none; garnet#2510)"], "freed": "0: no compaction"}
       }
     },
+    "out-mvalkey-1449": {
+      "why": "Valkey over RDMA 4 KiB complete (4574ebfa), 2 processes per server, 3 rounds, 0 errors; mixed-c16-r1 was paused by the watcher",
+      "cases": {
+        "C4096-valkey": {"store": "Valkey", "transport": "RDMA", "series": "valkey", "use": ["callers", "batches", "grouped", "sizes"], "drop": ["mixed-c16-r1"], "marks": ["all data in memory, z4m-highmem-32 servers", "2 processes per server"]}
+      }
+    },
     "out-msingle-1055": {
       "why": "single-node 4 KiB, all cells 3 rounds and 30 min overwrite, snapshot thread (b334345f), 0 errors",
       "cases": {
@@ -71,9 +77,7 @@
       }
     }
   },
-  "planned_memory": [
-    {"store": "Valkey", "servers": 3, "server_memory_gib": 205, "note": "data limit 170 GiB, z4m-highmem-32 (store_trial.py); run pending"}
-  ],
+  "planned_memory": [],
   "invalid": {
     "out-m01-1049": "client gave TideHunter a 16 x 64 key space (not comparable)",
     "out-m03-1050": "failed before any case",
@@ -109,7 +113,7 @@
     "tidehunter-main": "TideHunter RDMA full matrix on the current engine (replaces m01-1329 and mreloc-tcp-0537)",
     "tidehunter-tcp": "TideHunter over TCP, full matrix with wq_unbound=1 on the client, reads also with fq on the owners (-fq cells become series th-tcp-fq; replaces mreloc-tcp-1011)",
     "tikv-two": "TiKV with two client machines",
-    "valkey": "Valkey relaunch on z4m-highmem-32"
+    "tidehunter-memory": "TideHunter reads from the page cache on Valkey's machines (series th-pagecache)"
   },
   "excluded": {
     "out-mreloc-tcp-loss-1339": "TCP stall diagnosis with settings changed live, not a matrix",
