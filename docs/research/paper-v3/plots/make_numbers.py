@@ -424,6 +424,8 @@ SETTINGS_4K = {
     "c4.keys": "87.9", "c4.gb": "360", "c4.mem.fleet": "120", "c4.mem.single": "114",
     "c4.cellkeys": "700", "c4.snapshot.gib": "8", "c4.limited.pct": "95",
     "c4.equal.pct": "10", "c4.reclaim.pct": "5", "c4.reclaim.long.pct": "100",
+    # Valkey's memory limit per server, z4m-highmem-32 (store_trial.py).
+    "c4.mem.valkey.server": "205",
 }
 # A number without a row yet.
 GAP = r"\textcolor{red}{[gap]}"
@@ -479,6 +481,11 @@ class Store4k:
             return row[f"{metric}_us"]
         raise ValueError(f"unknown metric {metric}")
 
+    def valkey_percent(self, cell: str) -> float | None:
+        """TideHunter's rate of a grouped cell as a share of Valkey's."""
+        own, valkey = (self.value(s, cell, "mvps") for s in ("th", "valkey"))
+        return None if own is None or valkey is None else 100 * own / valkey
+
     def ratio_g16(self) -> float | None:
         own = self.value("th", "read-c16-g16", "mvps")
         rivals = [v for s in DISK_RIVALS
@@ -497,6 +504,9 @@ def store4k_values(data: dict, text: str) -> dict:
         elif key == "c4.ratio.g16":
             found = store.ratio_g16()
             values[key] = GAP if found is None else f"{found:.1f}"
+        elif key.startswith("c4.pct.valkey.g"):
+            found = store.valkey_percent(f"read-c16-{key.rsplit('.', 1)[1]}")
+            values[key] = GAP if found is None else f"{found:.0f}"
         elif key == "c4.garnet.disk.tb":
             end = store.disk.get("garnet")
             values[key] = GAP if end is None else f"{end / 1000:.0f}"
@@ -524,6 +534,9 @@ def store4k_values(data: dict, text: str) -> dict:
               f"{rival} writes faster than TideHunter")
     check("single", "th", "read-c64", "kops", lambda x, y: x > y,
           "single-node TideHunter reads faster than the distributed store")
+    for cell in ("read-c16-b16", "read-c16-g16", "read-c16-g64"):
+        check("valkey", "th", cell, "mvps", lambda x, y: x > y,
+              f"Valkey reads grouped batches faster than TideHunter ({cell})")
     return values
 
 
