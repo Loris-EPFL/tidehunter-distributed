@@ -264,7 +264,8 @@ pub struct PhaseConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_range: Option<[u64; 2]>,
     /// Before each timed cell print `cell-ready <name>` and wait for the line
-    /// `go <name>` on standard input, so two client machines start it together.
+    /// `go <name>` or `skip <name>` on standard input, so several client
+    /// processes start it together or leave it out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cell_gate_stdio: bool,
     /// Verify every externally prepared key and its deterministic payload instead

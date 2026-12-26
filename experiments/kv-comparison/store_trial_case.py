@@ -1233,6 +1233,12 @@ def run_case(controller, job, api_module):
                 receipt["reopen_scheme"] = scheme
             if kind not in ("tidehunter", "single"):
                 receipt["settle"] = settle()
+        max_run = None
+        if job.get("max_throughput"):
+            import store_trial_max
+            max_run = store_trial_max.MaxRun(controller, job, hosts, options, directory, api_module,
+                                             receipt, judge_memory, raise_client_memory)
+            max_run.reads()
         worker_scores = {}
         variant_scores = {}
         link_rates, link_settings, stalled_arms, chosen_link = {}, {}, set(), None
@@ -1408,6 +1414,8 @@ def run_case(controller, job, api_module):
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]
                     for cell in found if cell.get("exposure_ns")), again["server_settings"])
                 receipt["variant_scores"] = {name: score for name, (score, _) in variant_scores.items()}
+        if max_run:
+            max_run.writes()
         if seconds := job.get("hold_seconds"):
             receipt["held_seconds"] = hold_open(directory, seconds)
         receipt["time_inside_calls"] = {cell["name"]: store_trial.time_inside_calls(cell)
