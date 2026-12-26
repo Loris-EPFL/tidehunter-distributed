@@ -1364,12 +1364,11 @@ fn stream_reports(
             let lo = start - start % file;
             let processed_upper = cursor.upper.unwrap_or(cursor.scan.required_end);
             let ended = || processed_upper;
-            // No `Stop` and no record at or above `Q` anywhere in the scan:
-            // native's scan reaches `EndOfWal` and leaves the terminal at 0, so
-            // the pass performs no stripe (no copy, no cutoff, no retirement).
-            // The clean tail only becomes a terminal once some stream stopped
-            // at a record at or above `Q`, which is the position native stops
-            // at when its frontier lags the written data.
+            // No `Stop` and no record at or above `Q` known to exist: native's
+            // scan reaches `EndOfWal` and leaves the terminal at 0, so the pass
+            // performs no stripe (no copy, no cutoff, no retirement). The clean
+            // tail only becomes a terminal once such a record exists, scanned
+            // or published during the scan, which is where native stops.
             let no_stop = stop.is_none() && !cursors.iter().any(|cursor| cursor.above_cut);
             let terminal_position = match stop {
                 _ if no_stop => 0,
