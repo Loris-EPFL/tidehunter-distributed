@@ -830,6 +830,11 @@ def run_case(controller, job, api_module):
                 print(f"store-trial {job['case_id']}: memory {when}: " + "; ".join(over),
                       flush=True)
 
+        if wanted := job.get("client_link"):
+            found = hosts.call(-1, "link", role="link", **wanted)
+            if controller.local_mode is None and "skipped" in found:
+                raise RuntimeError(f"no data interface for the client settings: {found}")
+            receipt["client_link"] = found
         if kind == "tidehunter":
             options = controller.prepare_tide(job, directory)
         elif kind == "single":
@@ -1062,6 +1067,12 @@ def run_case(controller, job, api_module):
             if wanted := again.get("link"):
                 for index in (-1, *range(len(hosts.servers))):
                     hosts.call(index, "link", role="link", **wanted)
+            if wanted := again.get("server_link"):
+                rows = [hosts.call(index, "link", role="link", **wanted)
+                        for index in range(len(hosts.servers))]
+                if controller.local_mode is None and any("skipped" in row for row in rows):
+                    raise RuntimeError(f"no data interface for the server settings: {rows}")
+                receipt.setdefault("server_link", {})[path.name] = rows
 
             def session(plan, path):
                 if kind == "tidehunter":

@@ -600,8 +600,9 @@ def net_counters(request):
 
 
 def link(request):
-    """Set the receive ring of the data interface and the minimum retransmit
-    timeout of its routes, for the TCP loss test; read back what holds."""
+    """Network settings of one host, each set only when asked and read back:
+    `rx` (receive ring) with `rto_min_ms` for the TCP loss test, `qdisc` of the
+    data interface, `nvme_tcp_wq_unbound` of the NVMe/TCP initiator."""
     def interface():
         rows = json.loads(run(["ip", "-j", "-4", "address"]))
         return next((row["ifname"] for row in rows
@@ -612,6 +613,25 @@ def link(request):
     # A rehearsal holds the address on a dummy or loopback link: nothing to set.
     if name is None or not Path("/sys/class/net", name, "device").exists():
         return {"skipped": name}
+
+    found = {"interface": name}
+    if request.get("nvme_tcp_wq_unbound"):
+        # A module parameter at load only; the unload fails while a controller
+        # is connected, so this comes before the first connect.
+        run(["modprobe", "-r", "nvme_tcp"])
+        run(["modprobe", "nvme_tcp", "wq_unbound=1"])
+        value = Path("/sys/module/nvme_tcp/parameters/wq_unbound").read_text().strip()
+        if value != "Y":
+            raise RuntimeError(f"nvme_tcp wq_unbound reads {value}")
+        found["nvme_tcp_wq_unbound"] = value
+    if qdisc := request.get("qdisc"):
+        run(["tc", "qdisc", "replace", "dev", name, "root", qdisc])
+        rows = run(["tc", "qdisc", "show", "dev", name]).splitlines()
+        if not rows or not rows[0].startswith(f"qdisc {qdisc} "):
+            raise RuntimeError(f"{name} runs another qdisc than {qdisc}: {rows[:1]}")
+        found["qdisc"] = rows
+    if "rx" not in request:
+        return found
 
     def ring():
         current = run(["ethtool", "-g", name]).split("Current hardware settings:", 1)[1]
@@ -634,7 +654,7 @@ def link(request):
         if request.get("rto_min_ms"):
             words += ["rto_min", f"{request['rto_min_ms']}ms"]
         run(["ip", "-4", "route", "replace", *words, "dev", name])
-    return {"interface": name, "rx": ring(),
+    return {**found, "rx": ring(),
             "routes": run(["ip", "-4", "route", "show", "dev", name]).splitlines()}
 
 

@@ -225,8 +225,25 @@ def _tidehunter_main():
 
 
 def _tidehunter_tcp():
-    """The same matrix over NVMe/TCP."""
-    return (_matrix_in_one_session("tidehunter-tcp-main", "tidehunter-tcp"),)
+    """The same matrix over NVMe/TCP on the image's qdisc, the initiator's work
+    queue unbound, and its reads again with `fq` on the owners."""
+    label, store, keys, cells, extra, more = _matrix_in_one_session("tidehunter-tcp-main",
+                                                                   "tidehunter-tcp")
+    reads = [found["name"] for found in cells
+             if re.fullmatch(r"read-c64-r\d+|read-c16-[bg]\d+-r\d+", found["name"])]
+    return ((label, store, keys, cells,
+             {**extra, "client_link": {"nvme_tcp_wq_unbound": True}, "fq_reads": reads}, more),)
+
+
+def _fq_session(job):
+    """A session of its own after the others: the cells `job["fq_reads"]` once
+    more with the `fq` qdisc on the servers, named `-fq`, without relocation."""
+    every = {found["name"]: found for again in job["rereads"] for found in again["cells"]}
+    cells = [{**every[name], "name": f"{name}-fq"} for name in job["fq_reads"]]
+    job["rereads"].append({"archive_io_queues": None, "queues": "fq", "relocation": None,
+                           "server_link": {"qdisc": "fq"}, "cells": cells})
+    job["case_limit_seconds"] += store_trial.case_seconds(
+        job["keys"], job["fill_floor_keys_per_second"], cells)
 
 
 def _reclaim_last(job):
@@ -259,7 +276,11 @@ def _two_writes(store):
     def cases():
         cells = [found for found in cells_of(4096, store)
                  if re.fullmatch(r"write-c(16|32|64)-r\d+", found["name"])]
-        return ((f"{store}-two", store, keys_of(store, 4096), cells, {"clients": 2}, ()),)
+        # Two reads at the end, once more with `fq` on the servers.
+        fq = ["read-c64-r1", "read-c16-b64-r1"]
+        cells += [found for found in cells_of(4096, store) if found["name"] in fq]
+        return ((f"{store}-two", store, keys_of(store, 4096), cells,
+                 {"clients": 2, "fq_reads": fq}, ()),)
     return cases
 
 
@@ -626,6 +647,8 @@ def custom_jobs(selection, name):
             _rest_of_single(job)
         if job.get("reclaim_last"):
             _reclaim_last(job)
+        if job.get("fq_reads"):
+            _fq_session(job)
         if more_queues:
             job["rereads"].append({"archive_io_queues": MEMORY_QUEUES, "queues": MEMORY_QUEUES,
                                    "cells": list(more_queues)})
