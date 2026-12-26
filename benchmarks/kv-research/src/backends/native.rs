@@ -1,3 +1,4 @@
+mod disk;
 mod group_barrier;
 mod parallel_get;
 pub mod replay;
@@ -8,6 +9,10 @@ mod shard_tests;
 use crate::backend::{
     BackendInfo, BackendResult, BatchAtomicity, KvBackend, native_error, unsupported,
 };
+use crate::backends::engine_shape::{EngineShape, index_format_of, shape_of, with_index_format};
+use crate::backends::relocation_driver::{RelocationDriver, RelocationSchedule};
+use crate::backends::tidehunter::store_counters;
+use disk::DiskUse;
 use group_barrier::GroupBarrier;
 use parallel_get::ParallelGet;
 use serde::Deserialize;
@@ -72,6 +77,17 @@ struct Options {
     /// Per-keyspace value-cache entries; zero disables the cache (the default).
     #[serde(default)]
     value_cache_size: usize,
+    /// Large-table shape and index settings; absent keeps the small shape.
+    #[serde(default)]
+    engine: Option<EngineShape>,
+    /// Relocation passes on an interval, as the distributed client requests
+    /// them; absent: none.
+    #[serde(default)]
+    relocation: Option<RelocationSchedule>,
+    /// Share of the log one relocation pass may reclaim, in percent; absent:
+    /// the engine's default.
+    #[serde(default)]
+    relocation_max_reclaim_pct: Option<u8>,
 }
 
 fn default_key_count() -> u64 {
@@ -113,6 +129,12 @@ struct NativeShard {
 
 /// `open` creates a fixed, nonempty set of at most 16 independent databases.
 pub struct NativeBackend {
+    /// Holds a handle of the database: stopped before the database is dropped.
+    relocation_driver: Option<RelocationDriver>,
+    relocation_interval_seconds: Option<u64>,
+    /// One database only: the counters and files of several are not reported.
+    disk: Option<DiskUse>,
+    registry: prometheus::Registry,
     parallel: Option<ParallelGet>,
     shards: Arc<Vec<NativeShard>>,
     shard_filesystem_device_ids: Vec<u64>,
@@ -122,6 +144,7 @@ pub struct NativeBackend {
     path: PathBuf,
     key_count: u64,
     value_cache_size: usize,
+    engine: Option<EngineShape>,
     native_read_width: usize,
     diagnostics: Mutex<NativeWriteDiagnostics>,
 }
@@ -143,6 +166,23 @@ fn parse_options(value: &serde_json::Value) -> BackendResult<Options> {
     if options.value_cache_size > 1_000_000 {
         return Err("native value_cache_size must not exceed 1000000 entries per keyspace".into());
     }
+    if let Some(engine) = options.engine {
+        engine.validate("native")?;
+    }
+    if options
+        .relocation_max_reclaim_pct
+        .is_some_and(|percent| !(1..=100).contains(&percent))
+    {
+        return Err("native relocation_max_reclaim_pct must be between 1 and 100".into());
+    }
+    if let Some(relocation) = &options.relocation {
+        if relocation.interval_seconds == 0 {
+            return Err("native relocation.interval_seconds must be positive".into());
+        }
+        if options.native_shards != 1 {
+            return Err("native relocation requires native_shards=1".into());
+        }
+    }
     usize::try_from(options.key_count).map_err(|_| "native key_count exceeds platform limit")?;
     Ok(options)
 }
@@ -162,7 +202,10 @@ pub fn normalize_options(value: &mut serde_json::Value) -> BackendResult<()> {
     );
     options.insert("native_shards".to_owned(), parsed.native_shards.into());
     if parsed.native_read_width > 1 {
-        options.insert("native_read_width".to_owned(), parsed.native_read_width.into());
+        options.insert(
+            "native_read_width".to_owned(),
+            parsed.native_read_width.into(),
+        );
     }
     Ok(())
 }
@@ -180,27 +223,32 @@ fn shard_index(key: &[u8], shards: usize) -> usize {
     (hash % shards as u64) as usize
 }
 
-const KEYSHAPE_MUTEXES: usize = 16;
-const KEYSHAPE_CELLS_PER_MUTEX: usize = 64;
-const KEYSHAPE_CELLS: usize = KEYSHAPE_MUTEXES * KEYSHAPE_CELLS_PER_MUTEX;
-
 /// The per-cell value LRU capacity of an entries-per-keyspace budget.
 ///
 /// TideHunter keeps one value LRU per large-table cell, each bounded by the
 /// keyspace config's `value_cache_size`. Passing the keyspace budget unchanged
-/// would let the keyspace cache `KEYSHAPE_CELLS` times the budget.
-fn value_cache_entries_per_cell(entries_per_keyspace: usize) -> usize {
-    entries_per_keyspace.div_ceil(KEYSHAPE_CELLS)
+/// would let the keyspace cache one budget per cell.
+fn value_cache_entries_per_cell(entries_per_keyspace: usize, engine: Option<EngineShape>) -> usize {
+    let (mutexes, cells_per_mutex) = shape_of(engine);
+    entries_per_keyspace.div_ceil(mutexes * cells_per_mutex)
 }
 
-fn keyspace_shape(value_cache_entries_per_keyspace: usize) -> KeyShape {
+fn keyspace_shape(
+    value_cache_entries_per_keyspace: usize,
+    engine: Option<EngineShape>,
+) -> KeyShape {
+    let (mutexes, cells_per_mutex) = shape_of(engine);
     KeyShape::new_single_config(
         32,
-        KEYSHAPE_MUTEXES,
-        KeyType::uniform(KEYSHAPE_CELLS_PER_MUTEX),
-        KeySpaceConfig::default().with_value_cache_size(value_cache_entries_per_cell(
-            value_cache_entries_per_keyspace,
-        )),
+        mutexes,
+        KeyType::uniform(cells_per_mutex),
+        with_index_format(
+            KeySpaceConfig::default().with_value_cache_size(value_cache_entries_per_cell(
+                value_cache_entries_per_keyspace,
+                engine,
+            )),
+            engine,
+        ),
     )
 }
 
@@ -239,7 +287,17 @@ pub async fn open(
     registry: &prometheus::Registry,
 ) -> BackendResult<NativeBackend> {
     let options = parse_options(options)?;
-    let config = Arc::new(native_config(options.native_wal_geometry));
+    let mut config = native_config(options.native_wal_geometry);
+    if let Some(engine) = options.engine {
+        config.max_dirty_keys = engine.max_dirty_keys;
+        config.snapshot_written_bytes = engine.snapshot_written_bytes;
+        config.snapshot_unload_threshold = engine.snapshot_unload_threshold;
+        config.num_flusher_threads = engine.flushers;
+    }
+    if let Some(percent) = options.relocation_max_reclaim_pct {
+        config.relocation_max_reclaim_pct = percent;
+    }
+    let config = Arc::new(config);
     let mut shards = Vec::with_capacity(options.native_shards);
     let mut shard_filesystem_device_ids = Vec::with_capacity(if options.native_shards > 1 {
         options.native_shards
@@ -262,7 +320,7 @@ pub async fn open(
             shard_filesystem_device_ids.push(fs::metadata(&path)?.dev());
         }
         // `key_count` is the dataset bound, not cells per mutex.
-        let shape = keyspace_shape(options.value_cache_size);
+        let shape = keyspace_shape(options.value_cache_size, options.engine);
         let private_registry = prometheus::Registry::new();
         let engine_registry = if options.native_shards == 1 {
             registry
@@ -272,6 +330,10 @@ pub async fn open(
         let metrics = Metrics::new_in_enabled(engine_registry, true);
         let db = Db::open_for_benchmark(&path, shape, Arc::clone(&config), metrics)
             .map_err(native_error)?;
+        // As an application runs the engine (Sui does): without it no snapshot
+        // is taken, so writes skip their index cost and a reopen replays the
+        // whole log.
+        db.start_periodic_snapshot();
         let keyspace = db.single_ks();
         shards.push(NativeShard {
             db,
@@ -280,7 +342,31 @@ pub async fn open(
             group_barrier,
         });
     }
+    let relocation_interval_seconds = options
+        .relocation
+        .as_ref()
+        .map(|schedule| schedule.interval_seconds);
+    let relocation_driver = options
+        .relocation
+        .map(|schedule| {
+            let db = Arc::clone(&shards[0].db);
+            RelocationDriver::start(
+                move || {
+                    db.start_relocation()
+                        .map_err(|error| format!("relocation pass refused: {error:?}").into())
+                },
+                schedule,
+            )
+        })
+        .transpose()?;
+    let disk = (options.native_shards == 1)
+        .then(|| DiskUse::new(&options.path))
+        .transpose()?;
     Ok(NativeBackend {
+        relocation_driver,
+        relocation_interval_seconds,
+        disk,
+        registry: registry.clone(),
         parallel: None,
         shards: Arc::new(shards),
         shard_filesystem_device_ids,
@@ -290,6 +376,7 @@ pub async fn open(
         path: options.path,
         key_count: options.key_count,
         value_cache_size: options.value_cache_size,
+        engine: options.engine,
         native_read_width: options.native_read_width,
         diagnostics: Mutex::default(),
     })
@@ -466,20 +553,28 @@ impl NativeBackend {
                 "durability": match self.durability { Durability::PageCache => "page_cache", Durability::ValueWalBarrier => "value_wal_barrier", Durability::ValueWalGroupBarrier => "value_wal_group_barrier" },
                 "key_count": self.key_count,
                 "value_cache_entries_per_keyspace": self.value_cache_size,
-                "value_cache_entries_per_cell": value_cache_entries_per_cell(self.value_cache_size),
+                "value_cache_entries_per_cell": value_cache_entries_per_cell(self.value_cache_size, self.engine),
                 "native_shards": self.shards.len(),
                 "native_read_width": self.native_read_width,
                 "native_get_many": if self.parallel.is_some() { "native_parallel_get" } else { "native_sequential_get" },
                 "key_bytes": 32,
-                "keyshape_mutexes": KEYSHAPE_MUTEXES,
-                "keyshape_cells_per_mutex": KEYSHAPE_CELLS_PER_MUTEX,
-                "keyshape_total_cells": KEYSHAPE_CELLS,
+                "keyshape_mutexes": shape_of(self.engine).0,
+                "keyshape_cells_per_mutex": shape_of(self.engine).1,
+                "keyshape_total_cells": shape_of(self.engine).0 * shape_of(self.engine).1,
+                "keyshape_index_format": index_format_of(self.engine).name(),
+                "index_max_dirty_keys": self.config.max_dirty_keys,
+                "index_snapshot_written_bytes": self.config.snapshot_written_bytes,
+                "index_snapshot_unload_threshold_bytes": self.config.snapshot_unload_threshold,
+                "index_flusher_threads": self.config.num_flusher_threads,
                 "native_config_preset": "default",
                 "native_wal_geometry": self.native_wal_geometry.name(),
                 "value_wal_fragment_bytes": self.config.frag_size,
                 "value_wal_file_bytes": self.config.wal_file_size,
                 "value_wal_max_maps": self.config.max_maps,
                 "relocation_batch_max_bytes_effective": self.config.relocation_batch_max_bytes(),
+                "relocation_interval_seconds": self.relocation_interval_seconds,
+                "relocation_strategy": format!("{:?}", self.config.relocation_strategy),
+                "relocation_stripe_bytes": self.config.relocation_stripe_bytes,
                 "max_dirty_keys": self.config.max_dirty_keys,
                 "snapshot_written_bytes": self.config.snapshot_written_bytes,
                 "snapshot_unload_threshold_bytes": self.config.snapshot_unload_threshold,
@@ -510,6 +605,41 @@ impl KvBackend for NativeBackend {
     fn info(&self) -> BackendInfo {
         self.info()
     }
+
+    /// The engine's relocation counters, and from the files on disk what was
+    /// freed: the engine counts retired WAL files only for remote owners.
+    fn cell_counters(&self) -> Option<serde_json::Value> {
+        let disk = self.disk.as_ref()?;
+        let mut counters = store_counters(Some(&self.registry));
+        match disk.sample() {
+            Ok(sample) => {
+                counters["disk_bytes"] = sample.disk_bytes.into();
+                counters["wal_retired_files"] = sample.retired_wal_files.into();
+                counters["wal_retired_bytes"] = sample.retired_wal_bytes.into();
+            }
+            Err(error) => {
+                counters["wal_retired_files"] = serde_json::Value::Null;
+                counters["disk_error"] = error.to_string().into();
+            }
+        }
+        Some(counters)
+    }
+
+    async fn shutdown(mut self) -> BackendResult<()> {
+        let relocation = match self.relocation_driver.take() {
+            Some(driver) => driver.stop(),
+            None => Ok(()),
+        };
+        // A clean close: the next open replays nothing.
+        for shard in self.shards.iter() {
+            shard
+                .db
+                .force_rebuild_control_region()
+                .map_err(native_error)?;
+        }
+        relocation
+    }
+
     fn check_background_health(&self) -> Option<BackendResult<()>> {
         for (index, shard) in self.shards.iter().enumerate() {
             if let Err(error) = shard.db.check_background_health() {

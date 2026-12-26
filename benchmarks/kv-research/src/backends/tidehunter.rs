@@ -5,6 +5,8 @@ mod open_record;
 mod options;
 use open_record::{OpenKind, OpenRecord};
 // Only the Linux test-utils fixture names the geometry outside this module.
+use crate::backends::engine_shape::{EngineShape, index_format_of, shape_of, with_index_format};
+use crate::backends::relocation_driver::RelocationDriver;
 use options::parse_options;
 #[cfg(all(feature = "test-utils", target_os = "linux"))]
 pub(crate) use options::{FixtureIndexGeometry, LocalGeometry};
@@ -663,8 +665,52 @@ pub struct TidehunterBackend {
     coordinator_interval_baseline: std::sync::Mutex<Option<BTreeMap<&'static str, u64>>>,
     live_write_profile: std::sync::Mutex<Option<live_write_profile::Window>>,
     open_record: OpenRecord,
+    /// Relocation passes on an interval, when the options ask for them.
+    relocation_driver: Option<RelocationDriver>,
+    /// The engine's private registry, read for the per-cell store counters.
+    engine_registry: Option<prometheus::Registry>,
     #[cfg(all(feature = "test-utils", target_os = "linux"))]
     local_owners: Vec<crate::leased_fixture::OwnerChild>,
+}
+
+/// Cumulative engine counters of relocation and reclamation, and the client's
+/// open files against its limit. Reclaimed bytes are the retired files times
+/// the owners' `wal_file_bytes`.
+pub(crate) fn store_counters(registry: Option<&prometheus::Registry>) -> serde_json::Value {
+    const NAMES: [&str; 3] = [
+        "relocation_stripes",
+        "relocation_written_bytes",
+        "wal_retired_files",
+    ];
+    let mut counters = serde_json::Map::new();
+    for family in registry
+        .map(prometheus::Registry::gather)
+        .unwrap_or_default()
+    {
+        if NAMES.contains(&family.name())
+            && let Some(metric) = family.get_metric().first()
+        {
+            counters.insert(
+                family.name().to_owned(),
+                serde_json::json!(metric.get_counter().value()),
+            );
+        }
+    }
+    let open_files = std::fs::read_dir("/proc/self/fd").map(Iterator::count).ok();
+    let open_files_limit = std::fs::read_to_string("/proc/self/limits")
+        .ok()
+        .and_then(|limits| {
+            let row = limits
+                .lines()
+                .find(|row| row.starts_with("Max open files"))?;
+            row.split_whitespace().nth(3)?.parse::<u64>().ok()
+        });
+    counters.insert("open_files".to_owned(), serde_json::json!(open_files));
+    counters.insert(
+        "open_files_limit".to_owned(),
+        serde_json::json!(open_files_limit),
+    );
+    serde_json::Value::Object(counters)
 }
 
 pub fn validate_options(value: &serde_json::Value) -> BackendResult<()> {
@@ -735,14 +781,22 @@ fn marker_keyspace(shape: &KeyShape, declared: bool) -> Option<tidehunter::key_s
         .map(|descriptor| descriptor.id())
 }
 
-fn synthetic_shape(value_cache_size: usize, relocation_marker: bool) -> KeyShape {
+fn synthetic_shape(
+    value_cache_size: usize,
+    relocation_marker: bool,
+    engine: Option<EngineShape>,
+) -> KeyShape {
+    let (mutexes, cells_per_mutex) = shape_of(engine);
     let mut builder = tidehunter::key_shape::KeyShapeBuilder::new();
     builder.add_key_space_config(
         "root",
         32,
-        16,
-        KeyType::uniform(64),
-        KeySpaceConfig::default().with_value_cache_size(value_cache_size),
+        mutexes,
+        KeyType::uniform(cells_per_mutex),
+        with_index_format(
+            KeySpaceConfig::default().with_value_cache_size(value_cache_size),
+            engine,
+        ),
     );
     if relocation_marker {
         // The marker keyspace holds one entry and never a dataset key. Its
@@ -857,7 +911,11 @@ async fn open_for(
     open_with_shape(
         value,
         registry,
-        synthetic_shape(options.value_cache_size, options.relocation_marker),
+        synthetic_shape(
+            options.value_cache_size,
+            options.relocation_marker,
+            options.engine,
+        ),
     )
     .await
 }
@@ -937,6 +995,16 @@ async fn open_with_shape_and_index(
     };
     if let Some(native) = index_override {
         remote_config = remote_config.with_native_index(&native);
+    }
+    if let Some(percent) = options.relocation_max_reclaim_pct {
+        remote_config.index.relocation_max_reclaim_pct = percent;
+    }
+    if let Some(engine) = options.engine {
+        let index = &mut remote_config.index;
+        index.max_dirty_keys = engine.max_dirty_keys;
+        index.snapshot_written_bytes = engine.snapshot_written_bytes;
+        index.snapshot_unload_threshold = engine.snapshot_unload_threshold;
+        index.num_flusher_threads = engine.flushers;
     }
     if remote_config.tls.transport != transport {
         return Err(format!(
@@ -1025,9 +1093,13 @@ async fn open_with_shape_and_index(
         "value_cache_entries_per_keyspace": options.value_cache_size,
         "relocation_marker_keyspace": relocation_marker.is_some(),
         "key_bytes": 32,
-        "keyshape_mutexes": 16,
-        "keyshape_cells_per_mutex": 64,
-        "keyshape_total_cells": 1024,
+        "keyshape_mutexes": shape_of(options.engine).0,
+        "keyshape_cells_per_mutex": shape_of(options.engine).1,
+        "keyshape_total_cells": shape_of(options.engine).0 * shape_of(options.engine).1,
+        "index_max_dirty_keys": remote_config.index.max_dirty_keys,
+        "index_snapshot_written_bytes": remote_config.index.snapshot_written_bytes,
+        "index_snapshot_unload_threshold_bytes": remote_config.index.snapshot_unload_threshold,
+        "index_flusher_threads": remote_config.index.num_flusher_threads,
         "owner_storage": "native Tidehunter PartitionLog Value-WAL; not independent Db indexes",
         "placement": if local {
             "supervised loopback owner processes on the same host; no NVMe-oF controller or independent device"
@@ -1095,6 +1167,10 @@ async fn open_with_shape_and_index(
     // Recorded outside the configuration macro: its expansion already sits
     // at serde_json's recursion limit, and one more key inside it exceeds
     // the limit. The index assignment mirrors the lifecycle timeout above.
+    effective_configuration["relocation_max_reclaim_pct"] =
+        serde_json::json!(remote_config.index.relocation_max_reclaim_pct);
+    effective_configuration["keyshape_index_format"] =
+        index_format_of(options.engine).name().into();
     effective_configuration["client"]["leased_seal_mode"] =
         serde_json::json!(remote_config.leased_seal_mode.as_str());
     // The caller outcome deadline the engine fixed at open: one live frame
@@ -1176,13 +1252,35 @@ async fn open_with_shape_and_index(
         "scope": "configured routes only; actual payload transport requires independent live I/O counters",
         "live_route_verified": false
     });
+    effective_configuration["relocation_interval_seconds"] = serde_json::json!(
+        options
+            .relocation
+            .as_ref()
+            .map(|relocation| relocation.interval_seconds)
+    );
     effective_configuration["durability_tier"] =
         serde_json::json!(options.durability_tier.as_str());
     effective_configuration["durability"] = durability_receipt;
     effective_configuration["live_write"] = live_write_evidence.clone();
     effective_configuration["durability"]["live_write"] = live_write_evidence;
+    let relocation_driver = options
+        .relocation
+        .clone()
+        .map(|schedule| {
+            let db = db.clone();
+            RelocationDriver::start(
+                move || {
+                    db.start_relocation()
+                        .map_err(|error| format!("relocation pass refused: {error:?}").into())
+                },
+                schedule,
+            )
+        })
+        .transpose()?;
     Ok(TidehunterBackend {
         db: Some(db),
+        relocation_driver,
+        engine_registry: isolated_registry,
         keyspace,
         relocation_marker,
         endpoints,
@@ -1400,6 +1498,21 @@ impl KvBackend for TidehunterBackend {
 
     fn set_measurement_window(&self, open: bool) {
         self.owner_sample_gate.set_measuring(open);
+    }
+
+    fn cell_counters(&self) -> Option<serde_json::Value> {
+        let mut counters = store_counters(self.engine_registry.as_ref());
+        if let Some(db) = &self.db {
+            db.visit_timing_metrics(|name, value| {
+                if matches!(
+                    name,
+                    "relocation_files_left" | "retirement_busy_replies" | "retirement_missing_rows"
+                ) {
+                    counters[name] = serde_json::json!(value);
+                }
+            });
+        }
+        Some(counters)
     }
 
     fn start_relocation(&self) -> BackendResult<()> {
@@ -1905,6 +2018,11 @@ impl TidehunterBackend {
         let mut errors = Vec::new();
         if let Err(error) = self.write_read_evidence() {
             errors.push(format!("read evidence export failed: {error}"));
+        }
+        if let Some(driver) = self.relocation_driver.take()
+            && let Err(error) = driver.stop()
+        {
+            errors.push(error.to_string());
         }
         if let Some(db) = self.db.take()
             && let Err(error) = db.wait_for_background_threads_to_finish()

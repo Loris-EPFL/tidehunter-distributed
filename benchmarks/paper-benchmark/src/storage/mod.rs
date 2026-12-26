@@ -81,4 +81,12 @@ pub trait Storage: Sync + Send + 'static {
     fn failure(&self) -> Option<String> {
         None
     }
+
+    /// Whether [`Self::failure`] holds a failure. The workload loops ask after
+    /// every call, so that a failed call is neither counted nor timed and the
+    /// phase ends; it must not allocate. A backend that panics on a failure
+    /// keeps the default.
+    fn failed(&self) -> bool {
+        false
+    }
 }

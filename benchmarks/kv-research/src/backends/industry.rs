@@ -1,8 +1,8 @@
 //! Redis-cluster protocol clients for Garnet and Apache Kvrocks, with store-specific admission.
 
+use super::pool::{CONNECTIONS_PER_SERVER, Pool};
 use crate::backend::{
     AckContract, BackendInfo, BackendResult, BackendTransportError, BatchAtomicity, KvBackend,
-    unsupported,
 };
 use redis::{aio::MultiplexedConnection, cluster::ClusterClient, cluster_async::ClusterConnection};
 use serde::Deserialize;
@@ -32,7 +32,7 @@ impl Store {
     }
     fn version(self) -> &'static str {
         match self {
-            Self::Garnet => "2.2.5",
+            Self::Garnet => "2.2.15",
             Self::Kvrocks => "2.17.0",
         }
     }
@@ -78,19 +78,23 @@ struct Options {
     request_timeout_ms: u64,
     #[serde(default)]
     ack_contract: AckContract,
+    /// Each call runs on the thread that issues it, on a blocking connection
+    /// of its own, without the client library's driver task between them.
+    #[serde(default)]
+    calls_on_caller_thread: bool,
 }
 impl Options {
     fn parse(value: &Value, store: Store) -> BackendResult<Self> {
         let o = Self::deserialize(value)?;
         o.ack_contract.validate_for(store.name())?;
         if !o.cluster
-            || o.nodes.len() != 5
-            || o.required_primary_nodes != 5
+            || !matches!(o.nodes.len(), 3 | 5)
+            || o.required_primary_nodes != o.nodes.len()
             || o.required_replication_factor != 1
             || o.request_timeout_ms == 0
         {
             return Err(invalid(
-                "requires cluster=true, five primary endpoints, RF1, and a nonzero timeout",
+                "requires cluster=true, three or five primary endpoints (required_primary_nodes each), RF1, and a nonzero timeout",
             ));
         }
         let mut unique = HashSet::new();
@@ -138,6 +142,40 @@ async fn direct<T: redis::FromRedisValue>(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "admission request timed out"))?
         .map_err(redis_error)
 }
+type Blocking = std::sync::Mutex<redis::cluster::ClusterConnection>;
+
+/// Blocking connections, one for each call in flight.
+fn blocking_connections(
+    client: &ClusterClient,
+    duration: Duration,
+) -> BackendResult<Vec<Blocking>> {
+    (0..CONNECTIONS_PER_SERVER)
+        .map(|_| {
+            let connection = client.get_connection().map_err(redis_error)?;
+            connection
+                .set_read_timeout(Some(duration))
+                .map_err(redis_error)?;
+            connection
+                .set_write_timeout(Some(duration))
+                .map_err(redis_error)?;
+            Ok(std::sync::Mutex::new(connection))
+        })
+        .collect()
+}
+
+/// A connection that no other call holds; waits for one if all do. A poisoned
+/// lock only says that a call panicked on this connection.
+fn free(connections: &[Blocking]) -> std::sync::MutexGuard<'_, redis::cluster::ClusterConnection> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static HOME: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let home = HOME.with(|home| *home) % connections.len();
+    connections[home]
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 async fn execute<T: redis::FromRedisValue>(
     conn: &ClusterConnection,
     duration: Duration,
@@ -164,7 +202,14 @@ fn check_config(
         Store::Garnet => &[
             ("appendonly", "yes"),
             ("aof-commit-freq", "0"),
-            ("aof-commit-wait", "yes"),
+            (
+                "aof-commit-wait",
+                if ack_contract == AckContract::PageCache {
+                    "no"
+                } else {
+                    "yes"
+                },
+            ),
             ("aof-null-device", "no"),
         ],
         Store::Kvrocks => &[
@@ -197,7 +242,7 @@ fn check_config(
 type ClusterView = BTreeMap<String, (String, Vec<(usize, usize)>)>;
 
 // Compare complete per-node views, including each slot's owner, rather than just counts.
-fn topology(nodes: &str) -> BackendResult<(ClusterView, String)> {
+fn topology(nodes: &str, primaries: usize) -> BackendResult<(ClusterView, String)> {
     let mut result = BTreeMap::new();
     let mut covered = vec![false; 16384];
     let mut myself = None;
@@ -254,9 +299,9 @@ fn topology(nodes: &str) -> BackendResult<(ClusterView, String)> {
             return Err(invalid("duplicate cluster node id"));
         }
     }
-    if result.len() != 5 || covered.iter().any(|v| !v) {
+    if result.len() != primaries || covered.iter().any(|v| !v) {
         return Err(invalid(
-            "cluster requires five primaries covering all 16384 slots",
+            "cluster requires every listed primary and all 16384 slots covered",
         ));
     }
     Ok((
@@ -266,7 +311,9 @@ fn topology(nodes: &str) -> BackendResult<(ClusterView, String)> {
 }
 
 pub struct IndustryBackend {
-    connection: ClusterConnection,
+    connections: Pool<ClusterConnection>,
+    /// Non-empty when calls run on the caller's thread.
+    blocking: Vec<Blocking>,
     timeout: Duration,
     info: BackendInfo,
 }
@@ -346,10 +393,10 @@ impl IndustryBackend {
             }
             let nodes: String =
                 direct(&mut conn, duration, redis::cmd("CLUSTER").arg("NODES")).await?;
-            let (view, self_id) = topology(&nodes)?;
+            let (view, self_id) = topology(&nodes, options.nodes.len())?;
             if !local_ids.insert(self_id) {
                 return Err(invalid(
-                    "listed endpoints do not identify five distinct primaries",
+                    "listed endpoints do not identify distinct primaries",
                 ));
             }
             if views.first().is_some_and(|previous| previous != &view) {
@@ -372,14 +419,31 @@ impl IndustryBackend {
             .response_timeout(duration)
             .build()
             .map_err(redis_error)?;
-        let connection = timeout(duration, client.get_async_connection())
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "cluster connection timed out"))?
-            .map_err(redis_error)?;
+        let mut connections = Vec::with_capacity(CONNECTIONS_PER_SERVER);
+        for _ in 0..CONNECTIONS_PER_SERVER {
+            // Each has its own socket to every primary.
+            connections.push(
+                timeout(duration, client.get_async_connection())
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "cluster connection timed out")
+                    })?
+                    .map_err(redis_error)?,
+            );
+        }
+        let blocking = if options.calls_on_caller_thread {
+            blocking_connections(&client, duration)?
+        } else {
+            Vec::new()
+        };
         let primaries: Vec<_> = views[0].iter().map(|(id, (address, ranges))| json!({"node_id":id,"address":address,"slots":ranges.iter().map(|(a,b)| b-a+1).sum::<usize>(),"slot_ranges":ranges})).collect();
         let acknowledgement = match store {
             Store::Garnet => {
-                "SET/DEL reply after AOF commit; CONFIG appendonly=yes, aof-commit-freq=0, aof-commit-wait=yes, aof-null-device=no observed on every primary"
+                if options.ack_contract == AckContract::PageCache {
+                    "AOF enabled with a commit per operation; CONFIG aof-commit-wait=no: the reply does not wait for the commit; no power-loss durability guarantee"
+                } else {
+                    "SET/DEL reply after AOF commit; CONFIG appendonly=yes, aof-commit-freq=0, aof-commit-wait=yes, aof-null-device=no observed on every primary"
+                }
             }
             Store::Kvrocks => {
                 options.ack_contract.acknowledgement().unwrap_or("SET/DEL reply with RocksDB WAL enabled and write_options.sync=yes observed on every primary")
@@ -399,42 +463,75 @@ impl IndustryBackend {
             consistency: "primary-routed reads/writes; RF1, no replica reads".into(),
             replication_factor: 1,
             measurement_boundary: "async TCP commands through fully materialized responses; OS cache eviction does not guarantee cold-device reads".into(),
-            get_many_strategy: "native MGET through redis-rs cross-slot splitter and ordered response combiner; preserves duplicates and nil misses; not atomic".into(),
-            batch_atomicity: BatchAtomicity::Unsupported,
-            topology: json!({"cluster":true,"primary_count":5,"slot_count":16384,"primaries":primaries,"routing":"redis-rs cluster slot routing and MOVED/ASK"}),
-            configuration: json!({"ack_contract":options.ack_contract,"transport":"plain TCP", "request_timeout_ms":options.request_timeout_ms,"required_replication_factor":1,"node_config":node_config,"node_info":node_info,"storage_tier_evidence":tier,"replica_reads":false,"client_retries":2,"mutation_uncertainty":"transport failures or timeouts can leave mutation outcome unknown; retries may replay SET/DEL"}),
+            get_many_strategy: if options.calls_on_caller_thread {
+                "one GET per key in a cluster pipeline on the caller's connection, all sent before the first reply; preserves duplicates and nil misses; not atomic"
+            } else {
+                "native MGET through redis-rs cross-slot splitter and ordered response combiner; preserves duplicates and nil misses; not atomic"
+            }
+            .into(),
+            batch_atomicity: BatchAtomicity::Independent,
+            topology: json!({"cluster":true,"primary_count":options.nodes.len(),"slot_count":16384,"primaries":primaries,"routing":"redis-rs cluster slot routing and MOVED/ASK"}),
+            configuration: json!({"connections_per_server":CONNECTIONS_PER_SERVER,"ack_contract":options.ack_contract,"transport":"plain TCP", "request_timeout_ms":options.request_timeout_ms,"required_replication_factor":1,"node_config":node_config,"node_info":node_info,"storage_tier_evidence":tier,"replica_reads":false,"client_retries":2,"mutation_uncertainty":"transport failures or timeouts can leave mutation outcome unknown; retries may replay SET/DEL"}),
         };
         Ok(Self {
-            connection,
+            connections: Pool::new(connections),
+            blocking,
             timeout: duration,
             info,
         })
     }
 }
+async fn set(
+    connection: &ClusterConnection,
+    duration: Duration,
+    key: &[u8],
+    value: &[u8],
+) -> BackendResult<()> {
+    let result: String =
+        execute(connection, duration, redis::cmd("SET").arg(key).arg(value)).await?;
+    if result != "OK" {
+        return Err(invalid("SET did not return OK"));
+    }
+    Ok(())
+}
+
 impl KvBackend for IndustryBackend {
     fn info(&self) -> BackendInfo {
         self.info.clone()
     }
     async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {
+        if !self.blocking.is_empty() {
+            let value: Option<Vec<u8>> = redis::cmd("GET")
+                .arg(key)
+                .query(&mut *free(&self.blocking))
+                .map_err(redis_error)?;
+            return Ok(value.map(Bytes::from));
+        }
+        let connection = self.connections.take().await;
         let value: Option<Vec<u8>> =
-            execute(&self.connection, self.timeout, redis::cmd("GET").arg(key)).await?;
+            execute(&connection, self.timeout, redis::cmd("GET").arg(key)).await?;
         Ok(value.map(Bytes::from))
     }
     async fn put(&self, key: Bytes, value: Bytes) -> BackendResult<()> {
-        let result: String = execute(
-            &self.connection,
-            self.timeout,
-            redis::cmd("SET").arg(key.as_ref()).arg(value.as_ref()),
-        )
-        .await?;
-        if result != "OK" {
-            return Err(invalid("SET did not return OK"));
+        if !self.blocking.is_empty() {
+            let result: String = redis::cmd("SET")
+                .arg(key.as_ref())
+                .arg(value.as_ref())
+                .query(&mut *free(&self.blocking))
+                .map_err(redis_error)?;
+            return if result == "OK" {
+                Ok(())
+            } else {
+                Err(invalid("SET did not return OK"))
+            };
         }
-        Ok(())
+        let connection = self.connections.take().await;
+        set(&connection, self.timeout, &key, &value).await
     }
     async fn delete(&self, key: Bytes) -> BackendResult<()> {
+        let connection = self.connections.take().await;
         let _: i64 = execute(
-            &self.connection,
+            &connection,
             self.timeout,
             redis::cmd("DEL").arg(key.as_ref()),
         )
@@ -445,12 +542,32 @@ impl KvBackend for IndustryBackend {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
+        if !self.blocking.is_empty() {
+            // A cluster pipeline takes no MGET: one GET per key, all sent
+            // before the first reply is read.
+            let mut pipeline = redis::cluster::cluster_pipe();
+            for key in keys {
+                pipeline.cmd("GET").arg(key.as_ref());
+            }
+            let values: Vec<Option<Vec<u8>>> = pipeline
+                .query(&mut free(&self.blocking))
+                .map_err(redis_error)?;
+            if values.len() != keys.len() {
+                return Err(invalid(
+                    "pipelined GET result count differs from input key count",
+                ));
+            }
+            return Ok(values
+                .into_iter()
+                .map(|value| value.map(Bytes::from))
+                .collect());
+        }
         let mut command = redis::cmd("MGET");
         for key in keys {
             command.arg(key.as_ref());
         }
-        let values: Vec<Option<Vec<u8>>> =
-            execute(&self.connection, self.timeout, &mut command).await?;
+        let connection = self.connections.take().await;
+        let values: Vec<Option<Vec<u8>>> = execute(&connection, self.timeout, &mut command).await?;
         if values.len() != keys.len() {
             return Err(invalid("MGET result count differs from input key count"));
         }
@@ -459,7 +576,31 @@ impl KvBackend for IndustryBackend {
             .map(|value| value.map(Bytes::from))
             .collect())
     }
-    async fn put_batch(&self, _entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
-        Err(unsupported("cross-slot atomic put_batch"))
+    /// One SET per entry, all in flight at once on the caller's connection: it
+    /// pipelines them to each primary, the primaries in parallel. Every reply
+    /// is awaited.
+    async fn put_batch(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
+        if !self.blocking.is_empty() {
+            let mut pipeline = redis::cluster::cluster_pipe();
+            for (key, value) in entries {
+                pipeline.cmd("SET").arg(key.as_ref()).arg(value.as_ref());
+            }
+            let replies: Vec<String> = pipeline
+                .query(&mut free(&self.blocking))
+                .map_err(redis_error)?;
+            return if replies.len() == entries.len() && replies.iter().all(|reply| reply == "OK") {
+                Ok(())
+            } else {
+                Err(invalid("SET did not return OK"))
+            };
+        }
+        let connection = self.connections.take().await;
+        let sets = entries
+            .iter()
+            .map(|(key, value)| set(&connection, self.timeout, key, value));
+        futures_util::future::join_all(sets)
+            .await
+            .into_iter()
+            .collect()
     }
 }

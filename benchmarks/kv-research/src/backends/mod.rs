@@ -1,4 +1,7 @@
 //! Native and actual database-client adapters; no middleware or protocol fallback.
+#[cfg(feature = "aerospike")]
+pub mod aerospike;
+mod engine_shape;
 
 #[cfg(feature = "cassandra")]
 pub mod cassandra;
@@ -7,6 +10,18 @@ pub mod foundationdb;
 #[cfg(any(feature = "garnet", feature = "kvrocks"))]
 pub mod industry;
 pub mod native;
+#[cfg(feature = "test-utils")]
+pub mod null;
+#[cfg(any(
+    feature = "valkey-tcp",
+    feature = "garnet",
+    feature = "kvrocks",
+    feature = "valkey-rdma"
+))]
+mod pool;
+#[cfg(any(feature = "aerospike", feature = "tikv"))]
+mod refused;
+pub(crate) mod relocation_driver;
 pub mod replay;
 #[cfg(any(
     feature = "valkey-tcp",
@@ -32,6 +47,8 @@ pub fn validate_options(
 ) -> crate::backend::BackendResult<()> {
     match kind {
         "native" => native::validate_options(options),
+        #[cfg(feature = "test-utils")]
+        "null" => Ok(()),
         "valkey_tcp" => {
             #[cfg(feature = "valkey-tcp")]
             {
@@ -60,6 +77,8 @@ pub fn validate_options(
         "kvrocks" => industry::validate_options(options, industry::Store::Kvrocks),
         kind if matches!(kind, "garnet" | "kvrocks") => Err(format!("backend {kind} is unavailable; enable Cargo feature {kind}").into()),
         "tidehunter" => tidehunter::validate_options(options),
+        #[cfg(feature = "aerospike")]
+        "aerospike" => aerospike::validate_options(options),
         #[cfg(feature = "rocksdb")]
         "rocksdb" | "blobdb" => rocks::validate_options(options, kind == "blobdb"),
         #[cfg(feature = "tikv")]
@@ -68,7 +87,7 @@ pub fn validate_options(
         "cassandra" => cassandra::validate_options(options),
         #[cfg(feature = "foundationdb")]
         "foundationdb" => foundationdb::validate_options(options),
-        kind if matches!(kind, "rocksdb" | "blobdb" | "tikv" | "cassandra" | "foundationdb" | "valkey_tcp") => {
+        kind if matches!(kind, "rocksdb" | "blobdb" | "tikv" | "cassandra" | "foundationdb" | "valkey_tcp" | "aerospike") => {
             Err(format!("backend {kind} is unavailable; enable its Cargo feature (rocksdb also enables blobdb)").into())
         }
         _ => Err(format!("unknown backend: {kind}").into()),

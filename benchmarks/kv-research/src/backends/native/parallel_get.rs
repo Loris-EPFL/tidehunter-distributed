@@ -99,6 +99,10 @@ impl ParallelGet {
     }
 
     /// The values of `keys`, in the order of the keys.
+    #[expect(
+        clippy::expect_used,
+        reason = "a helper lives as long as its group: it catches read panics and ends only when the group drops"
+    )]
     pub(crate) fn get_many(&self, keys: &[Bytes]) -> BackendResult<Values> {
         let group = self.group();
         let part = keys.len().div_ceil(group.len() + 1).max(1);
@@ -127,7 +131,11 @@ impl ParallelGet {
             }
         }
         for helper in group.iter().take(busy) {
-            match helper.values.recv().expect("a native multi-get helper ended") {
+            match helper
+                .values
+                .recv()
+                .expect("a native multi-get helper ended")
+            {
                 Ok(Ok(part)) => values.extend(part),
                 Ok(Err(error)) => {
                     if first_error.is_none() {
@@ -145,6 +153,10 @@ impl ParallelGet {
 
     /// A free group. There are as many groups as caller threads; a call from a
     /// different thread waits for a free group instead of sharing helpers.
+    #[expect(
+        clippy::expect_used,
+        reason = "a poisoned group means that a read panic already reached a caller"
+    )]
     fn group(&self) -> MutexGuard<'_, Vec<Helper>> {
         // Only spreads the first group try of each caller across the groups;
         // no other state is published or paired with this counter, so Relaxed
@@ -166,69 +178,4 @@ impl ParallelGet {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn keys(values: &[u8]) -> Vec<Bytes> {
-        values
-            .iter()
-            .map(|value| Bytes::from(vec![*value]))
-            .collect()
-    }
-
-    #[test]
-    fn preserves_key_order_duplicates_and_misses() {
-        let get = |key: &[u8]| -> BackendResult<Option<Bytes>> {
-            if key == b"\x03" {
-                Ok(None)
-            } else {
-                Ok(Some(Bytes::from(key.to_vec())))
-            }
-        };
-        let parallel = ParallelGet::new(get, 2, 4).unwrap();
-        let input = keys(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 4]);
-        let values = parallel.get_many(&input).unwrap();
-        assert_eq!(values.len(), input.len());
-        for (value, key) in values.iter().zip(&input) {
-            if key.as_ref() == b"\x03" {
-                assert!(value.is_none());
-            } else {
-                assert_eq!(value.as_deref(), Some(key.as_ref()));
-            }
-        }
-    }
-
-    #[test]
-    fn returns_a_helper_error() {
-        let get = |key: &[u8]| -> BackendResult<Option<Bytes>> {
-            if key == b"\x02" {
-                Err("deliberate native read error".into())
-            } else {
-                Ok(Some(Bytes::from(key.to_vec())))
-            }
-        };
-        let parallel = ParallelGet::new(get, 1, 4).unwrap();
-        let error = parallel.get_many(&keys(&[0, 1, 2, 3, 4])).unwrap_err();
-        assert!(error.to_string().contains("deliberate native read error"));
-    }
-
-    #[test]
-    #[should_panic(expected = "deliberate native read panic")]
-    fn resumes_a_helper_panic_in_the_caller() {
-        let get = |key: &[u8]| -> BackendResult<Option<Bytes>> {
-            if key == b"\x02" {
-                panic!("deliberate native read panic");
-            }
-            Ok(Some(Bytes::from(key.to_vec())))
-        };
-        let parallel = ParallelGet::new(get, 1, 4).unwrap();
-        let _ = parallel.get_many(&keys(&[0, 1, 2, 3, 4]));
-    }
-
-    #[test]
-    fn rejects_width_one_or_no_callers() {
-        let get = |_: &[u8]| -> BackendResult<Option<Bytes>> { Ok(None) };
-        assert!(ParallelGet::new(get, 1, 1).is_err());
-        assert!(ParallelGet::new(get, 0, 4).is_err());
-    }
-}
+mod tests;

@@ -149,6 +149,11 @@ pub struct WorkloadConfig {
     pub mix: OperationMix,
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+    /// A batched read picks one group of this many consecutive logical ids and
+    /// reads `batch_size` neighbours inside it: the keys that a fill with
+    /// `phases.preload_batch` of the same size wrote in one batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
     #[serde(default)]
     pub put_key_policy: PutKeyPolicy,
     /// Absent reads are strict unless a cell opts into the legacy mixed rule.
@@ -200,6 +205,10 @@ pub struct ExecutionConfig {
     /// old and new comparison results stay on the same dispatch path.
     #[serde(default)]
     pub caller_dispatch: bool,
+    /// Which of the client machines of one run this is: each draws its own
+    /// keys in every timed cell. Zero keeps the streams of a single client.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub generator_stream: u64,
 }
 
 impl ExecutionConfig {
@@ -245,6 +254,19 @@ pub enum InterferenceKeyPolicy {
 pub struct PhaseConfig {
     #[serde(default = "default_true")]
     pub preload: bool,
+    /// The fill writes this many consecutive logical ids in one put batch;
+    /// absent: one put for each key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preload_batch: Option<usize>,
+    /// Two client machines on one dataset: the fill or read-back of this
+    /// client covers only these logical ids, `[first, end)`. Reads still check
+    /// every key, because values are a function of the id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_range: Option<[u64; 2]>,
+    /// Before each timed cell print `cell-ready <name>` and wait for the line
+    /// `go <name>` on standard input, so two client machines start it together.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cell_gate_stdio: bool,
     /// Verify every externally prepared key and its deterministic payload instead
     /// of overwriting a sealed, read-only dataset during preload.
     #[serde(default)]
@@ -275,6 +297,11 @@ pub struct PhaseConfig {
     /// the hard ceiling and must exceed the calls the window can offer.
     #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub measurement_seconds: u64,
+    /// Timed closed-loop cells measured in this order after one preparation.
+    /// Each cell uses its own callers and mix; `measurement_operations` is the
+    /// call ceiling of each cell. Empty: the run has one measured phase.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<CellConfig>,
     /// Request one relocation pass after the measurement boundary and before
     /// the completion gate. The worker publishes no non-test completion
     /// signal, so the gate is the bound and the driver releases it only after
@@ -380,6 +407,11 @@ pub const RELOCATION_FUEL_RETRY_SECONDS: std::ops::RangeInclusive<u32> = 1..=600
 
 fn default_true() -> bool {
     true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -493,6 +525,27 @@ pub struct RunConfig {
     #[serde(default)]
     pub diagnostics: DiagnosticsConfig,
     pub limits: LimitsConfig,
+    /// `false` writes no `samples.csv` row: the histograms in the summary are
+    /// then the only latency record. A long cell on a large dataset would
+    /// otherwise write tens of millions of rows.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub raw_samples: bool,
+}
+
+/// One timed cell of a run that measures several cells on one filled dataset.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CellConfig {
+    pub name: String,
+    pub concurrency: usize,
+    pub seconds: u64,
+    pub mix: OperationMix,
+    /// Keys of one batched call; absent: `workload.batch_size`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<usize>,
+    /// `workload.group` of this cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u64>,
 }
 
 impl RunConfig {
@@ -528,6 +581,74 @@ impl RunConfig {
             .get("external_remote_config")
             .and_then(|remote| remote.get(key))
             .cloned())
+    }
+
+    /// The configuration of one timed cell: this run with the cell's callers,
+    /// mix, batch size and time bound, and no further cells.
+    #[must_use]
+    pub fn cell_config(&self, cell: &CellConfig) -> Self {
+        let mut one = self.clone();
+        one.phases.cells = Vec::new();
+        one.phases.measurement_seconds = cell.seconds;
+        one.execution.concurrency = cell.concurrency;
+        one.execution.client_shards = self
+            .execution
+            .client_shards
+            .map(|shards| shards.min(cell.concurrency));
+        one.workload.mix = cell.mix.clone();
+        one.workload.batch_size = cell.batch_size.unwrap_or(self.workload.batch_size);
+        one.workload.group = cell.group;
+        one
+    }
+
+    /// Cells share the dataset of one preparation, so they cannot delete keys,
+    /// and each one is a plain timed closed loop that validates on its own.
+    fn validate_cells(&self) -> BackendResult<()> {
+        let cells = &self.phases.cells;
+        if cells.is_empty() {
+            return Ok(());
+        }
+        let invalid = |message: &str| -> BackendResult<()> {
+            Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message.to_owned()).into())
+        };
+        if !(self.phases.preload || self.phases.verify_existing_dataset)
+            || self.qualification_only
+            || self.execution.mode != ExecutionMode::ClosedLoop
+            || self.phases.measurement_seconds != 0
+            || self.phases.measurement_key_sweep
+            || self.phases.relocation.requested()
+        {
+            return invalid(
+                "phases.cells requires a preloaded or verified closed-loop run without measurement_seconds, key sweep, caller dispatch or relocation",
+            );
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for cell in cells {
+            let name_is_plain = !cell.name.is_empty()
+                && cell
+                    .name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte));
+            if !name_is_plain
+                || !names.insert(cell.name.as_str())
+                || cell.seconds == 0
+                || cell.mix.delete != 0
+                || cell.mix.missing_read != 0
+            {
+                return invalid(
+                    "each phases.cells entry needs a distinct file-safe name, positive seconds and a mix without deletes or missing reads",
+                );
+            }
+            let mut one = self.cell_config(cell);
+            // Verifying an existing dataset only reads, but the cells that follow
+            // may write what it verified: judge them as after a preload.
+            if one.phases.verify_existing_dataset {
+                one.phases.verify_existing_dataset = false;
+                one.phases.preload = true;
+            }
+            one.validate()?;
+        }
+        Ok(())
     }
 
     // Keep all admission bounds together so their cross-field constraints remain visible.
@@ -685,13 +806,6 @@ impl RunConfig {
         if self.backend.kind.trim().is_empty() {
             return invalid("backend.kind must not be empty");
         }
-        if matches!(
-            self.backend.kind.as_str(),
-            "valkey_tcp" | "valkey_rdma" | "garnet" | "kvrocks"
-        ) && self.workload.mix.put_batch > 0
-        {
-            return invalid("selected backend does not support atomic put_batch");
-        }
         if self.dataset.keys == 0 || self.dataset.keys > self.limits.max_keys {
             return invalid("dataset.keys must be positive and within limits.max_keys");
         }
@@ -816,6 +930,26 @@ impl RunConfig {
                     "warmup_key_sweep requires a preloaded closed-loop read-only run and enough warm-up operations to visit every key",
                 );
             }
+        }
+        if let Some(batch) = self.phases.preload_batch
+            && !(1..=1024).contains(&batch)
+        {
+            return invalid("phases.preload_batch must be between 1 and 1024");
+        }
+        if let Some([first, end]) = self.phases.key_range
+            && (first >= end || end > self.dataset.keys)
+        {
+            return invalid("phases.key_range must be a non-empty range of the dataset's keys");
+        }
+        if let Some(group) = self.workload.group
+            && (u64::from(self.workload.mix.get_many) != self.workload.mix.total_weight()
+                || !matches!(self.workload.distribution, KeyDistribution::Uniform)
+                || (self.workload.batch_size as u64) > group
+                || group > self.dataset.keys)
+        {
+            return invalid(
+                "workload.group needs a uniform get_many-only mix and batch_size <= group <= dataset.keys",
+            );
         }
         if self.phases.measurement_key_sweep {
             let only_reads = self.workload.mix.put == 0
@@ -984,11 +1118,16 @@ impl RunConfig {
                 "open-loop warmup_seconds requires warmup_operations to exceed the calls the window offers",
             );
         }
+        self.validate_cells()?;
+        let measured = self
+            .phases
+            .measurement_operations
+            .checked_mul(self.phases.cells.len().max(1) as u64);
         let operations = self
             .phases
             .warmup_operations
             .checked_add(self.phases.aging_operations)
-            .and_then(|count| count.checked_add(self.phases.measurement_operations))
+            .and_then(|count| count.checked_add(measured?))
             .and_then(|count| {
                 count.checked_add(
                     if self.phases.preload || self.phases.verify_existing_dataset {

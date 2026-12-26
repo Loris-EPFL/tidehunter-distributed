@@ -268,7 +268,8 @@ def admit_case_setup(config, job):
 # The case runners that replace the standard path, and how a refusal names them.
 CASE_HANDLERS = {"tool": ("fleet_tools", "F9 tool selection"),
                  "paper": ("paper_campaign", "paper selection"),
-                 "sui_restore": ("sui_restore_case", "Sui restore selection")}
+                 "sui_restore": ("sui_restore_case", "Sui restore selection"),
+                 "store_trial": ("store_trial_case", "store-comparison selection")}
 
 
 def case_route(job):
@@ -280,8 +281,8 @@ def case_route(job):
     if (job.get("case_kind") == "paper_case"
             and cloud_campaign.requires_paper_client(job.get("selection"))):
         return "paper"
-    if job.get("case_kind") == "sui_restore":
-        return "sui_restore"
+    if job.get("case_kind") in ("sui_restore", "store_trial"):
+        return job["case_kind"]
     return "standard"
 
 
@@ -2432,10 +2433,14 @@ def live_data_address_field(config, *, transport, live=True):
     """The fleet address field a live data plane binds.
 
     The GCP RDMA fabric binds each host's `rdma_address`; NVMe/TCP and any
-    non-GCP platform bind `address`. Live preparation, owner target setup and the
-    NIC snapshot share this one rule, so a captured interface is always the one
-    the workload uses.
+    non-GCP platform bind `address`. The store matrix compares stores on one data
+    network, so its TCP arm binds `rdma_address` too, where the TCP competitors
+    are. Live preparation, owner target setup and the NIC snapshot share this one
+    rule, so a captured interface is always the one the workload uses.
     """
+    if (live and transport == "tcp"
+            and str(config.get("spec", {}).get("selection", "")).startswith("fair_store_matrix")):
+        return "rdma_address"
     if platform_module(config) and transport == "rdma" and live:
         return "rdma_address"
     return "address"
@@ -2472,7 +2477,8 @@ def nic_counter_snapshot(index, config, job=None):
         raise ValueError("fleet identity required for NIC counters")
     field = live_data_address_field(
         config,
-        transport="rdma" if (job or {}).get("backend") == "tidehunter_nvme_rdma" else None,
+        transport={"tidehunter_nvme_rdma": "rdma",
+                   "tidehunter_nvme_tcp": "tcp"}.get((job or {}).get("backend")),
         live=bool(job and job.get("nvmeof_route") == "live"))
     def address(host):
         value = host.get(field)
@@ -3630,7 +3636,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
         command(["systemctl", "is-active", "--quiet", timer], timeout=10)
         if timestamp(receipt["deadline_utc"]) < timestamp(config["deadline_utc"]):
             raise SafetyError("guest independent TTL ends before campaign deadline")
-        images = {name: json.loads(command(["docker", "image", "inspect", image], timeout=30)) for name, image in local.IMAGES.items()}
+        images = local.image_inventory(lambda argv: command(argv, timeout=30))
         monitor_images_path = Path("/mnt/tidehunter") / config["prefix"] / "monitor-image-proof.json"
         monitor_images = (json.loads(monitor_images_path.read_text()) if monitor_images_path.is_file()
                           else {"complete": False, "gaps": ["bootstrap monitoring image receipt missing"]})
@@ -4215,6 +4221,20 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 observed["monitoring"] = {"complete": False, "error": type(exc).__name__ + ": " + str(exc)}
             observed["monitoring"]["elapsed_seconds"] = time.monotonic() - started
         return observed
+    if action == "app_peer":
+        import fleet_app_hosts
+        return fleet_app_hosts.serve(config, request)
+    if action == "store_trial":
+        operation = request["operation"]
+        import store_trial_host
+        if operation not in store_trial_host.ACTIONS:
+            raise SafetyError("invalid store comparison operation")
+        script = Path(config["repository_root"]) / "experiments/kv-comparison/store_trial_host.py"
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as stream:
+            json.dump(request["request"], stream)
+            stream.flush()
+            return json.loads(command([sys.executable, "-B", script, operation, stream.name],
+                                      timeout=request["operation_timeout"], env=environment(config)))
     if action == "layout":
         backend, operation = request["backend"], request["operation"]
         if backend not in cloud_layout.BACKENDS or operation not in ("prepare", "start", "probe", "stop", "export", "reset-data"):
@@ -5170,7 +5190,7 @@ class Controller:
         request = {**request, "index": index}
         if self.local_mode is not None:
             return self.local_mode.request(index, request, case=case, timeout=timeout, export=export)
-        if request.get("action") == "layout":
+        if request.get("action") in ("layout", "store_trial"):
             request["operation_timeout"] = timeout
         if request.get("action") == "layout" and request.get("operation") == "probe":
             request["timeout"] = min(request["timeout"], timeout)
@@ -8360,6 +8380,12 @@ class Controller:
         for index in range(-1, len(self.config["fleet"]["nodes"])):
             self.request(index, {"action": "case_reset", "case_id": case}, case=case, timeout=600)
 
+    def export_cell(self, case, session, number, value):
+        """Retain one finished cell at once: a store case runs for hours and its
+        archive is uploaded only when it ends."""
+        key = f"{self.config['prefix']}/results/partial-cells/{case}/{session}-{number:03d}.json"
+        persist_json(self.clients, self.config, key, value, replace=True)
+
     def checkpoint_case(self, job, receipt, name=None):
         """Retain a finished or failed case independently of the final fleet archive."""
         case = name or job["case_id"]
@@ -8810,6 +8836,7 @@ class Controller:
                     self.current_repeat = job["repeat"]
                 if not self.monitoring_complete:
                     raise InfrastructureError("monitoring failed; refusing the next benchmark case")
+                attempt_started = self.clock()
                 backend = job["backend"]
                 if self.shared_tide is not None and (backend == "native" or "sealed_dataset" not in job):
                     self.stop_tide()
@@ -8819,7 +8846,9 @@ class Controller:
                         database = guarded(prepared["database_path"], self.root, must_exist=True)
                         shutil.rmtree(database)
                     self.shared_native.clear()
-                desired = backend if backend in cloud_layout.BACKENDS else None
+                # A store-comparison case starts and removes its own servers.
+                desired = (backend if backend in cloud_layout.BACKENDS
+                           and job.get("case_kind") != "store_trial" else None)
                 contract = contracts.selected(backend, job.get("ack_contract", "synced"))
                 block = (backend, job["repeat"], contract)
                 if block != active_block:
@@ -8864,9 +8893,23 @@ class Controller:
                                 fatal = "the engine returned wrong data: " + failure
                             elif self.case_attempt == 2 and "storage provider" in failure:
                                 fatal = "an owner cannot start: " + failure
-                            # A restore runs once: hours on six hosts, same outcome.
+                            # A restore runs once: hours on six hosts, same outcome. So
+                            # does a store case: its stop rules would fire again after
+                            # another long fill.
                             retry = (fatal is None and self.case_attempt == 1
-                                     and job.get("case_kind") != "sui_restore")
+                                     and job.get("case_kind") not in ("sui_restore", "store_trial"))
+                            if retry:
+                                # A retry repeats the whole attempt: it starts
+                                # only if the work time still holds one.
+                                sizing = job.get("measurement_sizing") or {}
+                                needed = max(self.clock() - attempt_started,
+                                             sizing.get("expected_case_seconds", 0))
+                                self._refresh_deadline()
+                                left = self.work_end - self.clock()
+                                if left < needed:
+                                    retry = False
+                                    failure += ("; not retried: %d s of work time left, the case needs %d s"
+                                                % (max(0, left), needed))
                         # The report row is bound before the checkpoint so the
                         # archive carries it and no later report re-reads samples.
                         if not retry:

@@ -189,10 +189,15 @@ impl LiveControllerLease {
     pub(crate) fn evidence(&self) -> Option<LiveControllerEvidence> {
         self.resolver.evidence()
     }
-    /// Whether this lease's pinned controller is verifiably not live, or its
-    /// namespace node vanished. Reads sysfs and stat, so it is an error-path
-    /// check only: a caller runs it after an `EIO`/`EBADF` to tell a media
-    /// verdict from a controller the kernel has already stopped.
+    /// Whether this lease's pinned controller is verifiably not live. Reads
+    /// sysfs, so it is an error-path check only: a caller runs it after an
+    /// `EIO`/`EBADF` to tell a media verdict from a controller the kernel has
+    /// already stopped.
+    ///
+    /// A vanished namespace node is no proof: retirement removes the
+    /// namespaces of dead WAL files, also the one this controller was
+    /// connected with ([`Self::binding`]), and the controller goes on serving
+    /// the others.
     pub(crate) fn controller_lost(&self) -> bool {
         #[cfg(test)]
         match self
@@ -207,13 +212,7 @@ impl LiveControllerLease {
         if self.local_fixture {
             return false;
         }
-        if self.resolver.lost() {
-            return true;
-        }
-        match std::fs::metadata(&self.binding.namespace_path) {
-            Ok(_) => false,
-            Err(error) => error.kind() == io::ErrorKind::NotFound,
-        }
+        self.resolver.lost()
     }
     /// Test only: drive the liveness probe without a kernel controller.
     #[cfg(test)]
@@ -828,8 +827,15 @@ impl LiveControllerPool {
     /// Test only: arm one definitive target rejection on the next connect.
     #[cfg(test)]
     pub(crate) fn fail_next_connect_rejected_for_test(&self) {
+        self.fail_connects_rejected_for_test(1);
+    }
+
+    /// Test only: arm a definitive target rejection on each of the next
+    /// `count` connects; replaces what is still armed.
+    #[cfg(test)]
+    pub(crate) fn fail_connects_rejected_for_test(&self, count: u32) {
         self.inject_connect_rejected
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .store(count, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Retire every durable intent whose target NQN matches `predicate` and

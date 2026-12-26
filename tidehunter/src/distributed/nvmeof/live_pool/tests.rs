@@ -917,6 +917,50 @@ fn callers_for_a_closing_target_wait_for_the_delete_to_end() {
     pool.shutdown(Instant::now() + PROGRESS_CAP).unwrap();
 }
 
+/// Retirement removes the namespace a controller was connected with. The
+/// controller stays live: taking it for lost disconnected the write controller
+/// under the writer, whose writes then failed with `ENOSPC`.
+#[test]
+fn a_retired_connect_time_namespace_does_not_lose_a_live_controller() {
+    let dir = tempdir::TempDir::new("live-pool-retired-namespace").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::new(registry, 2, 1).unwrap();
+    let target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:retired");
+    // A sysfs stand-in of a live controller. The namespace node of the fixture
+    // binding does not exist, as after the retirement of its file.
+    let controller = dir.path().join("sysfs").join("nvme-test");
+    std::fs::create_dir_all(&controller).unwrap();
+    std::fs::write(controller.join("state"), "live\n").unwrap();
+    {
+        let mut resolver = local_resolver(&controller);
+        Arc::get_mut(&mut resolver)
+            .expect("the fixture resolver has one owner")
+            .set_controller_root_for_test(dir.path().join("sysfs"));
+        let mut state = pool.state.lock().unwrap();
+        let Some(Entry::Ready { lease, .. }) = state.entries.get_mut(&target.nqn) else {
+            panic!("the fixture entry is ready");
+        };
+        Arc::get_mut(lease)
+            .expect("only the pool holds the lease")
+            .resolver = resolver;
+    }
+    let lease = pool.cached_lease(&target.nqn).unwrap();
+    let node = &lease.binding().namespace_path;
+    assert!(!node.exists(), "{node:?} must be absent");
+    assert!(!lease.controller_lost(), "the controller reads live");
+    pool.evict_lost(&target.nqn, Instant::now() + PROGRESS_CAP)
+        .unwrap();
+    assert!(
+        pool.cached_lease(&target.nqn)
+            .is_some_and(|kept| Arc::ptr_eq(&kept, &lease)),
+        "a live controller stays cached"
+    );
+    // The probe still sees a controller that the kernel stops.
+    std::fs::write(controller.join("state"), "deleting\n").unwrap();
+    assert!(lease.controller_lost(), "a deleting controller is lost");
+}
+
 /// A teardown whose delete does not confirm, on a lease that is verifiably not
 /// live, removes the entry instead of leaving an unusable quarantine. The CI
 /// cell hit exactly this: `delete_controller` refused the store, and the entry
@@ -1242,6 +1286,40 @@ fn definitive_connect_rejection_resolves_absent_and_retry_succeeds() {
     .unwrap();
     let pool = LiveControllerPool::new(registry.clone(), 2, 1).unwrap();
     let target = fixture_target("nqn.2026-01.test:definitive-reject", 1, [1; 16], 4096);
+    // The retry of a refused connect through the real connect path: the errno
+    // of the fabrics write reaches the classification, and a refused attempt
+    // leaves nothing that stops the next one.
+    registry.fail_next_connect_rejected();
+    registry.fail_next_connect_rejected();
+    let mut retries = 1;
+    let refused = crate::distributed::nvmeof::live_connect::retry_refused_connect(
+        &target.nqn,
+        || {
+            // Asked before and after the one wait.
+            retries += 1;
+            (retries <= 3).then(|| Instant::now() + PROGRESS_CAP)
+        },
+        || {
+            pool.acquire_shared(
+                &target,
+                HOST,
+                [2; 16],
+                LiveNamespaceAccess::ReadWrite,
+                None,
+                Instant::now() + PROGRESS_CAP,
+            )
+        },
+    );
+    let refused = match refused {
+        Ok(_) => panic!("both armed connects are refused"),
+        Err(error) => error,
+    };
+    assert!(
+        crate::distributed::nvmeof::live_connect::is_refused_connect(&refused),
+        "{refused}"
+    );
+    assert_eq!(pool.connect_attempts(), 2, "one retry: {refused}");
+
     registry.fail_next_connect_rejected();
     let deadline = Instant::now() + PROGRESS_CAP;
     let error = match pool.acquire_shared(

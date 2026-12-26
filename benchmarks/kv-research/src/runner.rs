@@ -66,6 +66,13 @@ pub async fn run<B: KvBackend>(
     let started = Instant::now();
     let deadline = started + Duration::from_secs(config.limits.deadline_seconds);
     let mut reporter = Reporter::create(output, registry, info.name.clone())?;
+    if !config.raw_samples {
+        reporter.disable_raw_samples();
+    }
+    if !config.phases.cells.is_empty() {
+        // A store error ends the fill or the cell at once; its rate is void.
+        reporter.stop_at_first_failure();
+    }
     reporter.set_phase("qualification");
     reporter.snapshot()?;
 
@@ -106,13 +113,26 @@ pub async fn run<B: KvBackend>(
         config.dataset.keys,
         config.workload.mix.delete > 0
             || config.workload.mix.put > 0
-            || config.workload.mix.put_batch > 0,
+            || config.workload.mix.put_batch > 0
+            || config
+                .phases
+                .cells
+                .iter()
+                .any(|cell| cell.mix.put > 0 || cell.mix.put_batch > 0),
     )?);
-    oracle.ensure_capacity(config.execution.concurrency)?;
+    oracle.ensure_capacity(
+        config
+            .phases
+            .cells
+            .iter()
+            .map(|cell| cell.concurrency)
+            .fold(config.execution.concurrency, usize::max),
+    )?;
     // A run without preload has no write to record a fingerprint from. Fill the table once
     // here, so every read compares one word and never regenerates a payload.
+    // A fill of a part of the keys records only those, and its cells read all.
     if !config.qualification_only
-        && !config.phases.preload
+        && (!config.phases.preload || config.phases.key_range.is_some())
         && (config.workload.mix.read > 0 || config.workload.mix.get_many > 0)
     {
         oracle.prepare_values(&namespace, config.seed, &config.dataset);
@@ -365,6 +385,18 @@ pub async fn run<B: KvBackend>(
                 } else {
                     phase_result
                 }
+            } else if !config.phases.cells.is_empty() {
+                run_cells(
+                    &backend,
+                    &config,
+                    &namespace,
+                    started,
+                    deadline,
+                    &oracle,
+                    &mut reporter,
+                    output,
+                )
+                .await
             } else {
                 let result = run_phase(
                     &backend,
@@ -706,7 +738,12 @@ pub async fn run<B: KvBackend>(
     if fatal_reason.is_none() && Instant::now() < deadline {
         if let Err(error) = qualify_on_worker(
             Arc::clone(&backend),
-            derive_namespace(&namespace, b"qualification-post"),
+            // Two client machines share the dataset's namespace and check at
+            // the same time: each needs keys of its own.
+            derive_namespace(
+                &derive_namespace(&namespace, b"qualification-post"),
+                &config.execution.generator_stream.to_le_bytes(),
+            ),
             config.seed,
             deadline,
             config.execution.request_timeout_ms,
@@ -850,7 +887,7 @@ pub async fn run<B: KvBackend>(
         "caller_dispatch": {
             "requested": config.execution.caller_dispatch,
             "pools": dispatch_pools,
-            "rule": "a closed-loop shard with one in-flight call issues it on its own dispatch thread only when execution.caller_dispatch is true and the adapter completes each call on its caller; every other shard and store uses the worker pool",
+            "rule": "a closed-loop shard with one in-flight call issues it on its own dispatch thread when execution.caller_dispatch is true, for every store alike; every other shard uses the worker pool",
         },
         "client_pool_final": client_pool_final,
         "request_timeout_ms": config.execution.request_timeout_ms,
@@ -1432,9 +1469,18 @@ async fn preload<B: KvBackend>(
     let drain_deadline = deadline + Duration::from_secs(config.limits.shutdown_grace_seconds);
     let mut next_snapshot = Instant::now() + Duration::from_secs(1);
     let mut expired = false;
-    for id in 0..config.dataset.keys {
+    // Verification reads one key at a time; a fill may write them in batches.
+    let step = match config.phases.preload_batch {
+        Some(batch) if !verify_existing => batch,
+        _ => 1,
+    };
+    let [first, end] = config.phases.key_range.unwrap_or([0, config.dataset.keys]);
+    for id in (first..end).step_by(step) {
         if Instant::now() >= deadline {
             expired = true;
+            break;
+        }
+        if reporter.halted() {
             break;
         }
         if pool.pending.len() >= config.execution.concurrency {
@@ -1455,10 +1501,12 @@ async fn preload<B: KvBackend>(
         let work = WorkItem {
             operation: if verify_existing {
                 OperationKind::Read
+            } else if step > 1 {
+                OperationKind::PutBatch
             } else {
                 OperationKind::Put
             },
-            keys: vec![id],
+            keys: (id..end.min(id + step as u64)).collect(),
         };
         let scheduled = duration_ns(origin.elapsed());
         reporter.offered(phase, work.operation.as_str(), 1);
@@ -2018,10 +2066,8 @@ impl<B: KvBackend> WorkerPool<B> {
         // their results stay comparable with every store. A shard that admits
         // more than one call keeps its workers: one thread cannot hold two
         // blocking engine calls at once.
-        let direct = config.execution.caller_dispatch
-            && backend.dispatches_on_caller()
-            && closed_loop
-            && config.execution.concurrency == 1;
+        let direct =
+            config.execution.caller_dispatch && closed_loop && config.execution.concurrency == 1;
         thread_cpu.note_pool(direct);
         let (completion_tx, completions) = mpsc::channel(config.execution.queue_capacity.max(1));
         if direct {
@@ -3046,7 +3092,35 @@ fn export_write_wait_metrics(
     Ok(true)
 }
 
+/// Hold a timed cell until whoever runs both client machines starts it. The
+/// read cannot be cancelled, so there is no time limit here: the end of the
+/// input ends the wait.
+async fn wait_for_cell_go(name: &str) -> BackendResult<()> {
+    {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "cell-ready {name}")?;
+        out.flush()?;
+    }
+    let line = tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).map(|_| line)
+    })
+    .await??;
+    if line.trim_end().strip_prefix("go ") != Some(name) {
+        return Err(invalid(&format!(
+            "cell {name}: no start line for it on standard input, got {line:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn client_generators(config: &RunConfig) -> Vec<WorkloadGenerator> {
+    client_stream(config, 0)
+}
+
+/// The generators of one key stream. Stream 0 is the run's own; each timed cell
+/// draws another one, so no cell reads the keys of the cell before it again.
+fn client_stream(config: &RunConfig, stream: u64) -> Vec<WorkloadGenerator> {
     // Reserve new-key IDs across every client and phase. This atomic allocates IDs
     // only; oracle tracking is separate. K=1 retains the original seed and stream.
     let next_put_index = Arc::new(AtomicU64::new(0));
@@ -3054,7 +3128,8 @@ fn client_generators(config: &RunConfig) -> Vec<WorkloadGenerator> {
         .map(|shard| {
             WorkloadGenerator::new(
                 (config.seed ^ 0x6b76_7265_7365_6172)
-                    .wrapping_add((shard as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+                    .wrapping_add((shard as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                    .wrapping_add(stream.wrapping_mul(0xbf58_476d_1ce4_e5b9)),
                 config.dataset.keys,
                 config.workload.mix.clone(),
                 config.workload.batch_size,
@@ -3062,6 +3137,7 @@ fn client_generators(config: &RunConfig) -> Vec<WorkloadGenerator> {
                 config.workload.put_key_policy,
                 Arc::clone(&next_put_index),
             )
+            .with_group(config.workload.group)
         })
         .collect()
 }
@@ -3349,6 +3425,9 @@ async fn run_client_phase<B: KvBackend>(
             while scheduled_index < count {
                 if phase_end.is_some_and(|end| Instant::now() >= end) {
                     window_ended = true;
+                    break;
+                }
+                if reporter.halted() {
                     break;
                 }
                 if Instant::now() >= deadline {
@@ -3913,6 +3992,11 @@ async fn execute_item<B: KvBackend>(
                                 read_marks.first().copied().unwrap_or_default(),
                             ),
                         };
+                    if absent && !valid {
+                        backend
+                            .diagnose_missing(work.keys[0], key_bytes_vec[0].as_ref())
+                            .await;
+                    }
                     let returned_bytes = value.as_ref().map_or(0, |v| v.len() as u64);
                     let outcome = if operation == OperationKind::MissingRead {
                         if absent {
@@ -3957,6 +4041,17 @@ async fn execute_item<B: KvBackend>(
                                 ),
                             });
                     let valid = valid_count && valid_values;
+                    if !valid
+                        && let Some(index) = values.iter().position(Option::is_none)
+                        && let (Some(id), Some(key)) =
+                            (work.keys.get(index), key_bytes_vec.get(index))
+                        && !oracle.absence_allowed(
+                            *id,
+                            read_marks.get(index).copied().unwrap_or_default(),
+                        )
+                    {
+                        backend.diagnose_missing(*id, key.as_ref()).await;
+                    }
                     (
                         values
                             .iter()
@@ -4451,6 +4546,110 @@ fn hardware_identity() -> serde_json::Value {
 }
 fn invalid(message: &str) -> Box<dyn std::error::Error + Send + Sync> {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_owned()).into()
+}
+
+/// Measure `phases.cells` in order on the one prepared dataset. `cells.json`
+/// is rewritten after each cell, so a later failure keeps the finished ones.
+#[allow(clippy::too_many_arguments)]
+async fn run_cells<B: KvBackend>(
+    backend: &Arc<B>,
+    config: &RunConfig,
+    namespace: &[u8; 16],
+    origin: Instant,
+    deadline: Instant,
+    oracle: &Arc<KeyOracle>,
+    reporter: &mut Reporter,
+    output: &Path,
+) -> BackendResult<()> {
+    let mut cells = Vec::with_capacity(config.phases.cells.len());
+    for (stream, cell) in (1_u64..).zip(&config.phases.cells) {
+        let one = config.cell_config(cell);
+        // The upper half selects the client machine, the lower the cell.
+        let mut generators =
+            client_stream(&one, stream + (config.execution.generator_stream << 32));
+        if config.phases.cell_gate_stdio {
+            wait_for_cell_go(&cell.name).await?;
+        }
+        let started_unix_s = unix_seconds();
+        let thread_cpu = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
+        thread_cpu.open();
+        let refused_before = backend.refusals();
+        let phase = run_phase(
+            backend,
+            &one,
+            namespace,
+            &mut generators,
+            "measurement",
+            one.phases.measurement_operations,
+            cell.seconds,
+            origin,
+            deadline,
+            oracle,
+            reporter,
+            &thread_cpu,
+        )
+        .await;
+        let client_cpu = thread_cpu.close();
+        let mut result = reporter.end_cell(&cell.name)?;
+        result["name"] = serde_json::json!(cell.name);
+        result["concurrency"] = serde_json::json!(cell.concurrency);
+        result["seconds"] = serde_json::json!(cell.seconds);
+        result["batch_size"] = serde_json::json!(one.workload.batch_size);
+        if let Some(group) = cell.group {
+            result["group"] = serde_json::json!(group);
+        }
+        result["mix"] = serde_json::to_value(&cell.mix)?;
+        result["client_cpu"] = client_cpu;
+        result["started_unix_s"] = serde_json::json!(started_unix_s);
+        let refused = backend.refusals();
+        result["refused_retries"] = serde_json::json!({
+            "retries": refused.retries - refused_before.retries,
+            "waited_ns": refused.waited_ns - refused_before.waited_ns,
+        });
+        if let Some(counters) = backend.cell_counters() {
+            result["store_counters"] = counters;
+        }
+        let failure = match &phase {
+            Err(error) => Some(error.to_string()),
+            Ok(_) if reporter.halted() => Some("a store call failed".to_owned()),
+            Ok(_) => None,
+        };
+        match (&phase, &failure) {
+            (Ok(outcome), None) => {
+                result["end"] = serde_json::json!(outcome.end.as_str());
+                result["exposure_ns"] = serde_json::json!(outcome.exposure_ns);
+                result["drain_seconds"] = serde_json::json!(outcome.drain_seconds);
+            }
+            _ => {
+                // No rate may be derived from a failed cell: keep only the
+                // failure counts, neither its window nor its completed calls.
+                if let Some(fields) = result.as_object_mut() {
+                    for field in [
+                        "offered",
+                        "completed",
+                        "succeeded",
+                        "distributions",
+                        "histograms",
+                        "steady_state",
+                    ] {
+                        fields.remove(field);
+                    }
+                }
+                result["error"] = serde_json::json!(failure);
+            }
+        }
+        cells.push(result);
+        write_json_artifact(
+            &output.join("cells.json"),
+            &serde_json::Value::Array(cells.clone()),
+        )?;
+        reporter.snapshot()?;
+        phase?;
+        if let Some(failure) = failure {
+            return Err(invalid(&format!("cell {}: {failure}", cell.name)));
+        }
+    }
+    Ok(())
 }
 
 /// Write one evidence artifact; serialization of a value the runner built

@@ -22,6 +22,12 @@ unsafe extern "C" {
         rdma: c_int,
         timed_out: *mut c_int,
     ) -> c_int;
+    pub(super) fn kv_flush(
+        c: *mut c_void,
+        rdma: c_int,
+        remaining_ms: u64,
+        timed_out: *mut c_int,
+    ) -> c_int;
     pub(super) fn kv_get_reply(
         c: *mut c_void,
         rdma: c_int,
@@ -232,6 +238,18 @@ impl Connection {
         mut sample: Option<&mut ClientSample>,
         progress: Option<&RequestProgress>,
     ) -> BackendResult<Vec<Response>> {
+        self.send(commands, deadline, sample.as_deref_mut(), progress)?;
+        self.receive(commands.len(), deadline, sample, progress)
+    }
+    /// Append the commands and put them on the wire. The connection stays
+    /// unusable until [`Self::receive`] has consumed every reply.
+    pub(super) fn send(
+        &mut self,
+        commands: &[&[Vec<u8>]],
+        deadline: Instant,
+        mut sample: Option<&mut ClientSample>,
+        progress: Option<&RequestProgress>,
+    ) -> BackendResult<()> {
         if self.poisoned {
             return Err(invalid(
                 "libvalkey connection is unusable after incomplete pipeline",
@@ -280,11 +298,40 @@ impl Connection {
                 return Err(self.error());
             }
         }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "Valkey pipeline timed out"))?;
+        let remaining_ms =
+            u64::try_from(remaining.as_millis().saturating_add(1)).unwrap_or(u64::MAX);
+        let mut timed_out = 0;
+        // SAFETY: the context is exclusively held; timed_out is writable.
+        let flushed = unsafe {
+            kv_flush(
+                self.ptr.as_ptr(),
+                i32::from(self.rdma),
+                remaining_ms,
+                &mut timed_out,
+            )
+        };
+        self.timed_out = timed_out != 0;
+        if flushed != 0 {
+            return Err(self.error());
+        }
+        Ok(())
+    }
+    /// The replies of the `count` commands [`Self::send`] sent.
+    pub(super) fn receive(
+        &mut self,
+        count: usize,
+        deadline: Instant,
+        mut sample: Option<&mut ClientSample>,
+        progress: Option<&RequestProgress>,
+    ) -> BackendResult<Vec<Response>> {
         if let Some(progress) = progress {
             progress.enter(RequestStage::Reply);
         }
-        let mut replies = Vec::with_capacity(commands.len());
-        for _ in commands {
+        let mut replies = Vec::with_capacity(count);
+        for _ in 0..count {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .ok_or_else(|| {
@@ -352,6 +399,8 @@ pub(super) struct PoolHealth {
     pub(super) connections_replaced: AtomicU64,
     pub(super) replacement_attempts_failed: AtomicU64,
     pub(super) timeouts_before_send: AtomicU64,
+    /// Reads that timed out and were sent once more.
+    pub(super) read_retries: AtomicU64,
 }
 
 /// Per-owner connection factory and health, shared by every pooled connection of that owner.
@@ -427,6 +476,39 @@ impl NodeCtx {
             progress.enter(RequestStage::WorkerFinished);
         }
         result
+    }
+
+    /// The first half of a pipeline on the caller's own thread, for a batch that
+    /// sends to every owner before it waits for one.
+    pub(super) fn send(
+        &self,
+        connection: &mut Connection,
+        commands: &[&[Vec<u8>]],
+        deadline: Instant,
+    ) -> BackendResult<()> {
+        self.repair(connection, deadline)?;
+        connection
+            .send(commands, deadline, None, None)
+            .inspect_err(|_| self.count_failure(connection))
+    }
+
+    pub(super) fn receive(
+        &self,
+        connection: &mut Connection,
+        count: usize,
+        deadline: Instant,
+    ) -> BackendResult<Vec<Response>> {
+        connection
+            .receive(count, deadline, None, None)
+            .inspect_err(|_| self.count_failure(connection))
+    }
+
+    fn count_failure(&self, connection: &Connection) {
+        if connection.poisoned {
+            self.health
+                .connections_poisoned
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Replace a broken connection with a fresh one. Each attempt is bounded by the time the

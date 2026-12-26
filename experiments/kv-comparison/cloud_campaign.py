@@ -33,7 +33,8 @@ from portable_transport import runtime_backend, transport_for_case, validate_tra
 from nvmeof import spdk_measurement
 
 BACKENDS = ("native", "tikv", "cassandra", "foundationdb", "valkey_tcp", "garnet", "kvrocks")
-PORTABLE_BACKENDS = {"valkey_rdma"}
+# Admitted by name, but not part of the default matrix.
+PORTABLE_BACKENDS = {"valkey_rdma", "aerospike"}
 NVME_BACKENDS = {"tidehunter_nvme_tcp", "tidehunter_nvme_rdma"}
 TCP_CONTROL = "tidehunter_tcp"
 CONTROL_TRANSPORT = transport_for_case(TCP_CONTROL)
@@ -1675,6 +1676,11 @@ def selection_owner_hosts(selection):
     if selection in ("campaign_b_twin", "campaign_b_w4_k_twin",
                      "campaign_b_w4_k_twin_k3", CAMPAIGN_B_REHEARSAL_SELECTION):
         return 0
+    if selection == "fair_store_trial":
+        return 3
+    if selection.startswith("fair_store_matrix_"):
+        import next_fleet_campaign
+        return next_fleet_campaign.FLEET_BY_SELECTION[selection]["owners"]
     if selection == "fair_scaling_queues":
         return 1
     if selection.startswith("fair_scaling_o"):
@@ -6100,6 +6106,20 @@ def aborted_report(root):
             "interpretation": ["The campaign stopped on a failed case; this bounded report records receipts only and does not re-analyze measurements."]}
 
 
+def store_report(root):
+    """The report of a store-comparison window: each case's recorded status.
+
+    A case's measurements are its own receipt and cells; the case runner judges
+    them, and it namespaces the job, which the reviewed-cell check refuses."""
+    rows = aborted_report(root)
+    failed = [row["case_id"] for row in rows["cases"] if row["status"] == "failed"]
+    return {"schema_version": 1, "complete": rows["completed_cases"] == rows["planned_cases"],
+            "planned_cases": rows["planned_cases"], "completed_cases": rows["completed_cases"],
+            "failed_cases": failed, "skipped_case_ids": [], "cases": rows["cases"],
+            "interpretation": ["Statuses from the case receipts; the store comparison is analysed "
+                               "from each case's receipt and cells."]}
+
+
 def report(root):
     root = Path(root)
     planned = json.loads((root / "matrix.json").read_text())
@@ -6111,6 +6131,9 @@ def report(root):
         # in-flight, reopen spans, fill rate and the owner hit ratio.
         import paper_campaign
         return paper_campaign.report(root)
+    jobs = planned.get("jobs", [])
+    if jobs and all(job.get("case_kind") == "store_trial" for job in jobs):
+        return store_report(root)
     q0_seals = None
     if q0_spec.get("selection") == Q0_SELECTION:
         q0_seals = q0_spec["case_binaries"]

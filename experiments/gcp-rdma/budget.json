@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "weekly_limit_cents": 319300,
+  "weekly_limit_cents": 369300,
   "run_upper_bound_cents": 9000,
   "max_duration_seconds": 14400,
   "quote_description": "USD conservative CI reservation for exactly six z4m-highmem-16 hosts in us-central1 for at most four hours: public on-demand VM/mandatory-Local-SSD rate $3.287109973 per host-hour, rounded compute base $78.90; $11.10 allowance for boot disks, object storage/requests and result transfer. Source: https://cloud.google.com/products/compute/pricing/storage-optimized . Estimate, not an invoice or project-wide hard spending cap; extra fleets, other machine types/regions and artifact retention beyond the campaign are not included in this CI quote. The reviewed manual campaign has its own aggregate $145 quote for one six-host six-hour fleet, including in-place runtime preparation and first-two-host qualification before the suite: rounded compute $118.34 and up to $26.66 for non-compute charges. The editable weekly limit applies to the shared GCP benchmark ledger for both manual and CI campaigns; paid CI activation stays disabled until guest-image and artifact-volume admission are qualified.",
@@ -17,8 +17,370 @@
     },
     "ceiling_numer": 14500,
     "ceiling_denom": 11834,
-    "selection_caps": {
-      "fair_sui_restore": {
+  "selection_notes": {
+   "fair_store_matrix_01": "Approved by Main on 2026-12-25 (wave 1) for the user. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_02": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_03": "Approved by Main on 2026-12-25 (wave 1) for the user. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_04": "Approved by Main for the user. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_05": "Approved by Main for the user. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_06": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_reloc-tcp": "Approved by Main for the user (2026-12-25 evening): memory-only and relocation rows of TideHunter. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_tidehunter-main": "Approved by Main for the user (2026-12-26): TideHunter's main row over RDMA. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_tidehunter-memory": "Approved by Main for the user (2026-12-26): TideHunter's reads from the page cache on Valkey's servers. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_tidehunter-window": "Approved by Main for the user (2026-12-26): TideHunter's write window 2, 4 and 8, about USD 25. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_tidehunter-main-tuned": "Approved by Main for the user (2026-12-26): repeat with the write window and archive queues the window fleet found, at most USD 50. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_tidehunter-large-tuned": "Approved by Main for the user (2026-12-26): repeat with the write window and archive queues the window fleet found, at most USD 50. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_tidehunter-tcp-tuned": "Approved by Main for the user (2026-12-26): repeat with the write window and archive queues the window fleet found, at most USD 50. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_tidehunter-tcp": "Approved by Main for the user (2026-12-26): TideHunter's 4 KiB matrix over NVMe/TCP. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_index-ab-single": "Approved by Main for the user (2026-12-26): index format comparison on one machine, 4 KiB only. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_garnet-two": "Approved by Main for the user (2026-12-26 13:00): the client-limited single writes with two client machines. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_aerospike-two": "Approved by Main for the user (2026-12-26 13:00): the client-limited single writes with two client machines. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_reloc-tcp-loss": "Approved by Main for the user (2026-12-26): find why TideHunter's NVMe/TCP reads lose packets, at most USD 20. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_memory-kvrocks": "Approved by Main for the user (2026-12-25 evening): the memory-only rows of TideHunter and Kvrocks with the leaner client. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_tikv-two": "Approved by Main for the user (2026-12-25 22:10): TiKV with two client machines. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_single": "Approved by Main for the user (2026-12-25 22:10): single-node TideHunter at 4 KiB. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_kvrocks-4k": "Approved by Main for the user (2026-12-25): Kvrocks with blob files and the batches without. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_valkey": "Approved by Main for the user (2026-12-25): Valkey on z4m-highmem-32 servers. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_valkey-tcp": "Approved by Main for the user (2026-12-26): Valkey over TCP on z4m-highmem-32 servers, the fallback and comparison of the RDMA matrix. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_aerospike": "Approved by Main for the user (2026-12-25): Aerospike at 4 KiB with a service-thread sweep before its matrix. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_07": "Approved by Main for the user. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_08": "Approved by Main for the user. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_09": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_10": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_11": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_12": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_13": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_14": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_15": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_16": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_17": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_18": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_19": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_20": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_21": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_22": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_23": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_24": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_25": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_26": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_27": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_28": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
+   "fair_store_matrix_kvrocks-small": "Approved by Main for the user (2026-12-26): kvrocks-small, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_kvrocks-large": "Approved by Main for the user (2026-12-26): kvrocks-large, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_tikv-1k": "Approved by Main for the user (2026-12-26): size fleets with the values Main reviewed. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_tikv-256": "Approved by Main for the user (2026-12-26): size fleets with the values Main reviewed. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_tikv-large": "Approved by Main for the user (2026-12-26): size fleets with the values Main reviewed. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_aerospike-1k": "Approved by Main for the user (2026-12-26): aerospike-1k, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_aerospike-256": "Approved by Main for the user (2026-12-26): aerospike-256, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_aerospike-large": "Approved by Main for the user (2026-12-26): aerospike-large, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_garnet-1k": "Approved by Main for the user (2026-12-26): garnet-1k, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_garnet-256": "Approved by Main for the user (2026-12-26): garnet-256, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_garnet-large": "Approved by Main for the user (2026-12-26): garnet-large, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_valkey-1k": "Approved by Main for the user (2026-12-26): size fleets with the values Main reviewed. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_valkey-256": "Approved by Main for the user (2026-12-26): size fleets with the values Main reviewed. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_valkey-large": "Approved by Main for the user (2026-12-26): size fleets with the values Main reviewed. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_tidehunter-1k": "Approved by Main for the user (2026-12-26): tidehunter-1k, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_tidehunter-256": "Approved by Main for the user (2026-12-26): tidehunter-256, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_tidehunter-large": "Approved by Main for the user (2026-12-26): tidehunter-large, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_single-1k": "Approved by Main for the user (2026-12-26): single-1k, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_single-256": "Approved by Main for the user (2026-12-26): single-256, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_single-large": "Approved by Main for the user (2026-12-26): single-large, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_garnet-redo": "Approved by Main for the user (2026-12-26): the cells the Garnet 4 KiB case is missing. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_kvrocks-tune": "Approved by Main for the user (2026-12-26): Kvrocks compaction and worker sweep at 4 KiB. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_single-rest": "Approved by Main for the user (2026-12-26): the writes the single-node 4 KiB case is missing. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_kvrocks-blob-tune": "Approved by Main for the user (2026-12-26): Kvrocks blob-on sweep. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_trial": "Approved by the user on 2026-12-25. Ceiling of the 3 h window on four z4m-highmem-16: USD 48.34; one window."
+  },
+  "selection_caps": {
+   "fair_store_matrix_01": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_02": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_reloc-tcp": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tidehunter-main": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tidehunter-window": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tidehunter-memory": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tidehunter-main-tuned": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tidehunter-large-tuned": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tidehunter-tcp-tuned": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tidehunter-tcp": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_index-ab-single": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_garnet-two": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_aerospike-two": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_reloc-tcp-loss": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_memory-kvrocks": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tikv-two": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_single": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_kvrocks-4k": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_valkey": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_valkey-tcp": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_aerospike": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_03": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_04": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_05": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_06": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_07": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_08": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_09": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_10": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_11": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_12": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_13": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_14": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_15": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_16": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_17": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_18": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_19": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_20": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_21": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_22": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_23": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_24": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_25": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_26": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_27": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_28": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_kvrocks-small": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_kvrocks-large": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tikv-1k": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tikv-256": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tikv-large": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_aerospike-1k": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_aerospike-256": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_aerospike-large": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_garnet-1k": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_garnet-256": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_garnet-large": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_valkey-1k": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_valkey-256": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_valkey-large": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tidehunter-1k": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tidehunter-256": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tidehunter-large": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_single-1k": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_single-256": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_single-large": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_garnet-redo": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_kvrocks-tune": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_single-rest": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_kvrocks-blob-tune": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_trial": {
+    "cap_usd": 48.34,
+    "watch_stop_usd": 48.34
+   },
+   "fair_sui_restore": {
         "cap_usd": 2500.0,
         "watch_stop_usd": 2400.0
       },

@@ -3,8 +3,8 @@
 
 use crate::backend::{
     AckContract, BackendInfo, BackendResult, BackendTransportError, BatchAtomicity, KvBackend,
-    unsupported,
 };
+use futures_util::future::{join_all, try_join_all};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -33,7 +33,9 @@ use diagnostics::*;
 
 pub mod replay;
 
-const POOL_SIZE: usize = 4;
+const POOL_SIZE: usize = super::pool::CONNECTIONS_PER_SERVER;
+/// Five servers with four processes each.
+const MAX_CLUSTER_PRIMARIES: usize = 20;
 const COMMIT: &str = "fe8d406c0b5a64ec897f6455e4de684629883764";
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +48,10 @@ struct Options {
     client: Option<String>,
     #[serde(default)]
     ack_contract: AckContract,
+    /// Each call runs on the thread that issues it, without a hand-off to a
+    /// blocking pool. Only for a client whose every caller has its own thread.
+    #[serde(default)]
+    calls_on_caller_thread: bool,
 }
 fn invalid(s: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
     io::Error::new(io::ErrorKind::InvalidInput, s.into()).into()
@@ -54,15 +60,20 @@ impl Options {
     fn parse(v: &Value) -> BackendResult<Self> {
         let o: Self = serde_json::from_value(v.clone())?;
         o.ack_contract.validate_for("valkey_rdma")?;
-        let n = if o.cluster { 5 } else { 1 };
+        let listed = if o.cluster {
+            // Three or five servers, each with one or more primary processes.
+            (3..=MAX_CLUSTER_PRIMARIES).contains(&o.nodes.len())
+        } else {
+            o.nodes.len() == 1
+        };
         if o.required_replication_factor != 1
-            || o.required_primary_nodes != n
-            || o.nodes.len() != n
+            || !listed
+            || o.required_primary_nodes != o.nodes.len()
             || o.request_timeout_ms == 0
             || o.request_timeout_ms > 60_000
         {
             return Err(invalid(
-                "Valkey RDMA requires RF1, one standalone or five cluster primaries, and timeout 1..=60000 ms",
+                "Valkey RDMA requires RF1, one standalone or 3 to 20 cluster primaries, and timeout 1..=60000 ms",
             ));
         }
         let mut unique = HashSet::new();
@@ -215,7 +226,7 @@ fn topology(s: &str, ids: &HashMap<String, usize>) -> BackendResult<Vec<usize>> 
     }
     if seen.len() != ids.len() || slots.contains(&usize::MAX) {
         return Err(invalid(
-            "cluster must cover all slots with exactly five RDMA-connected primaries",
+            "cluster must cover all slots with exactly the listed RDMA-connected primaries",
         ));
     }
     Ok(slots)
@@ -271,6 +282,19 @@ struct Node {
     next: AtomicUsize,
     ctx: Arc<NodeCtx>,
 }
+impl Node {
+    /// A connection that no call holds, so none waits behind another's; the
+    /// next in turn when all are taken.
+    fn free_connection(&self) -> usize {
+        // A counter for the rotation: it publishes nothing.
+        let start = self.next.fetch_add(1, Ordering::Relaxed);
+        let count = self.connections.len();
+        (0..count)
+            .map(|step| (start + step) % count)
+            .find(|&index| self.connections[index].try_lock().is_ok())
+            .unwrap_or(start % count)
+    }
+}
 pub struct ValkeyRdmaBackend {
     nodes: Vec<Node>,
     slots: Vec<usize>,
@@ -279,6 +303,7 @@ pub struct ValkeyRdmaBackend {
     rdma: bool,
     profile: ClientProfile,
     info: BackendInfo,
+    calls_on_caller_thread: bool,
 }
 impl ValkeyRdmaBackend {
     pub async fn open(value: &Value, _: &prometheus::Registry) -> BackendResult<Self> {
@@ -424,6 +449,7 @@ impl ValkeyRdmaBackend {
             rdma,
             profile: ClientProfile::default(),
             info,
+            calls_on_caller_thread: o.calls_on_caller_thread,
         })
     }
     pub fn arm_client_profile(&self, limit: usize) -> BackendResult<()> {
@@ -502,6 +528,16 @@ impl ValkeyRdmaBackend {
         Some(sample)
     }
 
+    /// Exported as `client_pool.read_retries`; only the sum over nodes is
+    /// reported, and the counter orders nothing.
+    fn count_read_retry(&self) {
+        self.nodes[0]
+            .ctx
+            .health
+            .read_retries
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     fn transport(&self) -> &'static str {
         transport_name(self.rdma)
     }
@@ -554,7 +590,7 @@ impl ValkeyRdmaBackend {
         let progress = Arc::new(RequestProgress::new());
         let deadline = Instant::now() + self.timeout;
         let node = &self.nodes[owner];
-        let index = node.next.fetch_add(1, Ordering::Relaxed) % node.connections.len();
+        let index = node.free_connection();
         progress.assign(index);
         let conn = node.connections[index].clone();
         let ctx = Arc::clone(&node.ctx);
@@ -601,14 +637,36 @@ impl ValkeyRdmaBackend {
                 .next()
                 .ok_or_else(|| invalid("missing libvalkey reply"))
         };
-        let result = timeout(self.timeout, run)
-            .await
-            .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
-                self.scalar_timeout(owner, command, &progress).into()
-            })
-            .and_then(|r| {
-                r.map_err(|error| self.scalar_worker_timeout(owner, command, &progress, error))
-            });
+        let result = if self.calls_on_caller_thread {
+            drop(run);
+            let mut guard = node.connections[index].lock().await;
+            node.ctx
+                .tracked_pipeline(
+                    &mut guard,
+                    &[&command.args(operands)],
+                    deadline,
+                    sample.as_ref(),
+                    None,
+                    None,
+                    Some(&progress),
+                )
+                .and_then(|replies| {
+                    replies
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| invalid("missing libvalkey reply"))
+                })
+                .map_err(|error| self.scalar_worker_timeout(owner, command, &progress, error))
+        } else {
+            timeout(self.timeout, run)
+                .await
+                .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+                    self.scalar_timeout(owner, command, &progress).into()
+                })
+                .and_then(|r| {
+                    r.map_err(|error| self.scalar_worker_timeout(owner, command, &progress, error))
+                })
+        };
         if let Some(sample) = sample {
             update_sample(&sample, |s| {
                 s.pipeline_outcome = Some(if result.is_ok() { "ok" } else { "error" })
@@ -626,8 +684,29 @@ impl ValkeyRdmaBackend {
         let progress = Arc::new(RequestProgress::new());
         let deadline = Instant::now() + self.timeout;
         let node = &self.nodes[owner];
-        let index = node.next.fetch_add(1, Ordering::Relaxed) % node.connections.len();
+        let index = node.free_connection();
         progress.assign(index);
+        if self.calls_on_caller_thread {
+            let mut guard = node.connections[index].lock().await;
+            return node
+                .ctx
+                .tracked_pipeline(
+                    &mut guard,
+                    &[&args],
+                    deadline,
+                    None,
+                    None,
+                    None,
+                    Some(&progress),
+                )
+                .and_then(|replies| {
+                    replies
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| invalid("missing libvalkey reply"))
+                })
+                .map_err(|error| self.scalar_worker_timeout(owner, command, &progress, error));
+        }
         let conn = node.connections[index].clone();
         let ctx = Arc::clone(&node.ctx);
         let run_progress = Arc::clone(&progress);
@@ -662,6 +741,7 @@ impl ValkeyRdmaBackend {
     }
     async fn pipeline_group(
         &self,
+        operation: &'static str,
         owner: usize,
         groups: Vec<SlotGroup>,
         deadline: Instant,
@@ -672,11 +752,11 @@ impl ValkeyRdmaBackend {
             return Ok(Vec::new());
         }
         let node = &self.nodes[owner];
-        let index = node.next.fetch_add(1, Ordering::Relaxed) % node.connections.len();
+        let index = node.free_connection();
         progress[owner].assign(index);
         let conn = node.connections[index].clone();
         let ctx = Arc::clone(&node.ctx);
-        let sample = self.begin_client_sample(id, "get_many", owner, index);
+        let sample = self.begin_client_sample(id, operation, owner, index);
         let _outcome = SampleOutcome(sample.clone());
         let lock_start = sample.as_ref().map(|_| Instant::now());
         let guard = conn.lock_owned().await;
@@ -753,6 +833,35 @@ impl ValkeyRdmaBackend {
         }
         result
     }
+    /// A batch on the caller's own thread: send to every owner, then collect,
+    /// so the owners work at the same time without a second thread. The
+    /// connections are locked in owner order, so callers cannot deadlock.
+    async fn batch_on_caller_thread(
+        &self,
+        owners: Vec<Vec<SlotGroup>>,
+        deadline: Instant,
+    ) -> BackendResult<Vec<(Vec<usize>, Response)>> {
+        let mut sent = Vec::with_capacity(owners.len());
+        for (owner, groups) in owners.into_iter().enumerate() {
+            if groups.is_empty() {
+                continue;
+            }
+            let node = &self.nodes[owner];
+            let mut guard = node.connections[node.free_connection()].lock().await;
+            let (commands, positions): (Vec<_>, Vec<_>) = groups.into_iter().unzip();
+            let refs: Vec<_> = commands.iter().map(Vec::as_slice).collect();
+            node.ctx.send(&mut guard, &refs, deadline)?;
+            sent.push((owner, guard, positions));
+        }
+        let mut output = Vec::new();
+        for (owner, mut guard, positions) in sent {
+            let replies = self.nodes[owner]
+                .ctx
+                .receive(&mut guard, positions.len(), deadline)?;
+            output.extend(positions.into_iter().zip(replies));
+        }
+        Ok(output)
+    }
     /// Key positions per hash slot, in slot order; standalone mode puts every key in slot 0.
     fn slot_groups(&self, keys: &[Bytes]) -> BTreeMap<usize, Vec<usize>> {
         let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -765,7 +874,7 @@ impl ValkeyRdmaBackend {
 
     fn mget_timeout(&self, keys: &[Bytes], progress: &MgetProgress) -> io::Error {
         // (MGET commands, keys) per owner, recomputed only on this error path.
-        let mut load = [(0_usize, 0_usize); 5];
+        let mut load = vec![(0_usize, 0_usize); self.nodes.len()];
         for (s, indices) in self.slot_groups(keys) {
             let owner = &mut load[self.slots[s]];
             owner.0 += 1;
@@ -793,25 +902,30 @@ impl ValkeyRdmaBackend {
         keys: &[Bytes],
         id: Option<u64>,
     ) -> BackendResult<Vec<Option<Bytes>>> {
-        let progress: Arc<MgetProgress> = Arc::new(std::array::from_fn(|_| RequestProgress::new()));
+        let progress: Arc<MgetProgress> =
+            self.nodes.iter().map(|_| RequestProgress::new()).collect();
         let deadline = Instant::now() + self.timeout;
         timeout(self.timeout, async {
-            let mut owners: [Vec<SlotGroup>; 5] = std::array::from_fn(|_| Vec::new());
+            let mut owners: Vec<Vec<SlotGroup>> = self.nodes.iter().map(|_| Vec::new()).collect();
             for (s, indices) in self.slot_groups(keys) {
                 let mut args = vec![b"MGET".to_vec()];
                 args.extend(indices.iter().map(|&i| keys[i].to_vec()));
                 owners[self.slots[s]].push((args, indices));
             }
-            let [a, b, c, d, e] = owners;
-            let (a, b, c, d, e) = tokio::try_join!(
-                self.pipeline_group(0, a, deadline, id, &progress),
-                self.pipeline_group(1, b, deadline, id, &progress),
-                self.pipeline_group(2, c, deadline, id, &progress),
-                self.pipeline_group(3, d, deadline, id, &progress),
-                self.pipeline_group(4, e, deadline, id, &progress)
-            )?;
+            let replies = if self.calls_on_caller_thread {
+                self.batch_on_caller_thread(owners, deadline).await?
+            } else {
+                let progress = &progress;
+                try_join_all(owners.into_iter().enumerate().map(|(owner, groups)| {
+                    self.pipeline_group("get_many", owner, groups, deadline, id, progress)
+                }))
+                .await?
+                .into_iter()
+                .flatten()
+                .collect()
+            };
             let mut output = vec![None; keys.len()];
-            for (indices, response) in a.into_iter().chain(b).chain(c).chain(d).chain(e) {
+            for (indices, response) in replies {
                 let Response::Array(values) = response else {
                     return Err(invalid("invalid MGET response"));
                 };
@@ -831,6 +945,47 @@ impl ValkeyRdmaBackend {
         .await
         .map_err(|_| self.mget_timeout(keys, &progress))?
     }
+    /// The SETs of one batch, pipelined per primary with the primaries in
+    /// parallel. Every reply is awaited; nothing is atomic.
+    async fn put_many(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let progress: Arc<MgetProgress> =
+            self.nodes.iter().map(|_| RequestProgress::new()).collect();
+        let deadline = Instant::now() + self.timeout;
+        timeout(self.timeout, async {
+            let mut owners: Vec<Vec<SlotGroup>> = self.nodes.iter().map(|_| Vec::new()).collect();
+            for (index, (key, value)) in entries.iter().enumerate() {
+                let args = vec![b"SET".to_vec(), key.to_vec(), value.to_vec()];
+                owners[self.slots[slot(key)]].push((args, vec![index]));
+            }
+            let replies = if self.calls_on_caller_thread {
+                self.batch_on_caller_thread(owners, deadline).await?
+            } else {
+                let progress = &progress;
+                // Every primary is awaited before the first error is returned.
+                let done = join_all(owners.into_iter().enumerate().map(|(owner, groups)| {
+                    self.pipeline_group("put_batch", owner, groups, deadline, None, progress)
+                }))
+                .await;
+                let mut replies = Vec::new();
+                for owner in done {
+                    replies.extend(owner?);
+                }
+                replies
+            };
+            for (_, response) in replies {
+                if !matches!(&response, Response::Bytes(reply) if reply == b"OK") {
+                    return Err(invalid("invalid SET response"));
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Valkey pipelined SET timed out"))?
+    }
+
     pub async fn traced_get(&self, key: &[u8], id: u64) -> BackendResult<Option<Bytes>> {
         match self
             .execute_traced(self.slots[slot(key)], ScalarCommand::Get, &[key], id)
@@ -896,6 +1051,7 @@ impl KvBackend for ValkeyRdmaBackend {
                 "connections_replaced": sum(|h| &h.connections_replaced),
                 "replacement_attempts_failed": sum(|h| &h.replacement_attempts_failed),
                 "timeouts_before_send": sum(|h| &h.timeouts_before_send),
+                "read_retries": sum(|h| &h.read_retries),
                 "pool_size_per_owner": POOL_SIZE,
             }
         }))
@@ -919,10 +1075,17 @@ impl KvBackend for ValkeyRdmaBackend {
         Self::traced_delete(self, key, id).await
     }
     async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {
-        match self
-            .execute(self.slots[slot(key)], ScalarCommand::Get, &[key])
-            .await?
-        {
+        let owner = self.slots[slot(key)];
+        let response = match self.execute(owner, ScalarCommand::Get, &[key]).await {
+            // A read changes nothing, so one that timed out goes once more, on
+            // another connection; the stalled one is replaced before its reuse.
+            Err(error) if is_timed_out(error.as_ref()) => {
+                self.count_read_retry();
+                self.execute(owner, ScalarCommand::Get, &[key]).await
+            }
+            result => result,
+        };
+        match response? {
             Response::Nil => Ok(None),
             Response::Bytes(b) => Ok(Some(Bytes::from(b))),
             _ => Err(invalid("invalid GET response")),
@@ -951,10 +1114,16 @@ impl KvBackend for ValkeyRdmaBackend {
         }
     }
     async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
-        self.get_many_inner(keys, None).await
+        match self.get_many_inner(keys, None).await {
+            Err(error) if is_timed_out(error.as_ref()) => {
+                self.count_read_retry();
+                self.get_many_inner(keys, None).await
+            }
+            result => result,
+        }
     }
-    async fn put_batch(&self, _: &[(Bytes, Bytes)]) -> BackendResult<()> {
-        Err(unsupported("Valkey cross-slot atomic put_batch"))
+    async fn put_batch(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
+        self.put_many(entries).await
     }
     async fn shutdown(self) -> BackendResult<()> {
         // A cancelled spawn_blocking task still holds its guard. Wait for every

@@ -15,8 +15,8 @@ no read threads. Paths are under `tidehunter/src/distributed/`.
 | `read_cache_bytes` | 8 MiB | Coordinator value cache |
 | `live_nvme.queue_geometry.io_queues` | 4 | I/O queues of the current controller, 1 to 16 |
 | `live_nvme.queue_geometry.queue_size` | 128 | Queue size, 2 to 128 |
-| `live_nvme.archive_io_queues` | `io_queues` | I/O queues of the archive controller |
-| `live_nvme.archive_queue_size` | 128 | Archive queue size |
+| `live_nvme.archive_io_queues` | `io_queues`; RDMA: at least `min(8, CPUs)` | I/O queues of the archive controller, 1 to 16; they read the sealed data |
+| `live_nvme.archive_queue_size` | 128; RDMA: 64 above 4 archive queues | Archive queue size, 2 to 128 |
 | `live_nvme.archive_read_io_cap` | none | Cap on the archive I/O queues |
 
 Sources: `remote_db.rs`, `nvmeof/mod.rs`, `tcp/live_client.rs`.
@@ -49,6 +49,34 @@ reads for that long, but not the other owners' own rings.
 - `max_pending_reads` should cover the threads that read at once. More rings
   only hold memory; fewer make callers wait until their deadline.
 - Keep the queue geometry unless a measurement shows queue slots are the limit.
+- On RDMA, the archive queue count limits the reads of sealed data of one owner.
+  A host that must use few queues sets `archive_io_queues`, or
+  `archive_read_io_cap`; a low `queue_geometry.io_queues` alone does not.
+- A kernel that grants fewer queues than asked fails the open. Set
+  `archive_io_queues` to the granted count, and `queue_geometry.io_queues` too
+  if it is higher.
+
+### Memory on a storage owner
+
+A new RDMA queue pair needs contiguous memory on the owner: with irdma and
+queue size 128, a 2 MiB block. An owner whose page cache fills memory can lack
+one for a moment. The kernel then logs `nvmet_rdma: failed to create_qp
+ret= -12` and the coordinator sees `Connection reset by peer` on the connect.
+Raise `vm.min_free_kbytes` on the owner to keep such blocks free; no value is
+measured here.
+
+The coordinator retries a refused connect (`ECONNRESET`, `ECONNREFUSED`,
+`ENOMEM`), with a backoff of 1 to 100 ms, and logs `live controller connect
+refused, retrying` once per series:
+
+- writes: at the first write, on a resume and when the writer moves to a new
+  subsystem, until `connect_timeout_ms` passes or the coordinator lease ends;
+  one write can do this twice, so set the database `timeout` above
+  `2 x connect_timeout_ms`;
+- the archive connects of an open, until `connect_timeout_ms` passes.
+
+A refused connect of a read during operation is not retried: that read fails
+with a transient error, and the database stays open.
 
 ## 4. Find the limit
 
@@ -73,10 +101,10 @@ owner that cannot read its limits does not start. On irdma the limits are
 16,383 MRs and 2,044 QPs. A TCP owner checks no budget.
 
 When the plan does not fit, the open shrinks the queues only as far as needed:
-fewer archive I/O queues, then shallower archive queues down to 16, then fewer
-and shallower queues of the current controllers. It logs `live archive budget
-gate reduced the queues`. It fails only when one queue of 16 for every
-controller does not fit.
+shallower archive queues down to 32, then fewer archive I/O queues, then
+archive queues of 16, then fewer and shallower queues of the current
+controllers. It logs `live archive budget gate reduced the queues`. It fails
+only when one queue of 16 for every controller does not fit.
 
 ### Writes per open under an RDMA budget
 
@@ -108,6 +136,15 @@ The refusal starts one write reserve, `4 x (max_pending_bytes +
 fragment_bytes)`, before these sizes. Archived data takes controllers from the
 same budget, so the limit falls as the archive grows. To raise it, use a larger
 `wal_file_bytes` or fewer owners per RDMA device. TCP has no such limit.
+
+The gate keeps as many archive queues as fit, and the writers get what is left.
+With many archive shards this can leave an owner only its current subsystem and
+one spare (2,048 WAL files) until a reopen: 2 instead of 23 subsystems for 2
+owners with 34 shards each at write queues 4 x 32, and 2 instead of 5 for 1
+owner with 24 shards at 4 x 128. The refusal is the `StorageFull` error above.
+A smaller `archive_io_queues` or `archive_queue_size` leaves the writers more.
+With 0 or 1 archive shard per owner the writers get no less than with 4 archive
+queues of 128.
 
 Each open also bounds the writers so that the next open fits with everything
 they write archived: what an open accepted can always be opened again. As the

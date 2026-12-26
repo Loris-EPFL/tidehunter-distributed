@@ -595,6 +595,11 @@ impl RemoteDatabaseConfig {
     /// Without a live route the value is [`Self::timeout`]. This document
     /// requires `live_nvme`, so the configured timeout still shows through
     /// whenever it exceeds the transport budget.
+    ///
+    /// A write whose controller connect the owner refuses retries it for up to
+    /// two `live_nvme.connect_timeout_ms` before it fails. Set
+    /// [`Self::timeout`] above that, or a caller can see an unknown outcome
+    /// while the connect is still retried.
     pub fn effective_outcome_timeout(&self) -> Duration {
         const TRANSPORT_MARGIN: Duration = Duration::from_secs(1);
         self.timeout.max(
@@ -1159,7 +1164,7 @@ pub struct RecoveryStats {
     /// Batches below the loaded region's cut that replay read again and did not
     /// apply, because the stored blobs already hold them. Sources: the
     /// per-stream fragment floor, a retained generation with no stored row
-    /// (replayed from offset 0), the dropped floor at the extent-queue cap, and
+    /// (replayed from offset 0), the start of a merged run at the extent-queue cap, and
     /// an older-generation row carried forward. Not part of `tail_batches`.
     pub below_cut_skipped: u64,
     /// Per-open credential parsing/configuration, before parallel connections.
@@ -1270,8 +1275,9 @@ pub struct PipelineStats {
     pub owner_drain_stop_fence: u64,
     pub owner_drain_stop_limit: u64,
     pub owner_drain_stop_credit: u64,
-    /// Owner-worker extent-queue cap hits: each one widens the snapshot's replay
-    /// table instead of tracking an extent individually.
+    /// Owner-worker extent-queue cap hits: extents merged into the newest queue
+    /// entry instead of being tracked individually, which makes the snapshot's
+    /// replay table coarser.
     pub allocation_cap_hits: u64,
 }
 
@@ -1894,6 +1900,7 @@ impl RemoteDatabase {
             &reports,
             &config.live_nvme,
             archive_budget,
+            crate::parallelism::available(),
         )
         .map_err(|error| {
             LocalDbError::with_kind(std::io::ErrorKind::OutOfMemory, error.to_string())

@@ -167,4 +167,23 @@ fn main() {
     println!("cargo:rustc-link-lib=static=valkey");
     println!("cargo:rustc-link-lib=rdmacm");
     println!("cargo:rustc-link-lib=ibverbs");
+
+    // This package's binaries spread libvalkey's completion queues over the
+    // device's vectors.
+    let vectors = out.join("valkey_rdma_vectors.o");
+    let status = Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .args(["-std=c11", "-O2", "-fPIC", "-c"])
+        .arg("src/backends/valkey_rdma_vectors.c")
+        .arg("-o")
+        .arg(&vectors)
+        .status()
+        .expect("C compiler required for valkey-rdma");
+    assert!(
+        status.success(),
+        "failed to compile the completion-vector wrapper"
+    );
+    println!("cargo:rerun-if-changed=src/backends/valkey_rdma_vectors.c");
+    println!("cargo:rustc-link-arg=-Wl,--wrap=ibv_create_cq");
+    println!("cargo:rustc-link-arg={}", vectors.display());
+    println!("cargo:rustc-link-arg=-libverbs");
 }

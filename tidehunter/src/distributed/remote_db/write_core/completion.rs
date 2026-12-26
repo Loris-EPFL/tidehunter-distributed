@@ -60,8 +60,8 @@ pub(crate) struct WorkerAccounting {
     pub(crate) drain_stops: [AtomicU64; DrainStop::COUNT],
     /// Allocations the per-stream extent queue could not hold at its cap.
     ///
-    /// A cap hit is not a loss: the queue publishes the lowest dropped offset as
-    /// its replay floor, so recovery re-reads that extent. The counter exists to
+    /// A cap hit is not a loss: the queue merges the extent into its newest
+    /// entry, so recovery may re-read more. The counter exists to
     /// tell "the index is a whole snapshot interval behind the owners" (sustained
     /// growth) apart from a single wide burst, and S12 reads it through
     /// `PipelineStats::allocation_cap_hits`.

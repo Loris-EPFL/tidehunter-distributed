@@ -335,7 +335,7 @@ def lifetime_cents(host_seconds, machine=None):
 
 
 def lifetime_machine(instances):
-    """The single machine type of one fleet's verified records, or None.
+    """The priciest machine type of one fleet's verified records, or None.
 
     The manual route records the type at `launch_spec.machine_type`; the
     protected campaign route records the create body, whose `machineType` is
@@ -350,7 +350,10 @@ def lifetime_machine(instances):
                    or (record.get('create_body') or {}).get('machineType'))
         if isinstance(machine, str):
             machines.add(machine.rsplit('/', 1)[-1])
-    return machines.pop() if len(machines) == 1 else None
+    if not machines:
+        return None
+    # A role-typed fleet is settled at its biggest machine's price, never less.
+    return max(machines, key=lambda name: int(name.rsplit('-', 1)[-1]) if name[-1].isdigit() else 0)
 
 
 def verified_lifetimes(instances):

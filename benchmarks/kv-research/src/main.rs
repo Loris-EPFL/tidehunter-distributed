@@ -119,7 +119,7 @@ fn entry() -> BackendResult<()> {
                 println!(
                     "Usage: kv-research --config FILE --output FRESH_DIR [--validate-config]\n\
                     External owner prep: kv-research --prepare-external-case INPUT.json --output FRESH_DIR\n\
-                    Backends: native, tidehunter (structured TCP transport), valkey_tcp (feature valkey-tcp), valkey_rdma (feature valkey-rdma), garnet, kvrocks, rocksdb, tikv, cassandra, foundationdb."
+                    Backends: native, tidehunter (structured TCP transport), valkey_tcp (feature valkey-tcp), valkey_rdma (feature valkey-rdma), garnet, kvrocks, rocksdb, tikv, cassandra, foundationdb, aerospike."
                 );
                 return Ok(());
             }
@@ -173,7 +173,8 @@ fn entry() -> BackendResult<()> {
         let registry = Registry::new();
         match config.backend.kind.as_str() {
             "native" => {
-                let mut backend = backends::native::open(&config.backend.options, &registry).await?;
+                let mut backend =
+                    backends::native::open(&config.backend.options, &registry).await?;
                 backend.set_read_width(config.execution.concurrency)?;
                 runner::run(backend, config, &output, registry).await
             }
@@ -226,6 +227,17 @@ fn entry() -> BackendResult<()> {
                     backends::industry::Store::Kvrocks,
                 )
                 .await?;
+                runner::run(backend, config, &output, registry).await
+            }
+            #[cfg(feature = "aerospike")]
+            "aerospike" => {
+                let backend =
+                    backends::aerospike::AerospikeBackend::open(&config.backend.options).await?;
+                runner::run(backend, config, &output, registry).await
+            }
+            #[cfg(feature = "test-utils")]
+            "null" => {
+                let backend = backends::null::NullBackend::default();
                 runner::run(backend, config, &output, registry).await
             }
             "tidehunter" => {

@@ -8,6 +8,7 @@ fn client_profile_is_bounded_and_preserves_absence() {
         timeout: Duration::from_secs(1),
         rdma: false,
         profile: ClientProfile::default(),
+        calls_on_caller_thread: false,
         info: BackendInfo {
             name: String::new(),
             server_version: String::new(),
@@ -83,6 +84,7 @@ fn profile_sampling_stops_exactly_at_finish_under_concurrent_samplers() {
         timeout: Duration::from_secs(1),
         rdma: false,
         profile: ClientProfile::default(),
+        calls_on_caller_thread: false,
         info: BackendInfo {
             name: String::new(),
             server_version: String::new(),
@@ -385,6 +387,7 @@ fn tcp_backend(address: &str, timeout: Duration) -> ValkeyRdmaBackend {
         timeout,
         rdma: false,
         profile: ClientProfile::default(),
+        calls_on_caller_thread: false,
         info: BackendInfo {
             name: String::new(),
             server_version: String::new(),
@@ -398,6 +401,110 @@ fn tcp_backend(address: &str, timeout: Duration) -> ValkeyRdmaBackend {
             topology: json!({}),
             configuration: json!({}),
         },
+    }
+}
+
+/// A primary that answers `SET` with OK and `MGET` with a nil per key, on one connection.
+fn fake_primary() -> String {
+    use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut input = std::io::BufReader::new(stream.try_clone().unwrap());
+        let mut output = stream;
+        loop {
+            let mut header = String::new();
+            if input.read_line(&mut header).unwrap() == 0 {
+                return;
+            }
+            let count: usize = header.trim()[1..].parse().unwrap();
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut length = String::new();
+                input.read_line(&mut length).unwrap();
+                let mut arg = vec![0; length.trim()[1..].parse::<usize>().unwrap() + 2];
+                input.read_exact(&mut arg).unwrap();
+                arg.truncate(arg.len() - 2);
+                args.push(arg);
+            }
+            let reply = if args[0] == b"MGET" {
+                format!("*{}\r\n{}", count - 1, "$-1\r\n".repeat(count - 1))
+            } else {
+                "+OK\r\n".to_owned()
+            };
+            output.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    address
+}
+
+/// A primary whose first connection reads requests and never answers; later ones answer nil.
+fn stalling_primary() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for (index, stream) in listener.incoming().enumerate() {
+            let mut stream = stream.unwrap();
+            std::thread::spawn(move || {
+                let mut request = [0; 4096];
+                while stream.read(&mut request).is_ok_and(|n| n > 0) {
+                    if index > 0 {
+                        stream.write_all(b"$-1\r\n").unwrap();
+                    }
+                }
+            });
+        }
+    });
+    address
+}
+
+#[tokio::test]
+async fn a_read_that_times_out_is_sent_once_more_and_counted() {
+    for calls_on_caller_thread in [false, true] {
+        let address = stalling_primary();
+        let mut backend = tcp_backend(&address, Duration::from_millis(200));
+        backend.calls_on_caller_thread = calls_on_caller_thread;
+        assert_eq!(backend.get(b"key").await.unwrap(), None);
+        let observed = backend.read_observation().unwrap();
+        assert_eq!(observed["client_pool"]["read_retries"], 1);
+    }
+}
+
+#[tokio::test]
+async fn a_batch_reaches_every_primary_of_twelve() {
+    for calls_on_caller_thread in [false, true] {
+        let addresses: Vec<String> = (0..12).map(|_| fake_primary()).collect();
+        let mut backend = tcp_backend(&fake_primary(), Duration::from_secs(10));
+        backend.nodes = addresses
+            .iter()
+            .map(|address| Node {
+                connections: vec![Arc::new(Mutex::new(
+                    Connection::connect(address, 10_000, false).unwrap(),
+                ))],
+                next: AtomicUsize::new(0),
+                ctx: Arc::new(tcp_ctx(address)),
+            })
+            .collect();
+        backend.slots = (0..16384).map(|s| s * 12 / 16384).collect();
+        backend.cluster = true;
+        backend.calls_on_caller_thread = calls_on_caller_thread;
+        let entries: Vec<(Bytes, Bytes)> = (0..256_u32)
+            .map(|i| (Bytes::from(i.to_be_bytes().to_vec()), Bytes::from(vec![1])))
+            .collect();
+        let keys: Vec<Bytes> = entries.iter().map(|(key, _)| key.clone()).collect();
+        assert_eq!(
+            backend
+                .slot_groups(&keys)
+                .keys()
+                .map(|&s| backend.slots[s])
+                .collect::<HashSet<_>>()
+                .len(),
+            12
+        );
+        backend.put_batch(&entries).await.unwrap();
+        assert_eq!(backend.get_many(&keys).await.unwrap(), vec![None; 256]);
     }
 }
 
@@ -419,7 +526,8 @@ async fn timeouts_waiting_for_a_connection_name_the_request_but_not_its_payload(
     };
     let not_sent = "mutation not sent: the request never acquired its connection";
 
-    // Connections are taken round robin from 0.
+    // Connections are taken round robin from 0; a read that times out goes once
+    // more, so the GET and the MGET name their second connection.
     let get = backend.get(&key).await.unwrap_err();
     let put = backend.put(key.clone(), value.clone()).await.unwrap_err();
     let delete = backend.delete(key.clone()).await.unwrap_err();
@@ -436,28 +544,28 @@ async fn timeouts_waiting_for_a_connection_name_the_request_but_not_its_payload(
             &get,
             format!(
                 "Valkey TCP GET timed out after 50 ms: {}; read-only command; no mutation",
-                location(0)
+                location(1)
             ),
         ),
         (
             &put,
             format!(
                 "Valkey TCP SET timed out after 50 ms: {}; {not_sent}",
-                location(1)
+                location(2)
             ),
         ),
         (
             &delete,
             format!(
                 "Valkey TCP DEL timed out after 50 ms: {}; {not_sent}",
-                location(2)
+                location(3)
             ),
         ),
         (
             &traced,
             format!(
                 "Valkey TCP SET timed out after 50 ms: {}; {not_sent}",
-                location(3)
+                location(4)
             ),
         ),
         (
@@ -465,7 +573,7 @@ async fn timeouts_waiting_for_a_connection_name_the_request_but_not_its_payload(
             format!(
                 "Valkey TCP MGET timed out after 50 ms: 2 keys, 1 slot commands; {}, \
                      1 commands, 2 keys; read-only command; no mutation",
-                location(0)
+                location(6)
             ),
         ),
     ];
@@ -560,6 +668,22 @@ fn static_topology_rejects_gaps_duplicates_and_migration() {
     assert!(topology(&good.replace("8192-16383", "8193-16383"), &ids).is_err());
     assert!(topology(&good.replace("8192-16383", "8191-16383"), &ids).is_err());
     assert!(topology(&good.replace("8192-16383", "8192-16383 [1->-b]"), &ids).is_err());
+}
+#[test]
+fn a_cluster_takes_several_primaries_per_server() {
+    let cluster = |count: usize| {
+        let nodes: Vec<String> = (0..count)
+            .map(|i| format!("10.0.0.1:{}", 6380 + i))
+            .collect();
+        validate_options(
+            &json!({"nodes":nodes,"cluster":true,"required_replication_factor":1,
+            "required_primary_nodes":count,"request_timeout_ms":1000}),
+        )
+    };
+    assert!(cluster(3).is_ok());
+    assert!(cluster(12).is_ok());
+    assert!(cluster(2).is_err());
+    assert!(cluster(21).is_err());
 }
 #[test]
 fn options_require_numeric_distinct_endpoints_and_rf1() {

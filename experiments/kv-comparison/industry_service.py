@@ -5,7 +5,7 @@ import re
 import time
 
 SOURCES = {
-    "garnet": {"version": "2.2.5", "commit": "8d007138208ce030eb10a50c80e636b1678b83e4", "url": "https://github.com/microsoft/garnet/tree/v2.2.5"},
+    "garnet": {"version": "2.2.15", "commit": "5d2fe0b28d59d6ba448aefa9a36fb1bb3879e8d9", "url": "https://github.com/microsoft/garnet/tree/v2.2.15"},
     "kvrocks": {"version": "2.17.0", "commit": "185d4221df20af8ed3416e4dec4de8917312a2e9", "url": "https://github.com/apache/kvrocks/tree/v2.17.0", "image_version_label": "v2.17.0-rc2"},
 }
 
@@ -138,7 +138,7 @@ def evidence(backend, endpoints, complete=True, ack_contract="synced"):
 def admit_runtime(backend, runtime, config):
     """Validate an observed cloud container receipt, not a caller-supplied tier assertion."""
     images = {
-        "garnet": "ghcr.io/microsoft/garnet:2.2.5@sha256:ef84a729cc054b048d8ed17113475890dc6389a8ea8725c34771efe785841137",
+        "garnet": "ghcr.io/microsoft/garnet:2.2.15@sha256:f6d69d6a298794a98760f2e0fd06ab9f4787aea85a1058d78dd8946f9a68405f",
         "kvrocks": "apache/kvrocks:2.17.0@sha256:a1e99b3653fb900d5a17b80a9487f74079edc6d5e9b70e3103c01cbfc0d5146a",
     }
     if backend not in images or config.get("backend") != backend or config.get("index") not in range(5):
@@ -307,7 +307,7 @@ def initialize(backend, endpoints, owner, timeout):
         time.sleep(min(1, max(0, deadline - time.monotonic())))
     if backend == "kvrocks":
         ids = [hashlib.sha1((owner + endpoint).encode()).hexdigest() for endpoint in endpoints]
-        topology = "\n".join(f"{ids[i]} {endpoint.rsplit(':', 1)[0]} {endpoint.rsplit(':', 1)[1]} master - {i * 16384 // 5}-{(i + 1) * 16384 // 5 - 1}" for i, endpoint in enumerate(endpoints))
+        topology = "\n".join(f"{ids[i]} {endpoint.rsplit(':', 1)[0]} {endpoint.rsplit(':', 1)[1]} master - {i * 16384 // len(endpoints)}-{(i + 1) * 16384 // len(endpoints) - 1}" for i, endpoint in enumerate(endpoints))
         for endpoint, identity in zip(endpoints, ids):
             version = request(endpoint, "CLUSTERX", "VERSION")
             if int(version) < 0:
@@ -320,7 +320,8 @@ def initialize(backend, endpoints, owner, timeout):
         current = info(request(endpoint, "CLUSTER", "INFO"))
         if current.get("cluster_known_nodes") == "1" and current.get("cluster_slots_assigned") == "0":
             request(endpoint, "CLUSTER", "SET-CONFIG-EPOCH", str(i + 1))
-            request(endpoint, "CLUSTER", "ADDSLOTSRANGE", str(i * 16384 // 5), str((i + 1) * 16384 // 5 - 1))
+            request(endpoint, "CLUSTER", "ADDSLOTSRANGE", str(i * 16384 // len(endpoints)),
+                    str((i + 1) * 16384 // len(endpoints) - 1))
     for endpoint in endpoints[1:]:
         host, port = endpoint.rsplit(":", 1)
         request(endpoints[0], "CLUSTER", "MEET", host, port)

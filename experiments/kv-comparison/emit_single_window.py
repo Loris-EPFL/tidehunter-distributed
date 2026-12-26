@@ -25,18 +25,23 @@ import fair_campaign
 import manual_campaign
 import next_fleet_campaign as campaign
 import next_fleet_preflight as checks
+import shipped_images
 
 
 def emit(selection, repo, package, launch, output, spent_usd):
     repo, package = Path(repo).resolve(strict=True), Path(package).resolve(strict=True)
     launch, output = Path(launch).resolve(), Path(output).resolve()
-    if selection not in (campaign.STORE, campaign.QUEUE_TEST, *campaign.SCALING):
+    if selection not in (campaign.STORE, campaign.QUEUE_TEST, campaign.TRIAL, *campaign.SCALING,
+                         *campaign.MATRIX, *campaign.CUSTOM):
         raise ValueError("not a window that launches alone: " + str(selection))
     source = json.loads((package / "package/source.json").read_text())
     receipt = json.loads((package / "package-receipt.json").read_text())
     revision = source.get("revision")
     if source.get("dirty") or receipt.get("source_revision") != revision:
         raise ValueError("package source is dirty or its revision metadata differs")
+    stores = campaign.FLEET_BY_SELECTION[selection].get("stores", ())
+    if missing := shipped_images.missing_images(stores, package / "package"):
+        raise ValueError("server images are missing: " + "; ".join(missing))
     spec = fair_campaign.cloud_spec(selection)
     fair_campaign.admit_guest_spec(spec)
     budget = {**fair_campaign.fair_budget_document(selection=selection)["campaign"],
@@ -65,6 +70,8 @@ def emit(selection, repo, package, launch, output, spent_usd):
             "zone": "us-central1-a"}],
         "image": "", "image_qualification": None, "machine_type": spec["machine_type"],
         "max_distance": 3, "spread_domains": spec["owner_hosts"] + 1, "project_id": "mysten-research",
+        # The limits that count are the machines and the campaign stop.
+        "max_concurrent_runs": 5,
         "project_number": "514867804006",
         "service_account": "bench-guest@mysten-research.iam.gserviceaccount.com",
         "version": 1,

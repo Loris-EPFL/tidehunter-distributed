@@ -1162,9 +1162,9 @@ impl TableInner {
     /// (I3/I4); the snapshot pass adds one row per retained older generation
     /// (`snapshot::region_rows`).
     ///
-    /// Each stream's front is the minimum of its oldest unapplied offset, its
-    /// published tail and its dropped floor, so every allocated extent is
-    /// covered; a stream nothing was allocated on reports its tail.
+    /// Each stream's front is the minimum of its oldest unapplied offset and its
+    /// published tail, so every allocated extent is covered; a stream nothing was
+    /// allocated on reports its tail.
     pub(crate) fn stream_fronts(&self) -> Vec<StreamFront> {
         self.allocation.fronts()
     }

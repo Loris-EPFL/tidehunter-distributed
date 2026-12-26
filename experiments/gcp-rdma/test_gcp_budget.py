@@ -334,9 +334,10 @@ class MachineRateTest(unittest.TestCase):
         self.assertEqual(gcp_budget.lifetime_machine(records), 'z4m-highmem-48')
         self.assertEqual(gcp_budget.lifetime_machine(
             [{'machine_type': 'z4m-highmem-16'}]), 'z4m-highmem-16')
-        self.assertIsNone(gcp_budget.lifetime_machine(
-            [{'launch_spec': {'machine_type': 'z4m-highmem-48'}},
-             {'launch_spec': {'machine_type': 'z4m-highmem-16'}}]))
+        # A role-typed fleet is priced at its biggest machine.
+        self.assertEqual(gcp_budget.lifetime_machine(
+            [{'launch_spec': {'machine_type': 'z4m-highmem-16'}},
+             {'launch_spec': {'machine_type': 'z4m-highmem-32'}}]), 'z4m-highmem-32')
 
     def test_lifetime_machine_reads_the_create_body(self):
         import gcp_campaign
@@ -355,7 +356,7 @@ class MachineRateTest(unittest.TestCase):
         mixed = records + [{'create_body': gcp_campaign.instance_body(
             dict(config, machine_type='z4m-highmem-16'), candidate, state, 0,
             'startup', 'b' * 32)}]
-        self.assertIsNone(gcp_budget.lifetime_machine(mixed))
+        self.assertEqual(gcp_budget.lifetime_machine(mixed), 'z4m-highmem-48')
 
     def test_lifetime_spend_records_the_machine_rate(self):
         store = Store()
