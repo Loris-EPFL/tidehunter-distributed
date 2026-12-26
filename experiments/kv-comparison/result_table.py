@@ -35,6 +35,8 @@ SWEEP = re.compile(r"-(?:w|t|p)\d+$")
 CELL = re.compile(r"(?P<op>read|write|mixed)-c(?P<callers>\d+)"
                   r"(?:-(?P<kind>[bg])(?P<batch>\d+))?(?:-(?P<suffix>.+))?")
 CLIENT_LIMITED_BELOW = 0.95
+# A 30-minute cell also gives the lowest and highest mean rate of its windows.
+LONG_CELL, WINDOW_S, LONG_S = "1800s", 300, 1800
 DURABILITY = {
     "TideHunter": "page cache",
     "TideHunter single-node": "page cache",
@@ -55,6 +57,8 @@ COLUMNS = (
     "p999_us", "max_us", "write_p999_us", "write_max_us", "p999_us_min", "p999_us_max",
     # Every round in order, separated by ";", for cells whose rounds differ.
     "rounds_calls", "rounds_p50_us", "rounds_p99_us", "rounds_p999_us", "rounds_share",
+    # Calls per second of the worst and best 300 s window of a 30-minute cell.
+    "window_300s_min", "window_300s_max",
 )
 # Latency statistics of one operation in one round, as round_result stores them.
 QUANTILES = ("p50_upper_bound_ns", "p99_upper_bound_ns", "p999_upper_bound_ns", "max_ns")
@@ -115,7 +119,19 @@ def round_result(cell: dict) -> dict | None:
         # A merged cell of several application machines: `client_cpu` is one of
         # them, and the cores of all are their sum.
         cores = sum(client["cores"] for client in cell["clients"])
+    windows = None
+    if LONG_CELL in cell["name"]:
+        per_second = cell.get("steady_state", {}).get("per_second_completions")
+        if per_second is None:
+            per_second = [sum(second) for second in zip(
+                *(client["steady_state"]["per_second_completions"]
+                  for client in cell["clients"]))]
+        if len(per_second) != LONG_S:
+            raise SystemExit(f"{cell['name']}: {len(per_second)} seconds, not {LONG_S}")
+        windows = [sum(per_second[at:at + WINDOW_S]) / WINDOW_S
+                   for at in range(0, LONG_S, WINDOW_S)]
     return {
+        "windows": windows,
         "calls": cell["succeeded"] * 1e9 / exposure,
         "latency": {"write" if op.startswith("put") else "read":
                     tuple(d[name] / 1e3 for name in QUANTILES)
@@ -226,6 +242,9 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
                    ("rounds_p999_us", lambda r: r["latency"][main_op][2]))},
             "rounds_share": ";".join(str(round(r["share"], 4))
                                      for r in sorted(found, key=lambda r: r["round"])),
+            **({"window_300s_min": round(min(w for r in found for w in r["windows"]), 1),
+                "window_300s_max": round(max(w for r in found for w in r["windows"]), 1)}
+               if all(r["windows"] for r in found) else {}),
         })
     return rows
 
