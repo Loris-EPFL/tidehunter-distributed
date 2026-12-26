@@ -64,18 +64,15 @@ def pick_cpus(count, system=Path("/sys/devices/system")):
     raise ValueError(f"no NUMA node has whole cores for {count} vCPUs")
 
 
-def pin_interrupts(cpus, proc=Path("/proc")):
-    """Put the RDMA device's interrupts on `cpus`; returns those moved."""
-    moved = []
-    for line in (proc / "interrupts").read_text().splitlines():
-        number = line.partition(":")[0].strip()
-        if number.isdigit() and "irdma" in line:
-            try:
-                (proc / "irq" / number / "smp_affinity_list").write_text(
-                    ",".join(map(str, cpus)))
-                moved.append(int(number))
-            except OSError:
-                pass  # a managed interrupt cannot be moved
+def pin_interrupts(cpus, sysfs=Path("/sys"), proc=Path("/proc")):
+    """Spread every RDMA completion vector over `cpus`, one CPU each, as the
+    other stores' hosts have it over all of theirs; `{irq: cpu}`. A vector that
+    cannot be found or moved raises."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gcp-rdma"))
+    import gcp_runtime
+    moved = {}
+    for device in sorted((sysfs / "class/infiniband").iterdir()):
+        moved.update(gcp_runtime.pin_irdma_irqs(device.name, cpus, sysfs=sysfs, proc=proc))
     return moved
 
 
@@ -177,7 +174,7 @@ def main(argv=None):
     cloud = product.is_file() and "Google" in product.read_text()
     print("valkey-group: " + json.dumps(
         {"processes": options.processes, "cpus": cpus,
-         "interrupts": pin_interrupts(cpus) if cloud else []}), flush=True)
+         "interrupts": pin_interrupts(cpus) if cloud else {}}), flush=True)
     children = {}
     for index in range(options.processes):
         command = [options.binary, *server_args(options.args, index)]
