@@ -63,9 +63,16 @@ class FakeClient:
         self.commands.append((op, fields))
         latency = {"p50_ns": 1, "p99_ns": 2, "p999_ns": 3}
         side = {"observation": {"live_nvmeof": None}}
+        if self.commands[-1][1].get("set") == "shuffled":
+            done = len(self.commands)
+            before, side = ({"observation": {"live_nvmeof": {
+                "completed_read_ops": 5 * reads, "completed_read_bytes": 4096 * reads}}}
+                for reads in (done - 1, done))
+        else:
+            before = side
         return {"op": op, "wrong": 0, "missing": 0, "errors": 0, "values": 10, "multigets": 2,
-                "value_bytes": 100, "elapsed_ns": self.elapsed_ms * 1_000_000,
-                "latency": latency, "latency_two_or_more": latency, "before": side, "after": side}
+                "value_bytes": 100, "elapsed_ns": self.elapsed_ms * 1_000_000, "whole_set": True,
+                "latency": latency, "latency_two_or_more": latency, "before": before, "after": side}
 
 
 class RowTests(unittest.TestCase):
@@ -92,6 +99,9 @@ class RowTests(unittest.TestCase):
         self.assertEqual((row["passes"], row["values"], row["values_per_multiget"]), (3, 30, 5.0))
         self.assertEqual(row["device_bytes_per_value_byte"], 3 * 4096 / 300)
         self.assertNotIn("commands_per_multiget", row)
+        row = table["distributed-s0-cold-shuffled-c1"]
+        self.assertEqual((row["commands_per_multiget"], row["values_per_command"],
+                          row["merged_members"]), (2.5, 2.0, 15))
 
     def test_a_wrong_value_ends_the_job_after_the_row_is_kept(self):
         client = FakeClient(elapsed_ms=60_000)
@@ -106,15 +116,18 @@ class RowTests(unittest.TestCase):
 
 
 class MovedTests(unittest.TestCase):
-    def test_the_whole_load_moved_only_once_its_files_are_retired(self):
+    def test_the_whole_load_moved_only_once_every_file_that_held_it_is_gone(self):
         def side(retired, written):
             return {"counters": {"wal_retired_files": retired, "relocation_written_bytes": written}}
 
-        load = {"value_bytes": 1000}
-        moved = store_trial_sui.share_moved(load, {"before": side(0, 0), "after": side(3, 400)}, 3)
-        self.assertEqual(moved["share"], 1.0)
-        moved = store_trial_sui.share_moved(load, {"before": side(0, 0), "after": side(2, 400)}, 3)
+        load, files = {"value_bytes": 1000}, [["a/wal_0"], ["b/wal_0"]]
+        # As many files retired as owners, but junk's, not the load's.
+        left = store_trial_sui.files_left(files, [["a/wal_2"], ["b/wal_0", "b/wal_2"]])
+        moved = store_trial_sui.share_moved(load, files, left, side(0, 0), side(2, 400))
         self.assertEqual(moved["share"], 0.4)
+        left = store_trial_sui.files_left(files, [["a/wal_2"], ["b/wal_2"]])
+        moved = store_trial_sui.share_moved(load, files, left, side(0, 0), side(2, 400))
+        self.assertEqual(moved["share"], 1.0)
 
 
 class PlanTests(unittest.TestCase):

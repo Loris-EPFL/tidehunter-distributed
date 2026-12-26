@@ -28,10 +28,6 @@ const JUNK_VALUE: usize = 4096;
 const JUNK_KEYS: u64 = 10_000;
 /// Encoded bytes of one batch operation beside its value: key and lengths.
 const OPERATION_BYTES: usize = 64;
-/// Records of one batch that keeps a write in flight, and the pause after it.
-const CHURN_RECORDS: usize = 4;
-const CHURN_PAUSE: Duration = Duration::from_millis(10);
-const CHURN_LOOK: Duration = Duration::from_secs(1);
 /// Each reply is one line with this prefix: the engine writes to stdout too.
 const REPLY: &str = "@sui ";
 
@@ -64,9 +60,9 @@ enum Command {
         bytes: u64,
         writers: usize,
     },
-    ChurnUntil {
-        retired: u64,
+    Churn {
         millis: u64,
+        writers: usize,
     },
     Counters,
     Quit,
@@ -362,7 +358,6 @@ struct Replay<B> {
     trace: Trace,
     shuffled: Vec<u32>,
     config: Config,
-    junk_written: u64,
 }
 
 impl<B: KvBackend> Replay<B> {
@@ -375,10 +370,6 @@ impl<B: KvBackend> Replay<B> {
             "observation": observation,
             "counters": self.backend.cell_counters(),
         })
-    }
-
-    fn counter(&self, name: &str) -> Option<f64> {
-        self.backend.cell_counters()?.get(name)?.as_f64()
     }
 
     fn put(&self, records: impl Iterator<Item = (u64, usize)>) -> BackendResult<()> {
@@ -490,12 +481,15 @@ impl<B: KvBackend> Replay<B> {
             .max(1)
     }
 
-    fn junk(&mut self, bytes: u64, writers: usize) -> BackendResult<serde_json::Value> {
-        let per_batch = self.junk_records_per_batch();
-        let records = bytes.div_ceil(JUNK_VALUE as u64);
+    /// Writers that each write junk batches of `per_batch` records until
+    /// `more`, given the records claimed before it, says there is no more.
+    fn write_junk(
+        &self,
+        writers: usize,
+        per_batch: usize,
+        more: impl Fn(u64) -> bool + Sync,
+    ) -> BackendResult<u64> {
         let next = AtomicU64::new(0);
-        let started = Instant::now();
-        let replay = &*self;
         std::thread::scope(|scope| {
             let threads: Vec<_> = (0..writers.max(1))
                 .map(|_| {
@@ -503,10 +497,10 @@ impl<B: KvBackend> Replay<B> {
                         loop {
                             // Relaxed: it only counts out the records to write.
                             let claimed = next.fetch_add(per_batch as u64, Ordering::Relaxed);
-                            if claimed >= records {
+                            if !more(claimed) {
                                 return Ok(());
                             }
-                            replay.junk_batch(claimed, per_batch)?;
+                            self.junk_batch(claimed, per_batch)?;
                         }
                     })
                 })
@@ -516,39 +510,30 @@ impl<B: KvBackend> Replay<B> {
             }
             BackendResult::Ok(())
         })?;
-        self.junk_written += records;
+        Ok(next.into_inner())
+    }
+
+    fn junk(&mut self, bytes: u64, writers: usize) -> BackendResult<serde_json::Value> {
+        let per_batch = self.junk_records_per_batch();
+        let records = bytes.div_ceil(JUNK_VALUE as u64);
+        let started = Instant::now();
+        self.write_junk(writers, per_batch, |claimed| claimed < records)?;
         Ok(serde_json::json!({
             "value_bytes": records * JUNK_VALUE as u64,
             "elapsed_ns": crate::duration_ns(started.elapsed()),
         }))
     }
 
-    /// Keep one write under way until `retired` more WAL files are retired: a
-    /// relocation pass of the frozen engine needs one to finish.
-    fn churn_until(&mut self, retired: u64, millis: u64) -> BackendResult<serde_json::Value> {
-        const NAME: &str = "wal_retired_files";
+    /// Keep `writers` writes under way for `millis`. A relocation pass of the
+    /// frozen engine ends its scan only at a write newer than the writes
+    /// already applied, so one must be under way while it looks.
+    fn churn(&mut self, millis: u64, writers: usize) -> BackendResult<serde_json::Value> {
         let started = Instant::now();
-        let before = self.observe();
-        let start = self.counter(NAME).ok_or("no count of retired WAL files")?;
-        let mut look = started + CHURN_LOOK;
-        let mut claimed = self.junk_written;
-        let mut reached = false;
-        while !reached && started.elapsed() < Duration::from_millis(millis) {
-            self.junk_batch(claimed, CHURN_RECORDS)?;
-            claimed += CHURN_RECORDS as u64;
-            std::thread::sleep(CHURN_PAUSE);
-            if Instant::now() >= look {
-                look += CHURN_LOOK;
-                let found = self.counter(NAME).ok_or("no count of retired WAL files")?;
-                reached = found - start >= retired as f64;
-            }
-        }
-        self.junk_written = claimed;
+        let deadline = started + Duration::from_millis(millis);
+        let records = self.write_junk(writers, 1, |_| Instant::now() < deadline)?;
         Ok(serde_json::json!({
-            "reached": reached,
+            "value_bytes": records * JUNK_VALUE as u64,
             "elapsed_ns": crate::duration_ns(started.elapsed()),
-            "before": before,
-            "after": self.observe(),
         }))
     }
 
@@ -578,9 +563,7 @@ impl<B: KvBackend> Replay<B> {
                     once,
                 } => ("read", self.read(set, callers, millis, once)?),
                 Command::Junk { bytes, writers } => ("junk", self.junk(bytes, writers)?),
-                Command::ChurnUntil { retired, millis } => {
-                    ("churn_until", self.churn_until(retired, millis)?)
-                }
+                Command::Churn { millis, writers } => ("churn", self.churn(millis, writers)?),
                 Command::Counters => ("counters", self.observe()),
                 Command::Quit => break,
             };
@@ -605,7 +588,6 @@ fn replay<B: KvBackend>(
         trace,
         shuffled: Vec::new(),
         config,
-        junk_written: 0,
     }
     .serve()
 }

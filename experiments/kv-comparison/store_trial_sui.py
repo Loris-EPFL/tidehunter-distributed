@@ -35,7 +35,7 @@ CALLERS = (64, 16, 1)
 SETS = ("recorded", "shuffled")
 STATES = ("s0", "s1")
 ROW_SECONDS = 30
-MAX_PASSES = 12
+MAX_PASSES = 60
 REPLY = "@sui "
 # Records of one batch: a checkpoint is one frame, but for the largest.
 BATCH_RECORDS = 512
@@ -45,6 +45,10 @@ JUNK_BYTES_PER_OWNER = 11 * 1024**3
 JUNK_WRITERS = 8
 RELOCATION_SECONDS = 900
 RELOCATION_INTERVAL_SECONDS = 10
+# Between two looks at the WAL files, while relocation runs, and the writes
+# under way meanwhile.
+CHURN_MILLIS = 5000
+CHURN_WRITERS = 16
 # A case's time budget, for the fleet's plan: it is not a row that runs.
 BUDGET_SECONDS = 3000
 
@@ -141,8 +145,9 @@ def difference(before, after):
 
 
 def read_rows(client, engine, state, drop_caches, device_bytes, keep, callers=CALLERS,
-              seconds=ROW_SECONDS):
-    """The cold rows, then the warm ones. `keep(row)` takes each pass at once."""
+              seconds=ROW_SECONDS, moved=None):
+    """The cold rows, then the warm ones. `keep(row)` takes each pass at once;
+    `moved` is what relocation did before these rows."""
 
     def one(temperature, name, count, number, millis, once):
         before = device_bytes()
@@ -151,6 +156,10 @@ def read_rows(client, engine, state, drop_caches, device_bytes, keep, callers=CA
         row = {"engine": engine, "state": state, "temperature": temperature, "set": name,
                "callers": count, "pass": number,
                "device_read_bytes": difference(before, device_bytes()), **found}
+        if moved:
+            row["load_moved_share"] = moved["share"]
+        if temperature == "warm":
+            row["primed_whole_set"] = primed["whole_set"]
         keep(row)
         checked(found, f"{engine} {state} {temperature} {name} c{count} pass {number}")
         return found
@@ -174,25 +183,32 @@ def read_rows(client, engine, state, drop_caches, device_bytes, keep, callers=CA
             one("warm", name, count, 0, seconds * 1000, False)
 
 
-def share_moved(load, relocated, owners):
-    """The share of the load that relocation moved. All of it, once every file
-    that held it is retired: a file goes only when nothing in it lives."""
-    before, after = (relocated[side]["counters"] for side in ("before", "after"))
-    retired = after["wal_retired_files"] - before["wal_retired_files"]
+def files_left(load_files, now):
+    """The WAL files that held data after the load and are still there, per host."""
+    return [sorted(set(old) & set(new)) for old, new in zip(load_files, now)]
+
+
+def share_moved(load, load_files, left, before, after):
+    """The share of the load that relocation moved. All of it, once no file
+    that held it is left: a file goes only when nothing in it lives."""
+    before, after = before["counters"], after["counters"]
     written = after.get("relocation_written_bytes", 0) - before.get("relocation_written_bytes", 0)
-    return {"share": 1.0 if retired >= owners else min(1.0, written / load["value_bytes"]),
-            "proof": "every file that held the load is retired" if retired >= owners
-            else "bytes relocation wrote over bytes loaded, at most",
-            "retired_files": retired, "relocation_written_bytes": written,
-            "loaded_value_bytes": load["value_bytes"]}
+    remaining = sum(map(len, left))
+    return {"share": min(1.0, written / load["value_bytes"]) if remaining else 1.0,
+            "proof": "bytes relocation wrote over bytes loaded, at most: files of the load are left"
+            if remaining else "every WAL file that held data after the load is gone",
+            "load_files": load_files, "load_files_left": left,
+            "retired_files": after.get("wal_retired_files", 0) - before.get("wal_retired_files", 0),
+            "relocation_written_bytes": written, "loaded_value_bytes": load["value_bytes"]}
 
 
-def replay(engine, owners, open_client, start_file, drop_caches, device_bytes, keep,
+def replay(engine, owners, open_client, start_file, drop_caches, device_bytes, wal_files, keep,
            junk_bytes=JUNK_BYTES_PER_OWNER, callers=CALLERS, seconds=ROW_SECONDS,
            relocation_seconds=RELOCATION_SECONDS):
     """Load, S0 rows, relocation, S1 rows on one database. `open_client(name,
     relocation)` opens it again for each step, so that every row reads sealed
-    files with cold client caches."""
+    files with cold client caches. `wal_files()` names, per owner, the WAL
+    files that hold data."""
     found = {}
 
     def session(name, relocation, step):
@@ -211,22 +227,32 @@ def replay(engine, owners, open_client, start_file, drop_caches, device_bytes, k
     def relocate(client):
         found["junk"] = client.command("junk", 1800, bytes=junk_bytes * owners,
                                        writers=JUNK_WRITERS)
+        before = client.command("counters", 600)
+        began = time.monotonic()
         Path(start_file).touch()
         try:
-            found["relocation"] = client.command(
-                "churn_until", relocation_seconds + 600, retired=owners,
-                millis=relocation_seconds * 1000)
+            while True:
+                client.command("churn", 600, millis=CHURN_MILLIS, writers=CHURN_WRITERS)
+                left = files_left(found["load_files"], wal_files())
+                if not any(left) or time.monotonic() - began >= relocation_seconds:
+                    break
         finally:
             Path(start_file).unlink()
-        found["moved"] = share_moved(found["load"], found["relocation"], owners)
+        found["relocation_seconds"] = time.monotonic() - began
+        found["moved"] = share_moved(found["load"], found["load_files"], left, before,
+                                     client.command("counters", 600))
 
     Path(start_file).unlink(missing_ok=True)
     session("load", False, load)
+    found["load_files"] = wal_files()
+    if len(found["load_files"]) != owners or not all(found["load_files"]):
+        raise RuntimeError(f"no WAL file with data after the load: {found['load_files']}")
     for state in STATES:
         if state == "s1":
             session("relocate", True, relocate)
         session(state, False, lambda client, state=state: read_rows(
-            client, engine, state, drop_caches, device_bytes, keep, callers, seconds))
+            client, engine, state, drop_caches, device_bytes, keep, callers, seconds,
+            found.get("moved")))
     return found
 
 
@@ -273,23 +299,29 @@ def summaries(passes):
                                           for key in ("values", "multigets", "value_bytes"))
         row = {"passes": len(parts), "seconds": seconds, "multigets": multigets,
                "values": values, "values_per_second": values / seconds,
-               "values_per_multiget": values / multigets if multigets else None}
+               "values_per_multiget": values / multigets if multigets else None,
+               **{key: parts[0][key] for key in ("load_moved_share", "primed_whole_set")
+                  if key in parts[0]}}
         for latency in ("latency", "latency_two_or_more"):
             medians = sorted(part[latency]["p50_ns"] for part in parts)
             row[latency] = {"p50_ns": medians[len(medians) // 2],
                             "p99_ns": max(part[latency]["p99_ns"] for part in parts),
                             "p999_ns": max(part[latency]["p999_ns"] for part in parts)}
         counts = {}
-        for key in ("read_operations", "merged_members", "completed_read_bytes",
-                    "requested_read_bytes"):
+        for key in ("completed_read_ops", "completed_read_bytes"):
             deltas = [counter_delta(part, key) for part in parts]
             counts[key] = None if None in deltas else sum(deltas)
         row["nvmeof"] = counts
-        if counts["read_operations"] is not None and multigets:
-            row["commands_per_multiget"] = counts["read_operations"] / multigets
+        # One command reads one value or several neighbouring ones.
+        if commands := counts["completed_read_ops"]:
+            row["commands_per_multiget"] = commands / multigets
+            row["values_per_command"] = values / commands
+            row["merged_members"] = values - commands
         device = [part["device_read_bytes"] for part in parts]
         if all(part is not None and None not in part for part in device):
             row["device_read_bytes"] = total = sum(map(sum, device))
+            # The last host of every pass is the client's machine.
+            row["client_device_read_bytes"] = sum(part[-1] for part in device)
             if values:
                 row["device_bytes_per_value"] = total / values
                 row["device_bytes_per_value_byte"] = total / value_bytes
@@ -349,7 +381,7 @@ def run_case(controller, job, api_module):
         except Exception as error:  # noqa: BLE001 - the case's export has it too
             receipt.setdefault("cell_export_errors", []).append(repr(error))
 
-    def run_engine(engine, owner_count, engine_job, options, indices, root, trace):
+    def run_engine(engine, owner_count, engine_job, options, indices, data_indices, root, trace):
         def open_client(name, relocation):
             session = directory / f"{engine}-{name}"
             session.mkdir()
@@ -370,6 +402,8 @@ def run_case(controller, job, api_module):
             clients.append(client)
             return client
 
+        # `indices` are the hosts whose page cache holds the database: the
+        # owners' values and, last, the client's index.
         def drop_caches():
             for index in indices:
                 hosts.call(index, "drop_caches", timeout=900)
@@ -378,8 +412,12 @@ def run_case(controller, job, api_module):
             return [hosts.call(index, "resident", root=str(root), device_only=True)
                     ["device_read_bytes"] for index in indices]
 
+        def wal_files():
+            return [hosts.call(index, "wal_files", root=str(root))["files"]
+                    for index in data_indices]
+
         return replay(engine, owner_count, open_client, start_file, drop_caches, device_bytes,
-                      keep)
+                      wal_files, keep)
 
     try:
         tick()
@@ -392,12 +430,12 @@ def run_case(controller, job, api_module):
         resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
         options = controller.prepare_tide(job, directory)
         receipt["distributed"] = run_engine(
-            "distributed", len(hosts.servers), job, options, list(owners),
+            "distributed", len(hosts.servers), job, options, [*owners, -1], list(owners),
             data_root / "cells" / job["case_id"], trace)
         single.mkdir(parents=True)
         native = {"path": str(single / "database"), "key_count": job["keys"]}
         receipt["single"] = run_engine("single", 1, {**job, "store": "tidehunter-single"}, native,
-                                       [-1], single, trace)
+                                       [-1], [-1], single, trace)
         receipt["memory"] = [(index, share, hosts.call(index, "memory"))
                              for index, share in shares]
         receipt["status"] = "completed"

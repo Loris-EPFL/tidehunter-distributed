@@ -107,7 +107,6 @@ fn a_loaded_trace_reads_back_every_value_in_both_sets() {
         trace,
         shuffled: Vec::new(),
         config,
-        junk_written: 0,
     };
     let load = replay.load().unwrap();
     assert_eq!(load["records"], 300);
@@ -124,6 +123,7 @@ fn a_loaded_trace_reads_back_every_value_in_both_sets() {
         assert_eq!(found["latency_two_or_more"]["count"], 2, "{found}");
     }
     replay.junk(1 << 20, 4).unwrap();
+    replay.churn(20, 4).unwrap();
     assert_eq!(
         replay.read(SetKind::Recorded, 1, 60_000, true).unwrap()["values"],
         300
