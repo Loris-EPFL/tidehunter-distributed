@@ -1315,6 +1315,12 @@ def run_case(controller, job, api_module):
             if again.get("settle"):
                 # What the step left behind: compaction state and write stalls.
                 receipt.setdefault("compaction_after", {})[path.name] = hosts.servers_call("compaction")
+            if over := over_plan_at_start(receipt.get("memory_over_plan", {}), path.name):
+                # A store with more memory than planned read what the others
+                # have to fetch from the device: the block's rows do not count.
+                receipt.setdefault("reread_errors", {})[str(again["queues"])] = (
+                    "the store held more than its plan: " + "; ".join(over))
+                found = [{**cell, "memory_over_plan": True} for cell in found]
             if job.get("prove_resident") and found:
                 # The session whose cells these are: a retry has its own directory.
                 result = list(samples)[-1] if samples else None
