@@ -385,12 +385,12 @@ SIZE_SETTINGS = {
     # No "tikv" entry until `tikv-two` has named its best thread settings
     # (`tikv_two.VARIANTS`); its size fleets would add them to
     # `store_trial._TIKV`, with the block cache cut with the memory at 256 B.
-    # Four processes per server: the best geometric mean of read c64, b16, write
-    # c64 and mixed c64 of 1/2/4 at 4 KiB (mvalkey-1248, 415k against 410k and
-    # 332k ops/s). Memory per key measured with valkey-server 9.0.7: 396 B at
+    # Two processes per server, the setting of the 4 KiB run: in its sweep of
+    # 1/2/4 the geometric mean of read c64, b16, write c64 and mixed c64 was 410k
+    # ops/s at 2 and 415k at 4 (mvalkey-1248). Memory per key measured with valkey-server 9.0.7: 396 B at
     # 256 B, 1,360 B at 1 KiB, 20,599 B at 16 KiB, 82,109 B at 64 KiB; 170 GiB
     # maxmemory per server holds 250M, 330M (of 351.6M), 21.97M and 3.66M keys.
-    "valkey": {"processes": "4"},
+    "valkey": {"processes": "2"},
 }
 
 
