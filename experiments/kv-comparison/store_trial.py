@@ -71,8 +71,9 @@ _GARNET = {
     # Garnet refuses an append-only page smaller than two log pages.
     "--page": "32m",
     "--aof-page-size": "64m",
-    "--compaction-type": "Lookup",
-    "--compaction-freq": "300",
+    # The maker's default, no compaction: with "Lookup" a read returned a live
+    # key as missing (microsoft/garnet#2510, open, in 2.2.15). The log only grows.
+    "--compaction-type": "None",
 }
 # Valkey 9.0.7, everything in memory: no eviction, no snapshot and no rewrite of
 # the append-only file, both of which would fork and could swap.
