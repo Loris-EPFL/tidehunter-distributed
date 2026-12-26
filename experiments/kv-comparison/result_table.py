@@ -80,6 +80,11 @@ def load_cells(fleet: Path, case: str) -> list:
         with tarfile.open(archive) as tf:
             for member in tf.getmembers():
                 name = member.name.removeprefix("./")
+                # With several application machines the receipt and `result/`
+                # hold the merged cells; `client-*/` is one machine of them and
+                # `client-pair-check/` a short check before the matrix.
+                if any(part.startswith("client-") for part in name.split("/")[:-1]):
+                    continue
                 if name == "receipt.json":
                     found = json.load(tf.extractfile(member)).get("cells", [])
                 elif name.endswith("/cells.json"):
@@ -105,6 +110,11 @@ def round_result(cell: dict) -> dict | None:
              if name.endswith(".api.success") and d["count"]}
     cpu = cell.get("client_cpu") or {}
     ticks = (cpu.get("process") or {}).get("cpu_ticks")
+    cores = ticks / cpu["clock_ticks_per_second"] / (exposure / 1e9) if ticks else None
+    if "clients" in cell:
+        # A merged cell of several application machines: `client_cpu` is one of
+        # them, and the cores of all are their sum.
+        cores = sum(client["cores"] for client in cell["clients"])
     return {
         "calls": cell["succeeded"] * 1e9 / exposure,
         "latency": {"write" if op.startswith("put") else "read":
@@ -112,7 +122,7 @@ def round_result(cell: dict) -> dict | None:
                     for op, d in calls.items()},
         "share": sum(d["mean_ns"] * d["count"] for d in calls.values())
                  / (exposure * cell["concurrency"]),
-        "cores": ticks / cpu["clock_ticks_per_second"] / (exposure / 1e9) if ticks else None,
+        "cores": cores,
         "errors": (cell.get("errors_or_wrong_values") or 0)
                   + (cell.get("timeouts_or_unknown_mutations") or 0),
     }

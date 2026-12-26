@@ -47,9 +47,15 @@
       }
     },
     "out-m05-1406": {
-      "why": "TiKV 4 KiB matrix, one client machine, 3 rounds",
+      "why": "TiKV 4 KiB matrix from one application machine, 3 rounds; only for the one-machine against two-machine comparison",
       "cases": {
-        "C4096-tikv": {"store": "TiKV", "transport": "TCP", "series": "tikv", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["one client machine, near its CPU limit"], "not_verified": {"cells": ["write-c16-b4", "write-c16-b16", "write-c16-b32", "write-c16-b64"], "why": "tikv-client 0.4.0 batch_put can report keys it never sent"}}
+        "C4096-tikv": {"store": "TiKV", "transport": "TCP", "series": "tikv-one", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["one client machine, near its CPU limit"], "not_verified": {"cells": ["write-c16-b4", "write-c16-b16", "write-c16-b32", "write-c16-b64"], "why": "tikv-client 0.4.0 batch_put can report keys it never sent"}}
+      }
+    },
+    "out-mtikv-two-2010": {
+      "why": "TiKV 4 KiB matrix from two application machines, 3 rounds, single-put fill, full read-back passed, grpc-concurrency 12; the TiKV row of the comparison; read-c1-r1 had gdb attached for 1 s and is left out of p99.9 and max",
+      "cases": {
+        "C4096-tikv-two": {"store": "TiKV", "transport": "TCP", "series": "tikv", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["two application machines", "grpc-concurrency 12"], "drop_tail": ["read-c1-r1"], "not_verified": {"cells": ["write-c16-b4", "write-c16-b16", "write-c16-b32", "write-c16-b64"], "why": "tikv-client 0.4.0 batch_put can report keys it never sent; batched writes not version-verified in this run"}}
       }
     },
     "out-maerospike-0705": {
@@ -116,10 +122,10 @@
     "out-mvalkey-1248": "main case failed: a read hung 60 s in the read-back; only the process sweep"
   },
   "pending": {
-    "out-msingle-1k-1134": "single-node 1 KiB, running",
-    "tikv-two": "TiKV with two client machines"
+    "out-msingle-1k-1134": "single-node 1 KiB, running"
   },
   "excluded": {
+    "out-mtikv-two-1803": "failed: keys without a value in the full read-back (tikv-client 0.4.0 batch_put)",
     "out-mreloc-tcp-1011": "failed fleet, superseded by mtidehunter-tcp-1825",
     "out-m01-1329": "superseded by mtidehunter-main-1512",
     "out-mreloc-tcp-0537": "failed fleet, superseded by mtidehunter-main-1512",
