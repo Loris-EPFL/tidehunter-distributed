@@ -120,10 +120,21 @@ def docker(*args, timeout=600):
                           timeout=timeout).stdout.strip()
 
 
+def tag_image():
+    """`TAG` on the image this host has cached. A host that loaded it from an
+    archive has the tag but no registry digest to tag it from."""
+    try:
+        if docker("image", "inspect", "--format", "{{.Id}}", TAG, timeout=60) in IMAGE_IDS:
+            return
+    except subprocess.CalledProcessError:
+        pass  # no image of that name yet
+    docker("tag", IMAGE, TAG)
+
+
 def save_image(archive):
     """Write the server image into the package. The builder has it cached."""
     archive.parent.mkdir(parents=True, exist_ok=True)
-    docker("tag", IMAGE, TAG)
+    tag_image()
     docker("save", "--output", archive, TAG)
 
 
@@ -133,7 +144,7 @@ def ensure_image(archive=PACKAGE_ARCHIVE):
     if archive.is_file():
         docker("load", "--input", archive)
     else:
-        docker("tag", IMAGE, TAG)
+        tag_image()
     found = docker("image", "inspect", "--format", "{{.Id}}", TAG, timeout=60)
     if found not in IMAGE_IDS:
         raise RuntimeError(f"{TAG} is {found}, not the pinned server image")
