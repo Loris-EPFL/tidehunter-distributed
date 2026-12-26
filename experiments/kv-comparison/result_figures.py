@@ -460,16 +460,13 @@ def setup_tables(resources: list, planned: list) -> str:
     # One row per case that wrote; the disk is sampled for the server stores only.
     body = [[tex(names[r["series"]]),
              tex(f"{r['fleet']}, {size_label(int(r['value_bytes']))}"),
-             amount(r["disk_start_gb"]),
              amount(r["written_gb"]), amount(r["written_30min_gb"]),
              amount(r["disk_end_gb"]), tex(r["freed"] or "not measured")]
             for r in resources if float(r["written_gb"])]
-    out += table("Disk space over all servers (GB): in use at the first and the last disk "
-                 "sample of the measured cells, logical bytes written by the write cells (all, "
-                 "and the 30 min overwrite), and space freed. TideHunter's disk use is not "
-                 "sampled.",
-                 ["store", "run", "first sample", "written", "30 min", "last sample",
-                  "freed"], body)
+    out += table("Disk space over all servers (GB): logical bytes written by the write cells "
+                 "(all, and the 30 min overwrite), in use at the last disk sample, taken during "
+                 "the last write cells, and space freed. TideHunter's disk use is not sampled.",
+                 ["store", "run", "written", "30 min", "in use after", "freed"], body)
     return out
 
 

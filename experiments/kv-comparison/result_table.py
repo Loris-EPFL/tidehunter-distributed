@@ -54,7 +54,7 @@ COLUMNS = (
 RESOURCE_COLUMNS = (
     "fleet", "case", "store", "variant", "series", "value_bytes", "servers",
     "server_memory_gib", "coordinator_memory_gib", "memory_total_gib",
-    "disk_start_gb", "disk_end_gb", "written_gb", "written_30min_gb", "freed",
+    "disk_end_gb", "written_gb", "written_30min_gb", "freed",
 )
 GIB_PER_MIB = 1 / 1024
 
@@ -229,7 +229,8 @@ def resource_row(fleet: str, case: str, spec: dict, fleet_dir: Path, cells: list
         "server_memory_gib": round(server, 1),
         "coordinator_memory_gib": round(coordinator, 1),
         "memory_total_gib": round(server * servers + coordinator, 1),
-        "disk_start_gb": round(sum(disk[0]["data_bytes"]) / 1e9) if disk else None,
+        # The sampler starts during the fill and records no wall clock, so only
+        # the last sample (during the last write cells) has a known meaning.
         "disk_end_gb": round(sum(disk[-1]["data_bytes"]) / 1e9) if disk else None,
         "written_gb": round(written_bytes(cells, value_bytes) / 1e9),
         "written_30min_gb": round(written_bytes(long_cells, value_bytes) / 1e9)
