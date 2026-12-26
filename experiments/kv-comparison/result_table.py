@@ -53,7 +53,7 @@ COLUMNS = (
     "p50_us_min", "p50_us_max", "p99_us_min", "p99_us_max",
     "p999_us", "max_us", "write_p999_us", "write_max_us", "p999_us_min", "p999_us_max",
     # Every round in order, separated by ";", for cells whose rounds differ.
-    "rounds_calls", "rounds_p50_us", "rounds_p99_us", "rounds_p999_us",
+    "rounds_calls", "rounds_p50_us", "rounds_p99_us", "rounds_p999_us", "rounds_share",
 )
 # Latency statistics of one operation in one round, as round_result stores them.
 QUANTILES = ("p50_upper_bound_ns", "p99_upper_bound_ns", "p999_upper_bound_ns", "max_ns")
@@ -210,6 +210,8 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
                    ("rounds_p50_us", lambda r: r["latency"][main_op][0]),
                    ("rounds_p99_us", lambda r: r["latency"][main_op][1]),
                    ("rounds_p999_us", lambda r: r["latency"][main_op][2]))},
+            "rounds_share": ";".join(str(round(r["share"], 4))
+                                     for r in sorted(found, key=lambda r: r["round"])),
         })
     return rows
 
