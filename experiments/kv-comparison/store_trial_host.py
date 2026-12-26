@@ -18,6 +18,7 @@ import urllib.request
 from pathlib import Path
 
 import aerospike_store
+import shipped_images
 import fabric_counters
 import industry_service
 import local
@@ -77,8 +78,9 @@ def container(request):
     if kind == "aerospike":
         return argv + aerospike_store.container_arguments()
     if kind == "garnet":
-        return argv + ["--user", "0:0", "--entrypoint", "/app/GarnetServer",
-                       local.IMAGES["garnet"], *garnet_args(request)]
+        return argv + ["--user", "0:0", "--env", "DOTNET_GCDynamicAdaptationMode=0",
+                       "--pull", "never", "--entrypoint", "/app/GarnetServer",
+                       shipped_images.GARNET.tag, *garnet_args(request)]
     if kind == "valkey":
         # The image has no RDMA module: this container serves TCP only.
         return argv + ["--user", "0:0", "--entrypoint", "valkey-server", local.IMAGES["valkey_tcp"],
@@ -165,6 +167,8 @@ def start(request):
         (directory / "config" / name).write_text(text)
     if store_trial.STORES[request["store"]]["kind"] == "aerospike":
         aerospike_store.ensure_image()
+    if store_trial.STORES[request["store"]]["kind"] == "garnet":
+        shipped_images.ensure(shipped_images.GARNET)
     command = native_valkey(request) if request.get("valkey_binary") else container(request)
     identity = run(command, timeout=600).strip()
     return {"server": identity, "command": [str(part) for part in command],
@@ -242,7 +246,8 @@ def cluster(request):
     """
     checked(request)
     addresses, store = request["addresses"], request["store"]
-    deadline = time.monotonic() + 120
+    # After a restart a server opens all its regions before they elect.
+    deadline = time.monotonic() + (600 if request.get("restarted") else 120)
     kind = store_trial.STORES[store]["kind"]
     if kind == "aerospike":
         return {"views": aerospike_store.cluster(addresses, stride=request["port_stride"])}
@@ -279,22 +284,41 @@ def cluster(request):
         time.sleep(2)
     if http_json(pd, "/pd/api/v1/config/replicate").get("max-replicas") != 1:
         raise RuntimeError("the placement driver does not keep one copy")
-    # 32-byte keys are uniform hashes: equal prefixes give equal regions.
-    keys = [f"{i * 256 // TIKV_REGIONS:02X}" for i in range(1, TIKV_REGIONS)]
-    http_json(pd, "/pd/api/v1/regions/split", {"split_keys": keys, "retry_limit": 3})
-    regions = http_json(pd, "/pd/api/v1/regions")["regions"]
-    http_json(pd, "/pd/api/v1/regions/scatter",
-              {"regions_id": [row["id"] for row in regions], "group": request["run"], "retry_limit": 3})
+    # Restarted servers hold their regions already: moving them again would run
+    # beside the client's first calls.
+    if not request.get("restarted"):
+        # 32-byte keys are uniform hashes: equal prefixes give equal regions.
+        keys = [f"{i * 256 // TIKV_REGIONS:02X}" for i in range(1, TIKV_REGIONS)]
+        http_json(pd, "/pd/api/v1/regions/split", {"split_keys": keys, "retry_limit": 3})
+        regions = http_json(pd, "/pd/api/v1/regions")["regions"]
+        http_json(pd, "/pd/api/v1/regions/scatter",
+                  {"regions_id": [row["id"] for row in regions], "group": request["run"],
+                   "retry_limit": 3})
     identities = {row["store"]["id"] for row in up}
     while True:
         regions = http_json(pd, "/pd/api/v1/regions")["regions"]
         leaders = [row.get("leader", {}).get("store_id") for row in regions]
-        if set(leaders) == identities:
+        # PD keeps the leaders of before a restart until new heartbeats come:
+        # ask the stores themselves how many regions they lead now.
+        if set(leaders) == identities and sum(map(tikv_leader_count, addresses)) == len(regions):
             return {"regions": len(regions),
                     "leaders_per_store": {str(store_id): leaders.count(store_id) for store_id in identities}}
         if time.monotonic() > deadline:
-            raise RuntimeError("not every TiKV store leads a region")
+            raise RuntimeError(f"not every TiKV store leads a region: {len(regions)} regions, "
+                               f"PD says {[leaders.count(store_id) for store_id in identities]}, "
+                               f"the stores say {[tikv_leader_count(found) for found in addresses]}")
         time.sleep(2)
+
+
+def tikv_leader_count(address):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://{address}:20180/metrics", timeout=30) as response:
+            text = response.read(64 * 1024 * 1024).decode()
+    except OSError:
+        return 0
+    return int(sum(float(line.rsplit(" ", 1)[1]) for line in text.splitlines()
+                   if line.startswith('tikv_raftstore_region_count{type="leader"}')))
 
 
 def blob_bytes(request):
@@ -605,8 +629,11 @@ def images(request):
         if kind == "aerospike":
             aerospike_store.ensure_image()
             pinned["aerospike"] = aerospike_store.TAG
-        elif kind in ("kvrocks", "garnet"):
+        elif kind == "kvrocks":
             pinned[kind] = local.IMAGES[kind]
+        elif kind == "garnet":
+            shipped_images.ensure(shipped_images.GARNET)
+            pinned[kind] = shipped_images.GARNET.tag
         elif kind == "tikv":
             pinned.update({name: local.IMAGES[name] for name in ("tikv", "pd")})
     return {"images": {name: run(["docker", "image", "inspect", "--format", "{{.Id}}", image]).strip()

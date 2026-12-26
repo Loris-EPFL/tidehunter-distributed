@@ -164,12 +164,14 @@ def _custom_fleet(rank, name, value_size, cases):
     base = MATRIX_FLEETS[0]
     fields = store_matrix.CUSTOM_FLEET_FIELDS.get(name, {})
     extra = fields.get("application_hosts", 1) - base["application_hosts"]
+    found = cases()
     return {**base, "key": name, "selection": f"fair_store_matrix_{name}",
             "label": f"store-{name}", "group": name.upper(), "window": 100 + rank,
             "value_size": value_size, "custom": name, **fields,
             "hosts": fields.get("hosts", base["hosts"] + extra),
             "owners": fields.get("owners", base["owners"] + extra),
-            "stores": tuple(dict.fromkeys(case[1] for case in cases())),
+            "stores": tuple(dict.fromkeys(case[1] for case in found)),
+            "sizes": tuple(dict.fromkeys(case[4].get("value_size", value_size) for case in found)),
             "reservation_hours": store_matrix.MAX_FLEET_HOURS}
 
 
@@ -690,8 +692,9 @@ def _modeled_seconds(fleet, cells):
     if fleet["key"] == "trial":
         return TRIAL_RESERVATION_HOURS * 3600
     if "stores" in fleet:
-        return int(3600 * sum(store_matrix.case_hours(store, fleet["value_size"])
-                              for store in fleet["stores"]))
+        return int(3600 * sum(store_matrix.case_hours(store, size)
+                              for size in fleet.get("sizes", (fleet["value_size"],))
+                              for store in fleet["stores"] if store in store_matrix.stores_of(size)))
     return sum(PLAN_PROBE_SECONDS if cell.get("probe") else
                modeled_case_seconds(fleet["selection"], cell["value_size"],
                                     cell["paper"]["workloads"])

@@ -3631,7 +3631,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
         command(["systemctl", "is-active", "--quiet", timer], timeout=10)
         if timestamp(receipt["deadline_utc"]) < timestamp(config["deadline_utc"]):
             raise SafetyError("guest independent TTL ends before campaign deadline")
-        images = {name: json.loads(command(["docker", "image", "inspect", image], timeout=30)) for name, image in local.IMAGES.items()}
+        images = local.image_inventory(lambda argv: command(argv, timeout=30))
         monitor_images_path = Path("/mnt/tidehunter") / config["prefix"] / "monitor-image-proof.json"
         monitor_images = (json.loads(monitor_images_path.read_text()) if monitor_images_path.is_file()
                           else {"complete": False, "gaps": ["bootstrap monitoring image receipt missing"]})
@@ -4221,9 +4221,8 @@ def guest_operation(config, request, clients, *, local_mode=None):
         return fleet_app_hosts.serve(config, request)
     if action == "store_trial":
         operation = request["operation"]
-        if operation not in ("images", "start", "cluster", "settings", "blobs", "net", "stop",
-                             "reserve", "release", "memory", "compaction", "compact", "activity",
-                             "diagnose"):
+        import store_trial_host
+        if operation not in store_trial_host.ACTIONS:
             raise SafetyError("invalid store comparison operation")
         script = Path(config["repository_root"]) / "experiments/kv-comparison/store_trial_host.py"
         with tempfile.NamedTemporaryFile("w", suffix=".json") as stream:

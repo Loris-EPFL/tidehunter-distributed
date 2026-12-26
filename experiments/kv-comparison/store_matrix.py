@@ -129,7 +129,7 @@ def _memory_kvrocks():
 # The memory-only rows: 60 GB, 20 GB per owner, stays in the owners' page cache.
 MEMORY_KEYS = 15_000_000
 MEMORY_QUEUES = 16
-RELOCATION_INTERVAL_SECONDS = 60
+RELOCATION_INTERVAL_SECONDS = 10  # a pass reclaims about a file per owner
 
 
 # A worker of Kvrocks blocks in its device read and its connections wait for it,
@@ -140,8 +140,9 @@ KVROCKS_WORKERS = (16, 32, 64)
 def _sweep(job):
     """The reread of each worker count, then the job's own with the best."""
     cell = store_trial._cell
-    cells = [cell("read", 16), cell("read", 64), cell("read", 16, batch=16), cell("write", 64),
-             cell("mixed", 64)]
+    cells = ([cell("read", 64, 30), cell("read", 16, 30, batch=64)] if job.get("short_sweep") else
+             [cell("read", 16), cell("read", 64), cell("read", 16, batch=16), cell("write", 64),
+              cell("mixed", 64)])
     swept = [{"archive_io_queues": None, "queues": f"w{count}", "server_config": {"workers": count},
               "cells": [{**found, "name": f"{found['name']}-w{count}"} for found in cells]}
              for count in job["worker_sweep"]]
@@ -241,26 +242,127 @@ def _split_single(job):
     wide = [{**found, "name": found["name"].replace("-r", "-w16-r")} for found in reads
             if found["name"].rsplit("-r", 1)[0] in SINGLE_WIDE_CELLS]
     queues = job["rereads"][0]["queues"]
+    # Once more with relocation free to reclaim all it can: each write cell
+    # once, then a long overwrite.
+    reclaim = [{**found, "name": f"{found['name']}-reclaim100"}
+               for found in writes if found["name"].endswith("-r1")]
+    reclaim.append({**store_trial._cell("write", 64, 300), "name": "write-c64-300s-reclaim100"})
     job["rereads"] = [
         {**job["rereads"][0], "cells": reads},
         {"archive_io_queues": None, "queues": "w16", "options": {"native_read_width": 16},
          "cells": wide},
         {"archive_io_queues": None, "queues": "writes",
          "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 1},
-         "cells": writes}]
+         "cells": writes},
+        # One more overwrite with relocation free to reclaim all it can.
+        {"archive_io_queues": None, "queues": "reclaim100",
+         "options": {"relocation_max_reclaim_pct": 100},
+         "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 0},
+         "cells": reclaim}]
     job["rereads"][0]["queues"] = queues
     floor = job["fill_floor_keys_per_second"]
-    # Two more read-backs.
-    job["case_limit_seconds"] += 2 * store_trial.case_seconds(job["keys"], floor, [])
+    # Three more read-backs, and the cells run twice.
+    job["case_limit_seconds"] += (2 * store_trial.case_seconds(job["keys"], floor, [])
+                                  + store_trial.case_seconds(job["keys"], floor, reclaim))
+
+
+# Valkey's process count is measured first: it serves one main thread per
+# process, so one, two and four processes on the same eight cores fill 15M keys
+# and run a few cells; the matrix then takes the count with the highest
+# geometric mean of their rates.
+VALKEY_PROCESSES = (1, 2, 4)
+VALKEY_SWEEP_KEYS = 15_000_000
+
+
+def _valkey():
+    cell = store_trial._cell
+    check = [cell("read", 16), cell("read", 64), cell("write", 64), cell("mixed", 64),
+             cell("read", 16, batch=16)]
+    sweep = tuple(
+        (f"valkey-p{count}", "valkey", VALKEY_SWEEP_KEYS,
+         [{**found, "name": f"{found['name']}-p{count}"} for found in check],
+         {"settings_override": {"processes": str(count)}}, ())
+        for count in VALKEY_PROCESSES)
+    return sweep + (("valkey", "valkey", keys_of("valkey", 4096), cells_of(4096, "valkey"),
+                     {"settings_override": {"processes": "best"},
+                      "processes_sweep": {f"C4096-valkey-p{count}": count
+                                          for count in VALKEY_PROCESSES}}, ()),)
 
 
 # Fields a fleet of these cases carries beside the matrix's own.
-CUSTOM_FLEET_FIELDS = {"tikv-two": {"application_hosts": 2},
+CUSTOM_FLEET_FIELDS = {"valkey": {"storage_machine": "z4m-highmem-32"},
+                       "tikv-two": {"application_hosts": 2},
                        "single": {"hosts": FLEET_VMS["single"], "owners": 1, "backend": "native"}}
 
 
-CUSTOM_CASES = {"single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
-                "memory-kvrocks": (4096, _memory_kvrocks), "aerospike": (4096, _aerospike)}
+def _kvrocks_4k():
+    """Every cell of Kvrocks with blob files, then, on a fill of its own, the
+    random and grouped read batches without them."""
+    extra = [cell for cell in cells_of(4096, "kvrocks")
+             if cell["name"].startswith(("read-c16-b", "read-c16-g"))]
+    # 64 workers beat 32 by 10% in the sweep: a short read-only check of more,
+    # which leaves the fill untouched.
+    check = {"worker_sweep": [64, 96, 128], "short_sweep": True}
+    return (("kvrocks-blob", "kvrocks-blob", keys_of("kvrocks-blob", 4096),
+             cells_of(4096, "kvrocks-blob"), check, ()),
+            # A name of its own: a case id names one job over all fleets.
+            ("kvrocks-batches", "kvrocks", keys_of("kvrocks", 4096), extra, check, ()))
+
+
+# The best settings of each store's 4 KiB run, kept at every other size; the
+# settings that follow the memory size are `store_trial.scaled_settings`. An
+# empty entry is the store's own settings. A store missing here has no result
+# yet: its size fleets run its defaults and are not approved in `budget.json`.
+SIZE_SETTINGS = {
+    # 64 workers: the settings' own, best of 16/32/64.
+    "kvrocks": {},
+    "kvrocks-blob": {},
+    # No setting is swept for Garnet.
+    "garnet": {},
+}
+
+
+def _sizes(stores, sizes):
+    """Each store's matrix at sizes other than 4 KiB, in one fleet."""
+    def cases():
+        return tuple((store, store, keys_of(store, size), cells_of(size, store),
+                      {"value_size": size}, ())
+                     for store in stores for size in sizes if store in stores_of(size))
+    return sizes[0], cases
+
+
+SMALL_SIZES = (1024, 256)
+LARGE_SIZES = (16384, 65536)
+# name -> (first size, cases). One fleet per store for the small and one for the
+# large sizes; only Kvrocks' two small sizes fit one window with room to spare.
+SIZE_CASES = {
+    "kvrocks-small": _sizes(("kvrocks",), SMALL_SIZES),
+    "kvrocks-large": _sizes(("kvrocks", "kvrocks-blob"), LARGE_SIZES),
+    "tikv-1k": _sizes(("tikv",), (1024,)),
+    "tikv-256": _sizes(("tikv",), (256,)),
+    "tikv-large": _sizes(("tikv",), LARGE_SIZES),
+    "aerospike-1k": _sizes(("aerospike",), (1024,)),
+    "aerospike-256": _sizes(("aerospike",), (256,)),
+    "aerospike-large": _sizes(("aerospike",), LARGE_SIZES),
+    "garnet-1k": _sizes(("garnet",), (1024,)),
+    "garnet-256": _sizes(("garnet",), (256,)),
+    "garnet-large": _sizes(("garnet",), LARGE_SIZES),
+    "valkey-1k": _sizes(("valkey",), (1024,)),
+    "valkey-256": _sizes(("valkey",), (256,)),
+    "valkey-large": _sizes(("valkey",), LARGE_SIZES),
+}
+# Cases one client machine cannot drive (TiKV's costs about 65 us a call), and
+# servers that need the large machine (Valkey's data set in memory, the same
+# servers at every size).
+CUSTOM_FLEET_FIELDS.update({name: {"application_hosts": 2} for name in SIZE_CASES
+                            if name.startswith("tikv-")})
+CUSTOM_FLEET_FIELDS.update({name: {"storage_machine": "z4m-highmem-32"} for name in SIZE_CASES
+                            if name.startswith("valkey-")})
+
+
+CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
+                "memory-kvrocks": (4096, _memory_kvrocks), "valkey": (4096, _valkey),
+                "aerospike": (4096, _aerospike), **SIZE_CASES}
 
 
 def custom_jobs(selection, name):
@@ -268,8 +370,12 @@ def custom_jobs(selection, name):
     value_size, cases = CUSTOM_CASES[name]
     jobs = []
     for label, store, keys, cells, extra, more_queues in cases():
-        job = store_trial_case.make_job(selection, f"C{value_size}-{label}", store, value_size,
-                                        keys, cells)
+        size = extra.get("value_size", value_size)
+        job = store_trial_case.make_job(selection, f"C{size}-{label}", store, size, keys, cells)
+        if name in SIZE_CASES:
+            job["settings_override"] = {**SIZE_SETTINGS.get(store, {}), **job["settings_override"]}
+            if store == "tikv":
+                job["clients"] = 2
         job = store_trial_case.reopened({**job, **extra})
         if label == "tikv-two":
             import tikv_two

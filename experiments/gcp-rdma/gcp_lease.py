@@ -176,6 +176,8 @@ def check_quota(quotas, reservations):
     # Family quotas absent from this API remain enforced by VM creation.
     if sum(item['instances'] for item in reservations) > fleet_roles.MAX_ACTIVE_MACHINES:
         raise ValueError(f'more than {fleet_roles.MAX_ACTIVE_MACHINES} machines would be active')
+    if sum(item['local_ssds'] for item in reservations) > fleet_roles.MAX_ACTIVE_LOCAL_SSDS:
+        raise ValueError(f'more than {fleet_roles.MAX_ACTIVE_LOCAL_SSDS} local SSDs would be active')
     for metric, field in (*required, *optional):
         rows = [row for row in quotas if row.get('metric') == metric]
         if not rows and (metric, field) in optional:

@@ -738,7 +738,12 @@ pub async fn run<B: KvBackend>(
     if fatal_reason.is_none() && Instant::now() < deadline {
         if let Err(error) = qualify_on_worker(
             Arc::clone(&backend),
-            derive_namespace(&namespace, b"qualification-post"),
+            // Two client machines share the dataset's namespace and check at
+            // the same time: each needs keys of its own.
+            derive_namespace(
+                &derive_namespace(&namespace, b"qualification-post"),
+                &config.execution.generator_stream.to_le_bytes(),
+            ),
             config.seed,
             deadline,
             config.execution.request_timeout_ms,

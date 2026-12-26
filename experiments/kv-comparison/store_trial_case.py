@@ -573,7 +573,7 @@ class Hosts:
         return result
 
     def servers_call(self, operation, **kwargs):
-        return [self.call(index, operation, **kwargs) for index in range(SERVER_HOSTS)]
+        return [self.call(index, operation, **kwargs) for index in range(len(self.servers))]
 
 
 def start_servers(hosts, store):
@@ -655,6 +655,54 @@ def run_two_clients(controller, job, config, directory, deadline_seconds, watch,
                     min(deadline_seconds, max(60, controller.remaining())), tick, environment)
 
 
+# The cells whose geometric mean picks Valkey's process count; the sweep names
+# them `<cell>-p<count>`.
+PROCESS_CELLS = ("read-c64", "read-c16-b16", "write-c64", "mixed-c64")
+
+
+def best_processes(cases, sweep):
+    """The process count whose sweep case, `sweep` naming each by its case ID,
+    has the highest geometric mean rate over `PROCESS_CELLS`, and every count's
+    score. Every count needs its completed result: a choice among fewer would
+    not be the one asked for."""
+    scores = {}
+    for case_id, count in sweep.items():
+        path = cases / case_id / "receipt.json"
+        found = json.loads(path.read_text()) if path.is_file() else {}
+        rates = {cell["name"].rsplit("-p", 1)[0]: cell["succeeded"] * 1e9 / cell["exposure_ns"]
+                 for cell in found.get("cells", ()) if cell.get("exposure_ns")}
+        missing = [name for name in PROCESS_CELLS if not rates.get(name)]
+        if found.get("status") != "completed" or missing:
+            raise RuntimeError(f"the sweep of {count} processes gave no result: "
+                               f"{case_id} is {found.get('status', 'absent')}, "
+                               f"without {', '.join(missing) or 'no cell'}")
+        scores[count] = geometric_mean(rates[name] for name in PROCESS_CELLS)
+    return max(scores, key=scores.get), scores
+
+
+# The keys and the cell of the check before a fill of two client machines.
+PAIR_CHECK_KEYS = 10_000
+PAIR_CHECK_SECONDS = 5
+
+
+def check_client_pair(controller, job, options, directory, environment):
+    """Both application machines run one short cell before the long fill, so a
+    broken channel to the second one ends the case in its first minutes. The
+    few keys have a namespace of their own."""
+    path = directory / "client-pair-check"
+    path.mkdir()
+    small = {**job, "keys": PAIR_CHECK_KEYS,
+             "cells": [store_trial._cell("read", 16, PAIR_CHECK_SECONDS)],
+             "key_namespace_hex": hashlib.sha256(job["key_namespace_hex"].encode()).hexdigest()[:32]}
+    config = client_config(small, options, controller.config["source_revision"], 600)
+    run_two_clients(controller, small, config, path, 600, lambda: None, environment)
+    cells = json.loads((path / "result/cells.json").read_text())
+    floors = {"client_cpus": os.cpu_count()}
+    if problems := [found for cell in cells for found in store_trial.cell_problems(cell, floors)]:
+        raise RuntimeError("the check of the two clients failed: " + "; ".join(problems))
+    return cells
+
+
 def run_case(controller, job, api_module):
     _job_validate(job)
     if controller.config.get("spec", {}).get("selection") != job["selection"]:
@@ -683,9 +731,15 @@ def run_case(controller, job, api_module):
     hosts = Hosts(controller, job, directory, floors)
     try:
         controller.guard()
+        if job.get("settings_override", {}).get("processes") == "best":
+            count, scores = best_processes(directory.parent, job["processes_sweep"])
+            job["settings_override"] = {**job["settings_override"], "processes": str(count)}
+            receipt["processes"] = {"chosen": count, "scores": scores}
         if job.get("check_case"):
             # Minutes into the window, not after the first store's fill.
-            receipt["images"] = [hosts.call(index, "images") for index in range(-1, SERVER_HOSTS)]
+            # The single-node fleet has no storage host.
+            receipt["images"] = [hosts.call(index, "images")
+                                 for index in range(-1, len(hosts.servers))]
         # Before the fill: the same limit holds from the first byte. A server
         # store's limit is its container's, so nothing may stay reserved.
         if kind in ("tidehunter", "single"):
@@ -701,6 +755,12 @@ def run_case(controller, job, api_module):
             rows = [(index, share, hosts.call(index, "memory"))
                     for index, share in memory_shares(job, kind)]
             receipt.setdefault("memory", {})[when] = rows
+            if store == "garnet":
+                for index, share, row in rows:
+                    if (index >= 0 and "parts_mib" in row
+                            and (held := store_memory_mib(row)) >= floors["garnet_stop_mib"]):
+                        raise RuntimeError(f"Garnet server {index + 1} holds {held} MiB of {share}: "
+                                           f"stopped before the kernel kills it ({when})")
             if warnings := memory_warnings(rows):
                 receipt.setdefault("memory_warnings", {})[when] = warnings
                 print(f"store-trial {job['case_id']}: memory {when}: " + "; ".join(warnings),
@@ -869,6 +929,10 @@ def run_case(controller, job, api_module):
                 controller.guard()
                 time.sleep(10)
 
+        if job.get("clients") == 2:
+            receipt["client_pair_check"] = check_client_pair(
+                controller, job, options, directory, api_module.environment(controller.config))
+            print(f"store-trial {job['case_id']}: both client machines ran the check cell", flush=True)
         deadline_seconds = fill_deadline_seconds(job)
         config = client_config(job, options, controller.config["source_revision"], deadline_seconds)
         run_client(controller, job, config, directory, deadline_seconds, tick,
@@ -913,7 +977,7 @@ def run_case(controller, job, api_module):
                 else:
                     # Thread pools are read at start: the server restarts on its data.
                     hosts.servers_call("restart", timeout=600)
-                    hosts.call(-1, "cluster", role="pd", timeout=300)
+                    hosts.call(-1, "cluster", role="pd", timeout=300, restarted=True)
                 wrong = [line for row in hosts.servers_call("settings")
                          for line in row["differences"]]
                 if wrong:
@@ -949,7 +1013,7 @@ def run_case(controller, job, api_module):
                 print(f"store-trial {job['case_id']}: reread failed: {error}", flush=True)
             cells += found
             planned += [cell["name"] for cell in found]
-            if "workers" in (again.get("server_config") or {}) and found:
+            if isinstance(again.get("server_config"), dict) and found:
                 worker_scores[again["server_config"]["workers"]] = geometric_mean(
                     cell["succeeded"] * 1e9 / cell["exposure_ns"] for cell in found)
                 receipt["worker_scores"] = worker_scores

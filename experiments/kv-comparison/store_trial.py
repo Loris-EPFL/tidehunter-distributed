@@ -24,7 +24,9 @@ LONG_OVERWRITE_SECONDS = 1800
 
 # Kvrocks 2.17 sizes its caches and buffers in MiB.
 _KVROCKS = {
-    "workers": "16",
+    # Measured 16, 32, 64 before the 4 KiB matrix: 89k, 96k, 105k calls/s (geometric
+    # mean of the sweep cells).
+    "workers": "64",
     "rocksdb.block_cache_size": str(SERVER_MEMORY_MIB // 3),
     "rocksdb.max_background_jobs": "8",
     "rocksdb.write_buffer_size": "256",
@@ -50,9 +52,12 @@ _TIKV = {
     "raft-engine.enable": True,
 }
 
-# Garnet 2.2.5: the log of values spills to the SSD, the index stays in memory,
+# Garnet 2.2.15: the log of values spills to the SSD, the index stays in memory,
 # the append-only file is committed at once and no reply waits for the commit.
 _GARNET = {
+    # Log, index and read cache outside the GC heap, whose limit is 75% of the
+    # container's memory: 24g+4g+4g+1g do not fit.
+    "--use-native-allocator": None,
     "--cluster": None,
     "--storage-tier": None,
     "--memory": "24g",
@@ -190,6 +195,8 @@ def activity_problems(store, rows, judge=True):
                             f"its CPUs are {row['cpu_busy']:.0%} busy")
     return problems
 
+# A Garnet server of 40 GiB is stopped here, before the kernel kills it.
+GARNET_STOP_MIB = 39 * 1024
 # What a server host may use beside the store's share, page cache included:
 # the kernel, the OS and the container runtime.
 MEMORY_ALLOWANCE_MIB = 6 * 1024
@@ -270,7 +277,7 @@ FILL_REPORT_SECONDS = 120
 def limits(test=None, fill_floor=MIN_FILL_KEYS_PER_SECOND, memory_mib=SERVER_MEMORY_MIB):
     """Server limits and stop rules; `test` replaces them in a correctness run."""
     values = {"server_cpus": SERVER_CPUS, "server_memory_mib": memory_mib,
-              "rates": RATE_FLOORS, "share_in_calls": MIN_SHARE_IN_CALLS,
+              "rates": RATE_FLOORS, "garnet_stop_mib": GARNET_STOP_MIB, "share_in_calls": MIN_SHARE_IN_CALLS,
               "fill_keys_per_second": fill_floor,
               "fill_report_seconds": FILL_REPORT_SECONDS, "network_proof": True,
               # A cell at least this long records the servers' disk use, this often.

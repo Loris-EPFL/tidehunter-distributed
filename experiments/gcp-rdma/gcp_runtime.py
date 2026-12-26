@@ -1149,8 +1149,7 @@ def bootstrap_guest(config, index, clients):
     unit = 'tidehunter-expire-' + config['prefix'] + '.timer'
     subprocess.run(['systemctl', 'is-active', '--quiet', unit], check=True, timeout=10)
     images = ({} if config['spec'].get('mode') == 'focused' else
-              {name: json.loads(subprocess.check_output(['docker', 'image', 'inspect', image], text=True, timeout=30))
-               for name, image in local.IMAGES.items()})
+              local.image_inventory(lambda argv: subprocess.check_output(argv, text=True, timeout=30)))
     fabrics = admit_fabrics(config, index, clients, Path(config['fleet']['data_root']))
     monitor_images = cloud_bootstrap.cache_monitor_images(config['repository_root'], 5 if index == -1 else index,
         datetime.fromtimestamp(_deadline(config['deadline_utc']), timezone.utc), pull=False)
