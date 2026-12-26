@@ -86,9 +86,10 @@ pub struct LiveClientConfig {
     #[serde(default)]
     pub queue_geometry: LiveQueueGeometry,
     /// Optional explicit archive I/O queue count. Absent uses
-    /// `queue_geometry.io_queues`; on RDMA, at least `min(8, CPUs)`. The value
-    /// must be in `1..=16`; the open rejects an invalid value. The RDMA MR/QP
-    /// budget gate can lower the queues.
+    /// `queue_geometry.io_queues`; on RDMA, at least `min(16, CPUs)`, or at
+    /// least `min(8, CPUs)` when 16 do not fit a device or leave a writer too
+    /// little room. The value must be in `1..=16`; the open rejects an invalid
+    /// value. The RDMA MR/QP budget gate can lower the queues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_io_queues: Option<u32>,
     /// Optional explicit archive queue size. Absent uses
