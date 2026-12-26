@@ -1,16 +1,10 @@
 {
   "note": "Every fleet of the comparison of 25 and 26 December 2026. Sources: NIGHT-LOG-2026-12-25.md and FAIRNESS-AUDIT-2026-12-25.md (section 8) in checkpoint-work/research. result_table.py takes only the cases of fleets in state valid and reports every fleet with data that is missing here. To drop in a finished fleet, set its state to valid and name its cases.",
   "valid": {
-    "out-m01-1329": {
-      "why": "TideHunter RDMA 4 KiB matrix, paper key space, 3 rounds; the 30 min overwrite stopped at 1,024 open files (failed cell)",
+    "out-mtidehunter-main-1512": {
+      "why": "TideHunter RDMA 4 KiB full matrix on the current engine (0c5934ed), 3 rounds, 30 min overwrite at 5 % and 100 % relocation; replaces m01-1329 and mreloc-tcp-0537",
       "cases": {
-        "C4096-tidehunter": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["callers", "batches", "sizes"], "marks": ["writes without cleaning (no relocation)", "two runs, two engine versions"], "freed": "none: no relocation ran"}
-      }
-    },
-    "out-mreloc-tcp-0537": {
-      "why": "RDMA case with relocation 5 % and #719 + #721, finished cells 3 rounds, 0 errors; the fleet failed in the 30 min overwrite (receipt failed), TCP cases did not run",
-      "cases": {
-        "C4096-relocation": {"store": "TideHunter", "variant": "relocation on", "transport": "NVMe-oF/RDMA", "series": "th-rdma-reloc", "use": ["grouped"], "marks": ["relocation requested every 10 s by the client", "two runs, two engine versions", "provisional (fleet failed in its 30 min overwrite)"]}
+        "C4096-tidehunter-main": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["relocation requested every 10 s from the first write on"], "freed": "1.03 TB of 2.09 TB written in the 30 min overwrite at 5 %, 2.19 of 2.32 TB at 100 %"}
       }
     },
     "out-mreloc-tcp-1011": {
@@ -110,12 +104,13 @@
   },
   "pending": {
     "out-msingle-1k-1134": "single-node 1 KiB, running",
-    "tidehunter-main": "TideHunter RDMA full matrix on the current engine (replaces m01-1329 and mreloc-tcp-0537)",
     "tidehunter-tcp": "TideHunter over TCP, full matrix with wq_unbound=1 on the client, reads also with fq on the owners (-fq cells become series th-tcp-fq; replaces mreloc-tcp-1011)",
     "tikv-two": "TiKV with two client machines",
     "tidehunter-memory": "TideHunter reads from the page cache on Valkey's machines (series th-pagecache)"
   },
   "excluded": {
+    "out-m01-1329": "superseded by mtidehunter-main-1512",
+    "out-mreloc-tcp-0537": "failed fleet, superseded by mtidehunter-main-1512",
     "out-mreloc-tcp-loss-1339": "TCP stall diagnosis with settings changed live, not a matrix",
     "out-mkvrocks-lean-2100": "one-round check of the lean client, superseded by mmemory-kvrocks-2247",
     "out-mkvrocks-tune-0945": "tuning sweep, no matrix"
