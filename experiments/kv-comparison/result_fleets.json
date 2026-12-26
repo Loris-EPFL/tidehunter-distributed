@@ -64,6 +64,13 @@
         "C4096-aerospike": {"store": "Aerospike", "transport": "TCP", "series": "aerospike", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["page cache (direct-files false)"]}
       }
     },
+    "out-maerospike-large-2229": {
+      "why": "Aerospike 16 and 64 KiB; 64 KiB data set 240 GB",
+      "cases": {
+        "C16384-aerospike": {"store": "Aerospike", "transport": "TCP", "series": "aerospike", "use": ["callers", "batches", "sizes"], "marks": ["page cache (direct-files false)"]},
+        "C65536-aerospike": {"store": "Aerospike", "transport": "TCP", "series": "aerospike", "use": ["callers", "batches", "sizes"], "marks": ["page cache (direct-files false)", "smaller data set (240 GB)"]}
+      }
+    },
     "out-m07-0840": {
       "why": "Garnet 4 KiB complete (compaction None), 3 rounds, 0 wrong or missing",
       "cases": {
