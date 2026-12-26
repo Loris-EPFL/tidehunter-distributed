@@ -631,6 +631,10 @@ class QualificationBootstrapTests(unittest.TestCase):
 
 class FleetBootstrapTests(unittest.TestCase):
     def setUp(self):
+        # No test loads a kernel module on the machine it runs on.
+        modules = mock.patch.object(bootstrap, '_load_client_modules')
+        modules.start()
+        self.addCleanup(modules.stop)
         self.members = [{'name': 'host-%d' % i, 'id': str(100 + i),
                          'rdma_ip': '10.1.0.%d' % (i + 1)} for i in range(6)]
         self.cfg = {'run_id': 'run-1', 'source_sha256': 'a' * 64,

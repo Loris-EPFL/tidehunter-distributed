@@ -629,7 +629,8 @@ def _fleet_nvmet_fix(package, cfg, own, own_id, metadata):
 def _load_client_modules(deadline):
     """Pair qualification loads these; a role-typed fleet's coordinator is not
     in its pair, and without them it cannot open an RDMA or NVMe connection."""
-    for module in ('irdma', 'rdma_cm', 'rdma_ucm', 'nvme_fabrics', 'nvme_rdma'):
+    for module in ('irdma', 'idpf', 'rdma_cm', 'rdma_ucm', 'nvme', 'nvmet', 'nvme_fabrics',
+                   'nvme_rdma', 'nvmet_rdma'):
         _call(['modprobe', module], deadline)
 
 
@@ -643,7 +644,8 @@ def _fleet_guest(cfg, package, deadline, store, own, identity, metadata):
     host_identity = {**identity, 'instance_name': own, 'instance_id': own_id}
     prefix = 'runs/' + cfg['run_id'] + '/qualification/' + own + '/'
     # A role-typed fleet's members carry their own machine type.
-    cfg = {**cfg, 'machine_type': cfg['members'][index].get('machine_type', cfg['machine_type'])}
+    if 'machine_type' in cfg['members'][index]:
+        cfg = {**cfg, 'machine_type': cfg['members'][index]['machine_type']}
     nvmet_fix = _fleet_phase(deadline, 300,
                              lambda end: _fleet_nvmet_fix(package, cfg, own, own_id, metadata))
     proof = _fleet_phase(deadline, 900, lambda end: _bake(package, cfg, end, store))
