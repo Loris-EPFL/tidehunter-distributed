@@ -60,18 +60,18 @@
    "fair_store_matrix_28": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_kvrocks-small": "Approved by Main for the user (2026-12-26): kvrocks-small, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
    "fair_store_matrix_kvrocks-large": "Approved by Main for the user (2026-12-26): kvrocks-large, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
-   "fair_store_matrix_tikv-1k": "NOT approved until the best settings of the store's 4 KiB run are in store_matrix.SIZE_SETTINGS. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
-   "fair_store_matrix_tikv-256": "NOT approved until the best settings of the store's 4 KiB run are in store_matrix.SIZE_SETTINGS. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
-   "fair_store_matrix_tikv-large": "NOT approved until the best settings of the store's 4 KiB run are in store_matrix.SIZE_SETTINGS. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_tikv-1k": "Approved by Main for the user (2026-12-26): size fleets with the values Main reviewed. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_tikv-256": "Approved by Main for the user (2026-12-26): size fleets with the values Main reviewed. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_tikv-large": "Approved by Main for the user (2026-12-26): size fleets with the values Main reviewed. Real spending of the whole store comparison stays at most USD 2500.",
    "fair_store_matrix_aerospike-1k": "Approved by Main for the user (2026-12-26): aerospike-1k, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
    "fair_store_matrix_aerospike-256": "Approved by Main for the user (2026-12-26): aerospike-256, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
    "fair_store_matrix_aerospike-large": "Approved by Main for the user (2026-12-26): aerospike-large, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
    "fair_store_matrix_garnet-1k": "Approved by Main for the user (2026-12-26): garnet-1k, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
    "fair_store_matrix_garnet-256": "Approved by Main for the user (2026-12-26): garnet-256, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
    "fair_store_matrix_garnet-large": "Approved by Main for the user (2026-12-26): garnet-large, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
-   "fair_store_matrix_valkey-1k": "NOT approved until the best settings of the store's 4 KiB run are in store_matrix.SIZE_SETTINGS. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
-   "fair_store_matrix_valkey-256": "NOT approved until the best settings of the store's 4 KiB run are in store_matrix.SIZE_SETTINGS. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
-   "fair_store_matrix_valkey-large": "NOT approved until the best settings of the store's 4 KiB run are in store_matrix.SIZE_SETTINGS. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
+   "fair_store_matrix_valkey-1k": "Approved by Main for the user (2026-12-26): size fleets with the values Main reviewed. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_valkey-256": "Approved by Main for the user (2026-12-26): size fleets with the values Main reviewed. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_valkey-large": "Approved by Main for the user (2026-12-26): size fleets with the values Main reviewed. Real spending of the whole store comparison stays at most USD 2500.",
    "fair_store_matrix_tidehunter-1k": "Approved by Main for the user (2026-12-26): tidehunter-1k, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
    "fair_store_matrix_tidehunter-256": "Approved by Main for the user (2026-12-26): tidehunter-256, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
    "fair_store_matrix_tidehunter-large": "Approved by Main for the user (2026-12-26): tidehunter-large, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
@@ -255,15 +255,15 @@
    },
    "fair_store_matrix_tikv-1k": {
     "cap_usd": 2500.0,
-    "watch_stop_usd": 0.0
+    "watch_stop_usd": 2500.0
    },
    "fair_store_matrix_tikv-256": {
     "cap_usd": 2500.0,
-    "watch_stop_usd": 0.0
+    "watch_stop_usd": 2500.0
    },
    "fair_store_matrix_tikv-large": {
     "cap_usd": 2500.0,
-    "watch_stop_usd": 0.0
+    "watch_stop_usd": 2500.0
    },
    "fair_store_matrix_aerospike-1k": {
     "cap_usd": 2500.0,
@@ -291,15 +291,15 @@
    },
    "fair_store_matrix_valkey-1k": {
     "cap_usd": 2500.0,
-    "watch_stop_usd": 0.0
+    "watch_stop_usd": 2500.0
    },
    "fair_store_matrix_valkey-256": {
     "cap_usd": 2500.0,
-    "watch_stop_usd": 0.0
+    "watch_stop_usd": 2500.0
    },
    "fair_store_matrix_valkey-large": {
     "cap_usd": 2500.0,
-    "watch_stop_usd": 0.0
+    "watch_stop_usd": 2500.0
    },
    "fair_store_matrix_tidehunter-1k": {
     "cap_usd": 2500.0,
