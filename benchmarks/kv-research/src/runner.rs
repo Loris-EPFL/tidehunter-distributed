@@ -132,6 +132,7 @@ pub async fn run<B: KvBackend>(
     // here, so every read compares one word and never regenerates a payload.
     // A fill of a part of the keys records only those, and its cells read all.
     if !config.qualification_only
+        && !config.phases.reopen_unverified
         && (!config.phases.preload || config.phases.key_range.is_some())
         && (config.workload.mix.read > 0 || config.workload.mix.get_many > 0)
     {

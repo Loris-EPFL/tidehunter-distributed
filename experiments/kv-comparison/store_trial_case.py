@@ -28,6 +28,8 @@ import valkey_group
 SERVER_HOSTS = store_trial.STORAGE_HOSTS
 # The largest value size whose overwrites need the client limit raised.
 SMALL_WRITE_VALUE_SIZE = 1024
+# The most the client may take in a case that reopens per batched-write cell.
+REOPENED_CLIENT_LIMIT_MIB = 100_000_000_000 // 2**20
 CALL_CEILING = 10_000_000_000  # above what a 30 minute cell offers
 
 
@@ -190,7 +192,9 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
         "dataset": {"keys": job["keys"], "value_size": job["value_size"], "entropy": 1.0},
         "workload": {"kind": "synthetic", "distribution": "uniform", "mix": mix, "batch_size": 16},
         "execution": execution,
-        "phases": {"preload": not reopen, "verify_existing_dataset": reopen,
+        "phases": {"preload": not reopen,
+                   "verify_existing_dataset": reopen and not job.get("unverified"),
+                   **({"reopen_unverified": True} if reopen and job.get("unverified") else {}),
                    **({"preload_batch": job["preload_batch"]}
                       if "preload_batch" in job and not reopen else {}),
                    "warmup_operations": 0, "aging_operations": 0,
@@ -267,7 +271,8 @@ def reread(controller, job, again, options, floors, directory, environment, each
                        **again.get("options", {})}
     if overrides := again.get("remote_overrides"):
         session_options = overridden(session_options, overrides)
-    config = client_config({**job, "relocation": again.get("relocation", job.get("relocation"))},
+    config = client_config({**job, "relocation": again.get("relocation", job.get("relocation")),
+                            "unverified": again.get("unverified")},
                            session_options, controller.config["source_revision"],
                            deadline_seconds, cells)
     judged = Judge(directory / "result", floors)
@@ -1045,6 +1050,9 @@ def run_case(controller, job, api_module):
             """Before the first write cell of a session: the client's scope may
             take the machine."""
             found = hosts.call(-1, "writes_memory")
+            if job.get("reopen_scheme") and "off" not in found:
+                # A cell that passes it ends, and is marked, before it thrashes.
+                found["limit_mib"] = min(found["limit_mib"], REOPENED_CLIENT_LIMIT_MIB)
             if controller.local_mode is None:
                 if "off" in found:
                     raise RuntimeError("the client's memory limit cannot be raised")
@@ -1150,6 +1158,8 @@ def run_case(controller, job, api_module):
         contained = job.get("contained", True)
         if not contained:
             receipt["between_fill_and_rows"] = BETWEEN_FILL_AND_ROWS[kind]
+            if scheme := job.get("reopen_scheme"):
+                receipt["reopen_scheme"] = scheme
             if kind not in ("tidehunter", "single"):
                 receipt["settle"] = settle()
         worker_scores = {}
@@ -1234,7 +1244,9 @@ def run_case(controller, job, api_module):
             def run():
                 return read_past_timeouts(session, again, path, failed_cells, done_before)
 
-            found, error = contained_reread(run, path) if contained else (run(), None)
+            # A batched-write cell of its own may end at its memory limit.
+            found, error = (contained_reread(run, path) if contained or again.get("unverified")
+                            else (run(), None))
             if error:
                 receipt.setdefault("reread_errors", {})[str(again["queues"])] = error
                 print(f"store-trial {job['case_id']}: reread failed: {error}", flush=True)

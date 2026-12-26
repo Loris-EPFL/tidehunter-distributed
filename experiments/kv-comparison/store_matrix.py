@@ -757,6 +757,62 @@ def _tuned(job, settings):
                                      "live_nvme": {"max_inflight_bytes": WINDOW_INFLIGHT_BYTES}}
 
 
+# TideHunter's small sizes keep every unflushed version of their keys in the
+# client's memory, which batched writes grow past the machine: each batched-write
+# cell runs in a session of its own. Such a session reads nothing back; the
+# sessions that read or mix do, the last one of the case proves every write.
+REOPEN_SCHEME = ("the database is reopened before each batched-write cell without a read-back; "
+                 "every session that reads or mixes reads all keys back first, and the last one "
+                 "proves the writes")
+
+
+def _reopen_batches(job):
+    """Split every session of `job` that writes batches as `REOPEN_SCHEME` says."""
+    rereads = []
+    for again in job["rereads"]:
+        if not any(found["mix"]["put_batch"] for found in again["cells"]):
+            rereads.append(again)
+            continue
+        groups = [[]]
+        for found in again["cells"]:
+            if found["mix"]["put_batch"]:
+                groups += [[found], []]
+            else:
+                groups[-1].append(found)
+        groups = [group for group in groups if group]
+        relocation = again.get("relocation", job.get("relocation"))
+        for number, cells in enumerate(groups):
+            session = {**again, "queues": f"{again['queues']}s{number}", "cells": cells,
+                       "unverified": all(found["mix"]["put_batch"] for found in cells)}
+            if number and relocation:
+                session["relocation"] = {**relocation, "after_cells": 0}
+            rereads.append(session)
+    if rereads[-1].get("unverified"):
+        rereads.append({"archive_io_queues": None, "queues": "readback", "relocation": None,
+                        "cells": [store_trial._cell("read", 16, 30)]})
+    floor = job["fill_floor_keys_per_second"]
+    job["case_limit_seconds"] += sum(store_trial.case_seconds(job["keys"], floor, again["cells"])
+                                     for again in rereads[len(job["rereads"]):])
+    job["rereads"] = rereads
+    job["reopen_scheme"] = REOPEN_SCHEME
+
+
+def _single_256_rest():
+    """What single-node TideHunter at 256 B has not measured: the writes, over a
+    fill of its own."""
+    cells = [found for found in cells_of(256, "tidehunter-single")
+             if found["mix"]["put"] or found["mix"]["put_batch"]
+             or found["name"] == store_trial.RECENT_READ["name"]]
+    return (("tidehunter-single-rest", "tidehunter-single", keys_of("tidehunter-single", 256),
+             cells, {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
+                                    "after_cells": 0}}, ()),)
+
+
+CUSTOM_CASES["single-256-rest"] = (256, _single_256_rest)
+CUSTOM_FLEET_FIELDS["single-256-rest"] = CUSTOM_FLEET_FIELDS["single"]
+REOPENED_BATCHES = ("tidehunter-1k", "tidehunter-256", "single-256-rest")
+
+
 def custom_jobs(selection, name):
     import store_trial_case
     value_size, cases = CUSTOM_CASES[name]
@@ -801,6 +857,8 @@ def custom_jobs(selection, name):
         if more_queues:
             job["rereads"].append({"archive_io_queues": MEMORY_QUEUES, "queues": MEMORY_QUEUES,
                                    "cells": list(more_queues)})
+        if name in REOPENED_BATCHES:
+            _reopen_batches(job)
         if name == "tidehunter-tcp-tuned":
             _qdisc_arms(job)
         if TUNED and (name.endswith("-tuned") or name in TUNED_SIZES):
