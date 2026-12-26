@@ -28,10 +28,8 @@ from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter, NullLoca
 BLUE, ORANGE, GREEN, PINK, SKY, RED, BLACK = (
     "#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#000000")
 SERIES = {
-    # Until one full run of the current engine replaces both (Main, 26 Dec).
-    "th-rdma": ("TideHunter (RDMA; two runs, two engine versions)", BLUE, "o", BLUE, "-"),
-    "th-rdma-reloc": ("TideHunter (RDMA, relocation on; two runs, two engine versions)",
-                      BLUE, "o", "white", "-"),
+    "th-rdma": ("TideHunter (RDMA)", BLUE, "o", BLUE, "-"),
+    "th-rdma-reloc": ("TideHunter (RDMA, relocation on)", BLUE, "o", "white", "-"),
     "th-tcp": ("TideHunter (TCP, provisional)", BLUE, "s", "white", "--"),
     "th-single": ("TideHunter single node (reference)", ORANGE, "s", "white", "-"),
     "valkey": ("Valkey (RDMA)", GREEN, "^", GREEN, "-"),
@@ -54,7 +52,14 @@ CLASSES = (
 SIZES = (256, 1024, 4096, 16384, 65536)
 CALLERS = (1, 16, 32, 64)
 BATCHES = (4, 16, 32, 64)
-HIGHER, LOWER = "(↑ better)", "(↓ better)"
+HIGHER, LOWER = "↑ higher is better", "↓ lower is better"
+# Text width of the paper's two-column format, in inches.
+FULL = 7.0
+# Panel titles where the series label is too long.
+SHORT = {"th-rdma": "TideHunter, RDMA", "th-rdma-reloc": "TideHunter, RDMA",
+         "th-tcp": "TideHunter, TCP", "kvrocks": "Kvrocks", "kvrocks-blob": "Kvrocks, blob files",
+         "aerospike": "Aerospike", "garnet": "Garnet", "valkey": "Valkey", "tikv": "TiKV"}
+TWO_RUNS = "two runs, two engine versions"
 
 plt.rcParams.update({
     "font.family": "sans-serif",
@@ -81,6 +86,21 @@ class Data:
             raise ValueError(f"{series} {cell} {size} {use}: rows from "
                              f"{[r['fleet'] for r in found]}; narrow 'use' in result_fleets.json")
         return found[0] if found else None
+
+    def mixed_engines(self, series: str) -> bool:
+        """TideHunter's line still joins two runs of two engine versions."""
+        return series.startswith("th-rdma") and any(
+            r["series"] == series and TWO_RUNS in r["marks"] for r in self.rows)
+
+    def label(self, series: str) -> str:
+        label = SERIES[series][0] if series in SERIES else TABLE_ONLY[series]
+        return f"{label}; {TWO_RUNS}" if self.mixed_engines(series) else label
+
+    def grouped_tidehunter(self) -> str:
+        """The TideHunter RDMA series that holds grouped reads."""
+        if self.get("th-rdma", cell_name("read", 16, 16, True), 4096, "grouped"):
+            return "th-rdma"
+        return "th-rdma-reloc"
 
 
 def cell_name(op: str, callers: int, batch: int = 1, grouped: bool = False) -> str:
@@ -141,6 +161,18 @@ def log_y(ax):
     ax.yaxis.set_minor_formatter(NullFormatter())
 
 
+def better(ax, note: str):
+    """The panel's better direction: above its top-left corner, as in the paper."""
+    ax.annotate(note, xy=(0, 1), xycoords="axes fraction", xytext=(0, 1.5),
+                textcoords="offset points", ha="left", va="bottom", fontsize=7,
+                color="0.2", annotation_clip=False)
+
+
+def title(ax, text: str):
+    """A panel title above the better-direction mark."""
+    ax.set_title(text, pad=11)
+
+
 def empty_note(ax):
     if not ax.lines:
         ax.text(0.5, 0.5, "no data yet", transform=ax.transAxes, ha="center",
@@ -153,6 +185,7 @@ def legend(fig, data: Data, series: list, size: int, use: str, ncol: int = 4):
         label, colour, marker, face, style = SERIES[s]
         present = any(r["series"] == s and int(r["value_bytes"]) == size
                       and use in r["use"].split() for r in data.rows)
+        label = data.label(s)
         handles.append(Line2D([0], [0], color=colour, marker=marker, markerfacecolor=face,
                               linestyle=style,
                               label=label if present else f"{label}: no data yet"))
@@ -170,32 +203,33 @@ def save(fig, path: Path):
 def fig_reads(data: Data, out: Path):
     series = ["th-rdma", "th-tcp", "th-single", "valkey", "kvrocks", "kvrocks-blob",
               "tikv", "aerospike", "garnet"]
-    fig, axes = plt.subplots(1, 3, figsize=(10, 3.2))
-    for ax, (column, scale, title) in zip(axes, (
-            ("calls_per_s", 1e3, f"thousand reads per second {HIGHER}"),
-            ("p50_us", 1, f"median latency, µs {LOWER}"),
-            ("p99_us", 1, f"99th percentile, µs {LOWER}"))):
+    fig, axes = plt.subplots(1, 3, figsize=(FULL, 3.0))
+    for ax, (column, scale, text, note) in zip(axes, (
+            ("calls_per_s", 1e3, "thousand reads per second", HIGHER),
+            ("p50_us", 1, "median latency (µs)", LOWER),
+            ("p99_us", 1, "99th percentile (µs)", LOWER))):
         for s in series:
             rows = [data.get(s, cell_name("read", c), 4096, "callers") for c in CALLERS]
             line(ax, list(CALLERS), rows, column, scale, s)
         categories(ax, list(CALLERS), [str(c) for c in CALLERS], "callers")
-        ax.set_title(title)
+        title(ax, text)
+        better(ax, note)
         if column != "calls_per_s":
             log_y(ax)
         else:
             ax.set_ylim(bottom=0)
-    legend(fig, data, series, 4096, "callers")
+    legend(fig, data, series, 4096, "callers", ncol=2)
     save(fig, out / "fig-reads-callers.pdf")
 
 
 def fig_writes(data: Data, out: Path):
-    fig, axes = plt.subplots(3, len(CLASSES), figsize=(10, 6.6), sharey="row",
+    fig, axes = plt.subplots(3, len(CLASSES), figsize=(FULL, 6.2), sharey="row",
                              gridspec_kw={"width_ratios": [1.3, 1, 1, 1]})
     for column_index, (durability, series) in enumerate(CLASSES):
-        for row_index, (column, scale, ylabel) in enumerate((
-                ("calls_per_s", 1e3, f"thousand writes/s {HIGHER}"),
-                ("p50_us", 1, f"median, µs {LOWER}"),
-                ("p99_us", 1, f"99th percentile, µs {LOWER}"))):
+        for row_index, (column, scale, ylabel, note) in enumerate((
+                ("calls_per_s", 1e3, "thousand writes per second", HIGHER),
+                ("p50_us", 1, "median (µs)", LOWER),
+                ("p99_us", 1, "99th percentile (µs)", LOWER))):
             ax = axes[row_index][column_index]
             for s in series:
                 rows = [data.get(s, cell_name("write", c), 4096, "callers") for c in CALLERS]
@@ -203,35 +237,37 @@ def fig_writes(data: Data, out: Path):
             categories(ax, list(CALLERS), [str(c) for c in CALLERS],
                        "callers" if row_index == 2 else "")
             if row_index == 0:
-                ax.set_title(f"acknowledged: {durability}")
+                title(ax, durability)
+            better(ax, note)
             if column_index == 0:
                 ax.set_ylabel(ylabel)
             if row_index:
                 log_y(ax)
             empty_note(ax)
     axes[0][0].set_ylim(bottom=0)
-    legend(fig, data, [s for _, group in CLASSES for s in group], 4096, "callers")
+    legend(fig, data, [s for _, group in CLASSES for s in group], 4096, "callers", ncol=2)
     save(fig, out / "fig-writes-callers.pdf")
 
 
 def fig_batches(data: Data, out: Path):
-    series = ["th-rdma-reloc", "th-tcp", "kvrocks", "kvrocks-blob",
+    series = [data.grouped_tidehunter(), "th-tcp", "kvrocks", "kvrocks-blob",
               "aerospike", "garnet", "valkey", "tikv"]
-    fig, axes = plt.subplots(2, 4, figsize=(10, 4.6), sharey=True)
+    fig, axes = plt.subplots(2, 4, figsize=(FULL, 4.4), sharey=True)
     for ax, s in zip(axes.flat, series):
         for grouped, style in ((False, "-"), (True, "--")):
             rows = [data.get(s, cell_name("read", 16, b, grouped), 4096, "grouped")
                     for b in BATCHES]
             line(ax, list(BATCHES), rows, "values_per_s", 1e3, s, linestyle=style)
         categories(ax, list(BATCHES), [str(b) for b in BATCHES], "values per call")
-        ax.set_title(SERIES[s][0].replace("; ", ";\n"))
+        title(ax, SHORT[s] + ("\n(two engine versions)" if data.mixed_engines(s) else ""))
+        better(ax, HIGHER)
         empty_note(ax)
         if ax.lines and all(r is None for r in rows):
             ax.text(0.5, 0.9, "grouped: no data yet", transform=ax.transAxes,
                     ha="center", color="0.45", fontsize=7)
     axes[0][0].set_ylim(bottom=0)
     for ax in axes[:, 0]:
-        ax.set_ylabel(f"thousand values/s {HIGHER}")
+        ax.set_ylabel("thousand values per second")
     fig.legend(handles=[Line2D([0], [0], color="0.3", label="random keys"),
                         Line2D([0], [0], color="0.3", linestyle="--",
                                label="keys written together (grouped)"),
@@ -253,65 +289,83 @@ def size_panel(data: Data, ax, series: list, cell: str, column: str):
 def fig_sizes(data: Data, out: Path):
     series = ["th-rdma", "th-tcp", "th-single", "valkey", "kvrocks", "kvrocks-blob",
               "tikv", "aerospike", "garnet"]
-    fig, axes = plt.subplots(1, 2, figsize=(10, 3.2))
-    for ax, (cell, column, title) in zip(axes, (
-            (cell_name("read", 16), "calls_per_s",
-             f"single reads, 16 callers, thousand/s {HIGHER}"),
+    fig, axes = plt.subplots(1, 2, figsize=(FULL, 3.0))
+    for ax, (cell, column, text) in zip(axes, (
+            (cell_name("read", 16), "calls_per_s", "reads, thousand per second"),
             (cell_name("read", 16, 16), "values_per_s",
-             f"batches of 16, 16 callers, thousand values/s {HIGHER}"))):
+             "batches of 16, thousand values/s"))):
         size_panel(data, ax, series, cell, column)
-        ax.set_title(title)
+        title(ax, text)
+        better(ax, HIGHER)
         ax.set_ylim(bottom=0)
-    legend(fig, data, series, 4096, "sizes")
+    legend(fig, data, series, 4096, "sizes", ncol=2)
     save(fig, out / "fig-sizes-reads.pdf")
 
-    fig, axes = plt.subplots(2, len(CLASSES), figsize=(10, 4.8), sharey="row")
+    fig, axes = plt.subplots(2, len(CLASSES), figsize=(FULL, 4.6), sharey="row")
     for column_index, (durability, group) in enumerate(CLASSES):
         for row_index, (cell, column, ylabel) in enumerate((
-                (cell_name("write", 16), "calls_per_s", f"thousand writes/s {HIGHER}"),
+                (cell_name("write", 16), "calls_per_s", "thousand writes per second"),
                 (cell_name("write", 16, 16), "values_per_s",
-                 f"batch 16: thousand values/s {HIGHER}"))):
+                 "batch 16: thousand values/s"))):
             ax = axes[row_index][column_index]
             size_panel(data, ax, group, cell, column)
             if row_index == 0:
-                ax.set_title(f"acknowledged: {durability}")
+                title(ax, durability)
+            better(ax, HIGHER)
             if column_index == 0:
                 ax.set_ylabel(ylabel)
             empty_note(ax)
     for ax in axes[:, 0]:
         ax.set_ylim(bottom=0)
-    legend(fig, data, [s for _, group in CLASSES for s in group], 4096, "sizes")
+    legend(fig, data, [s for _, group in CLASSES for s in group], 4096, "sizes", ncol=2)
     save(fig, out / "fig-sizes-writes.pdf")
 
 
 def fig_single(data: Data, out: Path):
+    """Single-node against distributed TideHunter at 4 KiB."""
     series = ["th-rdma", "th-tcp", "th-single"]
-    fig, axes = plt.subplots(2, 3, figsize=(10, 5))
-    for ax, (op, title) in zip(axes[0][:2], (("read", f"reads by callers, 4 KiB {HIGHER}"),
-                                             ("write", f"writes by callers, 4 KiB {HIGHER}"))):
+    fig, axes = plt.subplots(2, 3, figsize=(FULL, 4.4))
+    for row_axes, op, noun in ((axes[0], "read", "reads"), (axes[1], "write", "writes")):
+        for ax, column, scale, text, note in (
+                (row_axes[0], "calls_per_s", 1e3, f"thousand {noun} per second", HIGHER),
+                (row_axes[1], "p50_us", 1, f"median {op} latency (µs)", LOWER)):
+            for s in series:
+                rows = [data.get(s, cell_name(op, c), 4096, "callers") for c in CALLERS]
+                line(ax, list(CALLERS), rows, column, scale, s)
+            categories(ax, list(CALLERS), [str(c) for c in CALLERS], "callers")
+            title(ax, text)
+            better(ax, note)
+    for ax, grouped, text in ((axes[0][2], False, "random batches, values"),
+                              (axes[1][2], True, "grouped batches, values")):
         for s in series:
-            rows = [data.get(s, cell_name(op, c), 4096, "callers") for c in CALLERS]
-            line(ax, list(CALLERS), rows, "calls_per_s", 1e3, s)
-        categories(ax, list(CALLERS), [str(c) for c in CALLERS], "callers")
-        ax.set_title(title)
-    ax = axes[0][2]
-    for s in series:
-        rows = [data.get(s, cell_name("read", 16, b), 4096, "batches") for b in BATCHES]
-        line(ax, list(BATCHES), rows, "values_per_s", 1e3, s)
-    categories(ax, list(BATCHES), [str(b) for b in BATCHES], "values per call")
-    ax.set_title(f"random batches, 16 callers, 4 KiB {HIGHER}")
-    for ax, (cell, column, title) in zip(axes[1], (
-            (cell_name("read", 16), "calls_per_s", f"reads, 16 callers {HIGHER}"),
-            (cell_name("read", 16, 16), "values_per_s", f"batches of 16 {HIGHER}"),
-            (cell_name("write", 16), "calls_per_s", f"writes, 16 callers {HIGHER}"))):
-        size_panel(data, ax, series, cell, column)
-        ax.set_title(title)
+            # Distributed TideHunter's grouped reads are in its grouped run.
+            own = data.grouped_tidehunter() if grouped and s == "th-rdma" else s
+            use = "grouped" if grouped else "batches"
+            rows = [data.get(own, cell_name("read", 16, b, grouped), 4096, use)
+                    for b in BATCHES]
+            line(ax, list(BATCHES), rows, "values_per_s", 1e3, own)
+        # 16 reader threads ran for 16 and 64 values only: points, no line.
+        helpers = [(b, data.get("th-single", cell_name("read", 16, b, grouped) + "-w16",
+                                4096, use)) for b in BATCHES]
+        for b, r in helpers:
+            if not r:
+                continue
+            y = float(r["values_per_s"]) / 1e3
+            ax.plot([b], [y], linestyle="none", marker="*", markersize=8, color=ORANGE)
+            if float(r["client_share"]) < 0.95:
+                ax.plot([b], [y], linestyle="none", marker="o", markersize=10,
+                        markerfacecolor="none", markeredgecolor="0.35", markeredgewidth=0.8)
+        categories(ax, list(BATCHES), [str(b) for b in BATCHES], "values per call")
+        title(ax, text + " (thousand/s)")
+        better(ax, HIGHER)
     for ax in axes.flat:
         ax.set_ylim(bottom=0)
-    for ax in axes[:, 0]:
-        ax.set_ylabel("thousand per second")
-    legend(fig, data, series, 4096, "callers", ncol=4)
-    save(fig, out / "fig-single-distributed.pdf")
+    legend(fig, data, series, 4096, "callers", ncol=2)
+    fig.legend(handles=[Line2D([0], [0], color=ORANGE, linestyle="none", marker="*",
+                               markersize=8,
+                               label="single node, 16 reader threads (16 and 64 values)")],
+               loc="outside lower center", frameon=False)
+    save(fig, out / "fig-single-4k.pdf")
 
 
 # --- tables ---
@@ -340,7 +394,7 @@ def table(caption: str, head: list, body: list) -> str:
 
 
 def tables(data: Data) -> str:
-    names = {s: v[0] for s, v in SERIES.items()} | TABLE_ONLY
+    names = {s: data.label(s) for s in [*SERIES, *TABLE_ONLY]}
     # The common data set only; TideHunter's memory-only run has its own table.
     order = ["th-rdma", "th-rdma-reloc", "th-rdma-nofree", "th-tcp", "th-single",
              "valkey", "kvrocks", "kvrocks-blob", "tikv", "aerospike", "garnet"]
@@ -436,9 +490,9 @@ DURABILITY_OF = {"valkey": "synced 1 s", "tikv": "synced log",
                  "aerospike": "process memory", "garnet": "process memory"}
 
 
-def setup_tables(resources: list, planned: list) -> str:
+def setup_tables(data: Data, resources: list, planned: list) -> str:
     """Memory per server and in total; disk use and bytes written."""
-    names = {s: v[0] for s, v in SERIES.items()} | TABLE_ONLY
+    names = {s: data.label(s) for s in [*SERIES, *TABLE_ONLY]}
     memory = {}
     for r in resources:
         key = (names[r["series"]], r["servers"], r["server_memory_gib"],
@@ -492,8 +546,9 @@ DURABILITY_TEXT = (
 STORE_NOTES = (
     "Aerospike reads and writes its files through the page cache (direct-files false). Garnet "
     "did not clean its disk (compaction none, because of garnet issue 2510): 222~GB per server "
-    "after the fill, 4{,}349~GB at the end. TideHunter's write cells ran without relocation, "
-    "so they pay no cleaning. TiKV ran from one client machine that was near its CPU limit. "
+    "after the fill, 4{,}349~GB at the end. Distributed TideHunter over RDMA wrote without "
+    "relocation, so its writes pay no cleaning; single-node TideHunter relocated at 5~\\%, "
+    "which did not keep up. TiKV ran from one client machine that was near its CPU limit. "
     "Valkey has no numbers yet.")
 # Every figure carries the same labels: transport, durability, memory, client limit, and
 # each store's deviations.
@@ -509,9 +564,9 @@ FIGURES = tuple((name, what + " " + LABELS_TEXT) for name, what in (
      "than 4~KiB so far (16 and 64~KiB; batches as sequential gets); its runs use 16 or "
      "64~KiB values, not the 4~KiB setup below."),
     ("fig-sizes-writes", "Writes by value size, one column per durability class."),
-    ("fig-single-distributed", "Distributed TideHunter against single-node TideHunter. The "
-     "single-node 4~KiB runs are not finished, and the distributed store has no 16 or "
-     "64~KiB runs, so no point compares the two yet."),
+    ("fig-single-4k", "Single-node against distributed TideHunter, 4~KiB. Single-node batches "
+     "are sequential gets; the stars spread them over 16 reader threads. Single-node "
+     "writes ran with relocation at 5~\\%, distributed RDMA writes without relocation."),
 ))
 
 
@@ -525,7 +580,7 @@ def draft_tex() -> str:
              r"Rows are not final until each store's row in the fairness audit is complete.", ""]
     for name, caption in FIGURES:
         lines += [r"\begin{figure}[H]\centering",
-                  rf"\includegraphics[width=\linewidth,height=0.72\textheight,keepaspectratio]{{{name}.pdf}}",
+                  rf"\includegraphics[width=\linewidth,height=0.68\textheight,keepaspectratio]{{{name}.pdf}}",
                   rf"\caption{{{caption}}}", r"\end{figure}", r"\clearpage", ""]
     lines += [r"\section*{Tables}",
               r"$^{\ast}$ client share below 95~\%; $^{1}$ one round only. " + SETUP,
@@ -593,7 +648,7 @@ def main() -> int:
         resources = list(csv.DictReader(f))
     listed = json.loads(args.list.read_text())
     (args.out / "tables.tex").write_text(
-        setup_tables(resources, listed["planned_memory"]) + tables(data))
+        setup_tables(data, resources, listed["planned_memory"]) + tables(data))
     (args.out / "draft.tex").write_text(draft_tex())
     (args.out / "gaps.md").write_text(gaps(data))
     print(f"wrote figures, tables.tex, draft.tex and gaps.md to {args.out}")

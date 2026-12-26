@@ -57,6 +57,12 @@
         "C4096-garnet": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["no disk cleaning (compaction none; garnet#2510)"], "freed": "0: no compaction"}
       }
     },
+    "out-msingle-1055": {
+      "why": "single-node 4 KiB, all cells 3 rounds and 30 min overwrite, snapshot thread (b334345f), 0 errors",
+      "cases": {
+        "C4096-tidehunter-single": {"store": "TideHunter single-node", "transport": "none (one process)", "series": "th-single", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["one machine, reference", "relocation at 5 % does not keep up"], "freed": "about 86 GB in 30 min"}
+      }
+    },
     "out-msingle-large-1053": {
       "why": "single-node 16 and 64 KiB with the snapshot thread fix (b334345f)",
       "cases": {
@@ -95,14 +101,18 @@
     "out-mreloc-tcp-0822": "TideHunter TCP over eth0 (before 2800ada5)",
     "out-mreloc-tcp-0924": "TideHunter TCP before 2800ada5",
     "out-mtikv-two-0104": "stopped before any VM",
-    "out-mtikv-two-0320": "failed after its fill"
+    "out-mtikv-two-0320": "failed after its fill",
+    "out-mvalkey-1248": "main case failed: a read hung 60 s in the read-back; only the process sweep"
   },
   "pending": {
-    "out-mvalkey-1248": "Valkey 87.9M keys on z4m-highmem-32: process-count sweep done, matrix running",
-    "out-msingle-1055": "single-node 4 KiB, running",
-    "out-msingle-1k-1134": "single-node 1 KiB, running"
+    "out-msingle-1k-1134": "single-node 1 KiB, running",
+    "tidehunter-main": "TideHunter RDMA full matrix on the current engine (replaces m01-1329 and mreloc-tcp-0537)",
+    "tidehunter-tcp": "TideHunter over TCP, full matrix (replaces mreloc-tcp-1011)",
+    "tikv-two": "TiKV with two client machines",
+    "valkey": "Valkey relaunch on z4m-highmem-32"
   },
   "excluded": {
+    "out-mreloc-tcp-loss-1339": "TCP stall diagnosis with settings changed live, not a matrix",
     "out-mkvrocks-lean-2100": "one-round check of the lean client, superseded by mmemory-kvrocks-2247",
     "out-mkvrocks-tune-0945": "tuning sweep, no matrix"
   }
