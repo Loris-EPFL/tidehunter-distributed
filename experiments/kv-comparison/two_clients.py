@@ -25,6 +25,8 @@ SUM_FIELDS = ("offered", "completed", "succeeded", "rejected",
               "timeouts_or_unknown_mutations", "errors_or_wrong_values")
 # Of `report::Histogram`: 2^7 buckets per power of two.
 SUB_BUCKET_BITS = 7
+# What the client needs of the case's environment on either machine.
+LIBRARY_VARIABLES = ("LD_LIBRARY_PATH", "FDB_CLIENT_LIB_DIR", "FDB_CLIENT_LIB_PATH")
 
 
 def split_callers(callers):
@@ -224,9 +226,14 @@ class Client:
     def __init__(self, machine, config, log, environment, events, index):
         self.machine, self.log = machine, log
         work = shlex.quote(machine.work)
-        machine.run(f"mkdir -p {work}")
+        # The client refuses an output directory left by an earlier attempt.
+        machine.run(f"rm -rf {work}/result && mkdir -p {work}")
         machine.run(f"cat > {work}/config.json", input=json.dumps(config, indent=2, sort_keys=True))
-        command = (f"ulimit -n $(ulimit -Hn) && exec {shlex.quote(machine.binary)} "
+        # A remote shell gets none of this process's environment, and the
+        # binary finds its libraries through it.
+        exports = "".join(f"{key}={shlex.quote(environment[key])} "
+                          for key in LIBRARY_VARIABLES if key in environment)
+        command = (f"ulimit -n $(ulimit -Hn) && exec env {exports}{shlex.quote(machine.binary)} "
                    f"--config {work}/config.json --output {work}/result")
         self.process = subprocess.Popen(machine.argv(command), stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=log,
