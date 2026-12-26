@@ -54,7 +54,7 @@ COMPARISON = {
     "rdmabuf_count": 410,                        # shipped 1024 x 4 MB
     "big_rdmabuf_count": 26,                     # shipped 64 x 64 MB
     "hot_chunk_cache": "6400MB",                 # shipped 4 GB
-    "server_memory_mib": 16 * 1024,
+    "server_memory_mib": 40 * 1024,              # as every store (store_trial.SERVER_MEMORY_MIB)
     "server_cpus": 16,
     "client_connections": 8,                     # demo 2
     "client_requests_per_server": 32,            # demo admin_cli 2
