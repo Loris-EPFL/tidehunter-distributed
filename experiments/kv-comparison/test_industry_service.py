@@ -77,7 +77,7 @@ class IndustryAdmissionTests(unittest.TestCase):
                 "entrypoint": ["/app/GarnetServer"], "state": {"Running": True},
                 "name": "/owned", "labels": {"owner": "abc"},
                 "cgroup_limits": {"Memory": 2048 * 1024**2, "MemorySwap": 2048 * 1024**2, "NanoCpus": 2_000_000_000},
-                "repo_digests": [image.split(":")[0] + "@" + image.split("@")[1]],
+                "repo_digests": [image.split(":2.2.15")[0] + "@" + image.split("@")[1]],
                 "mounts": [{"Type": "bind", "Source": "/tmp/owned/data", "Destination": "/data", "RW": True}]}
         service.admit_runtime("garnet", [item], config)
         for field in ("mount", "argv", "image"):

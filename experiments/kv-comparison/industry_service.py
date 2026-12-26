@@ -138,7 +138,7 @@ def evidence(backend, endpoints, complete=True, ack_contract="synced"):
 def admit_runtime(backend, runtime, config):
     """Validate an observed cloud container receipt, not a caller-supplied tier assertion."""
     images = {
-        "garnet": "ghcr.io/microsoft/garnet:2.2.5@sha256:ef84a729cc054b048d8ed17113475890dc6389a8ea8725c34771efe785841137",
+        "garnet": "ghcr.io/microsoft/garnet:2.2.15@sha256:f6d69d6a298794a98760f2e0fd06ab9f4787aea85a1058d78dd8946f9a68405f",
         "kvrocks": "apache/kvrocks:2.17.0@sha256:a1e99b3653fb900d5a17b80a9487f74079edc6d5e9b70e3103c01cbfc0d5146a",
     }
     if backend not in images or config.get("backend") != backend or config.get("index") not in range(5):
