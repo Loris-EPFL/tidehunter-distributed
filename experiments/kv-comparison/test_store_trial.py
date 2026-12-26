@@ -714,6 +714,10 @@ class LaunchableFleets(unittest.TestCase):
             for job in next_fleet_campaign.fleet_cells(fleet["selection"]):
                 with self.subTest(fleet=fleet["key"], case=job["case_id"]):
                     fair_campaign.admit_reviewed_case(job)
+                    # TideHunter refuses a batch wider than it admits, the fill's too.
+                    if "batch_limits" in job:
+                        self.assertGreaterEqual(job["batch_limits"]["max_operations"],
+                                                job.get("preload_batch", 1))
 
 
 class CloudHost:

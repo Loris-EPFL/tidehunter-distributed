@@ -320,9 +320,9 @@ def case_seconds(keys, floor, cells):
 
 
 def batch_limits(value_size, cells):
-    """TideHunter's admitted batch: the widest one the cells send."""
+    """TideHunter's admitted batch: the widest one the cells or the fill send."""
     widest = max((cell.get("batch_size") or 1 for cell in cells), default=1)
-    widest = max(widest, 32)
+    widest = max(widest, GROUP_KEYS if value_size == GROUPED_VALUE_SIZE else 32)
     return {"max_operations": widest,
             "max_encoded_bytes": max(3 * 1024**2, (value_size + 2 * KEY_BYTES) * widest + 4096)}
 
