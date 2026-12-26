@@ -11,6 +11,9 @@ from gcp_runtime import LOCAL_SSD_COUNTS
 DEFAULT_MACHINE = 'z4m-highmem-16'
 # At most this many machines may be active over all runs at once.
 MAX_ACTIVE_MACHINES = 12
+# The Z4M family's local SSD quota in us-central1 (168,000 GB of 14,000 GB
+# each), which the regional quota API does not list.
+MAX_ACTIVE_LOCAL_SSDS = 12
 
 
 def application_hosts(spec):

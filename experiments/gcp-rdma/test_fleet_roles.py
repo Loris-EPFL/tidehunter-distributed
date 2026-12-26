@@ -35,6 +35,14 @@ class FleetRoles(unittest.TestCase):
         self.assertIsNone(fleet_roles.choose_roles(
             dict(servers, s2='h1'), types, APP, BIG, 1, 1))
 
+    def test_more_than_twelve_local_ssds_are_refused(self):
+        quotas = [{'metric': name, 'limit': 10**9, 'usage': 0}
+                  for name in ('CPUS', 'LOCAL_SSD_TOTAL_GB', 'INSTANCES')]
+        valkey = fleet_roles.shape([APP, BIG, BIG, BIG])
+        gcp_lease.check_quota(quotas, [valkey, fleet_roles.shape([APP] * 5)])
+        with self.assertRaisesRegex(ValueError, 'SSDs'):
+            gcp_lease.check_quota(quotas, [valkey, fleet_roles.shape([APP] * 6)])
+
     def test_more_than_twelve_machines_are_refused(self):
         quotas = [{'metric': name, 'limit': 10**9, 'usage': 0}
                   for name in ('CPUS', 'LOCAL_SSD_TOTAL_GB', 'INSTANCES')]
