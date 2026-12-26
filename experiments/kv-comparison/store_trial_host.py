@@ -773,7 +773,7 @@ def resident(request):
     root = Path(request["root"])
     page = os.sysconf("SC_PAGE_SIZE")
     files = file_bytes = resident_bytes = 0
-    for path in sorted(root.rglob("wal_*")):
+    for path in sorted(root.rglob("wal_*") if not request.get("device_only") else ()):
         size = path.stat().st_size
         if not size:
             continue

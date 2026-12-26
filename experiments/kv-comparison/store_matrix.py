@@ -310,9 +310,12 @@ def _window_steps(job):
         for arm, memory in WINDOW_MEMORY_ARMS]
     job["rereads"].append({"archive_io_queues": None, "queues": "readback", "relocation": None,
                            "cells": [cell("read", 16, 30)]})
-    reads = [cell("read", 16, 30, batch=16), cell("read", 16, 30, batch=64), cell("read", 64, 30)]
+    reads = [cell("read", 1, 30, batch=64), cell("read", 16, 30, batch=16),
+             cell("read", 16, 30, batch=64), cell("read", 64, 30)]
     job["rereads"][:0] = [
         {"archive_io_queues": queues, "queues": arm, "relocation": None,
+         # What the owners' devices read in each cell.
+         "device_reads": True,
          "remote_overrides": {"live_nvme": {"max_inflight_bytes": WINDOW_INFLIGHT_BYTES,
                                             "archive_queue_size": 64}},
          "cells": [{**found, "name": f"{found['name']}-{arm}-r{repeat}"}

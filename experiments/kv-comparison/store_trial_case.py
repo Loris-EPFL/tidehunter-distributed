@@ -674,6 +674,20 @@ def resident_cells(samples, names, owner_bytes):
     return found
 
 
+def device_reads(samples, names):
+    """Per cell of one session, the bytes each owner's device read in it, from
+    `samples` as `resident_cells` takes them; `None` where a side is missing."""
+    found = {}
+    for number, name in enumerate(names):
+        before = next((rows for done, rows in reversed(samples) if done <= number), None)
+        after = next((rows for done, rows in samples if done > number), None)
+        found[name] = None if before is None or after is None else [
+            None if new["device_read_bytes"] is None
+            else new["device_read_bytes"] - old["device_read_bytes"]
+            for old, new in zip(before, after)]
+    return found
+
+
 class Hosts:
     """The store actions on the application host (-1) and the storage hosts."""
 
@@ -1043,20 +1057,29 @@ def run_case(controller, job, api_module):
 
         samples = {}
 
-        def sample_resident(result, finished):
+        def sample_resident(result, finished, device_only=False):
             taken = samples.setdefault(result, [])
             if not taken or taken[-1][0] != finished:
                 root = str(Path(controller.config["fleet"]["data_root"]) / "cells" / job["case_id"])
-                taken.append((finished, [hosts.call(index, "resident", root=root)
+                taken.append((finished, [hosts.call(index, "resident", root=root,
+                                                    device_only=device_only)
                                          for index in range(len(hosts.servers))]))
+
+        def session_of(result):
+            """The session of the job whose client writes to `result`."""
+            return next((again for again in job.get("rereads", ())
+                         if re.sub(r"-(retry|restart\d+)$", "", result.parent.name)
+                         == f"reread-a{again['queues']}"), {})
 
         def each_row(result):
             """Export finished cells; in the first cell of a session, look at the
             hosts' memory and the stores' unfinished work; in a long cell, at the
             disk use."""
             export_cells(result)
-            if job.get("prove_resident") and measuring(result):
-                sample_resident(result, len(cells_so_far(result)))
+            if measuring(result) and (job.get("prove_resident")
+                                      or session_of(result).get("device_reads")):
+                sample_resident(result, len(cells_so_far(result)),
+                                device_only=not job.get("prove_resident"))
             judge_activity(result)
             if result not in rows_started and measuring(result):
                 rows_started.add(result)
@@ -1226,6 +1249,11 @@ def run_case(controller, job, api_module):
                 if marked := sorted(name for name, row in rows.items() if row["marked"]):
                     print(f"store-trial {job['case_id']}: not served from the page cache: "
                           + ", ".join(marked), flush=True)
+            if again.get("device_reads") and samples:
+                result = list(samples)[-1]
+                sample_resident(result, len(cells_so_far(result)), device_only=True)
+                receipt.setdefault("device_reads", {}).update(
+                    device_reads(samples.pop(result), [cell["name"] for cell in found]))
             cells += found
             planned += [cell["name"] for cell in found]
             if job.get("worker_sweep") and isinstance(again.get("server_config"), dict) and found:
