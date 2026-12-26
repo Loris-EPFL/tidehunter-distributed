@@ -253,8 +253,9 @@ def reread(controller, job, again, options, floors, directory, environment, each
     """Reopen the database as `again` (an entry of `job["rereads"]`) says and
     run its cells. `each_tick(result)` runs while the client does.
 
-    Returns their results. A queue count other than the wanted one, a wrong
-    value or a failed call stops the case.
+    Returns their results. A wrong value or a failed call stops the case; a
+    queue count or a write window other than the wanted one marks the results
+    with `arm_check_failed`: the data and the errors of those cells are clean.
     """
     queues, cells = again["queues"], again["cells"]
     directory.mkdir()
@@ -278,6 +279,12 @@ def reread(controller, job, again, options, floors, directory, environment, each
     judged = Judge(directory / "result", floors)
     observed = []
     raised = []
+    failed_checks = []
+
+    def arm_check(problem):
+        if problem not in failed_checks:
+            failed_checks.append(problem)
+            print(f"store-trial {job['case_id']}: {directory.name}: {problem}", flush=True)
 
     # The cells are judged after the client ended: it stops itself at a failed
     # call, and only a client that ended on its own has written its last counts.
@@ -290,12 +297,12 @@ def reread(controller, job, again, options, floors, directory, environment, each
                                else store_trial.DEFAULT_ARCHIVE_IO_QUEUES),
                 tcp_archive_queues=count)
             if wrong:
-                raise RuntimeError("NVMe queues differ from the plan: " + "; ".join(wrong))
+                arm_check("NVMe queues differ from the plan: " + "; ".join(wrong))
             if controllers["archive"] >= SERVER_HOSTS:
                 observed.append(controllers)
         # The archive queues are opened before any read.
         if remote and not observed and measuring(directory / "result"):
-            raise RuntimeError(f"a cell started without the {queues} archive I/O queues")
+            arm_check(f"a cell started without the {queues} archive I/O queues")
         each_tick(directory / "result")
         if job.get("write_memory") and not raised and measuring(directory / "result"):
             done = len(cells_so_far(directory / "result"))
@@ -310,15 +317,27 @@ def reread(controller, job, again, options, floors, directory, environment, each
     judged()
     if wanted := again.get("remote_overrides", {}).get("target_inflight"):
         manifest = json.loads((directory / "result/manifest.json").read_text())
-        found = manifest["backend_info"]["configuration"].get("target_inflight")
-        if found != wanted:
-            raise RuntimeError(f"write window: planned {wanted}, running {found}")
+        if problem := window_problem(wanted, config, manifest):
+            arm_check(problem)
     if remote and not observed:
-        raise RuntimeError(f"the {queues} archive I/O queues were never observed")
+        arm_check(f"the {queues} archive I/O queues were never observed")
     found = json.loads((directory / "result/cells.json").read_text())
     if [cell["name"] for cell in found] != [cell["name"] for cell in cells]:
         raise RuntimeError("the reopened database has cells without a result")
+    if failed_checks:
+        found = [{**cell, "arm_check_failed": "; ".join(failed_checks)} for cell in found]
     return found
+
+
+def window_problem(wanted, config, manifest):
+    """Why a session did not run with `wanted` writes under way to one owner, or
+    `None`: what its config asked for and what its client says it opened with.
+    The engine counts no value of its own for it."""
+    asked = config["backend"]["options"]["external_remote_config"].get("target_inflight")
+    opened = manifest["backend_info"]["configuration"].get("client", {}).get("target_inflight")
+    if (asked, opened) == (wanted, wanted):
+        return None
+    return f"write window: planned {wanted}, asked {asked}, opened with {opened}"
 
 
 # The one refusal a reopen is tried again for: an owner's kernel had no
@@ -1266,17 +1285,27 @@ def run_case(controller, job, api_module):
             if wanted := again.get("link"):
                 for index in (-1, *range(len(hosts.servers))):
                     hosts.call(index, "link", role="link", **wanted)
-            if wanted := again.get("client_link"):
-                receipt.setdefault("client_links", {})[str(again["queues"])] = hosts.call(
-                    -1, "link", role="link", **wanted)
-            if wanted := again.get("server_link"):
-                if wanted == "best-link":
-                    wanted = link_settings[chosen_link]
-                rows = [hosts.call(index, "link", role="link", **wanted)
-                        for index in range(len(hosts.servers))]
-                if controller.local_mode is None and any("skipped" in row for row in rows):
-                    raise RuntimeError(f"no data interface for the server settings: {rows}")
-                receipt.setdefault("server_link", {})[path.name] = rows
+            try:
+                if wanted := again.get("client_link"):
+                    receipt.setdefault("client_links", {})[str(again["queues"])] = hosts.call(
+                        -1, "link", role="link", **wanted)
+                if wanted := again.get("server_link"):
+                    if wanted == "best-link":
+                        wanted = link_settings[chosen_link]
+                    rows = [hosts.call(index, "link", role="link", **wanted)
+                            for index in range(len(hosts.servers))]
+                    if controller.local_mode is None and any("skipped" in row for row in rows):
+                        raise RuntimeError(f"no data interface for the server settings: {rows}")
+                    receipt.setdefault("server_link", {})[path.name] = rows
+            except RuntimeError as error:
+                if "link_arm" not in again:
+                    raise
+                # An arm whose queueing the hosts refuse is not run.
+                receipt.setdefault("reread_errors", {})[str(again["queues"])] = str(error)[:2000]
+                print(f"store-trial {job['case_id']}: arm not run: {error}", flush=True)
+                if wanted := again.get("client_link_after"):
+                    hosts.call(-1, "link", role="link", **wanted)
+                continue
 
             def session(plan, path):
                 job_here = job
@@ -1317,6 +1346,9 @@ def run_case(controller, job, api_module):
             if again.get("settle"):
                 # What the step left behind: compaction state and write stalls.
                 receipt.setdefault("compaction_after", {})[path.name] = hosts.servers_call("compaction")
+            if failed := sorted({cell["arm_check_failed"] for cell in found
+                                 if "arm_check_failed" in cell}):
+                receipt.setdefault("reread_errors", {})[str(again["queues"])] = "; ".join(failed)
             if over := over_plan_at_start(receipt.get("memory_over_plan", {}), path.name):
                 # A store with more memory than planned read what the others
                 # have to fetch from the device: the block's rows do not count.
@@ -1345,7 +1377,8 @@ def run_case(controller, job, api_module):
                     device_reads(samples.pop(result), [cell["name"] for cell in found]))
             cells += found
             planned += [cell["name"] for cell in found]
-            if job.get("worker_sweep") and isinstance(again.get("server_config"), dict) and found and not over:
+            sound = not (over or failed)
+            if job.get("worker_sweep") and isinstance(again.get("server_config"), dict) and found and sound:
                 worker_scores[again["server_config"]["workers"]] = geometric_mean(
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]
                     for cell in found if cell.get("exposure_ns"))
@@ -1363,14 +1396,14 @@ def run_case(controller, job, api_module):
                     if line.startswith(("lookup_mcs_count", "wal_mmap_bytes"))]
             if wanted := again.get("client_link_after"):
                 hosts.call(-1, "link", role="link", **wanted)
-            if "link_arm" in again and found and not over:
+            if "link_arm" in again and found and sound:
                 arm = again["link_arm"]
                 link_rates[arm], link_settings[arm] = rates_by_cell(found, arm), again["server_link"]
                 if stalled(found):
                     stalled_arms.add(arm)
                 receipt["link_rates"] = link_rates
                 receipt["stalled_arms"] = sorted(stalled_arms)
-            if "variant" in again and found and not over:
+            if "variant" in again and found and sound:
                 variant_scores[again["variant"]] = (geometric_mean(
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]
                     for cell in found if cell.get("exposure_ns")), again["server_settings"])

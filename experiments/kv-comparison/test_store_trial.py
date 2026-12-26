@@ -278,6 +278,12 @@ class Memory(unittest.TestCase):
         self.assertIn("host 1", problems[0])
         self.assertEqual(store_trial_case.memory_problems([(0, 80 * 1024, row)]), [])
 
+    def test_the_write_window_is_read_from_the_manifest_of_a_real_session(self):
+        found = json.loads((Path(__file__).parent / "testdata/window_w2a.json").read_text())
+        check = store_trial_case.window_problem
+        self.assertIsNone(check(2, found["config"], found["manifest"]))
+        self.assertIn("opened with 2", check(4, found["config"], found["manifest"]))
+
     def test_a_session_whose_store_began_over_its_plan_is_found_with_its_retry(self):
         marks = {"in the first row of reread-a8-retry": ["host 1: over"],
                  "in the first row of reread-a80": ["host 2: over"],
