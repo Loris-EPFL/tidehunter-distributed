@@ -51,8 +51,9 @@ pub(super) struct ExtentQueue {
     /// Hard bound on `pending.len()`, at least two (a run at the back must be
     /// able to close behind an older head). Sized from the snapshot interval by
     /// [`crate::distributed::hybrid::loader::allocation_capacity`]: the queue
-    /// spans exactly one store interval, so a cap hit is evidence that the index
-    /// is falling behind the owners; it costs replay precision, never a loss.
+    /// spans one store interval counted in 4 KiB frames, while an entry is one
+    /// batch, so small packed batches can reach the cap without the index being
+    /// behind; a cap hit costs replay precision, never a loss.
     capacity: usize,
     /// Extents not yet below a drained target, in offset order.
     pending: VecDeque<Extent>,
@@ -100,6 +101,7 @@ impl ExtentQueue {
         // Frames are recorded in the order the owner wrote them: the head is
         // the lowest start, and a run keeps the start of its first extent.
         debug_assert!(self.pending.back().is_none_or(|last| last.offset < offset));
+        let was_empty = self.pending.is_empty();
         let full = self.pending.len() >= self.capacity;
         match self.pending.back_mut() {
             Some(run) if full => {
@@ -110,8 +112,11 @@ impl ExtentQueue {
         }
         // Publish the start before the end: a reader that sees the new tail must
         // also see this store. Without it `fronts()` would narrow to the tail
-        // above this extent when the queue was empty.
-        self.publish_head();
+        // above this extent when the queue was empty. The head of a non-empty
+        // queue does not change here.
+        if was_empty {
+            self.publish_head();
+        }
         self.view
             .publish_outstanding(self.stream, len_u32(self.pending.len()));
         self.view.publish_tail(self.stream, end);

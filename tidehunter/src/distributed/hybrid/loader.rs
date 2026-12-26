@@ -868,8 +868,7 @@ impl Loader for HybridLoader {
     }
 }
 
-/// Sentinel for an unset offset: an empty stream's front, or a cleared
-/// dropped floor.
+/// Sentinel for an unset offset: an empty stream's front.
 pub(crate) const UNSET_OFFSET: u64 = u64::MAX;
 
 /// Per-stream allocation queue capacity for one snapshot interval.

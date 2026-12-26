@@ -1164,7 +1164,7 @@ pub struct RecoveryStats {
     /// Batches below the loaded region's cut that replay read again and did not
     /// apply, because the stored blobs already hold them. Sources: the
     /// per-stream fragment floor, a retained generation with no stored row
-    /// (replayed from offset 0), the dropped floor at the extent-queue cap, and
+    /// (replayed from offset 0), the start of a merged run at the extent-queue cap, and
     /// an older-generation row carried forward. Not part of `tail_batches`.
     pub below_cut_skipped: u64,
     /// Per-open credential parsing/configuration, before parallel connections.
