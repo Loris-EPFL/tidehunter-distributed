@@ -324,9 +324,19 @@ SIZE_SETTINGS = {
 
 def _sizes(stores, sizes):
     """Each store's matrix at sizes other than 4 KiB, in one fleet."""
+    def fields(store, cells):
+        if store != "tidehunter":
+            return {}
+        # Its overwrites run with relocation passes beside them, after the
+        # reads. The single-node line gets its own sessions (`_split_single`).
+        reads = sum(1 for found in cells if not (found["mix"]["put"] or found["mix"]["put_batch"])
+                    and found["name"] != store_trial.RECENT_READ["name"])
+        return {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
+                               "after_cells": reads}}
+
     def cases():
         return tuple((store, store, keys_of(store, size), cells_of(size, store),
-                      {"value_size": size}, ())
+                      {"value_size": size, **fields(store, cells_of(size, store))}, ())
                      for store in stores for size in sizes if store in stores_of(size))
     return sizes[0], cases
 
@@ -350,7 +360,16 @@ SIZE_CASES = {
     "valkey-1k": _sizes(("valkey",), (1024,)),
     "valkey-256": _sizes(("valkey",), (256,)),
     "valkey-large": _sizes(("valkey",), LARGE_SIZES),
+    "tidehunter-1k": _sizes(("tidehunter",), (1024,)),
+    "tidehunter-256": _sizes(("tidehunter",), (256,)),
+    "tidehunter-large": _sizes(("tidehunter",), LARGE_SIZES),
+    "single-1k": _sizes(("tidehunter-single",), (1024,)),
+    "single-256": _sizes(("tidehunter-single",), (256,)),
+    "single-large": _sizes(("tidehunter-single",), LARGE_SIZES),
 }
+# The single-node line's machines, as at 4 KiB.
+CUSTOM_FLEET_FIELDS.update({name: {"hosts": FLEET_VMS["single"], "owners": 1, "backend": "native"}
+                            for name in SIZE_CASES if name.startswith("single-")})
 # Cases one client machine cannot drive (TiKV's costs about 65 us a call), and
 # servers that need the large machine (Valkey's data set in memory, the same
 # servers at every size).

@@ -67,6 +67,12 @@
    "fair_store_matrix_valkey-1k": "NOT approved until the best settings of the store's 4 KiB run are in store_matrix.SIZE_SETTINGS. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_matrix_valkey-256": "NOT approved until the best settings of the store's 4 KiB run are in store_matrix.SIZE_SETTINGS. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_matrix_valkey-large": "NOT approved until the best settings of the store's 4 KiB run are in store_matrix.SIZE_SETTINGS. Real spending of the whole store comparison stays at most USD 2000.",
+   "fair_store_matrix_tidehunter-1k": "Approved by Main for the user (2026-12-26): tidehunter-1k, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2000.",
+   "fair_store_matrix_tidehunter-256": "Approved by Main for the user (2026-12-26): tidehunter-256, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2000.",
+   "fair_store_matrix_tidehunter-large": "Approved by Main for the user (2026-12-26): tidehunter-large, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2000.",
+   "fair_store_matrix_single-1k": "Approved by Main for the user (2026-12-26): single-1k, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2000.",
+   "fair_store_matrix_single-256": "Approved by Main for the user (2026-12-26): single-256, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2000.",
+   "fair_store_matrix_single-large": "Approved by Main for the user (2026-12-26): single-large, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_trial": "Approved by the user on 2026-12-25. Ceiling of the 3 h window on four z4m-highmem-16: USD 48.34; one window."
   },
   "selection_caps": {
@@ -265,6 +271,30 @@
    "fair_store_matrix_valkey-large": {
     "cap_usd": 2000.0,
     "watch_stop_usd": 0.0
+   },
+   "fair_store_matrix_tidehunter-1k": {
+    "cap_usd": 2000.0,
+    "watch_stop_usd": 2000.0
+   },
+   "fair_store_matrix_tidehunter-256": {
+    "cap_usd": 2000.0,
+    "watch_stop_usd": 2000.0
+   },
+   "fair_store_matrix_tidehunter-large": {
+    "cap_usd": 2000.0,
+    "watch_stop_usd": 2000.0
+   },
+   "fair_store_matrix_single-1k": {
+    "cap_usd": 2000.0,
+    "watch_stop_usd": 2000.0
+   },
+   "fair_store_matrix_single-256": {
+    "cap_usd": 2000.0,
+    "watch_stop_usd": 2000.0
+   },
+   "fair_store_matrix_single-large": {
+    "cap_usd": 2000.0,
+    "watch_stop_usd": 2000.0
    },
    "fair_store_trial": {
     "cap_usd": 48.34,
