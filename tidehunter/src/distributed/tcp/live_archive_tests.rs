@@ -3,6 +3,7 @@ use crate::distributed::nvmeof::LiveQueueGeometry;
 use crate::distributed::nvmeof::live_pool::{
     ControllerBudgetExhausted, ControllerResourceBudget, controller_resources,
 };
+use crate::distributed::nvmeof::target_accounting::ArchiveBudget;
 use crate::distributed::tcp::live_client::LiveClientConfig;
 use crate::distributed::tcp::live_wire::FencePrepareReport;
 
@@ -69,8 +70,8 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
     for plan in &plans {
         assert_eq!(
             plan.geometry,
-            geometry(8, 64),
-            "a 16 CPU host reads with eight archive queues"
+            geometry(16, 64),
+            "a 16 CPU host reads with sixteen archive queues"
         );
         assert_eq!(plan.archive_shards, 1, "1024 files fit one shard");
         assert_eq!(
@@ -78,9 +79,13 @@ fn worked_example_fits_the_irdma_budget_with_the_reconnect_reserve() {
             "the current write geometry is unchanged"
         );
     }
-    // 8 x 64 uses 9920 MR and 104 QP. MRs only need less depth; QPs need
-    // fewer queues, at depth 32.
+    // 16 x 64 uses 12928 MR and 152 QP; below that the plan is the one of
+    // eight queues. 8 x 64 uses 9920 MR and 104 QP. MRs only need less depth;
+    // QPs need fewer queues, at depth 32.
     let cases = [
+        ((12928, 152), geometry(16, 64)),
+        ((12927, 152), geometry(8, 64)),
+        ((16383, 151), geometry(8, 64)),
         ((9920, 104), geometry(8, 64)),
         ((9919, 104), geometry(8, 32)),
         ((16383, 103), geometry(7, 32)),
@@ -137,7 +142,7 @@ fn the_writer_shares_the_controllers_left_in_the_budget() {
         let reports: Vec<_> = (0..owners).map(|_| report(0, 1)).collect();
         plan(&reports, &config(write), irdma()).expect("fits")[0].writer_subsystems
     };
-    assert_eq!(subsystems(1), 24);
+    assert_eq!(subsystems(1), 23);
     assert_eq!(subsystems(5), 4);
     assert_eq!(subsystems(10), 2);
     let tcp = plan(&[report(0, 1)], &config(write), None).expect("no budget");
@@ -160,7 +165,7 @@ fn cpu_queue_count_is_a_soft_preference() {
                 + plan.archive_shards * (plan.geometry.io_queues + 1)
         })
         .sum();
-    assert_eq!(queues, 70, "the worked example has 70 connected queues");
+    assert_eq!(queues, 110, "the worked example has 110 connected queues");
     assert!(queues > 16, "the queue count exceeds the CPU count");
 }
 
@@ -235,7 +240,7 @@ fn configured_archive_read_io_cap_lowers_the_geometry() {
         .expect("a cap above the base geometry does not raise it");
     assert_eq!(
         plans[0].geometry,
-        geometry(8, 64),
+        geometry(16, 64),
         "a cap above the default does not raise it"
     );
 }
@@ -271,15 +276,18 @@ fn rdma_like_limit_refuses_before_any_connect() {
 }
 
 #[test]
-fn rdma_default_reads_with_up_to_eight_archive_queues() {
+fn rdma_default_reads_with_up_to_sixteen_archive_queues() {
     // (write queues, host CPUs, archive queues, archive depth)
     let cases = [
-        (4, 16, 8, 64),
+        (4, 32, 16, 64),
+        (4, 16, 16, 64),
+        (4, 12, 12, 64),
         (4, 8, 8, 64),
         (4, 6, 6, 64),
         (4, 2, 4, 128),
         (1, 1, 1, 128),
-        (12, 16, 12, 64),
+        (12, 16, 16, 64),
+        (12, 8, 12, 64),
     ];
     for (write, cpus, io_queues, queue_size) in cases {
         assert_eq!(
@@ -297,7 +305,7 @@ fn explicit_archive_settings_win_over_the_rdma_default() {
         (Some(2), None, None, geometry(2, 128)),
         (Some(8), None, None, geometry(8, 64)),
         (Some(16), Some(128), None, geometry(16, 128)),
-        (None, Some(32), None, geometry(8, 32)),
+        (None, Some(32), None, geometry(16, 32)),
         (None, None, Some(4), geometry(4, 128)),
         (None, None, Some(5), geometry(5, 64)),
         (Some(8), None, Some(2), geometry(2, 128)),
@@ -338,8 +346,8 @@ fn budget_gate_gives_up_archive_depth_before_queues() {
         (
             geometry(4, 128),
             [
-                (1, geometry(4, 128), geometry(8, 64)),
-                (5, geometry(4, 128), geometry(8, 64)),
+                (1, geometry(4, 128), geometry(16, 64)),
+                (5, geometry(4, 128), geometry(16, 64)),
                 (9, geometry(4, 128), geometry(8, 32)),
                 (10, geometry(4, 128), geometry(8, 32)),
                 (11, geometry(4, 128), geometry(3, 32)),
@@ -350,9 +358,9 @@ fn budget_gate_gives_up_archive_depth_before_queues() {
         (
             geometry(4, 32),
             [
-                (1, geometry(4, 32), geometry(8, 64)),
-                (5, geometry(4, 32), geometry(8, 64)),
-                (9, geometry(4, 32), geometry(8, 64)),
+                (1, geometry(4, 32), geometry(16, 64)),
+                (5, geometry(4, 32), geometry(16, 64)),
+                (9, geometry(4, 32), geometry(16, 64)),
                 (10, geometry(4, 32), geometry(8, 64)),
                 (11, geometry(4, 32), geometry(8, 64)),
                 (12, geometry(4, 32), geometry(8, 64)),
@@ -414,27 +422,97 @@ fn many_archive_shards_can_leave_a_writer_one_spare_subsystem() {
     }
 }
 
-/// With at most one archive shard per owner the default leaves the writers no
-/// less room than 4 archive queues of 128.
+/// The default takes sixteen queues only while each writer keeps the live
+/// subsystem, the next one and one more, or all that eight queues leave it.
+/// Otherwise it is exactly the plan of eight queues.
 #[test]
-fn one_archive_shard_leaves_the_writers_no_less_room() {
+fn sixteen_default_queues_never_cost_a_writer_its_floor() {
+    let (mut sixteen, mut fallbacks) = (0, 0);
     for write in [geometry(4, 32), geometry(4, 128)] {
         for owners in 1..=16 {
-            for files in [0, 1024] {
-                let reports: Vec<_> = (0..owners).map(|_| report(files, 1)).collect();
-                let room_of = |config: &LiveClientConfig| {
-                    plan(&reports, config, irdma()).expect("fits")[0].writer_subsystems
+            for shards in 0..=8 {
+                let reports: Vec<_> = (0..owners).map(|_| report(shards * 1024, 1)).collect();
+                let planned = |config: &LiveClientConfig| {
+                    plan(&reports, config, irdma()).ok().map(|plans| plans[0])
                 };
-                let mut before = config(write);
-                before.archive_io_queues = Some(4);
-                before.archive_queue_size = Some(128);
+                let mut eight = config(write);
+                eight.archive_io_queues = Some(8);
+                let context = format!("{owners} owners, {shards} shards, {write:?}");
+                let (default, eight) = match (planned(&config(write)), planned(&eight)) {
+                    (Some(default), Some(eight)) => (default, eight),
+                    (default, eight) => {
+                        assert_eq!(default, eight, "both refuse alike: {context}");
+                        continue;
+                    }
+                };
                 assert!(
-                    room_of(&config(write)) >= room_of(&before),
-                    "{owners} owners, {files} files, {write:?}"
+                    default.writer_subsystems >= eight.writer_subsystems.min(3),
+                    "{} < {} writer subsystems: {context}",
+                    default.writer_subsystems,
+                    eight.writer_subsystems
                 );
+                if default.geometry == geometry(16, 64) {
+                    sixteen += 1;
+                } else {
+                    assert_eq!(default, eight, "{context}");
+                    fallbacks += 1;
+                }
             }
         }
     }
+    assert!(
+        sixteen > 0 && fallbacks > 0,
+        "both outcomes occur: {sixteen} of sixteen queues, {fallbacks} of eight"
+    );
+}
+
+#[test]
+fn sixteen_default_queues_give_way_to_writer_room() {
+    let write = geometry(4, 128);
+    // (shards per owner, archive, writer subsystems): three owners.
+    for (shards, archive, room) in [(1, geometry(16, 64), 6), (3, geometry(8, 64), 5)] {
+        let reports: Vec<_> = (0..3).map(|_| report(shards * 1024, 1)).collect();
+        let plans = plan(&reports, &config(write), irdma()).expect("fits");
+        assert_eq!(
+            (plans[0].geometry, plans[0].writer_subsystems),
+            (archive, room),
+            "{shards} shards per owner"
+        );
+    }
+}
+
+/// An owner device can hold less than the initiator's. The plan gives up
+/// queues until the check the owner runs passes, instead of failing the open
+/// at the owner.
+#[test]
+fn a_smaller_owner_device_gets_fewer_queues_not_a_refusal() {
+    let write = geometry(4, 128);
+    // A large initiator device; the owner of `report` has 16383 MR, 2044 QP.
+    let initiator = Some(budget(1 << 24, 1 << 17));
+    let owner = ArchiveBudget {
+        max_mr: 16383,
+        max_qp: 2044,
+        reserve_mr: 0,
+        reserve_qp: 0,
+    };
+    for (shards, archive) in [
+        (12, geometry(16, 64)),
+        (13, geometry(8, 64)),
+        (25, geometry(8, 64)),
+        (26, geometry(8, 32)),
+    ] {
+        let reports = [report(shards * 1024, 1)];
+        let plans = plan(&reports, &config(write), initiator).expect("the initiator fits all");
+        assert_eq!(plans[0].geometry, archive, "{shards} shards");
+        owner
+            .validate_archive(1, plans[0].write_geometry, shards, plans[0].geometry)
+            .unwrap_or_else(|error| panic!("{shards} shards: the owner refuses: {error}"));
+    }
+    // An explicit count wins; the owner refuses what it cannot take.
+    let mut explicit = config(write);
+    explicit.archive_io_queues = Some(16);
+    let plans = plan(&[report(13 * 1024, 1)], &explicit, initiator).expect("initiator fits");
+    assert_eq!(plans[0].geometry, geometry(16, 64));
 }
 
 #[test]
@@ -555,7 +633,7 @@ fn archive_queue_size_override_sets_the_archive_queue_size() {
     assert_eq!(
         plans[0].geometry,
         LiveQueueGeometry {
-            io_queues: 8,
+            io_queues: 16,
             queue_size: 32,
         },
         "archive_queue_size overrides the base queue size"

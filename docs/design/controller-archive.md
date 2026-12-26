@@ -246,7 +246,8 @@ dynamic shard or queue headroom.
 
 ```text
 archive geometry = { io_a, poll_a, queue_size qs_a }
-io_a = archive_io_queues if set, else io_read, on RDMA max(io_read, min(8, CPUs));
+io_a = archive_io_queues if set, else io_read, on RDMA max(io_read, min(16, CPUs)),
+       with a fallback to max(io_read, min(8, CPUs)) (selection below);
 io_a = min(io_a, configured_archive_read_io_cap) if set;
 poll_a = poll_read; qs_a = archive_queue_size if set, else 128, on RDMA 64 when io_a > 4;
 ```
@@ -303,28 +304,45 @@ sum_owners (C_current_owner + 1) * C_qp_init(io_w,poll_w)
 ### Archive `io_a` selection and reconnect reserve
 
 The archive controller serves every sealed generation through one controller.
-Without `archive_io_queues`, `io_a = io_read` on TCP and
-`max(io_read, min(8, CPUs))` on RDMA, where the queue count limits the read
-rate of an owner. The kernel picks the queue from the CPU that submits the
-read. `poll_a = poll_read` and `qs_a = archive_queue_size` when set.
-Otherwise `qs_a = 128`, on RDMA 64 when `io_a` is above 4: 8 x 64 has the total
-tags and the owner memory of 4 x 128. The depth stays high because all
-namespaces of one archive controller share one blk-mq tag set, with
-`queue_size - 1` tags per hardware context; the old per-generation layout had
-several tag sets per owner, and a shallow depth parks batch reads in io-wq. The
-open validates `archive_io_queues` in 1..=16, `archive_queue_size`
-in 2..=128 and `archive_read_io_cap` in 1..=16; an invalid explicit value
-fails the open with a typed configuration error. A configured
-`archive_read_io_cap` can only lower `io_a`: `io_a = min(io_a,
-configured_archive_read_io_cap)`. CPU queue count remains a soft preference.
+Without `archive_io_queues`, `io_a = io_read` on TCP. On RDMA, where the queue
+count limits the read rate of an owner, the default is `max(io_read, min(16,
+CPUs))`, with `max(io_read, min(8, CPUs))` as fallback. The kernel picks the
+queue from the CPU that submits the read. `poll_a = poll_read` and `qs_a =
+archive_queue_size` when set. Otherwise `qs_a = 128`, on RDMA 64 when `io_a`
+is above 4: 8 x 64 has the total tags and the owner memory of 4 x 128, and
+16 x 64 twice of both. The depth stays high because all namespaces of one
+archive controller share one blk-mq tag set, with `queue_size - 1` tags per
+hardware context; the old per-generation layout had several tag sets per owner,
+and a shallow depth parks batch reads in io-wq. The open validates
+`archive_io_queues` in 1..=16, `archive_queue_size` in 2..=128 and
+`archive_read_io_cap` in 1..=16; an invalid explicit value fails the open with
+a typed configuration error. A configured `archive_read_io_cap` can only lower
+`io_a`: `io_a = min(io_a, configured_archive_read_io_cap)`. CPU queue count
+remains a soft preference.
 
-The RDMA budget gate reduces the geometry only when the base geometry does not
-fit the inequalities above with the extra-current and reconnect reserves. It
-selects the first geometry that fits of: the base; the base count at halved
-queue sizes down to 32; `io_a - 1, ..., 1` at queue size 32; one queue of 16; then fewer and
-shallower queues of the current controllers. A step is left out when the base
-queue size is already as low. If the last one does not fit, the open fails fast
-with typed `ControllerBudgetExhausted` before archive configfs creation. The chosen
+The default takes 16 queues only when all of this holds:
+
+- the coordinator inequalities above;
+- the per-owner inequalities above, which the coordinator evaluates with the
+  limits each owner reports at the fence, because an owner device can be
+  smaller than the coordinator's;
+- each writer keeps 3 WAL subsystems (the one it writes, the next one it rolls
+  into, and one more), or as many as the fallback geometry leaves it.
+
+Otherwise the plan is the one of the fallback count, so the open accepts the
+same budgets and, below 3 subsystems, gives a writer no less room than 8
+queues do.
+
+The RDMA budget gate reduces the fallback or explicit geometry only when it
+does not fit the inequalities above with the extra-current and reconnect
+reserves. It selects the first geometry that fits of: that geometry; the same
+count at halved queue sizes down to 32; `io_a - 1, ..., 1` at queue size 32;
+one queue of 16; then fewer and shallower queues of the current controllers. A
+step is left out when the queue size is already as low. For the default count a
+geometry must also pass the per-owner inequalities; an explicit
+`archive_io_queues` is left to the owner, which refuses what it cannot take. If
+the last one does not fit, the open fails fast with typed
+`ControllerBudgetExhausted` before archive configfs creation. The chosen
 geometry is recorded in the open report
 (`LiveArchiveReady.archive_shards[].geometry`) and in `ShardMeta.geometry`;
 archive read, connect, polled and route-evidence paths use that geometry.
@@ -340,34 +358,34 @@ write geometry `io_w=4, qs_w=128, poll_w=0` (polled variant `poll_w=1`); one
 extra current shard per owner is reserved at write geometry; 1,024 archived
 live files per owner give `A_owner=1`, `A_total=5`; the reconnect reserve is
 one largest-geometry controller; the archive geometry is the 16 CPU default
-(`io_a=8`, `poll_a=poll_w`, `qs_a=64`) when the budget allows, and the budget
-gate reduces it only when needed; polled archive keeps its poll queue; irdma
-limits are `max_mr=16383`, `max_qp=2044`, with `R_mr=0`,
-`R_qp=1` leaving 2043 usable QPs.
+(`io_a=16`, `poll_a=poll_w`, `qs_a=64`), with the fallback and budget gate as
+above; polled archive keeps its poll queue; irdma limits are `max_mr=16383`,
+`max_qp=2044`, with `R_mr=0`, `R_qp=1` leaving 2043 usable QPs.
 
 * **Poll 0:** current five controllers: per `(4+0+1)*128=640` MR, 5 QP; total
   3200 MR, 25 QP, 25 connected queues (20 I/O + 5 admin). Extra current
-  reserve at write geometry: 3200 MR, 25 QP. Archive `io_a=8`: per
-  `(8+0+1)*64=576` MR, 9 QP; five controllers total 2880 MR, 45 QP, 45
-  connected queues (40 I/O + 5 admin). Reconnect reserve (the larger of write
-  `4/0/128` and archive `8/0/64`): 640 MR, 9 QP. **Totals: 9920 MR <= 16383
-  (6463 spare), 104 QP <= 2043 (1939 spare)**; 10 connected controllers; **70
-  connected queues** (60 I/O + 10 admin, 0 poll) versus 16 CPUs. CPUs are a
-  soft preference, so 70 queues is allowed.
+  reserve at write geometry: 3200 MR, 25 QP. Archive `io_a=16`: per
+  `(16+0+1)*64=1088` MR, 17 QP; five controllers total 5440 MR, 85 QP, 85
+  connected queues (80 I/O + 5 admin). Reconnect reserve (the larger of write
+  `4/0/128` and archive `16/0/64`): 1088 MR, 17 QP. **Totals: 12928 MR <=
+  16383 (3455 spare), 152 QP <= 2043 (1891 spare)**; 10 connected controllers;
+  **110 connected queues** (100 I/O + 10 admin, 0 poll) versus 16 CPUs. CPUs
+  are a soft preference, so 110 queues is allowed.
 * **Poll 1:** current five: per `(4+1+1)*128=768` MR, 6 QP; total 3840 MR, 30
   QP, 30 connected queues (20 I/O + 5 poll + 5 admin). Extra current reserve:
-  3840 MR, 30 QP. Archive `io_a=8, poll=1`: per `(8+1+1)*64=640` MR, 10 QP;
-  five controllers total 3200 MR, 50 QP, 50 connected queues (40 I/O + 5 poll
+  3840 MR, 30 QP. Archive `io_a=16, poll=1`: per `(16+1+1)*64=1152` MR, 18 QP;
+  five controllers total 5760 MR, 90 QP, 90 connected queues (80 I/O + 5 poll
   + 5 admin). Reconnect reserve (the larger of write `4/1/128` and archive
-  `8/1/64`): 768 MR, 10 QP. **Totals: 11648 MR <= 16383 (4735 spare), 120 QP
-  <= 2043 (1923 spare)**; 10 connected controllers; **80 connected queues**
-  (60 I/O + 10 poll + 10 admin). Ten poll queues are kept, and poll placement
+  `16/1/64`): 1152 MR, 18 QP. **Totals: 14592 MR <= 16383 (1791 spare), 168 QP
+  <= 2043 (1875 spare)**; 10 connected controllers; **120 connected queues**
+  (100 I/O + 10 poll + 10 admin). Ten poll queues are kept, and poll placement
   is verified in qualification; total queues above 16 CPUs is allowed.
-* Under a tight budget, the gate shrinks only as far as needed. For poll 0, a
-  shortage of MRs first takes archive depth: `8 x 32` uses 8480 MR and 104 QP.
-  Then it takes archive queues at depth 32 (`7 x 32`: 8320 MR, 98 QP; `1 x 32`:
-  7360 MR, 65 QP), then depth 16 (`1 x 16`: 7200 MR, 65 QP), then queues of the
-  current controllers. If the smallest geometry does not fit, the open fails
+* Under a tight budget, the plan shrinks only as far as needed. For poll 0,
+  below 12928 MR or 152 QP it is the `8 x 64` plan (9920 MR, 104 QP). A further
+  shortage of MRs takes archive depth: `8 x 32` uses 8480 MR and 104 QP. Then
+  the gate takes archive queues at depth 32 (`7 x 32`: 8320 MR, 98 QP; `1 x
+  32`: 7360 MR, 65 QP), then depth 16 (`1 x 16`: 7200 MR, 65 QP), then queues
+  of the current controllers. If the smallest geometry does not fit, the open fails
   fast typed instead of filling MR. A kill-one-archive-controller-under-load
   test verifies reconnect for both poll0 and poll1 with no typed budget error
   and no kernel `ENOMEM`.

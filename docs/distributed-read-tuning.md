@@ -15,7 +15,7 @@ no read threads. Paths are under `tidehunter/src/distributed/`.
 | `read_cache_bytes` | 8 MiB | Coordinator value cache |
 | `live_nvme.queue_geometry.io_queues` | 4 | I/O queues of the current controller, 1 to 16 |
 | `live_nvme.queue_geometry.queue_size` | 128 | Queue size, 2 to 128 |
-| `live_nvme.archive_io_queues` | `io_queues`; RDMA: at least `min(8, CPUs)` | I/O queues of the archive controller, 1 to 16; they read the sealed data |
+| `live_nvme.archive_io_queues` | `io_queues`; RDMA: at least `min(16, CPUs)`, or `min(8, CPUs)` when 16 cost too much (section 5) | I/O queues of the archive controller, 1 to 16; they read the sealed data |
 | `live_nvme.archive_queue_size` | 128; RDMA: 64 above 4 archive queues | Archive queue size, 2 to 128 |
 | `live_nvme.archive_read_io_cap` | none | Cap on the archive I/O queues |
 
@@ -52,6 +52,8 @@ reads for that long, but not the other owners' own rings.
 - On RDMA, the archive queue count limits the reads of sealed data of one owner.
   A host that must use few queues sets `archive_io_queues`, or
   `archive_read_io_cap`; a low `queue_geometry.io_queues` alone does not.
+- Each archive controller of 16 queues of 64 takes 16 queue pairs and 1,024
+  queue entries on its owner, twice as many as 8 queues of 64.
 - A kernel that grants fewer queues than asked fails the open. Set
   `archive_io_queues` to the granted count, and `queue_geometry.io_queues` too
   if it is higher.
@@ -88,7 +90,8 @@ with a transient error, and the database stays open.
 ## 5. RDMA budget
 
 A controller with `q` I/O queues, `p` poll queues and queue size `s` costs
-`q + p + 1` QPs and `(q + p + 1) x s` MRs. The open charges, for each owner,
+`q + p + 1` QPs and `(q + p + 1) x s` MRs: an archive controller of 16 x 64
+costs 1,088 MRs and 17 QPs, one of 8 x 64 costs 576 and 9. The open charges, for each owner,
 its current controllers plus one spare and one archive controller per 1,024
 archived files; and one reconnect controller (`tcp/live_archive.rs`,
 `nvmeof/target_accounting.rs`). The controllers of the previous open are
@@ -100,11 +103,22 @@ reaching owners over a second card with smaller limits can exceed them. An RDMA
 owner that cannot read its limits does not start. On irdma the limits are
 16,383 MRs and 2,044 QPs. A TCP owner checks no budget.
 
-When the plan does not fit, the open shrinks the queues only as far as needed:
-shallower archive queues down to 32, then fewer archive I/O queues, then
-archive queues of 16, then fewer and shallower queues of the current
-controllers. It logs `live archive budget gate reduced the queues`. It fails
-only when one queue of 16 for every controller does not fit.
+Without `archive_io_queues` the plan takes 16 archive queues only when they fit
+the coordinator and every owner, and leave each writer 3 WAL subsystems (the one
+it writes, the next, and one more) or as many as 8 queues leave it. With 3
+owners this is so at 1 archive shard each (6 subsystems, 7 with 8 queues) and
+not at 3 shards each (8 queues keep 5 subsystems, 16 would leave 2).
+
+Else it takes the plan of 8 queues. When that does not fit, the open shrinks the
+queues only as far as needed: shallower archive queues down to 32, then fewer
+archive I/O queues, then archive queues of 16, then fewer and shallower queues
+of the current controllers. In both cases it logs `live archive budget gate
+reduced the queues` with the reason. It fails only when one queue of 16 for
+every controller does not fit.
+
+The coordinator also applies each owner's limits, reported at the fence: a
+smaller owner device gets fewer queues. An explicit `archive_io_queues` is not
+lowered for an owner; the owner refuses what it cannot take.
 
 ### Writes per open under an RDMA budget
 
@@ -143,8 +157,8 @@ one spare (2,048 WAL files) until a reopen: 2 instead of 23 subsystems for 2
 owners with 34 shards each at write queues 4 x 32, and 2 instead of 5 for 1
 owner with 24 shards at 4 x 128. The refusal is the `StorageFull` error above.
 A smaller `archive_io_queues` or `archive_queue_size` leaves the writers more.
-With 0 or 1 archive shard per owner the writers get no less than with 4 archive
-queues of 128.
+The default of 16 queues never leaves a writer fewer than 3 subsystems where 8
+queues leave 3 or more, nor fewer than 8 queues leave otherwise.
 
 Each open also bounds the writers so that the next open fits with everything
 they write archived: what an open accepted can always be opened again. As the
