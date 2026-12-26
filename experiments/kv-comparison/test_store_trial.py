@@ -173,7 +173,12 @@ class Matrix(unittest.TestCase):
     def test_valkey_holds_less_than_its_memory_and_only_where_it_must(self):
         self.assertEqual(store_matrix.jemalloc_class(4096 + 8), 5120)
         self.assertEqual(store_matrix.valkey_keys(256), 250_000_000)
-        for size in (1024, 4096, 65536):
+        # 1 KiB holds every key, at its measured 1,360 B under its own limit.
+        self.assertEqual(store_matrix.valkey_keys(1024),
+                         store_trial.keys_for(1024, store_matrix.DATA_BYTES[1024]))
+        self.assertLess(store_matrix.valkey_keys(1024) * 1360,
+                        3 * store_matrix.VALKEY_1K_MEMORY_MIB * 1024**2 * 0.86)
+        for size in (4096, 65536):
             keys = store_matrix.valkey_keys(size)
             used = keys * (store_matrix.jemalloc_class(size + 8) + 128)
             self.assertLess(used, 3 * store_trial.VALKEY_MEMORY_MIB * 1024**2 * 0.86)

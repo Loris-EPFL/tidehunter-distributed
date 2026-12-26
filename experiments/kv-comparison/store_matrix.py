@@ -50,9 +50,16 @@ def jemalloc_class(size):
     return -(-size // step) * step
 
 
+# 1 KiB: every key of the other stores needs more than the usual limit. A key
+# takes 1,360 B measured, 149 GiB a server, 85% of this limit.
+VALKEY_1K_MEMORY_MIB = 176 * 1024
+
+
 def valkey_keys(value_size):
     """The largest data set three Valkey servers hold safely, never more than
     the other stores'."""
+    if value_size == 1024:
+        return store_trial.keys_for(value_size, DATA_BYTES[value_size])
     per_key = jemalloc_class(value_size + 8) + VALKEY_KEY_OVERHEAD
     room = int(store_trial.STORAGE_HOSTS * store_trial.VALKEY_MEMORY_MIB * 1024**2 * VALKEY_FILL)
     # A round million: the limit is an estimate.
@@ -646,6 +653,8 @@ def custom_jobs(selection, name):
             job["settings_override"] = {**SIZE_SETTINGS.get(store, {}), **job["settings_override"]}
             if store == "tikv":
                 job["clients"] = 2
+            if store == "valkey" and size == 1024:
+                job["settings_override"]["maxmemory"] = str(VALKEY_1K_MEMORY_MIB * 1024**2)
         if extra.get("clients"):
             job["settings_override"] = {**job["settings_override"], **SIZE_SETTINGS.get(store, {})}
         job = store_trial_case.reopened({**job, **extra})
