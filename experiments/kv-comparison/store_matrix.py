@@ -354,9 +354,13 @@ def _reclaim_last(job):
 def _tikv_two():
     """TiKV at 4 KiB driven from two application machines, with the gRPC
     threads the sweep of 26 December found best (`SIZE_SETTINGS`): no sweep and
-    no server restart between the fill and the matrix."""
+    no server restart between the fill and the matrix.
+
+    Filled with single puts, not put batches: the run whose full read-back
+    passed did so (m05-1406), and three keys of a batch-filled one did not come
+    back (mtikv-two-1803; cause open)."""
     return (("tikv-two", "tikv", keys_of("tikv", 4096), cells_of(4096, "tikv"),
-             {"clients": 2}, ()),)
+             {"clients": 2, "preload_batch": None}, ()),)
 
 
 # The stores whose single writes were client-limited: one client machine spent
