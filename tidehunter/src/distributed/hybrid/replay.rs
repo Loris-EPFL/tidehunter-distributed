@@ -534,7 +534,7 @@ pub(crate) struct ReplayOutcome {
     /// owner WALs, unindexed.
     pub(crate) discarded: u64,
     /// Acknowledged batches below the region cut that the merge read again: a
-    /// stream front only a lower-bound estimate (the dropped floor at the
+    /// stream front only a lower-bound estimate (the start of a merged run at the
     /// extent-queue cap, an older-generation row carried forward, or a front
     /// off the frame grid floored to a fragment), a retained generation with no
     /// stored row (replayed from offset 0). The stored blobs already hold them,
@@ -949,8 +949,8 @@ impl<P: OwnerPages, K: FnMut(BatchVersion) -> bool> HybridReplaySource<P, K> {
             };
             if version < self.region_cut {
                 // Read again for one of these reasons: the stream's front is
-                // only a lower bound (floored to a fragment, the dropped floor
-                // at the queue cap, or an older generation's row carried
+                // only a lower bound (floored to a fragment, the start of a merged
+                // run at the queue cap, or an older generation's row carried
                 // forward); a retained generation with no stored row replays
                 // from offset 0. The stored blobs hold this batch (the region cut is
                 // the minimum frontier over its non-empty cells, and a blob holds

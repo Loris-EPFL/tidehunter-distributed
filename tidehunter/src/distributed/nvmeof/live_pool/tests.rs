@@ -917,6 +917,50 @@ fn callers_for_a_closing_target_wait_for_the_delete_to_end() {
     pool.shutdown(Instant::now() + PROGRESS_CAP).unwrap();
 }
 
+/// Retirement removes the namespace a controller was connected with. The
+/// controller stays live: taking it for lost disconnected the write controller
+/// under the writer, whose writes then failed with `ENOSPC`.
+#[test]
+fn a_retired_connect_time_namespace_does_not_lose_a_live_controller() {
+    let dir = tempdir::TempDir::new("live-pool-retired-namespace").unwrap();
+    let registry =
+        LiveConnectionRegistry::open(&dir.path().join("registry"), RegistryMode::Retire).unwrap();
+    let pool = LiveControllerPool::new(registry, 2, 1).unwrap();
+    let target = ready_idle(&pool, dir.path(), "nqn.2026-01.test:retired");
+    // A sysfs stand-in of a live controller. The namespace node of the fixture
+    // binding does not exist, as after the retirement of its file.
+    let controller = dir.path().join("sysfs").join("nvme-test");
+    std::fs::create_dir_all(&controller).unwrap();
+    std::fs::write(controller.join("state"), "live\n").unwrap();
+    {
+        let mut resolver = local_resolver(&controller);
+        Arc::get_mut(&mut resolver)
+            .expect("the fixture resolver has one owner")
+            .set_controller_root_for_test(dir.path().join("sysfs"));
+        let mut state = pool.state.lock().unwrap();
+        let Some(Entry::Ready { lease, .. }) = state.entries.get_mut(&target.nqn) else {
+            panic!("the fixture entry is ready");
+        };
+        Arc::get_mut(lease)
+            .expect("only the pool holds the lease")
+            .resolver = resolver;
+    }
+    let lease = pool.cached_lease(&target.nqn).unwrap();
+    let node = &lease.binding().namespace_path;
+    assert!(!node.exists(), "{node:?} must be absent");
+    assert!(!lease.controller_lost(), "the controller reads live");
+    pool.evict_lost(&target.nqn, Instant::now() + PROGRESS_CAP)
+        .unwrap();
+    assert!(
+        pool.cached_lease(&target.nqn)
+            .is_some_and(|kept| Arc::ptr_eq(&kept, &lease)),
+        "a live controller stays cached"
+    );
+    // The probe still sees a controller that the kernel stops.
+    std::fs::write(controller.join("state"), "deleting\n").unwrap();
+    assert!(lease.controller_lost(), "a deleting controller is lost");
+}
+
 /// A teardown whose delete does not confirm, on a lease that is verifiably not
 /// live, removes the entry instead of leaving an unusable quarantine. The CI
 /// cell hit exactly this: `delete_controller` refused the store, and the entry
