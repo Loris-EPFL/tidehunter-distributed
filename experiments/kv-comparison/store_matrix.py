@@ -317,6 +317,8 @@ SIZE_SETTINGS = {
     "kvrocks-blob": {},
     # No setting is swept for Garnet.
     "garnet": {},
+    # Best of 48/80/160 at 4 KiB (maerospike-0705), within noise of 80.
+    "aerospike": {"service.service-threads": "160"},
 }
 
 

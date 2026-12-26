@@ -58,9 +58,9 @@
    "fair_store_matrix_tikv-1k": "NOT approved until the best settings of the store's 4 KiB run are in store_matrix.SIZE_SETTINGS. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_matrix_tikv-256": "NOT approved until the best settings of the store's 4 KiB run are in store_matrix.SIZE_SETTINGS. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_matrix_tikv-large": "NOT approved until the best settings of the store's 4 KiB run are in store_matrix.SIZE_SETTINGS. Real spending of the whole store comparison stays at most USD 2000.",
-   "fair_store_matrix_aerospike-1k": "NOT approved until the best settings of the store's 4 KiB run are in store_matrix.SIZE_SETTINGS. Real spending of the whole store comparison stays at most USD 2000.",
-   "fair_store_matrix_aerospike-256": "NOT approved until the best settings of the store's 4 KiB run are in store_matrix.SIZE_SETTINGS. Real spending of the whole store comparison stays at most USD 2000.",
-   "fair_store_matrix_aerospike-large": "NOT approved until the best settings of the store's 4 KiB run are in store_matrix.SIZE_SETTINGS. Real spending of the whole store comparison stays at most USD 2000.",
+   "fair_store_matrix_aerospike-1k": "Approved by Main for the user (2026-12-26): aerospike-1k, other value sizes. Real spending of the whole store comparison stays at most USD 2000.",
+   "fair_store_matrix_aerospike-256": "Approved by Main for the user (2026-12-26): aerospike-256, other value sizes. Real spending of the whole store comparison stays at most USD 2000.",
+   "fair_store_matrix_aerospike-large": "Approved by Main for the user (2026-12-26): aerospike-large, other value sizes. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_matrix_garnet-1k": "Approved by Main for the user (2026-12-26): garnet-1k, other value sizes. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_matrix_garnet-256": "Approved by Main for the user (2026-12-26): garnet-256, other value sizes. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_matrix_garnet-large": "Approved by Main for the user (2026-12-26): garnet-large, other value sizes. Real spending of the whole store comparison stays at most USD 2000.",
@@ -242,15 +242,15 @@
    },
    "fair_store_matrix_aerospike-1k": {
     "cap_usd": 2000.0,
-    "watch_stop_usd": 0.0
+    "watch_stop_usd": 2000.0
    },
    "fair_store_matrix_aerospike-256": {
     "cap_usd": 2000.0,
-    "watch_stop_usd": 0.0
+    "watch_stop_usd": 2000.0
    },
    "fair_store_matrix_aerospike-large": {
     "cap_usd": 2000.0,
-    "watch_stop_usd": 0.0
+    "watch_stop_usd": 2000.0
    },
    "fair_store_matrix_garnet-1k": {
     "cap_usd": 2000.0,
