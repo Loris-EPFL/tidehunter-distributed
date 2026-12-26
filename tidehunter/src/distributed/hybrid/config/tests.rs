@@ -48,8 +48,7 @@ fn the_default_index_window_keeps_live_fragments_mapped() {
         wal_file_size: 4 * FRAGMENT,
         ..HybridIndexConfig::default()
     }
-    .to_native_config()
-    .wal_layout(WalKind::Index);
+    .index_wal_layout();
     let dir = tempdir::TempDir::new("hybrid-index-maps").unwrap();
     let write = |writer: &WalWriter, frames: usize| -> Vec<WalPosition> {
         let positions = (0..frames)
@@ -106,6 +105,55 @@ fn the_default_index_window_keeps_live_fragments_mapped() {
     assert_mapped(&wal, &live, "after further writes");
     // Fragments mapped at the open.
     delete_oldest(&wal, &writer, &mut live, 1);
+}
+
+/// The distributed index mappings carry the random-read advice and whole
+/// frames are copied with `pread`; the single-node layout of the same
+/// configuration does neither.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_distributed_index_mappings_are_advised_random() {
+    let config = HybridIndexConfig {
+        frag_size: 4096,
+        wal_file_size: 4 * 4096,
+        ..HybridIndexConfig::default()
+    };
+    let single = config.to_native_config().wal_layout(WalKind::Index);
+    for (layout, random, whole_frame) in [
+        (config.index_wal_layout(), true, ReadType::Syscall),
+        (single, false, ReadType::Mapped),
+    ] {
+        let dir = tempdir::TempDir::new("hybrid-index-advice").unwrap();
+        let wal = Wal::open(dir.path(), layout, Metrics::new()).unwrap();
+        let writer = wal.writer_after(None).unwrap();
+        let position = writer
+            .write(&PreparedWalWrite::new(&vec![7u8; 1000]))
+            .unwrap()
+            .into_wal_position();
+        assert_eq!(wal.read(position).unwrap().0, whole_frame);
+        assert_eq!(
+            wal.random_reader_at(position, 0).unwrap().read_type(),
+            ReadType::Mapped,
+            "lookups read the mapping either way"
+        );
+        // `rr` in `VmFlags` is the kernel's random-read advice.
+        let name = dir.path().file_name().unwrap().to_str().unwrap();
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let flags: Vec<&str> = smaps
+            .split_inclusive('\n')
+            .skip_while(|line| !line.contains(name))
+            .find(|line| line.starts_with("VmFlags:"))
+            .into_iter()
+            .collect();
+        let [flags] = flags[..] else {
+            panic!("no mapping of the index WAL in smaps");
+        };
+        assert_eq!(
+            flags.split_whitespace().any(|flag| flag == "rr"),
+            random,
+            "{flags}"
+        );
+    }
 }
 
 #[test]

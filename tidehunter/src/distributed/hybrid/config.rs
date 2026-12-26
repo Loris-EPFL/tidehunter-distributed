@@ -37,6 +37,7 @@ use crate::crc::CrcFrame;
 use crate::db::WalEntry;
 use crate::distributed::storage::LocalDbError;
 use crate::relocation::RelocationStrategy;
+use crate::wal::layout::{WalKind, WalLayout};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::time::Duration;
@@ -256,6 +257,17 @@ impl HybridIndexConfig {
             }
         }
         Ok(())
+    }
+
+    /// The layout of the coordinator's index WAL. Its mappings are advised
+    /// random: with every live fragment mapped, read-around on a page fault
+    /// would read up to the device's readahead for each lookup that misses the
+    /// page cache.
+    pub(crate) fn index_wal_layout(&self) -> WalLayout {
+        WalLayout {
+            random_maps: true,
+            ..self.to_native_config().wal_layout(WalKind::Index)
+        }
     }
 
     /// The native index [`Config`] this hybrid configuration describes.
