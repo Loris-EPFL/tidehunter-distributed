@@ -497,6 +497,104 @@ fn a_write_during_the_scan_of_a_caught_up_publisher_lets_the_pass_reclaim() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
+/// A checkpoint taken before later writes overwrite or delete keys keeps
+/// answering their old values after a pass reclaimed the files that held
+/// them, as native relocation re-points the version the checkpoint sees.
+/// `reopen` puts the old values into an earlier fencing generation.
+fn held_checkpoint_across_a_reclaiming_pass(reopen: bool) {
+    const KEYS: u64 = 32;
+    const OLD: u64 = 1000;
+    const WRITES: u64 = 448;
+    let mut builder = KeyShapeBuilder::new();
+    builder.add_key_space("a", 8, 1, KeyType::uniform(1));
+    let fixture = Fixture::new(2, builder.build());
+    let mut db = fixture.open();
+    let mut a = db.ks("a");
+    let put = |db: &Arc<Db>, a: KeySpace, sequence: u64, version: u64| {
+        let mut batch = db.write_batch();
+        batch.write(a, key(sequence, 0), value(version, 0));
+        batch.commit().unwrap();
+    };
+    for sequence in OLD..OLD + KEYS {
+        put(&db, a, sequence, sequence);
+    }
+    // Dead values behind them, so their file is mostly reclaimable.
+    for sequence in 0..WRITES {
+        write(&db, sequence % KEYS, &[a, a]);
+    }
+    let generation = address(&db, a, OLD).segment_generation;
+    let partitions: Vec<u32> = (OLD..OLD + KEYS)
+        .map(|sequence| address(&db, a, sequence).partition)
+        .collect();
+    assert!(partitions.contains(&0) && partitions.contains(&1));
+    if reopen {
+        db.wait_for_background_threads_to_finish().unwrap();
+        db = fixture.open();
+        a = db.ks("a");
+    }
+    db.flush().unwrap();
+    let (cut, pin) = db.remote_for_test().hybrid_table().pin_checkpoint();
+    let snapshot = db.checkpoint();
+    for sequence in OLD..OLD + KEYS - 1 {
+        put(&db, a, sequence, sequence + 100_000);
+    }
+    let mut batch = db.write_batch();
+    batch.delete(a, key(OLD + KEYS - 1, 0));
+    batch.commit().unwrap();
+    db.flush().unwrap();
+    let observation = observe(&db);
+    assert_eq!(
+        observation.gate,
+        crate::RelocationGate::DidWork,
+        "premise: {observation:?}"
+    );
+    for partition in 0..2 {
+        assert!(
+            !fixture.wal_file_exists(partition, generation, 0),
+            "premise: file 0 is retired: {observation:?}"
+        );
+    }
+
+    let lost: Vec<u64> = (OLD..OLD + KEYS)
+        .filter(|&sequence| {
+            let read =
+                super::pipeline_tests::read_at_cut(db.remote_for_test(), a, &key(sequence, 0), cut)
+                    .unwrap();
+            read.map(|bytes| bytes.to_vec()) != Some(value(sequence, 0))
+        })
+        .collect();
+    let rows: Vec<(u64, Vec<u8>)> = snapshot
+        .iterator(a)
+        .map(|row| {
+            let (key, value) = row.unwrap();
+            let sequence = u32::from_be_bytes(key[..4].try_into().unwrap());
+            (u64::from(sequence), value.to_vec())
+        })
+        .filter(|(sequence, _)| *sequence >= OLD)
+        .collect();
+    let expected: Vec<(u64, Vec<u8>)> = (OLD..OLD + KEYS)
+        .map(|sequence| (sequence, value(sequence, 0)))
+        .collect();
+    assert!(
+        lost.is_empty() && rows == expected,
+        "point reads at the checkpoint lost {lost:?}; its iterator yields {} of {} rows",
+        rows.len(),
+        expected.len()
+    );
+    drop(pin);
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+#[test]
+fn a_held_checkpoint_keeps_its_values_across_a_reclaiming_pass() {
+    held_checkpoint_across_a_reclaiming_pass(false);
+}
+
+#[test]
+fn a_held_checkpoint_keeps_an_earlier_generation_values_across_a_reclaiming_pass() {
+    held_checkpoint_across_a_reclaiming_pass(true);
+}
+
 /// A relocation page reply holds at most one TCP frame: a batch of many tiny
 /// puts splits over several replies, and the pass still filters its members in
 /// order, stops at the Stop member inside it, reclaims the files before it and

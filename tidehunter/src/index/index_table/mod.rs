@@ -1714,6 +1714,65 @@ impl<P: IndexPosition> IndexTable<P> {
         }
     }
 
+    /// Whether any version of `key` held here satisfies `matches`.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn holds_version(
+        &self,
+        key: &[u8],
+        matches: impl Fn(IndexWalPosition<P>) -> bool,
+    ) -> bool {
+        self.data
+            .get(key)
+            .is_some_and(|positions| positions.iter().any(|position| matches(*position)))
+            || self.flat_binary_search(key).is_some_and(matches)
+    }
+
+    /// Whether the flat buffer holds `key`.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn holds_flat(&self, key: &[u8]) -> bool {
+        self.flat_binary_search(key).is_some()
+    }
+
+    /// [`Self::apply_update`] for the version of `key` that `matches`, which
+    /// need not be the latest: a held read cut resolves an older one. `update`
+    /// must keep the version's order among the key's versions, as a re-point
+    /// does. Returns whether a version matched.
+    #[cfg(feature = "experimental-distributed")]
+    pub(crate) fn update_version(
+        &mut self,
+        key: &[u8],
+        matches: impl Fn(IndexWalPosition<P>) -> bool,
+        update: impl FnOnce(&mut IndexWalPosition<P>),
+    ) -> bool {
+        let shadowed_flat = self.flat_binary_search(key);
+        if let Some(positions) = self.data.get_mut(key) {
+            let latest = positions.len() - 1;
+            if let Some(at) = positions.iter().position(|position| matches(*position)) {
+                if at == latest {
+                    // The latest version also carries the key's dirty count.
+                    self.apply_update(key, update);
+                } else {
+                    update(&mut positions[at]);
+                    debug_assert!(positions.is_sorted(), "a re-point moved a version");
+                }
+                return true;
+            }
+            // A flat version under newer ones is re-pointed by a copy of it
+            // in `data`, which reads prefer over `flat`.
+            let Some(mut version) = shadowed_flat.filter(|version| matches(*version)) else {
+                return false;
+            };
+            update(&mut version);
+            self.data_insert_sorted(Bytes::from(key.to_vec()), version);
+            return true;
+        }
+        if !shadowed_flat.is_some_and(matches) {
+            return false;
+        }
+        self.apply_update(key, update);
+        true
+    }
+
     /// Total bytes occupied by keys in this table (unique data keys + full flat buffer). Always O(1).
     pub fn total_key_bytes(&self) -> usize {
         self.key_bytes + self.flat.len()
@@ -2345,6 +2404,30 @@ mod tests {
     use super::flat::{decode_kind_from_len, encode_kind_in_len};
     use super::*;
     use crate::key_shape::{KeyIndexing, KeyShape, KeySpace, KeyType};
+
+    #[cfg(feature = "experimental-distributed")]
+    #[test]
+    fn update_version_moves_a_flat_version_under_a_newer_write() {
+        let at = WalPosition::test_value;
+        let key = Bytes::from(vec![1u8]);
+        let held = LastProcessed::new(20);
+        let mut table = IndexTable::<WalPosition>::default();
+        table.insert(key.clone(), at(10));
+        table.promote_to_flat_unconditionally(held);
+        table.insert(key.clone(), at(30));
+
+        assert!(table.update_version(
+            &key,
+            |version| WalPosition::tagged_into_position(version) == at(10),
+            |version| *version = WalPosition::tag(at(15), IndexEntryKind::Modified),
+        ));
+        assert_eq!(table.get_at(&key, held), Some(at(15)));
+        assert_eq!(table.get(&key), Some(at(30)));
+
+        table.promote_to_flat_unconditionally(held);
+        assert_eq!(table.get_at(&key, held), Some(at(15)));
+        assert_eq!(table.get(&key), Some(at(30)));
+    }
 
     /// An entry at the tombstone sentinel offset is a tombstone whatever its
     /// kind and length, in the overlay and once cleaned.

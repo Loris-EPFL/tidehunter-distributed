@@ -745,7 +745,8 @@ impl ConcurrentRemoteDatabase {
             }
             // Retirement under the advanced watermark. Like native, a held
             // checkpoint does not keep owner WAL files: the watermark is the
-            // two stored terms alone (`dead_wal_files::take_snapshot`). Like
+            // two stored terms alone (`dead_wal_files::take_snapshot`), and
+            // the values it reads were re-pointed above. Like
             // native's gc, it deletes what it can and the run goes on: a file
             // it cannot delete yet (a pin, a seal in progress, an unstable
             // page) is taken by a later retirement.
