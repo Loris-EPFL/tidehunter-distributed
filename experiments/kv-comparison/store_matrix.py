@@ -186,29 +186,16 @@ def _aerospike():
 
 
 def _reloc_tcp():
-    """TideHunter's grouped and random batches from the owners' page cache, and
-    over RDMA the long overwrite with relocation and the read after it. The TCP
-    case of the fleet's name is left out: why its fill stops a fleet is not
-    known."""
+    """TideHunter over RDMA: the long overwrite with relocation beside it and
+    the read after it. The fleet's name is from the TCP case it began with,
+    which is left out: why its fill stops a fleet is not known."""
     cell = store_trial._cell
     # The reads and the short writes over settled data are measured: only the
     # long overwrite and the read after it are left.
     writes = [cell("write", 64, store_trial.LONG_OVERWRITE_SECONDS), cell("read", 64)]
-
-    def relocation(after):
-        return {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
-                               "after_cells": after}}
-
-    grouped = {found["name"]: found for found in store_trial.grouped_cells()}
-    memory = _each([cell("read", callers) for callers in (1, 16, 64)]
-                   + [cell("read", 16, batch=size) for size in (4, 16, 64)]
-                   + [grouped[f"read-c16-g{size}"] for size in (4, 16, 64)])
-    faster = [{**found, "name": found["name"].replace("-r", f"-a{MEMORY_QUEUES}-r")}
-              for found in _each([cell("read", 64), cell("read", 16, batch=16),
-                                  cell("read", 16, batch=64), grouped["read-c16-g16"],
-                                  grouped["read-c16-g64"]])]
-    return (("memory-grouped", "tidehunter", MEMORY_KEYS, memory, {}, faster),
-            ("relocation", "tidehunter", keys_of("tidehunter", 4096), writes, relocation(0), ()))
+    relocation = {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
+                                 "after_cells": 0}}
+    return (("relocation", "tidehunter", keys_of("tidehunter", 4096), writes, relocation, ()),)
 
 
 def _tikv_two():
