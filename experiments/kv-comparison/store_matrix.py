@@ -488,9 +488,9 @@ SIZE_SETTINGS = {
     "garnet": {},
     # Best of 48/80/160 at 4 KiB (maerospike-0705), within noise of 80.
     "aerospike": {"service.service-threads": "160"},
-    # No "tikv" entry until `tikv-two` has named its best thread settings
-    # (`tikv_two.VARIANTS`); its size fleets would add them to
-    # `store_trial._TIKV`, with the block cache cut with the memory at 256 B.
+    # The best of `tikv_two.VARIANTS` at 4 KiB: the geometric mean of read c64
+    # (381k against 281k calls/s) and b16 (473k against 359k values/s).
+    "tikv": {"server.grpc-concurrency": 12},
     # Two processes per server, the setting of the 4 KiB run: in its sweep of
     # 1/2/4 the geometric mean of read c64, b16, write c64 and mixed c64 was 410k
     # ops/s at 2 and 415k at 4 (mvalkey-1248). Memory per key measured with valkey-server 9.0.7: 396 B at
@@ -723,6 +723,9 @@ def custom_jobs(selection, name):
         if label == "tikv-two":
             import tikv_two
             job = tikv_two.sweep(job)
+        elif name == "tikv-large" and not jobs:
+            import tikv_two
+            job = tikv_two.sweep(job, tikv_two.SIZE_VARIANTS)
         if job.get("loss_steps"):
             _loss_steps(job)
         if job.get("tune"):

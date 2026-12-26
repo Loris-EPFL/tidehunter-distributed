@@ -35,12 +35,18 @@ def sweep_cells(name):
             for found in cells]
 
 
-def sweep(job):
+# The size fleets take the sweep's best, 12 gRPC threads; it was the largest
+# value tried, so the first of them also tries 16.
+SIZE_VARIANTS = (("grpc12", {"server.grpc-concurrency": 12}),
+                 ("grpc16", {"server.grpc-concurrency": 16}))
+
+
+def sweep(job, variants=VARIANTS):
     """The job with two clients, one reread per variant before its own cells,
     which then run with the best one."""
     swept = [{"archive_io_queues": None, "queues": name, "variant": name,
               "server_settings": settings, "cells": sweep_cells(name)}
-             for name, settings in VARIANTS]
+             for name, settings in variants]
     own = job["rereads"][-1]
     job = {**job, "clients": 2,
            "rereads": swept + [{**own, "server_settings": "best-variant"}]}
