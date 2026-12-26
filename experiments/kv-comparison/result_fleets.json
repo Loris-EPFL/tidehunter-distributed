@@ -77,6 +77,13 @@
         "C4096-garnet": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["no disk cleaning (compaction none; garnet#2510)"], "freed": "0: no compaction"}
       }
     },
+    "out-mgarnet-large-2251": {
+      "why": "Garnet 16 and 64 KiB; 64 KiB data set 240 GB; 0 errors",
+      "cases": {
+        "C16384-garnet": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "sizes"], "marks": ["no disk cleaning (compaction none; garnet#2510)"]},
+        "C65536-garnet": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "sizes"], "marks": ["no disk cleaning (compaction none; garnet#2510)", "smaller data set (240 GB)"]}
+      }
+    },
     "out-mvalkey-1449": {
       "why": "Valkey over RDMA 4 KiB complete (4574ebfa), 2 processes per server, 3 rounds, 0 errors; mixed-c16-r1 was paused by the watcher",
       "cases": {
