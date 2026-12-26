@@ -312,7 +312,9 @@ def _single():
 
 def _split_single(job):
     """The reads, some batches again with 16 reader threads per call (not an
-    engine API), then the writes with relocation, each in a session of its own."""
+    engine API), then the writes with relocation, each in a session of its own.
+    The overwrite with relocation free to reclaim all it can is measured on the
+    distributed store only."""
     every = job["rereads"][0]["cells"]
     writes = [found for found in every
               if found["mix"]["put"] or found["mix"]["put_batch"]
@@ -321,28 +323,17 @@ def _split_single(job):
     wide = [{**found, "name": found["name"].replace("-r", "-w16-r")} for found in reads
             if found["name"].rsplit("-r", 1)[0] in SINGLE_WIDE_CELLS]
     queues = job["rereads"][0]["queues"]
-    # Once more with relocation free to reclaim all it can: each write cell
-    # once, then a long overwrite.
-    reclaim = [{**found, "name": f"{found['name']}-reclaim100"}
-               for found in writes if found["name"].endswith("-r1")]
-    reclaim.append({**store_trial._cell("write", 64, 300), "name": "write-c64-300s-reclaim100"})
     job["rereads"] = [
         {**job["rereads"][0], "cells": reads},
         {"archive_io_queues": None, "queues": "w16", "options": {"native_read_width": 16},
          "cells": wide},
         {"archive_io_queues": None, "queues": "writes",
          "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 1},
-         "cells": writes},
-        # One more overwrite with relocation free to reclaim all it can.
-        {"archive_io_queues": None, "queues": "reclaim100",
-         "options": {"relocation_max_reclaim_pct": 100},
-         "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 0},
-         "cells": reclaim}]
+         "cells": writes}]
     job["rereads"][0]["queues"] = queues
     floor = job["fill_floor_keys_per_second"]
-    # Three more read-backs, and the cells run twice.
-    job["case_limit_seconds"] += (2 * store_trial.case_seconds(job["keys"], floor, [])
-                                  + store_trial.case_seconds(job["keys"], floor, reclaim))
+    # Two more read-backs.
+    job["case_limit_seconds"] += 2 * store_trial.case_seconds(job["keys"], floor, [])
 
 
 # Two processes per server: the sweep of mvalkey-1248 gave 410k (p2) against 415k
@@ -495,7 +486,7 @@ def _kvrocks_tune(store):
 
 def _single_rest():
     """A fill, then the single-node writes from the cell its 4 KiB case stopped
-    in, and the overwrites with relocation free to reclaim all it can."""
+    in."""
     return (("tidehunter-single-rest", "tidehunter-single", keys_of("tidehunter-single", 4096),
              cells_of(4096, "tidehunter-single"), {"writes_from": "mixed-c64-r2"}, ()),)
 
@@ -505,7 +496,7 @@ def _rest_of_single(job):
     sessions = {again["queues"]: again for again in job["rereads"]}
     writes = sessions["writes"]["cells"]
     first = [found["name"] for found in writes].index(job["writes_from"])
-    job["rereads"] = [{**sessions["writes"], "cells": writes[first:]}, sessions["reclaim100"]]
+    job["rereads"] = [{**sessions["writes"], "cells": writes[first:]}]
 
 
 # Repeats of the cells a stopped case is missing.
