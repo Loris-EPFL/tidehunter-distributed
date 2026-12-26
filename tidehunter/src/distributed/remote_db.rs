@@ -1164,7 +1164,7 @@ pub struct RecoveryStats {
     /// Batches below the loaded region's cut that replay read again and did not
     /// apply, because the stored blobs already hold them. Sources: the
     /// per-stream fragment floor, a retained generation with no stored row
-    /// (replayed from offset 0), the dropped floor at the extent-queue cap, and
+    /// (replayed from offset 0), the start of a merged run at the extent-queue cap, and
     /// an older-generation row carried forward. Not part of `tail_batches`.
     pub below_cut_skipped: u64,
     /// Per-open credential parsing/configuration, before parallel connections.
@@ -1275,8 +1275,9 @@ pub struct PipelineStats {
     pub owner_drain_stop_fence: u64,
     pub owner_drain_stop_limit: u64,
     pub owner_drain_stop_credit: u64,
-    /// Owner-worker extent-queue cap hits: each one widens the snapshot's replay
-    /// table instead of tracking an extent individually.
+    /// Owner-worker extent-queue cap hits: extents merged into the newest queue
+    /// entry instead of being tracked individually, which makes the snapshot's
+    /// replay table coarser.
     pub allocation_cap_hits: u64,
 }
 
