@@ -439,6 +439,39 @@ fn fake_primary() -> String {
     address
 }
 
+/// A primary whose first connection reads requests and never answers; later ones answer nil.
+fn stalling_primary() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for (index, stream) in listener.incoming().enumerate() {
+            let mut stream = stream.unwrap();
+            std::thread::spawn(move || {
+                let mut request = [0; 4096];
+                while stream.read(&mut request).is_ok_and(|n| n > 0) {
+                    if index > 0 {
+                        stream.write_all(b"$-1\r\n").unwrap();
+                    }
+                }
+            });
+        }
+    });
+    address
+}
+
+#[tokio::test]
+async fn a_read_that_times_out_is_sent_once_more_and_counted() {
+    for calls_on_caller_thread in [false, true] {
+        let address = stalling_primary();
+        let mut backend = tcp_backend(&address, Duration::from_millis(200));
+        backend.calls_on_caller_thread = calls_on_caller_thread;
+        assert_eq!(backend.get(b"key").await.unwrap(), None);
+        let observed = backend.read_observation().unwrap();
+        assert_eq!(observed["client_pool"]["read_retries"], 1);
+    }
+}
+
 #[tokio::test]
 async fn a_batch_reaches_every_primary_of_twelve() {
     for calls_on_caller_thread in [false, true] {
@@ -493,7 +526,8 @@ async fn timeouts_waiting_for_a_connection_name_the_request_but_not_its_payload(
     };
     let not_sent = "mutation not sent: the request never acquired its connection";
 
-    // Connections are taken round robin from 0.
+    // Connections are taken round robin from 0; a read that times out goes once
+    // more, so the GET and the MGET name their second connection.
     let get = backend.get(&key).await.unwrap_err();
     let put = backend.put(key.clone(), value.clone()).await.unwrap_err();
     let delete = backend.delete(key.clone()).await.unwrap_err();
@@ -510,28 +544,28 @@ async fn timeouts_waiting_for_a_connection_name_the_request_but_not_its_payload(
             &get,
             format!(
                 "Valkey TCP GET timed out after 50 ms: {}; read-only command; no mutation",
-                location(0)
+                location(1)
             ),
         ),
         (
             &put,
             format!(
                 "Valkey TCP SET timed out after 50 ms: {}; {not_sent}",
-                location(1)
+                location(2)
             ),
         ),
         (
             &delete,
             format!(
                 "Valkey TCP DEL timed out after 50 ms: {}; {not_sent}",
-                location(2)
+                location(3)
             ),
         ),
         (
             &traced,
             format!(
                 "Valkey TCP SET timed out after 50 ms: {}; {not_sent}",
-                location(3)
+                location(4)
             ),
         ),
         (
@@ -539,7 +573,7 @@ async fn timeouts_waiting_for_a_connection_name_the_request_but_not_its_payload(
             format!(
                 "Valkey TCP MGET timed out after 50 ms: 2 keys, 1 slot commands; {}, \
                      1 commands, 2 keys; read-only command; no mutation",
-                location(4)
+                location(6)
             ),
         ),
     ];

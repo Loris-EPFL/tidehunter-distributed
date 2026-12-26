@@ -399,6 +399,8 @@ pub(super) struct PoolHealth {
     pub(super) connections_replaced: AtomicU64,
     pub(super) replacement_attempts_failed: AtomicU64,
     pub(super) timeouts_before_send: AtomicU64,
+    /// Reads that timed out and were sent once more.
+    pub(super) read_retries: AtomicU64,
 }
 
 /// Per-owner connection factory and health, shared by every pooled connection of that owner.

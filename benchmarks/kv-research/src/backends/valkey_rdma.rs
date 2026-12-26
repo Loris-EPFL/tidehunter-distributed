@@ -528,6 +528,16 @@ impl ValkeyRdmaBackend {
         Some(sample)
     }
 
+    /// Exported as `client_pool.read_retries`; only the sum over nodes is
+    /// reported, and the counter orders nothing.
+    fn count_read_retry(&self) {
+        self.nodes[0]
+            .ctx
+            .health
+            .read_retries
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     fn transport(&self) -> &'static str {
         transport_name(self.rdma)
     }
@@ -1041,6 +1051,7 @@ impl KvBackend for ValkeyRdmaBackend {
                 "connections_replaced": sum(|h| &h.connections_replaced),
                 "replacement_attempts_failed": sum(|h| &h.replacement_attempts_failed),
                 "timeouts_before_send": sum(|h| &h.timeouts_before_send),
+                "read_retries": sum(|h| &h.read_retries),
                 "pool_size_per_owner": POOL_SIZE,
             }
         }))
@@ -1064,10 +1075,17 @@ impl KvBackend for ValkeyRdmaBackend {
         Self::traced_delete(self, key, id).await
     }
     async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {
-        match self
-            .execute(self.slots[slot(key)], ScalarCommand::Get, &[key])
-            .await?
-        {
+        let owner = self.slots[slot(key)];
+        let response = match self.execute(owner, ScalarCommand::Get, &[key]).await {
+            // A read changes nothing, so one that timed out goes once more, on
+            // another connection; the stalled one is replaced before its reuse.
+            Err(error) if is_timed_out(error.as_ref()) => {
+                self.count_read_retry();
+                self.execute(owner, ScalarCommand::Get, &[key]).await
+            }
+            result => result,
+        };
+        match response? {
             Response::Nil => Ok(None),
             Response::Bytes(b) => Ok(Some(Bytes::from(b))),
             _ => Err(invalid("invalid GET response")),
@@ -1096,7 +1114,13 @@ impl KvBackend for ValkeyRdmaBackend {
         }
     }
     async fn get_many(&self, keys: &[Bytes]) -> BackendResult<Vec<Option<Bytes>>> {
-        self.get_many_inner(keys, None).await
+        match self.get_many_inner(keys, None).await {
+            Err(error) if is_timed_out(error.as_ref()) => {
+                self.count_read_retry();
+                self.get_many_inner(keys, None).await
+            }
+            result => result,
+        }
     }
     async fn put_batch(&self, entries: &[(Bytes, Bytes)]) -> BackendResult<()> {
         self.put_many(entries).await
