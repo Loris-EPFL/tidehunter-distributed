@@ -475,6 +475,43 @@ async fn relocation_passes_move_and_free_bytes_and_keep_every_value() {
     backend.shutdown().await.unwrap();
 }
 
+/// Snapshots are taken while the client writes, so a reopen does not replay
+/// the whole log. The engine looks once a minute.
+#[tokio::test]
+async fn a_reopened_database_replays_only_what_follows_the_last_snapshot() {
+    const KEYS: u64 = 2_000;
+    let guard =
+        tempfile::TempDir::with_prefix("kv-research-native-snapshot-").expect("test tree");
+    let options = serde_json::json!({
+        "path": guard.path().join("database"),
+        "native_wal_geometry": "small",
+        "engine": {"mutexes": 16, "cells_per_mutex": 4, "flushers": 2, "max_dirty_keys": 64,
+                   "snapshot_written_bytes": 1024 * 1024,
+                   "snapshot_unload_threshold": 1024 * 1024},
+    });
+    let backend = open(&options, &prometheus::Registry::new()).await.unwrap();
+    for index in 0..KEYS {
+        let mut key = [0_u8; 32];
+        key[..8].copy_from_slice(&index.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+        backend
+            .put(Bytes::copy_from_slice(&key), Bytes::from(vec![7; 4096]))
+            .await
+            .unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_secs(70));
+    backend.shutdown().await.unwrap();
+    let registry = prometheus::Registry::new();
+    let backend = open(&options, &registry).await.unwrap();
+    let replayed = registry
+        .gather()
+        .iter()
+        .find(|family| family.name() == "replayed_wal_records")
+        .map(|family| family.get_metric()[0].get_counter().value())
+        .expect("the engine counts what it replays");
+    assert!(replayed < KEYS as f64 / 2.0, "replayed {replayed} records");
+    backend.shutdown().await.unwrap();
+}
+
 #[test]
 fn value_cache_budget_is_split_across_the_keyspace_cells() {
     // TideHunter bounds each of the 1024 cell LRUs separately; the keyspace
