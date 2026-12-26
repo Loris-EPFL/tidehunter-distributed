@@ -45,6 +45,11 @@ _KVROCKS_BLOB = {
 }
 # TiKV's thread pools stay at their defaults. The keys are the paths of
 # `GET /config`; sizes are written as TiKV prints them.
+# `min-blob-size`: the default is 32 KiB; the maker advises a smaller one for
+# point reads and writes without scans
+# (https://docs.pingcap.com/tidb/v8.5/tikv-configuration-file). The limit is
+# inclusive, so 1,024 B values are in blob files (seen on a running server);
+# 256 B values stay in the LSM tree.
 _TIKV = {
     "storage.block-cache.capacity": "16GiB",
     "rocksdb.titan.enabled": True,
