@@ -745,6 +745,16 @@ def _large_net(stores):
     return LARGE_SIZES[0], cases
 
 
+# The size and repeat fleets on the big client with their cells as they are:
+# one application machine, the load pinned.
+NET_PINNED_FLEETS = ("tikv-large", "valkey-large", "valkey-tcp", "tidehunter-large-tuned",
+                     "tidehunter-tcp-tuned", "tidehunter-groups")
+for _name in NET_PINNED_FLEETS:
+    _fields = {**CUSTOM_FLEET_FIELDS.get(_name, {})}
+    _fields.pop("application_hosts", None)
+    CUSTOM_FLEET_FIELDS[_name] = {**NET_FIELDS, **_fields, "machine": NET_CLIENT_MACHINE}
+
+
 for _fleet, _stores in (("aerospike", ("aerospike",)), ("garnet", ("garnet",)),
                         # Value files off only (Main).
                         ("kvrocks", ("kvrocks",)),
@@ -990,6 +1000,9 @@ def custom_jobs(selection, name):
                 job["settings_override"]["maxmemory"] = str(VALKEY_1K_MEMORY_MIB * 1024**2)
         if extra.get("clients"):
             job["settings_override"] = {**job["settings_override"], **SIZE_SETTINGS.get(store, {})}
+        if name in NET_PINNED_FLEETS:
+            job["client_cpus"] = NET_CLIENT_CPUS
+            job["clients"] = 1
         job = store_trial_case.reopened({**job, **extra})
         if name == "tikv-large" and not jobs:
             import tikv_two
