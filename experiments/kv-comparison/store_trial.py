@@ -289,6 +289,9 @@ def limits(test=None, fill_floor=MIN_FILL_KEYS_PER_SECOND, memory_mib=SERVER_MEM
               "fill_report_seconds": FILL_REPORT_SECONDS, "network_proof": True,
               # A cell at least this long records the servers' disk use, this often.
               "long_cell_seconds": 600, "disk_sample_seconds": 60,
+              # A failed case keeps its machines this long for the watcher, who
+              # ends the wait with the file `release` in the case's directory.
+              "evidence_wait_seconds": 300,
               # A store that separates values may not have flushed any yet.
               "blob_wait_seconds": 600,
               # Zero but where the servers share one machine (Aerospike's ports).

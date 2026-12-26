@@ -1166,6 +1166,8 @@ def run_case(controller, job, api_module):
                 except BaseException as cause:  # noqa: BLE001 - kept with the case
                     receipt.setdefault("diagnose_errors", []).append(
                         f"host {index + 1}: {cause}"[:400])
+        if controller.local_mode is None and not (controller.root / "campaign-stop").is_file():
+            receipt["evidence_wait_seconds"] = hold_open(directory, floors["evidence_wait_seconds"])
     finally:
         teardown = []
         if kind in ("tidehunter", "single"):

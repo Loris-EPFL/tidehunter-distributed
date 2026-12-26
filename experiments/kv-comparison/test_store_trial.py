@@ -24,6 +24,13 @@ from observability import campaign_monitor
 FLOORS = {**store_trial.limits(), "client_cpus": 16}
 
 
+def setUpModule():
+    # A failed case waits for its watcher; these cases have none.
+    held = mock.patch.object(store_trial_case, "hold_open", return_value=0)
+    held.start()
+    unittest.addModuleCleanup(held.stop)
+
+
 def cell(name="read-c64", concurrency=64, rate=100_000, share=0.99, cpu_cores=4.0, **extra):
     """One `cells.json` entry of a ten-second cell."""
     exposure = 10 * 10**9
