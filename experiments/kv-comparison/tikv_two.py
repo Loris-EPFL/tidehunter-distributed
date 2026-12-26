@@ -1,5 +1,9 @@
-"""TiKV at 4 KiB with two client machines: a short sweep of the server's
-thread pools, then the full matrix with the best of them.
+"""A short sweep of TiKV's server thread pools with two client machines, then
+the full matrix with the best of them.
+
+At 4 KiB (26 December) the sweep tried the default, `readpool.unified` 10 and
+16 and `server.grpc-concurrency` 5 and 12; 12 won and was the largest value
+tried.
 
 Sources (TiKV 8.5): "Tune TiKV Thread Pool Performance" and "TiKV
 Configuration File", https://docs.pingcap.com/tidb/v8.5/. The unified read
@@ -10,14 +14,6 @@ below 80% use. The scheduler pool serves writes only and keeps its default.
 """
 import store_trial
 
-# Name and the settings that replace the store's defaults.
-VARIANTS = (
-    ("default", {}),
-    ("readpool10", {"readpool.unified.max-thread-count": 10}),
-    ("readpool16", {"readpool.unified.max-thread-count": 16}),
-    ("grpc5", {"server.grpc-concurrency": 5}),
-    ("grpc12", {"server.grpc-concurrency": 12}),
-)
 SWEEP_SECONDS = 30
 # Each restart is followed by a new client session: the whole read-back would
 # take longer than its cells. The matrix session reads every key again.
@@ -37,13 +33,13 @@ def sweep_cells(name, value_size=4096):
             for found in cells]
 
 
-# The size fleets take the sweep's best, 12 gRPC threads; it was the largest
-# value tried, so the first of them also tries 16.
+# The size fleets take the 4 KiB best; the first of them also tries 16. Name and
+# the settings that replace the job's.
 SIZE_VARIANTS = (("grpc12", {"server.grpc-concurrency": 12}),
                  ("grpc16", {"server.grpc-concurrency": 16}))
 
 
-def sweep(job, variants=VARIANTS):
+def sweep(job, variants):
     """The job with two clients, one reread per variant before its own cells,
     which then run with the best one."""
     swept = [{"archive_io_queues": None, "queues": name, "variant": name,

@@ -352,8 +352,11 @@ def _reclaim_last(job):
 
 
 def _tikv_two():
-    """TiKV at 4 KiB driven from two application machines."""
-    return (("tikv-two", "tikv", keys_of("tikv", 4096), cells_of(4096, "tikv"), {}, ()),)
+    """TiKV at 4 KiB driven from two application machines, with the gRPC
+    threads the sweep of 26 December found best (`SIZE_SETTINGS`): no sweep and
+    no server restart between the fill and the matrix."""
+    return (("tikv-two", "tikv", keys_of("tikv", 4096), cells_of(4096, "tikv"),
+             {"clients": 2}, ()),)
 
 
 # The stores whose single writes were client-limited: one client machine spent
@@ -720,10 +723,7 @@ def custom_jobs(selection, name):
         if extra.get("clients"):
             job["settings_override"] = {**job["settings_override"], **SIZE_SETTINGS.get(store, {})}
         job = store_trial_case.reopened({**job, **extra})
-        if label == "tikv-two":
-            import tikv_two
-            job = tikv_two.sweep(job)
-        elif name == "tikv-large" and not jobs:
+        if name == "tikv-large" and not jobs:
             import tikv_two
             job = tikv_two.sweep(job, tikv_two.SIZE_VARIANTS)
         if job.get("loss_steps"):
