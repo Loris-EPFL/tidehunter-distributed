@@ -707,7 +707,8 @@ def start(args):
                     "CREATE KEYSPACE IF NOT EXISTS kv_comparison WITH replication = "
                     "{'class':'SimpleStrategy','replication_factor':" + str(count) + "} AND durable_writes = true;")
         else:
-            compose(state, "up", "-d")
+            # Five servers start in tens of seconds on a loaded build machine.
+            compose(state, "up", "-d", timeout=300)
         if args.backend == "foundationdb":
             # This command blocks on the real coordinator handshake, not an arbitrary startup sleep.
             execute(state, "fdb0", "/usr/bin/fdbcli", "-C", "/config/fdb.cluster", "--timeout", "10", "--exec",

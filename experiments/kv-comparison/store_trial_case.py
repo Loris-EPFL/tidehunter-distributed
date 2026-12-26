@@ -573,7 +573,7 @@ class Hosts:
         return result
 
     def servers_call(self, operation, **kwargs):
-        return [self.call(index, operation, **kwargs) for index in range(SERVER_HOSTS)]
+        return [self.call(index, operation, **kwargs) for index in range(len(self.servers))]
 
 
 def start_servers(hosts, store):
@@ -737,7 +737,9 @@ def run_case(controller, job, api_module):
             receipt["processes"] = {"chosen": count, "scores": scores}
         if job.get("check_case"):
             # Minutes into the window, not after the first store's fill.
-            receipt["images"] = [hosts.call(index, "images") for index in range(-1, SERVER_HOSTS)]
+            # The single-node fleet has no storage host.
+            receipt["images"] = [hosts.call(index, "images")
+                                 for index in range(-1, len(hosts.servers))]
         # Before the fill: the same limit holds from the first byte. A server
         # store's limit is its container's, so nothing may stay reserved.
         if kind in ("tidehunter", "single"):
@@ -755,7 +757,8 @@ def run_case(controller, job, api_module):
             receipt.setdefault("memory", {})[when] = rows
             if store == "garnet":
                 for index, share, row in rows:
-                    if index >= 0 and (held := store_memory_mib(row)) >= floors["garnet_stop_mib"]:
+                    if (index >= 0 and "parts_mib" in row
+                            and (held := store_memory_mib(row)) >= floors["garnet_stop_mib"]):
                         raise RuntimeError(f"Garnet server {index + 1} holds {held} MiB of {share}: "
                                            f"stopped before the kernel kills it ({when})")
             if warnings := memory_warnings(rows):

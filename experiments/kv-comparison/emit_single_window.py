@@ -70,6 +70,8 @@ def emit(selection, repo, package, launch, output, spent_usd):
             "zone": "us-central1-a"}],
         "image": "", "image_qualification": None, "machine_type": spec["machine_type"],
         "max_distance": 3, "spread_domains": spec["owner_hosts"] + 1, "project_id": "mysten-research",
+        # The limits that count are the machines and the campaign stop.
+        "max_concurrent_runs": 5,
         "project_number": "514867804006",
         "service_account": "bench-guest@mysten-research.iam.gserviceaccount.com",
         "version": 1,

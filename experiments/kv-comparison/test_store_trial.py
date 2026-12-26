@@ -8,6 +8,8 @@ from unittest import mock
 
 import aerospike_store
 import cloud_campaign
+import cloud_controller
+import fair_campaign
 import local
 import next_fleet_campaign
 import gcp_runtime  # on the path once the campaign modules are imported
@@ -480,6 +482,58 @@ GOLDEN_VM_IMAGES = (
     "ghcr.io/microsoft/garnet:2.2.5@sha256:ef84a729cc054b048d8ed17113475890dc6389a8ea8725c34771efe785841137",
     "apache/kvrocks:2.17.0@sha256:a1e99b3653fb900d5a17b80a9487f74079edc6d5e9b70e3103c01cbfc0d5146a",
 )
+
+
+class FirstStepsOfACase(unittest.TestCase):
+    def test_a_case_addresses_only_the_hosts_its_fleet_has(self):
+        class Stop(Exception):
+            pass
+
+        for selection, storage_hosts in (("fair_store_matrix_single", 1),
+                                         ("fair_store_matrix_aerospike", 3)):
+            job = next_fleet_campaign.fleet_cells(selection)[0]
+            called = []
+
+            class Controller:
+                local_mode = None
+                config = {"spec": {"selection": selection}, "prefix": "bench-hosts",
+                          "binary_blake2b512": "", "source_revision": "0" * 40,
+                          "fleet": {"coordinator": {"rdma_address": "10.0.0.1"},
+                                    "nodes": [{"rdma_address": f"10.0.0.{host + 2}"}
+                                              for host in range(
+                                                  0 if job["backend"] == "native" else storage_hosts)]}}
+
+                def guard(self):
+                    pass
+
+                def request(self, index, payload, **_):
+                    called.append((index, payload["operation"]))
+                    if payload["operation"] in ("start", "memory"):
+                        raise Stop(payload["operation"])
+                    return {}
+
+            with self.subTest(selection=selection), tempfile.TemporaryDirectory() as temporary:
+                controller = Controller()
+                controller.root = Path(temporary)
+                controller.config["fleet"]["data_root"] = temporary
+                # The single-node case starts no server: it ends at its client.
+                with (mock.patch.object(cloud_controller, "environment", side_effect=Stop("client")),
+                      self.assertRaisesRegex(RuntimeError, "Stop")):
+                    store_trial_case.run_case(controller, dict(job), cloud_controller)
+                hosts = len(controller.config["fleet"]["nodes"])
+                self.assertEqual({index for index, operation in called if operation == "images"},
+                                 set(range(-1, hosts)))
+                self.assertLessEqual({index for index, _ in called}, set(range(-1, hosts)))
+
+
+class LaunchableFleets(unittest.TestCase):
+    def test_every_case_is_the_reviewed_case_of_its_id(self):
+        # A window is refused at emission when another fleet uses one of its
+        # case ids for a different job.
+        for fleet in (next_fleet_campaign.FLEET_BY_KEY["m07"], *next_fleet_campaign.CUSTOM_FLEETS):
+            for job in next_fleet_campaign.fleet_cells(fleet["selection"]):
+                with self.subTest(fleet=fleet["key"], case=job["case_id"]):
+                    fair_campaign.admit_reviewed_case(job)
 
 
 class CloudHost:

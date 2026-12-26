@@ -305,7 +305,8 @@ def _kvrocks_4k():
     check = {"worker_sweep": [64, 96, 128], "short_sweep": True}
     return (("kvrocks-blob", "kvrocks-blob", keys_of("kvrocks-blob", 4096),
              cells_of(4096, "kvrocks-blob"), check, ()),
-            ("kvrocks", "kvrocks", keys_of("kvrocks", 4096), extra, check, ()))
+            # A name of its own: a case id names one job over all fleets.
+            ("kvrocks-batches", "kvrocks", keys_of("kvrocks", 4096), extra, check, ()))
 
 
 # The best settings of each store's 4 KiB run, kept at every other size; the
