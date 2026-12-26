@@ -278,6 +278,36 @@ class Memory(unittest.TestCase):
         self.assertIn("host 1", problems[0])
         self.assertEqual(store_trial_case.memory_problems([(0, 80 * 1024, row)]), [])
 
+    def test_the_pinned_client_takes_whole_cores_of_the_first_node(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "node/node0").mkdir(parents=True)
+            (root / "node/node0/cpulist").write_text("0-3,8-11\n")
+            for cpu in (0, 1, 2, 3, 8, 9, 10, 11):
+                directory = root / f"cpu/cpu{cpu}/topology"
+                directory.mkdir(parents=True)
+                (directory / "thread_siblings_list").write_text(f"{cpu % 8},{cpu % 8 + 8}\n")
+            self.assertEqual(store_trial_case.client_cpus(4, root)[0], "0,1,8,9")
+            # A first node too small is passed over for one that holds them all.
+            (root / "node/node0/cpulist").write_text("0,8\n")
+            (root / "node/node1").mkdir()
+            (root / "node/node1/cpulist").write_text("1-3,9-11\n")
+            self.assertEqual(store_trial_case.client_cpus(4, root)[0], "1,2,9,10")
+            self.assertEqual(store_trial_case.client_cpus(8, root)[0], "0,1,2,3,8,9,10,11")
+            with self.assertRaises(RuntimeError):
+                store_trial_case.client_cpus(10, root)
+
+    def test_the_network_of_a_cell_is_what_moved_between_its_two_samples(self):
+        def host(address, rx, tx, resent):
+            return {"addresses": {"rdma0": [address]}, "tcp": {"RetransSegs": resent, "TCPTimeouts": 0},
+                    "counters": {"rdma0": {"rx": rx, "tx": tx}}}
+
+        samples = [(0, 10.0, [host("a", 0, 0, 1), host("b", 0, 0, 2)]),
+                   (1, 12.0, [host("a", 10**9, 0, 1), host("b", 0, 10**9, 5)])]
+        found = store_trial_case.cell_net(samples, ["first", "second"], ["a", "b"])
+        self.assertEqual(found, {"first": {"client_in_gbit": 4.0, "server_out_gbit": [4.0],
+                                           "RetransSegs": 3, "TCPTimeouts": 0}})
+
     def test_the_write_window_is_read_from_the_manifest_of_a_real_session(self):
         found = json.loads((Path(__file__).parent / "testdata/window_w2a.json").read_text())
         check = store_trial_case.window_problem

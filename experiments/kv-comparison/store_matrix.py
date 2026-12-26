@@ -615,10 +615,9 @@ REDO_CASES = {
 
 SMALL_SIZES = (1024, 256)
 LARGE_SIZES = (16384, 65536)
-# name -> (first size, cases). One fleet per store for the small and one for the
-# large sizes; only Kvrocks' two small sizes fit one window with room to spare.
+# name -> (first size, cases). One fleet per store and size, one for the large sizes.
 SIZE_CASES = {
-    "kvrocks-small": _sizes(("kvrocks",), SMALL_SIZES),
+    "kvrocks-1k": _sizes(("kvrocks",), (1024,)),
     "kvrocks-large": _sizes(("kvrocks", "kvrocks-blob"), LARGE_SIZES),
     "tikv-1k": _sizes(("tikv",), (1024,)),
     "tikv-256": _sizes(("tikv",), (256,)),
@@ -663,6 +662,97 @@ CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "t
                 "aerospike": (4096, _aerospike), "kvrocks-tune": (4096, _kvrocks_tune("kvrocks")),
                 "kvrocks-blob-tune": (4096, _kvrocks_tune("kvrocks-blob")),
                 **SIZE_CASES, **REDO_CASES}
+
+
+# The application machine of the `-large-net` fleets: its 100 Gbit/s inbound
+# take what the three servers can send; its client is pinned to as many
+# processors as the usual machine has.
+NET_CLIENT_MACHINE = "z4m-highmem-48"
+NET_CLIENT_CPUS = 16
+
+
+def _net_cells(value_size):
+    """The cells a 32 Gbit/s client limits: the grouped read at 16 KiB; at
+    64 KiB every read, write and batch at 16 callers and single ones at 1 and 4."""
+    cell = store_trial._cell
+    batch = cell("read", 16, 60, batch=16)
+    if value_size == 16384:
+        short = [batch]
+    else:
+        short = [cell("read", 1, 60), cell("read", 4, 60), cell("read", 16, 60), batch,
+                 cell("write", 1, 60), cell("write", 4, 60), cell("write", 16, 60),
+                 cell("write", 16, 60, batch=16)]
+    reads = [found for found in short if not writes_of(found)]
+    return [{**found, "name": f"{found['name']}-r{repeat}"}
+            for part in (reads, [found for found in short if writes_of(found)])
+            for repeat in range(1, REPEATS + 1) for found in part]
+
+
+def writes_of(cell):
+    return bool(cell["mix"]["put"] or cell["mix"]["put_batch"])
+
+
+# The default application machine of every fleet not launched yet (Main); only
+# TideHunter's 4 KiB tuned matrix and the 1 KiB fleets keep the small one.
+NET_FIELDS = {"machine": NET_CLIENT_MACHINE, "storage_machine": "z4m-highmem-16"}
+# The 4 KiB cells near the small client's 32 Gbit/s, per store: `(callers, keys,
+# grouped)` of a read, `("write", keys)` of a write batch.
+NET_4K_CELLS = {
+    "aerospike": (("read", 32, False), ("read", 64, False), ("read", 32, True), ("read", 64, True),
+                  ("write", 32, False), ("write", 64, False)),
+    "garnet": (("read", 32, True), ("read", 64, False), ("read", 64, True)),
+    "tidehunter-tcp": (("read", 16, True), ("read", 32, True), ("read", 64, True)),
+}
+
+
+def pinned_cells(store):
+    """The 4 KiB cells the maximum-test fleet of `store` runs with its client
+    pinned to `NET_CLIENT_CPUS`: the control against the small-machine rows
+    (read and write at 16 and 64 callers, twice), then the network-limited
+    cells three times; reads before writes."""
+    cell = store_trial._cell
+
+    def one(operation, keys, grouped):
+        found = cell(operation, 16, 30, batch=keys)
+        return (_grouped(keys) if grouped else found)
+
+    control = [cell(operation, callers, 30) for operation in ("read", "write")
+               for callers in (16, 64)]
+    limited = [one(*spec) for spec in NET_4K_CELLS.get(store, ())]
+    found = [{**item, "name": f"{item['name']}-control-r{repeat}"}
+             for repeat in (1, 2) for item in control]
+    found += [{**item, "name": f"{item['name']}-net-r{repeat}"}
+              for repeat in (1, 2, 3) for item in limited]
+    return sorted(found, key=writes_of)
+
+
+def _large_net(stores):
+    def cases():
+        found = []
+        for store in stores:
+            for size in LARGE_SIZES:
+                cells = _net_cells(size)
+                extra = {"value_size": size, "client_cpus": NET_CLIENT_CPUS, "net_samples": True}
+                if store.startswith("tidehunter"):
+                    extra["relocation"] = {
+                        "interval_seconds": RELOCATION_INTERVAL_SECONDS,
+                        "after_cells": sum(1 for cell in cells if not writes_of(cell))}
+                if store == "tidehunter-tcp":
+                    extra["client_link"] = {"nvme_tcp_wq_unbound": True}
+                found.append((f"{store}-net", store,
+                              keys_of("tidehunter" if store == "tidehunter-tcp" else store, size),
+                              cells, extra, ()))
+        return tuple(found)
+    return LARGE_SIZES[0], cases
+
+
+for _fleet, _stores in (("aerospike", ("aerospike",)), ("garnet", ("garnet",)),
+                        # Value files off only (Main).
+                        ("kvrocks", ("kvrocks",)),
+                        ("tidehunter", ("tidehunter-tcp",))):
+    CUSTOM_CASES[f"{_fleet}-large-net"] = _large_net(_stores)
+    CUSTOM_FLEET_FIELDS[f"{_fleet}-large-net"] = {"machine": NET_CLIENT_MACHINE,
+                                                  "storage_machine": "z4m-highmem-16"}
 
 
 # The measured step of the TCP loss test: what holds on every host's data
@@ -896,7 +986,7 @@ def custom_jobs(selection, name):
             label = f"{label}-tuned"
         job = store_trial_case.make_job(selection, f"C{size}-{label}", store, size, keys,
                                         cells or [store_trial.RECENT_READ])
-        if name.removesuffix("-tuned") in SIZE_CASES:
+        if name.removesuffix("-tuned").removesuffix("-net") in SIZE_CASES:
             job["settings_override"] = {**SIZE_SETTINGS.get(store, {}), **job["settings_override"]}
             if store == "tikv":
                 job["clients"] = 2
@@ -935,7 +1025,7 @@ def custom_jobs(selection, name):
             _reopen_batches(job)
         if name == "tidehunter-tcp-tuned":
             _qdisc_arms(job)
-        if TUNED and (name.endswith("-tuned") or name in TUNED_SIZES):
+        if TUNED and (name.endswith("-tuned") or name in (*TUNED_SIZES, "tidehunter-large-net")):
             _tuned(job, TUNED)
         if name == "tidehunter-main-tuned":
             _index_map_arms(job)
