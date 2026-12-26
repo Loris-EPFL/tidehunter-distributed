@@ -33,10 +33,13 @@ def sweep_cells(name, value_size=4096):
             for found in cells]
 
 
-# The size fleets take the 4 KiB best; the first of them also tries 16. Name and
-# the settings that replace the job's.
+# The size fleets take the 4 KiB best; the first of them also tries 16. The 4 KiB
+# sweep did not control the order (later variants ran faster), so 12 runs again
+# after 16, which wins only above both. Name and the settings that replace the
+# job's.
 SIZE_VARIANTS = (("grpc12", {"server.grpc-concurrency": 12}),
-                 ("grpc16", {"server.grpc-concurrency": 16}))
+                 ("grpc16", {"server.grpc-concurrency": 16}),
+                 ("grpc12again", {"server.grpc-concurrency": 12}))
 
 
 def sweep(job, variants):
