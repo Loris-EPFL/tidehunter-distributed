@@ -140,8 +140,9 @@ KVROCKS_WORKERS = (16, 32, 64)
 def _sweep(job):
     """The reread of each worker count, then the job's own with the best."""
     cell = store_trial._cell
-    cells = [cell("read", 16), cell("read", 64), cell("read", 16, batch=16), cell("write", 64),
-             cell("mixed", 64)]
+    cells = ([cell("read", 64, 30), cell("read", 16, 30, batch=64)] if job.get("short_sweep") else
+             [cell("read", 16), cell("read", 64), cell("read", 16, batch=16), cell("write", 64),
+              cell("mixed", 64)])
     swept = [{"archive_io_queues": None, "queues": f"w{count}", "server_config": {"workers": count},
               "cells": [{**found, "name": f"{found['name']}-w{count}"} for found in cells]}
              for count in job["worker_sweep"]]
@@ -287,9 +288,12 @@ def _kvrocks_4k():
     random and grouped read batches without them."""
     extra = [cell for cell in cells_of(4096, "kvrocks")
              if cell["name"].startswith(("read-c16-b", "read-c16-g"))]
+    # 64 workers beat 32 by 10% in the sweep: a short read-only check of more,
+    # which leaves the fill untouched.
+    check = {"worker_sweep": [64, 96, 128], "short_sweep": True}
     return (("kvrocks-blob", "kvrocks-blob", keys_of("kvrocks-blob", 4096),
-             cells_of(4096, "kvrocks-blob"), {}, ()),
-            ("kvrocks", "kvrocks", keys_of("kvrocks", 4096), extra, {}, ()))
+             cells_of(4096, "kvrocks-blob"), check, ()),
+            ("kvrocks", "kvrocks", keys_of("kvrocks", 4096), extra, check, ()))
 
 
 CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
