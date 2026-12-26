@@ -475,13 +475,13 @@ async fn relocation_passes_move_and_free_bytes_and_keep_every_value() {
     backend.shutdown().await.unwrap();
 }
 
-/// Snapshots are taken while the client writes, so a reopen does not replay
-/// the whole log. The engine looks once a minute.
+/// Snapshots are taken while the client writes (the engine looks once a
+/// minute) and a clean close leaves nothing for the next open to replay.
 #[tokio::test]
-async fn a_reopened_database_replays_only_what_follows_the_last_snapshot() {
+async fn snapshots_are_taken_while_open_and_a_reopen_replays_nothing() {
     const KEYS: u64 = 2_000;
-    let guard =
-        tempfile::TempDir::with_prefix("kv-research-native-snapshot-").expect("test tree");
+    let guard = tempfile::TempDir::with_prefix("kv-research-native-snapshot-").expect("test tree");
+    let control_region = guard.path().join("database").join("cr");
     let options = serde_json::json!({
         "path": guard.path().join("database"),
         "native_wal_geometry": "small",
@@ -490,6 +490,8 @@ async fn a_reopened_database_replays_only_what_follows_the_last_snapshot() {
                    "snapshot_unload_threshold": 1024 * 1024},
     });
     let backend = open(&options, &prometheus::Registry::new()).await.unwrap();
+    // Absent or empty until the first snapshot stores it.
+    let at_open = fs::read(&control_region).ok();
     for index in 0..KEYS {
         let mut key = [0_u8; 32];
         key[..8].copy_from_slice(&index.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
@@ -499,6 +501,11 @@ async fn a_reopened_database_replays_only_what_follows_the_last_snapshot() {
             .unwrap();
     }
     std::thread::sleep(std::time::Duration::from_secs(70));
+    assert_ne!(
+        fs::read(&control_region).ok(),
+        at_open,
+        "no periodic snapshot"
+    );
     backend.shutdown().await.unwrap();
     let registry = prometheus::Registry::new();
     let backend = open(&options, &registry).await.unwrap();
@@ -508,7 +515,7 @@ async fn a_reopened_database_replays_only_what_follows_the_last_snapshot() {
         .find(|family| family.name() == "replayed_wal_records")
         .map(|family| family.get_metric()[0].get_counter().value())
         .expect("the engine counts what it replays");
-    assert!(replayed < KEYS as f64 / 2.0, "replayed {replayed} records");
+    assert_eq!(replayed, 0.0, "a clean close leaves nothing to replay");
     backend.shutdown().await.unwrap();
 }
 
