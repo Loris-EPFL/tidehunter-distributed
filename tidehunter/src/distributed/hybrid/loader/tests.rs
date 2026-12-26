@@ -192,7 +192,7 @@ fn view(generation: u64) -> AllocationView {
 }
 
 #[test]
-fn allocation_fronts_are_the_minimum_of_front_tail_and_floor() {
+fn allocation_fronts_are_the_minimum_of_front_and_tail() {
     let view = view(7);
     view.publish_tail(0, 30);
     view.publish_front(0, Some(10));
@@ -206,10 +206,6 @@ fn allocation_fronts_are_the_minimum_of_front_tail_and_floor() {
             synced_end: 0,
         }],
     );
-
-    // A dropped floor below the head narrows the replay start further.
-    view.publish_dropped_floor(0, 5);
-    assert_eq!(view.fronts()[0].replay_from, 5);
 }
 
 #[test]
@@ -238,62 +234,6 @@ fn an_empty_stream_replays_from_its_tail() {
 }
 
 #[test]
-fn a_dropped_floor_persists_until_the_worker_clears_it() {
-    let view = view(1);
-    view.publish_tail(0, 310);
-    view.publish_front(0, None);
-    view.publish_dropped_floor(0, 100);
-    assert_eq!(view.fronts()[0].replay_from, 100);
-
-    // The worker clears the floor only after the target passed every dropped
-    // extent; until then `fronts` stays at the dropped offset.
-    view.publish_front(0, None);
-    assert_eq!(view.fronts()[0].replay_from, 100);
-
-    view.publish_dropped_floor(0, UNSET_OFFSET);
-    assert_eq!(view.fronts()[0].replay_from, 310);
-}
-
-#[test]
-fn a_cleared_floor_keeps_a_later_extent_represented() {
-    let view = view(1);
-    // Queue [v5@100, v7@200]; v7 was dropped at the cap (floor 200).
-    view.publish_tail(0, 210);
-    view.publish_front(0, Some(100));
-    view.publish_dropped_floor(0, 200);
-
-    // DrainTo(t <= v7) pops everything: front UNSET, floor stays.
-    view.publish_front(0, None);
-    assert_eq!(view.fronts()[0].replay_from, 200);
-
-    // v9 is reserved at 300 while the floor is set. The worker publishes the
-    // front before the tail (Amendment 14), then clears the floor.
-    view.publish_front(0, Some(300));
-    view.publish_tail(0, 310);
-    view.publish_dropped_floor(0, UNSET_OFFSET);
-    assert!(view.fronts()[0].replay_from <= 300);
-}
-
-#[test]
-fn clearing_the_floor_with_an_unset_front_would_skip_the_extent() {
-    // Negative control for the caller contract: with an unset front and a
-    // live v9 extent, clearing the floor returns the tail, which is above v9.
-    // S7's ExtentQueue must publish the front before clearing the floor.
-    let view = view(1);
-    view.publish_tail(0, 210);
-    view.publish_front(0, Some(100));
-    view.publish_dropped_floor(0, 200);
-    view.publish_front(0, None);
-    view.publish_tail(0, 310);
-    view.publish_dropped_floor(0, UNSET_OFFSET);
-    assert_eq!(
-        view.fronts()[0].replay_from,
-        310,
-        "the unsafe ordering skips an unrepresented extent",
-    );
-}
-
-#[test]
 fn an_interleaved_reservation_is_never_behind_the_returned_front() {
     // Deterministic model of the reader: tail load, then a reserve stores its
     // front, then the reader loads front. `fronts` must not exceed the
@@ -302,15 +242,15 @@ fn an_interleaved_reservation_is_never_behind_the_returned_front() {
     view.publish_tail(0, 0);
     view.publish_front(0, None);
 
-    let (tail_seen, front_before, dropped_seen, _) = view.raw(0);
+    let (tail_seen, front_before, _) = view.raw(0);
     assert_eq!(front_before, UNSET_OFFSET);
 
     // The worker reserves offset 50 (end 100): front = min(MAX, 50), then tail.
     view.publish_front(0, Some(front_before.min(50)));
     view.publish_tail(0, 100);
 
-    let (_, front_after, _, _) = view.raw(0);
-    let replay_from = tail_seen.min(front_after).min(dropped_seen);
+    let (_, front_after, _) = view.raw(0);
+    let replay_from = tail_seen.min(front_after);
     assert!(
         replay_from <= 50,
         "a reservation after the tail load must still be replayed",
