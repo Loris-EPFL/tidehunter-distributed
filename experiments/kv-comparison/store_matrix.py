@@ -691,6 +691,40 @@ def writes_of(cell):
     return bool(cell["mix"]["put"] or cell["mix"]["put_batch"])
 
 
+# The default application machine of every fleet not launched yet (Main); only
+# TideHunter's 4 KiB tuned matrix and the 1 KiB fleets keep the small one.
+NET_FIELDS = {"machine": NET_CLIENT_MACHINE, "storage_machine": "z4m-highmem-16"}
+# The 4 KiB cells near the small client's 32 Gbit/s, per store: `(callers, keys,
+# grouped)` of a read, `("write", keys)` of a write batch.
+NET_4K_CELLS = {
+    "aerospike": (("read", 32, False), ("read", 64, False), ("read", 32, True), ("read", 64, True),
+                  ("write", 32, False), ("write", 64, False)),
+    "garnet": (("read", 32, True), ("read", 64, False), ("read", 64, True)),
+    "tidehunter-tcp": (("read", 16, True), ("read", 32, True), ("read", 64, True)),
+}
+
+
+def pinned_cells(store):
+    """The 4 KiB cells the maximum-test fleet of `store` runs with its client
+    pinned to `NET_CLIENT_CPUS`: the control against the small-machine rows
+    (read and write at 16 and 64 callers, twice), then the network-limited
+    cells three times; reads before writes."""
+    cell = store_trial._cell
+
+    def one(operation, keys, grouped):
+        found = cell(operation, 16, 30, batch=keys)
+        return (_grouped(keys) if grouped else found)
+
+    control = [cell(operation, callers, 30) for operation in ("read", "write")
+               for callers in (16, 64)]
+    limited = [one(*spec) for spec in NET_4K_CELLS.get(store, ())]
+    found = [{**item, "name": f"{item['name']}-control-r{repeat}"}
+             for repeat in (1, 2) for item in control]
+    found += [{**item, "name": f"{item['name']}-net-r{repeat}"}
+              for repeat in (1, 2, 3) for item in limited]
+    return sorted(found, key=writes_of)
+
+
 def _large_net(stores):
     def cases():
         found = []

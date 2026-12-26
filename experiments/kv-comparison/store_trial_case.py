@@ -1388,13 +1388,15 @@ def run_case(controller, job, api_module):
 
             def session(plan, path):
                 job_here = job
+                if "client_cpus" in again:
+                    job_here = {**job, "client_cpus": again["client_cpus"]}
                 if (memory := again.get("client_memory")) is not None:
                     found = hosts.call(-1, "writes_memory",
                                        **{key: memory[key] for key in ("release_mib",) if key in memory})
                     if controller.local_mode is None and "off" in found:
                         raise RuntimeError("the client's memory cannot be changed")
                     limit = memory.get("limit_mib", found.get("limit_mib", job["coordinator_memory_mib"]))
-                    job_here = {**job, "coordinator_memory_mib": limit}
+                    job_here = {**job_here, "coordinator_memory_mib": limit}
                     receipt.setdefault("client_memory", {})[path.name] = {**found, "set_mib": limit}
                 if kind == "tidehunter":
                     # Queue pairs need contiguous memory on the owners.
