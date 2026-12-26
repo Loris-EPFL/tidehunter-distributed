@@ -255,8 +255,9 @@ def scaled_settings(store, value_size):
     if kind == "tikv":
         return {"storage.block-cache.capacity": f"{server * 2 // 5}MiB"}
     if kind == "garnet":
-        # The index needs about 64 bytes per 7 keys of a server's third.
-        return {"--memory": "8g", "--index": "1g", "--readcache-memory": "1g", "--aof-memory": "256m"}
+        # The maker's rule is 16 bytes of index per key: 1.33 GB for a server's
+        # third of the keys of 256 B.
+        return {"--memory": "8g", "--index": "2g", "--readcache-memory": "1g", "--aof-memory": "256m"}
     if kind == "aerospike":
         # Per data file.
         return {"namespace.storage-engine.max-write-cache": str(128 * 1024**2)}
