@@ -519,6 +519,49 @@ async fn snapshots_are_taken_while_open_and_a_reopen_replays_nothing() {
     backend.shutdown().await.unwrap();
 }
 
+/// The A/B arm of the index layout: every key reads back from flushed blobs.
+#[tokio::test]
+async fn optimistic_index_format_runs_and_reads_every_key_back() {
+    const KEYS: u64 = 4_000;
+    let guard = tempfile::TempDir::with_prefix("kv-research-native-uniform-").expect("test tree");
+    let options = serde_json::json!({
+        "path": guard.path().join("database"),
+        "native_wal_geometry": "small",
+        "engine": {"mutexes": 4, "cells_per_mutex": 1, "flushers": 2, "max_dirty_keys": 64,
+                   "snapshot_written_bytes": 1024 * 1024 * 1024,
+                   "snapshot_unload_threshold": 1024 * 1024 * 1024,
+                   "index_format": "uniform-744"},
+    });
+    let key = |index: u64| {
+        let mut key = [0_u8; 32];
+        key[..8].copy_from_slice(&index.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+        Bytes::copy_from_slice(&key)
+    };
+    let backend = open(&options, &prometheus::Registry::new()).await.unwrap();
+    assert_eq!(
+        backend.info().configuration["keyshape_index_format"],
+        "uniform-744"
+    );
+    for index in 0..KEYS {
+        backend
+            .put(key(index), Bytes::from(index.to_be_bytes().to_vec()))
+            .await
+            .unwrap();
+    }
+    // The close flushes and unloads; the reopened cells read the blobs.
+    backend.shutdown().await.unwrap();
+    let backend = open(&options, &prometheus::Registry::new()).await.unwrap();
+    for index in 0..KEYS {
+        assert_eq!(
+            backend.get(&key(index)).await.unwrap().as_deref(),
+            Some(&index.to_be_bytes()[..]),
+            "key {index}"
+        );
+    }
+    assert_eq!(backend.get(&key(KEYS + 1)).await.unwrap(), None);
+    backend.shutdown().await.unwrap();
+}
+
 #[test]
 fn value_cache_budget_is_split_across_the_keyspace_cells() {
     // TideHunter bounds each of the 1024 cell LRUs separately; the keyspace

@@ -5,7 +5,7 @@ mod open_record;
 mod options;
 use open_record::{OpenKind, OpenRecord};
 // Only the Linux test-utils fixture names the geometry outside this module.
-use crate::backends::engine_shape::{EngineShape, shape_of};
+use crate::backends::engine_shape::{EngineShape, index_format_of, shape_of, with_index_format};
 use crate::backends::relocation_driver::RelocationDriver;
 use options::parse_options;
 #[cfg(all(feature = "test-utils", target_os = "linux"))]
@@ -793,7 +793,10 @@ fn synthetic_shape(
         32,
         mutexes,
         KeyType::uniform(cells_per_mutex),
-        KeySpaceConfig::default().with_value_cache_size(value_cache_size),
+        with_index_format(
+            KeySpaceConfig::default().with_value_cache_size(value_cache_size),
+            engine,
+        ),
     );
     if relocation_marker {
         // The marker keyspace holds one entry and never a dataset key. Its
@@ -1161,6 +1164,8 @@ async fn open_with_shape_and_index(
     // Recorded outside the configuration macro: its expansion already sits
     // at serde_json's recursion limit, and one more key inside it exceeds
     // the limit. The index assignment mirrors the lifecycle timeout above.
+    effective_configuration["keyshape_index_format"] =
+        index_format_of(options.engine).name().into();
     effective_configuration["client"]["leased_seal_mode"] =
         serde_json::json!(remote_config.leased_seal_mode.as_str());
     // The caller outcome deadline the engine fixed at open: one live frame
