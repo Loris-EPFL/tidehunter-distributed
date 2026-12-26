@@ -388,8 +388,25 @@ def _kvrocks_tune():
                  for store in ("kvrocks", "kvrocks-blob"))
 
 
+def _single_rest():
+    """A fill, then the single-node writes from the cell its 4 KiB case stopped
+    in, and the overwrites with relocation free to reclaim all it can."""
+    return (("tidehunter-single-rest", "tidehunter-single", keys_of("tidehunter-single", 4096),
+             cells_of(4096, "tidehunter-single"), {"writes_from": "mixed-c64-r2"}, ()),)
+
+
+def _rest_of_single(job):
+    _split_single(job)
+    sessions = {again["queues"]: again for again in job["rereads"]}
+    writes = sessions["writes"]["cells"]
+    first = [found["name"] for found in writes].index(job["writes_from"])
+    job["rereads"] = [{**sessions["writes"], "cells": writes[first:]}, sessions["reclaim100"]]
+
+
 # Repeats of the cells a stopped case is missing.
 REDO_CASES = {
+    # Stopped by a read of a half-written cells file (msingle-0404).
+    "single-rest": (4096, _single_rest),
     # Stopped by timeouts in this cell (m07-0349).
     "garnet-redo": _redo("garnet", 4096, "read-c16-b64-r3"),
 }
@@ -424,6 +441,7 @@ SIZE_CASES = {
 # The single-node line's machines, as at 4 KiB.
 CUSTOM_FLEET_FIELDS.update({name: {"hosts": FLEET_VMS["single"], "owners": 1, "backend": "native"}
                             for name in SIZE_CASES if name.startswith("single-")})
+CUSTOM_FLEET_FIELDS["single-rest"] = CUSTOM_FLEET_FIELDS["single"]
 # Cases one client machine cannot drive (TiKV's costs about 65 us a call), and
 # servers that need the large machine (Valkey's data set in memory, the same
 # servers at every size).
@@ -464,6 +482,8 @@ def custom_jobs(selection, name):
             _thread_sweep(job)
         if label == "tidehunter-single":
             _split_single(job)
+        if job.get("writes_from"):
+            _rest_of_single(job)
         if more_queues:
             job["rereads"].append({"archive_io_queues": MEMORY_QUEUES, "queues": MEMORY_QUEUES,
                                    "cells": list(more_queues)})
