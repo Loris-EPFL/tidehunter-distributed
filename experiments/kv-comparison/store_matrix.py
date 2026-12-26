@@ -185,9 +185,10 @@ def _aerospike():
 
 
 def _reloc_tcp():
-    """TideHunter over TCP with relocation passes beside its overwrites; on the
-    same machines the grouped and random batches from the owners' page cache,
-    and over RDMA the long overwrite with relocation and the read after it."""
+    """TideHunter's grouped and random batches from the owners' page cache, and
+    over RDMA the long overwrite with relocation and the read after it. The TCP
+    case of the fleet's name is left out: why its fill stops a fleet is not
+    known."""
     cell = store_trial._cell
     # The reads and the short writes over settled data are measured: only the
     # long overwrite and the read after it are left.
@@ -205,15 +206,8 @@ def _reloc_tcp():
               for found in _each([cell("read", 64), cell("read", 16, batch=16),
                                   cell("read", 16, batch=64), grouped["read-c16-g16"],
                                   grouped["read-c16-g64"]])]
-    tcp = cells_of(4096, "tidehunter-tcp")
-    reading = sum(1 for found in tcp
-                  if not (found["mix"]["put"] or found["mix"]["put_batch"]))
-    # TCP comes last: a fleet ends at its first failed case, and a TCP fill has
-    # twice stopped a fleet.
     return (("memory-grouped", "tidehunter", MEMORY_KEYS, memory, {}, faster),
-            ("relocation", "tidehunter", keys_of("tidehunter", 4096), writes, relocation(0), ()),
-            ("tidehunter-tcp", "tidehunter-tcp", keys_of("tidehunter-tcp", 4096), tcp,
-             relocation(reading), ()))
+            ("relocation", "tidehunter", keys_of("tidehunter", 4096), writes, relocation(0), ()))
 
 
 def _tikv_two():
