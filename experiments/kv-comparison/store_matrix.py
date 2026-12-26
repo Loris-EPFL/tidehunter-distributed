@@ -462,11 +462,50 @@ CUSTOM_FLEET_FIELDS.update({name: {"storage_machine": "z4m-highmem-32"} for name
                             if name.startswith("valkey-")})
 
 
+# 16M keys of 4 KiB: the fill and each step's read-back stay short.
+LOSS_KEYS = 16_000_000
 CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
                 "memory-kvrocks": (4096, _memory_kvrocks), "valkey": (4096, _valkey),
                 "aerospike": (4096, _aerospike), "kvrocks-tune": (4096, _kvrocks_tune("kvrocks")),
                 "kvrocks-blob-tune": (4096, _kvrocks_tune("kvrocks-blob")),
                 **SIZE_CASES, **REDO_CASES}
+
+
+# The steps of the TCP loss test: what changes on every host's data interface
+# and in the client, one factor at a time; the last step repeats the first.
+LOSS_STEPS = (
+    ("base", {"rx": 512}, None),
+    ("ring", {"rx": 8128}, None),
+    ("ring-rto5", {"rx": 8128, "rto_min_ms": 5}, None),
+    ("ring-q2", {"rx": 8128}, 2),
+    ("ring-q16", {"rx": 8128}, 16),
+    ("base-again", {"rx": 512}, None),
+)
+
+
+def _loss_steps(job):
+    """One reopened session per step, each with the same four read cells twice."""
+    cell = store_trial._cell
+    grouped = next(found for found in store_trial.grouped_cells() if found["name"] == "read-c16-g64")
+    cells = [cell("read", 16, 30, batch=16), cell("read", 16, 30, batch=64),
+             {**grouped, "seconds": 30}, cell("read", 64, 30)]
+    job["rereads"] = [
+        {"archive_io_queues": queues, "queues": name, "link": link,
+         "cells": [{**found, "name": f"{found['name']}-r{repeat}-{name}"}
+                   for repeat in (1, 2) for found in cells]}
+        for name, link, queues in LOSS_STEPS]
+    job["case_limit_seconds"] += len(LOSS_STEPS) * store_trial.case_seconds(
+        job["keys"], job["fill_floor_keys_per_second"], job["rereads"][0]["cells"])
+
+
+def _reloc_tcp_loss():
+    """Where TideHunter's NVMe/TCP reads lose packets: the TCP case alone."""
+    cells = [store_trial._cell("read", 16, batch=64)]
+    return (("tidehunter-tcp-loss", "tidehunter-tcp", LOSS_KEYS, cells,
+             {"loss_steps": True}, ()),)
+
+
+CUSTOM_CASES["reloc-tcp-loss"] = (4096, _reloc_tcp_loss)
 
 
 def custom_jobs(selection, name):
@@ -486,6 +525,8 @@ def custom_jobs(selection, name):
         if label == "tikv-two":
             import tikv_two
             job = tikv_two.sweep(job)
+        if job.get("loss_steps"):
+            _loss_steps(job)
         if job.get("tune"):
             _tune(job)
         if job.get("worker_sweep"):

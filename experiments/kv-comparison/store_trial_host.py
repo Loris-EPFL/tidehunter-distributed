@@ -599,6 +599,45 @@ def net_counters(request):
     return {"counters": counters, "addresses": named, "fabric": fabric_counters.sample()}
 
 
+def link(request):
+    """Set the receive ring of the data interface and the minimum retransmit
+    timeout of its routes, for the TCP loss test; read back what holds."""
+    def interface():
+        rows = json.loads(run(["ip", "-j", "-4", "address"]))
+        return next((row["ifname"] for row in rows
+                     if any(info.get("local") == request["address"] for info in row.get("addr_info", []))),
+                    None)
+
+    name = interface()
+    # A rehearsal holds the address on a dummy or loopback link: nothing to set.
+    if name is None or not Path("/sys/class/net", name, "device").exists():
+        return {"skipped": name}
+
+    def ring():
+        current = run(["ethtool", "-g", name]).split("Current hardware settings:", 1)[1]
+        return int(next(line.split()[1] for line in current.splitlines() if line.startswith("RX:")))
+
+    if ring() != request["rx"]:
+        run(["ethtool", "-G", name, "rx", request["rx"]])
+    # A ring change resets the link; wait until its address is back.
+    deadline = time.monotonic() + 60
+    while interface() != name:
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"{name} did not get its address back")
+        time.sleep(1)
+    time.sleep(5)
+    for route in run(["ip", "-4", "route", "show", "dev", name]).splitlines():
+        words = route.split()
+        while "rto_min" in words:
+            found = words.index("rto_min")
+            del words[found:found + 2]
+        if request.get("rto_min_ms"):
+            words += ["rto_min", f"{request['rto_min_ms']}ms"]
+        run(["ip", "-4", "route", "replace", *words, "dev", name])
+    return {"interface": name, "rx": ring(),
+            "routes": run(["ip", "-4", "route", "show", "dev", name]).splitlines()}
+
+
 def stop(request):
     """Remove the server and its data; the container log is returned first."""
     directory = checked(request)
@@ -703,7 +742,7 @@ def diagnose(request):
 ACTIONS = {"images": images, "start": start, "restart": restart, "cluster": cluster, "settings": settings,
            "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,
            "release": release, "memory": memory, "compaction": compaction, "compact": compact,
-           "activity": activity, "diagnose": diagnose}
+           "activity": activity, "diagnose": diagnose, "link": link}
 
 
 def main(argv):
