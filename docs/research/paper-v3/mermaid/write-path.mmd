@@ -1,0 +1,14 @@
+flowchart LR
+  A["Caller<br/>Assign version,<br/>encode records"] --> B["Sender Thread<br/>Build frame in<br/>a pre-leased<br/>extent"]
+  B -->|"NVMe-oF<br/>write"| C["Kernel Target<br/>Write at offset<br/>(owner page<br/>cache)"]
+  C -->|"Completion"| F["Caller<br/>Insert into<br/>index, return"]
+  C -.-> BG["Background:<br/>Owner checks<br/>frames & syncs"]
+
+  classDef co fill:#eef3f7,stroke:#5b6b76,color:#152028
+  classDef own fill:#f7f2ea,stroke:#8a7458,color:#2a2418
+  classDef bg fill:#faf7f2,stroke:#a6957c,stroke-dasharray:4 3,color:#4a4031
+  classDef ok fill:#eaf4ee,stroke:#4f7d60,color:#183322
+  class A,B co
+  class C own
+  class BG bg
+  class F ok

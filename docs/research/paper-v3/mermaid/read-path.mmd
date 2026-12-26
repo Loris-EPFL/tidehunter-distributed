@@ -1,0 +1,20 @@
+flowchart LR
+  A["Caller<br/>Get key"] --> B["Coordinator<br/>Value<br/>Cache"]
+  B -->|"Hit"| HIT["Return<br/>Cached<br/>Value"]
+  B -->|"Miss"| C["Filter &amp;<br/>Index:<br/>24 B<br/>position"]
+  C --> RC["Read<br/>Cache<br/>(by position)"]
+  RC -->|"Hit"| HIT
+  RC -->|"One<br/>NVMe-oF<br/>read"| D["Owner:<br/>4 KiB<br/>blocks"]
+  RC -.->|"File retired"| RET["Look Up<br/>Key Again"]
+  D --> E["Verify<br/>CRC-32,<br/>length, key"]
+  E -->|"Valid"| OK["Return Value"]
+  E -.->|"Mismatch"| ERR["Integrity Error"]
+
+  classDef co fill:#eef3f7,stroke:#5b6b76,color:#152028
+  classDef own fill:#f7f2ea,stroke:#8a7458,color:#2a2418
+  classDef ok fill:#eaf4ee,stroke:#4f7d60,color:#183322
+  classDef err fill:#f9ecec,stroke:#a35b5b,color:#3d1a1a
+  class A,B,C,RC,E,RET co
+  class D own
+  class HIT,OK ok
+  class ERR err

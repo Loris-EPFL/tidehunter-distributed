@@ -1,0 +1,1234 @@
+\documentclass[letterpaper,twocolumn,10pt]{article}
+\usepackage{usenix-2020-09}
+\usepackage{graphicx,amsmath,amssymb}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc,patterns}
+\usepackage{xurl}
+\setcounter{dbltopnumber}{3}
+\setcounter{topnumber}{3}
+\usepackage[font=small,labelfont=bf,skip=5pt]{caption}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\dbltopfraction}{0.95}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.8}
+\renewcommand{\dblfloatpagefraction}{0.8}
+\hypersetup{pdftitle={Distributed TideHunter: A Write-Once Value Log over NVMe-over-Fabrics}}
+\setlength{\emergencystretch}{3em}
+\newcommand{\us}{\ensuremath{\mu\mathrm{s}}}
+% Measured numbers: \val{key}, generated from data/ by plots/make_numbers.py.
+\input{data/numbers}
+% Open review points, in red at the place they concern. Remove them before
+% submission; \caveatsfalse (or defining \hidecaveats on the command line) hides
+% all of them. The facts they rest on are also stated in the black text.
+\newif\ifcaveats
+\caveatstrue
+\ifdefined\hidecaveats\caveatsfalse\fi
+% Figures fig:setting and fig:after-write add no result that the text does not
+% state. \smallfiguresfalse (or \dropsmallfigures) drops them for a page limit;
+% none applies until a conference is named.
+\newif\ifsmallfigures
+\smallfigurestrue
+\ifdefined\dropsmallfigures\smallfiguresfalse\fi
+\newcommand{\caveat}[1]{\ifcaveats\ \textcolor{red}{[Caveat: #1]}\fi}
+\raggedbottom
+\title{\Large \bf Distributed TideHunter: A Write-Once Value Log\\ over NVMe-over-Fabrics}
+\author{{\rm Loris Tran}\\ EPFL}
+\date{}
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Storage engines that use the write-ahead log as value store,
+such as TideHunter, write each large value once and find it with one read, but
+one machine's SSDs bound their capacity and write bandwidth. Distributing the log
+is delicate: a storage server adds work per access, and raw
+block writes let stale writers corrupt it. We present Distributed
+TideHunter. A value never changes, so the index needs only its position: the
+log can live remotely as NVMe-over-Fabrics blocks. One coordinator
+keeps the index and orders all writes, so its egress link, rather than one SSD,
+bounds write bandwidth.
+Version-ordered recovery, fencing and leases give it single-node
+TideHunter's crash guarantees, with one copy per value and a longer window of
+unfinished writes. With five storage owners on Google Cloud, against one machine
+of the same type, point reads reach
+\val{read.pct.min}--\val{read.pct.max}\% of single-node throughput at
+\val{netcost.4k}~\us{} higher median latency at 4~KiB with one caller. A single
+writer is slower (\val{d.4k.write-c1.p50} against \val{s.4k.write-c1.p50}~\us),
+but 16 callers writing batches of 16 reach
+\val{times.4k.write-batch-k16-c16} times the single-node rate at 4~KiB. Restoring a Sui
+mainnet snapshot takes \val{restore.d.minutes} minutes, against
+\val{restore.s.minutes} on one machine. With data in memory, a median 1~KiB read takes
+\val{cmp.read.distributed.1024.p50}~\us{} and a 4~KiB write
+\val{cmp.write.distributed.4096.p50}~\us, against
+\val{cmp.read.valkey_rdma.1024.p50} and \val{cmp.write.valkey_rdma.4096.p50}~\us{}
+for Valkey over RDMA with the client and settings used here.\caveat{The comparison with one machine uses six machines
+with five data disks against one machine with one disk.}
+\end{abstract}
+
+\section{Introduction}\label{sec:introduction}
+Many systems keep a large and growing set of values under keys that are uniformly
+distributed, such as the objects of a blockchain addressed by their digests.
+Log-structured merge-trees (LSM-trees), as in RocksDB~\cite{dong2021rocksdb},
+rewrite such values again and again during compaction. Key-value separation
+moves large values into a log and keeps only keys and value addresses in the
+tree~\cite{lu2016wisckey}. TideHunter goes one step further: its write-ahead log
+(WAL) is the value store itself, a small index maps keys to log positions, and a
+value is written once~\cite{chursin2026tidehunter}.
+
+A single machine bounds such a store. Its capacity is the capacity of its SSDs,
+its write rate is their bandwidth, and its page cache competes with the index
+for memory. A system whose state outgrows one host needs a log that spans
+machines.
+
+Existing designs for remote storage do not fit a write-once log well. An LSM
+store on a distributed file system keeps compaction, and compaction accounts for
+most of its writes, which now cross the
+network~\cite{dong2023disaggregating}. A key-value service in front of the
+storage puts a server on the path of every access or of every write, even where
+reads use one-sided hardware paths~\cite{sun2025scalio}. In-memory stores over
+RDMA offer microsecond access but keep the data in
+DRAM~\cite{dragojevic2014farm}.
+
+Our key insight is that a write-once log needs very little from the machine that
+stores it. A value never changes in place, so the index needs only its position,
+and writing it is a write of fresh blocks. The log can therefore live on other
+machines and be written and read as raw blocks over NVMe over Fabrics
+(NVMe-oF), while one coordinator keeps the index and orders all writes. Writes
+still pass through that one machine, so its egress link, rather than one SSD,
+bounds write bandwidth. A read or
+a write completes without waiting for any TideHunter code on a storage host: the
+kernel's NVMe-oF target serves it.
+
+The difficulty lies in safety. A block device accepts whatever an initiator
+writes, a completed write is only in the memory of the remote host, and the
+index and the log now fail separately. Distributed TideHunter makes this safe
+with version-ordered recovery over all logs, a rule that orders log syncs before
+index snapshots, single-use fencing generations and a coordinator lease. It
+provides the crash guarantees of single-node TideHunter, with one copy of each
+value and a longer window of unfinished writes (Section~\ref{sec:correctness}).
+
+We compare it, with five storage owners, against single-node TideHunter on the
+same machine type. At 4~KiB with one caller, the network round trip adds about
+\val{netcost.4k}~\us{} to the median of a
+point read and makes a single writer slower. Under heavy write load, five owners
+write faster than one machine: at 16~KiB with 16 callers, the distributed store
+writes \val{times.16k.write-c16} times as fast. With data in memory, its
+median latency for small values is above that of Valkey over RDMA and below
+that of the disk-based stores we measured, with the client and settings used here
+(Section~\ref{sec:eval-compare}).
+
+This paper makes three contributions:
+\begin{itemize}
+\item A design that places the value log of a WAL-as-values engine on remote
+  storage owners, written and read with one-sided block I/O, with the index and
+  the write order on one coordinator (Sections~\ref{sec:design}
+  and~\ref{sec:protocol}).
+\item A protocol that keeps the single-node guarantees under crashes and
+  superseded writers, with an argument for each guarantee
+  (Sections~\ref{sec:protocol} and~\ref{sec:correctness}).
+\item An evaluation against single-node TideHunter that reports where the
+  distributed store gains and where it loses, on synthetic workloads and on a
+  restore of a Sui mainnet snapshot (Section~\ref{sec:evaluation}).
+\end{itemize}
+
+\section{Background and Motivation}\label{sec:background}
+This section reviews the engine that Distributed TideHunter builds on and the
+block protocol it uses, and shows why a remote log is harder than a local one.
+
+\subsection{TideHunter}\label{sec:tidehunter}
+TideHunter appends every value once to a Value WAL, which is its permanent
+store~\cite{chursin2026tidehunter}. The index is a \emph{Large Table} that
+partitions the key space into cells, each with its own lock and residency
+state, so that the index can exceed memory. Recent writes form an in-memory
+overlay above each cell's sorted on-disk index, and a \emph{Control Region}
+records where each cell's index resides and from which log position recovery
+replays.
+
+Reads need no tree traversal. A cell that is in memory answers a lookup
+directly. For a cell on disk and uniformly distributed keys, the \emph{optimistic
+index} estimates the position of a key from its value and reads a small window
+around it~\cite{chursin2026tidehunter}. The value is then one read at the
+position the index names.
+
+Space is reclaimed without blocking writes. A relocator copies live values
+forward and drops the log behind them, and workloads organised in expiry epochs
+drop whole expired segments.
+
+\subsection{NVMe over Fabrics}\label{sec:nvmeof}
+NVMe-oF carries block commands from an initiator to a target over a network such
+as RDMA~\cite{luo2025nvmeof}. The target exports namespaces backed by its
+storage, and the initiator uses them as block devices. A file-backed namespace
+with buffered I/O enabled, as we use it, completes a write once the data is in the
+target's page cache~\cite{linux_nvmet}.
+
+\subsection{Why a Remote Log Is Delicate}\label{sec:delicate}
+A remote log written as blocks breaks four assumptions of the local one. First,
+a block write is not atomic: a crash can leave part of a write. Second, a
+completed write is in the page cache of another host, which survives a process
+crash but not a power failure. Third, the log and the index now live on
+different machines, and each can lose its latest changes independently. Fourth,
+a coordinator that was replaced can still hold open block devices and write into
+the log of its successor. Section~\ref{sec:protocol} addresses these four
+points, and Section~\ref{sec:correctness} states what the result guarantees.
+
+\section{Design Overview}\label{sec:design}
+Values move to storage owners; the index and the write order stay with the
+application (Figure~\ref{fig:arch}). The \textbf{coordinator} runs in the
+application process. Its \emph{callers}, the application threads, read and write;
+it assigns every write batch a version, keeps the Large Table that maps keys to
+value positions, and stores the Control Region. \textbf{Storage owners} hold the
+values: each keeps one Value WAL, its \emph{log}, on its local SSD and exports the
+files of that log as NVMe-oF namespaces over RDMA. Each value is stored once, on
+one owner.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.78\textwidth]{figures/architecture.pdf}
+\caption{Roles and paths. Callers hand batches to the coordinator, which writes
+them to one of the owners and reads values back with one-sided block I/O; dotted
+arrows are control messages. On an owner, the kernel target serves reads and
+writes.}
+\label{fig:arch}
+\end{figure*}
+
+Control messages travel over TCP and data over NVMe-oF. Over TCP the owners grant
+leases and \emph{extents}, ranges of their logs reserved for the coordinator, fence
+earlier coordinators, report which data they have synced and retire files. Values
+travel over NVMe-oF to the kernel target; the owner process reads written frames
+back and checks them outside the request path.
+
+Three principles guide the design: a value is written once, directly to its
+final position on an owner; a lookup costs one remote read; and the store keeps
+the guarantees of single-node TideHunter. The capacity for values can grow with
+the number of owners. Every write still passes through the coordinator, however,
+so its egress link bounds the write bandwidth. The index also stays on the
+coordinator, which therefore bounds the number of keys.
+
+The design builds on TideHunter. Inherited from it are the WAL as value store, the
+Large Table with its cells and overlay, lazy index flushing, the Control Region,
+the optimistic index lookup and the relocation strategies. New in this work are
+the versioned positions, the remote log written as packed frames into leased
+extents, recovery across several logs, the fencing and lease protocol, and
+relocation across logs.
+
+\section{The Protocol}\label{sec:protocol}
+
+\subsection{Write Path}\label{sec:write-flow}
+A write reaches a remote log with one block write and returns once that write has
+completed (Figure~\ref{fig:wpath}).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.9\textwidth]{figures/write-path.pdf}
+\caption{Write path. The caller assigns the version and encodes; a sender thread
+writes the frame into an extent leased in advance; the caller inserts the batch
+and returns once the write has completed. The owner checks and syncs in the
+background, and always syncs before an index snapshot that names the data is
+stored.}
+\label{fig:wpath}
+\end{figure*}
+
+\paragraph{Ordering without coordination between owners.} The caller first
+chooses an owner: it draws two candidates and takes the one with fewer unfinished
+batches. It then receives the next \emph{version}, which orders all writes of the
+database: a \emph{generation}, the number of the coordinator session that writes
+it, and a sequence number in that session. A batch has one owner, so owners never
+coordinate with each other. The caller encodes the batch's records, each with a
+CRC-32, and queues the batch for the owner.
+
+\paragraph{Writing frames.} One sender thread per owner packs the queued batches
+into a \emph{frame}, a header with a checksum over the log identity and the frame
+offset followed by whole batches, and writes it with one NVMe-oF write into an
+extent. The next extent is requested before the current one fills. Because the
+sender takes whatever is queued, concurrent batches share a write without waiting
+for each other.
+
+\paragraph{Packing frames.} A block device moves whole pages of $B=4$~KiB, while
+a single-node log lets records share pages at byte granularity. Frames follow
+each other at their exact length, 8-byte aligned, so a small frame does not waste
+the rest of a page in the owner's log (Figure~\ref{fig:packing}). The price is on
+the network: a write starts at a page boundary and sends again the bytes already
+in that page. Fewer bytes per value come from putting several batches into one
+write. For one write of $n$ records with mean value size $\bar E$, per-record
+overhead $h$ and per-write overhead $H$,
+\[
+A \;=\; \frac{\text{bytes sent}}{\text{value bytes}} \;\le\;
+  1 + \frac{h}{\bar{E}} + \frac{H+2B}{n\,\bar{E}}.
+\]
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=0.5cm,y=0.45cm,font=\footnotesize,
+  lab/.style={anchor=east,font=\footnotesize\itshape}]
+  % Block grid labels
+  \node[lab] at (-0.2,1.5) {naive};
+  \node[lab] at (-0.2,0) {packed};
+  % Naive: one block per frame, frame filled, rest padding
+  \foreach \i/\w in {0/0.9,1/0.6,2/1.1,3/0.7,4/0.8,5/1.0} {
+    \draw[fill=teal!35] (2*\i,1) rectangle ++(\w,1);
+    \draw[pattern=north east lines,pattern color=gray!60] (2*\i+\w,1) rectangle (2*\i+2,2);
+    \draw (2*\i,1) rectangle ++(2,1);
+  }
+  % Packed: frames back to back
+  \def\x{0}
+  \foreach \w/\c in {0.9/teal!35,0.6/orange!40,1.1/teal!35,0.7/orange!40,0.8/teal!35,1.0/orange!40} {
+    \pgfmathsetmacro{\nx}{\x+\w}
+    \draw[fill=\c] (\x,-0.5) rectangle (\nx,0.5);
+    \global\let\x\nx
+  }
+  \draw[pattern=north east lines,pattern color=gray!60] (5.1,-0.5) rectangle (6,0.5);
+  \foreach \b in {0,2,4} { \draw[very thick] (\b,-0.5) rectangle ++(2,1); }
+  \node[anchor=west] at (6.2,0) {3 pages};
+  \node[anchor=west] at (12.2,1.5) {6 pages};
+\end{tikzpicture}
+\caption{Log space used by six small frames. With one page per frame (top), the
+rest of each page is padding (hatched); packed (bottom), the frames follow each
+other and padding occurs once, at the end.}
+\label{fig:packing}
+\end{figure}
+
+\paragraph{Sending data with the command.} Over RDMA, the target normally fetches
+the data of a write with a separate RDMA READ. Data up to the in-capsule size
+travels with the write command and saves that round trip. The kernel target's
+default is 4~KiB; the engine raises it to 16~KiB on its ports, which the owners'
+network ports accept, and the coordinator verifies the size a new connection
+accepts with one write that the target refuses before any I/O. The in-capsule
+experiment (Section~\ref{sec:eval-setting}), the restore
+(Section~\ref{sec:eval-sui}), the runs over the number of owners
+(Section~\ref{sec:eval-scaling}) and Distributed TideHunter in the comparison with
+other stores (Section~\ref{sec:eval-compare}) used the larger size.
+
+\paragraph{Confirmation and publication.} A batch is confirmed when its NVMe-oF
+write completes, which places its bytes in the owner's page cache. The caller
+then inserts its batch into the index in one transaction and returns, so index
+work scales with the callers, as in TideHunter. A tracker thread advances the
+longest contiguous prefix of published versions, which snapshots, relocation and
+recovery use. Writes of one key may reach the index in any order; the index keeps
+the one with the highest version. A delete appends a tombstone, and a range
+delete is one batch that writes to the deleted range wait for.
+
+\paragraph{Checking, syncing and bounds.} The owner reads and checks each written
+frame in the background and advances the \emph{checked end} of its log, the point
+up to which frames are verified; no request waits for it, but it costs owner CPU.
+Each owner syncs its log when a \emph{fragment}, a fixed-size part of the log,
+fills, as TideHunter does, when a snapshot or an explicit flush asks for it, and
+at shutdown. A flush returns after every earlier write is synced on its owner.
+Batches and bytes in flight are bounded in total and per owner, so one slow owner
+leaves room for the others.
+
+\subsection{Read Path}\label{sec:read-flow}
+A read costs one index lookup on the coordinator and at most one remote read
+(Figure~\ref{fig:rpath}).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/read-path.pdf}
+\caption{Read path. A hit in either cache stays on the coordinator; a miss in both
+costs one NVMe-oF read of the blocks that hold the record.}
+\label{fig:rpath}
+\end{figure*}
+
+\paragraph{Lookup on the coordinator.} A keyspace with a value cache may answer
+from the key's cell. Otherwise a Bloom filter, if configured, rejects absent keys
+and the Large Table resolves the key to a \emph{position} of 24 bytes: the owner
+log and offset, the record length and kind, the version and the index of the
+record within its batch. The index files live on the coordinator's disk, so the
+lookup stays off the network. The coordinator's read cache, keyed by position, is
+tried next.
+
+\paragraph{One remote read.} On a miss, the calling thread reads the 4~KiB blocks
+that hold the record with one NVMe-oF command on its own I/O ring and checks the
+record's CRC-32, its length and its key before returning it. A multi-key read
+resolves pages of 256 keys and issues their reads concurrently, to all owners at
+once. Iterators follow the live index, as in TideHunter.
+
+\paragraph{Files being retired.} A reader and a relocator can meet on the same
+file. A file to be retired is handed over with a count of its readers and a
+retiring flag, so a reader and the file's retirement cannot miss each other. A
+reader whose record was retired looks the key up again and finds that the value
+moved or is gone.
+
+\subsection{Snapshots and Recovery}\label{sec:recovery}
+Recovery rebuilds one state from logs that fail independently.
+
+\paragraph{Snapshots.} The coordinator periodically stores a Control Region that
+records, for every cell, its latest flushed index, and for every owner log the
+position replay starts from and the end the owner reported as synced. Writes
+continue meanwhile, so a flushed index may already contain versions above the
+region's \emph{cut}, the version from which recovery applies batches again. The
+region is therefore stored only after every version up to the highest one, $h$,
+that it can name is synced on its owner,
+\[
+\forall v \le h:\quad
+  \mathrm{end}(v) \le \mathit{synced}(\mathrm{owner}(v)),
+\]
+which keeps TideHunter's order: the value log reaches disk before the index that
+names it. A clean close stores such a region too. Like a periodic snapshot, it
+saves only the index cells last saved more than 64~GiB of written values ago, so
+the next open replays the records of the other cells.
+
+\paragraph{Recovery.} On open, the coordinator loads the region and fences the
+previous generation on every owner (Section~\ref{sec:leases}). Each owner scans
+its open log from the replay position that the coordinator sends, keeps whole frames up to the first missing
+or invalid one, syncs them and \emph{seals} the log, which closes it for good
+(Figure~\ref{fig:recov}). It returns the records without their values, since the
+index needs only keys and positions. The coordinator merges the logs by version
+and applies whole batches from the region's cut on.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/recovery.pdf}
+\caption{Recovery. The coordinator fences the previous generation on each owner
+and sends the position to replay from; each owner
+keeps the whole frames of its open log, syncs and seals it; the coordinator merges
+the logs in version order and applies batches up to the first missing one.}
+\label{fig:recov}
+\end{figure*}
+
+\paragraph{One prefix across logs.} Owners can lose different suffixes of their
+logs. Let $v^\star$ be the first version of the crashed generation whose batch no
+log holds. Recovery keeps the batches of that generation before $v^\star$ and
+records the ends it dropped, so a dropped batch stays dropped, and the next
+generation builds on this state. Within a generation the result is a prefix of the
+write order, as when a single-node replay stops at the first incomplete log entry.
+A log that lost data it had reported as synced makes the open fail with an error.
+
+\subsection{Fencing and Leases}\label{sec:leases}
+Fencing and leases allow exactly one coordinator to write.
+
+\paragraph{Fencing generations.} Every open reserves a fresh generation that is
+never reused, and owners refuse requests of generations whose logs they have
+sealed, as in CORFU~\cite{balakrishnan2012corfu}. A fence write-protects and
+drains the files still open for the previous generation, so that every write the
+target had accepted ends before recovery reads them. Sealed files are opened
+read-only.
+
+\paragraph{Leases.} Each owner also grants the coordinator a lease, five seconds
+by default. The coordinator renews it several times per period and stops writing
+500 milliseconds before it ends, while an owner waits one second beyond the end
+before it write-protects the files. A lapse, a lost data path with writes in
+flight or a failed owner stops the database, and reopening it restores a
+consistent prefix; a broken control connection alone is resumed.
+
+\subsection{Relocation}\label{sec:relocation}
+Relocation reclaims the space of dead values on the remote logs while writes
+continue, following TideHunter's WAL-based strategy (Figure~\ref{fig:reloc}).
+
+\paragraph{A pass.} A pass first waits until the batches up to its \emph{pass cut},
+the newest version it considers, are synced. It then proceeds one
+\emph{stripe}, a fixed amount of log, at a time: it copies the live values to new
+frames, re-points each index entry with a compare-and-set on its old position,
+waits until the copies are synced, stores a region that contains every new
+position, raises the relocation start of the log and lets the owner delete the old
+files. A copy keeps the version of the value it moves, so relocation never changes
+which write wins.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/relocation.pdf}
+\caption{Relocation. Every step that a later step depends on is durable first; a
+file that a reader still holds waits for a later retirement.}
+\label{fig:reloc}
+\end{figure*}
+
+\paragraph{When a file may go.} Let $R_s$ be the relocation start of log $s$ and
+$P_s$ its replay start in the stored region. A file of $s$ is deleted only if it
+ends at or below $\min(R_s,P_s)$ and no reader holds it. A crash at any step
+therefore leaves either the old entries with their old files or the new entries
+with synced copies.
+
+\section{Correctness}\label{sec:correctness}
+This section states what the store guarantees, relates each guarantee to
+single-node TideHunter and argues why it holds.
+
+\paragraph{Assumptions.} Processes and hosts fail by crashing, and CRC-32 detects
+the corruption that occurs. A completed NVMe-oF write is in the page cache of the
+owner host; data the owner synced survives a power failure. Disabling a
+write-protected namespace completes or rejects every write the target had
+accepted. The clocks of coordinator and owners drift by a bounded amount within a
+lease. Each owner log is reached over one network path, since a delayed copy of an
+older page write could erase newer frames. Each value has one copy. Losing an
+owner's SSD, or the coordinator's disk, which holds the index and the database's
+identity, loses the database: six disks where one machine has one. The store
+cannot rebuild the coordinator's state from the logs. A failed owner stops the
+database until it returns.
+
+\paragraph{G1: A process crash keeps every returned write that has no unfinished
+predecessor.} If the coordinator or an owner process crashes, recovery returns
+every returned write whose predecessors in the same generation had all completed.
+A returned write completed, so it is in an owner's page cache, which outlives the
+process; recovery keeps whole frames up to the first missing one. Single-node
+TideHunter drops writes for the same reason, an earlier entry that was never
+completed. The window is longer here: a batch is unfinished while it is queued and
+in flight to its owner, not only while it is copied into memory, so a slow owner
+also exposes later writes on other owners.
+
+\paragraph{G2: Each recovery keeps a consistent prefix.} After any crash,
+including a power failure of owners, recovery keeps a prefix of the version order
+of the crashed generation, on top of the state that earlier recoveries
+established; it merges the logs in version order, stops at the first batch missing
+from all of them and records what it dropped. Because the result is a prefix, an
+owner that loses unsynced data also discards later batches on the other owners,
+including synced ones. Single-node TideHunter recovers a prefix of its one log;
+here each owner syncs on its own fragment boundaries, so the amount that a power
+failure loses can be larger.
+
+\paragraph{G3: A flush makes every earlier write survive a power failure.} A flush
+returns only after every write ordered before it is synced on its owner, so no
+recovery can stop before them. This is the flush guarantee of single-node
+TideHunter.
+
+\paragraph{G4: The index never runs ahead of the log.} A region is stored only
+after the data it names is synced (Section~\ref{sec:recovery}), and an open
+refuses a stored index whose newest position lies above the recovered end of its
+log. No recovered index therefore points at lost data, the order that single-node
+TideHunter keeps between its value log and its index.
+
+\paragraph{G5: A read returns a value that was written for its key.} A read
+returns a record only if its CRC-32, its length against the position and its key
+match; otherwise it fails with an error, as in single-node TideHunter.
+
+\paragraph{G6: Batches are atomic.} A batch goes to one owner in one frame, enters
+the index in one transaction, and recovery applies only whole frames, so a lookup
+and recovery never see a partly applied batch. Iterators and multi-key reads are
+not snapshots, as in TideHunter. Single-node replay likewise applies a batch only
+when all of it is present.
+
+\paragraph{G7: A superseded coordinator changes nothing.} Its generation is never
+reused and owners refuse it once sealed. The fence write-protects and drains its
+open files before recovery reads them, so no write of it lands afterwards. While
+it still holds a lease, it stops writing before the owner's deadline, because it
+counts the lease as ending earlier than the owner does. A single machine needs no
+such rule.
+
+\paragraph{G8: Relocation loses no live value.} If a concurrent write changes a
+position first, the relocator's compare-and-set fails and the newer value stays. A
+file is deleted only after the copies of its live values are synced and named by a
+stored region, only when both replay and relocation have passed it, and only once
+its readers have finished. Single-node relocation also never replaces a newer
+write; syncing the copies on one host before the region on another names them is
+specific to distribution.
+
+\section{Implementation}\label{sec:implementation}
+Distributed TideHunter is written in Rust as a mode of TideHunter. It uses the
+standard NVMe-oF protocol through the Linux host driver and target over RDMA, with
+one fix in the target's file backend (Section~\ref{sec:eval-setup}), and
+asynchronous block I/O through io\_uring; control messages use TCP, optionally
+with mutual TLS.\caveat{The owners in the evaluation ran a patched target
+module, not the stock kernel one.} The coordinator runs one sender thread per owner, a publication
+tracker, the index flushers, a snapshot thread, a relocator and lease renewal.
+Each owner runs a control service, which leases extents, checks written frames,
+seals and retires files, and a thread that syncs its log. Model tests explore
+interleavings of the concurrent protocols, crash tests check recovery, and an
+adapter with the store interface of Sui lets the Sui node software run on either a
+single-node or a distributed database.
+
+\begin{figure*}[t]
+\centering
+\includegraphics{figures/eval-throughput.pdf}
+\caption{Throughput of point reads, overwrites and a 50/50 mix over the number of
+callers, for three value sizes (rows). Reads track the single-node engine; writes
+of one machine level off early while the distributed store keeps growing.}
+\label{fig:throughput}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics{figures/eval-latency.pdf}
+\caption{Median (solid) and 99th-percentile (dashed) latency per call for the
+runs of Figure~\ref{fig:throughput}. The distributed store adds a near-constant
+amount to reads up to 64 callers and has a lower write tail at the highest number
+of callers.}
+\label{fig:latency}
+\end{figure*}
+
+\section{Evaluation}\label{sec:evaluation}
+The evaluation answers eight questions:
+\begin{enumerate}
+\setlength{\itemsep}{0pt}
+\setlength{\parskip}{0pt}
+\item[Q1] What does a remote log cost for point reads and writes, and how do they
+  scale with callers?
+\item[Q2] How do mixed read and write workloads behave?
+\item[Q3] What does batching gain?
+\item[Q4] How much data do writes send over the network?
+\item[Q5] Do reads stay fast after heavy overwrites, and how long does reopening
+  take?
+\item[Q6] How long does restoring a real blockchain state take?
+\item[Q7] How does throughput grow with the number of owners?
+\item[Q8] How does it compare with other key-value stores?
+\end{enumerate}
+
+\subsection{Experimental Setup}\label{sec:eval-setup}
+We ran both systems on Google Cloud z4m-highmem-16 machines (16 vCPUs, 128~GB of % config
+memory, one local SSD of 14{,}000~GiB, up to 32~Gbit/s of egress bandwidth per machine~\cite{gcp_z4m}), in one % config
+zone, with Rocky Linux 9.8 and a CIQ kernel 5.14.0-687. In Q1 to Q6 the machines
+of a run were in one placement block; the runs over the number of owners and the
+comparison with other stores spread them over availability domains
+(Sections~\ref{sec:eval-scaling} and~\ref{sec:eval-compare}). The
+distributed configuration used one coordinator and five owners connected over
+Google Cloud's RDMA network (Falcon transport, irdma driver), so six machines and
+five data SSDs; single-node TideHunter used one machine and one SSD. The read, write, mix
+and batch experiments ran the coordinator and the five owners on six different
+physical servers. The in-capsule experiment placed the coordinator and one owner
+on the same server. The restore placed two owners on one server and the
+coordinator on a server of its own. Owners ran a
+patched target module: the stock file backend can return a short non-blocking
+read, and the patch retries it in the blocking path.\caveat{Owners ran a patched
+nvmet module, not the stock kernel target.}
+
+\paragraph{Memory and storage settings.} Page cache for values was equal in total:
+16~GiB on each of five owners and 80~GiB on the single machine. The coordinator was % config
+not capped, so the distributed index and process had about 117~GiB of memory % config
+available, while the single machine had about 99~GiB for values, index and process % config
+together.\caveat{Memory is unequal: about 117~GiB for the uncapped coordinator
+alone, against about 99~GiB for everything on the single machine.} With six
+machines and five data SSDs against one of each, this is not a comparison at equal
+hardware.\caveat{Six machines with five data disks against one machine with one
+disk.} Both systems limited dirty pages to 2~GiB, with background writeback % config
+from 512~MiB. The coordinator's read cache, the value caches and Bloom filters % config
+were off.
+
+\paragraph{Workloads.} The workloads described here are those of Q1 to Q5 and,
+where they apply, of Q7; the comparison of Section~\ref{sec:eval-compare} and the
+queue runs of Figure~\ref{fig:queues} state their own data and run lengths.
+Each configuration was filled with about 350~GB of values % config
+(\val{data.4k.gb}~GB at 4~KiB) under 32-byte keys, several times the page cache
+and a small part of one SSD. Each workload then ran in a new process that reopened
+the database and measured for 60~seconds. Keys were uniform, writes overwrote % config
+existing keys, mixed workloads issued reads and writes in equal proportion, and
+batches held 16 keys. We report completed calls per second and latency per call.
+At 16~KiB the runs stop at 16 callers; the runs with 64 and 256 callers used 1 and
+4~KiB. Each case of Q1 to Q6 ran once; the runs over the number of owners ran each
+workload three times (Section~\ref{sec:eval-scaling}), and
+Section~\ref{sec:eval-compare} describes the comparison with other stores.
+Repeated reads within a case differed by at most
+\val{spread.reads}\% in throughput, writes were not repeated, and we treat
+differences below 10\% as equal.\caveat{One run per case.} We did not vary the % config
+number of owners, except in Q7. No relocation ran during these experiments, and we report no CPU
+use.\caveat{Relocation cost and CPU use are not evaluated.}
+\caveat{Most write runs of 60~seconds end before the index of the written keys is
+saved, so their rates do not contain that cost: single-node runs wrote at most
+\val{flush.s.max}~MB of index within a run, and most distributed runs at most
+\val{flush.d.max}~MB. The distributed runs that wrote more than 128~GiB of log,
+after which the coordinator stores a snapshot, wrote
+\val{flush.over.min}--\val{flush.over.max}~GB of index within the run, at most
+\val{flush.over.share}\% of their log bytes: the batched runs at 4 and 16~KiB and
+the run with 16 callers at 16~KiB (Q1, Q3, Q4), and on three and five owners the
+batched runs and the 16~KiB runs with 64 callers (Q7). Only these distributed
+rates contain a part of this cost.}
+
+\paragraph{What is compared.} In both systems a returned write is in a page cache,
+that of its owner or of the single machine, and reaches disk when the log is
+synced. The read and write experiments used one engine build for both
+configurations with the standard system memory allocator; the in-capsule
+experiment used a later build with the same allocator on a separate set of
+machines. The restore experiment used its own build, with the 16~KiB capsule, a
+matching version of Sui's snapshot restore tool and the jemalloc allocator that
+the Sui node uses. The runs over the number of owners and over the I/O queues
+used a later build again, with the 16~KiB capsule and the standard system
+allocator, on further sets of machines. The data files record exact versions.
+
+\subsection{Point Reads and Writes (Q1)}\label{sec:eval-point}
+Figures~\ref{fig:throughput} and~\ref{fig:latency} show throughput and latency
+over the number of callers at 1, 4 and 16~KiB.
+
+\paragraph{Reads.} The distributed store reached
+\val{read.pct.min}--\val{read.pct.max}\% of single-node throughput at every value
+size and number of callers. With one caller the median read took
+\val{d.1k.read-c1.p50}, \val{d.4k.read-c1.p50} and \val{d.16k.read-c1.p50}~\us{}
+at 1, 4 and 16~KiB, against \val{s.1k.read-c1.p50}, \val{s.4k.read-c1.p50} and
+\val{s.16k.read-c1.p50}~\us{} on one machine. Both systems use the same index
+structure, with 24-byte positions on the distributed side, so we attribute the
+difference of \val{netcost.1k}--\val{netcost.16k}~\us{} to the network round trip
+and the remote block stack. Median latency was nearly flat up to 64 callers and
+rose at 256.\caveat{Memory is unequal: the uncapped coordinator had about
+117~GiB, the single machine about 99~GiB for values, index and process.}
+\caveat{These reads used four I/O queues per owner; with one owner, more queues
+gave higher rates (Section~\ref{sec:eval-scaling}), and whether and how much that
+changes these results with five owners is not measured.}
+
+\paragraph{Writes.} With one writer, the single-node engine was
+\val{lead.1k.write-c1}, \val{lead.4k.write-c1} and \val{lead.16k.write-c1} times
+faster at 1, 4 and 16~KiB. It returns after a copy into its own page cache, while
+a distributed write waits for the network: one writer saw
+\val{d.1k.write-c1.p50}, \val{d.4k.write-c1.p50} and
+\val{d.16k.write-c1.p50}~\us{} against \val{s.1k.write-c1.p50},
+\val{s.4k.write-c1.p50} and \val{s.16k.write-c1.p50}~\us. With more callers, the
+single machine levelled off at \val{plateau.min}--\val{plateau.max}~GB of values
+per second at 4 and 16~KiB on its one SSD. The distributed store passed it at 64
+callers at 4~KiB (\val{times.4k.sweep-write-c64} times) and from eight callers at
+16~KiB (\val{times.16k.write-c16} times with 16 callers).\caveat{The distributed
+run with 16 callers at 16~KiB wrote a part of its index within the run, the
+single-node run did not (Section~\ref{sec:eval-setup}).} We expect this comes
+from the five SSDs; Section~\ref{sec:eval-scaling} varies the number of owners.
+At 1~KiB the
+single-node engine stayed ahead at every number of callers.
+
+\smallskip\noindent\textbf{Answer:} A remote log costs a near-constant
+\val{netcost.1k}--\val{netcost.16k}~\us{} per read and more for a single caller;
+under heavy write load it gains throughput for values of 4~KiB and more.
+
+\begin{figure*}[t]
+\centering
+\includegraphics{figures/eval-batches.pdf}
+\caption{Batches of 16 keys (solid) and single keys (dashed) with 16 callers, over
+the value size. Distributed write batches write more keys per second than the
+single machine at every size. In batched reads, both systems read the keys of a
+batch in parallel, the single machine with 16 reader threads per caller.}
+\label{fig:batches}
+\end{figure*}
+
+\begin{figure}[t]
+\centering
+\includegraphics{figures/eval-fabric.pdf}
+\caption{Bytes sent per byte of value written over the value size. Grouping and
+batching bring the data sent closer to the values themselves (grey line).}
+\label{fig:fabric}
+\end{figure}
+
+\subsection{Mixed Workloads (Q2)}\label{sec:eval-mix}
+Mixed workloads combine both effects (Figures~\ref{fig:throughput}
+and~\ref{fig:latency}, right columns). At 1 and 4~KiB with 16 callers the
+distributed store reached \val{pct.1k.mix50-c16}\% and \val{pct.4k.mix50-c16}\%
+of single-node throughput. At 16~KiB it reached \val{pct.16k.mix50-c8}\% with
+eight callers and \val{times.16k.mix50-c16} times the single-node rate with 16.
+
+\smallskip\noindent\textbf{Answer:} Mixed workloads are slower for small values,
+which we attribute to the round trip, and faster for large values at enough load.
+
+\ifsmallfigures
+\begin{figure*}[t]
+\centering
+\includegraphics{figures/eval-write-setting.pdf}
+\caption{Distributed overwrites with an in-capsule size of 16~KiB and with the
+target's default of 4~KiB, at 4~KiB (top) and 16~KiB (bottom) values. The difference
+appears where a frame fits in the larger capsule: 4~KiB with few callers.}
+\label{fig:setting}
+\end{figure*}
+\fi
+
+\ifsmallfigures
+\begin{figure*}[t]
+\centering
+\includegraphics{figures/eval-after-write.pdf}
+\caption{Point reads with 16 callers before (solid) and after (dotted) the write
+workloads, over the value size. Both systems keep their read performance.}
+\label{fig:after-write}
+\end{figure*}
+\fi
+
+\begin{figure*}[t]
+\centering
+\includegraphics{figures/eval-sui-restore.pdf}
+\caption{Restoring the snapshot: objects written and verified (left) and their
+rates (right) over restore time. Both configurations write at a similar rate, and
+the distributed store verifies faster.}
+\label{fig:sui-restore}
+\end{figure*}
+
+\subsection{Batched Operations (Q3)}\label{sec:eval-batches}
+% The batched-read text, the caption of fig:batches and the Q3 answer describe
+% the parallel single-node series.
+\IfFileExists{data/batch-parallel-rows.json}{}{\errmessage{the batched-read text
+needs data/batch-parallel-rows.json}}
+Figure~\ref{fig:batches} compares batches of 16 keys with single-key calls, both
+with 16 callers.
+
+\paragraph{Writes.} A write batch travels to one owner as one frame. The
+distributed store reached \val{times.1k.write-batch-k16-c16},
+\val{times.4k.write-batch-k16-c16} and \val{times.16k.write-batch-k16-c16} times
+the single-node key rate at 1, 4 and 16~KiB, and
+\val{gain.d.1k.write}, \val{gain.d.4k.write} and \val{gain.d.16k.write} times its
+own rate of single writes. The single machine's rate is set by stalls: its median
+4~KiB batch took \val{s.4k.write-batch-k16-c16.p50}~\us, faster than the
+distributed \val{d.4k.write-batch-k16-c16.p50}~\us, but its 99th percentile was
+\val{s.4k.write-batch-k16-c16.p99}~\us. Both ran with the same dirty-page limit; we
+attribute the stalls to writeback throttling. At 4 and 16~KiB the coordinator sent
+\val{wire.d.4k.write-batch} and \val{wire.d.16k.write-batch}~Gbit/s of payload,
+about its documented egress limit (Section~\ref{sec:eval-setup}). We therefore
+expect that this link, not the five SSDs, limits these two rates.
+
+\paragraph{Reads.} Both systems read the 16 keys of a batch in parallel: the
+distributed store from all owners, and the single machine with 16 reader threads
+per caller. With 16 callers, the distributed store reached
+\val{ratio.1k.read-batch-k16-c16}, \val{ratio.4k.read-batch-k16-c16} and
+\val{ratio.16k.read-batch-k16-c16} times the single-node batch rate at 1, 4 and
+16~KiB; with one caller it reached \val{ratio.1k.read-batch-k16-c1},
+\val{ratio.4k.read-batch-k16-c1} and \val{ratio.16k.read-batch-k16-c1} times. The
+parallel single-node rows come from a later run on another machine of the same
+type with the same engine build, whose controls were within
+\val{batch.control.max}\% of the first run; each case ran once, and five data
+disks stand against one. With 4 reader threads per caller the single machine
+reached \val{batch.four.min}--\val{batch.four.max}\% of its 16-thread rates, and
+reading the keys one after the other only \val{s.1k.read-batch-k16-c16.keys},
+\val{s.4k.read-batch-k16-c16.keys} and \val{s.16k.read-batch-k16-c16.keys} keys
+per second. Against its own single reads, the distributed store gained
+\val{gain.d.1k.read}, \val{gain.d.4k.read} and \val{gain.d.16k.read} times by
+batching. At an equal 256 reads in flight, single-node point reads were at least
+as fast at 4~KiB, \val{s.4k.sweep-read-c256.ops} values per second with 256
+callers against \val{d.4k.read-batch-k16-c16.keys} for 16 distributed callers
+with batches of 16, and faster at 1~KiB, \val{s.1k.sweep-read-c256.ops} against
+\val{d.1k.read-batch-k16-c16.keys}.\caveat{These reads used four I/O queues per
+owner; with one owner, more queues gave higher rates
+(Section~\ref{sec:eval-scaling}), and whether and how much that changes these
+results with five owners is not measured.}
+
+\smallskip\noindent\textbf{Answer:} Batching helps distributed writes, most for
+small values. With 16 callers,
+batched reads are somewhat faster distributed than on one machine, and with one
+caller slower.\caveat{One run per case; the 4~KiB difference at 256
+reads in flight is near the threshold.}
+
+\subsection{Data Sent for Writes (Q4)}\label{sec:eval-setting}
+\paragraph{Packing.} Figure~\ref{fig:fabric} shows the bytes the coordinator sent
+per byte of value written. A single writer at 1~KiB sent
+\val{fabric.d.1k.write-c1}, since each write sends again the partial page below it
+and pads the last one. Grouping under 16 callers lowered this to
+\val{fabric.d.1k.write-c16}, and batches of 16 from 16 callers to
+\val{fabric.d.1k.write-batch-k16-c16}, consistent with the bound of
+Section~\ref{sec:write-flow}.
+
+\paragraph{Data with the command.} \ifsmallfigures Figure~\ref{fig:setting} compares\else We compare\fi{} overwrites
+with an in-capsule size of 16~KiB and with the target's default of 4~KiB. At
+4~KiB values, the RDMA READs per written value fell from
+\val{reads.d.4k.write-c1} to \val{reads.c.4k.write-c1} with one writer. Its median
+latency was \val{c.4k.write-c1.p50}~\us{} against \val{d.4k.write-c1.p50}~\us{} in
+the baseline, and throughput differed by \val{chg.4k.write-c1}\% with one writer
+and \val{chg.4k.write-c16}\% with 16.\caveat{One of five owners shared a physical
+server with the coordinator; the baseline used six servers.} With 64 callers and with batches, frames exceed
+16~KiB, the owner still issued about one READ per value
+(\val{reads.c.4k.sweep-write-c64} with 64 callers) and throughput stayed equal.
+At 1~KiB the default capsule already covers part of a single writer's writes
+(\val{reads.d.1k.write-c1} READs per value). A 16~KiB value with its framing is
+larger than the capsule; its throughput changed by \val{chg.16k.write-c1}\% with
+one writer and \val{chg.16k.write-c16}\% with 16, within our threshold, though we
+cannot exclude a small loss.\caveat{One run per case.} A single reader, which the capsule leaves unchanged,
+differed by \val{chg.4k.read-c1}\% and \val{chg.16k.read-c1}\% between the two
+sets of machines.
+
+\smallskip\noindent\textbf{Answer:} Grouping and batching reduce the bytes sent; at
+1~KiB only batches come close to the value bytes. A larger capsule removes one
+network round trip from small frames.
+
+\subsection{After Heavy Writes (Q5)}\label{sec:eval-after}
+\paragraph{Reads.} \ifsmallfigures Figure~\ref{fig:after-write} compares\else We compare\fi{} point reads before and
+after the write workloads. They changed by at most \val{after.maxdrop}\% in both
+systems; a read remains one lookup and one fetch wherever the value lies in the
+log.
+
+\paragraph{Reopening.} These reopenings follow a clean close, not a crash.
+Reopening after the load took \val{reopen.d.4k.fill}~s distributed and
+\val{reopen.s.4k.fill}~s single-node at 4~KiB. Over the successive write
+workloads, the distributed reopening time grew with the replayed tail of the log,
+up to \val{reopen.d.1k.longest}~s with \val{reopen.d.1k.records} million records
+replayed at 1~KiB, and \val{reopen.d.4k.longest}~s and
+\val{reopen.d.16k.longest}~s at 4 and 16~KiB. The single machine stayed at most at
+\val{reopen.s.1k.longest}, \val{reopen.s.4k.longest} and
+\val{reopen.s.16k.longest}~s. This difference is consistent with how the runs
+ended. The benchmark saved the whole single-node index after each run, which took
+\val{save.s.min}--\val{save.s.max}~s after the write workloads and is not part of
+the reopening time. A clean close of the distributed store saves only old parts
+of the index (Section~\ref{sec:recovery}), so its next open replays the rest, and
+took longer the more records it replayed.\caveat{The two stores did not end their
+runs in the same way, so these reopening times do not compare the designs. A
+comparison in which both save the whole index at close, or neither does, is
+missing.}
+
+\paragraph{Memory.} The peak anonymous memory of the coordinator process during
+these workloads stayed within \val{mem.d.max}~GiB, and of the single-node process
+within \val{mem.s.max}~GiB.
+
+\smallskip\noindent\textbf{Answer:} Reads stay fast. In these runs, which did not
+end in the same way for both stores, reopening after heavy writes took longer
+than on one machine, at every value size.
+
+\subsection{Restoring a Sui Snapshot (Q6)}\label{sec:eval-sui}
+We restored the Sui mainnet snapshot of Sui epoch 1287, \val{restore.objects}
+objects, into an empty database with Sui's restore tool, which then verifies every
+object strictly. Both configurations used eight parallel chunks, 32 downloads, 14
+ingest workers, 16 verification threads and batches of up to 100{,}000 objects.
+Time starts after the snapshot was copied to the coordinator, which took about
+\val{restore.d.copyminutes} minutes. Figure~\ref{fig:sui-restore} shows both
+phases. Between them, the tool finishes backfilling the checkpoints of the epoch,
+which ran beside the writes; this took another \val{restore.d.backfill} minutes
+distributed and \val{restore.s.backfill} single-node.
+
+Both restored and verified every object. The distributed restore took
+\val{restore.d.restore}~s and the single-node one \val{restore.s.restore}~s, a
+difference of \val{restore.pct}\%, which we count as equal. The steady write rates
+were \val{restore.d.rate} objects per second distributed and
+\val{restore.s.rate} single-node. Verification ran at \val{restore.d.vrate} and
+\val{restore.s.vrate} objects per second, \val{restore.vpct}\% faster
+distributed. Peak anonymous memory was \val{restore.d.anon}~GB for the coordinator
+and \val{restore.s.anon}~GB on one machine. The restore as a whole gained little
+from five SSDs; we attribute this to the restore tool, which decodes and verifies
+on one machine in both configurations.
+
+\smallskip\noindent\textbf{Answer:} A real state restore takes about the same time
+on both configurations; the distributed one verifies faster.\caveat{One run of
+each.}
+
+\subsection{Throughput and the Number of Owners (Q7)}\label{sec:eval-scaling}
+We loaded the same data, \val{data.4k.gb}~GB of 4~KiB values or
+\val{data.16k.gb}~GB of 16~KiB values, onto one, three and five owners, each
+machine in an availability domain of its own, with a newer engine build and an
+in-capsule size of 16~KiB. One application machine drove all owners, with 64
+callers, or 16 with batches. Each workload ran three times for 60~seconds in turn;
+Figure~\ref{fig:scaling} shows the medians.\caveat{The read curves were measured
+with four NVMe-oF I/O queues (connections) per owner, which limit one owner's
+reads, not its SSD or processors (Figure~\ref{fig:queues}); new measurements with
+more connections will follow.} The five-owner rates here are below those of Q1, whose
+fleet had its machines close together and ran an older engine build; we have not
+measured which of the two makes the difference. The paragraphs below are about
+4~KiB values unless they say otherwise.
+
+\begin{figure}[t]
+\centering
+\includegraphics{figures/eval-scaling.pdf}
+\caption{Keys per second over the number of owners with 4~KiB (top) and 16~KiB
+values (bottom): the median of three runs, short bars marking the runs, and linear
+growth from one owner (dotted).}
+\label{fig:scaling}
+\end{figure}
+
+\paragraph{Single reads.} With 64 callers, reads grew from
+\val{scale.read-c64.1.kops}{,}000 per second with one owner to
+\val{scale.read-c64.3.kops}{,}000 with three and
+\val{scale.read-c64.5.kops}{,}000 with five (measured), so three to five owners
+bring \val{scale.read-c64.gain35}\% more. The rate is about the number of callers
+over the time of a read, \val{scale.read-c64.1.us}, \val{scale.read-c64.3.us}
+and \val{scale.read-c64.5.us}~\us{} on average. With five owners, a single caller
+needed \val{scale.read-c1.5.us1}~\us{} per read, and a read takes no less time
+under load, so 64 callers cannot exceed \val{scale.read.bound.5}{,}000 reads per
+second there; the measured rate is close to that bound. With three owners, the
+bound from a single caller is \val{scale.read.bound.3}{,}000, above three times
+the one-owner rate, so the callers alone do not explain the gap there. It is
+consistent with fewer reads outstanding at each owner,
+\val{scale.outstanding.1}, \val{scale.outstanding.3} and
+\val{scale.outstanding.5} at one, three and five owners. The number of queues
+grew too, 4, 12 and 20 in all, which fits the queue result of
+Figure~\ref{fig:queues}; the two effects are not separated.
+
+\paragraph{Batched reads.} With 16 callers reading batches of 16 keys, 256 reads
+are outstanding, and the rate grew from
+\val{scale.read-batch-k16-c16.1.kops}{,}000 to
+\val{scale.read-batch-k16-c16.3.kops}{,}000 and
+\val{scale.read-batch-k16-c16.5.kops}{,}000 values per second, three to five
+owners \val{scale.read-batch-k16-c16.gain35}\% more:
+\val{scale.batch.perowner.1}{,}000, \val{scale.batch.perowner.3}{,}000 and
+\val{scale.batch.perowner.5}{,}000 per owner (measured). The owners' page cache
+held \val{scale.cache.1.gb}, \val{scale.cache.3.gb} and
+\val{scale.cache.5.gb}~GB of the data, and they still read
+\val{scale.devr.1.min}--\val{scale.devr.1.max},
+\val{scale.devr.3.min}--\val{scale.devr.3.max} and
+\val{scale.devr.5.min}--\val{scale.devr.5.max} values from SSD for every value
+returned (measured): memory serves a small part with one and three owners and up
+to a third with five.
+
+\paragraph{One owner against one machine.} With 64 callers, one owner served
+\val{scale.read-c64.1.kops}{,}000 reads per second and single-node TideHunter
+\val{s.4k.sweep-read-c64.ops}, although it too read \val{scale.single.ssd}\% of its
+values from an SSD of the same type (measured). The runs of this section gave
+each owner four I/O queues, and these bound its rate: in a separate experiment
+with one owner, \val{queues.data.gb}~GB of 4~KiB values and runs of 60~seconds, reads with 64 callers
+grew from \val{queues.c64.4.first}{,}000 and \val{queues.c64.4.second}{,}000 per
+second with four queues to \val{queues.c64.8}{,}000 with eight and
+\val{queues.c64.16}{,}000 with sixteen, and batches of 16 with 16 callers from
+\val{queues.batch.4.first}{,}000 and \val{queues.batch.4.second}{,}000 values to
+\val{queues.batch.8}{,}000 and \val{queues.batch.16}{,}000, one run each with
+eight and sixteen queues (Figure~\ref{fig:queues}, measured). The same SSD and
+processors served the higher rates. We have not measured whether more queues close
+the rest of the gap to one machine.\caveat{More queues are measured with one owner
+only.}
+
+\begin{figure}[t]
+\centering
+\includegraphics{figures/eval-queues.pdf}
+\caption{Reads of 4~KiB values from one owner over its I/O queues: single keys with
+64 callers and batches of 16 with 16 callers. Short bars mark the two runs with
+four queues, crosses the single runs.}
+\label{fig:queues}
+\end{figure}
+
+\paragraph{Writes.} With 64 callers, writes grew from
+\val{scale.write-c64.1.kops}{,}000 to \val{scale.write-c64.3.kops}{,}000 and
+\val{scale.write-c64.5.kops}{,}000 per second, three to five owners
+\val{scale.write-c64.gain35}\% more. With more owners, each group of writes sent
+to an owner held fewer keys, \val{scale.frame.1}, \val{scale.frame.3} and
+\val{scale.frame.5}, and with three owners the coordinator sent
+\val{scale.write.requests.times} times as many write requests as with one
+(measured). With five owners it sent \val{scale.write-c64.5.gbit}~Gbit/s, far below
+the egress limit of 32~Gbit/s, so the link is not the cause; we have not isolated
+it. Batched writes grew to \val{scale.write-batch-k16-c16.3.kops}{,}000 and
+\val{scale.write-batch-k16-c16.5.kops}{,}000 values per second with three and five
+owners, \val{scale.write-batch-k16-c16.gain35}\% more from three to five, at
+\val{scale.write-batch-k16-c16.5.gbit}~Gbit/s, close to that limit.\caveat{The
+batched runs and the 16~KiB runs with 64 callers on three and five owners wrote a
+part of their index within the run, those on one owner did not
+(Section~\ref{sec:eval-setup}).}
+
+\paragraph{16~KiB values.} Single reads grew from
+\val{scale16.read-c64.1.kops}{,}000 per second with one owner to
+\val{scale16.read-c64.3.kops}{,}000 with three and
+\val{scale16.read-c64.5.kops}{,}000 with five, and batched reads from
+\val{scale16.read-batch-k16-c16.1.kops}{,}000 to
+\val{scale16.read-batch-k16-c16.3.kops}{,}000 and
+\val{scale16.read-batch-k16-c16.5.kops}{,}000 values per second (measured), three
+to five owners \val{scale16.read-c64.gain35}\% and
+\val{scale16.read-batch-k16-c16.gain35}\% more. Writes grew from
+\val{scale16.write-c64.1.kops}{,}000 to \val{scale16.write-c64.3.kops}{,}000 and
+\val{scale16.write-c64.5.kops}{,}000 per second, and batched writes from
+\val{scale16.write-batch-k16-c16.1.kops}{,}000 to
+\val{scale16.write-batch-k16-c16.3.kops}{,}000 and
+\val{scale16.write-batch-k16-c16.5.kops}{,}000 values per second, three to five
+owners \val{scale16.write-c64.gain35}\% and
+\val{scale16.write-batch-k16-c16.gain35}\% more. With five owners the coordinator
+sent \val{scale16.write-c64.5.gbit} and
+\val{scale16.write-batch-k16-c16.5.gbit}~Gbit/s, at the egress limit of
+32~Gbit/s, which is consistent with its link, not the owners, limiting these
+writes.
+
+\paragraph{The client.} With 4~KiB values, the callers spent at least
+\val{scale.incall.single.min}\% of their time inside calls with single keys and
+\val{scale.incall.readbatch.min}\% with read batches; with write batches they
+spent \val{scale.incall.writebatch.1}\% with one owner,
+\val{scale.incall.writebatch.3}\% with three and
+\val{scale.incall.writebatch.5}\% with five (ringed in
+Figure~\ref{fig:scaling}), while the benchmark used at most \val{scale.cpu.max}\%
+of the coordinator's processors (measured). With 16~KiB values they spent at least
+\val{scale16.incall.single.min}\% with single keys, \val{scale16.incall.readbatch.3}\%
+and \val{scale16.incall.readbatch.5}\% in batched reads with three and five owners
+(also ringed), and \val{scale16.incall.writebatch.3}\% and
+\val{scale16.incall.writebatch.5}\% in batched writes. We have not isolated the
+causes; the 4~KiB batched writes with five owners also send close to the egress
+limit, so the client or the link may set that rate.
+
+\smallskip\noindent\textbf{Answer:} With 4~KiB values, from one to five owners
+single reads grew \val{scale.read-c64.5.times} times, batched reads
+\val{scale.read-batch-k16-c16.5.times}, single writes
+\val{scale.write-c64.5.times} and batched writes
+\val{scale.write-batch-k16-c16.5.times} times; from three to five owners, only
+\val{scale.read-c64.gain35}\%, \val{scale.read-batch-k16-c16.gain35}\%,
+\val{scale.write-c64.gain35}\% and \val{scale.write-batch-k16-c16.gain35}\% more,
+with one application machine driving all owners. With 16~KiB values, reads grew
+\val{scale16.read-c64.5.times} and \val{scale16.read-batch-k16-c16.5.times} times
+and writes \val{scale16.write-c64.5.times} and
+\val{scale16.write-batch-k16-c16.5.times} times from one to five owners. One owner
+with four I/O queues serves far fewer reads than a single machine; with sixteen
+it served \val{queues.c64.16}{,}000 per second.
+
+\begin{figure*}[t]
+\centering
+\includegraphics{figures/eval-compare-read.pdf}
+\caption{Point reads with 16 callers over the value size, every store, on a data
+set of 4{,}096 values. A ring marks a rate that the client, not the store,
+limited. Single-node TideHunter (dashed) is a reference: an in-process call.}
+\label{fig:cmp-read}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics{figures/eval-compare-write.pdf}
+\caption{Short runs of overwrites with 16 callers over the value size, confirmed
+from memory (top) and confirmed after a log sync or commit (bottom). TideHunter,
+whose writes do not wait for a log sync, belongs to the top row only. A ring
+marks a rate that the client, not the store, limited.}
+\label{fig:cmp-write}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics{figures/eval-compare-batch.pdf}
+\caption{Reads of 32 keys per call with 16 callers over the value size, on a data
+set of 4{,}096 values. Single-node TideHunter spreads the keys of a batch over
+reader threads. A ring marks a rate that the client, not the store, limited.}
+\label{fig:cmp-batch}
+\end{figure*}
+
+\subsection{Comparison with Other Stores (Q8)}\label{sec:eval-compare}
+% How the batched-read sentence and the caption of fig:cmp-batch say single-node
+% TideHunter reads the keys; the rows name it in \cmpsinglebatch.
+\def\cmpbatchtext{parallel}
+\def\cmpnorows{none}
+\ifx\cmpsinglebatch\cmpnorows\else\ifx\cmpsinglebatch\cmpbatchtext\else
+\errmessage{single-node batched reads in the data are \cmpsinglebatch: rewrite
+the sentence and the caption, then set cmpbatchtext}\fi\fi
+\caveat{The other stores ran with 16~GiB of memory per server and with small
+thread pools: two read threads for TiKV and two workers for Kvrocks. In the runs
+of 3 to 7 November they also had only 8 of 16 processors. The client held one
+connection to each Kvrocks and Garnet server, four to each Valkey server and one
+channel to each TiKV server, which the 16 callers shared; this limits these
+stores' rates and adds waiting to their latencies. This comparison will be
+measured anew.}
+We compare both TideHunter systems with Valkey over RDMA and over TCP, Garnet,
+Kvrocks, Cassandra, TiKV and FoundationDB, each of these with one copy of each
+value on five storage hosts. One client program drove every store with 16 callers
+and 4{,}096 values of 64~B to 64~KiB, which fit in memory, without dropping page
+caches. Runs were short, and we report the median over the runs of a case,
+\val{cmp.runs.new} for TideHunter and \val{cmp.runs.others.min} to
+\val{cmp.runs.others.max} for the other stores, which were measured in November on
+other machines. The distributed system's machines were in six availability
+domains. Single-node TideHunter is a reference without a network hop; it spreads
+the 32 keys of a batch over reader threads. Distributed TideHunter used the client
+scheduling of the rows it is compared with, in a newer build of the client;
+single-node TideHunter always used the later, faster scheduling. At 512~B and
+4~KiB, Distributed TideHunter's reads and writes also ran with other engine
+settings, one I/O queue of depth 32 instead of four of depth 128 and log
+fragments of 128~MiB instead of 4~MiB, so its write points at these sizes are
+drawn apart. A distributed write
+run lasted \val{cmp.write.run.ms.min}--\val{cmp.write.run.ms.max}~ms, so the 99th
+percentile of its \val{cmp.write.calls} writes rests on the slowest
+\val{cmp.write.tail}. With two runs, the median is their mean; where the runs of a
+point differ by more than a factor of two, a thin line shows their range.
+
+In Figure~\ref{fig:cmp-write}, the top row replies from memory (both TideHunter
+systems, Valkey over RDMA and Kvrocks) and the bottom row after a log sync or
+commit.
+
+A ring marks a point where the client, not the store, set the rate, so that rate
+is a lower bound of what the store can do. Latencies there were taken at
+\val{cmp.ring.min} to 14 calls in flight instead of 16, Valkey's at down to
+\val{cmp.ring.valkey.min} and single-node TideHunter's at
+\val{cmp.single.inflight.min} to \val{cmp.single.inflight.max}, and may include
+delay in the client.
+
+\paragraph{Point reads (Figure~\ref{fig:cmp-read}).} At 1~KiB the median read of
+Distributed TideHunter took \val{cmp.read.distributed.1024.p50}~\us, against
+\val{cmp.read.valkey_rdma.1024.p50} for Valkey over RDMA,
+\val{cmp.read.valkey_tcp.1024.p50} over TCP, \val{cmp.read.disk3.min} to
+\val{cmp.read.disk3.max} for Garnet, Kvrocks and Cassandra,
+\val{cmp.read.tikv.1024.p50} for TiKV and
+\val{cmp.read.foundationdb.1024.p50}~\us{} for FoundationDB. At 64~KiB it took
+\val{cmp.read.distributed.65536.p50}~\us, against
+\val{cmp.read.valkey_rdma.65536.p50} for the next store, Valkey over RDMA, whose
+median rose from \val{cmp.read.valkey_rdma.8192.p50}~\us{} at 8~KiB with no
+stall (runs at 64~KiB:
+\val{cmp.read.valkey_rdma.65536.p50.min}--\val{cmp.read.valkey_rdma.65536.p50.max}~\us).
+At 512~B and 4~KiB, TideHunter, Valkey and Kvrocks ran with the later client
+scheduling, so these points are not drawn beside the others; TideHunter's reads
+there also had the other engine settings. At 4~KiB
+TideHunter's median was \val{cmp.read.distributed.4096.p50}~\us, against
+\val{cmp.read.valkey_rdma.4096.p50} for Valkey over RDMA and
+\val{cmp.read.kvrocks.4096.p50} for Kvrocks, and its 99th percentile of
+\val{cmp.read.distributed.4096.p99}~\us{} was above both
+(\val{cmp.read.valkey_rdma.4096.p99} and \val{cmp.read.kvrocks.4096.p99}~\us).
+At 512~B the medians were \val{cmp.read.distributed.512.p50},
+\val{cmp.read.valkey_rdma.512.p50} and \val{cmp.read.kvrocks.512.p50}~\us, and
+the 99th percentiles \val{cmp.read.distributed.512.p99},
+\val{cmp.read.valkey_rdma.512.p99} and \val{cmp.read.kvrocks.512.p99}~\us.
+Valkey over RDMA also completed more reads per second at both sizes,
+\val{cmp.read.valkey_rdma.4096.kops}{,}000 against
+\val{cmp.read.distributed.4096.kops}{,}000 at 4~KiB and
+\val{cmp.read.valkey_rdma.512.kops}{,}000 against
+\val{cmp.read.distributed.512.kops}{,}000 at 512~B, although the client limited
+its rate.
+
+\paragraph{Writes (Figure~\ref{fig:cmp-write}).} Confirmed from memory, the
+median 4~KiB write took \val{cmp.write.distributed.4096.p50}~\us, against
+\val{cmp.write.valkey_rdma.4096.p50} for Valkey over RDMA and
+\val{cmp.write.kvrocks.4096.p50} for Kvrocks, at
+\val{cmp.write.distributed.4096.kops}{,}000 writes per second against
+\val{cmp.write.valkey_rdma.4096.kops}{,}000 and
+\val{cmp.write.kvrocks.4096.kops}{,}000; all three rates are ringed.
+
+\paragraph{Batched reads (Figure~\ref{fig:cmp-batch}).} At 1~KiB the median
+batched read took \val{cmp.read-batch.distributed.1024.p50}~\us, against
+\val{cmp.read-batch.valkey_rdma.1024.p50} and
+\val{cmp.read-batch.valkey_tcp.1024.p50}~\us{} for Valkey over RDMA and TCP and
+\val{cmp.batch.disk.1024.min} to \val{cmp.batch.disk.1024.max}~\us{} for the
+other stores. The 99th percentile of batched reads over TCP to Valkey was
+\val{cmp.stall.valkey_tcp.8192.min}--\val{cmp.stall.valkey_tcp.8192.max}~ms in
+all \val{cmp.stall.valkey_tcp.8192.runs} runs at 8~KiB and
+\val{cmp.stall.valkey_tcp.65536.min}--\val{cmp.stall.valkey_tcp.65536.max}~ms in
+all \val{cmp.stall.valkey_tcp.65536.runs} at 64~KiB. This is consistent with
+retransmission timeouts, at least \val{tcp.rto.min.ms}~ms in Linux, after packets
+are lost when five servers answer one client at
+once~\cite{vasudevan2009retransmissions}; we did not record retransmissions. It
+is not particular to Valkey: Kvrocks and Cassandra reached
+\val{cmp.stall.kvrocks.65536.max} and \val{cmp.stall.cassandra.65536.max}~ms in
+one run each at 64~KiB. Valkey over RDMA took
+\val{cmp.stall.valkey_rdma.65536.min}--\val{cmp.stall.valkey_rdma.65536.max}~ms
+at 64~KiB in all \val{cmp.stall.valkey_rdma.65536.runs} runs, for a reason we do
+not know.
+
+\smallskip\noindent\textbf{Answer:} For data sets that fit in memory, Valkey over RDMA
+has lower median latencies than Distributed TideHunter: by a few microseconds for
+most point reads up to 8~KiB, and by a larger factor for writes and batched reads
+at every size measured for both. Only at 64~KiB are TideHunter's point reads
+faster. The disk-based stores measured here have higher medians with this client
+and these settings. Larger data sets
+were not compared.\caveat{The other stores were measured
+on other dates and machines.}\caveat{Most runs took less than one
+second.}\caveat{Most writes of the other stores wait for a synced log;
+TideHunter's do not.}
+
+\section{Related Work}\label{sec:related-work}
+\paragraph{Log-structured and value-separated stores.} LSM stores such as
+RocksDB~\cite{dong2021rocksdb} pay for sorted files with compaction.
+WiscKey~\cite{lu2016wisckey} separates values into a log and keeps keys in the
+tree. Bitcask keeps every value in append-only files and finds it with an
+in-memory hash table~\cite{sheehy2010bitcask}, and KVell keeps items unsorted at
+their final location with an in-memory index and no commit
+log~\cite{lepers2019kvell}. FAWN spreads log-structured stores with in-memory
+indexes over many nodes and replicates them with chain
+replication~\cite{andersen2009fawn}. RAMCloud keeps a log-structured store in
+DRAM, with backups on disk and fast recovery~\cite{ousterhout2015ramcloud}.
+Distributed TideHunter builds on TideHunter~\cite{chursin2026tidehunter}, whose
+log is the value store, and keeps that layout across machines.
+
+\paragraph{Stores on disaggregated storage.} Meta runs RocksDB on an append-only
+distributed file system and fences earlier writers with
+tokens~\cite{dong2023disaggregating}. Nova-LSM splits an LSM store into
+components connected by RDMA~\cite{huang2021novalsm}, and dLSM places an LSM
+index on disaggregated memory~\cite{wang2023dlsm}. Aurora sends only redo log
+records to its storage service, which applies them~\cite{verbitski2017aurora},
+and BtrLog offers single-writer databases a log replicated over a quorum of
+SSD-backed nodes~\cite{kuschewski2026btrlog}. RubbleDB ships compacted files from
+a primary to replicas with NVMe-oF writes into pre-allocated slots and orders them
+with sequence numbers~\cite{li2023rubbledb}; Distributed TideHunter instead writes
+the log itself and orders batches by one version across logs. Scalio serves small
+values from a DPU-based array of SSDs, where clients read with one-sided
+operations and the DPU groups writes~\cite{sun2025scalio}, and 3FS is a
+distributed file system over SSDs and RDMA~\cite{deepseek2026_3fs}.
+
+\paragraph{Distributed key-value stores.} Cassandra replicates each item and
+writes a commit log before its in-memory structure, which it later flushes to
+disk~\cite{lakshman2010cassandra}. TiKV replicates regions of the key space with
+Raft and stores them in RocksDB~\cite{huang2020tidb}. FoundationDB separates an
+in-memory transaction system from the storage servers~\cite{zhou2021foundationdb}.
+Garnet is a cache-store with the Redis protocol and a storage engine for data
+larger than memory~\cite{chandramouli2025garnet}, Kvrocks offers the same protocol
+on RocksDB~\cite{kvrocks}, and Valkey keeps its data in memory and persists it
+with snapshots or an append-only file~\cite{valkey}. These are servers that
+receive every request over the network; Distributed TideHunter runs inside the
+application and reads and writes its log as remote blocks.
+
+\paragraph{Remote access to flash and memory.} ReFlex serves remote flash in
+software at a cost of tens of microseconds over local
+access~\cite{klimovic2017reflex}. FaRM exposes distributed memory with one-sided
+reads and transactions~\cite{dragojevic2014farm}; Pilaf reads with one-sided RDMA
+and sends writes to the server~\cite{mitchell2013pilaf}; HERD argues for messages
+over one-sided reads~\cite{kalia2014herd}. Caches for model serving also move
+blocks between machines and storage tiers
+\cite{liu2025lmcache,qin2025mooncake,nvidia_dynamo_kvbm,xu2026mflashkv}; their
+contents can be computed again, whereas our store is durable.
+
+\paragraph{Shared logs and fencing.} CORFU stripes a shared log over flash units,
+with clients writing positions handed out by a sequencer and units sealing old
+epochs~\cite{balakrishnan2012corfu}. Distributed TideHunter uses sealing in the
+same way but keeps one writer, which orders all writes itself, and each batch on
+one unit.
+
+\section{Conclusion}\label{sec:conclusion}
+A store that writes each value once can move its value log to other machines with
+few mechanisms: the coordinator keeps the index and one order, and owners keep
+logs written as raw blocks. Version-ordered recovery, syncing before snapshots,
+fencing and leases keep the guarantees of the single-node engine, with one copy of
+each value and a longer window of unfinished writes. On Google Cloud, a point read pays one network round trip, a single
+caller writes more slowly, and under heavy write load five owners outrun one
+machine for values of 4~KiB and more.
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}
