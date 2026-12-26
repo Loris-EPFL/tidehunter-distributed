@@ -2621,6 +2621,15 @@ async fn cells_measure_one_prepared_dataset_in_order_without_raw_rows() {
     );
 }
 
+#[test]
+fn a_cell_gate_line_names_the_waiting_cell_and_says_go_or_skip() {
+    assert_eq!(cell_gate("a-c1", "go a-c1\n").unwrap(), CellGate::Go);
+    assert_eq!(cell_gate("a-c1", "skip a-c1\n").unwrap(), CellGate::Skip);
+    for wrong in ["", "go a-c2\n", "skip a-c2\n", "goa-c1\n", "run a-c1\n"] {
+        assert!(cell_gate("a-c1", wrong).is_err(), "{wrong:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_failed_call_stops_its_cell_and_leaves_no_rate() {
     let guard = result_directory("cells-failure");

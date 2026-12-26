@@ -3093,10 +3093,29 @@ fn export_write_wait_metrics(
     Ok(true)
 }
 
-/// Hold a timed cell until whoever runs both client machines starts it. The
-/// read cannot be cancelled, so there is no time limit here: the end of the
+/// What the runner of the client processes answered for a waiting cell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CellGate {
+    Go,
+    /// Not measured: it has no entry in `cells.json`.
+    Skip,
+}
+
+/// The answer on `line` for the waiting cell `name`: `go <name>` or `skip <name>`.
+fn cell_gate(name: &str, line: &str) -> BackendResult<CellGate> {
+    match line.trim_end().split_once(' ') {
+        Some(("go", found)) if found == name => Ok(CellGate::Go),
+        Some(("skip", found)) if found == name => Ok(CellGate::Skip),
+        _ => Err(invalid(&format!(
+            "cell {name}: no start line for it on standard input, got {line:?}"
+        ))),
+    }
+}
+
+/// Hold a timed cell until whoever runs the client processes starts or skips it.
+/// The read cannot be cancelled, so there is no time limit here: the end of the
 /// input ends the wait.
-async fn wait_for_cell_go(name: &str) -> BackendResult<()> {
+async fn wait_for_cell_go(name: &str) -> BackendResult<CellGate> {
     {
         let mut out = std::io::stdout().lock();
         writeln!(out, "cell-ready {name}")?;
@@ -3107,12 +3126,7 @@ async fn wait_for_cell_go(name: &str) -> BackendResult<()> {
         std::io::stdin().read_line(&mut line).map(|_| line)
     })
     .await??;
-    if line.trim_end().strip_prefix("go ") != Some(name) {
-        return Err(invalid(&format!(
-            "cell {name}: no start line for it on standard input, got {line:?}"
-        )));
-    }
-    Ok(())
+    cell_gate(name, &line)
 }
 
 fn client_generators(config: &RunConfig) -> Vec<WorkloadGenerator> {
@@ -4568,8 +4582,8 @@ async fn run_cells<B: KvBackend>(
         // The upper half selects the client machine, the lower the cell.
         let mut generators =
             client_stream(&one, stream + (config.execution.generator_stream << 32));
-        if config.phases.cell_gate_stdio {
-            wait_for_cell_go(&cell.name).await?;
+        if config.phases.cell_gate_stdio && wait_for_cell_go(&cell.name).await? == CellGate::Skip {
+            continue;
         }
         let started_unix_s = unix_seconds();
         let thread_cpu = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
