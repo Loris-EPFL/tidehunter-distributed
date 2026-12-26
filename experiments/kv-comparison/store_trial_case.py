@@ -725,6 +725,8 @@ def link_choice(rates):
     highest geometric mean among the arms with no cell more than 10% below A1
     (the mean of its first and last run), if it is at least 10% above A1; else
     `None`."""
+    if "A1" not in rates:
+        return None
     base = {cell: sum(found) / len(found) for cell, found in
             ((cell, [rates[arm][cell] for arm in ("A1", "A1b") if arm in rates])
              for cell in rates["A1"])}
@@ -1343,7 +1345,7 @@ def run_case(controller, job, api_module):
                     device_reads(samples.pop(result), [cell["name"] for cell in found]))
             cells += found
             planned += [cell["name"] for cell in found]
-            if job.get("worker_sweep") and isinstance(again.get("server_config"), dict) and found:
+            if job.get("worker_sweep") and isinstance(again.get("server_config"), dict) and found and not over:
                 worker_scores[again["server_config"]["workers"]] = geometric_mean(
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]
                     for cell in found if cell.get("exposure_ns"))
@@ -1361,14 +1363,14 @@ def run_case(controller, job, api_module):
                     if line.startswith(("lookup_mcs_count", "wal_mmap_bytes"))]
             if wanted := again.get("client_link_after"):
                 hosts.call(-1, "link", role="link", **wanted)
-            if "link_arm" in again and found:
+            if "link_arm" in again and found and not over:
                 arm = again["link_arm"]
                 link_rates[arm], link_settings[arm] = rates_by_cell(found, arm), again["server_link"]
                 if stalled(found):
                     stalled_arms.add(arm)
                 receipt["link_rates"] = link_rates
                 receipt["stalled_arms"] = sorted(stalled_arms)
-            if "variant" in again and found:
+            if "variant" in again and found and not over:
                 variant_scores[again["variant"]] = (geometric_mean(
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]
                     for cell in found if cell.get("exposure_ns")), again["server_settings"])

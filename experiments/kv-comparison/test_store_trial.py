@@ -278,6 +278,13 @@ class Memory(unittest.TestCase):
         self.assertIn("host 1", problems[0])
         self.assertEqual(store_trial_case.memory_problems([(0, 80 * 1024, row)]), [])
 
+    def test_a_session_whose_store_began_over_its_plan_is_found_with_its_retry(self):
+        marks = {"in the first row of reread-a8-retry": ["host 1: over"],
+                 "in the first row of reread-a80": ["host 2: over"],
+                 "at the end": ["host 3: over"]}
+        self.assertEqual(store_trial_case.over_plan_at_start(marks, "reread-a8"), ["host 1: over"])
+        self.assertEqual(store_trial_case.over_plan_at_start(marks, "reread-a16"), [])
+
     def test_an_owner_of_the_first_fleet_was_at_the_edge_of_its_share(self):
         # vm-1 of fair-m01-1049, with 4 GiB left beside the share and the floor.
         row = {"used_mib": 36806, "parts_mib": {"Cached": 34069, "AnonPages": 365}, "store": None}
