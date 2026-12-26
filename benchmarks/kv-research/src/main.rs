@@ -33,6 +33,12 @@ fn entry() -> BackendResult<()> {
         return Ok(());
     }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments
+        .first()
+        .is_some_and(|arg| arg.starts_with("--restart-"))
+    {
+        return kv_research::restart_load::main(&arguments);
+    }
     #[cfg(all(feature = "test-utils", target_os = "linux"))]
     if kv_research::adoption_crash::maybe_run(&arguments)? {
         return Ok(());

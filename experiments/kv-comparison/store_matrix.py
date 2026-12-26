@@ -907,6 +907,9 @@ def custom_jobs(selection, name):
         job = store_trial_case.reopened({**job, **extra})
         if job.get("max_throughput"):
             job["case_limit_seconds"] += store_trial_max.extra_seconds(job)
+        if job.get("restart_test"):
+            import store_trial_restart
+            job["case_limit_seconds"] += store_trial_restart.extra_seconds(job)
         if name == "tikv-large" and not jobs:
             import tikv_two
             job = tikv_two.sweep(job, tikv_two.SIZE_VARIANTS)
