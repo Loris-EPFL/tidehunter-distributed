@@ -159,18 +159,24 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
             marks.append(f"{errors} errors")
         if len(found) == 1:
             marks.append("1 round")
+        series, suffix, cell = spec["series"], parts["suffix"] or "", key
+        variant = spec.get("variant", "")
+        if suffix == "fq":
+            # The reads repeated with `fq` on the servers are a row of their own.
+            series, suffix, cell = series + "-fq", "", key.removesuffix("-fq")
+            variant = "fq on the owners"
         rows.append({
             "store": spec["store"], "transport": spec["transport"],
-            "value_bytes": value_bytes, "cell": key,
+            "value_bytes": value_bytes, "cell": cell,
             "calls_per_s": round(median(rates), 1),
             "values_per_s": round(median(rates) * batch, 1),
             "p50_us": round(first[0], 1), "p99_us": round(first[1], 1),
             "rounds": len(found), "client_share": round(share, 4),
             "marks": "; ".join(marks), "fleet": fleet.removeprefix("out-"),
-            "variant": spec.get("variant", ""),
+            "variant": variant,
             "durability": DURABILITY[spec["store"]],
             "op": parts["op"], "callers": int(parts["callers"]), "batch": batch,
-            "grouped": int(parts["kind"] == "g"), "suffix": parts["suffix"] or "",
+            "grouped": int(parts["kind"] == "g"), "suffix": suffix,
             "calls_per_s_min": round(min(rates), 1),
             "calls_per_s_max": round(max(rates), 1),
             "write_p50_us": None if second[0] is None else round(second[0], 1),
@@ -178,7 +184,7 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
             "errors": errors,
             "client_cores": None if (c := median([r["cores"] for r in found])) is None
                             else round(c, 2),
-            "series": spec["series"], "use": " ".join(spec["use"]),
+            "series": series, "use": " ".join(spec["use"]),
             "p50_us_min": round(min(p50s), 1), "p50_us_max": round(max(p50s), 1),
             "p99_us_min": round(min(p99s), 1), "p99_us_max": round(max(p99s), 1),
         })

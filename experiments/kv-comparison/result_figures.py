@@ -30,7 +30,9 @@ BLUE, ORANGE, GREEN, PINK, SKY, RED, BLACK = (
 SERIES = {
     "th-rdma": ("TideHunter (RDMA)", BLUE, "o", BLUE, "-"),
     "th-rdma-reloc": ("TideHunter (RDMA, relocation on)", BLUE, "o", "white", "-"),
-    "th-tcp": ("TideHunter (TCP, provisional)", BLUE, "s", "white", "--"),
+    # Both TCP rows ran with the initiator's work queue unbound.
+    "th-tcp": ("TideHunter (TCP, image qdisc)", BLUE, "s", "white", "--"),
+    "th-tcp-fq": ("TideHunter (TCP, fq on the owners)", BLUE, "d", "white", ":"),
     "th-single": ("TideHunter single node (reference)", ORANGE, "s", "white", "-"),
     "valkey": ("Valkey (RDMA)", GREEN, "^", GREEN, "-"),
     "kvrocks": ("Kvrocks (blob files off)", PINK, "D", PINK, "-"),
@@ -44,7 +46,7 @@ TABLE_ONLY = {
     "th-memory": "TideHunter (RDMA, memory only, 15M keys)",
 }
 CLASSES = (
-    ("page cache", ("th-rdma", "th-tcp", "th-single", "kvrocks", "kvrocks-blob")),
+    ("page cache", ("th-rdma", "th-tcp", "th-tcp-fq", "th-single", "kvrocks", "kvrocks-blob")),
     ("process memory", ("aerospike", "garnet")),
     ("synced every second", ("valkey",)),
     ("synced log", ("tikv",)),
@@ -57,7 +59,7 @@ HIGHER, LOWER = "↑ higher is better", "↓ lower is better"
 FULL = 7.0
 # Panel titles where the series label is too long.
 SHORT = {"th-rdma": "TideHunter, RDMA", "th-rdma-reloc": "TideHunter, RDMA",
-         "th-tcp": "TideHunter, TCP", "kvrocks": "Kvrocks", "kvrocks-blob": "Kvrocks, blob files",
+         "th-tcp": "TideHunter, TCP", "th-tcp-fq": "TideHunter, TCP, fq", "kvrocks": "Kvrocks", "kvrocks-blob": "Kvrocks, blob files",
          "aerospike": "Aerospike", "garnet": "Garnet", "valkey": "Valkey", "tikv": "TiKV"}
 TWO_RUNS = "two runs, two engine versions"
 
@@ -94,6 +96,9 @@ class Data:
 
     def label(self, series: str) -> str:
         label = SERIES[series][0] if series in SERIES else TABLE_ONLY[series]
+        if series == "th-tcp" and any(r["series"] == series and "provisional" in r["marks"]
+                                      for r in self.rows):
+            label = "TideHunter (TCP, provisional)"
         return f"{label}; {TWO_RUNS}" if self.mixed_engines(series) else label
 
     def grouped_tidehunter(self) -> str:
@@ -201,8 +206,8 @@ def save(fig, path: Path):
 
 
 def fig_reads(data: Data, out: Path):
-    series = ["th-rdma", "th-tcp", "th-single", "valkey", "kvrocks", "kvrocks-blob",
-              "tikv", "aerospike", "garnet"]
+    series = ["th-rdma", "th-tcp", "th-tcp-fq", "th-single", "valkey", "kvrocks",
+              "kvrocks-blob", "tikv", "aerospike", "garnet"]
     fig, axes = plt.subplots(1, 3, figsize=(FULL, 3.0))
     for ax, (column, scale, text, note) in zip(axes, (
             ("calls_per_s", 1e3, "thousand reads per second", HIGHER),
@@ -258,8 +263,16 @@ def fig_batches(data: Data, out: Path):
             rows = [data.get(s, cell_name("read", 16, b, grouped), 4096, "grouped")
                     for b in BATCHES]
             line(ax, list(BATCHES), rows, "values_per_s", 1e3, s, linestyle=style)
+        if s == "th-tcp":
+            # The fq row has its reads only; its points stand beside the image row.
+            for grouped in (False, True):
+                line(ax, list(BATCHES),
+                     [data.get("th-tcp-fq", cell_name("read", 16, b, grouped), 4096,
+                               "grouped") for b in BATCHES],
+                     "values_per_s", 1e3, "th-tcp-fq")
         categories(ax, list(BATCHES), [str(b) for b in BATCHES], "values per call")
-        title(ax, SHORT[s] + ("\n(two engine versions)" if data.mixed_engines(s) else ""))
+        # The grouped reads come from the run with relocation on, which failed later.
+        title(ax, SHORT[s] + ("\n(relocation on, failed run)" if s == "th-rdma-reloc" else ""))
         better(ax, HIGHER)
         empty_note(ax)
         if ax.lines and all(r is None for r in rows):
@@ -287,8 +300,8 @@ def size_panel(data: Data, ax, series: list, cell: str, column: str):
 
 
 def fig_sizes(data: Data, out: Path):
-    series = ["th-rdma", "th-tcp", "th-single", "valkey", "kvrocks", "kvrocks-blob",
-              "tikv", "aerospike", "garnet"]
+    series = ["th-rdma", "th-tcp", "th-tcp-fq", "th-single", "valkey", "kvrocks",
+              "kvrocks-blob", "tikv", "aerospike", "garnet"]
     fig, axes = plt.subplots(1, 2, figsize=(FULL, 3.0))
     for ax, (cell, column, text) in zip(axes, (
             (cell_name("read", 16), "calls_per_s", "reads, thousand per second"),
@@ -323,7 +336,7 @@ def fig_sizes(data: Data, out: Path):
 
 def fig_single(data: Data, out: Path):
     """Single-node against distributed TideHunter at 4 KiB."""
-    series = ["th-rdma", "th-tcp", "th-single"]
+    series = ["th-rdma", "th-tcp", "th-tcp-fq", "th-single"]
     fig, axes = plt.subplots(2, 3, figsize=(FULL, 4.4))
     for row_axes, op, noun in ((axes[0], "read", "reads"), (axes[1], "write", "writes")):
         for ax, column, scale, text, note in (
@@ -396,7 +409,7 @@ def table(caption: str, head: list, body: list) -> str:
 def tables(data: Data) -> str:
     names = {s: data.label(s) for s in [*SERIES, *TABLE_ONLY]}
     # The common data set only; TideHunter's memory-only run has its own table.
-    order = ["th-rdma", "th-rdma-reloc", "th-rdma-nofree", "th-tcp", "th-single",
+    order = ["th-rdma", "th-rdma-reloc", "th-rdma-nofree", "th-tcp", "th-tcp-fq", "th-single",
              "valkey", "kvrocks", "kvrocks-blob", "tikv", "aerospike", "garnet"]
 
     def rows_for(size: int, cells: list) -> list:
@@ -546,8 +559,9 @@ DURABILITY_TEXT = (
 STORE_NOTES = (
     "Aerospike reads and writes its files through the page cache (direct-files false). Garnet "
     "did not clean its disk (compaction none, because of garnet issue 2510): 222~GB per server "
-    "after the fill, 4{,}349~GB at the end. Distributed TideHunter over RDMA wrote without "
-    "relocation, so its writes pay no cleaning; single-node TideHunter relocated at 5~\\%, "
+    "after the fill, 4{,}349~GB at the end. Distributed TideHunter over RDMA wrote its single "
+    "values without relocation, so these writes pay no cleaning; its batched and grouped reads "
+    "come from a second run with relocation on, which failed later in its 30~min overwrite; single-node TideHunter relocated at 5~\\%, "
     "which did not keep up. TiKV ran from one client machine that was near its CPU limit. "
     "Valkey has no numbers yet.")
 # Every figure carries the same labels: transport, durability, memory, client limit, and

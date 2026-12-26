@@ -8,9 +8,9 @@
       }
     },
     "out-mreloc-tcp-0537": {
-      "why": "RDMA case with relocation 5 % and #719 + #721, 3 rounds, 0 errors; TCP cases did not run (fleet lost in the 30 min overwrite)",
+      "why": "RDMA case with relocation 5 % and #719 + #721, finished cells 3 rounds, 0 errors; the fleet failed in the 30 min overwrite (receipt failed), TCP cases did not run",
       "cases": {
-        "C4096-relocation": {"store": "TideHunter", "variant": "relocation on", "transport": "NVMe-oF/RDMA", "series": "th-rdma-reloc", "use": ["grouped"], "marks": ["relocation requested every 10 s by the client", "two runs, two engine versions"]}
+        "C4096-relocation": {"store": "TideHunter", "variant": "relocation on", "transport": "NVMe-oF/RDMA", "series": "th-rdma-reloc", "use": ["grouped"], "marks": ["relocation requested every 10 s by the client", "two runs, two engine versions", "provisional (fleet failed in its 30 min overwrite)"]}
       }
     },
     "out-mreloc-tcp-1011": {
@@ -107,7 +107,7 @@
   "pending": {
     "out-msingle-1k-1134": "single-node 1 KiB, running",
     "tidehunter-main": "TideHunter RDMA full matrix on the current engine (replaces m01-1329 and mreloc-tcp-0537)",
-    "tidehunter-tcp": "TideHunter over TCP, full matrix (replaces mreloc-tcp-1011)",
+    "tidehunter-tcp": "TideHunter over TCP, full matrix with wq_unbound=1 on the client, reads also with fq on the owners (-fq cells become series th-tcp-fq; replaces mreloc-tcp-1011)",
     "tikv-two": "TiKV with two client machines",
     "valkey": "Valkey relaunch on z4m-highmem-32"
   },
