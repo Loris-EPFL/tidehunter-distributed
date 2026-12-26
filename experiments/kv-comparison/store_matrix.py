@@ -352,6 +352,42 @@ def _redo(store, size, first_missing):
     return size, cases
 
 
+# Kvrocks' compaction threads, set at run time on the filled data, and more
+# workers than the 4 KiB sweep had.
+TUNE_WORKERS = (128, 192, 256)
+TUNE_BACKGROUND_JOBS = (8, 16)
+TUNE_SUBCOMPACTIONS = (2, 4, 8)
+# Overwrites under the step's settings before its measured cell.
+TUNE_WARM_SECONDS = 120
+
+
+def _tune(job):
+    """A sweep only, each step a session of its own: more workers on reads,
+    then every pair of compaction settings on overwrites."""
+    cell = store_trial._cell
+    reads = [cell("read", 64, 30), cell("read", 16, 30, batch=64)]
+    writes = [{**cell("write", 64, TUNE_WARM_SECONDS), "name": "warm"}, cell("write", 64)]
+
+    def step(name, settings, cells):
+        return {"archive_io_queues": None, "queues": name,
+                "server_config": {"rocksdb.max_background_jobs": 8,
+                                  "rocksdb.max_subcompactions": 2, "workers": 64, **settings},
+                "cells": [{**found, "name": f"{found['name']}-{name}"} for found in cells]}
+
+    job["rereads"] = ([step(f"w{workers}", {"workers": workers}, reads) for workers in TUNE_WORKERS]
+                      + [step(f"j{jobs}-s{split}", {"rocksdb.max_background_jobs": jobs,
+                                                    "rocksdb.max_subcompactions": split}, writes)
+                         for jobs in TUNE_BACKGROUND_JOBS for split in TUNE_SUBCOMPACTIONS])
+    floor = job["fill_floor_keys_per_second"]
+    job["case_limit_seconds"] += sum(store_trial.case_seconds(job["keys"], floor, again["cells"])
+                                     for again in job["rereads"])
+
+
+def _kvrocks_tune():
+    return tuple((f"{store}-tune", store, keys_of(store, 4096), [], {"tune": True}, ())
+                 for store in ("kvrocks", "kvrocks-blob"))
+
+
 # Repeats of the cells a stopped case is missing.
 REDO_CASES = {
     # Stopped by timeouts in this cell (m07-0349).
@@ -399,7 +435,8 @@ CUSTOM_FLEET_FIELDS.update({name: {"storage_machine": "z4m-highmem-32"} for name
 
 CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
                 "memory-kvrocks": (4096, _memory_kvrocks), "valkey": (4096, _valkey),
-                "aerospike": (4096, _aerospike), **SIZE_CASES, **REDO_CASES}
+                "aerospike": (4096, _aerospike), "kvrocks-tune": (4096, _kvrocks_tune),
+                **SIZE_CASES, **REDO_CASES}
 
 
 def custom_jobs(selection, name):
@@ -408,7 +445,9 @@ def custom_jobs(selection, name):
     jobs = []
     for label, store, keys, cells, extra, more_queues in cases():
         size = extra.get("value_size", value_size)
-        job = store_trial_case.make_job(selection, f"C{size}-{label}", store, size, keys, cells)
+        # A tuning case has no cells of its own: its sweep brings them.
+        job = store_trial_case.make_job(selection, f"C{size}-{label}", store, size, keys,
+                                        cells or [store_trial.RECENT_READ])
         if name in SIZE_CASES:
             job["settings_override"] = {**SIZE_SETTINGS.get(store, {}), **job["settings_override"]}
             if store == "tikv":
@@ -417,6 +456,8 @@ def custom_jobs(selection, name):
         if label == "tikv-two":
             import tikv_two
             job = tikv_two.sweep(job)
+        if job.get("tune"):
+            _tune(job)
         if job.get("worker_sweep"):
             _sweep(job)
         if job.get("thread_sweep"):

@@ -1072,7 +1072,7 @@ def run_case(controller, job, api_module):
                 print(f"store-trial {job['case_id']}: reread failed: {error}", flush=True)
             cells += found
             planned += [cell["name"] for cell in found]
-            if isinstance(again.get("server_config"), dict) and found:
+            if job.get("worker_sweep") and isinstance(again.get("server_config"), dict) and found:
                 worker_scores[again["server_config"]["workers"]] = geometric_mean(
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]
                     for cell in found if cell.get("exposure_ns"))

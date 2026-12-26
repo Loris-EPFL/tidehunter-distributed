@@ -74,6 +74,7 @@
    "fair_store_matrix_single-256": "Approved by Main for the user (2026-12-26): single-256, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_matrix_single-large": "Approved by Main for the user (2026-12-26): single-large, TideHunter at other value sizes. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_matrix_garnet-redo": "Approved by Main for the user (2026-12-26): the cells the Garnet 4 KiB case is missing. Real spending of the whole store comparison stays at most USD 2000.",
+   "fair_store_matrix_kvrocks-tune": "Approved by Main for the user (2026-12-26): Kvrocks compaction and worker sweep at 4 KiB. Real spending of the whole store comparison stays at most USD 2000.",
    "fair_store_trial": "Approved by the user on 2026-12-25. Ceiling of the 3 h window on four z4m-highmem-16: USD 48.34; one window."
   },
   "selection_caps": {
@@ -298,6 +299,10 @@
     "watch_stop_usd": 2000.0
    },
    "fair_store_matrix_garnet-redo": {
+    "cap_usd": 2000.0,
+    "watch_stop_usd": 2000.0
+   },
+   "fair_store_matrix_kvrocks-tune": {
     "cap_usd": 2000.0,
     "watch_stop_usd": 2000.0
    },
