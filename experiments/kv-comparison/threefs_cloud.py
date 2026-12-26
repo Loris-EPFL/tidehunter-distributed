@@ -55,6 +55,9 @@ RDMA_SUBNET = f"projects/{PROJECT}/regions/{REGION}/subnetworks/falcon-rdma-{ZON
 MAX_RUN = datetime.timedelta(hours=6)
 PROBE_MAX_RUN = datetime.timedelta(minutes=20)
 QUIET_SECONDS = 5 * 60
+# After a failure the fleet waits this long for its live watcher's evidence.
+EVIDENCE_SECONDS = 5 * 60
+ENDED = "the client host ended"
 PYTHON = "/usr/bin/python3.11"
 # The same path on every host: configuration and data directories live under it.
 BASE = "/mnt/3fs"
@@ -268,7 +271,7 @@ def ended(run, vms, listing):
     if f"/marks/{client}-end-" in listing:
         end = f"/marks/{client}-end-{current_attempt(run)}"
         if any(word.endswith(end) for word in listing.split()):
-            return "the client host ended"
+            return ENDED
     if "-error" in listing:
         return "a startup script failed"
     listed, states = cloud("compute", "instances", "list", f"--filter=name~^{run}",
@@ -294,11 +297,23 @@ def restart(run, app, keys_done):
                    text=True, check=True, timeout=200)
 
 
+def collect(run, vms, live):
+    """Copy what the run has left so far, so that a lost machine loses nothing."""
+    storage("rsync", "-r", mailbox_url(run), str(live / "box"))
+    for name in vms:
+        read, serial = cloud("compute", "instances", "get-serial-port-output", name, f"--zone={ZONE}")
+        if read:
+            (live / f"{name}.serial.log").write_text(serial)
+
+
 def watch(run, vms, delete, out):
     """Until the run is over, then delete it, then collect what it left."""
     listing, changed, reason = "", time.monotonic(), "the watch was interrupted"
+    live = Path.home() / "th" / "live" / run
+    live.mkdir(parents=True, exist_ok=True)
     try:
         while True:
+            collect(run, vms, live)
             listed, found = storage("ls", "-l", f"{mailbox_url(run)}/**")
             if listed and found != listing:
                 listing, changed = found, time.monotonic()
@@ -315,6 +330,13 @@ def watch(run, vms, delete, out):
                 reason = f"no progress mark for {QUIET_SECONDS} s"
                 break
             time.sleep(60)
+        if reason != ENDED:
+            # The watcher of the fleet gets five minutes to look inside first.
+            print(f"failed: {reason}; waiting for {live}/evidence-done", flush=True)
+            deadline = time.monotonic() + EVIDENCE_SECONDS
+            while time.monotonic() < deadline and not (live / "evidence-done").exists():
+                collect(run, vms, live)
+                time.sleep(20)
     finally:
         print(f"end of run: {reason}; deleting", flush=True)
         out.mkdir(parents=True, exist_ok=True)
