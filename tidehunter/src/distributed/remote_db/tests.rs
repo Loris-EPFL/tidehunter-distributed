@@ -245,6 +245,10 @@ fn leased_seal_policy_defaults_parse_and_validate() {
     config.storage.fragment_bytes = 128 * 1024;
     config.storage.wal_file_bytes = 256 * 1024;
     config.live_nvme.max_inflight_bytes = 110 * 1024;
+    config.target_inflight = None;
+    config
+        .validate()
+        .expect("without a setting a queue that holds two page writes opens");
     config.target_inflight = Some(2);
     config.validate().unwrap();
     config.target_inflight = Some(3);

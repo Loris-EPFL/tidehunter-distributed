@@ -2179,20 +2179,35 @@ fn leased_control_flushes_the_prefix_before_closing_the_extent() {
     drop(client);
 }
 
-/// Frames 1 and 3 are held while 2 and 4 complete: 2 and 4 release on their
-/// own completions while the written frontier stays at the grant start; when
-/// the front arrives, the ring pops the contiguous prefix.
 #[test]
 fn leased_slot_ring_releases_completed_frames_and_pops_the_prefix() {
-    let fixture = Fixture::new(32768);
+    releases_completed_frames_and_pops_the_prefix(4);
+}
+
+#[test]
+fn leased_slot_ring_of_eight_releases_completed_frames_and_pops_the_prefix() {
+    releases_completed_frames_and_pops_the_prefix(8);
+}
+
+/// Every other frame of a full window is held while the frames between
+/// complete: they release on their own completions while the written frontier
+/// stays at the grant start; when the held ones arrive, the ring pops the
+/// contiguous prefix.
+fn releases_completed_frames_and_pops_the_prefix(window: usize) {
+    let fixture = Fixture::new(65536);
     let mut client = fixture.writer();
-    client.leased_test_set_window(4);
-    // Two page writes are held and the frames behind them still need theirs.
-    client.set_packed_page_inflight(4);
-    let _holds = [0, 2].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
+    // Queue slots for every frame and page write of the window.
+    client.leased_test_no_window(2 * window);
+    client.leased_test_set_window(window);
+    // The held page writes leave room for those of the frames behind them.
+    client.set_packed_page_inflight(window);
+    let _holds: Vec<_> = (0..window as u64)
+        .step_by(2)
+        .map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)))
+        .collect();
     let timeline = WriteTimeline::default();
     let mut ids = Vec::new();
-    for sequence in 0..4 {
+    for sequence in 0..window as u64 {
         let submit = client
             .submit_leased_group(
                 1,
@@ -2210,32 +2225,32 @@ fn leased_slot_ring_releases_completed_frames_and_pops_the_prefix() {
     }
     let mut released = Vec::new();
     progress_until(&mut client, &mut released, &timeline, |client| {
-        client
-            .live_leased
-            .slots
-            .at(1)
-            .is_some_and(|slot| slot.completed)
-            && client
+        (1..window).step_by(2).all(|frame| {
+            client
                 .live_leased
                 .slots
-                .at(3)
+                .at(frame)
                 .is_some_and(|slot| slot.completed)
+        })
     });
     assert_eq!(
         sorted_ids(&released),
-        vec![ids[1], ids[3]],
+        ids.iter().copied().skip(1).step_by(2).collect::<Vec<_>>(),
         "completed slots release before the held front"
     );
+    let end = window as u64 * 4096;
     let current = client.live_leased.current.as_ref().expect("an extent");
     assert_eq!(
         (current.cursor(), current.written_end),
-        (16384, 0),
+        (end, 0),
         "reservation advanced but the written frontier did not"
     );
-    assert!(!client.live_leased.slots.at(0).unwrap().completed);
-    assert!(client.live_leased.slots.at(1).unwrap().completed);
-    assert!(!client.live_leased.slots.at(2).unwrap().completed);
-    assert!(client.live_leased.slots.at(3).unwrap().completed);
+    for frame in (0..window).step_by(2) {
+        assert!(
+            !client.live_leased.slots.at(frame).unwrap().completed,
+            "frame {frame} is held"
+        );
+    }
     client.leased_test_release_held();
     client
         .drain_leased_flights(&mut released, Some(&timeline))
@@ -2264,7 +2279,7 @@ fn leased_slot_ring_releases_completed_frames_and_pops_the_prefix() {
             .as_ref()
             .expect("an extent")
             .written_end,
-        16384,
+        end,
         "the released frontier differs from the last slot end"
     );
     assert!(client.live_leased.slots.is_empty());
