@@ -1491,7 +1491,18 @@ impl KvBackend for TidehunterBackend {
     }
 
     fn cell_counters(&self) -> Option<serde_json::Value> {
-        Some(store_counters(self.engine_registry.as_ref()))
+        let mut counters = store_counters(self.engine_registry.as_ref());
+        if let Some(db) = &self.db {
+            db.visit_timing_metrics(|name, value| {
+                if matches!(
+                    name,
+                    "relocation_files_left" | "retirement_busy_replies" | "retirement_missing_rows"
+                ) {
+                    counters[name] = serde_json::json!(value);
+                }
+            });
+        }
+        Some(counters)
     }
 
     fn start_relocation(&self) -> BackendResult<()> {
