@@ -1871,6 +1871,7 @@ impl RemoteDatabase {
         // current exports and ask the pool for its device budget: RDMA uses
         // the device limits, TCP has no MR/QP limit.
         let mut archive_budget = None;
+        let mut nvme_tcp = false;
         if let Some(pool) = live_pool.as_ref() {
             // Ask every owner at once. The first fabric in endpoint order
             // sizes the archive budget.
@@ -1884,12 +1885,7 @@ impl RemoteDatabase {
                 Ok(client.live_fabric())
             })?;
             if let Some((transport, address, service)) = fabrics.into_iter().flatten().next() {
-                if transport == super::nvmeof::NvmeofTransport::Tcp
-                    && let Some(warning) =
-                        bound_nvme_tcp_warning(std::fs::read_to_string(NVME_TCP_WQ_UNBOUND))
-                {
-                    eprintln!("{warning}");
-                }
+                nvme_tcp = transport == super::nvmeof::NvmeofTransport::Tcp;
                 archive_budget = pool
                     .resource_budget(transport, (&address, service))
                     .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
@@ -2302,6 +2298,13 @@ impl RemoteDatabase {
         recovery_stats.controller_connect_ns = live_metrics
             .as_ref()
             .map_or(0, |metrics| metrics.controller_connect_ns());
+        // After the connects of this open: the first one loads `nvme_tcp`.
+        if nvme_tcp
+            && let Some(warning) =
+                bound_nvme_tcp_warning(std::fs::read_to_string(NVME_TCP_WQ_UNBOUND))
+        {
+            eprintln!("{warning}");
+        }
         recovery_stats.created_connections += prepared_reads.clients.len() as u64;
         let lanes_per_owner = RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER;
         for (index, client) in prepared_reads.clients.iter_mut().enumerate() {

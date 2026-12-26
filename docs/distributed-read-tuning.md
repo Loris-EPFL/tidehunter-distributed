@@ -155,8 +155,8 @@ owners per device, raises the limit again.
 
 ## 6. NVMe/TCP host settings
 
-The engine changes no host setting. Set these two before a database serves load
-over NVMe/TCP.
+The engine changes no host setting. Set the application host setting before a
+database serves load over NVMe/TCP.
 
 ### Application host: `nvme_tcp wq_unbound=1`
 
@@ -164,7 +164,8 @@ By default the kernel's `nvme_tcp` I/O worker of a queue is bound to one CPU.
 Callers that keep that CPU busy starve it, and replies wait in the socket. In a
 diagnosis run (three storage hosts, 4 KiB values, 64 callers, el9 5.14 kernel)
 the unbound worker raised single reads from 242,000 to 440,000 per second and
-lowered their p99 from 3.9 ms to 0.64 ms.
+lowered their p99 from 3.9 ms to 0.64 ms. In two full runs of the store
+comparison, the same row was 270,000 per second without it and 362,000 with it.
 
 The kernel reads the parameter when the module loads. Set it before the first
 connection:
@@ -181,32 +182,18 @@ modprobe -r nvme_tcp && modprobe nvme_tcp wq_unbound=1
 ```
 
 A later write to `/sys/module/nvme_tcp/parameters/wq_unbound` does not change
-the workqueue. When the parameter reads `N`, the open of a database over
-NVMe/TCP logs a warning. The open does not fail.
+the workqueue, but the parameter then reads `Y`. When it reads `N`, the open of
+a database over NVMe/TCP logs a warning; the open does not fail. The check
+misses two cases: a parameter written later, and an open without sealed data on
+a host that has not loaded `nvme_tcp` yet.
 
-### Storage hosts: qdisc `fq`
+### Storage hosts: the 205 ms stall of large batches
 
-With the image's qdisc (`mq` with `fq_codel` leaves), large batches stall for
-205 ms: the owners send bursts, packets are lost, and TCP waits for its
-retransmission timeout. The candidate setting keeps `mq` and puts `fq` under
-every transmit queue of the data interface of each storage host:
+Random batches of 64 keys can stall for 205 ms, the TCP retransmission
+timeout. Cause: burst loss from the storage hosts. Remedy: under
+investigation. The qdisc `fq` on the storage hosts is not a remedy: in a full
+run with it on every storage host, the p99 of random batches of 64 stayed at
+206 ms. No storage host setting is advised yet.
 
-```sh
-sysctl -w net.core.default_qdisc=fq
-tc qdisc replace dev <data interface> root mq
-tc qdisc show dev <data interface>   # mq at the root, fq under every queue
-```
-
-`root mq` makes new leaves only over the `mq` that the kernel set up. Over an
-`mq` that was set up by hand it keeps the old leaves; set each queue instead:
-`tc qdisc replace dev <data interface> parent <root handle>:<queue> fq`.
-
-A diagnosis run measured another form, `tc qdisc replace dev <data interface>
-root fq`: it removed the stalls, and single reads at 64 callers fell from
-440,000 to 380,000 per second. It replaces `mq` with one qdisc, so all transmit
-queues share one lock. No setting of this section survives a reboot unless the
-host image sets it.
-
-**NUMBERS PENDING: random batches, grouped batches and single reads with the
-image's qdisc, with `root fq` and with `fq` under `mq` (measurement of 26
-December 2026).**
+**NUMBERS PENDING: random batches, grouped batches and single reads of the next
+TCP measurement.**
