@@ -198,6 +198,26 @@ def _reloc_tcp():
     return (("relocation", "tidehunter", keys_of("tidehunter", 4096), writes, relocation, ()),)
 
 
+def _tidehunter_main():
+    """TideHunter over RDMA, the whole 4 KiB matrix in one session: the reads,
+    the first round of the writes, the long overwrite (early, so that a late
+    failure loses little), the other rounds and the recent read. Relocation
+    runs beside everything that writes, at the engine's 5 percent."""
+    cells = cells_of(4096, "tidehunter")
+    reads = [found for found in cells if found is not store_trial.RECENT_READ
+             and not (found["mix"]["put"] or found["mix"]["put_batch"])]
+    long = [found for found in cells if found["seconds"] >= store_trial.LONG_OVERWRITE_SECONDS]
+    writes = [found for found in cells if found not in reads and found not in long
+              and found is not store_trial.RECENT_READ]
+    first = [found for found in writes if found["name"].endswith("-r1")]
+    ordered = (reads + first + long + [found for found in writes if found not in first]
+               + [store_trial.RECENT_READ])
+    relocation = {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
+                                 "after_cells": len(reads)}}
+    return (("tidehunter-main", "tidehunter", keys_of("tidehunter", 4096), ordered,
+             relocation, ()),)
+
+
 def _tikv_two():
     """TiKV at 4 KiB driven from two application machines."""
     return (("tikv-two", "tikv", keys_of("tikv", 4096), cells_of(4096, "tikv"), {}, ()),)
@@ -546,6 +566,9 @@ CUSTOM_CASES.update({f"{store}-two": (4096, _two_writes(store))
 
 CUSTOM_CASES["index-ab"] = (4096, _index_ab("index", "tidehunter", (4096,), True))
 CUSTOM_CASES["index-ab-single"] = (4096, _index_ab("index-single", "tidehunter-single", (4096, 256), False))
+
+
+CUSTOM_CASES["tidehunter-main"] = (4096, _tidehunter_main)
 
 
 def custom_jobs(selection, name):
