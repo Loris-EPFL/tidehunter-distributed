@@ -709,6 +709,171 @@ CUSTOM_FLEET_FIELDS["tidehunter-memory"] = {
     "owner_memory_mib": PAGE_CACHE_OWNER_MIB, "owner_cpus": store_trial.SERVER_CPUS}
 
 
+# `(target_inflight, archive_io_queues)` from `tidehunter-window`, for the
+# repeats labelled with them and for TideHunter's small sizes; `None` until it
+# has shown more than 10% on writes or reads (Main).
+TUNED = None
+TUNED_REPEATS = ("tidehunter-main", "tidehunter-large")
+# The TCP repeat depends on its own arms (`_qdisc_arms`), not on `TUNED`.
+CUSTOM_CASES["tidehunter-tcp-tuned"] = CUSTOM_CASES["tidehunter-tcp"]
+TUNED_SIZES = ("tidehunter-1k", "tidehunter-256")
+if TUNED:
+    CUSTOM_CASES.update({f"{name}-tuned": CUSTOM_CASES[name] for name in TUNED_REPEATS})
+    CUSTOM_FLEET_FIELDS.update({f"{name}-tuned": CUSTOM_FLEET_FIELDS[name]
+                                for name in TUNED_REPEATS if name in CUSTOM_FLEET_FIELDS})
+
+
+# The queueing of the owners' data NICs, each arm set from a removed root: A1
+# as the image sets it, at the start and the end; A2 one `fq`; A3 one `fq`
+# capped at 3 Gbit/s; A4 `mq` with such an `fq` per queue; A5 is A3 with a
+# larger receive ring on the client, only if A3 still stalls (RelocationTcp).
+CAPPED = {"maxrate": "3gbit"}
+QDISC_ARMS = (("A1", {"qdisc": "default"}), ("A2", {"qdisc": "fq"}),
+              ("A3", {"qdisc": "fq", **CAPPED}), ("A4", {"qdisc": "mq+fq", **CAPPED}),
+              ("A5", {"qdisc": "fq", **CAPPED}), ("A1b", {"qdisc": "default"}))
+CLIENT_RING, CLIENT_RING_LARGE = 512, 8128
+
+
+def _grouped(size, seconds=30):
+    cell = store_trial._cell("read", 16, seconds, batch=size)
+    return {**cell, "name": cell["name"].replace(f"-b{size}", f"-g{size}"),
+            "group": store_trial.GROUP_KEYS}
+
+
+def _qdisc_arms(job):
+    """Before the matrix, short cells under each queueing; the matrix then runs
+    with the arm `store_trial_case.link_choice` names, or not at all. The
+    session of the matrix's reads with `fq` goes: the arms measure it."""
+    cell = store_trial._cell
+    cells = [cell("read", 16, 30, batch=16), cell("read", 16, 30, batch=64), _grouped(64),
+             cell("read", 64, 30), cell("write", 64, 30)]
+    matrix = [again for again in job["rereads"] if again["queues"] != "fq"]
+    matrix[0] = {**matrix[0], "server_link": "best-link", "matrix": True}
+    arms = [{"archive_io_queues": None, "queues": arm, "relocation": None, "link_arm": arm,
+             "server_link": link,
+             "cells": [{**found, "name": f"{found['name']}-{arm}-r{repeat}"}
+                       for repeat in (1, 2) for found in cells]}
+            for arm, link in QDISC_ARMS]
+    larger = next(again for again in arms if again["queues"] == "A5")
+    larger.update(only_if_stalled="A3", client_link={"rx": CLIENT_RING_LARGE},
+                  client_link_after={"rx": CLIENT_RING})
+    job["rereads"] = arms + matrix
+    job["case_limit_seconds"] += sum(
+        store_trial.case_seconds(job["keys"], job["fill_floor_keys_per_second"], again["cells"])
+        for again in arms)
+
+
+def _late_reads(job):
+    """The matrix's point and batch reads once more after every write, with the
+    matrix's settings: how much of the grouped lead is left when the keys were
+    overwritten one by one."""
+    cell = store_trial._cell
+    reads = ([cell("read", 64, 30), cell("read", 16, 30, batch=16), cell("read", 16, 30, batch=64)]
+             + [_grouped(size) for size in (4, 16, 32, 64)])
+    matrix = next(again for again in job["rereads"] if again.get("matrix"))
+    late = {key: value for key, value in matrix.items() if key != "relocation"}
+    late.update(queues="late", relocation=None, matrix=False, after_matrix=True,
+                cells=[{**found, "name": f"{found['name']}-late-r{repeat}"}
+                       for repeat in (1, 2) for found in reads])
+    job["rereads"].append(late)
+    job["case_limit_seconds"] += store_trial.case_seconds(
+        job["keys"], job["fill_floor_keys_per_second"], late["cells"])
+
+
+def _tuned(job, settings):
+    """Every session of `job` with the write window and archive queues of
+    `settings`; the engine is the same."""
+    window, queues = settings
+    for again in job["rereads"]:
+        again["archive_io_queues"] = queues
+        again["remote_overrides"] = {"target_inflight": window,
+                                     "live_nvme": {"max_inflight_bytes": WINDOW_INFLIGHT_BYTES}}
+
+
+# TideHunter's small sizes keep every unflushed version of their keys in the
+# client's memory, which batched writes grow past the machine: each batched-write
+# cell runs in a session of its own. Such a session reads nothing back; the
+# sessions that read or mix do, the last one of the case proves every write.
+REOPEN_SCHEME = ("the database is reopened before each batched-write cell without a read-back; "
+                 "every session that reads or mixes reads all keys back first, and the last one "
+                 "proves the writes")
+
+
+def _reopen_batches(job):
+    """Split every session of `job` that writes batches as `REOPEN_SCHEME` says."""
+    rereads = []
+    for again in job["rereads"]:
+        if not any(found["mix"]["put_batch"] for found in again["cells"]):
+            rereads.append(again)
+            continue
+        groups = [[]]
+        for found in again["cells"]:
+            if found["mix"]["put_batch"]:
+                groups += [[found], []]
+            else:
+                groups[-1].append(found)
+        groups = [group for group in groups if group]
+        relocation = again.get("relocation", job.get("relocation"))
+        for number, cells in enumerate(groups):
+            session = {**again, "queues": f"{again['queues']}s{number}", "cells": cells,
+                       "unverified": all(found["mix"]["put_batch"] for found in cells)}
+            if number and relocation:
+                session["relocation"] = {**relocation, "after_cells": 0}
+            rereads.append(session)
+    if rereads[-1].get("unverified"):
+        rereads.append({"archive_io_queues": None, "queues": "readback", "relocation": None,
+                        "cells": [store_trial._cell("read", 16, 30)]})
+    floor = job["fill_floor_keys_per_second"]
+    job["case_limit_seconds"] += sum(store_trial.case_seconds(job["keys"], floor, again["cells"])
+                                     for again in rereads[len(job["rereads"]):])
+    job["rereads"] = rereads
+    job["reopen_scheme"] = REOPEN_SCHEME
+
+
+def _single_256_rest():
+    """What single-node TideHunter at 256 B has not measured: the writes, over a
+    fill of its own."""
+    cells = [found for found in cells_of(256, "tidehunter-single")
+             if found["mix"]["put"] or found["mix"]["put_batch"]
+             or found["name"] == store_trial.RECENT_READ["name"]]
+    return (("tidehunter-single-rest", "tidehunter-single", keys_of("tidehunter-single", 256),
+             cells, {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
+                                    "after_cells": 0}}, ()),)
+
+
+CUSTOM_CASES["single-256-rest"] = (256, _single_256_rest)
+CUSTOM_FLEET_FIELDS["single-256-rest"] = CUSTOM_FLEET_FIELDS["single"]
+REOPENED_BATCHES = ("tidehunter-1k", "tidehunter-256", "single-256-rest")
+
+
+# Sealed index files the client may keep mapped: the engine's 3, then 1024
+# (a bound: only fragments that exist are mapped), then 3 again.
+INDEX_MAP_ARMS = (("maps3a", 3), ("maps1024", 1024), ("maps3b", 3))
+
+
+def _index_map_arms(job):
+    """Before the matrix, two reads under each bound on the mapped index, as a
+    measurement only: without random-access advice the mapping reads many times
+    the bytes of a cold lookup, so the matrix keeps the engine's 3. The client's
+    device reads per cell are recorded; an arm counts only if they are about 0."""
+    cell = store_trial._cell
+    reads = [cell("read", 16, 30, batch=64), cell("read", 64, 30)]
+    matrix = job["rereads"]
+    # The arms read with the matrix's window and queues.
+    like = matrix[0]
+    matrix[0] = {**like, "matrix": True}
+    job["rereads"] = [
+        {"archive_io_queues": like["archive_io_queues"], "queues": arm, "relocation": None,
+         "index_maps": bound, "client_reads": True,
+         "remote_overrides": like.get("remote_overrides", {}),
+         "cells": [{**found, "name": f"{found['name']}-{arm}-r{repeat}"}
+                   for repeat in (1, 2) for found in reads]}
+        for arm, bound in INDEX_MAP_ARMS] + matrix
+    job["case_limit_seconds"] += sum(
+        store_trial.case_seconds(job["keys"], job["fill_floor_keys_per_second"], again["cells"])
+        for again in job["rereads"][:len(INDEX_MAP_ARMS)])
+
+
 def custom_jobs(selection, name):
     import store_trial_case
     value_size, cases = CUSTOM_CASES[name]
@@ -716,9 +881,11 @@ def custom_jobs(selection, name):
     for label, store, keys, cells, extra, more_queues in cases():
         size = extra.get("value_size", value_size)
         # A tuning case has no cells of its own: its sweep brings them.
+        if name.endswith("-tuned"):
+            label = f"{label}-tuned"
         job = store_trial_case.make_job(selection, f"C{size}-{label}", store, size, keys,
                                         cells or [store_trial.RECENT_READ])
-        if name in SIZE_CASES:
+        if name.removesuffix("-tuned") in SIZE_CASES:
             job["settings_override"] = {**SIZE_SETTINGS.get(store, {}), **job["settings_override"]}
             if store == "tikv":
                 job["clients"] = 2
@@ -751,6 +918,16 @@ def custom_jobs(selection, name):
         if more_queues:
             job["rereads"].append({"archive_io_queues": MEMORY_QUEUES, "queues": MEMORY_QUEUES,
                                    "cells": list(more_queues)})
+        if name in REOPENED_BATCHES:
+            _reopen_batches(job)
+        if name == "tidehunter-tcp-tuned":
+            _qdisc_arms(job)
+        if TUNED and (name.endswith("-tuned") or name in TUNED_SIZES):
+            _tuned(job, TUNED)
+        if name == "tidehunter-main-tuned":
+            _index_map_arms(job)
+        if name in ("tidehunter-main-tuned", "tidehunter-tcp-tuned"):
+            _late_reads(job)
         jobs.append(job)
     return jobs
 

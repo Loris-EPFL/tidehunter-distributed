@@ -173,6 +173,7 @@ fn config() -> RunConfig {
             cell_gate_stdio: false,
             preload: true,
             verify_existing_dataset: false,
+            reopen_unverified: false,
             evict_mapped_wal_before_measurement: false,
             warmup_operations: 1,
             warmup_seconds: 0,
@@ -237,6 +238,40 @@ fn cells_validate_each_cell_and_budget_every_cells_calls() {
         unprepared.validate().is_err(),
         "cells need a prepared dataset"
     );
+}
+
+#[test]
+fn an_unverified_reopen_runs_write_cells_only() {
+    let cell = |mix| CellConfig {
+        name: "cell".to_owned(),
+        concurrency: 2,
+        seconds: 1,
+        mix,
+        batch_size: Some(4),
+        group: None,
+    };
+    let writes = OperationMix {
+        read: 0,
+        put_batch: 1,
+        ..OperationMix::default()
+    };
+    let read = OperationMix {
+        read: 1,
+        put_batch: 0,
+        ..OperationMix::default()
+    };
+    let mut reopened = config();
+    reopened.phases.preload = false;
+    reopened.phases.reopen_unverified = true;
+    reopened.phases.cells = vec![cell(writes.clone())];
+    reopened.validate().unwrap();
+
+    let mut reads = reopened.clone();
+    reads.phases.cells = vec![cell(read)];
+    assert!(reads.validate().is_err(), "nothing checked what it reads");
+    let mut twice = reopened;
+    twice.phases.preload = true;
+    assert!(twice.validate().is_err(), "a fill is not a reopen");
 }
 
 #[test]

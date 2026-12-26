@@ -1122,6 +1122,44 @@ class CampaignBWindowTest(unittest.TestCase):
             manual._check_config(CONFIG, rehearsal, ceiling - compute + 1)
 
 
+class DeadLoginTest(unittest.IsolatedAsyncioTestCase):
+    async def run_across(self, tokens, failures, seconds=60):
+        """`tokens`: what each login check finds; `failures`: what each attempt
+        raises before the one that succeeds."""
+        attempts, running = [], []
+
+        async def operation():
+            self.assertFalse(running, 'two attempts at once')
+            running.append(True)
+            try:
+                await asyncio.sleep(0)
+                attempts.append(True)
+                if len(attempts) <= len(failures):
+                    raise failures[len(attempts) - 1]
+                return 'deleted'
+            finally:
+                running.pop()
+
+        found = iter(tokens)
+        result = await manual._across_login('deletion', operation, time.time() + seconds,
+                                            works=lambda: next(found), pause=0)
+        return result, len(attempts)
+
+    async def test_it_waits_for_a_new_login_and_tries_again(self):
+        # Dead before the first attempt, dies during it, back again.
+        result = await self.run_across([False, True, False, False, True],
+                                       [RuntimeError('cleanup incomplete')])
+        self.assertEqual(result, ('deleted', 2))
+
+    async def test_a_failure_with_a_working_login_is_not_tried_again(self):
+        with self.assertRaisesRegex(RuntimeError, 'still present'):
+            await self.run_across([True, True], [RuntimeError('still present')])
+
+    async def test_a_login_that_stays_dead_ends_with_the_failure(self):
+        with self.assertRaisesRegex(RuntimeError, 'auth'):
+            await self.run_across([False] * 4, [RuntimeError('auth')] * 2, seconds=-1)
+
+
 class AsyncSafetyTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         # The gate has its own tests; these cases exercise the run lifecycle.

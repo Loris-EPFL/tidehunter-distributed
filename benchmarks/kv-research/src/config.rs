@@ -271,6 +271,10 @@ pub struct PhaseConfig {
     /// of overwriting a sealed, read-only dataset during preload.
     #[serde(default)]
     pub verify_existing_dataset: bool,
+    /// Reopen an existing dataset and write to it without reading it back:
+    /// only `phases.cells` that write. A later verified session proves the data.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reopen_unverified: bool,
     /// One advisory mapped-WAL eviction after warmup/aging, before the measurement gate.
     #[serde(default)]
     pub evict_mapped_wal_before_measurement: bool,
@@ -611,7 +615,9 @@ impl RunConfig {
         let invalid = |message: &str| -> BackendResult<()> {
             Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message.to_owned()).into())
         };
-        if !(self.phases.preload || self.phases.verify_existing_dataset)
+        if !(self.phases.preload
+            || self.phases.verify_existing_dataset
+            || self.phases.reopen_unverified)
             || self.qualification_only
             || self.execution.mode != ExecutionMode::ClosedLoop
             || self.phases.measurement_seconds != 0
@@ -641,9 +647,11 @@ impl RunConfig {
             }
             let mut one = self.cell_config(cell);
             // Verifying an existing dataset only reads, but the cells that follow
-            // may write what it verified: judge them as after a preload.
-            if one.phases.verify_existing_dataset {
+            // may write what it verified: judge them as after a preload. The
+            // cells of an unverified reopen write an existing dataset too.
+            if one.phases.verify_existing_dataset || one.phases.reopen_unverified {
                 one.phases.verify_existing_dataset = false;
+                one.phases.reopen_unverified = false;
                 one.phases.preload = true;
             }
             one.validate()?;
@@ -686,10 +694,12 @@ impl RunConfig {
                 || !namespace
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                || !(self.phases.preload || self.phases.verify_existing_dataset))
+                || !(self.phases.preload
+                    || self.phases.verify_existing_dataset
+                    || self.phases.reopen_unverified))
         {
             return invalid(
-                "key_namespace_hex requires 32 lowercase hex digits and preload or full existing-data verification",
+                "key_namespace_hex requires 32 lowercase hex digits and preload, full existing-data verification or an unverified reopen",
             );
         }
         if self.phases.verify_existing_dataset
@@ -704,6 +714,19 @@ impl RunConfig {
         {
             return invalid(
                 "verify_existing_dataset requires an explicit namespace, no preload or aging, and a read-only measured run",
+            );
+        }
+        // Nothing this run reads was ever checked against the dataset.
+        if self.phases.reopen_unverified
+            && (self.phases.preload
+                || self.phases.verify_existing_dataset
+                || self.phases.cells.is_empty()
+                || self.phases.cells.iter().any(|cell| {
+                    cell.mix.read != 0 || cell.mix.get_many != 0 || cell.mix.missing_read != 0
+                }))
+        {
+            return invalid(
+                "reopen_unverified requires cells that only write, and no preload or verification",
             );
         }
         if self.phases.evict_mapped_wal_before_measurement

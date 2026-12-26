@@ -604,6 +604,34 @@ def net_counters(request):
     return {"counters": counters, "addresses": named, "fabric": fabric_counters.sample()}
 
 
+def set_qdisc(name, wanted, maxrate=None):
+    """Set the queueing of `name` from a removed root and read every queue back.
+    `fq` replaces the root, so one queue with one lock serves all hardware
+    queues; `mq+fq` keeps a multi-queue root and gives each of its queues an
+    `fq`; `default` is what the image set. `maxrate` caps every flow of the
+    `fq`, and must read back exactly where it is set."""
+    queues = len(list(Path("/sys/class/net", name, "queues").glob("tx-*")))
+    cap = ["maxrate", maxrate] if maxrate else []
+    # Removing a root that is the image's own fails; that is the wanted state.
+    subprocess.run(["tc", "qdisc", "del", "dev", name, "root"], capture_output=True, timeout=60)
+    if wanted == "fq":
+        run(["tc", "qdisc", "replace", "dev", name, "root", "fq", *cap])
+    elif wanted == "mq+fq":
+        run(["tc", "qdisc", "replace", "dev", name, "root", "handle", "1:", "mq"])
+        for queue in range(1, queues + 1):
+            run(["tc", "qdisc", "replace", "dev", name, "parent", f"1:{queue:x}", "fq", *cap])
+    rows = run(["tc", "qdisc", "show", "dev", name]).splitlines()
+    fq = [row for row in rows if row.split()[1] == "fq"]
+    root = next((row.split()[1] for row in rows if " root " in row), None)
+    expected = {"default": 0, "fq": 1, "mq+fq": queues}[wanted]
+    capped = [row for row in fq if "maxrate 3Gbit" in row]
+    held = (len(fq) == expected and len(capped) == (len(fq) if maxrate else 0)
+            and (root == "fq") == (wanted == "fq") and (wanted != "mq+fq" or root == "mq"))
+    if not held:
+        raise RuntimeError(f"{name} does not run the qdisc {wanted} {maxrate or ''}: {rows}")
+    return rows
+
+
 def link(request):
     """Network settings of one host, each set only when asked and read back:
     `rx` (receive ring) with `rto_min_ms` for the TCP loss test, `qdisc` of the
@@ -630,11 +658,7 @@ def link(request):
             raise RuntimeError(f"nvme_tcp wq_unbound reads {value}")
         found["nvme_tcp_wq_unbound"] = value
     if qdisc := request.get("qdisc"):
-        run(["tc", "qdisc", "replace", "dev", name, "root", qdisc])
-        rows = run(["tc", "qdisc", "show", "dev", name]).splitlines()
-        if not rows or not rows[0].startswith(f"qdisc {qdisc} "):
-            raise RuntimeError(f"{name} runs another qdisc than {qdisc}: {rows[:1]}")
-        found["qdisc"] = rows
+        found["qdisc"] = set_qdisc(name, qdisc, request.get("maxrate"))
     if "rx" not in request:
         return found
 
