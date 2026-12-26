@@ -709,21 +709,20 @@ def pinned_cells(store):
     """The 4 KiB cells the maximum-test fleet of `store` runs with its client
     pinned to `NET_CLIENT_CPUS`: the control against the small-machine rows
     (read and write at 16 and 64 callers, twice), then the network-limited
-    cells three times; reads before writes."""
+    cells three times; reads before writes. They keep the names and lengths of
+    the small-machine rows; no unpinned cell may take these names."""
     cell = store_trial._cell
 
     def one(operation, keys, grouped):
-        found = cell(operation, 16, 30, batch=keys)
-        return (_grouped(keys) if grouped else found)
+        return (_grouped(keys, store_trial.CELL_SECONDS) if grouped
+                else cell(operation, 16, batch=keys))
 
-    control = [cell(operation, callers, 30) for operation in ("read", "write")
+    control = [cell(operation, callers) for operation in ("read", "write")
                for callers in (16, 64)]
     limited = [one(*spec) for spec in NET_4K_CELLS.get(store, ())]
-    found = [{**item, "name": f"{item['name']}-control-r{repeat}"}
-             for repeat in (1, 2) for item in control]
-    found += [{**item, "name": f"{item['name']}-net-r{repeat}"}
-              for repeat in (1, 2, 3) for item in limited]
-    return sorted(found, key=writes_of)
+    return sorted([{**item, "name": f"{item['name']}-r{repeat}"}
+                   for repeats, part in ((2, control), (3, limited))
+                   for repeat in range(1, repeats + 1) for item in part], key=writes_of)
 
 
 def _large_net(stores):
@@ -744,6 +743,16 @@ def _large_net(stores):
                               cells, extra, ()))
         return tuple(found)
     return LARGE_SIZES[0], cases
+
+
+# The size and repeat fleets on the big client with their cells as they are:
+# one application machine, the load pinned.
+NET_PINNED_FLEETS = ("tikv-large", "valkey-large", "valkey-tcp", "tidehunter-large-tuned",
+                     "tidehunter-tcp-tuned", "tidehunter-groups")
+for _name in NET_PINNED_FLEETS:
+    _fields = {**CUSTOM_FLEET_FIELDS.get(_name, {})}
+    _fields.pop("application_hosts", None)
+    CUSTOM_FLEET_FIELDS[_name] = {**NET_FIELDS, **_fields, "machine": NET_CLIENT_MACHINE}
 
 
 for _fleet, _stores in (("aerospike", ("aerospike",)), ("garnet", ("garnet",)),
@@ -995,6 +1004,9 @@ def custom_jobs(selection, name):
                 job["settings_override"]["maxmemory"] = str(VALKEY_1K_MEMORY_MIB * 1024**2)
         if extra.get("clients"):
             job["settings_override"] = {**job["settings_override"], **SIZE_SETTINGS.get(store, {})}
+        if name in NET_PINNED_FLEETS:
+            job["client_cpus"] = NET_CLIENT_CPUS
+            job["clients"] = 1
         job = store_trial_case.reopened({**job, **extra})
         if job.get("max_throughput"):
             store_trial_max.finish_job(job)
