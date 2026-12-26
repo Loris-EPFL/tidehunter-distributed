@@ -48,6 +48,7 @@ fn config(root: &Path) -> ReplayConfig {
             offered_ops_per_second: None,
             caller_dispatch: false,
             generator_stream: 0,
+            precise_open_loop: false,
         },
         limits: LimitsConfig {
             max_keys: 10000,

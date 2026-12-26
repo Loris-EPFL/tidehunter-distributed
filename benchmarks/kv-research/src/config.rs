@@ -209,6 +209,12 @@ pub struct ExecutionConfig {
     /// keys in every timed cell. Zero keeps the streams of a single client.
     #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub generator_stream: u64,
+    /// An open loop measured for latency from each call's planned start: the
+    /// dispatch thread waits for an arrival to the microsecond, and one queue
+    /// feeds all its workers, so no call waits behind a busy worker while
+    /// another is idle. Set for a cell with an offered rate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub precise_open_loop: bool,
 }
 
 impl ExecutionConfig {
@@ -551,7 +557,17 @@ pub struct CellConfig {
     /// `workload.group` of this cell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<u64>,
+    /// `workload.distribution` of this cell; absent: the run's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribution: Option<KeyDistribution>,
+    /// Offer this many calls per second in an open loop, `concurrency` workers
+    /// serving them, instead of `concurrency` callers in a closed loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offered_ops_per_second: Option<f64>,
 }
+
+/// Workers of one dispatch thread in a cell with an offered rate.
+const OFFERED_WORKERS_PER_SHARD: usize = 16;
 
 impl RunConfig {
     pub fn from_path(path: &Path) -> BackendResult<Self> {
@@ -603,6 +619,17 @@ impl RunConfig {
         one.workload.mix = cell.mix.clone();
         one.workload.batch_size = cell.batch_size.unwrap_or(self.workload.batch_size);
         one.workload.group = cell.group;
+        if let Some(distribution) = &cell.distribution {
+            one.workload.distribution = distribution.clone();
+        }
+        if let Some(rate) = cell.offered_ops_per_second {
+            one.execution.mode = ExecutionMode::OpenLoop;
+            one.execution.offered_ops_per_second = Some(rate);
+            one.execution.caller_dispatch = false;
+            one.execution.precise_open_loop = true;
+            one.execution.client_shards =
+                Some((cell.concurrency / OFFERED_WORKERS_PER_SHARD).max(1));
+        }
         one
     }
 

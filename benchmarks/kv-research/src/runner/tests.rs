@@ -2576,6 +2576,8 @@ async fn cells_measure_one_prepared_dataset_in_order_without_raw_rows() {
         },
         batch_size: None,
         group: None,
+        distribution: None,
+        offered_ops_per_second: None,
     };
     let mut config = read_test_config();
     config.phases.preload = true;
@@ -2623,11 +2625,72 @@ async fn cells_measure_one_prepared_dataset_in_order_without_raw_rows() {
 
 #[test]
 fn a_cell_gate_line_names_the_waiting_cell_and_says_go_or_skip() {
-    assert_eq!(cell_gate("a-c1", "go a-c1\n").unwrap(), CellGate::Go);
+    assert_eq!(cell_gate("a-c1", "go a-c1\n").unwrap(), CellGate::Go(None));
+    assert_eq!(
+        cell_gate("a-c1", "go a-c1 2500.5\n").unwrap(),
+        CellGate::Go(Some(2500.5))
+    );
     assert_eq!(cell_gate("a-c1", "skip a-c1\n").unwrap(), CellGate::Skip);
-    for wrong in ["", "go a-c2\n", "skip a-c2\n", "goa-c1\n", "run a-c1\n"] {
+    for wrong in [
+        "",
+        "go a-c2\n",
+        "skip a-c2\n",
+        "goa-c1\n",
+        "run a-c1\n",
+        "skip a-c1 5\n",
+        "go a-c1 0\n",
+        "go a-c1 inf\n",
+        "go a-c1 5 6\n",
+    ] {
         assert!(cell_gate("a-c1", wrong).is_err(), "{wrong:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cell_with_a_rate_measures_latency_from_the_planned_start() {
+    let guard = result_directory("cells-offered");
+    let output = guard.path().join("result");
+    let mut config = read_test_config();
+    config.phases.preload = true;
+    config.phases.cells = vec![crate::config::CellConfig {
+        name: "offered".to_owned(),
+        concurrency: 32,
+        seconds: 1,
+        mix: crate::config::OperationMix {
+            read: 100,
+            ..crate::config::OperationMix::default()
+        },
+        batch_size: None,
+        group: None,
+        distribution: Some(crate::config::KeyDistribution::Zipf { exponent: 0.99 }),
+        offered_ops_per_second: Some(500.0),
+    }];
+    config.dataset.keys = 64;
+    config.execution.concurrency = 32;
+    config.execution.queue_capacity = 128;
+    config.phases.measurement_operations = 100_000;
+    config.limits.max_operations = 300_000;
+    let backend = InterferenceBackend {
+        inner: Arc::new(MemoryBackend::new(false, false)),
+        read_delay: Duration::from_millis(3),
+        put_delay: Duration::ZERO,
+        active: Arc::new(AtomicUsize::new(0)),
+    };
+    run(backend, config, &output, prometheus::Registry::new())
+        .await
+        .unwrap();
+    let cells: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(output.join("cells.json")).unwrap()).unwrap();
+    let cell = &cells[0];
+    // Every planned arrival of the second, whatever the calls take.
+    assert_eq!(cell["succeeded"], 500);
+    assert_eq!(cell["offered_ops_per_second"], 500.0);
+    assert_eq!(cell["distribution"]["zipf"]["exponent"], 0.99);
+    // The response time runs from the planned start, so it holds the 3 ms call.
+    let response = cell["distributions"]["read.response.success"]["min_ns"]
+        .as_u64()
+        .unwrap();
+    assert!(response >= 3_000_000, "{response}");
 }
 
 #[tokio::test]
@@ -2644,6 +2707,8 @@ async fn a_failed_call_stops_its_cell_and_leaves_no_rate() {
         },
         batch_size: None,
         group: None,
+        distribution: None,
+        offered_ops_per_second: None,
     };
     let mut config = read_test_config();
     config.phases.preload = true;
@@ -2699,6 +2764,8 @@ async fn a_corrupted_read_in_a_cell_is_counted_as_a_wrong_value_in_live_metrics(
         },
         batch_size: None,
         group: None,
+        distribution: None,
+        offered_ops_per_second: None,
     }];
     config.dataset.keys = 8;
     config.execution.concurrency = 1;

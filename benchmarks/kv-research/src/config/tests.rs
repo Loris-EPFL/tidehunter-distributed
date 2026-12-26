@@ -166,6 +166,7 @@ fn config() -> RunConfig {
             offered_ops_per_second: None,
             caller_dispatch: false,
             generator_stream: 0,
+            precise_open_loop: false,
         },
         phases: PhaseConfig {
             preload_batch: None,
@@ -213,6 +214,8 @@ fn cells_validate_each_cell_and_budget_every_cells_calls() {
         },
         batch_size: Some(4),
         group: None,
+        distribution: None,
+        offered_ops_per_second: None,
     };
     let mut two = config();
     two.phases.cells = vec![cell("batch-c2", 2), cell("batch-c4", 4)];
@@ -241,6 +244,58 @@ fn cells_validate_each_cell_and_budget_every_cells_calls() {
 }
 
 #[test]
+fn a_cell_with_a_rate_is_a_precise_open_loop_and_only_it() {
+    let mut run = config();
+    run.execution.queue_capacity = 64;
+    run.execution.concurrency = 64;
+    run.execution.client_shards = Some(64);
+    run.execution.caller_dispatch = true;
+    run.phases.warmup_operations = 0;
+    run.phases.measurement_operations = 1_000_000;
+    run.limits.max_operations = 10_000_000;
+    let closed = CellConfig {
+        name: "closed".to_owned(),
+        concurrency: 64,
+        seconds: 1,
+        mix: OperationMix {
+            read: 1,
+            ..OperationMix::default()
+        },
+        batch_size: None,
+        group: None,
+        distribution: None,
+        offered_ops_per_second: None,
+    };
+    let offered = CellConfig {
+        name: "offered".to_owned(),
+        distribution: Some(KeyDistribution::Zipf { exponent: 0.99 }),
+        offered_ops_per_second: Some(500.0),
+        ..closed.clone()
+    };
+    run.phases.cells = vec![closed.clone(), offered.clone()];
+    run.validate().unwrap();
+
+    let one = run.cell_config(&closed);
+    assert_eq!(one.execution.mode, ExecutionMode::ClosedLoop);
+    assert!(one.execution.caller_dispatch && !one.execution.precise_open_loop);
+    assert_eq!(one.execution.client_shards, Some(64));
+    assert!(matches!(
+        one.workload.distribution,
+        KeyDistribution::Uniform
+    ));
+
+    let one = run.cell_config(&offered);
+    assert_eq!(one.execution.mode, ExecutionMode::OpenLoop);
+    assert_eq!(one.execution.offered_ops_per_second, Some(500.0));
+    assert!(!one.execution.caller_dispatch && one.execution.precise_open_loop);
+    assert_eq!(one.execution.client_shards, Some(4));
+    assert!(matches!(
+        one.workload.distribution,
+        KeyDistribution::Zipf { .. }
+    ));
+}
+
+#[test]
 fn an_unverified_reopen_runs_write_cells_only() {
     let cell = |mix| CellConfig {
         name: "cell".to_owned(),
@@ -249,6 +304,8 @@ fn an_unverified_reopen_runs_write_cells_only() {
         mix,
         batch_size: Some(4),
         group: None,
+        distribution: None,
+        offered_ops_per_second: None,
     };
     let writes = OperationMix {
         read: 0,
@@ -1019,6 +1076,8 @@ fn a_cell_may_write_the_dataset_that_was_verified_first() {
         },
         batch_size: None,
         group: None,
+        distribution: None,
+        offered_ops_per_second: None,
     }];
     config.validate().unwrap();
     // The run's own mix still may not write.

@@ -12,7 +12,7 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
-use std::sync::{Arc, mpsc as std_mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tidehunter::minibytes::Bytes;
@@ -2035,6 +2035,24 @@ struct DirectDispatch<B: KvBackend> {
     oracle: Arc<KeyOracle>,
 }
 
+/// Where a worker takes its calls from.
+enum Intake {
+    /// Its own queue: the dispatcher picks the worker.
+    Own(std_mpsc::Receiver<WorkerRequest>),
+    /// One queue for every worker of the pool: an idle one takes the call.
+    Shared(Arc<Mutex<std_mpsc::Receiver<WorkerRequest>>>),
+}
+
+impl Intake {
+    fn recv(&self) -> Result<WorkerRequest, std_mpsc::RecvError> {
+        match self {
+            Self::Own(queue) => queue.recv(),
+            // The guard is dropped before the call is made.
+            Self::Shared(queue) => queue.lock().unwrap_or_else(PoisonError::into_inner).recv(),
+        }
+    }
+}
+
 struct WorkerPool<B: KvBackend> {
     direct: Option<DirectDispatch<B>>,
     senders: Vec<std_mpsc::SyncSender<WorkerRequest>>,
@@ -2101,6 +2119,13 @@ impl<B: KvBackend> WorkerPool<B> {
         }
         let mut senders = Vec::with_capacity(config.execution.concurrency);
         let mut workers = Vec::with_capacity(config.execution.concurrency);
+        // A queue per worker would hold a call behind a busy worker while others
+        // are idle, which a latency from the planned start must not contain.
+        let shared = (config.execution.precise_open_loop && !closed_loop).then(|| {
+            let (sender, queue) = std_mpsc::sync_channel(config.execution.queue_capacity.max(1));
+            senders.push(sender);
+            Arc::new(Mutex::new(queue))
+        });
         let per_worker_capacity = config
             .execution
             .queue_capacity
@@ -2112,7 +2137,13 @@ impl<B: KvBackend> WorkerPool<B> {
         let recorder = Arc::clone(thread_cpu);
         for worker_index in 0..config.execution.concurrency {
             let recorder = Arc::clone(&recorder);
-            let (sender, receiver) = std_mpsc::sync_channel::<WorkerRequest>(per_worker_capacity);
+            let intake = if let Some(queue) = &shared {
+                Intake::Shared(Arc::clone(queue))
+            } else {
+                let (sender, queue) = std_mpsc::sync_channel::<WorkerRequest>(per_worker_capacity);
+                senders.push(sender);
+                Intake::Own(queue)
+            };
             let backend = Arc::clone(backend);
             let oracle = Arc::clone(oracle);
             let config = Arc::clone(&config);
@@ -2122,7 +2153,7 @@ impl<B: KvBackend> WorkerPool<B> {
                 thread::Builder::new()
                     .name(format!("kv-research-worker-{worker_index}"))
                     .spawn(move || {
-                        while let Ok(request) = receiver.recv() {
+                        while let Ok(request) = intake.recv() {
                             let WorkerRequest {
                                 id,
                                 slot,
@@ -2167,7 +2198,6 @@ impl<B: KvBackend> WorkerPool<B> {
                         recorder.record_current_thread_exit();
                     })?,
             );
-            senders.push(sender);
         }
         drop(completion_tx);
         Ok(Self {
@@ -3094,21 +3124,60 @@ fn export_write_wait_metrics(
 }
 
 /// What the runner of the client processes answered for a waiting cell.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum CellGate {
-    Go,
+    /// Measure it; with a rate, offer that one instead of the planned.
+    Go(Option<f64>),
     /// Not measured: it has no entry in `cells.json`.
     Skip,
 }
 
-/// The answer on `line` for the waiting cell `name`: `go <name>` or `skip <name>`.
+/// The answer on `line` for the waiting cell `name`: `go <name>`,
+/// `go <name> <calls per second>` or `skip <name>`.
 fn cell_gate(name: &str, line: &str) -> BackendResult<CellGate> {
-    match line.trim_end().split_once(' ') {
-        Some(("go", found)) if found == name => Ok(CellGate::Go),
-        Some(("skip", found)) if found == name => Ok(CellGate::Skip),
-        _ => Err(invalid(&format!(
+    let words: Vec<&str> = line.trim_end().split(' ').collect();
+    let answer = match words.as_slice() {
+        ["go", found] if *found == name => Some(CellGate::Go(None)),
+        ["go", found, rate] if *found == name => rate
+            .parse::<f64>()
+            .ok()
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .map(|rate| CellGate::Go(Some(rate))),
+        ["skip", found] if *found == name => Some(CellGate::Skip),
+        _ => None,
+    };
+    answer.ok_or_else(|| {
+        invalid(&format!(
             "cell {name}: no start line for it on standard input, got {line:?}"
-        ))),
+        ))
+    })
+}
+
+/// Wait for a planned arrival. Tokio's timer rounds up to a millisecond; a
+/// precise wait leaves it two milliseconds early and blocks this dispatch thread
+/// for the rest. The runtime's own threads drive the calls in flight.
+async fn wait_for_arrival(due: Instant, precise: bool) {
+    if !precise {
+        return sleep_until(TokioInstant::from_std(due)).await;
+    }
+    if let Some(early) = due
+        .checked_sub(Duration::from_millis(2))
+        .filter(|early| *early > Instant::now())
+    {
+        sleep_until(TokioInstant::from_std(early)).await;
+    }
+    thread::sleep(due.saturating_duration_since(Instant::now()));
+}
+
+/// Let this thread's sleeps end on time: Linux delays them by up to 50 µs to
+/// batch wakeups. Best effort: without it the calls are dispatched later by as
+/// much, which their `scheduling` time shows.
+fn tighten_timer_slack() {
+    let Ok(thread) = std::fs::read_link("/proc/thread-self") else {
+        return;
+    };
+    if let Some(id) = thread.file_name().and_then(|id| id.to_str()) {
+        let _ = std::fs::write(format!("/proc/{id}/timerslack_ns"), "1");
     }
 }
 
@@ -3553,7 +3622,20 @@ async fn run_client_phase<B: KvBackend>(
                 .execution
                 .offered_ops_per_second
                 .ok_or_else(|| invalid("open-loop rate missing"))?;
+            let precise = config.execution.precise_open_loop;
+            if precise {
+                tighten_timer_slack();
+            }
             while scheduled_index < count {
+                // Completions wait in the channel while this thread blocks for
+                // an arrival; their workers take no call meanwhile.
+                while precise && let Ok(completion) = pool.completions.try_recv() {
+                    if let Err(error) = pool.record_completion(completion, reporter).await {
+                        let _ = pool.record_unknown_pending(reporter).await;
+                        pool.shutdown(false);
+                        return Err(error);
+                    }
+                }
                 if Instant::now() >= deadline {
                     phase_expired = true;
                     break;
@@ -3570,7 +3652,7 @@ async fn run_client_phase<B: KvBackend>(
                     break;
                 }
                 tokio::select! {
-                    () = sleep_until(TokioInstant::from_std(due)) => {},
+                    () = wait_for_arrival(due, precise) => {},
                     () = sleep_until(TokioInstant::from_std(next_snapshot)) => {
                         reporter.snapshot()?;
                         next_snapshot = Instant::now() + Duration::from_secs(1);
@@ -4578,12 +4660,22 @@ async fn run_cells<B: KvBackend>(
 ) -> BackendResult<()> {
     let mut cells = Vec::with_capacity(config.phases.cells.len());
     for (stream, cell) in (1_u64..).zip(&config.phases.cells) {
-        let one = config.cell_config(cell);
+        let mut one = config.cell_config(cell);
         // The upper half selects the client machine, the lower the cell.
         let mut generators =
             client_stream(&one, stream + (config.execution.generator_stream << 32));
-        if config.phases.cell_gate_stdio && wait_for_cell_go(&cell.name).await? == CellGate::Skip {
-            continue;
+        if config.phases.cell_gate_stdio {
+            match wait_for_cell_go(&cell.name).await? {
+                CellGate::Skip => continue,
+                CellGate::Go(None) => {}
+                CellGate::Go(Some(_)) if cell.offered_ops_per_second.is_none() => {
+                    return Err(invalid(&format!(
+                        "cell {}: a rate for a closed loop",
+                        cell.name
+                    )));
+                }
+                CellGate::Go(rate) => one.execution.offered_ops_per_second = rate,
+            }
         }
         let started_unix_s = unix_seconds();
         let thread_cpu = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
@@ -4612,6 +4704,12 @@ async fn run_cells<B: KvBackend>(
         result["batch_size"] = serde_json::json!(one.workload.batch_size);
         if let Some(group) = cell.group {
             result["group"] = serde_json::json!(group);
+        }
+        if let Some(distribution) = &cell.distribution {
+            result["distribution"] = serde_json::to_value(distribution)?;
+        }
+        if let Some(rate) = one.execution.offered_ops_per_second {
+            result["offered_ops_per_second"] = serde_json::json!(rate);
         }
         result["mix"] = serde_json::to_value(&cell.mix)?;
         result["client_cpu"] = client_cpu;
