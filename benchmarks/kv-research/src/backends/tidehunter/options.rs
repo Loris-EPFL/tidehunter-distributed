@@ -62,6 +62,10 @@ pub(super) struct Options {
     /// Relocation passes on an interval; none by default.
     #[serde(default)]
     pub(super) relocation: Option<RelocationSchedule>,
+    /// Share of the log one relocation pass may reclaim, in percent; absent:
+    /// the engine's default.
+    #[serde(default)]
+    pub(super) relocation_max_reclaim_pct: Option<u8>,
 }
 
 /// Local ordinary-file fixture owner WAL geometry. The fixture's default is the
@@ -138,6 +142,12 @@ pub(super) fn parse_options(value: &serde_json::Value) -> BackendResult<Options>
             )
             .into());
         }
+    }
+    if options
+        .relocation_max_reclaim_pct
+        .is_some_and(|percent| !(1..=100).contains(&percent))
+    {
+        return Err(format!("{name} relocation_max_reclaim_pct must be between 1 and 100").into());
     }
     if let Some(engine) = options.engine {
         engine.validate(name)?;

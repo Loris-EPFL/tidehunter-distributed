@@ -996,6 +996,9 @@ async fn open_with_shape_and_index(
     if let Some(native) = index_override {
         remote_config = remote_config.with_native_index(&native);
     }
+    if let Some(percent) = options.relocation_max_reclaim_pct {
+        remote_config.index.relocation_max_reclaim_pct = percent;
+    }
     if let Some(engine) = options.engine {
         let index = &mut remote_config.index;
         index.max_dirty_keys = engine.max_dirty_keys;
@@ -1164,6 +1167,8 @@ async fn open_with_shape_and_index(
     // Recorded outside the configuration macro: its expansion already sits
     // at serde_json's recursion limit, and one more key inside it exceeds
     // the limit. The index assignment mirrors the lifecycle timeout above.
+    effective_configuration["relocation_max_reclaim_pct"] =
+        serde_json::json!(remote_config.index.relocation_max_reclaim_pct);
     effective_configuration["keyshape_index_format"] =
         index_format_of(options.engine).name().into();
     effective_configuration["client"]["leased_seal_mode"] =
