@@ -475,16 +475,12 @@ CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "t
                 **SIZE_CASES, **REDO_CASES}
 
 
-# The steps of the TCP loss test: what changes on every host's data interface
-# and in the client, one factor at a time; the last step repeats the first.
-LOSS_STEPS = (
-    ("base", {"rx": 512}, None),
-    ("ring", {"rx": 8128}, None),
-    ("ring-rto5", {"rx": 8128, "rto_min_ms": 5}, None),
-    ("ring-q2", {"rx": 8128}, 2),
-    ("ring-q16", {"rx": 8128}, 16),
-    ("base-again", {"rx": 512}, None),
-)
+# The measured step of the TCP loss test: what holds on every host's data
+# interface, and the client's archive queues. The settings under test are then
+# changed by hand while the case holds the filled database open.
+LOSS_STEPS = (("base", {"rx": 512}, None),)
+# How long the case holds its database for that work.
+LOSS_HOLD_SECONDS = 3600
 
 
 def _loss_steps(job):
@@ -498,7 +494,8 @@ def _loss_steps(job):
          "cells": [{**found, "name": f"{found['name']}-r{repeat}-{name}"}
                    for repeat in (1, 2) for found in cells]}
         for name, link, queues in LOSS_STEPS]
-    job["case_limit_seconds"] += len(LOSS_STEPS) * store_trial.case_seconds(
+    job["hold_seconds"] = LOSS_HOLD_SECONDS
+    job["case_limit_seconds"] += LOSS_HOLD_SECONDS + len(LOSS_STEPS) * store_trial.case_seconds(
         job["keys"], job["fill_floor_keys_per_second"], job["rereads"][0]["cells"])
 
 

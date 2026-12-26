@@ -290,6 +290,17 @@ def refused_connect(directory):
     return log.is_file() and REFUSED_CONNECT in log.read_text() and not measuring(directory / "result")
 
 
+def hold_open(directory, seconds):
+    """Keep the servers and their data up for work by hand until
+    `directory/release` exists or `seconds` passed. Returns the seconds held."""
+    release = directory / "release"
+    started = time.monotonic()
+    print(f"store-trial: holding the filled database; touch {release} to release", flush=True)
+    while not release.exists() and time.monotonic() - started < seconds:
+        time.sleep(10)
+    return round(time.monotonic() - started)
+
+
 def measuring(result):
     """Whether the client has started a cell."""
     live = result / "live.prom"
@@ -1105,6 +1116,8 @@ def run_case(controller, job, api_module):
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]
                     for cell in found if cell.get("exposure_ns")), again["server_settings"])
                 receipt["variant_scores"] = {name: score for name, (score, _) in variant_scores.items()}
+        if seconds := job.get("hold_seconds"):
+            receipt["held_seconds"] = hold_open(directory, seconds)
         receipt["time_inside_calls"] = {cell["name"]: store_trial.time_inside_calls(cell)
                                         for cell in cells if cell.get("exposure_ns")}
         receipt["client_limited"] = {cell["name"]: share for cell in cells
