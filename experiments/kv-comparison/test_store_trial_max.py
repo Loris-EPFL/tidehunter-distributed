@@ -148,7 +148,9 @@ class NumbersTest(unittest.TestCase):
 class JobsTest(unittest.TestCase):
     def test_every_store_has_a_case_and_the_replaced_fleets_keep_their_cells(self):
         for suffix, (store, _) in max_test.CASES.items():
-            job, = store_matrix.custom_jobs("x", f"max-{suffix}")
+            # The Sui trace job of `store_trial_sui` follows one fleet's job.
+            job, = [found for found in store_matrix.custom_jobs("x", f"max-{suffix}")
+                    if not found.get("sui_trace")]
             self.assertEqual(job["store"], store)
             self.assertTrue(job["max_throughput"])
             kind = store_trial.STORES[store]["kind"]

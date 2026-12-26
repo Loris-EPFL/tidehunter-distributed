@@ -1,0 +1,437 @@
+"""Sui's real object multi-gets on TideHunter: the job `sui-trace` of the store
+comparison, at the end of the `max-tidehunter` fleet.
+
+One database of its own on the three owners: the trace of `sui_trace_prepare.py`
+is written in the frames of the original checkpoints, its multi-gets are read
+(state S0), relocation moves the loaded data, and they are read again (S1). The
+same plan then runs on the single-node engine, on the client's machine.
+
+A row is the recorded multi-gets or the same reads in random sets, at a number
+of callers, from a dropped page cache (cold, the main row) or from a primed one
+(warm). `kv-research sui-trace` holds the database open and runs one command of
+this module at a time; every value it reads is checked byte for byte.
+"""
+import hashlib
+import json
+import lzma
+import os
+import queue
+import resource
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import store_trial
+import store_trial_case
+
+LABEL = "sui-trace"
+FLEET = "max-tidehunter"
+TRACE = "sui-trace.bin.xz"
+# The keys and values of the trace come from the record number and this.
+SEED = 1775
+CALLERS = (64, 16, 1)
+SETS = ("recorded", "shuffled")
+STATES = ("s0", "s1")
+ROW_SECONDS = 30
+MAX_PASSES = 12
+REPLY = "@sui "
+# Records of one batch: a checkpoint is one frame, but for the largest.
+BATCH_RECORDS = 512
+# Junk that fills each owner's first WAL file (10 GiB) past the load, so that
+# relocation retires it.
+JUNK_BYTES_PER_OWNER = 11 * 1024**3
+JUNK_WRITERS = 8
+RELOCATION_SECONDS = 900
+RELOCATION_INTERVAL_SECONDS = 10
+# A case's time budget, for the fleet's plan: it is not a row that runs.
+BUDGET_SECONDS = 3000
+
+
+def add_job(cases, keys_of):
+    """Append the job to the `max-tidehunter` fleet of `store_matrix.CUSTOM_CASES`."""
+    size, build = cases[FLEET]
+
+    def with_trace():
+        nominal = {**store_trial._cell("read", store_trial.FILL_CALLERS, BUDGET_SECONDS,
+                                       batch=BATCH_RECORDS),
+                   "name": "sui-trace-not-a-row"}
+        return (*build(),
+                (LABEL, "tidehunter", keys_of("tidehunter", 4096), [nominal],
+                 {"sui_trace": True}, ()))
+
+    cases[FLEET] = (size, with_trace)
+
+
+class Client:
+    """One `kv-research sui-trace` process: a command in, its reply out."""
+
+    def __init__(self, argv, log_path, environment, tick):
+        self.log_path = Path(log_path)
+        self.log = self.log_path.open("w")
+        self.process = subprocess.Popen([str(part) for part in argv], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=self.log,
+                                        env=environment, text=True)
+        self.tick = tick
+        self.replies = queue.Queue()
+        threading.Thread(target=self._drain, daemon=True).start()
+
+    def _drain(self):
+        for line in self.process.stdout:
+            if line.startswith(REPLY):
+                self.replies.put(json.loads(line[len(REPLY):]))
+            else:
+                self.log.write(line)
+        self.replies.put(None)
+
+    def reply(self, op, seconds):
+        end = time.monotonic() + seconds
+        while True:
+            try:
+                found = self.replies.get(timeout=5)
+            except queue.Empty:
+                self.tick()
+                if time.monotonic() >= end:
+                    raise RuntimeError(f"sui-trace did not answer `{op}` in {seconds} s")
+                continue
+            if found is None:
+                code = self.process.wait()
+                self.log.flush()
+                raise RuntimeError(f"sui-trace ended at `{op}` with code {code}: "
+                                   + self.log_path.read_text(errors="replace")[-2000:])
+            if found["op"] != op:
+                raise RuntimeError(f"sui-trace answered `{found['op']}` to `{op}`")
+            return found
+
+    def command(self, op, seconds, **fields):
+        self.process.stdin.write(json.dumps({"op": op, **fields}) + "\n")
+        self.process.stdin.flush()
+        return self.reply(op, seconds)
+
+    def close(self):
+        """Shut the database: the reply to `quit` is named `closed`."""
+        self.process.stdin.write(json.dumps({"op": "quit"}) + "\n")
+        self.process.stdin.flush()
+        self.reply("closed", 600)
+        if code := self.process.wait(timeout=600):
+            raise RuntimeError(f"sui-trace ended with code {code} after closing")
+        self.log.close()
+
+    def kill(self):
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait(timeout=60)
+        self.log.close()
+
+
+def checked(found, where):
+    """A read reply with a wrong, missing or failed value ends the job."""
+    if found["wrong"] or found["missing"] or found["errors"]:
+        raise RuntimeError(f"{where}: {found['wrong']} wrong, {found['missing']} missing, "
+                           f"{found['errors']} failed calls: {found['first_problem']}")
+    return found
+
+
+def difference(before, after):
+    """`after - before` of two lists of byte counts; `None` where one is missing."""
+    if before is None or after is None:
+        return None
+    return [None if old is None or new is None else new - old for old, new in zip(before, after)]
+
+
+def read_rows(client, engine, state, drop_caches, device_bytes, keep, callers=CALLERS,
+              seconds=ROW_SECONDS):
+    """The cold rows, then the warm ones. `keep(row)` takes each pass at once."""
+
+    def one(temperature, name, count, number, millis, once):
+        before = device_bytes()
+        found = client.command("read", millis / 1000 + 600, set=name, callers=count,
+                               millis=millis, once=once)
+        row = {"engine": engine, "state": state, "temperature": temperature, "set": name,
+               "callers": count, "pass": number,
+               "device_read_bytes": difference(before, device_bytes()), **found}
+        keep(row)
+        checked(found, f"{engine} {state} {temperature} {name} c{count} pass {number}")
+        return found
+
+    for count in callers:
+        for name in SETS:
+            left, number = seconds * 1000, 0
+            # One pass reads each multi-get once: a short one is repeated, from
+            # a dropped cache again, until the row has run its time.
+            while left > 0 and number < MAX_PASSES:
+                drop_caches()
+                found = one("cold", name, count, number, int(left), True)
+                left -= max(1, found["elapsed_ns"] // 1_000_000)
+                number += 1
+    # Both sets read the same records: one whole pass brings them into the cache.
+    primed = client.command("read", 3600, set="recorded", callers=max(callers),
+                            millis=1_800_000, once=True)
+    checked(primed, f"{engine} {state} priming")
+    for count in callers:
+        for name in SETS:
+            one("warm", name, count, 0, seconds * 1000, False)
+
+
+def share_moved(load, relocated, owners):
+    """The share of the load that relocation moved. All of it, once every file
+    that held it is retired: a file goes only when nothing in it lives."""
+    before, after = (relocated[side]["counters"] for side in ("before", "after"))
+    retired = after["wal_retired_files"] - before["wal_retired_files"]
+    written = after.get("relocation_written_bytes", 0) - before.get("relocation_written_bytes", 0)
+    return {"share": 1.0 if retired >= owners else min(1.0, written / load["value_bytes"]),
+            "proof": "every file that held the load is retired" if retired >= owners
+            else "bytes relocation wrote over bytes loaded, at most",
+            "retired_files": retired, "relocation_written_bytes": written,
+            "loaded_value_bytes": load["value_bytes"]}
+
+
+def replay(engine, owners, open_client, start_file, drop_caches, device_bytes, keep,
+           junk_bytes=JUNK_BYTES_PER_OWNER, callers=CALLERS, seconds=ROW_SECONDS,
+           relocation_seconds=RELOCATION_SECONDS):
+    """Load, S0 rows, relocation, S1 rows on one database. `open_client(name,
+    relocation)` opens it again for each step, so that every row reads sealed
+    files with cold client caches."""
+    found = {}
+
+    def session(name, relocation, step):
+        client = open_client(name, relocation)
+        try:
+            found.setdefault("open", {})[name] = client.reply("open", 900)
+            step(client)
+            client.close()
+        except BaseException:
+            client.kill()
+            raise
+
+    def load(client):
+        found["load"] = client.command("load", 1800)
+
+    def relocate(client):
+        found["junk"] = client.command("junk", 1800, bytes=junk_bytes * owners,
+                                       writers=JUNK_WRITERS)
+        Path(start_file).touch()
+        try:
+            found["relocation"] = client.command(
+                "churn_until", relocation_seconds + 600, retired=owners,
+                millis=relocation_seconds * 1000)
+        finally:
+            Path(start_file).unlink()
+        found["moved"] = share_moved(found["load"], found["relocation"], owners)
+
+    Path(start_file).unlink(missing_ok=True)
+    session("load", False, load)
+    for state in STATES:
+        if state == "s1":
+            session("relocate", True, relocate)
+        session(state, False, lambda client, state=state: read_rows(
+            client, engine, state, drop_caches, device_bytes, keep, callers, seconds))
+    return found
+
+
+def client_settings(job, options, directory, revision, relocation):
+    """The backend of one session: that of the fleet's other rows of the store."""
+    changed = store_trial_case.requeued_options(options, directory, None)
+    if relocation:
+        job = {**job, "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS}}
+        changed["relocation_max_reclaim_pct"] = 100
+    else:
+        job = {key: value for key, value in job.items() if key != "relocation"}
+    return store_trial_case.client_config(job, changed, revision, 3600)["backend"]
+
+
+def trace_config(job, backend, trace):
+    limits = job["batch_limits"]
+    return {"backend": backend, "trace": str(trace), "seed": SEED,
+            "max_batch_records": limits["max_operations"],
+            # The engine's bound counts the encoded batch.
+            "max_batch_bytes": limits["max_encoded_bytes"] - 4096,
+            "max_callers": max(CALLERS)}
+
+
+def unpack(source, directory):
+    """The trace of the package, and its checksum for the receipt."""
+    target = directory / "sui-trace.bin"
+    with lzma.open(source) as packed, target.open("wb") as plain:
+        shutil.copyfileobj(packed, plain)
+    return target, hashlib.sha256(Path(source).read_bytes()).hexdigest()
+
+
+def summaries(passes):
+    """Per row: rates and reads from the sums of its passes; percentiles cannot
+    be added, so the median p50 and the worst p99 and p99.9 of the passes."""
+    rows = {}
+    for found in passes:
+        name = "-".join(str(found[key]) for key in
+                        ("engine", "state", "temperature", "set")) + f"-c{found['callers']}"
+        rows.setdefault(name, []).append(found)
+    table = {}
+    for name, parts in rows.items():
+        seconds = sum(part["elapsed_ns"] for part in parts) / 1e9
+        values, multigets, value_bytes = (sum(part[key] for part in parts)
+                                          for key in ("values", "multigets", "value_bytes"))
+        row = {"passes": len(parts), "seconds": seconds, "multigets": multigets,
+               "values": values, "values_per_second": values / seconds,
+               "values_per_multiget": values / multigets if multigets else None}
+        for latency in ("latency", "latency_two_or_more"):
+            medians = sorted(part[latency]["p50_ns"] for part in parts)
+            row[latency] = {"p50_ns": medians[len(medians) // 2],
+                            "p99_ns": max(part[latency]["p99_ns"] for part in parts),
+                            "p999_ns": max(part[latency]["p999_ns"] for part in parts)}
+        counts = {}
+        for key in ("read_operations", "merged_members", "completed_read_bytes",
+                    "requested_read_bytes"):
+            deltas = [counter_delta(part, key) for part in parts]
+            counts[key] = None if None in deltas else sum(deltas)
+        row["nvmeof"] = counts
+        if counts["read_operations"] is not None and multigets:
+            row["commands_per_multiget"] = counts["read_operations"] / multigets
+        device = [part["device_read_bytes"] for part in parts]
+        if all(part is not None and None not in part for part in device):
+            row["device_read_bytes"] = total = sum(map(sum, device))
+            if values:
+                row["device_bytes_per_value"] = total / values
+                row["device_bytes_per_value_byte"] = total / value_bytes
+        table[name] = row
+    return table
+
+
+def counter_delta(found, key):
+    """The change of one NVMe-oF counter over a pass; `None` without it."""
+    sides = []
+    for side in ("before", "after"):
+        stats = found[side]["observation"].get("live_nvmeof") or {}
+        if key not in stats:
+            return None
+        sides.append(stats[key])
+    return sides[1] - sides[0]
+
+
+def run_case(controller, job, api_module):
+    store_trial_case._job_validate(job)
+    if controller.config.get("spec", {}).get("selection") != job["selection"]:
+        raise api_module.SafetyError("store-comparison selection differs from admitted fleet")
+    job = dict(job)
+    api_module.apply_case_namespace(job, job, controller.config["prefix"])
+    floors = store_trial_case.job_limits(job)
+    floors["client_cpus"] = os.cpu_count()
+    floors["data_address"] = controller.config["fleet"]["coordinator"]["rdma_address"]
+    data_root = Path(controller.config["fleet"]["data_root"])
+    single = data_root / "store-trial" / f"single-{job['case_id']}"
+    directory = controller.root / "cases" / job["case_id"]
+    directory.mkdir(parents=True, exist_ok=False)
+    receipt = {"job": job, "status": "failed", "binary_blake2b512": controller.config["binary_blake2b512"],
+               "artifacts_sha256": {}, "raw_artifacts_validated": False}
+    failure = None
+    hosts = store_trial_case.Hosts(controller, job, directory, floors)
+    owners = range(len(hosts.servers))
+    shares = store_trial_case.memory_shares(job, "tidehunter")
+    environment = api_module.environment(controller.config)
+    passes, clients = [], []
+    start_file = store_trial_case.relocation_start_file(job)
+
+    def tick():
+        if (controller.root / "campaign-stop").is_file():
+            raise RuntimeError("campaign stop requested by the operator")
+        controller.guard()
+
+    def keep(row):
+        passes.append(row)
+        receipt["rows"] = summaries(passes)
+        print(f"store-trial {job['case_id']}: {row['engine']} {row['state']} "
+              f"{row['temperature']} {row['set']} c{row['callers']} pass {row['pass']}: "
+              f"{row['values'] * 1e9 / row['elapsed_ns']:.0f} values/s", flush=True)
+        (directory / "passes.json").write_text(json.dumps(passes, indent=2))
+        try:
+            controller.export_cell(job["case_id"], f"{row['engine']}-{row['state']}",
+                                   len(passes), {"row": row})
+        except Exception as error:  # noqa: BLE001 - the case's export has it too
+            receipt.setdefault("cell_export_errors", []).append(repr(error))
+
+    def run_engine(engine, owner_count, engine_job, options, indices, root, trace):
+        def open_client(name, relocation):
+            session = directory / f"{engine}-{name}"
+            session.mkdir()
+            backend = client_settings(engine_job, options, session,
+                                      controller.config["source_revision"], relocation)
+            config = session / "config.json"
+            config.write_text(json.dumps(trace_config(job, backend, trace), indent=2))
+            argv = [controller.config["binary"], "sui-trace", "--config", config]
+            if controller.local_mode is None:
+                argv = ["systemd-run", "--scope", "--quiet", "--collect",
+                        f"--unit={store_trial_case.client_scope(job, session)}",
+                        "--property", f"MemoryMax={job['coordinator_memory_mib']}M",
+                        "--property", "MemorySwapMax=0", *argv]
+            if engine == "distributed":
+                # Queue pairs need contiguous memory on the owners.
+                hosts.servers_call("compact")
+            client = Client(argv, session / "client.log", environment, tick)
+            clients.append(client)
+            return client
+
+        def drop_caches():
+            for index in indices:
+                hosts.call(index, "drop_caches", timeout=900)
+
+        def device_bytes():
+            return [hosts.call(index, "resident", root=str(root), device_only=True)
+                    ["device_read_bytes"] for index in indices]
+
+        return replay(engine, owner_count, open_client, start_file, drop_caches, device_bytes,
+                      keep)
+
+    try:
+        tick()
+        source = Path(controller.config["repository_root"]) / "experiments/kv-comparison" / TRACE
+        trace, receipt["trace_sha256"] = unpack(source, directory)
+        receipt["reservation"] = [
+            hosts.call(index, "reserve", timeout=900, share_mib=share,
+                       min_free_mib=1024 if index >= 0 else 0) for index, share in shares]
+        hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+        options = controller.prepare_tide(job, directory)
+        receipt["distributed"] = run_engine(
+            "distributed", len(hosts.servers), job, options, list(owners),
+            data_root / "cells" / job["case_id"], trace)
+        single.mkdir(parents=True)
+        native = {"path": str(single / "database"), "key_count": job["keys"]}
+        receipt["single"] = run_engine("single", 1, {**job, "store": "tidehunter-single"}, native,
+                                       [-1], single, trace)
+        receipt["memory"] = [(index, share, hosts.call(index, "memory"))
+                             for index, share in shares]
+        receipt["status"] = "completed"
+    except BaseException as error:
+        failure = error
+        receipt["error"] = f"{type(error).__name__}: {error}"[:4000]
+        if controller.local_mode is None and not (controller.root / "campaign-stop").is_file():
+            receipt["evidence_wait_seconds"] = store_trial_case.hold_open(
+                directory, floors["evidence_wait_seconds"])
+    finally:
+        teardown = []
+        for client in clients:
+            client.kill()
+        for index, _ in shares:
+            try:
+                hosts.call(index, "release", timeout=900)
+            except BaseException as error:  # noqa: BLE001 - kept with the case
+                teardown.append(f"release on host {index + 1}: {error}")
+        try:
+            controller.stop_tide()
+            shutil.rmtree(single, ignore_errors=True)
+        except Exception as error:
+            receipt["teardown_error"] = f"{type(error).__name__}: {error}"[:2000]
+            failure = failure or error
+        # The unpacked trace is in the package already.
+        (directory / "sui-trace.bin").unlink(missing_ok=True)
+        if teardown:
+            receipt["teardown"] = teardown
+        if (directory / "passes.json").is_file():
+            receipt["artifacts_sha256"]["passes.json"] = hashlib.sha256(
+                (directory / "passes.json").read_bytes()).hexdigest()
+        (directory / "receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True))
+    if failure is not None:
+        if isinstance(failure, (api_module.SafetyError, api_module.InfrastructureError)):
+            raise failure
+        raise RuntimeError(receipt["error"]) from failure
+    return receipt

@@ -96,6 +96,15 @@ fn entry() -> BackendResult<()> {
                 Path::new(&arguments[3]),
             ));
     }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "sui-trace")
+    {
+        if arguments.len() != 3 || arguments[1] != "--config" {
+            return Err("usage: kv-research sui-trace --config FILE".into());
+        }
+        return kv_research::sui_trace::run(Path::new(&arguments[2]));
+    }
     let mut args = arguments.into_iter();
     let mut config_path = None;
     let mut output = None;

@@ -5,6 +5,7 @@
 import re
 import store_trial
 import store_trial_max
+import store_trial_sui
 
 REPEATS = 3
 MEASURED_STORES = ("tidehunter", "tidehunter-tcp", "kvrocks", "kvrocks-blob", "tikv",
@@ -717,6 +718,8 @@ CUSTOM_FLEET_FIELDS["tidehunter-memory"] = {
 # Callers are added until each store's rate stops rising: `max-*` fleets, and
 # the two-client fleets of Aerospike and Garnet.
 store_trial_max.add_cases(CUSTOM_CASES, CUSTOM_FLEET_FIELDS, keys_of, RELOCATION_INTERVAL_SECONDS)
+# Sui's real multi-gets on TideHunter, a job of its own after that fleet's rows.
+store_trial_sui.add_job(CUSTOM_CASES, keys_of)
 
 
 # `(target_inflight, archive_io_queues)` from `tidehunter-window`, for the
