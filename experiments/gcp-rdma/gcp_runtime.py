@@ -269,7 +269,7 @@ def validate_runtime(config):
                         and config['spec']['selection'].startswith('fair_'))
         if (mode != 'focused' and not fair_compact) or config['spec'].get('suite') != 'kv':
             raise RuntimeSafetyError('compact fleet requires a focused KV selection')
-        forbidden = {'tikv', 'cassandra', 'foundationdb', 'valkey_tcp', 'garnet', 'kvrocks'}
+        forbidden = {'tikv', 'cassandra', 'foundationdb', 'valkey_tcp', 'garnet', 'kvrocks', 'aerospike'}
         if config['spec'].get('selection') != 'valkey_rdma_reads':
             forbidden.add('valkey_rdma')
         if set(backends) & forbidden:
@@ -1190,7 +1190,8 @@ def _controller_config(runtime, *, package_root=None):
         import cloud_package
         if manifest.get('build_profile') != 'focused' or manifest.get('features') != cloud_package.FOCUSED_FEATURES:
             raise RuntimeSafetyError('focused campaign requires exact TideHunter build features')
-    required_features = set(runtime['spec']['backends']) & {'tikv', 'cassandra', 'foundationdb', 'garnet', 'kvrocks'}
+    required_features = set(runtime['spec']['backends']) & {'tikv', 'cassandra', 'foundationdb', 'garnet', 'kvrocks',
+                                                            'aerospike'}
     if not required_features <= set(manifest.get('features', [])):
         raise RuntimeSafetyError('packaged binary lacks selected industry backend features')
     required_artifacts = set()
