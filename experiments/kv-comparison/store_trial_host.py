@@ -9,7 +9,9 @@ the data network, the address of the placement driver, the data directory on the
 local SSD and a label that marks the containers of this run. Every action prints
 one JSON object.
 """
+import ctypes
 import json
+import mmap
 import os
 import subprocess
 import sys
@@ -759,10 +761,47 @@ def diagnose(request):
     return found
 
 
+def resident(request):
+    """How much of the WAL files below `root` the page cache holds (mincore),
+    and what the block device below `root` has read since it came up."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
+                          ctypes.c_int, ctypes.c_long]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+    root = Path(request["root"])
+    page = os.sysconf("SC_PAGE_SIZE")
+    files = file_bytes = resident_bytes = 0
+    for path in sorted(root.rglob("wal_*")):
+        size = path.stat().st_size
+        if not size:
+            continue
+        with path.open("rb") as found:
+            # A shared read mapping touches no page.
+            address = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, found.fileno(), 0)
+            if address == ctypes.c_void_p(-1).value:
+                raise OSError(ctypes.get_errno(), f"mmap {path}")
+            try:
+                pages = ctypes.create_string_buffer((size + page - 1) // page)
+                if libc.mincore(address, size, pages):
+                    raise OSError(ctypes.get_errno(), f"mincore {path}")
+            finally:
+                libc.munmap(address, size)
+        files += 1
+        file_bytes += size
+        resident_bytes += (len(pages.raw) - pages.raw.count(0)) * page
+    device = os.stat(root).st_dev
+    stat = Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}/stat")
+    return {"files": files, "file_bytes": file_bytes, "resident_bytes": resident_bytes,
+            # Sectors of 512 bytes, whatever the device's own.
+            "device_read_bytes": int(stat.read_text().split()[2]) * 512 if stat.exists() else None}
+
+
 ACTIONS = {"images": images, "start": start, "restart": restart, "cluster": cluster, "settings": settings,
            "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,
            "release": release, "memory": memory, "compaction": compaction, "compact": compact,
-           "activity": activity, "diagnose": diagnose, "link": link}
+           "activity": activity, "diagnose": diagnose, "link": link, "resident": resident}
 
 
 def main(argv):

@@ -605,6 +605,38 @@ class Watch:
             raise RuntimeError("; ".join(problems))
 
 
+# A cell that must be served from the owners' page cache: the least resident
+# share of an owner's values, and the most its device may read in the cell.
+RESIDENT_SHARE = 0.99
+RESIDENT_DEVICE_READ_BYTES = 256 * 1024**2
+
+
+def resident_cells(samples, names, owner_bytes):
+    """Per cell of one session: the least resident share of an owner before and
+    after it, and the most bytes an owner's device read during it. `samples`
+    is `[(finished cells, one host answer per owner)]` in the order taken;
+    `owner_bytes` the values and keys an owner holds. A cell without both
+    samples or above a bound is marked."""
+    found = {}
+    for number, name in enumerate(names):
+        before = next((rows for done, rows in reversed(samples) if done <= number), None)
+        after = next((rows for done, rows in samples if done > number), None)
+        if before is None or after is None:
+            found[name] = {"marked": True, "reason": "no sample on both sides of the cell"}
+            continue
+        shares = [min(1.0, min(row["resident_bytes"] for row in rows) / owner_bytes)
+                  for rows in (before, after)]
+        read = [None if new["device_read_bytes"] is None
+                else new["device_read_bytes"] - old["device_read_bytes"]
+                for old, new in zip(before, after)]
+        most = None if None in read else max(read)
+        found[name] = {"resident_share_before": shares[0], "resident_share_after": shares[1],
+                       "device_read_bytes": most,
+                       "marked": (min(shares) < RESIDENT_SHARE or most is None
+                                  or most > RESIDENT_DEVICE_READ_BYTES)}
+    return found
+
+
 class Hosts:
     """The store actions on the application host (-1) and the storage hosts."""
 
@@ -952,11 +984,22 @@ def run_case(controller, job, api_module):
                     return
                 exported[result] = number + 1
 
+        samples = {}
+
+        def sample_resident(result, finished):
+            taken = samples.setdefault(result, [])
+            if not taken or taken[-1][0] != finished:
+                root = str(Path(controller.config["fleet"]["data_root"]) / "cells" / job["case_id"])
+                taken.append((finished, [hosts.call(index, "resident", root=root)
+                                         for index in range(len(hosts.servers))]))
+
         def each_row(result):
             """Export finished cells; in the first cell of a session, look at the
             hosts' memory and the stores' unfinished work; in a long cell, at the
             disk use."""
             export_cells(result)
+            if job.get("prove_resident") and measuring(result):
+                sample_resident(result, len(cells_so_far(result)))
             judge_activity(result)
             if result not in rows_started and measuring(result):
                 rows_started.add(result)
@@ -1100,6 +1143,21 @@ def run_case(controller, job, api_module):
             if again.get("settle"):
                 # What the step left behind: compaction state and write stalls.
                 receipt.setdefault("compaction_after", {})[path.name] = hosts.servers_call("compaction")
+            if job.get("prove_resident") and found:
+                # The session whose cells these are: a retry has its own directory.
+                result = list(samples)[-1] if samples else None
+                if result is not None:
+                    sample_resident(result, len(cells_so_far(result)))
+                    receipt.setdefault("resident_samples", {})[result.parent.name] = samples[result]
+                    rows = resident_cells(samples.pop(result), [cell["name"] for cell in found],
+                                          job["keys"] * (job["value_size"] + store_trial.KEY_BYTES)
+                                          // SERVER_HOSTS)
+                else:
+                    rows = {cell["name"]: {"marked": True, "reason": "never sampled"} for cell in found}
+                receipt.setdefault("resident_cells", {}).update(rows)
+                if marked := sorted(name for name, row in rows.items() if row["marked"]):
+                    print(f"store-trial {job['case_id']}: not served from the page cache: "
+                          + ", ".join(marked), flush=True)
             cells += found
             planned += [cell["name"] for cell in found]
             if job.get("worker_sweep") and isinstance(again.get("server_config"), dict) and found:

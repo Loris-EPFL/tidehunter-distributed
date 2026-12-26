@@ -1214,6 +1214,8 @@ def _controller_config(runtime, *, package_root=None):
     cpus = int(raw_hosts[0].get('machine_type', runtime['machine_type']).rsplit('-', 1)[-1])
     server_cpus = (int(raw_hosts[1].get('machine_type', runtime['machine_type']).rsplit('-', 1)[-1])
                    if len(raw_hosts) > 1 else cpus)
+    # A fleet may hold its owners below their machine's processors.
+    server_cpus = runtime['spec'].get('fleet_server_cpus', server_cpus)
     # The W4 paper replica caps no host: an owner gets the host RAM minus the
     # host reserve, not the 16 GiB campaign default. At 16 GiB every owner of
     # the distributed 64 B fill reached its cap, re-read 24-43 GB from disk,

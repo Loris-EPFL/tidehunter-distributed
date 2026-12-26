@@ -235,6 +235,29 @@ def _tidehunter_tcp():
              {**extra, "client_link": {"nvme_tcp_wq_unbound": True}, "fq_reads": reads}, more),)
 
 
+# The memory of a Valkey server's container: owner processes and page cache.
+PAGE_CACHE_OWNER_MIB = store_trial.STORES["valkey"]["memory_mib"]
+
+
+def _tidehunter_memory():
+    """TideHunter's reads of a data set wholly in the owners' page cache, on
+    Valkey's servers with its memory: grouped batches, then random batches, then
+    single reads, and the largest batch of each and c64 once more with more
+    archive queues. No write and no relocation."""
+    cells = [found for found in cells_of(4096, "tidehunter")
+             if found is not store_trial.RECENT_READ
+             and not (found["mix"]["put"] or found["mix"]["put_batch"])
+             and found["seconds"] < store_trial.LONG_OVERWRITE_SECONDS]
+    kinds = ("-g", "-b", "")
+    cells.sort(key=lambda found: next(rank for rank, kind in enumerate(kinds)
+                                      if re.search(rf"^read-c\d+{kind}\d*-r\d+$", found["name"])))
+    more = [{**found, "name": found["name"].replace("-r", f"-a{MEMORY_QUEUES}-r")}
+            for found in cells if re.fullmatch(r"(read-c16-g64|read-c16-b64|read-c64)-r\d+",
+                                               found["name"])]
+    return (("tidehunter-memory", "tidehunter", keys_of("tidehunter", 4096), cells,
+             {"server_memory_mib": PAGE_CACHE_OWNER_MIB, "prove_resident": True}, more),)
+
+
 def _fq_session(job):
     """A session of its own after the others: the cells `job["fq_reads"]` once
     more with the `fq` qdisc on the servers, named `-fq`, without relocation."""
@@ -603,6 +626,11 @@ CUSTOM_CASES["index-ab-single"] = (4096, _index_ab_single)
 
 CUSTOM_CASES["tidehunter-main"] = (4096, _tidehunter_main)
 CUSTOM_CASES["tidehunter-tcp"] = (4096, _tidehunter_tcp)
+CUSTOM_CASES["tidehunter-memory"] = (4096, _tidehunter_memory)
+# Valkey's servers, their memory and their share of the processors.
+CUSTOM_FLEET_FIELDS["tidehunter-memory"] = {
+    "storage_machine": CUSTOM_FLEET_FIELDS["valkey"]["storage_machine"],
+    "owner_memory_mib": PAGE_CACHE_OWNER_MIB, "owner_cpus": store_trial.SERVER_CPUS}
 
 
 def custom_jobs(selection, name):

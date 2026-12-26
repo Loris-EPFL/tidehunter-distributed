@@ -788,8 +788,10 @@ def cloud_spec(selection, drops=()):
     if _compares_stores(fleet) and fleet["owners"] and fleet["backend"] != "native":
         import store_trial
         memory = store_trial.memory_plan("tidehunter", fleet.get("value_size", 4096))
-        spec["fleet_memory_mib"] = memory["server_memory_mib"]
+        spec["fleet_memory_mib"] = fleet.get("owner_memory_mib", memory["server_memory_mib"])
         spec["client_memory_mib"] = memory["coordinator_memory_mib"]
+        if "owner_cpus" in fleet:
+            spec["fleet_server_cpus"] = fleet["owner_cpus"]
     if fleet["host_setup"] is not None:
         spec["host_setup"] = {"apply": True,
                               "dirty_bytes": 2 * fair_campaign.GIB,
