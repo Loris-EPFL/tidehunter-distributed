@@ -52,6 +52,8 @@ COLUMNS = (
     "errors", "client_cores", "series", "use",
     "p50_us_min", "p50_us_max", "p99_us_min", "p99_us_max",
     "p999_us", "max_us", "write_p999_us", "write_max_us", "p999_us_min", "p999_us_max",
+    # Every round in order, separated by ";", for cells whose rounds differ.
+    "rounds_calls", "rounds_p50_us", "rounds_p99_us", "rounds_p999_us",
 )
 # Latency statistics of one operation in one round, as round_result stores them.
 QUANTILES = ("p50_upper_bound_ns", "p99_upper_bound_ns", "p999_upper_bound_ns", "max_ns")
@@ -137,6 +139,8 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
             continue
         # A round whose p99.9 and max do not count, for example a paused client.
         result["tail"] = name not in spec.get("drop_tail", ())
+        found_round = ROUND.search(name)
+        result["round"] = int(found_round.group()[2:]) if found_round else 1
         rounds.setdefault(key, []).append(result)
 
     value_bytes = int(re.match(r"C(\d+)-", case).group(1))
@@ -199,6 +203,13 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
             "write_p999_us": None if second[2] is None else round(second[2], 1),
             "write_max_us": None if second[3] is None else round(second[3], 1),
             "p999_us_min": round(min(p999s), 1), "p999_us_max": round(max(p999s), 1),
+            **{column: ";".join(str(round(value(r), 1))
+                                for r in sorted(found, key=lambda r: r["round"]))
+               for column, value in (
+                   ("rounds_calls", lambda r: r["calls"]),
+                   ("rounds_p50_us", lambda r: r["latency"][main_op][0]),
+                   ("rounds_p99_us", lambda r: r["latency"][main_op][1]),
+                   ("rounds_p999_us", lambda r: r["latency"][main_op][2]))},
         })
     return rows
 
