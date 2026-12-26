@@ -3631,7 +3631,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
         command(["systemctl", "is-active", "--quiet", timer], timeout=10)
         if timestamp(receipt["deadline_utc"]) < timestamp(config["deadline_utc"]):
             raise SafetyError("guest independent TTL ends before campaign deadline")
-        images = {name: json.loads(command(["docker", "image", "inspect", image], timeout=30)) for name, image in local.IMAGES.items()}
+        images = local.image_inventory(lambda argv: command(argv, timeout=30))
         monitor_images_path = Path("/mnt/tidehunter") / config["prefix"] / "monitor-image-proof.json"
         monitor_images = (json.loads(monitor_images_path.read_text()) if monitor_images_path.is_file()
                           else {"complete": False, "gaps": ["bootstrap monitoring image receipt missing"]})

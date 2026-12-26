@@ -1,17 +1,23 @@
 """Stop rules, settings read-back and admission of the store comparison."""
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import aerospike_store
 import cloud_campaign
+import local
 import next_fleet_campaign
 import gcp_runtime  # on the path once the campaign modules are imported
+import gcp_image
 import store_matrix
 import store_trial
 import store_trial_case
 import shipped_images
 import store_trial_host
+from observability import campaign_monitor
 
 FLOORS = {**store_trial.limits(), "client_cpus": 16}
 
@@ -461,6 +467,88 @@ class ShippedImages(unittest.TestCase):
             archive.parent.mkdir(parents=True)
             archive.write_bytes(b"")
             self.assertEqual(shipped_images.missing_images(("garnet",), package), [])
+
+
+# The comparison images the golden VM image was built with. It changes only with
+# a new VM image, whatever version a store moves to.
+GOLDEN_VM_IMAGES = (
+    "pingcap/pd:v8.5.4@sha256:672f499607a9f378f01ed0f78b2aa073d689b67ca1a820d58176660191db769b",
+    "pingcap/tikv:v8.5.4@sha256:12f547570dd2bfe56f20fd349c6b80335520a2ff7b0fd82c98071a507a9d202c",
+    "library/cassandra:5.0.9@sha256:3ea9333712c5692f3fe91d6c4dcc262df9e36338c4fdd1bc00a5e53f1137a1a0",
+    "foundationdb/foundationdb:7.3.77@sha256:559b178a137bbe09272ad6e3752531aa04e2ddacab8ccfa4ffa86467db033bea",
+    "valkey/valkey:9.0.7@sha256:7e1deda01b64ece3167d370ab5be3452d29734feec22cbcbc69b3a64f6859d6d",
+    "ghcr.io/microsoft/garnet:2.2.5@sha256:ef84a729cc054b048d8ed17113475890dc6389a8ea8725c34771efe785841137",
+    "apache/kvrocks:2.17.0@sha256:a1e99b3653fb900d5a17b80a9487f74079edc6d5e9b70e3103c01cbfc0d5146a",
+)
+
+
+class CloudHost:
+    """The Docker cache of one machine of a fleet: the golden VM image, and what
+    a package's archives add under their tags. There is no registry."""
+
+    def __init__(self):
+        self.images = {image: "sha256:golden"
+                       for image in (*GOLDEN_VM_IMAGES, *campaign_monitor.images().values())}
+        self.loads = {aerospike_store.ARCHIVE: (aerospike_store.TAG, aerospike_store.IMAGE_IDS[0]),
+                      shipped_images.GARNET.archive: (shipped_images.GARNET.tag,
+                                                      shipped_images.GARNET.ids[0])}
+
+    def __call__(self, argv, **_):
+        verb = argv[1]
+        if verb == "load":
+            tag, identity = next(found for archive, found in self.loads.items()
+                                 if str(argv[-1]).endswith(Path(archive).name))
+            self.images[tag] = identity
+            return ""
+        source = argv[2] if verb == "tag" else argv[-1]
+        if source not in self.images:
+            raise subprocess.CalledProcessError(1, argv, stderr="No such image: " + source)
+        if verb == "tag":
+            self.images[argv[3]] = self.images[source]
+            return ""
+        return self.images[source] if "--format" in argv else "[{}]"
+
+
+class FleetImages(unittest.TestCase):
+    def test_every_image_a_machine_asks_for_is_on_it(self):
+        fleets = [fleet for fleet in next_fleet_campaign.FLEETS if "stores" in fleet]
+        with tempfile.TemporaryDirectory() as temporary:
+            archives = {image: Path(temporary) / Path(image).name
+                        for image in (aerospike_store.ARCHIVE, shipped_images.GARNET.archive)}
+            for archive in archives.values():
+                archive.write_bytes(b"")
+            for fleet in fleets:
+                with self.subTest(fleet=fleet["key"]):
+                    host = CloudHost()
+
+                    def docker(*args, **_):
+                        return host(["docker", *map(str, args)])
+
+                    with (mock.patch.object(aerospike_store, "docker", docker),
+                          mock.patch.object(aerospike_store.ensure_image, "__defaults__",
+                                            (archives[aerospike_store.ARCHIVE],)),
+                          mock.patch.object(shipped_images, "docker", docker),
+                          mock.patch.object(shipped_images, "package_archive",
+                                            lambda image: archives[image.archive]),
+                          mock.patch.object(store_trial_host, "run", host),
+                          mock.patch.object(store_trial_host, "checked", lambda _: Path(temporary))):
+                        # The builder's list of images for the VM image is this one.
+                        self.assertLessEqual(gcp_image.required_containers(), set(host.images))
+                        # The guest admits a host before any store loads its image.
+                        local.image_inventory(host)
+                        store_trial_host.images({"image_stores": list(fleet["stores"])})
+                        for store in fleet["stores"]:
+                            if store_trial.STORES[store]["kind"] in ("tidehunter", "single"):
+                                continue
+                            roles = ("server", "pd") if store == "tikv" else ("server",)
+                            for role in roles:
+                                argv = store_trial_host.container({
+                                    "store": store, "role": role, "host": 1, "run": "bench-images",
+                                    "address": "10.0.0.2", "pd_address": "10.0.0.1", "cpus": 16,
+                                    "memory_mib": 1024, "settings": {}, "wrong_settings": {}})
+                                self.assertTrue(set(argv) & set(host.images),
+                                                f"{store} {role} runs an image the host lacks: {argv}")
+
 
 if __name__ == "__main__":
     unittest.main()

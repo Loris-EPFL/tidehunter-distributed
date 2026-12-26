@@ -19,15 +19,25 @@ import uuid
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 OWNER_LABEL = "io.tidehunter.kv-comparison.owner"
+# What the golden VM image holds: every host inspects all of them, and the
+# hosts have no route to a registry. A store that runs another version takes it
+# from its package (shipped_images.py).
 IMAGES = {
     "pd": "pingcap/pd:v8.5.4@sha256:672f499607a9f378f01ed0f78b2aa073d689b67ca1a820d58176660191db769b",
     "tikv": "pingcap/tikv:v8.5.4@sha256:12f547570dd2bfe56f20fd349c6b80335520a2ff7b0fd82c98071a507a9d202c",
     "cassandra": "library/cassandra:5.0.9@sha256:3ea9333712c5692f3fe91d6c4dcc262df9e36338c4fdd1bc00a5e53f1137a1a0",
     "foundationdb": "foundationdb/foundationdb:7.3.77@sha256:559b178a137bbe09272ad6e3752531aa04e2ddacab8ccfa4ffa86467db033bea",
     "valkey_tcp": "valkey/valkey:9.0.7@sha256:7e1deda01b64ece3167d370ab5be3452d29734feec22cbcbc69b3a64f6859d6d",
-    "garnet": "ghcr.io/microsoft/garnet:2.2.15@sha256:f6d69d6a298794a98760f2e0fd06ab9f4787aea85a1058d78dd8946f9a68405f",
+    "garnet": "ghcr.io/microsoft/garnet:2.2.5@sha256:ef84a729cc054b048d8ed17113475890dc6389a8ea8725c34771efe785841137",
     "kvrocks": "apache/kvrocks:2.17.0@sha256:a1e99b3653fb900d5a17b80a9487f74079edc6d5e9b70e3103c01cbfc0d5146a",
 }
+def image_inventory(inspect):
+    """What `docker image inspect` says of every pinned image, for a host's
+    admission record; `inspect(argv)` runs one and returns its output."""
+    return {name: json.loads(inspect(["docker", "image", "inspect", image]))
+            for name, image in IMAGES.items()}
+
+
 # TiKV 8.5.4 rejects the hosted runner's inherited 65,536-descriptor limit.
 TIKV_NOFILE = 1_048_576
 
