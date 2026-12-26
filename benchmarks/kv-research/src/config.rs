@@ -209,12 +209,13 @@ pub struct ExecutionConfig {
     /// keys in every timed cell. Zero keeps the streams of a single client.
     #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub generator_stream: u64,
-    /// An open loop measured for latency from each call's planned start: the
-    /// dispatch thread waits for an arrival to the microsecond, and one queue
-    /// feeds all its workers, so no call waits behind a busy worker while
-    /// another is idle. Set for a cell with an offered rate.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub precise_open_loop: bool,
+    /// Closed loop with one caller per client shard: the calls of this many per
+    /// second are planned across the callers, each call starts at its planned
+    /// time, or at once when its caller's previous one ran past it, and its
+    /// `response` time counts from the planned time. Set for a cell with an
+    /// offered rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paced_ops_per_second: Option<f64>,
 }
 
 impl ExecutionConfig {
@@ -560,14 +561,11 @@ pub struct CellConfig {
     /// `workload.distribution` of this cell; absent: the run's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distribution: Option<KeyDistribution>,
-    /// Offer this many calls per second in an open loop, `concurrency` workers
-    /// serving them, instead of `concurrency` callers in a closed loop.
+    /// Offer this many calls per second, planned across the `concurrency`
+    /// callers (`execution.paced_ops_per_second`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offered_ops_per_second: Option<f64>,
 }
-
-/// Workers of one dispatch thread in a cell with an offered rate.
-const OFFERED_WORKERS_PER_SHARD: usize = 16;
 
 impl RunConfig {
     pub fn from_path(path: &Path) -> BackendResult<Self> {
@@ -623,12 +621,8 @@ impl RunConfig {
             one.workload.distribution = distribution.clone();
         }
         if let Some(rate) = cell.offered_ops_per_second {
-            one.execution.mode = ExecutionMode::OpenLoop;
-            one.execution.offered_ops_per_second = Some(rate);
-            one.execution.caller_dispatch = false;
-            one.execution.precise_open_loop = true;
-            one.execution.client_shards =
-                Some((cell.concurrency / OFFERED_WORKERS_PER_SHARD).max(1));
+            one.execution.paced_ops_per_second = Some(rate);
+            one.execution.client_shards = Some(cell.concurrency);
         }
         one
     }
@@ -1052,6 +1046,16 @@ impl RunConfig {
             && self.execution.mode == ExecutionMode::Interference
         {
             return invalid("interference mode requires execution.client_shards=1");
+        }
+        if let Some(rate) = self.execution.paced_ops_per_second
+            && (!rate.is_finite()
+                || rate <= 0.0
+                || self.execution.mode != ExecutionMode::ClosedLoop
+                || self.execution.effective_client_shards() != self.execution.concurrency)
+        {
+            return invalid(
+                "execution.paced_ops_per_second needs a positive rate, a closed loop and one caller per client shard",
+            );
         }
         if self.execution.caller_dispatch && self.execution.mode != ExecutionMode::ClosedLoop {
             return invalid("execution.caller_dispatch requires closed_loop mode");

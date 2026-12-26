@@ -52,7 +52,7 @@ class Fixed:
     """A load run `FIXED_REPEATS` times as it is, without a search."""
     name: str
     operation: str  # "read", "write" or "mixed" (half of each)
-    callers: int  # total; the workers that serve an offered rate
+    callers: int  # total
     zipf: float | None = None
     # Offered rate: the share `share` of the maximum of the load `of`, or `rate`
     # calls per second where that is well below this store's maximum.
@@ -62,8 +62,9 @@ class Fixed:
 
 
 ZIPF_EXPONENT = 0.99
-# Enough that the client's concurrency does not set an offered load's latency.
-LATENCY_WORKERS = 512
+# Callers of an offered rate: the most the maximum's ladder reaches, so that a
+# caller is seldom still busy when its next call is planned.
+LATENCY_CALLERS = 512
 SHARES = (("p50", 0.5), ("p80", 0.8))
 # One rate for every store: a share of each store's own maximum is another load
 # for each.
@@ -72,9 +73,9 @@ COMMON_BELOW = 0.95
 
 
 def _latency(of, operation):
-    return (tuple(Fixed(f"lat-{of}-{tag}", operation, LATENCY_WORKERS, of=of, share=share)
+    return (tuple(Fixed(f"lat-{of}-{tag}", operation, LATENCY_CALLERS, of=of, share=share)
                   for tag, share in SHARES)
-            + (Fixed(f"lat-{of}-common", operation, LATENCY_WORKERS, of=of,
+            + (Fixed(f"lat-{of}-common", operation, LATENCY_CALLERS, of=of,
                      rate=COMMON_RATES[of]),))
 
 
@@ -89,9 +90,9 @@ OPERATIONS = ("read", "get_many", "put", "put_batch")
 NOTES = (
     f"Zipfian {ZIPF_EXPONENT}: rank is the key id, so the hot keys are the ids written first in "
     "the fill, together; keys are hashed, so they are spread over the servers",
-    "latency at an offered rate: from each call's planned start to its return; a call is handed "
-    "from its process's pacing threads to a worker (the closed-loop cells call from the caller's "
-    "own thread)",
+    "latency at an offered rate: the calls are planned at the rate across the callers (512, each a "
+    "thread with its own share, as wrk2); a caller starts a call at its planned time, or at once "
+    "when its previous call ran past it, and the latency is counted from the planned time",
     "one application machine; a client-server store has eight client processes on it, TideHunter "
     "one. Gbit/s are those of the network interfaces, which count no RDMA on the cloud hosts: the "
     "payload is beside them",
@@ -129,9 +130,6 @@ CALLERS_PER_PROCESS = 64
 CLIENT_NIC_GBIT = 100
 NIC_GBIT = 32
 MAX_SESSIONS = 6
-# The client's largest: arrivals wait here while every worker is busy, and a
-# call that finds no room ends the cell.
-QUEUE_CAPACITY = 65536
 # How long the other processes get to reach their gate after one failed.
 FAILURE_GRACE_SECONDS = 90
 # Beyond a cell's seconds, for its drain and the collection of its results.
@@ -415,7 +413,7 @@ def split(config, index, processes):
         part["phases"]["key_range"] = [keys * index // processes,
                                        keys * (index + 1) // processes]
     part["execution"].update(concurrency=callers, client_shards=callers,
-                             queue_capacity=QUEUE_CAPACITY, generator_stream=index)
+                             queue_capacity=max(128, 2 * callers), generator_stream=index)
     part["phases"]["cell_gate_stdio"] = True
     return part
 

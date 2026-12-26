@@ -12,7 +12,7 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
-use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
+use std::sync::{Arc, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tidehunter::minibytes::Bytes;
@@ -2035,24 +2035,6 @@ struct DirectDispatch<B: KvBackend> {
     oracle: Arc<KeyOracle>,
 }
 
-/// Where a worker takes its calls from.
-enum Intake {
-    /// Its own queue: the dispatcher picks the worker.
-    Own(std_mpsc::Receiver<WorkerRequest>),
-    /// One queue for every worker of the pool: an idle one takes the call.
-    Shared(Arc<Mutex<std_mpsc::Receiver<WorkerRequest>>>),
-}
-
-impl Intake {
-    fn recv(&self) -> Result<WorkerRequest, std_mpsc::RecvError> {
-        match self {
-            Self::Own(queue) => queue.recv(),
-            // The guard is dropped before the call is made.
-            Self::Shared(queue) => queue.lock().unwrap_or_else(PoisonError::into_inner).recv(),
-        }
-    }
-}
-
 struct WorkerPool<B: KvBackend> {
     direct: Option<DirectDispatch<B>>,
     senders: Vec<std_mpsc::SyncSender<WorkerRequest>>,
@@ -2119,13 +2101,6 @@ impl<B: KvBackend> WorkerPool<B> {
         }
         let mut senders = Vec::with_capacity(config.execution.concurrency);
         let mut workers = Vec::with_capacity(config.execution.concurrency);
-        // A queue per worker would hold a call behind a busy worker while others
-        // are idle, which a latency from the planned start must not contain.
-        let shared = (config.execution.precise_open_loop && !closed_loop).then(|| {
-            let (sender, queue) = std_mpsc::sync_channel(config.execution.queue_capacity.max(1));
-            senders.push(sender);
-            Arc::new(Mutex::new(queue))
-        });
         let per_worker_capacity = config
             .execution
             .queue_capacity
@@ -2137,13 +2112,7 @@ impl<B: KvBackend> WorkerPool<B> {
         let recorder = Arc::clone(thread_cpu);
         for worker_index in 0..config.execution.concurrency {
             let recorder = Arc::clone(&recorder);
-            let intake = if let Some(queue) = &shared {
-                Intake::Shared(Arc::clone(queue))
-            } else {
-                let (sender, queue) = std_mpsc::sync_channel::<WorkerRequest>(per_worker_capacity);
-                senders.push(sender);
-                Intake::Own(queue)
-            };
+            let (sender, receiver) = std_mpsc::sync_channel::<WorkerRequest>(per_worker_capacity);
             let backend = Arc::clone(backend);
             let oracle = Arc::clone(oracle);
             let config = Arc::clone(&config);
@@ -2153,7 +2122,7 @@ impl<B: KvBackend> WorkerPool<B> {
                 thread::Builder::new()
                     .name(format!("kv-research-worker-{worker_index}"))
                     .spawn(move || {
-                        while let Ok(request) = intake.recv() {
+                        while let Ok(request) = receiver.recv() {
                             let WorkerRequest {
                                 id,
                                 slot,
@@ -2198,6 +2167,7 @@ impl<B: KvBackend> WorkerPool<B> {
                         recorder.record_current_thread_exit();
                     })?,
             );
+            senders.push(sender);
         }
         drop(completion_tx);
         Ok(Self {
@@ -3153,25 +3123,9 @@ fn cell_gate(name: &str, line: &str) -> BackendResult<CellGate> {
     })
 }
 
-/// Wait for a planned arrival. Tokio's timer rounds up to a millisecond; a
-/// precise wait leaves it two milliseconds early and blocks this dispatch thread
-/// for the rest. The runtime's own threads drive the calls in flight.
-async fn wait_for_arrival(due: Instant, precise: bool) {
-    if !precise {
-        return sleep_until(TokioInstant::from_std(due)).await;
-    }
-    if let Some(early) = due
-        .checked_sub(Duration::from_millis(2))
-        .filter(|early| *early > Instant::now())
-    {
-        sleep_until(TokioInstant::from_std(early)).await;
-    }
-    thread::sleep(due.saturating_duration_since(Instant::now()));
-}
-
 /// Let this thread's sleeps end on time: Linux delays them by up to 50 µs to
-/// batch wakeups. Best effort: without it the calls are dispatched later by as
-/// much, which their `scheduling` time shows.
+/// batch wakeups. Best effort: without it paced calls start later by as much,
+/// which their `scheduling` time shows.
 fn tighten_timer_slack() {
     let Ok(thread) = std::fs::read_link("/proc/thread-self") else {
         return;
@@ -3506,8 +3460,15 @@ async fn run_client_phase<B: KvBackend>(
     let mut sweep_cursor = 0;
     match config.execution.mode {
         ExecutionMode::ClosedLoop | ExecutionMode::Interference => {
+            // Paced: this thread's one caller has its own share of a schedule.
+            let paced = config.execution.paced_ops_per_second;
+            if paced.is_some() {
+                tighten_timer_slack();
+            }
             while scheduled_index < count {
-                if phase_end.is_some_and(|end| Instant::now() >= end) {
+                // A paced caller that is late still makes every call planned
+                // inside the window.
+                if paced.is_none() && phase_end.is_some_and(|end| Instant::now() >= end) {
                     window_ended = true;
                     break;
                 }
@@ -3564,12 +3525,27 @@ async fn run_client_phase<B: KvBackend>(
                     }
                     continue;
                 }
+                let due = paced.map(|rate| {
+                    schedule.epoch + Duration::from_secs_f64(scheduled_index as f64 / rate)
+                });
+                if let Some(due) = due {
+                    if phase_end.is_some_and(|end| due >= end) {
+                        window_ended = true;
+                        break;
+                    }
+                    // Nothing is in flight here, so only this caller waits.
+                    thread::sleep(due.saturating_duration_since(Instant::now()));
+                }
                 let work = if sweep_keys {
                     client_sweep_item(generator, &mut sweep_cursor, schedule)?
                 } else {
                     generator.next_item()?
                 };
-                let scheduled = duration_ns(origin.elapsed());
+                // Latency counts from the planned start of a paced call.
+                let scheduled = duration_ns(match due {
+                    Some(due) => due.saturating_duration_since(origin),
+                    None => origin.elapsed(),
+                });
                 reporter.offered(phase, work.operation.as_str(), work.keys.len() as u64);
                 if Instant::now() >= next_snapshot {
                     reporter.snapshot()?;
@@ -3622,20 +3598,7 @@ async fn run_client_phase<B: KvBackend>(
                 .execution
                 .offered_ops_per_second
                 .ok_or_else(|| invalid("open-loop rate missing"))?;
-            let precise = config.execution.precise_open_loop;
-            if precise {
-                tighten_timer_slack();
-            }
             while scheduled_index < count {
-                // Completions wait in the channel while this thread blocks for
-                // an arrival; their workers take no call meanwhile.
-                while precise && let Ok(completion) = pool.completions.try_recv() {
-                    if let Err(error) = pool.record_completion(completion, reporter).await {
-                        let _ = pool.record_unknown_pending(reporter).await;
-                        pool.shutdown(false);
-                        return Err(error);
-                    }
-                }
                 if Instant::now() >= deadline {
                     phase_expired = true;
                     break;
@@ -3652,7 +3615,7 @@ async fn run_client_phase<B: KvBackend>(
                     break;
                 }
                 tokio::select! {
-                    () = wait_for_arrival(due, precise) => {},
+                    () = sleep_until(TokioInstant::from_std(due)) => {},
                     () = sleep_until(TokioInstant::from_std(next_snapshot)) => {
                         reporter.snapshot()?;
                         next_snapshot = Instant::now() + Duration::from_secs(1);
@@ -4674,7 +4637,7 @@ async fn run_cells<B: KvBackend>(
                         cell.name
                     )));
                 }
-                CellGate::Go(rate) => one.execution.offered_ops_per_second = rate,
+                CellGate::Go(rate) => one.execution.paced_ops_per_second = rate,
             }
         }
         let started_unix_s = unix_seconds();
@@ -4708,7 +4671,7 @@ async fn run_cells<B: KvBackend>(
         if let Some(distribution) = &cell.distribution {
             result["distribution"] = serde_json::to_value(distribution)?;
         }
-        if let Some(rate) = one.execution.offered_ops_per_second {
+        if let Some(rate) = one.execution.paced_ops_per_second {
             result["offered_ops_per_second"] = serde_json::json!(rate);
         }
         result["mix"] = serde_json::to_value(&cell.mix)?;

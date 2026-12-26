@@ -166,7 +166,7 @@ fn config() -> RunConfig {
             offered_ops_per_second: None,
             caller_dispatch: false,
             generator_stream: 0,
-            precise_open_loop: false,
+            paced_ops_per_second: None,
         },
         phases: PhaseConfig {
             preload_batch: None,
@@ -244,11 +244,11 @@ fn cells_validate_each_cell_and_budget_every_cells_calls() {
 }
 
 #[test]
-fn a_cell_with_a_rate_is_a_precise_open_loop_and_only_it() {
+fn a_cell_with_a_rate_is_paced_with_a_caller_per_shard_and_only_it() {
     let mut run = config();
     run.execution.queue_capacity = 64;
     run.execution.concurrency = 64;
-    run.execution.client_shards = Some(64);
+    run.execution.client_shards = Some(16);
     run.execution.caller_dispatch = true;
     run.phases.warmup_operations = 0;
     run.phases.measurement_operations = 1_000_000;
@@ -276,19 +276,18 @@ fn a_cell_with_a_rate_is_a_precise_open_loop_and_only_it() {
     run.validate().unwrap();
 
     let one = run.cell_config(&closed);
-    assert_eq!(one.execution.mode, ExecutionMode::ClosedLoop);
-    assert!(one.execution.caller_dispatch && !one.execution.precise_open_loop);
-    assert_eq!(one.execution.client_shards, Some(64));
+    assert_eq!(one.execution.paced_ops_per_second, None);
+    assert_eq!(one.execution.client_shards, Some(16));
     assert!(matches!(
         one.workload.distribution,
         KeyDistribution::Uniform
     ));
 
     let one = run.cell_config(&offered);
-    assert_eq!(one.execution.mode, ExecutionMode::OpenLoop);
-    assert_eq!(one.execution.offered_ops_per_second, Some(500.0));
-    assert!(!one.execution.caller_dispatch && one.execution.precise_open_loop);
-    assert_eq!(one.execution.client_shards, Some(4));
+    assert_eq!(one.execution.mode, ExecutionMode::ClosedLoop);
+    assert_eq!(one.execution.paced_ops_per_second, Some(500.0));
+    assert!(one.execution.caller_dispatch);
+    assert_eq!(one.execution.client_shards, Some(64));
     assert!(matches!(
         one.workload.distribution,
         KeyDistribution::Zipf { .. }

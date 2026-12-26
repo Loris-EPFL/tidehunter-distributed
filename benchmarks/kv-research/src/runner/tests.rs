@@ -2693,6 +2693,53 @@ async fn a_cell_with_a_rate_measures_latency_from_the_planned_start() {
     assert!(response >= 3_000_000, "{response}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_paced_call_counts_from_its_planned_start() {
+    let guard = result_directory("cells-late");
+    let output = guard.path().join("result");
+    let mut config = read_test_config();
+    config.phases.preload = true;
+    // Two callers of 50 ms calls can make 40 calls a second; 200 are planned.
+    config.phases.cells = vec![crate::config::CellConfig {
+        name: "late".to_owned(),
+        concurrency: 2,
+        seconds: 1,
+        mix: crate::config::OperationMix {
+            read: 100,
+            ..crate::config::OperationMix::default()
+        },
+        batch_size: None,
+        group: None,
+        distribution: None,
+        offered_ops_per_second: Some(100.0),
+    }];
+    config.dataset.keys = 8;
+    config.execution.concurrency = 2;
+    config.execution.queue_capacity = 8;
+    // Counted from the planned start, as the latency is.
+    config.execution.request_timeout_ms = 10_000;
+    config.phases.measurement_operations = 100_000;
+    config.limits.max_operations = 300_000;
+    let backend = InterferenceBackend {
+        inner: Arc::new(MemoryBackend::new(false, false)),
+        read_delay: Duration::from_millis(50),
+        put_delay: Duration::ZERO,
+        active: Arc::new(AtomicUsize::new(0)),
+    };
+    run(backend, config, &output, prometheus::Registry::new())
+        .await
+        .unwrap();
+    let cells: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(output.join("cells.json")).unwrap()).unwrap();
+    // Every planned call is made, the late ones after the window.
+    assert_eq!(cells[0]["succeeded"], 100);
+    let longest = cells[0]["distributions"]["read.response.success"]["max_ns"]
+        .as_u64()
+        .unwrap();
+    // The last call of each caller was planned near 1 s and ends near 2.5 s.
+    assert!(longest >= 1_000_000_000, "{longest}");
+}
+
 #[tokio::test]
 async fn a_failed_call_stops_its_cell_and_leaves_no_rate() {
     let guard = result_directory("cells-failure");
