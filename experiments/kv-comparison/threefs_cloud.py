@@ -326,7 +326,7 @@ def watch(run, vms, delete, out):
                 newest = max((line.split() for line in found.splitlines() if "gs://" in line),
                              key=lambda fields: fields[1])
                 _, stage = storage("cat", f"{mailbox_url(run)}/results/report.json")
-                _, fill = storage("cat", f"{mailbox_url(run)}/results/progress-fill-4096.json")
+                _, fill = storage("cat", f"{mailbox_url(run)}/results/progress-fill-4096-4096.json")
                 print(f"{newest[1]} {newest[2].split('/box/')[-1]} {stage.strip()[-300:]} {fill.strip()[:300]}",
                       flush=True)
             if found_reason := ended(run, vms, listing):
