@@ -132,7 +132,9 @@ pub async fn run<B: KvBackend>(
     // here, so every read compares one word and never regenerates a payload.
     // A fill of a part of the keys records only those, and its cells read all.
     if !config.qualification_only
-        && (!config.phases.preload || config.phases.key_range.is_some())
+        && (!config.phases.preload
+            || config.phases.key_range.is_some()
+            || config.phases.preload_start > 0)
         && (config.workload.mix.read > 0 || config.workload.mix.get_many > 0)
     {
         oracle.prepare_values(&namespace, config.seed, &config.dataset);
@@ -1475,6 +1477,7 @@ async fn preload<B: KvBackend>(
         _ => 1,
     };
     let [first, end] = config.phases.key_range.unwrap_or([0, config.dataset.keys]);
+    let first = first.max(config.phases.preload_start / step as u64 * step as u64);
     for id in (first..end).step_by(step) {
         if Instant::now() >= deadline {
             expired = true;
@@ -1509,7 +1512,7 @@ async fn preload<B: KvBackend>(
             keys: (id..end.min(id + step as u64)).collect(),
         };
         let scheduled = duration_ns(origin.elapsed());
-        reporter.offered(phase, work.operation.as_str(), 1);
+        reporter.offered(phase, work.operation.as_str(), work.keys.len() as u64);
         if let Err(work) = pool.try_dispatch(work, phase, scheduled, deadline, false, None) {
             preparation_failed = true;
             reporter

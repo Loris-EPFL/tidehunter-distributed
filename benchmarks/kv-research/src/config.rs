@@ -258,6 +258,11 @@ pub struct PhaseConfig {
     /// absent: one put for each key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preload_batch: Option<usize>,
+    /// First key the preload writes, rounded down to a whole batch. The keys
+    /// before it must already hold the values of this namespace and seed, from
+    /// an earlier preload that stopped.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub preload_start: u64,
     /// Two client machines on one dataset: the fill or read-back of this
     /// client covers only these logical ids, `[first, end)`. Reads still check
     /// every key, because values are a function of the id.
@@ -691,6 +696,11 @@ impl RunConfig {
             return invalid(
                 "key_namespace_hex requires 32 lowercase hex digits and preload or full existing-data verification",
             );
+        }
+        if self.phases.preload_start > self.dataset.keys
+            || (!self.phases.preload && self.phases.preload_start != 0)
+        {
+            return invalid("phases.preload_start is at most dataset.keys and needs preload");
         }
         if self.phases.verify_existing_dataset
             && (self.phases.preload

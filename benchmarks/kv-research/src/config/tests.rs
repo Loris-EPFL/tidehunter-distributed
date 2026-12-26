@@ -169,6 +169,7 @@ fn config() -> RunConfig {
         },
         phases: PhaseConfig {
             preload_batch: None,
+            preload_start: 0,
             key_range: None,
             cell_gate_stdio: false,
             preload: true,
