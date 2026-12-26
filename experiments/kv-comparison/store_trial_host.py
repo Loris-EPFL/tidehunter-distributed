@@ -514,7 +514,10 @@ def compaction(request):
                 raw[name] = value
                 if "running" in name:
                     running += float(value)
-        idle = running == 0
+        # Regions that split, merge or move are unfinished work too.
+        operators = http_json(f"{request['pd_address']}:2379", "/pd/api/v1/operators") or []
+        raw["pd_operators"] = len(operators)
+        idle = running == 0 and not operators
     elif kind == "aerospike":
         namespace = f"namespace/{aerospike_store.NAMESPACE}"
         service_port = aerospike_store.port(aerospike_store.SERVICE_PORT, request["host"],

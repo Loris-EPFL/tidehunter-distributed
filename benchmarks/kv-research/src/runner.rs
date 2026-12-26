@@ -3992,6 +3992,11 @@ async fn execute_item<B: KvBackend>(
                                 read_marks.first().copied().unwrap_or_default(),
                             ),
                         };
+                    if absent && !valid {
+                        backend
+                            .diagnose_missing(work.keys[0], key_bytes_vec[0].as_ref())
+                            .await;
+                    }
                     let returned_bytes = value.as_ref().map_or(0, |v| v.len() as u64);
                     let outcome = if operation == OperationKind::MissingRead {
                         if absent {
@@ -4036,6 +4041,17 @@ async fn execute_item<B: KvBackend>(
                                 ),
                             });
                     let valid = valid_count && valid_values;
+                    if !valid
+                        && let Some(index) = values.iter().position(Option::is_none)
+                        && let (Some(id), Some(key)) =
+                            (work.keys.get(index), key_bytes_vec.get(index))
+                        && !oracle.absence_allowed(
+                            *id,
+                            read_marks.get(index).copied().unwrap_or_default(),
+                        )
+                    {
+                        backend.diagnose_missing(*id, key.as_ref()).await;
+                    }
                     (
                         values
                             .iter()

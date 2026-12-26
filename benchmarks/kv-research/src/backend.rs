@@ -388,6 +388,12 @@ pub trait KvBackend: Send + Sync + 'static {
         self.get(key)
     }
 
+    /// Evidence about a read that found no value where one was written. The
+    /// read stays an error: nothing here changes its verdict.
+    fn diagnose_missing(&self, _id: u64, _key: &[u8]) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
     fn traced_get_many(
         &self,
         keys: &[Bytes],

@@ -25,6 +25,8 @@ SUM_FIELDS = ("offered", "completed", "succeeded", "rejected",
               "timeouts_or_unknown_mutations", "errors_or_wrong_values")
 # Of `report::Histogram`: 2^7 buckets per power of two.
 SUB_BUCKET_BITS = 7
+# How long the other client goes on after one failed.
+FAILURE_GRACE_SECONDS = 90
 # What the client needs of the case's environment on either machine.
 LIBRARY_VARIABLES = ("LD_LIBRARY_PATH", "FDB_CLIENT_LIB_DIR", "FDB_CLIENT_LIB_PATH")
 
@@ -308,6 +310,7 @@ def run(machines, config, directory, deadline_seconds, watch, environment, poll_
                 clients.append(Client(machine, part, [log, second][index], environment, events, index))
             end = time.monotonic() + deadline_seconds + 120
             checked = 0.0
+            failed_at = None
             while any(client.process.poll() is None for client in clients):
                 try:
                     index, cell = events.get(timeout=0.2)
@@ -319,8 +322,12 @@ def run(machines, config, directory, deadline_seconds, watch, environment, poll_
                     if ready == {i for i in range(2) if cell in planned[i]}:
                         for i in sorted(ready):
                             clients[i].go(cell)
+                # The other client would wait at the next gate for ever, but may
+                # still be writing what it saw of a failure.
                 if any(client.process.poll() not in (None, 0) for client in clients):
-                    break  # the other client would wait at the next gate for ever
+                    failed_at = failed_at or time.monotonic()
+                    if time.monotonic() - failed_at >= FAILURE_GRACE_SECONDS:
+                        break
                 if time.monotonic() >= end:
                     raise RuntimeError("the fill or a cell was too slow for the case deadline")
                 if time.monotonic() - checked >= poll_seconds:

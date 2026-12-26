@@ -107,6 +107,11 @@ pub struct TikvBackend {
     /// How long one call may keep repeating a refused request: less than its
     /// deadline, so the refusal itself is what the run reports.
     refusal_limit: Duration,
+    /// To open another client and ask PD about a key that was not found.
+    pd_endpoints: Vec<String>,
+    pd_api_endpoints: Vec<String>,
+    http: HttpClient,
+    request_timeout: Duration,
 }
 
 /// Client instances, so as many gRPC channels to each store: the Rust client
@@ -278,6 +283,10 @@ impl TikvBackend {
             },
             refusals: Refusals::default(),
             refusal_limit: Duration::from_millis(options.request_timeout_ms) * 4 / 5,
+            pd_endpoints: options.pd_endpoints,
+            pd_api_endpoints: api_endpoints,
+            http,
+            request_timeout: Duration::from_millis(options.request_timeout_ms),
         })
     }
 }
@@ -293,6 +302,52 @@ impl KvBackend for TikvBackend {
 
     async fn get(&self, key: &[u8]) -> BackendResult<Option<Bytes>> {
         Ok(unless_busy!(self, self.client().get(key.to_vec()))?.map(Bytes::from))
+    }
+
+    /// Read the key ten times over a minute, with the pooled clients in turn
+    /// and with a new one that has no region cached, beside what PD says of its
+    /// region. Printed to stderr; the caller's error stands.
+    async fn diagnose_missing(&self, id: u64, key: &[u8]) {
+        let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+        let fresh = RawClient::new_with_config(
+            self.pd_endpoints.clone(),
+            Config::default().with_timeout(self.request_timeout),
+        )
+        .await;
+        for attempt in 1..=10 {
+            let unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+            let pooled = self.client().get(key.to_vec()).await;
+            let pooled = pooled.map(|value| value.map(|value| value.len()));
+            let new = match &fresh {
+                Ok(client) => format!(
+                    "{:?}",
+                    client
+                        .get(key.to_vec())
+                        .await
+                        .map(|value| value.map(|value| value.len()))
+                ),
+                Err(error) => format!("no client: {error}"),
+            };
+            let path = format!("region/key/{hex}?format=hex");
+            let region = match pd_json(&self.http, &self.pd_api_endpoints, &path).await {
+                Ok(region) => serde_json::json!({
+                    "id": region["id"], "epoch": region["epoch"], "leader": region["leader"],
+                    "start_key": region["start_key"], "end_key": region["end_key"],
+                })
+                .to_string(),
+                Err(error) => error.to_string(),
+            };
+            let operators = match pd_json(&self.http, &self.pd_api_endpoints, "operators").await {
+                Ok(found) => found.as_array().map_or(0, Vec::len).to_string(),
+                Err(error) => error.to_string(),
+            };
+            eprintln!(
+                "missing-key id={id} key={hex} try={attempt} unix={unix:.3} pooled={pooled:?} new={new} region={region} pd_operators={operators}"
+            );
+            tokio::time::sleep(Duration::from_secs(6)).await;
+        }
     }
 
     async fn put(&self, key: Bytes, value: Bytes) -> BackendResult<()> {
