@@ -290,6 +290,12 @@ def _tidehunter_window():
              [store_trial.RECENT_READ], {"window_steps": True}, ()),)
 
 
+def _tidehunter_window_writes():
+    """`tidehunter-window` without its read arms, which its first run finished."""
+    return (("tidehunter-window", "tidehunter", keys_of("tidehunter", 4096),
+             [store_trial.RECENT_READ], {"window_steps": True, "no_read_arms": True}, ()),)
+
+
 def _window_steps(job):
     """One reopened session per arm and per memory cell, relocation on as
     beside the matrix's writes, and a last one whose read-back proves every
@@ -320,7 +326,7 @@ def _window_steps(job):
                                             "archive_queue_size": 64}},
          "cells": [{**found, "name": f"{found['name']}-{arm}-r{repeat}"}
                    for repeat in (1, 2) for found in reads]}
-        for arm, queues in WINDOW_READ_ARMS]
+        for arm, queues in ([] if job.get("no_read_arms") else WINDOW_READ_ARMS)]
     job["case_limit_seconds"] += sum(
         store_trial.case_seconds(job["keys"], job["fill_floor_keys_per_second"], again["cells"])
         for again in job["rereads"])
@@ -702,6 +708,7 @@ CUSTOM_CASES["index-ab-single"] = (4096, _index_ab_single)
 CUSTOM_CASES["tidehunter-main"] = (4096, _tidehunter_main)
 CUSTOM_CASES["tidehunter-tcp"] = (4096, _tidehunter_tcp)
 CUSTOM_CASES["tidehunter-window"] = (4096, _tidehunter_window)
+CUSTOM_CASES["tidehunter-window-2"] = (4096, _tidehunter_window_writes)
 CUSTOM_CASES["tidehunter-memory"] = (4096, _tidehunter_memory)
 # Valkey's servers, their memory and their share of the processors.
 CUSTOM_FLEET_FIELDS["tidehunter-memory"] = {

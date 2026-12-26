@@ -28,6 +28,7 @@
    "fair_store_matrix_tidehunter-main": "Approved by Main for the user (2026-12-26): TideHunter's main row over RDMA. Real spending of the whole store comparison stays at most USD 2500.",
    "fair_store_matrix_tidehunter-memory": "Approved by Main for the user (2026-12-26): TideHunter's reads from the page cache on Valkey's servers. Real spending of the whole store comparison stays at most USD 2500.",
    "fair_store_matrix_tidehunter-window": "Approved by Main for the user (2026-12-26): TideHunter's write window 2, 4 and 8, about USD 25. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_tidehunter-window-2": "Approved by Main for the user (2026-12-26 22:30): the write arms of the window fleet again, at most USD 30. Real spending of the whole store comparison stays at most USD 2500.",
    "fair_store_matrix_tidehunter-main-tuned": "Approved by Main for the user (2026-12-26): repeat with the write window and archive queues the window fleet found, at most USD 50. Real spending of the whole store comparison stays at most USD 2500.",
    "fair_store_matrix_tidehunter-large-tuned": "Approved by Main for the user (2026-12-26): repeat with the write window and archive queues the window fleet found, at most USD 50. Real spending of the whole store comparison stays at most USD 2500.",
    "fair_store_matrix_tidehunter-tcp-tuned": "Approved by Main for the user (2026-12-26): repeat with the write window and archive queues the window fleet found, at most USD 50. Real spending of the whole store comparison stays at most USD 2500.",
@@ -110,6 +111,10 @@
     "watch_stop_usd": 2500.0
    },
    "fair_store_matrix_tidehunter-window": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tidehunter-window-2": {
     "cap_usd": 2500.0,
     "watch_stop_usd": 2500.0
    },
