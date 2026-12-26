@@ -626,7 +626,11 @@ def _fleet_nvmet_fix(package, cfg, own, own_id, metadata):
 
 
 
-RDMA_CLIENT_MODULES = ('irdma', 'rdma_cm', 'rdma_ucm', 'nvme_fabrics', 'nvme_rdma')
+def _load_client_modules(deadline):
+    """Pair qualification loads these; a role-typed fleet's coordinator is not
+    in its pair, and without them it cannot open an RDMA or NVMe connection."""
+    for module in ('irdma', 'rdma_cm', 'rdma_ucm', 'nvme_fabrics', 'nvme_rdma'):
+        _call(['modprobe', module], deadline)
 
 
 def _fleet_guest(cfg, package, deadline, store, own, identity, metadata):
@@ -653,11 +657,7 @@ def _fleet_guest(cfg, package, deadline, store, own, identity, metadata):
                     "peer_ip": peer["rdma_ip"], "own_instance": own, "own_instance_id": own_id}
         _fleet_pair(package, pair_cfg, deadline)
     else:
-        # Pair qualification loads these; a role-typed fleet's coordinator is
-        # not in its pair, and without them it cannot open an RDMA or NVMe
-        # connection.
-        for module in RDMA_CLIENT_MODULES:
-            _call(['modprobe', module], deadline)
+        _load_client_modules(deadline)
     _fleet_cleanup(cfg['run_id'])
     _put(store, prefix + 'status.json', {**host_identity, 'complete': True,
                                          'cleanup_complete': True, 'pair': paired})
