@@ -321,6 +321,32 @@ fn explicit_archive_settings_win_over_the_rdma_default() {
 }
 
 #[test]
+fn the_queue_floor_is_that_of_eight_queues_and_absent_with_an_explicit_count() {
+    // (write queues, explicit archive queues, read cap, host CPUs, floor)
+    let cases = [
+        (4, None, None, 32, Some(8)),
+        (4, None, None, 6, Some(6)),
+        (4, None, None, 2, Some(4)),
+        (12, None, None, 32, Some(12)),
+        // A cap below the write queues must not lower the write controllers.
+        (4, None, Some(2), 32, Some(4)),
+        (4, None, Some(12), 32, Some(8)),
+        (4, Some(16), None, 32, None),
+        (4, Some(8), None, 32, None),
+    ];
+    for (write, explicit, cap, cpus, floor) in cases {
+        let mut config = config(geometry(write, 128));
+        config.archive_io_queues = explicit;
+        config.archive_read_io_cap = cap;
+        assert_eq!(
+            archive_queue_floor(&config, cpus),
+            floor,
+            "{write} write queues, explicit {explicit:?}, cap {cap:?}, {cpus} CPUs"
+        );
+    }
+}
+
+#[test]
 fn tcp_keeps_the_write_queue_count_at_depth_128() {
     let write = geometry(4, 32);
     assert_eq!(

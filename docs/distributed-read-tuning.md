@@ -54,7 +54,10 @@ reads for that long, but not the other owners' own rings.
   `archive_read_io_cap`; a low `queue_geometry.io_queues` alone does not.
 - Each archive controller of 16 queues of 64 takes 16 queue pairs and 1,024
   queue entries on its owner, twice as many as 8 queues of 64.
-- A kernel that grants fewer queues than asked fails the open. Set
+- A host or a target can grant fewer queues than asked. Without
+  `archive_io_queues`, the coordinator takes the granted count if it is at
+  least `max(queue_geometry.io_queues, min(8, CPUs))`, and logs it. With an
+  explicit `archive_io_queues`, or below that count, the open fails: set
   `archive_io_queues` to the granted count, and `queue_geometry.io_queues` too
   if it is higher.
 

@@ -89,6 +89,26 @@ pub(crate) fn archive_geometry(
     }
 }
 
+/// The fewest I/O queues a connect of this coordinator takes when it asked for
+/// more: those of the plan with [`FALLBACK_ARCHIVE_IO_QUEUES`], and no fewer
+/// than the write queues. So a host or a target that grants fewer queues than
+/// the default archive geometry asks for still opens. `None` with an explicit
+/// `archive_io_queues`: the open gets that count or fails.
+pub(crate) fn archive_queue_floor(config: &LiveClientConfig, host_cpus: usize) -> Option<u32> {
+    if config.archive_io_queues.is_some() {
+        return None;
+    }
+    let write = config.queue_geometry;
+    let fallback = archive_geometry(
+        write,
+        None,
+        None,
+        config.archive_read_io_cap,
+        Some(host_cpus.min(FALLBACK_ARCHIVE_IO_QUEUES as usize)),
+    );
+    Some(write.io_queues.max(fallback.io_queues))
+}
+
 /// Compute one archive open plan per owner and validate the coordinator's
 /// initiator MR/QP inequality with the extra-current and reconnect reserves.
 ///

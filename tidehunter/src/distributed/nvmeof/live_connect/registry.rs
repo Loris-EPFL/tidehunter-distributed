@@ -73,6 +73,9 @@ pub(super) struct RegistryInner {
     pub(super) mode: RegistryMode,
     /// The keep-alive every connect through this registry requests.
     pub(super) keep_alive_tmo: u32,
+    /// The fewest I/O queues a connect that asked for more accepts. Unset, a
+    /// controller must have the queues it asked for.
+    pub(super) io_queue_floor: std::sync::OnceLock<u32>,
     pub(super) _lock: File,
     /// Subsystems limited to the default in-capsule size, see [`InlineGate`].
     pub(super) write_capped: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -180,6 +183,14 @@ impl LiveConnectionRegistry {
         )
     }
 
+    /// Lets a connect that asks for more than `floor` I/O queues keep a
+    /// controller the host or target gave fewer, down to `floor`. Set once,
+    /// before the first connect.
+    pub(crate) fn accept_fewer_io_queues(&self, floor: u32) {
+        let first = self.inner.io_queue_floor.set(floor).is_ok();
+        debug_assert!(first, "the I/O queue floor of a registry was set twice");
+    }
+
     /// Test only: a second descriptor on the registry lock's open file
     /// description, standing in for the copy a forked child inherits.
     #[cfg(test)]
@@ -222,6 +233,7 @@ impl LiveConnectionRegistry {
                 udev_queue: udev_queue.to_owned(),
                 mode,
                 keep_alive_tmo,
+                io_queue_floor: std::sync::OnceLock::new(),
                 _lock: lock,
                 write_capped: Arc::default(),
                 admission: Mutex::new(()),

@@ -988,7 +988,10 @@ impl LiveController {
             }
         };
         match controller.verify_queue_geometry() {
-            Ok(()) => Ok(controller),
+            Ok(()) => {
+                controller.log_fewer_queues();
+                Ok(controller)
+            }
             Err(error) => Err(connect_error_after_cleanup(
                 error,
                 controller.disconnect_inner(Instant::now() + CLEANUP_TIMEOUT),
@@ -1574,10 +1577,26 @@ impl LiveController {
         self.record_queue_geometry(&self.pinned())?;
         self.verify()
     }
+    /// Say so when the host or the target gave fewer queues than asked.
+    fn log_fewer_queues(&self) {
+        let target = &self.resolver.target;
+        let asked = target.geometry.io_queues;
+        if let Some(&(queue_count, _)) = self.resolver.queue.get()
+            && queue_count <= asked
+        {
+            eprintln!(
+                "live NVMe controller {} ({}): {} of {asked} I/O queues granted; reads use those (`archive_io_queues` sets the count)",
+                self.resolver.name,
+                target.nqn,
+                queue_count - 1,
+            );
+        }
+    }
     /// Checks the geometry under `path` and keeps what it observed. Recorded
     /// once per controller lifetime: a reconnect creates a new resolver.
     fn record_queue_geometry(&self, path: &Path) -> io::Result<()> {
-        let observed = verify_queue_geometry(path, self.resolver.target.geometry)?;
+        let floor = self.registry.inner.io_queue_floor.get().copied();
+        let observed = verify_queue_geometry(path, self.resolver.target.geometry, floor)?;
         self.resolver
             .queue
             .set(observed)

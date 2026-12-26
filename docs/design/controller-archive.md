@@ -320,6 +320,14 @@ a typed configuration error. A configured `archive_read_io_cap` can only lower
 `io_a`: `io_a = min(io_a, configured_archive_read_io_cap)`. CPU queue count
 remains a soft preference.
 
+A host or a target can grant a controller fewer I/O queues than asked; the
+kernel then creates it with those. Without `archive_io_queues`, the coordinator
+keeps such a controller down to the queue floor,
+`max(io_read, min(8, CPUs, archive_read_io_cap))`, and logs the two counts. The
+budget was charged for the queues asked, so it still holds. With an explicit
+`archive_io_queues`, or below the floor, the connect fails. Write controllers
+ask at most the floor, so they keep the exact check.
+
 The default takes 16 queues only when all of this holds:
 
 - the coordinator inequalities above;

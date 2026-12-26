@@ -1653,6 +1653,12 @@ impl RemoteDatabase {
                 .map_err(|error| {
                     LocalDbError::with_kind(error.kind(), format!("connection registry: {error}"))
                 })?;
+            if let Some(floor) = super::tcp::live_archive::archive_queue_floor(
+                &config.live_nvme,
+                crate::parallelism::available(),
+            ) {
+                registry.accept_fewer_io_queues(floor);
+            }
             let clients = config
                 .endpoints
                 .len()

@@ -138,7 +138,7 @@ fn queue_geometry_admission_requires_exact_readable_kernel_attributes() {
     std::fs::write(path.join("queue_count"), "5\n").unwrap();
     std::fs::write(path.join("sqsize"), "127\n").unwrap();
     assert_eq!(
-        verify_queue_geometry(path, LiveQueueGeometry::default()).unwrap(),
+        verify_queue_geometry(path, LiveQueueGeometry::default(), None).unwrap(),
         (5, 127)
     );
     for (geometry, count, size) in [
@@ -154,11 +154,11 @@ fn queue_geometry_admission_requires_exact_readable_kernel_attributes() {
     ] {
         std::fs::write(path.join("queue_count"), count).unwrap();
         std::fs::write(path.join("sqsize"), size).unwrap();
-        verify_queue_geometry(path, geometry).unwrap();
+        verify_queue_geometry(path, geometry, None).unwrap();
     }
 
     std::fs::write(path.join("queue_count"), "17\n").unwrap();
-    let refused = verify_queue_geometry(path, LiveQueueGeometry::default()).unwrap_err();
+    let refused = verify_queue_geometry(path, LiveQueueGeometry::default(), None).unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::InvalidData, "{refused}");
     for setting in ["queue_geometry.io_queues", "archive_io_queues"] {
         assert!(
@@ -169,25 +169,83 @@ fn queue_geometry_admission_requires_exact_readable_kernel_attributes() {
     std::fs::write(path.join("queue_count"), "5\n").unwrap();
     std::fs::write(path.join("sqsize"), "31\n").unwrap();
     assert_eq!(
-        verify_queue_geometry(path, LiveQueueGeometry::default())
+        verify_queue_geometry(path, LiveQueueGeometry::default(), None)
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidData
     );
     std::fs::write(path.join("sqsize"), "not-a-number\n").unwrap();
     assert_eq!(
-        verify_queue_geometry(path, LiveQueueGeometry::default())
+        verify_queue_geometry(path, LiveQueueGeometry::default(), None)
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidData
     );
     std::fs::remove_file(path.join("sqsize")).unwrap();
     assert_eq!(
-        verify_queue_geometry(path, LiveQueueGeometry::default())
+        verify_queue_geometry(path, LiveQueueGeometry::default(), None)
             .unwrap_err()
             .kind(),
         io::ErrorKind::NotFound
     );
+}
+
+/// A host or a target can grant fewer I/O queues than asked: the kernel then
+/// creates the controller with fewer. Above the floor such a controller is kept.
+#[test]
+fn fewer_granted_queues_are_kept_down_to_the_floor() {
+    let temp = tempdir::TempDir::new("granted-queues").unwrap();
+    let target = LiveConnectTarget {
+        nqn: "nqn.2026-01.test:archive".into(),
+        uuid: [1; 16],
+        nsid: 1,
+        bytes: 4096,
+        block_size: 4096,
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: NvmeofTransport::Tcp,
+        geometry: LiveQueueGeometry {
+            io_queues: 16,
+            queue_size: 64,
+        },
+    };
+    std::fs::write(temp.path().join("sqsize"), "63\n").unwrap();
+    for (name, floor, granted, kept) in [
+        ("floor", Some(8), 8, true),
+        ("above", Some(8), 12, true),
+        ("all", Some(8), 16, true),
+        ("below", Some(8), 7, false),
+        ("more", Some(8), 17, false),
+        ("explicit", None, 12, false),
+        ("explicit-all", None, 16, true),
+    ] {
+        let registry =
+            LiveConnectionRegistry::open(&temp.path().join(name), RegistryMode::Retire).unwrap();
+        if let Some(floor) = floor {
+            registry.accept_fewer_io_queues(floor);
+        }
+        std::fs::write(
+            temp.path().join("queue_count"),
+            format!("{}\n", granted + 1),
+        )
+        .unwrap();
+        let controller = LiveController::deleted_for_test(&registry, temp.path(), &target).unwrap();
+        let checked = controller.record_queue_geometry(temp.path());
+        assert_eq!(
+            checked.is_ok(),
+            kept,
+            "floor {floor:?}, granted {granted}: {checked:?}"
+        );
+        // The evidence shows the queues the controller has, not those asked.
+        assert_eq!(
+            controller
+                .resolver()
+                .evidence()
+                .map(|evidence| evidence.queue_count),
+            kept.then_some(granted + 1),
+            "floor {floor:?}, granted {granted}"
+        );
+    }
 }
 
 #[test]
