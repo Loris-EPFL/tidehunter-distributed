@@ -3084,27 +3084,78 @@ async def _finish_campaign(config, parent, path, store, execute, output, error):
         raise
 
 
+# The operator's login expires at times nobody can tell, and is renewed by hand.
+# Export and deletion after a fleet's end wait for it this long.
+LOGIN_WAIT_SECONDS = 3600
+LOGIN_RETRY_SECONDS = 15
+
+
+def _login_works():
+    """Whether the operator's login gives a token; the token is not kept."""
+    try:
+        gcp_api.local_token(PROJECT)
+    except subprocess.SubprocessError:
+        return False
+    return True
+
+
+async def _across_login(what, operation, until, *, works=_login_works,
+                        pause=LOGIN_RETRY_SECONDS):
+    """Run `operation()`, and once more after each failure that left the login
+    dead, until `until`. One attempt at a time; a failure with a working login
+    is the operation's own. No `until`: the store needs no login."""
+    if not until:
+        return await operation()
+    while True:
+        while not await _blocking(works):
+            if time.time() >= until:
+                break
+            print(f'login expired: {what} waits for a new one', file=sys.stderr, flush=True)
+            await asyncio.sleep(pause)
+        try:
+            return await operation()
+        except Exception as error:
+            if time.time() >= until or await _blocking(works):
+                raise
+            print(f'login expired during {what}, which is tried again: {error}'[:500],
+                  file=sys.stderr, flush=True)
+
+
 async def _finish_campaign_body(config, parent, path, store, execute, output, error):
     """Use early teardown only after a terminal, durably bound export."""
     failures = [error] if error is not None else []
+    # Only the delegated store reaches the cloud with the operator's login.
+    until = time.time() + LOGIN_WAIT_SECONDS if isinstance(store, DelegatedArtifacts) else 0
+
+    def outlive():
+        # Offline transfers must not end before the login is back.
+        if until:
+            store.deadline = max(store.deadline, until + 7200)
 
     async def cleanup():
         if parent.get('lease_token'):
             try:
-                await _cleanup_joined(config, parent, path, store, execute)
+                outlive()
+                await _across_login(
+                    'deletion', lambda: _cleanup_joined(config, parent, path, store, execute), until)
             except BaseException as exc:
                 failures.append(exc)
 
     async def collect():
+        outlive()
         try:
-            await _blocking(_collect_qualification, store, parent['children'], output)
+            await _across_login(
+                'export', lambda: _blocking(_collect_qualification, store, parent['children'], output),
+                until)
         except BaseException as exc:
             failures.append(exc)
         if 'fleet' in parent['children']:
             try:
                 fleet_state = parent['children']['fleet']
                 saved = _restore_inventory(fleet_state['run_id'], output)
-                await _blocking(_collect, store, fleet_state['run_id'], output, saved)
+                await _across_login(
+                    'export', lambda: _blocking(_collect, store, fleet_state['run_id'], output, saved),
+                    until)
                 for key, expected in fleet_state.get('terminal_export', {}).items():
                     actual = saved.get(key)
                     if actual is None or any(actual[field] != expected[field] for field in ('generation', 'size', 'sha256')):
