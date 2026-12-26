@@ -709,6 +709,28 @@ CUSTOM_FLEET_FIELDS["tidehunter-memory"] = {
     "owner_memory_mib": PAGE_CACHE_OWNER_MIB, "owner_cpus": store_trial.SERVER_CPUS}
 
 
+# `(target_inflight, archive_io_queues)` from `tidehunter-window`, for the
+# repeats labelled with them and for TideHunter's small sizes; `None` until it
+# has shown more than 10% on writes or reads (Main).
+TUNED = None
+TUNED_REPEATS = ("tidehunter-main", "tidehunter-large", "tidehunter-tcp")
+TUNED_SIZES = ("tidehunter-1k", "tidehunter-256")
+if TUNED:
+    CUSTOM_CASES.update({f"{name}-tuned": CUSTOM_CASES[name] for name in TUNED_REPEATS})
+    CUSTOM_FLEET_FIELDS.update({f"{name}-tuned": CUSTOM_FLEET_FIELDS[name]
+                                for name in TUNED_REPEATS if name in CUSTOM_FLEET_FIELDS})
+
+
+def _tuned(job, settings):
+    """Every session of `job` with the write window and archive queues of
+    `settings`; the engine is the same."""
+    window, queues = settings
+    for again in job["rereads"]:
+        again["archive_io_queues"] = queues
+        again["remote_overrides"] = {"target_inflight": window,
+                                     "live_nvme": {"max_inflight_bytes": WINDOW_INFLIGHT_BYTES}}
+
+
 def custom_jobs(selection, name):
     import store_trial_case
     value_size, cases = CUSTOM_CASES[name]
@@ -716,9 +738,11 @@ def custom_jobs(selection, name):
     for label, store, keys, cells, extra, more_queues in cases():
         size = extra.get("value_size", value_size)
         # A tuning case has no cells of its own: its sweep brings them.
+        if name.endswith("-tuned"):
+            label = f"{label}-tuned"
         job = store_trial_case.make_job(selection, f"C{size}-{label}", store, size, keys,
                                         cells or [store_trial.RECENT_READ])
-        if name in SIZE_CASES:
+        if name.removesuffix("-tuned") in SIZE_CASES:
             job["settings_override"] = {**SIZE_SETTINGS.get(store, {}), **job["settings_override"]}
             if store == "tikv":
                 job["clients"] = 2
@@ -751,6 +775,8 @@ def custom_jobs(selection, name):
         if more_queues:
             job["rereads"].append({"archive_io_queues": MEMORY_QUEUES, "queues": MEMORY_QUEUES,
                                    "cells": list(more_queues)})
+        if TUNED and (name.endswith("-tuned") or name in TUNED_SIZES):
+            _tuned(job, TUNED)
         jobs.append(job)
     return jobs
 
