@@ -25,6 +25,7 @@ import fair_campaign
 import manual_campaign
 import next_fleet_campaign as campaign
 import next_fleet_preflight as checks
+import shipped_images
 
 
 def emit(selection, repo, package, launch, output, spent_usd):
@@ -38,6 +39,9 @@ def emit(selection, repo, package, launch, output, spent_usd):
     revision = source.get("revision")
     if source.get("dirty") or receipt.get("source_revision") != revision:
         raise ValueError("package source is dirty or its revision metadata differs")
+    stores = campaign.FLEET_BY_SELECTION[selection].get("stores", ())
+    if missing := shipped_images.missing_images(stores, package / "package"):
+        raise ValueError("server images are missing: " + "; ".join(missing))
     spec = fair_campaign.cloud_spec(selection)
     fair_campaign.admit_guest_spec(spec)
     budget = {**fair_campaign.fair_budget_document(selection=selection)["campaign"],

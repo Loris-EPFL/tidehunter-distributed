@@ -83,6 +83,12 @@ def rehearsal_annotation(nvmet_srcversion):
     return {'schema_version': REHEARSAL_SCHEMA, 'gaps': gaps}
 
 
+# Comparison images the golden image holds in another version than the one the
+# stores now run; the run's version comes with its package (shipped_images.py).
+GOLDEN_IMAGES = {"garnet": "ghcr.io/microsoft/garnet:2.2.5@sha256:"
+                           "ef84a729cc054b048d8ed17113475890dc6389a8ea8725c34771efe785841137"}
+
+
 def required_containers(*, focused=False):
     if focused:
         root = Path(__file__).resolve().parent.parent / 'kv-comparison'
@@ -94,7 +100,7 @@ def required_containers(*, focused=False):
                    and any(isinstance(target, ast.Name) and target.id == 'IMAGES' for target in node.targets)]
     if len(assignments) != 1:
         raise ValueError('comparison image inventory is ambiguous')
-    comparison = ast.literal_eval(assignments[0].value)
+    comparison = {**ast.literal_eval(assignments[0].value), **GOLDEN_IMAGES}
     monitoring = json.loads((root / 'observability' / 'images.lock.json').read_text())['images']
     return set(comparison.values()) | {entry['image'] for entry in monitoring.values()}
 

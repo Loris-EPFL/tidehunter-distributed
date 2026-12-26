@@ -392,7 +392,7 @@ def main():
         help='statically admitted nvmet kernel fix prefix; the campaign reseal uses '
              'checkpoint-work/benchmark-results/pinned-artifacts/nvmet-fix (nvmet.ko '
              'SHA-256 5ba7b96c...) and a campaign package without it is refused')
-    parser.add_argument('--server-image', action='append', default=[], choices=['aerospike'],
+    parser.add_argument('--server-image', action='append', default=[], choices=['aerospike', 'garnet'],
                         help='put this server image into the package (docker save)')
     parser.add_argument('--admit-transfer', action='store_true')
     parser.add_argument('--manual-allow-dirty', action='store_true',

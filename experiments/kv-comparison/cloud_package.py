@@ -996,6 +996,9 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
     if "aerospike" in server_images:
         import aerospike_store
         aerospike_store.save_image(output / aerospike_store.ARCHIVE)
+    if "garnet" in server_images:
+        import shipped_images
+        shipped_images.save(shipped_images.GARNET, output / shipped_images.GARNET.archive)
     if case_packages is not None or case_binaries is not None:
         if not focused or focused_valkey:
             raise ValueError("Q0 case binaries require a focused TideHunter package")

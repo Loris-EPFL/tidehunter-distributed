@@ -10,6 +10,7 @@ import gcp_runtime  # on the path once the campaign modules are imported
 import store_matrix
 import store_trial
 import store_trial_case
+import shipped_images
 import store_trial_host
 
 FLOORS = {**store_trial.limits(), "client_cpus": 16}
@@ -154,19 +155,32 @@ class Matrix(unittest.TestCase):
         atomic = {name for name, plan in store_trial.STORES.items() if plan["atomic_batches"]}
         self.assertEqual(atomic, {"tidehunter", "tidehunter-tcp", "tidehunter-single"})
 
-    def test_the_process_count_with_the_highest_rate_is_taken(self):
+    def test_the_process_count_with_the_highest_rate_over_the_four_cells_is_taken(self):
         with tempfile.TemporaryDirectory() as temporary:
             cases = Path(temporary)
             sweep = {f"C4096-valkey-p{count}": count for count in (1, 2, 4)}
-            for name, rates, status in (("p1", (100, 100), "completed"),
-                                        ("p2", (400, 100), "completed"),
-                                        ("p4", (900, 900), "failed")):
-                directory = cases / f"C4096-valkey-{name}"
-                directory.mkdir()
-                (directory / "receipt.json").write_text(json.dumps({"status": status, "cells": [
-                    {"name": f"c{i}", "succeeded": rate, "exposure_ns": 10**9}
-                    for i, rate in enumerate(rates)]}))
+            cells = store_trial_case.PROCESS_CELLS
+
+            def write(count, rate, other=1, status="completed", names=cells):
+                directory = cases / f"C4096-valkey-p{count}"
+                directory.mkdir(exist_ok=True)
+                rows = [{"name": f"{name}-p{count}", "succeeded": rate, "exposure_ns": 10**9}
+                        for name in names]
+                rows.append({"name": f"read-c16-p{count}", "succeeded": other,
+                             "exposure_ns": 10**9})
+                (directory / "receipt.json").write_text(
+                    json.dumps({"status": status, "cells": rows}))
+
+            write(1, 100)
+            # read-c16 is not scored: it would make 1 process the best.
+            write(2, 200)
+            write(4, 150)
+            write(1, 100, other=10**9)
             self.assertEqual(store_trial_case.best_processes(cases, sweep)[0], 2)
+            for broken in ({"status": "failed"}, {"names": cells[:-1]}):
+                write(4, 900, **broken)
+                with self.assertRaisesRegex(RuntimeError, "4 processes"):
+                    store_trial_case.best_processes(cases, sweep)
 
     def test_valkey_holds_less_than_its_memory_and_only_where_it_must(self):
         self.assertEqual(store_matrix.jemalloc_class(4096 + 8), 5120)
@@ -435,6 +449,18 @@ class Admission(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "test limits"):
             store_trial_case.run_case(Controller(), job, Api)
 
+
+
+class ShippedImages(unittest.TestCase):
+    def test_a_fleet_misses_an_image_until_the_package_carries_it(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            self.assertEqual(shipped_images.missing_images(("kvrocks", "tikv"), package), [])
+            self.assertEqual(len(shipped_images.missing_images(("garnet",), package)), 1)
+            archive = package / shipped_images.GARNET.archive
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(b"")
+            self.assertEqual(shipped_images.missing_images(("garnet",), package), [])
 
 if __name__ == "__main__":
     unittest.main()

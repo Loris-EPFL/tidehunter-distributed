@@ -655,21 +655,28 @@ def run_two_clients(controller, job, config, directory, deadline_seconds, watch,
                     min(deadline_seconds, max(60, controller.remaining())), tick, environment)
 
 
+# The cells whose geometric mean picks Valkey's process count; the sweep names
+# them `<cell>-p<count>`.
+PROCESS_CELLS = ("read-c64", "read-c16-b16", "write-c64", "mixed-c64")
+
+
 def best_processes(cases, sweep):
-    """The process count whose completed sweep case, `sweep` naming each by its
-    case ID, has the highest geometric mean rate, and every count's score."""
+    """The process count whose sweep case, `sweep` naming each by its case ID,
+    has the highest geometric mean rate over `PROCESS_CELLS`, and every count's
+    score. Every count needs its completed result: a choice among fewer would
+    not be the one asked for."""
     scores = {}
     for case_id, count in sweep.items():
         path = cases / case_id / "receipt.json"
-        if not path.is_file():
-            continue
-        found = json.loads(path.read_text())
-        rates = [cell["succeeded"] * 1e9 / cell["exposure_ns"] for cell in found.get("cells", ())
-                 if cell.get("exposure_ns") and cell["name"] != SETTLE_CELL["name"]]
-        if found.get("status") == "completed" and rates:
-            scores[count] = geometric_mean(rates)
-    if not scores:
-        raise RuntimeError("no process count of the sweep gave a result")
+        found = json.loads(path.read_text()) if path.is_file() else {}
+        rates = {cell["name"].rsplit("-p", 1)[0]: cell["succeeded"] * 1e9 / cell["exposure_ns"]
+                 for cell in found.get("cells", ()) if cell.get("exposure_ns")}
+        missing = [name for name in PROCESS_CELLS if not rates.get(name)]
+        if found.get("status") != "completed" or missing:
+            raise RuntimeError(f"the sweep of {count} processes gave no result: "
+                               f"{case_id} is {found.get('status', 'absent')}, "
+                               f"without {', '.join(missing) or 'no cell'}")
+        scores[count] = geometric_mean(rates[name] for name in PROCESS_CELLS)
     return max(scores, key=scores.get), scores
 
 

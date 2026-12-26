@@ -18,6 +18,7 @@ import urllib.request
 from pathlib import Path
 
 import aerospike_store
+import shipped_images
 import fabric_counters
 import industry_service
 import local
@@ -78,8 +79,8 @@ def container(request):
         return argv + aerospike_store.container_arguments()
     if kind == "garnet":
         return argv + ["--user", "0:0", "--env", "DOTNET_GCDynamicAdaptationMode=0",
-                       "--entrypoint", "/app/GarnetServer",
-                       local.IMAGES["garnet"], *garnet_args(request)]
+                       "--pull", "never", "--entrypoint", "/app/GarnetServer",
+                       shipped_images.GARNET.tag, *garnet_args(request)]
     if kind == "valkey":
         # The image has no RDMA module: this container serves TCP only.
         return argv + ["--user", "0:0", "--entrypoint", "valkey-server", local.IMAGES["valkey_tcp"],
@@ -166,6 +167,8 @@ def start(request):
         (directory / "config" / name).write_text(text)
     if store_trial.STORES[request["store"]]["kind"] == "aerospike":
         aerospike_store.ensure_image()
+    if store_trial.STORES[request["store"]]["kind"] == "garnet":
+        shipped_images.ensure(shipped_images.GARNET)
     command = native_valkey(request) if request.get("valkey_binary") else container(request)
     identity = run(command, timeout=600).strip()
     return {"server": identity, "command": [str(part) for part in command],
@@ -626,8 +629,11 @@ def images(request):
         if kind == "aerospike":
             aerospike_store.ensure_image()
             pinned["aerospike"] = aerospike_store.TAG
-        elif kind in ("kvrocks", "garnet"):
+        elif kind == "kvrocks":
             pinned[kind] = local.IMAGES[kind]
+        elif kind == "garnet":
+            shipped_images.ensure(shipped_images.GARNET)
+            pinned[kind] = shipped_images.GARNET.tag
         elif kind == "tikv":
             pinned.update({name: local.IMAGES[name] for name in ("tikv", "pd")})
     return {"images": {name: run(["docker", "image", "inspect", "--format", "{{.Id}}", image]).strip()
