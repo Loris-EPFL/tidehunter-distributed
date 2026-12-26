@@ -725,9 +725,24 @@ def pinned_cells(store):
                    for repeat in range(1, repeats + 1) for item in part], key=writes_of)
 
 
+def _control_cells():
+    """The pinned cells that have small-machine rows at 4 KiB, three times; all
+    reads before the first write, as in those rows."""
+    cell = store_trial._cell
+    four = [cell(operation, callers) for operation in ("read", "write") for callers in (16, 64)]
+    return sorted([{**found, "name": f"{found['name']}-r{repeat}"}
+                   for repeat in (1, 2, 3) for found in four], key=writes_of)
+
+
 def _large_net(stores):
     def cases():
         found = []
+        if stores == ("aerospike",):
+            # The control of the big client, early: the fill and settings of
+            # the small-machine row (maerospike-0705).
+            found.append(("aerospike-net-control", "aerospike", keys_of("aerospike", 4096),
+                          _control_cells(), {"value_size": 4096, "client_cpus": NET_CLIENT_CPUS,
+                                             "net_samples": True}, ()))
         for store in stores:
             for size in LARGE_SIZES:
                 cells = _net_cells(size)
