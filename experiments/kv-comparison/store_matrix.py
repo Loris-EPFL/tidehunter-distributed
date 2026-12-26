@@ -725,11 +725,12 @@ def pinned_cells(store):
 
 
 def _control_cells():
-    """The pinned cells that have small-machine rows at 4 KiB, three times."""
+    """The pinned cells that have small-machine rows at 4 KiB, three times; all
+    reads before the first write, as in those rows."""
     cell = store_trial._cell
     four = [cell(operation, callers) for operation in ("read", "write") for callers in (16, 64)]
-    return [{**found, "name": f"{found['name']}-r{repeat}"}
-            for repeat in (1, 2, 3) for found in four]
+    return sorted([{**found, "name": f"{found['name']}-r{repeat}"}
+                   for repeat in (1, 2, 3) for found in four], key=writes_of)
 
 
 def _large_net(stores):
