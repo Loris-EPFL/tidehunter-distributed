@@ -218,6 +218,29 @@ def _two_writes(store):
     return cases
 
 
+# The two index formats of TideHunter, one data set each.
+INDEX_FORMATS = ("header", "uniform-744")
+
+
+def _index_ab(label, store, sizes, grouped):
+    """Point and batch reads of `store` under each index format, over its own
+    fill; no writes. `grouped` adds the grouped batch of 64 keys."""
+    def cases():
+        cell = store_trial._cell
+        cells = [cell("read", 16), cell("read", 64), cell("read", 16, batch=64)]
+        if grouped:
+            cells += [found for found in store_trial.grouped_cells()
+                      if found["name"] == "read-c16-g64"]
+        else:
+            cells.insert(0, cell("read", 1))
+        cells = [{**found, "name": f"{found['name']}-r{repeat}"}
+                 for repeat in range(1, REPEATS + 1) for found in cells]
+        return tuple((f"{label}-{form}", store, keys_of(store, size), cells,
+                      {"engine_override": {"index_format": form}, "value_size": size}, ())
+                     for size in sizes for form in INDEX_FORMATS)
+    return cases
+
+
 # The batched reads that run again with 16 reader threads per call.
 SINGLE_WIDE_CELLS = ("read-c16-b16", "read-c16-b64", "read-c16-g16", "read-c16-g64")
 
@@ -292,6 +315,7 @@ CUSTOM_FLEET_FIELDS = {"valkey": {"storage_machine": "z4m-highmem-32"},
                        "single": {"hosts": FLEET_VMS["single"], "owners": 1, "backend": "native"}}
 CUSTOM_FLEET_FIELDS.update({f"{store}-two": {"application_hosts": 2}
                             for store in TWO_CLIENT_WRITE_STORES})
+CUSTOM_FLEET_FIELDS["index-ab-single"] = CUSTOM_FLEET_FIELDS["single"]
 
 
 def _kvrocks_4k():
@@ -511,6 +535,10 @@ CUSTOM_CASES["reloc-tcp-loss"] = (4096, _reloc_tcp_loss)
 
 CUSTOM_CASES.update({f"{store}-two": (4096, _two_writes(store))
                      for store in TWO_CLIENT_WRITE_STORES})
+
+
+CUSTOM_CASES["index-ab"] = (4096, _index_ab("index", "tidehunter", (4096,), True))
+CUSTOM_CASES["index-ab-single"] = (4096, _index_ab("index-single", "tidehunter-single", (4096, 256), False))
 
 
 def custom_jobs(selection, name):

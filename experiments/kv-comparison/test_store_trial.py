@@ -619,8 +619,9 @@ def fake_client(controller, job, config, directory, deadline_seconds, watch, env
     (result / "cells.json").write_text(json.dumps(cells))
     # What the client reports it ran: the engine settings of the plan.
     engine = store_trial.STORES[job["store"]].get("engine", {})
-    (result / "manifest.json").write_text(json.dumps({"backend_info": {"configuration": {
-        store_trial.ENGINE_READ_BACK[name]: value for name, value in engine.items()}}}))
+    running = {store_trial.ENGINE_READ_BACK[name]: value for name, value in engine.items()}
+    running["keyshape_index_format"] = job.get("engine_override", {}).get("index_format", "header")
+    (result / "manifest.json").write_text(json.dumps({"backend_info": {"configuration": running}}))
     watch()
 
 

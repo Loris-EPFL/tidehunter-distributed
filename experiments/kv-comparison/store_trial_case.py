@@ -168,7 +168,7 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
     reopen = cells is not None
     cells = cells if reopen else job["cells"]
     if engine := store_trial.STORES[job["store"]].get("engine"):
-        options = {**options, "engine": engine}
+        options = {**options, "engine": {**engine, **job.get("engine_override", {})}}
     mix = {"read": 100, "put": 0, "delete": 0, "missing_read": 0, "get_many": 0, "put_batch": 0}
     # Each caller issues its own calls on a thread of its own, the same for
     # every store: handing them over from one dispatcher costs more than a call.
@@ -1030,6 +1030,11 @@ def run_case(controller, job, api_module):
             if wrong := store_trial.engine_differences(engine, running):
                 raise RuntimeError("the engine runs other settings than planned: "
                                    + "; ".join(wrong))
+            if wanted := job.get("engine_override", {}).get("index_format"):
+                found = running.get("keyshape_index_format")
+                receipt["engine"]["keyshape_index_format"] = found
+                if found != wanted:
+                    raise RuntimeError(f"index format: planned {wanted}, running {found}")
         cells = json.loads((directory / "result/cells.json").read_text())
         planned = [cell["name"] for cell in job["cells"]]
         receipt["cells"] = cells
