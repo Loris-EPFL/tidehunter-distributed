@@ -1,13 +1,14 @@
 //! `HybridIndexConfig`: the native index configuration, unchanged.
 //!
 //! The coordinator runs the native single-node index stack, so it consumes the
-//! same native [`Config`] fields with the values Sui sets in
-//! `tidehunter_util::thdb_config` (frag size, mapping counts, dirty-key and
-//! snapshot thresholds, relocation policy, lock timeout). Every field keeps
-//! its native name, type and value and is passed to `LargeTable`,
-//! `IndexFlusher` and the control region unchanged; the only mechanism
-//! difference is that the byte-cadence thresholds are driven by the value-byte
-//! counter instead of a local WAL offset (plan §5, invariant I2b).
+//! same native [`Config`] fields. Without a configured value they are what Sui
+//! sets in `tidehunter_util::thdb_config` (frag size, value map count,
+//! dirty-key and snapshot thresholds, relocation policy, lock timeout), except
+//! the index map window ([`INDEX_MAPS`]). Every field keeps its native name and
+//! type and is passed to `LargeTable`, `IndexFlusher` and the control region
+//! unchanged; the only mechanism difference is that the byte-cadence
+//! thresholds are driven by the value-byte counter instead of a local WAL
+//! offset (plan §5, invariant I2b).
 //!
 //! Per-keyspace [`crate::key_shape::KeySpaceConfig`] is honored unchanged:
 //! Sui sets `value_cache_size` on its hot keyspaces (1000 by default), and the

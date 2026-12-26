@@ -77,10 +77,23 @@ fn the_default_index_window_keeps_live_fragments_mapped() {
         }
     };
 
+    // The oldest file holds the first 16 live positions, in four fragments.
+    let delete_oldest = |wal: &Wal, writer: &WalWriter, live: &mut Vec<WalPosition>, file| {
+        let mapped = wal.mapped_fragments();
+        writer
+            .delete_files(vec![WalFileId::from_u64(file)])
+            .unwrap();
+        assert_eq!(wal.mapped_fragments(), mapped - 4, "maps of file {file}");
+        assert!(live.drain(..16).all(|position| !wal.is_reachable(position)));
+        assert_mapped(wal, live, "after a file is deleted");
+    };
+
     let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
     let writer = wal.writer_after(None).unwrap();
     let mut live = write(&writer, 48);
     assert_mapped(&wal, &live, "while the writer advances");
+    // The writer's own finalized fragments.
+    delete_oldest(&wal, &writer, &mut live, 0);
     drop(writer);
     drop(wal);
 
@@ -91,13 +104,8 @@ fn the_default_index_window_keeps_live_fragments_mapped() {
     assert_mapped(&wal, &live, "after a reopen");
     live.extend(write(&writer, 32));
     assert_mapped(&wal, &live, "after further writes");
-
-    let mapped = wal.mapped_fragments();
-    writer.delete_files(vec![WalFileId::from_u64(0)]).unwrap();
-    assert_eq!(wal.mapped_fragments(), mapped - 4, "a deleted file's maps");
-    let (deleted, kept) = live.split_at(16);
-    assert!(deleted.iter().all(|&position| !wal.is_reachable(position)));
-    assert_mapped(&wal, kept, "after a file is deleted");
+    // Fragments mapped at the open.
+    delete_oldest(&wal, &writer, &mut live, 1);
 }
 
 #[test]
