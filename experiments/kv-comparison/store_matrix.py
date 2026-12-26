@@ -56,15 +56,18 @@ VALKEY_1K_MEMORY_MIB = 176 * 1024
 
 
 def valkey_keys(value_size):
-    """The largest data set three Valkey servers hold safely, never more than
-    the other stores'."""
+    """The key count of every store, refused where three Valkey servers do not
+    hold it safely: every store loads the same data."""
+    keys = store_trial.keys_for(value_size, DATA_BYTES[value_size])
     if value_size == 1024:
-        return store_trial.keys_for(value_size, DATA_BYTES[value_size])
-    per_key = jemalloc_class(value_size + 8) + VALKEY_KEY_OVERHEAD
-    room = int(store_trial.STORAGE_HOSTS * store_trial.VALKEY_MEMORY_MIB * 1024**2 * VALKEY_FILL)
-    # A round million: the limit is an estimate.
-    keys = room // per_key // 1_000_000 * 1_000_000
-    return min(keys, store_trial.keys_for(value_size, DATA_BYTES[value_size]))
+        per_key, memory_mib = 1360, VALKEY_1K_MEMORY_MIB
+    else:
+        per_key = jemalloc_class(value_size + 8) + VALKEY_KEY_OVERHEAD
+        memory_mib = store_trial.VALKEY_MEMORY_MIB
+    if keys * per_key > store_trial.STORAGE_HOSTS * memory_mib * 1024**2 * VALKEY_FILL:
+        raise ValueError(f"Valkey does not hold {keys} keys of {value_size} B in "
+                         f"{memory_mib} MiB a server")
+    return keys
 
 
 def keys_of(store, value_size):

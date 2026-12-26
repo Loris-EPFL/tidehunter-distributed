@@ -170,22 +170,10 @@ class Matrix(unittest.TestCase):
         atomic = {name for name, plan in store_trial.STORES.items() if plan["atomic_batches"]}
         self.assertEqual(atomic, {"tidehunter", "tidehunter-tcp", "tidehunter-single"})
 
-    def test_valkey_holds_less_than_its_memory_and_only_where_it_must(self):
+    def test_valkey_loads_the_keys_of_every_store_at_every_size(self):
         self.assertEqual(store_matrix.jemalloc_class(4096 + 8), 5120)
-        self.assertEqual(store_matrix.valkey_keys(256), 250_000_000)
-        # 1 KiB holds every key, at its measured 1,360 B under its own limit.
-        self.assertEqual(store_matrix.valkey_keys(1024),
-                         store_trial.keys_for(1024, store_matrix.DATA_BYTES[1024]))
-        self.assertLess(store_matrix.valkey_keys(1024) * 1360,
-                        3 * store_matrix.VALKEY_1K_MEMORY_MIB * 1024**2 * 0.86)
-        for size in (4096, 65536):
-            keys = store_matrix.valkey_keys(size)
-            used = keys * (store_matrix.jemalloc_class(size + 8) + 128)
-            self.assertLess(used, 3 * store_trial.VALKEY_MEMORY_MIB * 1024**2 * 0.86)
-            self.assertLessEqual(keys, store_trial.keys_for(size, store_matrix.DATA_BYTES[size]))
-        # The 4 KiB comparison gives Valkey every key of the others.
-        self.assertEqual(store_matrix.valkey_keys(4096),
-                         store_trial.keys_for(4096, store_matrix.DATA_BYTES[4096]))
+        for size, data_bytes in store_matrix.DATA_BYTES.items():
+            self.assertEqual(store_matrix.valkey_keys(size), store_trial.keys_for(size, data_bytes))
 
 
 class EnginePlan(unittest.TestCase):
