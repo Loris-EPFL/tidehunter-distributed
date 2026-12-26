@@ -84,6 +84,10 @@ struct Options {
     /// them; absent: none.
     #[serde(default)]
     relocation: Option<RelocationSchedule>,
+    /// Share of the log one relocation pass may reclaim, in percent; absent:
+    /// the engine's default.
+    #[serde(default)]
+    relocation_max_reclaim_pct: Option<u8>,
 }
 
 fn default_key_count() -> u64 {
@@ -164,6 +168,12 @@ fn parse_options(value: &serde_json::Value) -> BackendResult<Options> {
     }
     if let Some(engine) = options.engine {
         engine.validate("native")?;
+    }
+    if options
+        .relocation_max_reclaim_pct
+        .is_some_and(|percent| !(1..=100).contains(&percent))
+    {
+        return Err("native relocation_max_reclaim_pct must be between 1 and 100".into());
     }
     if let Some(relocation) = &options.relocation {
         if relocation.interval_seconds == 0 {
@@ -280,6 +290,9 @@ pub async fn open(
         config.snapshot_written_bytes = engine.snapshot_written_bytes;
         config.snapshot_unload_threshold = engine.snapshot_unload_threshold;
         config.num_flusher_threads = engine.flushers;
+    }
+    if let Some(percent) = options.relocation_max_reclaim_pct {
+        config.relocation_max_reclaim_pct = percent;
     }
     let config = Arc::new(config);
     let mut shards = Vec::with_capacity(options.native_shards);
