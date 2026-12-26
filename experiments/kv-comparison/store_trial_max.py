@@ -1,0 +1,742 @@
+"""Maximum throughput: callers are added until each load's rate stops rising, so
+that the test client no longer sets the limit.
+
+A client-server store is driven by four `kv-research` processes on each of two
+application machines. Each process has at most 64 callers and keeps the matrix's
+64 connections to every server, so no caller waits for a connection. TideHunter's
+index lives in its client: one process on one machine.
+
+One session plans every cell of its loads; at the processes' cell gate the ones
+`wanted` does not ask for are skipped, and the rest start in all processes at
+once. All reads are measured before any write. The result is `report`, the rule
+is `RULE`, fixed here before the first result.
+"""
+import json
+import queue
+import shlex
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import fleet_app_hosts
+import store_trial
+import store_trial_case
+import two_clients
+
+
+@dataclass(frozen=True)
+class Load:
+    name: str
+    operation: str  # "read" or "write"
+    batch: int | None
+    group: int | None
+    callers: tuple  # total callers of the steps, ascending
+
+
+SINGLE_CALLERS = (32, 64, 128, 256, 512)
+BATCH_CALLERS = (8, 16, 32, 64, 128)
+LOADS = (
+    Load("get1", "read", None, None, SINGLE_CALLERS),
+    Load("get16", "read", 16, None, BATCH_CALLERS),
+    # Sixteen neighbours of one batch of the fill: written together.
+    Load("group16", "read", 16, store_trial.GROUP_KEYS, BATCH_CALLERS),
+    Load("put1", "write", None, None, SINGLE_CALLERS),
+)
+SECONDS = 30
+# A doubling of the callers that brings less than this counts as flat.
+GAIN = 1.05
+FLAT_STEPS = 2
+# A step whose processes did not share a window is run once more.
+SEARCH_TRIES = 2
+REPEATS = 3
+REPEAT_TRIES = 5
+MAX_REPEAT_ERRORS = 2
+MIN_OVERLAP = 0.95
+# A machine, core or device above this share of the window is full; a network
+# interface from 90% of its rated speed.
+FULL = 0.90
+RULE = (f"per load, {SECONDS} s steps of rising total callers until two doublings in a row bring "
+        f"less than {GAIN - 1:.0%}, a step fails, or the ladder ends; a step whose client processes "
+        f"overlap less than {MIN_OVERLAP:.0%} is run once more; the best step is the highest rate "
+        f"of the search (ties: fewer callers); it is run again until {REPEATS} repeats are valid "
+        f"(at most {REPEAT_TRIES} tries); the maximum is the median of those {REPEATS}. A call "
+        f"that fails, times out, is rejected or returns a wrong value makes its cell unusable. "
+        f"The maximum is marked 'client still full' when a client machine was above {FULL:.0%} "
+        f"CPU on average over the repeats")
+
+PROCESSES_PER_MACHINE = 4
+CALLERS_PER_PROCESS = 64
+CLIENT_MACHINES = 2
+# z4m-highmem-16; `server_nic_gbit` of a job's settings overrides it.
+NIC_GBIT = 32
+MAX_SESSIONS = 6
+# How long the other processes get to reach their gate after one failed.
+FAILURE_GRACE_SECONDS = 90
+# Beyond a cell's seconds, for its drain and the collection of its results.
+CELL_DRAIN_SECONDS = 240
+LOG_NAME = "client.log"
+
+
+class CaseError(RuntimeError):
+    """A wrong value, a failed read-back or a server about to run out of memory:
+    the case fails."""
+
+
+def cell_name(load, callers, kind, number):
+    """`kind` "s": a step of the search; "r": a repeat of the best step."""
+    return f"max-{load.name}-c{callers}-{kind}{number}"
+
+
+def cell_of(load, callers, seconds, name):
+    cell = {**store_trial._cell(load.operation, callers, seconds, batch=load.batch), "name": name}
+    if load.group:
+        cell["group"] = load.group
+    return cell
+
+
+def plan(loads, seconds):
+    """Every cell a session of `loads` may run, in gate order, and per name its
+    `(load, callers, kind, number)`."""
+    cells, table = [], {}
+    for load in loads:
+        for kind, tries in (("s", SEARCH_TRIES), ("r", REPEAT_TRIES)):
+            for callers in load.callers:
+                for number in range(1, tries + 1):
+                    name = cell_name(load, callers, kind, number)
+                    cells.append(cell_of(load, callers, seconds, name))
+                    table[name] = (load, callers, kind, number)
+    return cells, table
+
+
+def best(records):
+    """The search step with the highest rate, of equal ones the fewest callers."""
+    valid = [found for found in records if found["kind"] == "s" and found["status"] == "valid"]
+    return min(valid, key=lambda found: (-found["rate"], found["callers"]), default=None)
+
+
+def wanted(load, records):
+    """The name of the next cell of `load` to measure, or None when it is done."""
+    flat, previous = 0, None
+    for callers in load.callers:
+        tries = [found for found in records
+                 if found["kind"] == "s" and found["callers"] == callers]
+        found = next((each for each in tries if each["status"] == "valid"), None)
+        if found is None:
+            # An error ends the search; so do steps that never shared a window.
+            if (all(each["status"] != "error" for each in tries)
+                    and len(tries) < SEARCH_TRIES):
+                return cell_name(load, callers, "s", len(tries) + 1)
+            break
+        if previous is not None:
+            flat = flat + 1 if found["rate"] < GAIN * previous else 0
+        previous = found["rate"]
+        if flat == FLAT_STEPS:
+            break
+    top = best(records)
+    if top is None:
+        return None
+    repeats = [found for found in records
+               if found["kind"] == "r" and found["callers"] == top["callers"]]
+    statuses = [found["status"] for found in repeats]
+    if (statuses.count("valid") >= REPEATS or len(repeats) >= REPEAT_TRIES
+            or statuses.count("error") >= MAX_REPEAT_ERRORS):
+        return None
+    return cell_name(load, top["callers"], "r", len(repeats) + 1)
+
+
+def summarize(load, records):
+    """What `load` gave: the steps of the search and the maximum or why there is
+    none."""
+    top = best(records)
+    result = {"search": [{"callers": found["callers"], "calls_per_second": found.get("rate"),
+                          "status": found["status"]}
+                         for found in records if found["kind"] == "s"]}
+    if top is None:
+        return {**result, "no_maximum": "no step of the search gave a valid result"}
+    repeats = [found for found in records if found["kind"] == "r"
+               and found["callers"] == top["callers"] and found["status"] == "valid"][:REPEATS]
+    if len(repeats) < REPEATS:
+        return {**result, "no_maximum": f"{len(repeats)} valid repeats of {REPEATS} at "
+                                        f"{top['callers']} callers"}
+    median = sorted(repeats, key=lambda found: found["rate"])[REPEATS // 2]
+    last = [found for found in result["search"] if found["status"] == "valid"]
+    # The ladder ended while the rate still rose: the maximum may be higher.
+    still_rising = (top["callers"] == load.callers[-1] and len(last) > 1
+                    and last[-1]["calls_per_second"] >= GAIN * last[-2]["calls_per_second"])
+    busy = {}
+    for found in repeats:
+        for number, machine in enumerate(found["clients"]):
+            host = machine.get("host", {})
+            if "cpu_busy" in host:
+                busy.setdefault(number, []).append(host["cpu_busy"])
+    return {**result, "callers": top["callers"], "calls_per_second": median["rate"],
+            "values_per_second": median["rate"] * median["keys_per_call"],
+            "median_cell": median["name"], "repeats": [found["name"] for found in repeats],
+            "still_rising_at_last_step": still_rising,
+            "client_cpu_busy": {f"machine {number + 1}": sum(values) / len(values)
+                                for number, values in sorted(busy.items())},
+            # Unknown without a sample of every client machine in every repeat.
+            "client_still_full": (None if not busy or any(len(values) < REPEATS
+                                                          for values in busy.values())
+                                  else any(sum(values) / REPEATS > FULL
+                                           for values in busy.values())),
+            "full": sorted({line for found in repeats for line in found["full"]})}
+
+
+def overlap(parts):
+    """The share of the time from the first start to the last end in which every
+    process was measuring."""
+    spans = [(part["started_unix_s"], part["started_unix_s"] + part["exposure_ns"] / 1e9)
+             for part in parts]
+    whole = max(end for _, end in spans) - min(start for start, _ in spans)
+    shared = min(end for _, end in spans) - max(start for start, _ in spans)
+    return max(0.0, shared) / whole if whole > 0 else 0.0
+
+
+def full_resources(record, server_nic_gbit):
+    """What was full in the cell, by name; empty when nothing measured was."""
+    found = []
+    sides = ([(f"client {number + 1}", machine.get("host", {}), NIC_GBIT)
+              for number, machine in enumerate(record["clients"])]
+             + [(f"server {number + 1}", server, server_nic_gbit)
+                for number, server in enumerate(record["servers"])])
+    for who, row, gbit in sides:
+        if row.get("cpu_busy", 0) > FULL:
+            found.append(f"{who} CPU")
+        elif row.get("cores_full"):
+            found.append(f"{who}: {row['cores_full']} of {row['cpus']} cores")
+        if who.startswith("server") and row.get("disk_busy", 0) > FULL:
+            found.append(f"{who} SSD busy")
+        for way in ("rx", "tx"):
+            moved = max(row.get(f"net_{way}_bytes_s", 0), row.get(f"rdma_{way}_bytes_s", 0))
+            if gbit and moved * 8 >= FULL * gbit * 1e9:
+                found.append(f"{who} network {way}")
+    return found
+
+
+def measure(load, parts, machine_of, value_size):
+    """The record of one cell from its processes' `cells.json` entries; process
+    `i` ran on client machine `machine_of[i]`."""
+    merged = two_clients.merge_cell(parts)
+    keys_per_call = load.batch or 1
+    record = {"keys_per_call": keys_per_call,
+              "errors": merged.get("errors_or_wrong_values", 0),
+              "timeouts": merged.get("timeouts_or_unknown_mutations", 0),
+              "rejected": merged.get("rejected", 0),
+              "clients": [{"processes": machine_of.count(machine)}
+                          for machine in sorted(set(machine_of))],
+              "servers": []}
+    if merged.get("error"):
+        return {**record, "status": "error", "error": merged["error"]}, merged
+    for machine, row in zip(sorted(set(machine_of)), record["clients"]):
+        used = [store_trial.client_cores(part)
+                for part, on in zip(parts, machine_of) if on == machine]
+        row["process_cores"] = None if None in used else round(sum(used), 2)
+    operation = ("get_many" if load.batch else "read") if load.operation == "read" else "put"
+    histogram = merged["histograms"][f"{operation}.api.success"]
+    rate = merged["succeeded"] * 1e9 / merged["exposure_ns"]
+    shared = overlap(parts)
+    caller_time = sum(part["exposure_ns"] * part["concurrency"] for part in parts)
+    record.update(
+        rate=rate, values_per_second=rate * keys_per_call,
+        p50_ns=two_clients.quantile(histogram, 50, 100),
+        p99_ns=two_clients.quantile(histogram, 99, 100),
+        p999_ns=two_clients.quantile(histogram, 999, 1000), max_ns=histogram["max_ns"],
+        overlap=round(shared, 4),
+        share_in_calls=sum(store_trial.time_inside_calls(part)
+                           * part["exposure_ns"] * part["concurrency"]
+                           for part in parts) / caller_time,
+        payload_gbit_s=rate * keys_per_call * (value_size + store_trial.KEY_BYTES) * 8 / 1e9,
+        started_unix_s=max(part["started_unix_s"] for part in parts),
+        ended_unix_s=min(part["started_unix_s"] + part["exposure_ns"] / 1e9 for part in parts))
+    bad = record["errors"] or record["timeouts"] or record["rejected"]
+    record["status"] = ("error" if bad else "overlap" if shared < MIN_OVERLAP else "valid")
+    return record, merged
+
+
+def split(config, index, processes):
+    """The config of process `index` of `processes`: its share of each cell's
+    callers and of the keys it reads back, and its own key stream."""
+    part = json.loads(json.dumps(config))
+    keys = part["dataset"]["keys"]
+    most = max(cell["concurrency"] for cell in part["phases"]["cells"])
+    for cell in part["phases"]["cells"]:
+        if cell["concurrency"] % processes:
+            raise ValueError(f"{cell['name']}: callers do not divide by {processes} processes")
+        cell["concurrency"] //= processes
+    # The read-back of a session runs with these callers, not with a cell's.
+    callers = max(CALLERS_PER_PROCESS, most // processes)
+    if processes > 1:
+        part["phases"]["key_range"] = [keys * index // processes,
+                                       keys * (index + 1) // processes]
+    part["execution"].update(concurrency=callers, client_shards=callers,
+                             queue_capacity=max(128, 2 * callers), generator_stream=index)
+    part["phases"]["cell_gate_stdio"] = True
+    return part
+
+
+class Process:
+    """One `kv-research` run behind the cell gate."""
+
+    def __init__(self, machine, config, log, environment, events, index, launch):
+        self.machine, self.index = machine, index
+        work = shlex.quote(machine.work)
+        machine.run(f"rm -rf {work}/result && mkdir -p {work}")
+        machine.run(f"cat > {work}/config.json", input=json.dumps(config, indent=2, sort_keys=True))
+        exports = "".join(f"{key}={shlex.quote(environment[key])} "
+                          for key in two_clients.LIBRARY_VARIABLES if key in environment)
+        command = (f"ulimit -n $(ulimit -Hn) && exec env {exports}{shlex.quote(machine.binary)} "
+                   f"--config {work}/config.json --output {work}/result")
+        self.log = log.open("a")
+        self.child = subprocess.Popen([*launch, *machine.argv(command)], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=self.log, env=environment,
+                                      text=True, bufsize=1)
+        self.reader = threading.Thread(target=self._drain, args=(events,), daemon=True)
+        self.reader.start()
+
+    def _drain(self, events):
+        for line in self.child.stdout:
+            if line.startswith("cell-ready "):
+                events.put((self.index, line.split(" ", 1)[1].strip()))
+            else:
+                self.log.write(line)
+                self.log.flush()
+
+    def answer(self, verb, name):
+        try:
+            self.child.stdin.write(f"{verb} {name}\n")
+            self.child.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass  # it ended: the exit code says why
+
+    def entry(self, name):
+        """Its `cells.json` entry of the cell `name`, or None."""
+        text = self.machine.read("result/cells.json")
+        return next((cell for cell in json.loads(text or "[]") if cell["name"] == name), None)
+
+    def stop(self):
+        if self.child.poll() is None:
+            self.child.kill()
+            self.child.wait(timeout=60)
+        # A remote run outlives its connection until its next gate; the bracket
+        # keeps the pattern from matching the shell that runs it.
+        if self.machine.prefix:
+            pattern = f"[{self.machine.work[0]}]{self.machine.work[1:]}/config.json"
+            self.machine.run(f"pkill -KILL -f {shlex.quote(pattern)}", check=False)
+        self.reader.join(timeout=10)
+        for stream in (self.child.stdin, self.child.stdout, self.log):
+            try:
+                stream.close()
+            except BrokenPipeError:
+                pass  # an answer it never read
+
+
+class Session:
+    """The processes of one run, their gates and their merged live metrics."""
+
+    def __init__(self, machines, configs, directory, environment, launch, tick):
+        self.directory, self.tick = directory, tick
+        self.events, self.ready, self.processes = queue.Queue(), {}, []
+        (directory / "result").mkdir(parents=True, exist_ok=True)
+        try:
+            for index, (machine, config) in enumerate(zip(machines, configs)):
+                log = directory / (LOG_NAME if not index else f"client-p{index}.log")
+                (directory / f"config-p{index}.json").write_text(
+                    json.dumps(config, indent=2, sort_keys=True))
+                self.processes.append(Process(machine, config, log, environment, self.events,
+                                              index, launch))
+        except BaseException:
+            self.close()
+            raise
+
+    def _take(self, timeout):
+        try:
+            index, name = self.events.get(timeout=timeout)
+        except queue.Empty:
+            return
+        self.ready.setdefault(name, set()).add(index)
+
+    def wait(self, name, seconds):
+        """Until every process waits at the gate of `name` ("ready"), or, with
+        `name` None, has ended well ("finished"); "failed" when one ended badly."""
+        end = time.monotonic() + seconds
+        failed_at, checked = None, 0.0
+        while True:
+            self._take(0.2)
+            codes = [process.child.poll() for process in self.processes]
+            waiting = self.ready.get(name, set())
+            if failed_at is None and any(code not in (None, 0) for code in codes):
+                failed_at = time.monotonic()
+            if failed_at is None:
+                if name is not None and len(waiting) == len(self.processes):
+                    return "ready"
+                if all(code is not None for code in codes):
+                    # Ended without reaching the gate of `name`.
+                    return "finished" if name is None else "failed"
+            elif (all(code is not None or index in waiting for index, code in enumerate(codes))
+                    or time.monotonic() - failed_at >= FAILURE_GRACE_SECONDS):
+                return "failed"
+            if time.monotonic() >= end:
+                raise RuntimeError(f"no client reached {name or 'its end'} in {seconds:.0f} s")
+            if time.monotonic() - checked >= 5:
+                checked = time.monotonic()
+                self.live()
+                self.tick()
+
+    def live(self):
+        """Merge the processes' live metrics where watchers look, and fail on a
+        wrong value."""
+        texts = [process.machine.read("result/live.prom") or "" for process in self.processes]
+        merged = "".join(texts)
+        partial = self.directory / "result/live.prom.partial"
+        partial.write_text(merged)
+        partial.replace(self.directory / "result/live.prom")
+        if wrong := store_trial_case.wrong_values(merged):
+            raise CaseError(f"{wrong} reads returned a wrong or missing value")
+
+    def answer(self, verb, name):
+        for process in self.processes:
+            process.answer(verb, name)
+
+    def close(self):
+        for process in self.processes:
+            process.stop()
+
+
+class Samples:
+    """One window on every machine, taken beside a cell."""
+
+    def __init__(self, hosts, client_machines, script, start, end):
+        self.found, self.threads = {}, []
+        request = {"start": start, "end": end}
+        for index in range(len(hosts.servers)):
+            self._start(("server", index), lambda index=index: hosts.call(
+                index, "max_sample", timeout=int(end - time.time()) + 150, **request))
+        command = f"python3 -B {shlex.quote(str(script))} {shlex.quote(json.dumps(request))}"
+        for number, machine in enumerate(client_machines):
+            self._start(("client", number),
+                        lambda machine=machine: json.loads(machine.run(command)))
+
+    def _start(self, key, call):
+        def run():
+            try:
+                self.found[key] = call()
+            except Exception as error:  # noqa: BLE001 - a lost sample marks the cell, no more
+                self.found[key] = {"error": f"{type(error).__name__}: {error}"[:300]}
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.threads.append(thread)
+
+    def attach(self, record):
+        for thread in self.threads:
+            thread.join(timeout=600)
+        for (side, number), row in sorted(self.found.items()):
+            if "t1" in row and "ended_unix_s" in record:
+                # Clocks of one zone: a second of slack.
+                if (row["t0"] < record["started_unix_s"] - 1
+                        or row["t1"] > record["ended_unix_s"] + 1):
+                    row = {"error": "the window left the cell", "t0": row["t0"], "t1": row["t1"]}
+            if side == "client":
+                if number < len(record["clients"]):
+                    record["clients"][number]["host"] = row
+            else:
+                record["servers"].append(row)
+
+
+class MaxRun:
+    """The max-throughput loads of one case: `reads()` before the case's own
+    cells, `writes()` after them, which ends with a read of every key."""
+
+    def __init__(self, controller, job, hosts, options, directory, api_module, receipt,
+                 judge_memory, before_writes):
+        settings = job["max_throughput"] if isinstance(job["max_throughput"], dict) else {}
+        if "seconds" in settings and "test_limits" not in job:
+            raise ValueError("only a rehearsal shortens the cells")
+        kind = store_trial.STORES[job["store"]]["kind"]
+        if kind == "single":
+            raise ValueError("the single-node engine has no client to add")
+        if kind != "tidehunter" and job.get("clients") != CLIENT_MACHINES:
+            raise ValueError("a client-server store needs two application machines")
+        self.controller, self.job, self.hosts, self.options = controller, job, hosts, options
+        self.directory, self.api, self.receipt = directory, api_module, receipt
+        self.judge_memory, self.before_writes, self.kind = judge_memory, before_writes, kind
+        self.seconds = settings.get("seconds", SECONDS)
+        self.server_nic_gbit = settings.get("server_nic_gbit", NIC_GBIT)
+        self.records = {load.name: [] for load in LOADS}
+        self.sessions = 0
+        self.exported = 0
+        self.report = {"rule": RULE, "loads": {}, "cells": [], "errors": []}
+        receipt["max_throughput"] = self.report
+
+    def reads(self):
+        self._guarded(lambda: self._loads([load for load in LOADS if load.operation == "read"]))
+
+    def writes(self):
+        self._guarded(self._default_server_link)
+        self._guarded(lambda: self._loads([load for load in LOADS if load.operation == "write"]))
+        self._guarded(self._read_back)
+
+    def _default_server_link(self):
+        """The case's `fq` reads leave `fq` on the servers; the loads write with
+        the link the loads' reads had."""
+        if self.job.get("fq_reads"):
+            self.report["server_link_before_writes"] = [
+                self.hosts.call(index, "link", role="link", qdisc="default")
+                for index in range(len(self.hosts.servers))]
+
+    def _guarded(self, run):
+        """A failure of the added loads keeps the case's own cells; wrong data,
+        a stop and the campaign's limits end the case."""
+        try:
+            run()
+        except (CaseError, self.api.SafetyError, self.api.InfrastructureError):
+            raise
+        except Exception as error:  # noqa: BLE001 - kept in the report
+            if (self.controller.root / "campaign-stop").is_file():
+                raise
+            text = f"{type(error).__name__}: {error}"[:2000]
+            self.report["errors"].append(text)
+            print(f"store-trial {self.job['case_id']}: max throughput: {text}", flush=True)
+
+    def _loads(self, loads):
+        for _ in range(MAX_SESSIONS):
+            pending = [load for load in loads if wanted(load, self.records[load.name])]
+            if not pending:
+                break
+            self._session(pending)
+        else:
+            self.report["errors"].append(f"gave up after {MAX_SESSIONS} sessions")
+        for load in loads:
+            found = summarize(load, self.records[load.name])
+            self.report["loads"][load.name] = found
+            print(f"store-trial {self.job['case_id']}: max {load.name}: "
+                  + (found.get("no_maximum") or f"{found['calls_per_second']:.0f} calls/s at "
+                                               f"{found['callers']} callers"), flush=True)
+
+    def _machines(self, directory, processes):
+        """Per process its `two_clients.Machine` and its client machine number."""
+        binary = self.controller.config["binary"]
+        if processes == 1:
+            return [two_clients.Machine([], binary, directory / "p0")], [0]
+        peer = fleet_app_hosts.peer_argv(self.controller, self.job)
+        numbers = [index % CLIENT_MACHINES for index in range(processes)]
+        work = (f"/tmp/th-max-{self.controller.config['prefix']}-{self.job['case_id']}-"
+                f"{directory.name}")
+        return ([two_clients.Machine(peer if number else [], binary,
+                                     f"{work}-p{index}" if number else directory / f"p{index}")
+                 for index, number in enumerate(numbers)], numbers)
+
+    def _config(self, directory, cells):
+        """The run of one reopened session: every key is read back, then `cells`."""
+        options = store_trial_case.requeued_options(self.options, directory, None)
+        keys = self.job["keys"]
+        deadline = keys // max(1, self.job["fill_floor_keys_per_second"]) + 3600
+        return store_trial_case.client_config(self.job, options,
+                                              self.controller.config["source_revision"],
+                                              deadline, cells)
+
+    def _open(self, cells):
+        """A new session over `cells`, its directory, processes and machines."""
+        self.sessions += 1
+        directory = self.directory / f"max-{self.sessions}"
+        directory.mkdir()
+        processes = 1 if self.kind == "tidehunter" else CLIENT_MACHINES * PROCESSES_PER_MACHINE
+        config = self._config(directory, cells)
+        machines, numbers = self._machines(directory, processes)
+        launch = []
+        if self.kind == "tidehunter":
+            # Queue pairs need contiguous memory on the owners.
+            self.hosts.servers_call("compact")
+            if self.controller.local_mode is None:
+                launch = ["systemd-run", "--scope", "--quiet", "--collect",
+                          f"--unit={store_trial_case.client_scope(self.job, directory)}",
+                          "--property", f"MemoryMax={self.job['coordinator_memory_mib']}M",
+                          "--property", "MemorySwapMax=0"]
+        session = Session(machines, [split(config, index, processes) for index in range(processes)],
+                          directory, self.api.environment(self.controller.config), launch,
+                          self._tick)
+        return session, directory, machines, numbers, config["limits"]["deadline_seconds"]
+
+    def _tick(self):
+        if (self.controller.root / "campaign-stop").is_file():
+            raise RuntimeError("campaign stop requested by the operator")
+        self.controller.guard()
+
+    def _judge(self, label):
+        try:
+            self.judge_memory(label)
+        except RuntimeError as error:
+            raise CaseError(str(error)) from error
+        return self.receipt.get("memory_over_plan", {}).get(label, [])
+
+    def _ended_early(self, directory, session):
+        """A session that failed before its first cell: the read-back or the
+        open."""
+        session.live()
+        logs = "".join(path.read_text()[-4000:] for path in sorted(directory.glob("client*.log")))
+        if "dataset preparation failed" in logs:
+            raise CaseError(f"the read-back failed: {logs[-2000:]}")
+        raise RuntimeError(f"the clients ended before their first cell: {logs[-2000:]}")
+
+    def _session(self, loads):
+        cells, table = plan(loads, self.seconds)
+        session, directory, machines, numbers, deadline = self._open(cells)
+        client_machines = [machines[numbers.index(number)] for number in sorted(set(numbers))]
+        script = (Path(self.controller.config["repository_root"])
+                  / "experiments/kv-comparison/store_trial_max_sample.py")
+        running, samples, merged_cells, over, writing = None, None, [], None, False
+        try:
+            seconds = deadline
+            for name in [*table, None]:
+                status = session.wait(name, seconds)
+                seconds = self.seconds + CELL_DRAIN_SECONDS
+                if running is not None:
+                    merged_cells.append(self._record(session, directory, running, table[running],
+                                                     numbers, samples, over))
+                    (directory / "result/cells.json").write_text(json.dumps(merged_cells, indent=2))
+                    running = None
+                if status != "ready":
+                    if status == "failed" and samples is None:
+                        if self.kind == "tidehunter" and store_trial_case.refused_connect(directory):
+                            self.report["errors"].append(f"{directory.name}: reopen refused")
+                            return
+                        self._ended_early(directory, session)
+                    session.live()
+                    return
+                load = table[name][0]
+                if wanted(load, self.records[load.name]) != name:
+                    session.answer("skip", name)
+                    continue
+                if load.operation == "write" and not writing:
+                    writing = True
+                    self._start_writes(directory)
+                lead = max(0.2, self.seconds / 10)
+                now = time.time()
+                first = samples is None
+                samples = Samples(self.hosts, client_machines, script, now + lead,
+                                  now + self.seconds - lead)
+                session.answer("go", name)
+                running = name
+                if first:
+                    over = self._judge(f"in the first row of {directory.name}")
+        finally:
+            session.close()
+
+    def _start_writes(self, directory):
+        """TideHunter's writes take the machine's memory, and relocation runs
+        beside them where the case plans it."""
+        if self.kind != "tidehunter":
+            return
+        self.before_writes(directory / "result")
+        if self.job.get("relocation"):
+            Path(store_trial_case.relocation_start_file(self.job)).touch()
+
+    def _record(self, session, directory, name, entry, numbers, samples, over):
+        load, callers, kind, number = entry
+        session.live()
+        parts = [process.entry(name) for process in session.processes]
+        if None in parts:
+            record = {"status": "error", "error": "a client process left no result",
+                      "clients": [], "servers": [], "keys_per_call": load.batch or 1}
+            merged = {"name": name, "error": record["error"]}
+        else:
+            record, merged = measure(load, parts, numbers, self.job["value_size"])
+        record = {"name": name, "load": load.name, "callers": callers, "kind": kind,
+                  "number": number, "session": directory.name, **record}
+        samples.attach(record)
+        record["full"] = full_resources(record, self.server_nic_gbit)
+        if over:
+            record["memory_over_plan"] = over
+        self.records[load.name].append(record)
+        self.report["cells"].append(record)
+        print(f"store-trial {self.job['case_id']}: {name}: {record['status']}"
+              + (f", {record['rate']:.0f} calls/s, full: {', '.join(record['full']) or 'nothing'}"
+                 if "rate" in record else f", {record.get('error', '')[:300]}"), flush=True)
+        try:
+            self.controller.export_cell(self.job["case_id"], directory.name, self.exported,
+                                        {"cell": merged, "record": record})
+        except Exception as error:  # noqa: BLE001 - tried again at the case's end by export
+            self.report["errors"].append(f"export of {name}: {error!r}"[:500])
+        self.exported += 1
+        return merged
+
+    def _read_back(self):
+        """Every key once more, split over the processes, after the writes."""
+        processes = 1 if self.kind == "tidehunter" else CLIENT_MACHINES * PROCESSES_PER_MACHINE
+        name = "max-read-back-not-measured"
+        cell = {**store_trial._cell("read", processes, 1), "name": name}
+        session, directory, _, _, deadline = self._open([cell])
+        try:
+            if session.wait(name, deadline) != "ready":
+                self._ended_early(directory, session)
+            session.answer("go", name)
+            if session.wait(None, CELL_DRAIN_SECONDS) != "finished":
+                self._ended_early(directory, session)
+            session.live()
+        finally:
+            session.close()
+        self.report["read_back_after_writes"] = self.job["keys"]
+
+
+# Store per case `max-<name>`, and what it needs beside the common fields. The
+# settings are those of the 4 KiB matrix.
+CASES = {
+    "kvrocks": ("kvrocks", {}),
+    "kvrocks-blob": ("kvrocks-blob", {"settings_override": {"workers": "128"}}),
+    "valkey": ("valkey", {"settings_override": {"processes": "2"},
+                          # The NIC of the larger storage machines is not stated.
+                          "max_throughput": {"server_nic_gbit": None}}),
+    # Filled with single puts as `tikv-two`: its group16 keys were not written
+    # in one batch.
+    "tikv": ("tikv", {"preload_batch": None, "settings_override": {"server.grpc-concurrency": 12}}),
+    "tidehunter": ("tidehunter", {}),
+    "tidehunter-tcp": ("tidehunter-tcp", {"client_link": {"nvme_tcp_wq_unbound": True}}),
+}
+# The two-client fleets that `max-<name>` replaces: their cells stay, as the
+# case's own.
+REPLACED = {"aerospike": "aerospike-two", "garnet": "garnet-two"}
+# Cell numbers never reached: the case starts no relocation, the loads do
+# before their first write.
+NO_RELOCATION_BY_THE_CASE = 10**6
+
+
+def add_cases(cases, fleet_fields, keys_of, relocation_interval_seconds):
+    """Register the `max-*` cases in `store_matrix.CUSTOM_CASES`."""
+    for suffix, planned in REPLACED.items():
+        size, build = cases[planned]
+
+        def replacing(build=build, name=f"max-{suffix}"):
+            return tuple((name, store, keys, cells, {**extra, "max_throughput": True}, more)
+                         for _, store, keys, cells, extra, more in build())
+
+        cases[f"max-{suffix}"] = (size, replacing)
+        fleet_fields[f"max-{suffix}"] = fleet_fields[planned]
+    for suffix, (store, fields) in CASES.items():
+        name = f"max-{suffix}"
+        tidehunter = store_trial.STORES[store]["kind"] == "tidehunter"
+        extra = {"max_throughput": True, **fields}
+        if tidehunter:
+            extra["relocation"] = {"interval_seconds": relocation_interval_seconds,
+                                   "after_cells": NO_RELOCATION_BY_THE_CASE}
+        else:
+            extra["clients"] = CLIENT_MACHINES
+
+        def build(name=name, store=store, extra=extra):
+            return ((name, store, keys_of(store, 4096), [], dict(extra), ()),)
+
+        cases[name] = (4096, build)
+        if not tidehunter:
+            fleet_fields[name] = {"application_hosts": CLIENT_MACHINES}
+    fleet_fields["max-valkey"] = {**fleet_fields["max-valkey"],
+                                  "storage_machine": fleet_fields["valkey"]["storage_machine"]}
+
+
+def extra_seconds(job):
+    """What the loads add to a case: three reopened sessions, each reading every
+    key back, and the cells."""
+    reopen = job["keys"] // max(1, job["fill_floor_keys_per_second"]) + 900
+    cells = sum(len(load.callers) + REPEATS for load in LOADS)
+    return 3 * reopen + cells * (SECONDS + 30) + 900
