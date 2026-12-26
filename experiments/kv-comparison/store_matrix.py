@@ -292,7 +292,7 @@ def _tidehunter_window():
 
 def _tidehunter_window_writes():
     """`tidehunter-window` without its read arms, which its first run finished."""
-    return (("tidehunter-window", "tidehunter", keys_of("tidehunter", 4096),
+    return (("tidehunter-window-2", "tidehunter", keys_of("tidehunter", 4096),
              [store_trial.RECENT_READ], {"window_steps": True, "no_read_arms": True}, ()),)
 
 
