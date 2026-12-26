@@ -693,6 +693,18 @@ def device_reads(samples, names):
     return found
 
 
+def index_maps_choice(rates):
+    """1024 mapped index files if the geometric mean of their arm's cells is at
+    least 5% above the mean of the two arms with 3, and no cell is more than 3%
+    below it; else 3. `rates` is `{arm: {cell: calls per second}}`."""
+    base = [rates[arm] for arm in ("maps3a", "maps3b")]
+    wide = rates["maps1024"]
+    means = sum(geometric_mean(arm.values()) for arm in base) / len(base)
+    worse = any(rate < 0.97 * sum(arm[cell] for arm in base) / len(base)
+                for cell, rate in wide.items())
+    return 1024 if geometric_mean(wide.values()) >= 1.05 * means and not worse else 3
+
+
 class Hosts:
     """The store actions on the application host (-1) and the storage hosts."""
 
@@ -1165,8 +1177,15 @@ def run_case(controller, job, api_module):
         worker_scores = {}
         variant_scores = {}
         link_scores = {}
+        index_rates = {}
         own_settings = job.get("settings_override", {})
         for again in job.get("rereads", ()):
+            if (bound := again.get("index_maps")) is not None:
+                if bound == "best":
+                    bound = index_maps_choice(index_rates)
+                    receipt["max_index_maps"] = {"chosen": bound, "rates": index_rates}
+                again = {**again, "remote_overrides": {**again.get("remote_overrides", {}),
+                                                       "index": {"max_index_maps": bound}}}
             path = directory / f"reread-a{again['queues']}"
             if (variant := again.get("server_settings")) is not None:
                 if variant == "best-variant":
@@ -1280,6 +1299,20 @@ def run_case(controller, job, api_module):
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]
                     for cell in found if cell.get("exposure_ns"))
                 receipt["worker_scores"] = worker_scores
+            if "index_arm" in again:
+                # Per cell the mean of its repeats; lookups of the index by kind.
+                by_cell = {}
+                for cell in found:
+                    name = re.sub(rf"-{again['index_arm']}-r\d+$", "", cell["name"])
+                    by_cell.setdefault(name, []).append(cell["succeeded"] * 1e9 / cell["exposure_ns"])
+                index_rates[again["index_arm"]] = {name: sum(rates) / len(rates)
+                                                   for name, rates in by_cell.items()}
+            if "index_maps" in again:
+                found_metrics = path / "result/live.prom"
+                receipt.setdefault("index_lookups", {})[str(again["queues"])] = [
+                    line for line in (found_metrics.read_text().splitlines()
+                                      if found_metrics.is_file() else ())
+                    if line.startswith(("lookup_mcs_count", "wal_mmap_bytes"))]
             if "link_arm" in again and found:
                 link_scores[again["link_arm"]] = (geometric_mean(
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]

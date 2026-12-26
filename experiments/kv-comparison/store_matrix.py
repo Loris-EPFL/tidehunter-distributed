@@ -813,6 +813,32 @@ CUSTOM_FLEET_FIELDS["single-256-rest"] = CUSTOM_FLEET_FIELDS["single"]
 REOPENED_BATCHES = ("tidehunter-1k", "tidehunter-256", "single-256-rest")
 
 
+# Sealed index files the client may keep mapped: the engine's 3, then 1024
+# (a bound: only fragments that exist are mapped), then 3 again.
+INDEX_MAP_ARMS = (("maps3a", 3), ("maps1024", 1024), ("maps3b", 3))
+
+
+def _index_map_arms(job):
+    """Before the matrix, two reads under each bound on the mapped index; the
+    matrix then runs with the bound `store_trial_case.index_maps_choice` names."""
+    cell = store_trial._cell
+    reads = [cell("read", 16, 30, batch=64), cell("read", 64, 30)]
+    matrix = job["rereads"]
+    # The arms read with the matrix's window and queues.
+    like = matrix[0]
+    matrix[0] = {**like, "index_maps": "best"}
+    job["rereads"] = [
+        {"archive_io_queues": like["archive_io_queues"], "queues": arm, "relocation": None,
+         "index_arm": arm, "index_maps": bound,
+         "remote_overrides": like.get("remote_overrides", {}),
+         "cells": [{**found, "name": f"{found['name']}-{arm}-r{repeat}"}
+                   for repeat in (1, 2) for found in reads]}
+        for arm, bound in INDEX_MAP_ARMS] + matrix
+    job["case_limit_seconds"] += sum(
+        store_trial.case_seconds(job["keys"], job["fill_floor_keys_per_second"], again["cells"])
+        for again in job["rereads"][:len(INDEX_MAP_ARMS)])
+
+
 def custom_jobs(selection, name):
     import store_trial_case
     value_size, cases = CUSTOM_CASES[name]
@@ -863,6 +889,8 @@ def custom_jobs(selection, name):
             _qdisc_arms(job)
         if TUNED and (name.endswith("-tuned") or name in TUNED_SIZES):
             _tuned(job, TUNED)
+        if name == "tidehunter-main-tuned":
+            _index_map_arms(job)
         jobs.append(job)
     return jobs
 
