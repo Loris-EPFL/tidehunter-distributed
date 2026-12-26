@@ -2433,10 +2433,14 @@ def live_data_address_field(config, *, transport, live=True):
     """The fleet address field a live data plane binds.
 
     The GCP RDMA fabric binds each host's `rdma_address`; NVMe/TCP and any
-    non-GCP platform bind `address`. Live preparation, owner target setup and the
-    NIC snapshot share this one rule, so a captured interface is always the one
-    the workload uses.
+    non-GCP platform bind `address`. The store matrix compares stores on one data
+    network, so its TCP arm binds `rdma_address` too, where the TCP competitors
+    are. Live preparation, owner target setup and the NIC snapshot share this one
+    rule, so a captured interface is always the one the workload uses.
     """
+    if (live and transport == "tcp"
+            and str(config.get("spec", {}).get("selection", "")).startswith("fair_store_matrix")):
+        return "rdma_address"
     if platform_module(config) and transport == "rdma" and live:
         return "rdma_address"
     return "address"
@@ -2473,7 +2477,8 @@ def nic_counter_snapshot(index, config, job=None):
         raise ValueError("fleet identity required for NIC counters")
     field = live_data_address_field(
         config,
-        transport="rdma" if (job or {}).get("backend") == "tidehunter_nvme_rdma" else None,
+        transport={"tidehunter_nvme_rdma": "rdma",
+                   "tidehunter_nvme_tcp": "tcp"}.get((job or {}).get("backend")),
         live=bool(job and job.get("nvmeof_route") == "live"))
     def address(host):
         value = host.get(field)
