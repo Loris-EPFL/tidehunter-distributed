@@ -713,7 +713,9 @@ CUSTOM_FLEET_FIELDS["tidehunter-memory"] = {
 # repeats labelled with them and for TideHunter's small sizes; `None` until it
 # has shown more than 10% on writes or reads (Main).
 TUNED = None
-TUNED_REPEATS = ("tidehunter-main", "tidehunter-large", "tidehunter-tcp")
+TUNED_REPEATS = ("tidehunter-main", "tidehunter-large")
+# The TCP repeat depends on its own arms (`_qdisc_arms`), not on `TUNED`.
+CUSTOM_CASES["tidehunter-tcp-tuned"] = CUSTOM_CASES["tidehunter-tcp"]
 TUNED_SIZES = ("tidehunter-1k", "tidehunter-256")
 if TUNED:
     CUSTOM_CASES.update({f"{name}-tuned": CUSTOM_CASES[name] for name in TUNED_REPEATS})
@@ -721,30 +723,61 @@ if TUNED:
                                 for name in TUNED_REPEATS if name in CUSTOM_FLEET_FIELDS})
 
 
-# The queueing of the owners' data interface: the arms of the tuned TCP case.
-QDISC_ARMS = (("default", "default"), ("rootfq", "fq"), ("mqfq", "mq+fq"))
+# The queueing of the owners' data NICs, each arm set from a removed root: A1
+# as the image sets it, at the start and the end; A2 one `fq`; A3 one `fq`
+# capped at 3 Gbit/s; A4 `mq` with such an `fq` per queue; A5 is A3 with a
+# larger receive ring on the client, only if A3 still stalls (RelocationTcp).
+CAPPED = {"maxrate": "3gbit"}
+QDISC_ARMS = (("A1", {"qdisc": "default"}), ("A2", {"qdisc": "fq"}),
+              ("A3", {"qdisc": "fq", **CAPPED}), ("A4", {"qdisc": "mq+fq", **CAPPED}),
+              ("A5", {"qdisc": "fq", **CAPPED}), ("A1b", {"qdisc": "default"}))
+CLIENT_RING, CLIENT_RING_LARGE = 512, 8128
+
+
+def _grouped(size, seconds=30):
+    cell = store_trial._cell("read", 16, seconds, batch=size)
+    return {**cell, "name": cell["name"].replace(f"-b{size}", f"-g{size}"),
+            "group": store_trial.GROUP_KEYS}
 
 
 def _qdisc_arms(job):
-    """Before the matrix, short reads under each queueing of the owners' data
-    interface; the matrix then runs with the arm of the highest geometric mean
-    of its cells' rates. The session of the matrix's reads with `fq` goes: an
-    arm measures it."""
+    """Before the matrix, short cells under each queueing; the matrix then runs
+    with the arm `store_trial_case.link_choice` names, or not at all. The
+    session of the matrix's reads with `fq` goes: the arms measure it."""
     cell = store_trial._cell
-    reads = [cell("read", 64, 30), cell("read", 16, 30, batch=64),
-             {**cell("read", 16, 30, batch=64), "name": "read-c16-g64-30s",
-              "group": store_trial.GROUP_KEYS}]
+    cells = [cell("read", 16, 30, batch=16), cell("read", 16, 30, batch=64), _grouped(64),
+             cell("read", 64, 30), cell("write", 64, 30)]
     matrix = [again for again in job["rereads"] if again["queues"] != "fq"]
-    matrix[0] = {**matrix[0], "server_link": "best-link"}
-    job["rereads"] = [
-        {"archive_io_queues": None, "queues": arm, "relocation": None, "link_arm": arm,
-         "server_link": {"qdisc": qdisc},
-         "cells": [{**found, "name": f"{found['name']}-{arm}-r{repeat}"}
-                   for repeat in (1, 2) for found in reads]}
-        for arm, qdisc in QDISC_ARMS] + matrix
+    matrix[0] = {**matrix[0], "server_link": "best-link", "matrix": True}
+    arms = [{"archive_io_queues": None, "queues": arm, "relocation": None, "link_arm": arm,
+             "server_link": link,
+             "cells": [{**found, "name": f"{found['name']}-{arm}-r{repeat}"}
+                       for repeat in (1, 2) for found in cells]}
+            for arm, link in QDISC_ARMS]
+    larger = next(again for again in arms if again["queues"] == "A5")
+    larger.update(only_if_stalled="A3", client_link={"rx": CLIENT_RING_LARGE},
+                  client_link_after={"rx": CLIENT_RING})
+    job["rereads"] = arms + matrix
     job["case_limit_seconds"] += sum(
         store_trial.case_seconds(job["keys"], job["fill_floor_keys_per_second"], again["cells"])
-        for again in job["rereads"][:len(QDISC_ARMS)])
+        for again in arms)
+
+
+def _late_reads(job):
+    """The matrix's point and batch reads once more after every write, with the
+    matrix's settings: how much of the grouped lead is left when the keys were
+    overwritten one by one."""
+    cell = store_trial._cell
+    reads = ([cell("read", 64, 30), cell("read", 16, 30, batch=16), cell("read", 16, 30, batch=64)]
+             + [_grouped(size) for size in (4, 16, 32, 64)])
+    matrix = next(again for again in job["rereads"] if again.get("matrix"))
+    late = {key: value for key, value in matrix.items() if key != "relocation"}
+    late.update(queues="late", relocation=None, matrix=False, after_matrix=True,
+                cells=[{**found, "name": f"{found['name']}-late-r{repeat}"}
+                       for repeat in (1, 2) for found in reads])
+    job["rereads"].append(late)
+    job["case_limit_seconds"] += store_trial.case_seconds(
+        job["keys"], job["fill_floor_keys_per_second"], late["cells"])
 
 
 def _tuned(job, settings):
@@ -819,17 +852,19 @@ INDEX_MAP_ARMS = (("maps3a", 3), ("maps1024", 1024), ("maps3b", 3))
 
 
 def _index_map_arms(job):
-    """Before the matrix, two reads under each bound on the mapped index; the
-    matrix then runs with the bound `store_trial_case.index_maps_choice` names."""
+    """Before the matrix, two reads under each bound on the mapped index, as a
+    measurement only: without random-access advice the mapping reads many times
+    the bytes of a cold lookup, so the matrix keeps the engine's 3. The client's
+    device reads per cell are recorded; an arm counts only if they are about 0."""
     cell = store_trial._cell
     reads = [cell("read", 16, 30, batch=64), cell("read", 64, 30)]
     matrix = job["rereads"]
     # The arms read with the matrix's window and queues.
     like = matrix[0]
-    matrix[0] = {**like, "index_maps": "best"}
+    matrix[0] = {**like, "matrix": True}
     job["rereads"] = [
         {"archive_io_queues": like["archive_io_queues"], "queues": arm, "relocation": None,
-         "index_arm": arm, "index_maps": bound,
+         "index_maps": bound, "client_reads": True,
          "remote_overrides": like.get("remote_overrides", {}),
          "cells": [{**found, "name": f"{found['name']}-{arm}-r{repeat}"}
                    for repeat in (1, 2) for found in reads]}
@@ -891,6 +926,8 @@ def custom_jobs(selection, name):
             _tuned(job, TUNED)
         if name == "tidehunter-main-tuned":
             _index_map_arms(job)
+        if name in ("tidehunter-main-tuned", "tidehunter-tcp-tuned"):
+            _late_reads(job)
         jobs.append(job)
     return jobs
 

@@ -604,27 +604,31 @@ def net_counters(request):
     return {"counters": counters, "addresses": named, "fabric": fabric_counters.sample()}
 
 
-def set_qdisc(name, wanted):
-    """Set the queueing of `name` and read every queue back. `fq` replaces the
-    root, so one queue with one lock serves all hardware queues; `mq+fq` keeps
-    the multi-queue root and gives each of its queues an `fq`; `default` is
-    what the image set: the multi-queue root and its default children."""
+def set_qdisc(name, wanted, maxrate=None):
+    """Set the queueing of `name` from a removed root and read every queue back.
+    `fq` replaces the root, so one queue with one lock serves all hardware
+    queues; `mq+fq` keeps a multi-queue root and gives each of its queues an
+    `fq`; `default` is what the image set. `maxrate` caps every flow of the
+    `fq`, and must read back exactly where it is set."""
     queues = len(list(Path("/sys/class/net", name, "queues").glob("tx-*")))
-    # From an `fq` root a new `mq` starts with the default children again.
-    run(["tc", "qdisc", "replace", "dev", name, "root", "fq"])
-    if wanted != "fq":
-        run(["tc", "qdisc", "replace", "dev", name, "root", "handle", "100:", "mq"])
-    if wanted == "mq+fq":
+    cap = ["maxrate", maxrate] if maxrate else []
+    # Removing a root that is the image's own fails; that is the wanted state.
+    subprocess.run(["tc", "qdisc", "del", "dev", name, "root"], capture_output=True, timeout=60)
+    if wanted == "fq":
+        run(["tc", "qdisc", "replace", "dev", name, "root", "fq", *cap])
+    elif wanted == "mq+fq":
+        run(["tc", "qdisc", "replace", "dev", name, "root", "handle", "1:", "mq"])
         for queue in range(1, queues + 1):
-            run(["tc", "qdisc", "replace", "dev", name, "parent", f"100:{queue:x}", "fq"])
+            run(["tc", "qdisc", "replace", "dev", name, "parent", f"1:{queue:x}", "fq", *cap])
     rows = run(["tc", "qdisc", "show", "dev", name]).splitlines()
+    fq = [row for row in rows if row.split()[1] == "fq"]
     root = next((row.split()[1] for row in rows if " root " in row), None)
-    children = [row.split()[1] for row in rows if " parent " in row]
-    held = (root == "fq" if wanted == "fq" else
-            root == "mq" and len(children) == queues
-            and all((child == "fq") == (wanted == "mq+fq") for child in children))
+    expected = {"default": 0, "fq": 1, "mq+fq": queues}[wanted]
+    capped = [row for row in fq if "maxrate 3Gbit" in row]
+    held = (len(fq) == expected and len(capped) == (len(fq) if maxrate else 0)
+            and (root == "fq") == (wanted == "fq") and (wanted != "mq+fq" or root == "mq"))
     if not held:
-        raise RuntimeError(f"{name} does not run the qdisc {wanted}: {rows}")
+        raise RuntimeError(f"{name} does not run the qdisc {wanted} {maxrate or ''}: {rows}")
     return rows
 
 
@@ -654,7 +658,7 @@ def link(request):
             raise RuntimeError(f"nvme_tcp wq_unbound reads {value}")
         found["nvme_tcp_wq_unbound"] = value
     if qdisc := request.get("qdisc"):
-        found["qdisc"] = set_qdisc(name, qdisc)
+        found["qdisc"] = set_qdisc(name, qdisc, request.get("maxrate"))
     if "rx" not in request:
         return found
 

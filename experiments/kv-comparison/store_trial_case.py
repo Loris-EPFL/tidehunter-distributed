@@ -705,6 +705,40 @@ def index_maps_choice(rates):
     return 1024 if geometric_mean(wide.values()) >= 1.05 * means and not worse else 3
 
 
+def rates_by_cell(found, arm):
+    """Calls per second of each cell of an arm's session, the mean of its
+    repeats, by the cell's name without the arm and repeat."""
+    rates = {}
+    for cell in found:
+        name = re.sub(rf"-{arm}-r\d+$", "", cell["name"])
+        rates.setdefault(name, []).append(cell["succeeded"] * 1e9 / cell["exposure_ns"])
+    return {name: sum(values) / len(values) for name, values in rates.items()}
+
+
+# A call this slow at the 99th percentile is the stall of the NVMe/TCP reads:
+# stalls last about 205 ms, clean cells 1 to 5 ms.
+STALL_P99_NS = 50_000_000
+
+
+def stalled(cells):
+    return any(ops.get("api", {}).get("success", {}).get("p99_upper_bound_ns", 0) > STALL_P99_NS
+               for cell in cells for ops in cell.get("distributions", {}).values())
+
+
+def link_choice(rates):
+    """The queueing arm the matrix runs with, from `{arm: {cell: rate}}`: the
+    highest geometric mean among the arms with no cell more than 10% below A1
+    (the mean of its first and last run), if it is at least 10% above A1; else
+    `None`."""
+    base = {cell: sum(found) / len(found) for cell, found in
+            ((cell, [rates[arm][cell] for arm in ("A1", "A1b") if arm in rates])
+             for cell in rates["A1"])}
+    kept = {arm: geometric_mean(found.values()) for arm, found in rates.items()
+            if arm not in ("A1", "A1b") and all(found[cell] >= 0.9 * base[cell] for cell in base)}
+    best = max(kept, key=kept.get, default=None)
+    return best if best and kept[best] >= 1.1 * geometric_mean(base.values()) else None
+
+
 class Hosts:
     """The store actions on the application host (-1) and the storage hosts."""
 
@@ -1075,7 +1109,14 @@ def run_case(controller, job, api_module):
             receipt.setdefault("client_memory_raised", {})[result.parent.name] = found
             print(f"store-trial {job['case_id']}: client memory for the writes: {found}", flush=True)
 
-        samples = {}
+        samples, client_samples = {}, {}
+
+        def sample_client(result, finished):
+            taken = client_samples.setdefault(result, [])
+            if not taken or taken[-1][0] != finished:
+                taken.append((finished, [hosts.call(
+                    -1, "resident", root=controller.config["fleet"]["data_root"],
+                    device_only=True)]))
 
         def sample_resident(result, finished, device_only=False):
             taken = samples.setdefault(result, [])
@@ -1096,6 +1137,8 @@ def run_case(controller, job, api_module):
             hosts' memory and the stores' unfinished work; in a long cell, at the
             disk use."""
             export_cells(result)
+            if measuring(result) and session_of(result).get("client_reads"):
+                sample_client(result, len(cells_so_far(result)))
             if measuring(result) and (job.get("prove_resident")
                                       or session_of(result).get("device_reads")):
                 sample_resident(result, len(cells_so_far(result)),
@@ -1176,14 +1219,20 @@ def run_case(controller, job, api_module):
                 receipt["settle"] = settle()
         worker_scores = {}
         variant_scores = {}
-        link_scores = {}
-        index_rates = {}
+        link_rates, link_settings, stalled_arms, chosen_link = {}, {}, set(), None
         own_settings = job.get("settings_override", {})
         for again in job.get("rereads", ()):
+            if (only := again.get("only_if_stalled")) and only not in stalled_arms:
+                continue
+            if again.get("server_link") == "best-link":
+                if "best_link" not in receipt:
+                    chosen_link = link_choice(link_rates)
+                    receipt["best_link"] = chosen_link
+                if chosen_link is None:
+                    print(f"store-trial {job['case_id']}: no queueing arm is 10% above the "
+                          f"image's: {again['queues']} is not run", flush=True)
+                    continue
             if (bound := again.get("index_maps")) is not None:
-                if bound == "best":
-                    bound = index_maps_choice(index_rates)
-                    receipt["max_index_maps"] = {"chosen": bound, "rates": index_rates}
                 again = {**again, "remote_overrides": {**again.get("remote_overrides", {}),
                                                        "index": {"max_index_maps": bound}}}
             path = directory / f"reread-a{again['queues']}"
@@ -1220,13 +1269,12 @@ def run_case(controller, job, api_module):
             if wanted := again.get("link"):
                 for index in (-1, *range(len(hosts.servers))):
                     hosts.call(index, "link", role="link", **wanted)
+            if wanted := again.get("client_link"):
+                receipt.setdefault("client_links", {})[str(again["queues"])] = hosts.call(
+                    -1, "link", role="link", **wanted)
             if wanted := again.get("server_link"):
                 if wanted == "best-link":
-                    if not link_scores:
-                        raise RuntimeError("no queueing arm gave a result")
-                    arm = max(link_scores, key=lambda found: link_scores[found][0])
-                    wanted = link_scores[arm][1]
-                    receipt["best_link"] = arm
+                    wanted = link_settings[chosen_link]
                 rows = [hosts.call(index, "link", role="link", **wanted)
                         for index in range(len(hosts.servers))]
                 if controller.local_mode is None and any("skipped" in row for row in rows):
@@ -1299,25 +1347,26 @@ def run_case(controller, job, api_module):
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]
                     for cell in found if cell.get("exposure_ns"))
                 receipt["worker_scores"] = worker_scores
-            if "index_arm" in again:
-                # Per cell the mean of its repeats; lookups of the index by kind.
-                by_cell = {}
-                for cell in found:
-                    name = re.sub(rf"-{again['index_arm']}-r\d+$", "", cell["name"])
-                    by_cell.setdefault(name, []).append(cell["succeeded"] * 1e9 / cell["exposure_ns"])
-                index_rates[again["index_arm"]] = {name: sum(rates) / len(rates)
-                                                   for name, rates in by_cell.items()}
+            if again.get("client_reads") and client_samples:
+                result = list(client_samples)[-1]
+                sample_client(result, len(cells_so_far(result)))
+                receipt.setdefault("client_device_reads", {}).update(
+                    device_reads(client_samples.pop(result), [cell["name"] for cell in found]))
             if "index_maps" in again:
                 found_metrics = path / "result/live.prom"
                 receipt.setdefault("index_lookups", {})[str(again["queues"])] = [
                     line for line in (found_metrics.read_text().splitlines()
                                       if found_metrics.is_file() else ())
                     if line.startswith(("lookup_mcs_count", "wal_mmap_bytes"))]
+            if wanted := again.get("client_link_after"):
+                hosts.call(-1, "link", role="link", **wanted)
             if "link_arm" in again and found:
-                link_scores[again["link_arm"]] = (geometric_mean(
-                    cell["succeeded"] * 1e9 / cell["exposure_ns"]
-                    for cell in found if cell.get("exposure_ns")), again["server_link"])
-                receipt["link_scores"] = {name: score for name, (score, _) in link_scores.items()}
+                arm = again["link_arm"]
+                link_rates[arm], link_settings[arm] = rates_by_cell(found, arm), again["server_link"]
+                if stalled(found):
+                    stalled_arms.add(arm)
+                receipt["link_rates"] = link_rates
+                receipt["stalled_arms"] = sorted(stalled_arms)
             if "variant" in again and found:
                 variant_scores[again["variant"]] = (geometric_mean(
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]
