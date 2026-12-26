@@ -606,6 +606,10 @@ class MaxRun:
         self.directory, self.api, self.receipt = directory, api_module, receipt
         self.judge_memory, self.before_writes, self.kind = judge_memory, before_writes, kind
         self.seconds = settings.get("seconds", SECONDS)
+        # The case's final TideHunter settings, where they are a session's and
+        # not the job's.
+        self.archive_io_queues = settings.get("archive_io_queues")
+        self.remote_overrides = settings.get("remote_overrides")
         self.fixed_seconds = settings.get("fixed_seconds", FIXED_SECONDS)
         common = settings.get("common_rates", COMMON_RATES)
         self.fixed = tuple(replace(found, rate=common[found.of]) if found.rate else found
@@ -672,7 +676,10 @@ class MaxRun:
 
     def _config(self, directory, cells):
         """The run of one reopened session: every key is read back, then `cells`."""
-        options = store_trial_case.requeued_options(self.options, directory, None)
+        options = store_trial_case.requeued_options(self.options, directory,
+                                                    self.archive_io_queues)
+        if self.remote_overrides:
+            options = store_trial_case.overridden(options, self.remote_overrides)
         keys = self.job["keys"]
         deadline = keys // max(1, self.job["fill_floor_keys_per_second"]) + 3600
         return store_trial_case.client_config(self.job, options,
