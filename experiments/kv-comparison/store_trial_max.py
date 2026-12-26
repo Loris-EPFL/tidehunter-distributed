@@ -888,8 +888,11 @@ def add_cases(cases, fleet_fields, keys_of, relocation_interval_seconds, net_fie
         size, build = cases[planned]
 
         def replacing(build=build, name=f"max-{suffix}", settings=settings):
-            return tuple((name, store, keys, cells,
+            # Named apart from the pinned cells, which have the small machine's names.
+            return tuple((name, store, keys,
+                          [{**cell, "name": f"max-{cell['name']}"} for cell in cells],
                           {**{key: value for key, value in extra.items() if key != "clients"},
+                           "fq_reads": [f"max-{read}" for read in extra["fq_reads"]],
                            **added(store), "settings_override": settings}, more)
                          for _, store, keys, cells, extra, more in build())
 

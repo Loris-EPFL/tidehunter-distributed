@@ -167,7 +167,12 @@ class JobsTest(unittest.TestCase):
             self.assertNotIn("clients", job)
             self.assertEqual(job["settings_override"], planned["settings_override"])
             self.assertEqual(job["rereads"][0]["queues"], "pinned")
-            self.assertEqual(job["rereads"][1:], planned["rereads"])
+            self.assertEqual(job["rereads"][1:],
+                             [{**session, "cells": [{**cell, "name": f"max-{cell['name']}"}
+                                                    for cell in session["cells"]]}
+                              for session in planned["rereads"]])
+            names = [cell["name"] for session in job["rereads"] for cell in session["cells"]]
+            self.assertEqual(len(names), len(set(names)))
             self.assertNotIn("max_throughput", planned)
 
 
