@@ -693,18 +693,6 @@ def device_reads(samples, names):
     return found
 
 
-def index_maps_choice(rates):
-    """1024 mapped index files if the geometric mean of their arm's cells is at
-    least 5% above the mean of the two arms with 3, and no cell is more than 3%
-    below it; else 3. `rates` is `{arm: {cell: calls per second}}`."""
-    base = [rates[arm] for arm in ("maps3a", "maps3b")]
-    wide = rates["maps1024"]
-    means = sum(geometric_mean(arm.values()) for arm in base) / len(base)
-    worse = any(rate < 0.97 * sum(arm[cell] for arm in base) / len(base)
-                for cell, rate in wide.items())
-    return 1024 if geometric_mean(wide.values()) >= 1.05 * means and not worse else 3
-
-
 def rates_by_cell(found, arm):
     """Calls per second of each cell of an arm's session, the mean of its
     repeats, by the cell's name without the arm and repeat."""
