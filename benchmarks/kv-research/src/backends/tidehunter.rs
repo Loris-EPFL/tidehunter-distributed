@@ -1496,9 +1496,7 @@ impl KvBackend for TidehunterBackend {
             db.visit_timing_metrics(|name, value| {
                 if matches!(
                     name,
-                    "relocation_files_left"
-                        | "retirement_busy_replies"
-                        | "retirement_missing_rows"
+                    "relocation_files_left" | "retirement_busy_replies" | "retirement_missing_rows"
                 ) {
                     counters[name] = serde_json::json!(value);
                 }
