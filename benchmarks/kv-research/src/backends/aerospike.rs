@@ -344,7 +344,7 @@ impl AerospikeBackend {
             name: "aerospike".into(),
             server_version: SERVER_VERSION.into(),
             client_version: CLIENT_VERSION.into(),
-            acknowledgement: "reply when the record is in the server's streaming write buffer in process memory; written to the device when the buffer is full or after flush-max-ms; a crash of the server process or of the host can lose acknowledged writes".into(),
+            acknowledgement: "reply when the record is in the server's streaming write buffer in process memory; written to the data file through the page cache when the buffer is full or after flush-max-ms; a crash of the server process or of the host can lose acknowledged writes".into(),
             consistency: "one master copy per record, RF1, strong consistency off".into(),
             replication_factor: options.required_replication_factor,
             measurement_boundary: "async TCP commands through fully materialized responses".into(),

@@ -59,7 +59,11 @@ SETTINGS = {
     # 8 files make 640 GiB, the Community Edition's storage limit per node at
     # one copy.
     _ENGINE + "filesize": str(80 * 1024**3),
-    _ENGINE + "direct-files": "true",
+    # The maker's default, and the only way files work on a disk with 4096-byte
+    # sectors (the cloud's Local SSD): for a file the server assumes a smallest
+    # I/O of 512 bytes (drv_ssd.c), and its first direct write fails with EINVAL.
+    # Flushed buffers then reach the file through the page cache.
+    _ENGINE + "direct-files": "false",
     _ENGINE + "read-page-cache": "true",
     _ENGINE + "flush-size": str(128 * 1024),
     # Blocks waiting for the SSD, per file. At the default of 64 MiB a burst of

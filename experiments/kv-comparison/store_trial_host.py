@@ -676,9 +676,11 @@ def diagnose(request):
         # Exit code, whether it still runs, and whether its limit killed it.
         take("container", lambda: json.loads(run(
             ["docker", "inspect", "--format", "{{json .State}}", container_name(request)])))
+        # Both streams: Aerospike logs to stderr.
         take("log", lambda: subprocess.run(
             ["docker", "logs", "--tail", "300", container_name(request)], check=True,
-            capture_output=True, text=True, timeout=60).stdout.splitlines())
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            timeout=60).stdout.splitlines())
         take("main_thread", lambda: main_thread(run(
             ["docker", "inspect", "--format", "{{.State.Pid}}",
              container_name(request)]).strip()))
