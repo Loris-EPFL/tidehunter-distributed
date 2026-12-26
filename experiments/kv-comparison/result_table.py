@@ -12,7 +12,8 @@ the rounds of each round's p50, p99 and p99.9 and the largest max of any round
 (all from the same histograms), client share is the mean time inside
 store calls over measured time times callers, client cores are the client
 process's CPU seconds per second (the formulas of cellsum and store_table.py).
-A row whose client share is below 95 % is marked client-limited. A failed cell
+A row whose client share is below 95 % is marked client-limited; a cell listed
+as not verified carries that mark, and no one may use its rate. A failed cell
 gives no row and is reported; a cell that was never measured gives no row.
 """
 
@@ -165,6 +166,9 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
         share = median([r["share"] for r in found])
         errors = sum(r["errors"] for r in found)
         marks = list(spec["marks"])
+        unverified = spec.get("not_verified", {})
+        if key in unverified.get("cells", ()):
+            marks.append(f"not verified: {unverified['why']}")
         if share < CLIENT_LIMITED_BELOW:
             marks.append("client-limited")
         if errors:

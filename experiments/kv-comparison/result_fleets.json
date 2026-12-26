@@ -42,7 +42,7 @@
     "out-m05-1406": {
       "why": "TiKV 4 KiB matrix, one client machine, 3 rounds",
       "cases": {
-        "C4096-tikv": {"store": "TiKV", "transport": "TCP", "series": "tikv", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["one client machine, near its CPU limit"]}
+        "C4096-tikv": {"store": "TiKV", "transport": "TCP", "series": "tikv", "use": ["callers", "batches", "grouped", "sizes"], "marks": ["one client machine, near its CPU limit"], "not_verified": {"cells": ["write-c16-b4", "write-c16-b16", "write-c16-b32", "write-c16-b64"], "why": "tikv-client 0.4.0 batch_put can report keys it never sent"}}
       }
     },
     "out-maerospike-0705": {
