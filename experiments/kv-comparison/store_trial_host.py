@@ -492,7 +492,9 @@ def compaction(request):
     if kind == "kvrocks":
         text = industry_service.request(f"{address}:6379", "INFO")
         for line in text.splitlines():
-            if ("compaction" in line or "flush" in line) and ":" in line:
+            # Write stalls too: how often level 0 slowed or stopped writes.
+            if any(word in line for word in ("compaction", "flush", "stall", "slowdown", "level0")) \
+                    and ":" in line:
                 name, _, value = line.partition(":")
                 raw[name] = value.strip()
         idle = all(value == "0" for name, value in raw.items() if "running" in name)

@@ -1051,6 +1051,8 @@ def run_case(controller, job, api_module):
                     if wanted["workers"] is None:
                         raise RuntimeError("no worker count of the sweep gave a result")
                 receipt["server_config"] = set_server_config(options["nodes"], wanted)
+            if again.get("settle"):
+                receipt.setdefault("settled_before", {})[path.name] = settle()
 
             def session(plan, path):
                 if kind == "tidehunter":
@@ -1075,6 +1077,9 @@ def run_case(controller, job, api_module):
             if error:
                 receipt.setdefault("reread_errors", {})[str(again["queues"])] = error
                 print(f"store-trial {job['case_id']}: reread failed: {error}", flush=True)
+            if again.get("settle"):
+                # What the step left behind: compaction state and write stalls.
+                receipt.setdefault("compaction_after", {})[path.name] = hosts.servers_call("compaction")
             cells += found
             planned += [cell["name"] for cell in found]
             if job.get("worker_sweep") and isinstance(again.get("server_config"), dict) and found:

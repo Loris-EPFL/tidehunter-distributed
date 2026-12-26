@@ -372,18 +372,27 @@ def _tune(job):
                                   "rocksdb.max_subcompactions": 2, "workers": 64, **settings},
                 "cells": [{**found, "name": f"{found['name']}-{name}"} for found in cells]}
 
+    # What a step leaves behind slows the next: each write step waits for the
+    # store to settle, and the pairs run again in the reverse order.
+    pairs = [(jobs, split) for jobs in TUNE_BACKGROUND_JOBS for split in TUNE_SUBCOMPACTIONS]
+    order = [(*pair, "") for pair in pairs] + [(*pair, "-b") for pair in reversed(pairs)]
     job["rereads"] = ([step(f"w{workers}", {"workers": workers}, reads) for workers in TUNE_WORKERS]
-                      + [step(f"j{jobs}-s{split}", {"rocksdb.max_background_jobs": jobs,
-                                                    "rocksdb.max_subcompactions": split}, writes)
-                         for jobs in TUNE_BACKGROUND_JOBS for split in TUNE_SUBCOMPACTIONS])
+                      + [{**step(f"j{jobs}-s{split}{again}",
+                                 {"rocksdb.max_background_jobs": jobs,
+                                  "rocksdb.max_subcompactions": split}, writes), "settle": True}
+                         for jobs, split, again in order])
     floor = job["fill_floor_keys_per_second"]
-    job["case_limit_seconds"] += sum(store_trial.case_seconds(job["keys"], floor, again["cells"])
-                                     for again in job["rereads"])
+    job["case_limit_seconds"] += sum(
+        store_trial.case_seconds(job["keys"], floor, again["cells"])
+        + (store_trial.limits()["settle_seconds"] if again.get("settle") else 0)
+        for again in job["rereads"])
 
 
-def _kvrocks_tune():
-    return tuple((f"{store}-tune", store, keys_of(store, 4096), [], {"tune": True}, ())
-                 for store in ("kvrocks", "kvrocks-blob"))
+def _kvrocks_tune(store):
+    """One store a fleet: its fifteen sessions fill a window."""
+    def cases():
+        return ((f"{store}-tune", store, keys_of(store, 4096), [], {"tune": True}, ()),)
+    return cases
 
 
 def _single_rest():
@@ -451,7 +460,8 @@ CUSTOM_FLEET_FIELDS.update({name: {"storage_machine": "z4m-highmem-32"} for name
 
 CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
                 "memory-kvrocks": (4096, _memory_kvrocks), "valkey": (4096, _valkey),
-                "aerospike": (4096, _aerospike), "kvrocks-tune": (4096, _kvrocks_tune),
+                "aerospike": (4096, _aerospike), "kvrocks-tune": (4096, _kvrocks_tune("kvrocks")),
+                "kvrocks-blob-tune": (4096, _kvrocks_tune("kvrocks-blob")),
                 **SIZE_CASES, **REDO_CASES}
 
 
