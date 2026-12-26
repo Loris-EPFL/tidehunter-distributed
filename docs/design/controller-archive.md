@@ -373,12 +373,14 @@ above; polled archive keeps its poll queue; irdma limits are `max_mr=16383`,
   are a soft preference, so 110 queues is allowed.
 * **Poll 1:** current five: per `(4+1+1)*128=768` MR, 6 QP; total 3840 MR, 30
   QP, 30 connected queues (20 I/O + 5 poll + 5 admin). Extra current reserve:
-  3840 MR, 30 QP. Archive `io_a=16, poll=1`: per `(16+1+1)*64=1152` MR, 18 QP;
-  five controllers total 5760 MR, 90 QP, 90 connected queues (80 I/O + 5 poll
-  + 5 admin). Reconnect reserve (the larger of write `4/1/128` and archive
-  `16/1/64`): 1152 MR, 18 QP. **Totals: 14592 MR <= 16383 (1791 spare), 168 QP
-  <= 2043 (1875 spare)**; 10 connected controllers; **120 connected queues**
-  (100 I/O + 10 poll + 10 admin). Ten poll queues are kept, and poll placement
+  3840 MR, 30 QP. With `io_a=16, poll=1` the total would be 14592 MR, which
+  fits but leaves each writer 2 subsystems, below 3, where 8 queues leave 3.
+  So the plan is `io_a=8, poll=1`: per `(8+1+1)*64=640` MR, 10 QP; five
+  controllers total 3200 MR, 50 QP, 50 connected queues (40 I/O + 5 poll + 5
+  admin). Reconnect reserve (the larger of write `4/1/128` and archive
+  `8/1/64`): 768 MR, 10 QP. **Totals: 11648 MR <= 16383 (4735 spare), 120 QP
+  <= 2043 (1923 spare)**; 10 connected controllers; **80 connected queues**
+  (60 I/O + 10 poll + 10 admin). Ten poll queues are kept, and poll placement
   is verified in qualification; total queues above 16 CPUs is allowed.
 * Under a tight budget, the plan shrinks only as far as needed. For poll 0,
   below 12928 MR or 152 QP it is the `8 x 64` plan (9920 MR, 104 QP). A further
