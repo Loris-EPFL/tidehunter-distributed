@@ -27,6 +27,7 @@
    "fair_store_matrix_reloc-tcp": "Approved by Main for the user (2026-12-25 evening): memory-only and relocation rows of TideHunter. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
    "fair_store_matrix_tidehunter-main": "Approved by Main for the user (2026-12-26): TideHunter's main row over RDMA. Real spending of the whole store comparison stays at most USD 2500.",
    "fair_store_matrix_tidehunter-memory": "Approved by Main for the user (2026-12-26): TideHunter's reads from the page cache on Valkey's servers. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_tidehunter-window": "Approved by Main for the user (2026-12-26): TideHunter's write window 2, 4 and 8, about USD 25. Real spending of the whole store comparison stays at most USD 2500.",
    "fair_store_matrix_tidehunter-tcp": "Approved by Main for the user (2026-12-26): TideHunter's 4 KiB matrix over NVMe/TCP. Real spending of the whole store comparison stays at most USD 2500.",
    "fair_store_matrix_index-ab-single": "Approved by Main for the user (2026-12-26): index format comparison on one machine, 4 KiB only. Real spending of the whole store comparison stays at most USD 2500.",
    "fair_store_matrix_garnet-two": "Approved by Main for the user (2026-12-26 13:00): the client-limited single writes with two client machines. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
@@ -101,6 +102,10 @@
     "watch_stop_usd": 2500.0
    },
    "fair_store_matrix_tidehunter-main": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tidehunter-window": {
     "cap_usd": 2500.0,
     "watch_stop_usd": 2500.0
    },

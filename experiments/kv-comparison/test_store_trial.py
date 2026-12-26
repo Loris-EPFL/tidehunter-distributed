@@ -1,9 +1,11 @@
 """Stop rules, settings read-back and admission of the store comparison."""
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import aerospike_store
@@ -174,6 +176,33 @@ class Matrix(unittest.TestCase):
         self.assertEqual(store_matrix.jemalloc_class(4096 + 8), 5120)
         for size, data_bytes in store_matrix.DATA_BYTES.items():
             self.assertEqual(store_matrix.valkey_keys(size), store_trial.keys_for(size, data_bytes))
+
+
+class Reread(unittest.TestCase):
+    def test_a_session_starts_without_an_earlier_sessions_relocation_start(self):
+        cells = [{**store_trial._cell("write", 64, 60), "name": "write-c64-w4"}]
+        job = {"selection": "unit", "case_id": f"C{os.getpid()}", "backend": "native", "keys": 1,
+               "cells": [], "fill_floor_keys_per_second": 1, "case_limit_seconds": 1000,
+               "server_memory_mib": 1024}
+        start = Path(store_trial_case.relocation_start_file(job))
+        start.touch()
+        self.addCleanup(start.unlink, missing_ok=True)
+        seen = []
+
+        def client(controller, job, config, directory, *_):
+            seen.append(start.exists())
+            (directory / "result").mkdir()
+            (directory / "result/cells.json").write_text(json.dumps(cells))
+
+        controller = SimpleNamespace(local_mode=None, config={"source_revision": "r"})
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(store_trial_case, "run_client", client), \
+                mock.patch.object(store_trial_case, "client_config", lambda *_: {}), \
+                mock.patch.object(store_trial_case, "Judge", lambda *_: lambda: None):
+            found = store_trial_case.reread(
+                controller, job, {"queues": "w4", "archive_io_queues": None, "cells": cells},
+                {}, {}, Path(root) / "reread-aw4", {}, lambda result: None)
+        self.assertEqual((seen, found), ([False], cells))
 
 
 class EnginePlan(unittest.TestCase):

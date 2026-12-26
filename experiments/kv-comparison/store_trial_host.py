@@ -803,17 +803,22 @@ CLIENT_KERNEL_RESERVE_MIB = 8 * 1024
 
 
 def writes_memory(request):
-    """Give the free reserved pages back, without dropping the page cache, and
-    say how large the client's limit may be: the machine less the huge pages
-    still in use and the kernel's reserve."""
+    """Give reserved huge pages back, `release_mib` of them or all that are
+    free, without dropping the page cache, and say how large the client's
+    limit may be: the machine less the huge pages still held and the kernel's
+    reserve."""
     files = memory_files(request)
     if files is None:
         return {"off": True}
     info_path, knob, _ = files
-    knob.write_text("0")
+    keep = 0
+    if release := request.get("release_mib"):
+        info = meminfo(info_path)
+        keep = max(0, info["HugePages_Total"] - release * 1024 // info["Hugepagesize"])
+    knob.write_text(str(keep))
     info = meminfo(info_path)
     held = info["HugePages_Total"] * info["Hugepagesize"]
-    return {"huge_pages_in_use": info["HugePages_Total"],
+    return {"huge_pages_held": info["HugePages_Total"],
             "limit_mib": (info["MemTotal"] - held) // 1024 - CLIENT_KERNEL_RESERVE_MIB}
 
 

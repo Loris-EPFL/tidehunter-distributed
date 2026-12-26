@@ -268,6 +268,50 @@ def _tidehunter_memory():
              {"server_memory_mib": PAGE_CACHE_OWNER_MIB, "prove_resident": True}, more),)
 
 
+# Writes the client may have under way to one owner, each arm a reopened
+# session on the same data: the engine's 2 first and last, 4 and 8 between.
+WINDOW_ARMS = (("w2a", 2), ("w4", 4), ("w8", 8), ("w2b", 2))
+# The client's byte budget in every arm: 8 writes of 4 MiB and more do not fit
+# 16 MiB.
+WINDOW_INFLIGHT_BYTES = 17 * 1024**2
+# Two long overwrites at the engine's window, each after a reopen, under the
+# client memory of the main row's long cell (L: 8 GiB of the reserved huge
+# pages given back, 30 GiB) and with all of them given back (H).
+WINDOW_MEMORY_SECONDS = 600
+WINDOW_MEMORY_ARMS = (("L", {"release_mib": 8 * 1024, "limit_mib": 30 * 1024}), ("H", {}))
+
+
+def _tidehunter_window():
+    """Short write cells of TideHunter over RDMA under each write window."""
+    return (("tidehunter-window", "tidehunter", keys_of("tidehunter", 4096),
+             [store_trial.RECENT_READ], {"window_steps": True}, ()),)
+
+
+def _window_steps(job):
+    """One reopened session per arm and per memory cell, relocation on as
+    beside the matrix's writes, and a last one whose read-back proves every
+    acknowledged value."""
+    cell = store_trial._cell
+    cells = [cell("write", 16, 60), cell("write", 64, 60), cell("write", 16, 60, batch=16)]
+    relocation = {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 0}
+    job["rereads"] = [
+        {"archive_io_queues": None, "queues": arm, "relocation": relocation,
+         "remote_overrides": {"target_inflight": window,
+                              "live_nvme": {"max_inflight_bytes": WINDOW_INFLIGHT_BYTES}},
+         "cells": [{**found, "name": f"{found['name']}-{arm}"} for found in cells]}
+        for arm, window in WINDOW_ARMS]
+    long = cell("write", 64, WINDOW_MEMORY_SECONDS)
+    job["rereads"] += [
+        {**job["rereads"][0], "queues": arm, "client_memory": memory,
+         "cells": [{**long, "name": f"{long['name']}-{arm}"}]}
+        for arm, memory in WINDOW_MEMORY_ARMS]
+    job["rereads"].append({"archive_io_queues": None, "queues": "readback", "relocation": None,
+                           "cells": [cell("read", 16, 30)]})
+    job["case_limit_seconds"] += sum(
+        store_trial.case_seconds(job["keys"], job["fill_floor_keys_per_second"], again["cells"])
+        for again in job["rereads"])
+
+
 def _fq_session(job):
     """A session of its own after the others: the cells `job["fq_reads"]` once
     more with the `fq` qdisc on the servers, named `-fq`, without relocation."""
@@ -636,6 +680,7 @@ CUSTOM_CASES["index-ab-single"] = (4096, _index_ab_single)
 
 CUSTOM_CASES["tidehunter-main"] = (4096, _tidehunter_main)
 CUSTOM_CASES["tidehunter-tcp"] = (4096, _tidehunter_tcp)
+CUSTOM_CASES["tidehunter-window"] = (4096, _tidehunter_window)
 CUSTOM_CASES["tidehunter-memory"] = (4096, _tidehunter_memory)
 # Valkey's servers, their memory and their share of the processors.
 CUSTOM_FLEET_FIELDS["tidehunter-memory"] = {
@@ -680,6 +725,8 @@ def custom_jobs(selection, name):
             _reclaim_last(job)
         if job.get("fq_reads"):
             _fq_session(job)
+        if job.get("window_steps"):
+            _window_steps(job)
         if more_queues:
             job["rereads"].append({"archive_io_queues": MEMORY_QUEUES, "queues": MEMORY_QUEUES,
                                    "cells": list(more_queues)})

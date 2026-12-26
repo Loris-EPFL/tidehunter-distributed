@@ -231,6 +231,15 @@ def geometric_mean(rates):
     return math.exp(sum(logs) / len(logs))
 
 
+def overridden(options, overrides):
+    """`options` with the remote configuration fields of a session, merged one
+    level deep."""
+    remote = dict(options["external_remote_config"])
+    for key, value in overrides.items():
+        remote[key] = {**remote.get(key, {}), **value} if isinstance(value, dict) else value
+    return {**options, "external_remote_config": remote}
+
+
 def writes(cell):
     return bool(cell["mix"]["put"] or cell["mix"]["put_batch"])
 
@@ -254,10 +263,13 @@ def reread(controller, job, again, options, floors, directory, environment, each
             raise RuntimeError("the earlier client's NVMe controllers did not disconnect")
         time.sleep(1)
     deadline_seconds = fill_deadline_seconds({**job, "cells": cells})
+    session_options = {**requeued_options(options, directory, again["archive_io_queues"]),
+                       **again.get("options", {})}
+    if overrides := again.get("remote_overrides"):
+        session_options = overridden(session_options, overrides)
     config = client_config({**job, "relocation": again.get("relocation", job.get("relocation"))},
-                           {**requeued_options(options, directory, again["archive_io_queues"]),
-                            **again.get("options", {})},
-                           controller.config["source_revision"], deadline_seconds, cells)
+                           session_options, controller.config["source_revision"],
+                           deadline_seconds, cells)
     judged = Judge(directory / "result", floors)
     observed = []
     raised = []
@@ -286,8 +298,16 @@ def reread(controller, job, again, options, floors, directory, environment, each
                 before_writes(directory / "result")
                 raised.append(done)
 
+    # An earlier session's start must not begin this one's relocation during its
+    # read-back.
+    Path(relocation_start_file(job)).unlink(missing_ok=True)
     run_client(controller, job, config, directory, deadline_seconds, tick, environment)
     judged()
+    if wanted := again.get("remote_overrides", {}).get("target_inflight"):
+        manifest = json.loads((directory / "result/manifest.json").read_text())
+        found = manifest["backend_info"]["configuration"].get("target_inflight")
+        if found != wanted:
+            raise RuntimeError(f"write window: planned {wanted}, running {found}")
     if remote and not observed:
         raise RuntimeError(f"the {queues} archive I/O queues were never observed")
     found = json.loads((directory / "result/cells.json").read_text())
@@ -1155,13 +1175,22 @@ def run_case(controller, job, api_module):
                 receipt.setdefault("server_link", {})[path.name] = rows
 
             def session(plan, path):
+                job_here = job
+                if (memory := again.get("client_memory")) is not None:
+                    found = hosts.call(-1, "writes_memory",
+                                       **{key: memory[key] for key in ("release_mib",) if key in memory})
+                    if controller.local_mode is None and "off" in found:
+                        raise RuntimeError("the client's memory cannot be changed")
+                    limit = memory.get("limit_mib", found.get("limit_mib", job["coordinator_memory_mib"]))
+                    job_here = {**job, "coordinator_memory_mib": limit}
+                    receipt.setdefault("client_memory", {})[path.name] = {**found, "set_mib": limit}
                 if kind == "tidehunter":
                     # Queue pairs need contiguous memory on the owners.
                     hosts.servers_call("compact")
                 environment = api_module.environment(controller.config)
                 try:
-                    return reread(controller, job, plan, options, floors, path, environment, each_row,
-                                  raise_client_memory)
+                    return reread(controller, job_here, plan, options, floors, path, environment,
+                                  each_row, raise_client_memory)
                 except RuntimeError as error:
                     if not (kind == "tidehunter" and refused_connect(path)):
                         raise
@@ -1169,8 +1198,8 @@ def run_case(controller, job, api_module):
                     print(f"store-trial {job['case_id']}: reopen refused, trying once more", flush=True)
                     path = path.with_name(path.name + "-retry")
                     hosts.servers_call("compact")
-                    return reread(controller, job, plan, options, floors, path, environment, each_row,
-                                  raise_client_memory)
+                    return reread(controller, job_here, plan, options, floors, path, environment,
+                                  each_row, raise_client_memory)
 
             def run():
                 return read_past_timeouts(session, again, path, failed_cells, done_before)
