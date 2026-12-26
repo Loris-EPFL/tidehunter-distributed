@@ -844,7 +844,17 @@ fn a_serving_retirement_is_busy_while_a_resolve_holds_an_unpublished_pin() {
             // The retirement is parked before it closes the counters. Now
             // resolve a victim and park before its pin is published.
             let (read_entered, read_resume) = fixture.node().pause_before_publish_live_leases();
-            let read = scope.spawn(|| pipeline_tests::read_at_cut(&db, KeySpace(0), &key(0), cut));
+            // A read that resolved the position before the pass re-pointed it:
+            // the checkpoint's index entry names the copy by now.
+            let read = scope.spawn(|| {
+                let table = db.hybrid_table();
+                db.value_reader()
+                    .read_with_resolve(KeySpace(0), &key(0), stale, || {
+                        Ok(table
+                            .get(KeySpace(0), &key(0), cut)?
+                            .map(crate::distributed::hybrid::table::ResolvedValue::Position))
+                    })
+            });
             read_entered
                 .recv_timeout(Duration::from_secs(30))
                 .expect("the resolve never reached its publish pause");
@@ -1048,25 +1058,34 @@ fn coordinator_pass_crash_cuts_match_the_no_gc_control() {
     }
 }
 
-/// A held checkpoint does not keep owner WAL files, exactly as native
-/// `Db::checkpoint` does not ("does not itself hold WAL files from being
-/// reclaimed, so it is intended for short-lived reads"). The entry the pinned
-/// cut names is an older version of an overwritten key: the pass copies its
-/// value but cannot carry the re-point (the cell's latest entry is newer), so
-/// the pinned cut keeps naming the old position. With no latch term in the
-/// retirement watermark, the file that holds it retires anyway.
-///
-/// The owner still serves an unlinked file from its open sealed log, so the
-/// pinned read keeps resolving its own value here; a frame the owner no longer
-/// holds at all answers absent (`hybrid::read::tests::
-/// a_latched_read_of_a_reclaimed_member_answers_absent`). No held read fails.
+/// A held checkpoint does not keep owner WAL files, as native `Db::checkpoint`
+/// does not, but keeps its values: the entry the pinned cut names is an older
+/// version of an overwritten key, which the pass copies and re-points before
+/// the file that held it retires.
 #[test]
-fn a_held_checkpoint_does_not_keep_a_retired_file() {
+fn a_held_checkpoint_does_not_keep_a_retired_file_and_keeps_its_values() {
     let fixture = Fixture::new();
     let db = fixture.open();
     let generation = db.epoch;
     churn(&db, 0, KEYS);
-    let (cut, pin) = db.hybrid_table().pin_checkpoint();
+    // The publication watermark may lag the acknowledged writes: pin until the
+    // cut covers the last of them.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (cut, pin) = loop {
+        let (cut, pin) = db.hybrid_table().pin_checkpoint();
+        let last = db
+            .hybrid_table()
+            .get(KeySpace(0), &key(KEYS - 1), cut)
+            .unwrap();
+        if last.is_some() {
+            break (cut, pin);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "premise: the last write is published"
+        );
+        thread::yield_now();
+    };
     let pinned = db
         .hybrid_table()
         .get(KeySpace(0), &key(0), cut)
@@ -1092,21 +1111,17 @@ fn a_held_checkpoint_does_not_keep_a_retired_file() {
         "a held checkpoint kept WAL file 0 from being retired"
     );
     // Every key of the pinned cut resolved its first write, and those first
-    // writes were all in the retired file. A held read must not fail on a
-    // retired file: it answers the write it names, or absent once the owner no
-    // longer holds the bytes.
+    // writes were all in the retired file.
     for sequence in 0..KEYS {
         let read = pipeline_tests::read_at_cut(&db, KeySpace(0), &key(sequence), cut)
             .unwrap_or_else(|error| {
                 panic!("key {sequence}: a held read failed on a retired file: {error:?}")
             });
-        if let Some(bytes) = read {
-            assert_eq!(
-                bytes.to_vec(),
-                value(sequence),
-                "key {sequence}: the pinned read names its own write"
-            );
-        }
+        assert_eq!(
+            read.map(|bytes| bytes.to_vec()),
+            Some(value(sequence)),
+            "key {sequence}: the pinned read answers its own write"
+        );
     }
     // The live view is unaffected: every hot key reads its latest value.
     for sequence in written - KEYS..written {

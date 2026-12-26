@@ -1375,10 +1375,10 @@ impl TableInner {
     ///
     /// Nothing is held after the read, as native holds nothing between its read
     /// and its re-point (paper 4.4). `relocation_apply` re-points only by a
-    /// `same_physical` compare-and-set against the position read here, on the
-    /// latest version of the key, in whatever level a flush moved it to; a
-    /// newer write is left alone. A flush in between drops only superseded
-    /// versions, which the compare misses.
+    /// `same_physical` compare-and-set against the position read here, on that
+    /// version of the key, in whatever level a flush moved it to; a newer write
+    /// is left alone. A flush in between drops only superseded versions no held
+    /// cut reads, which the compare misses.
     pub(crate) fn relocation_view(
         &self,
         ks: KeySpace,
@@ -1402,11 +1402,10 @@ impl TableInner {
     /// so each entry is judged by its own stream (a single cut would drop live
     /// entries of a higher-target stream and keep dead ones of a lower one).
     ///
-    /// * Re-point: a listed key whose current position is `same_physical` with
-    ///   the expected one and is below its target takes the new address. The
-    ///   logical version never changes, the kind is preserved, and this is never
-    ///   an `insert` (which compares equal on the logical identity and would be
-    ///   dropped as stale).
+    /// * Re-point: the version of a listed key that is `same_physical` with the
+    ///   expected one and below its target takes the new address, also under
+    ///   newer writes (a held cut still reads it). The logical version never
+    ///   changes and the kind is preserved.
     /// * Drop ([`RelocationApply::Drop`]): every live in-memory entry below
     ///   its target leaves the index at every read cut, as native's cutoff
     ///   `retain_above_position` does. The key's other versions below its
@@ -1448,22 +1447,32 @@ impl TableInner {
         let below_target = |position: VersionPosition| resolved_targets.below(&position);
         let context = self.contexts.ks_context(ks);
         let loader = self.loader.as_ref();
-        // `moved` is the highest version re-pointed or dropped.
+        // Whether an entry is the value the pass copied for `expected`.
+        let is_expected = |tagged, expected: &VersionPosition| {
+            let (current, kind) = VersionPosition::untag(tagged);
+            kind != IndexEntryKind::Removed
+                && current.same_physical(expected)
+                && below_target(current)
+        };
+        // Re-points the version the pass copied wherever memory holds it. It is
+        // the value as of the scan cut, so it need not be the latest: a held
+        // checkpoint resolves it under a newer write, as native's flush
+        // re-points its as-of entry. `moved` is the highest version re-pointed
+        // or dropped.
         let apply_in_index = |index: &mut IndexTable<VersionPosition>,
                               key: &[u8],
                               expected: &VersionPosition,
                               new: &VersionPosition,
                               moved: &mut Option<BatchVersion>| {
-            index.apply_update(key, |tagged| {
-                let (current, kind) = VersionPosition::untag(*tagged);
-                if kind != IndexEntryKind::Removed
-                    && current.same_physical(expected)
-                    && below_target(current)
-                {
+            index.update_version(
+                key,
+                |tagged| is_expected(tagged, expected),
+                |tagged| {
+                    let kind = VersionPosition::untag(*tagged).1;
                     *tagged = new.tag(kind);
-                    *moved = (*moved).max(Some(current.batch()));
-                }
-            });
+                    *moved = (*moved).max(Some(expected.batch()));
+                },
+            )
         };
         self.table
             .update_cell_index_with_cleanup(
@@ -1476,10 +1485,18 @@ impl TableInner {
                     if !levels.is_sharded() && levels.l1().is_none() {
                         return None;
                     }
+                    // A version below the flush frontier shadows the levels
+                    // below L0 for every read cut; one above it does not, and
+                    // a held cut reads the copied version from them. Native's
+                    // flush draws the same line: it re-points the table without
+                    // the writes above its frontier.
+                    let frontier = Loader::last_processed(loader);
                     let mut missing: Vec<usize> = (0..updates.len())
                         .filter(|&at| {
                             let (key, expected, _) = &updates[at];
-                            below_target(*expected) && index.get_update_position(key).is_none()
+                            below_target(*expected)
+                                && !index.holds_version(key, |tagged| is_expected(tagged, expected))
+                                && index.get_at(key, frontier).is_none()
                         })
                         .collect();
                     if missing.is_empty() {
@@ -1515,15 +1532,21 @@ impl TableInner {
                     }
                     for (at, current) in rows {
                         let (key, expected, new) = &updates[at];
-                        if index.get_update_position(key).is_some() {
-                            // A write during the read, or an earlier re-point
-                            // of the same key, put it in the table.
-                            apply_in_index(index, key, expected, new, &mut moved);
-                        } else if current.same_physical(expected) && below_target(current) {
+                        // A write during the read, or an earlier re-point of
+                        // the same key, may have put the version in the table.
+                        if !apply_in_index(index, key, expected, new, &mut moved)
+                            && current.same_physical(expected)
+                            && below_target(current)
+                            && !index.holds_flat(key)
+                        {
                             // Shard blobs are deepest-level L1 (no tombstones):
                             // lift only the re-pointed entry so untouched shard
                             // rows stay out of live `index` and untouched shards
-                            // are not rewritten on the next promote.
+                            // are not rewritten on the next promote. Under a
+                            // newer write it is ordered behind it, as the
+                            // key's older version. A flat entry of another
+                            // version is newer than the shard's and at or
+                            // below every held cut, so nothing reads this one.
                             index.insert(key.clone(), *new);
                             moved = moved.max(Some(current.batch()));
                         }

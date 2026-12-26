@@ -1279,8 +1279,8 @@ enum Between {
 
 /// Relocation holds no latch between its view and its re-point, so flushes run
 /// there and move the entries into L0, L1 or shards. The re-point still finds
-/// the copied entry, and replaces neither a newer write nor what a checkpoint
-/// reads.
+/// the copied entry and leaves a newer write alone; a checkpoint that reads the
+/// copied version reads it at its copy, as native's re-points it.
 #[test]
 fn flushes_between_the_relocation_view_and_the_re_point_keep_it_exact() {
     for (l0_max_entries, shard_threshold) in [(None, None), (Some(8), None), (Some(8), Some(1600))]
@@ -1362,8 +1362,8 @@ fn flushes_between_the_relocation_view_and_the_re_point_keep_it_exact() {
             if let Some((cut, latch)) = checkpoint {
                 assert_eq!(
                     fixture.position(0, cut).offset(),
-                    original.offset(),
-                    "{case}: the checkpoint reads what it read before"
+                    moved.offset(),
+                    "{case}: the checkpoint reads the copy of its version"
                 );
                 drop(latch);
             }
