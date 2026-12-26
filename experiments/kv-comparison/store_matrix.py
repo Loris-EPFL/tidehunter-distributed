@@ -708,21 +708,20 @@ def pinned_cells(store):
     """The 4 KiB cells the maximum-test fleet of `store` runs with its client
     pinned to `NET_CLIENT_CPUS`: the control against the small-machine rows
     (read and write at 16 and 64 callers, twice), then the network-limited
-    cells three times; reads before writes."""
+    cells three times; reads before writes. They keep the names and lengths of
+    the small-machine rows; no unpinned cell may take these names."""
     cell = store_trial._cell
 
     def one(operation, keys, grouped):
-        found = cell(operation, 16, 30, batch=keys)
-        return (_grouped(keys) if grouped else found)
+        return (_grouped(keys, store_trial.CELL_SECONDS) if grouped
+                else cell(operation, 16, batch=keys))
 
-    control = [cell(operation, callers, 30) for operation in ("read", "write")
+    control = [cell(operation, callers) for operation in ("read", "write")
                for callers in (16, 64)]
     limited = [one(*spec) for spec in NET_4K_CELLS.get(store, ())]
-    found = [{**item, "name": f"{item['name']}-control-r{repeat}"}
-             for repeat in (1, 2) for item in control]
-    found += [{**item, "name": f"{item['name']}-net-r{repeat}"}
-              for repeat in (1, 2, 3) for item in limited]
-    return sorted(found, key=writes_of)
+    return sorted([{**item, "name": f"{item['name']}-r{repeat}"}
+                   for repeats, part in ((2, control), (3, limited))
+                   for repeat in range(1, repeats + 1) for item in part], key=writes_of)
 
 
 def _large_net(stores):

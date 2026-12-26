@@ -1427,6 +1427,8 @@ def run_case(controller, job, api_module):
             if again.get("settle"):
                 # What the step left behind: compaction state and write stalls.
                 receipt.setdefault("compaction_after", {})[path.name] = hosts.servers_call("compaction")
+            if count := again.get("client_cpus", job.get("client_cpus")):
+                found = [{**cell, "client_cpus": count} for cell in found]
             if net_samples and found:
                 result = list(net_samples)[-1]
                 sample_net(result, len(cells_so_far(result)))
