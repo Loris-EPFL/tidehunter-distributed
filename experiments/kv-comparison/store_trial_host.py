@@ -183,7 +183,14 @@ def restart(request):
     directory = checked(request)
     for name, text in config_files(request).items():
         (directory / "config" / name).write_text(text)
-    run(["docker", "restart", "--time", "30", container_name(request)], timeout=180)
+    name = container_name(request)
+    run(["docker", "stop", "--time", "30", name], timeout=180)
+    # Pages the stopped container read stay cached and are charged to nobody:
+    # the next one would have them beside its whole memory limit.
+    files = memory_files(request)
+    if files is not None and files[2]:
+        drop_caches()
+    run(["docker", "start", name], timeout=180)
     return {"files": config_files(request)}
 
 
