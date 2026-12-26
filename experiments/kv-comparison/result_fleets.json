@@ -13,6 +13,13 @@
         "C4096-tidehunter-memory": {"store": "TideHunter", "variant": "page cache", "transport": "NVMe-oF/RDMA", "series": "th-pagecache", "use": ["callers", "batches", "grouped"], "marks": ["page cache on Valkey machines, 205 GiB per owner", "0 bytes read from SSD"]}
       }
     },
+    "out-mtidehunter-large-1902": {
+      "why": "TideHunter RDMA at 16 and 64 KiB, default settings, 3 rounds, 0 errors. 64 KiB batched reads (88 Gbit/s into the client, about 29 per owner) and batched writes (31.3 Gbit/s out of the client) are close to the 32 Gbit/s egress limit per machine (calls x size; no byte counters)",
+      "cases": {
+        "C16384-tidehunter": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["callers", "batches", "sizes"], "marks": ["default settings", "relocation requested every 10 s from the first write on"]},
+        "C65536-tidehunter": {"store": "TideHunter", "transport": "NVMe-oF/RDMA", "series": "th-rdma", "use": ["callers", "batches", "sizes"], "marks": ["default settings", "relocation requested every 10 s from the first write on"]}
+      }
+    },
     "out-mreloc-tcp-1011": {
       "why": "TideHunter over TCP on rdma0 (2800ada5); fleet failed, partial cells; reads and batches 3 rounds, writes 1",
       "cases": {
@@ -73,7 +80,7 @@
       "why": "single-node 16 and 64 KiB with the snapshot thread fix (b334345f)",
       "cases": {
         "C16384-tidehunter-single": {"store": "TideHunter single-node", "transport": "none (one process)", "series": "th-single", "use": ["callers", "batches", "sizes"], "marks": ["one machine, reference"]},
-        "C65536-tidehunter-single": {"store": "TideHunter single-node", "transport": "none (one process)", "series": "th-single", "use": ["callers", "batches", "sizes"], "marks": ["one machine, reference"]}
+        "C65536-tidehunter-single": {"store": "TideHunter single-node", "transport": "none (one process)", "series": "th-single", "use": ["callers", "batches", "sizes"], "marks": ["one machine, reference", "smaller data set, about half read from memory: not directly comparable"]}
       }
     }
   },
