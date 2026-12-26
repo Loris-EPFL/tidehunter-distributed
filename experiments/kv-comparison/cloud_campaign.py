@@ -33,7 +33,8 @@ from portable_transport import runtime_backend, transport_for_case, validate_tra
 from nvmeof import spdk_measurement
 
 BACKENDS = ("native", "tikv", "cassandra", "foundationdb", "valkey_tcp", "garnet", "kvrocks")
-PORTABLE_BACKENDS = {"valkey_rdma"}
+# Admitted by name, but not part of the default matrix.
+PORTABLE_BACKENDS = {"valkey_rdma", "aerospike"}
 NVME_BACKENDS = {"tidehunter_nvme_tcp", "tidehunter_nvme_rdma"}
 TCP_CONTROL = "tidehunter_tcp"
 CONTROL_TRANSPORT = transport_for_case(TCP_CONTROL)

@@ -54,7 +54,7 @@ def admit_selected_features(spec, manifest):
                     else cloud_package.FOCUSED_FEATURES)
         if manifest.get('build_profile') != profile or manifest.get('features') != features:
             raise ValueError('focused package requires exact selected build features')
-    required = set(spec['backends']) & {'tikv', 'cassandra', 'foundationdb', 'garnet', 'kvrocks'}
+    required = set(spec['backends']) & {'tikv', 'cassandra', 'foundationdb', 'garnet', 'kvrocks', 'aerospike'}
     if not required <= set(manifest.get('features', [])):
         raise ValueError('packaged binary lacks selected industry backend features')
     artifacts = set()
