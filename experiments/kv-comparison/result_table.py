@@ -35,6 +35,8 @@ SWEEP = re.compile(r"-(?:w|t|p)\d+$")
 CELL = re.compile(r"(?P<op>read|write|mixed)-c(?P<callers>\d+)"
                   r"(?:-(?P<kind>[bg])(?P<batch>\d+))?(?:-(?P<suffix>.+))?")
 CLIENT_LIMITED_BELOW = 0.95
+# The application machine of a case unless its entry names another in "client".
+SMALL_CLIENT = "z4m-highmem-16"
 # A 30-minute cell also gives the lowest and highest mean rate of its windows.
 LONG_CELL, WINDOW_S, LONG_S = "1800s", 300, 1800
 DURABILITY = {
@@ -59,6 +61,7 @@ COLUMNS = (
     "rounds_calls", "rounds_p50_us", "rounds_p99_us", "rounds_p999_us", "rounds_share",
     # Calls per second of the worst and best 300 s window of a 30-minute cell.
     "window_300s_min", "window_300s_max",
+    "client_machine",
 )
 # Latency statistics of one operation in one round, as round_result stores them.
 QUANTILES = ("p50_upper_bound_ns", "p99_upper_bound_ns", "p999_upper_bound_ns", "max_ns")
@@ -245,6 +248,7 @@ def case_rows(fleet: str, case: str, spec: dict, cells: list) -> list:
             **({"window_300s_min": round(min(w for r in found for w in r["windows"]), 1),
                 "window_300s_max": round(max(w for r in found for w in r["windows"]), 1)}
                if all(r["windows"] for r in found) else {}),
+            "client_machine": spec.get("client", SMALL_CLIENT),
         })
     return rows
 
