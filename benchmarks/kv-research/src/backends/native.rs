@@ -622,10 +622,18 @@ impl KvBackend for NativeBackend {
     }
 
     async fn shutdown(mut self) -> BackendResult<()> {
-        match self.relocation_driver.take() {
+        let relocation = match self.relocation_driver.take() {
             Some(driver) => driver.stop(),
             None => Ok(()),
+        };
+        // A clean close: the next open replays nothing.
+        for shard in self.shards.iter() {
+            shard
+                .db
+                .force_rebuild_control_region()
+                .map_err(native_error)?;
         }
+        relocation
     }
 
     fn check_background_health(&self) -> Option<BackendResult<()>> {
