@@ -185,14 +185,13 @@ def _aerospike():
 
 
 def _reloc_tcp():
-    """TideHunter: reads of settled data, then overwrites with relocation passes
-    beside them, over RDMA and over TCP; and on the same machines the grouped
-    and random batches from the owners' page cache."""
+    """TideHunter over TCP with relocation passes beside its overwrites; on the
+    same machines the grouped and random batches from the owners' page cache,
+    and over RDMA the long overwrite with relocation and the read after it."""
     cell = store_trial._cell
-    batches = [cell("read", 16, batch=size) for size in (4, 16, 32, 64)]
-    reads = _each([cell("read", 64)] + batches + store_trial.grouped_cells())
-    writes = _each([cell("write", 64), cell("write", 16, batch=16), cell("mixed", 64)])
-    writes += [cell("write", 64, store_trial.LONG_OVERWRITE_SECONDS), cell("read", 64)]
+    # The reads and the short writes over settled data are measured: only the
+    # long overwrite and the read after it are left.
+    writes = [cell("write", 64, store_trial.LONG_OVERWRITE_SECONDS), cell("read", 64)]
 
     def relocation(after):
         return {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
@@ -209,11 +208,10 @@ def _reloc_tcp():
     tcp = cells_of(4096, "tidehunter-tcp")
     reading = sum(1 for found in tcp
                   if not (found["mix"]["put"] or found["mix"]["put_batch"]))
-    return (("relocation", "tidehunter", keys_of("tidehunter", 4096), reads + writes,
-             relocation(len(reads)), ()),
+    return (("tidehunter-tcp", "tidehunter-tcp", keys_of("tidehunter-tcp", 4096), tcp,
+             relocation(reading), ()),
             ("memory-grouped", "tidehunter", MEMORY_KEYS, memory, {}, faster),
-            ("tidehunter-tcp", "tidehunter-tcp", keys_of("tidehunter-tcp", 4096), tcp,
-             relocation(reading), ()))
+            ("relocation", "tidehunter", keys_of("tidehunter", 4096), writes, relocation(0), ()))
 
 
 def _tikv_two():
