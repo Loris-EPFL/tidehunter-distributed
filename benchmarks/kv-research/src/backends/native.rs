@@ -327,6 +327,10 @@ pub async fn open(
         let metrics = Metrics::new_in_enabled(engine_registry, true);
         let db = Db::open_for_benchmark(&path, shape, Arc::clone(&config), metrics)
             .map_err(native_error)?;
+        // As an application runs the engine (Sui does): without it no snapshot
+        // is taken, so writes skip their index cost and a reopen replays the
+        // whole log.
+        db.start_periodic_snapshot();
         let keyspace = db.single_ks();
         shards.push(NativeShard {
             db,
