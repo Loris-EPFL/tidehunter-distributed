@@ -19,6 +19,7 @@ import cloud_campaign
 import device_tier_campaign as device_tier
 import fair_campaign
 import manual_campaign
+import fleet_roles
 import paper_campaign
 import parallel_campaign
 import read_allowance
@@ -136,11 +137,16 @@ def _matrix_fleets():
     fleets = []
     for number, packed in enumerate(store_matrix.fleets(), start=1):
         alone = packed["vms"] == store_matrix.FLEET_VMS["single"]
+        # A second application machine is one more host after the storage hosts.
+        extra = packed.get("application_hosts", 1) - 1
+        machine = packed.get("machine", "z4m-highmem-16")
         fleets.append({
             "key": f"m{number:02d}", "selection": f"fair_store_matrix_{number:02d}",
             "label": f"store-matrix-{number:02d}", "group": f"MATRIX{number:02d}",
-            "hosts": packed["vms"], "owners": 1 if alone else TRIAL_FLEET["owners"],
-            "machine": "z4m-highmem-16", "local_ssds": 1, "native": False,
+            "hosts": packed["vms"] + extra,
+            "owners": 1 if alone else TRIAL_FLEET["owners"] + extra,
+            "machine": machine, "storage_machine": packed.get("storage_machine", machine),
+            "application_hosts": extra + 1, "local_ssds": 1, "native": False,
             "backend": "native" if alone else "tidehunter_nvme_rdma", "client_backend": None,
             "mode": "standard-with-live-nvmeof",
             "window": 12 + number, "host_setup": None, "fills": (),
@@ -153,12 +159,24 @@ def _matrix_fleets():
 MATRIX_FLEETS = _matrix_fleets()
 MATRIX = tuple(fleet["selection"] for fleet in MATRIX_FLEETS)
 # The next number after the packed fleets: cells the matrix does not have.
+def _custom_fleet(rank, name, value_size, cases):
+    """A fleet of cells the packed matrix does not have, shaped like its first."""
+    base = MATRIX_FLEETS[0]
+    fields = store_matrix.CUSTOM_FLEET_FIELDS.get(name, {})
+    extra = fields.get("application_hosts", 1) - base["application_hosts"]
+    found = cases()
+    return {**base, "key": name, "selection": f"fair_store_matrix_{name}",
+            "label": f"store-{name}", "group": name.upper(), "window": 100 + rank,
+            "value_size": value_size, "custom": name, **fields,
+            "hosts": fields.get("hosts", base["hosts"] + extra),
+            "owners": fields.get("owners", base["owners"] + extra),
+            "stores": tuple(dict.fromkeys(case[1] for case in found)),
+            "sizes": tuple(dict.fromkeys(case[4].get("value_size", value_size) for case in found)),
+            "reservation_hours": store_matrix.MAX_FLEET_HOURS}
+
+
 CUSTOM_FLEETS = tuple(
-    {**MATRIX_FLEETS[0], "key": name, "selection": f"fair_store_matrix_{name}",
-     "label": f"store-{name}", "group": name.upper(), "window": 100 + rank,
-     "value_size": value_size, "custom": name,
-     "stores": tuple(dict.fromkeys(case[1] for case in cases())),
-     "reservation_hours": store_matrix.MAX_FLEET_HOURS}
+    _custom_fleet(rank, name, value_size, cases)
     for rank, (name, (value_size, cases)) in enumerate(store_matrix.CUSTOM_CASES.items()))
 CUSTOM = tuple(fleet["selection"] for fleet in CUSTOM_FLEETS)
 
@@ -674,8 +692,9 @@ def _modeled_seconds(fleet, cells):
     if fleet["key"] == "trial":
         return TRIAL_RESERVATION_HOURS * 3600
     if "stores" in fleet:
-        return int(3600 * sum(store_matrix.case_hours(store, fleet["value_size"])
-                              for store in fleet["stores"]))
+        return int(3600 * sum(store_matrix.case_hours(store, size)
+                              for size in fleet.get("sizes", (fleet["value_size"],))
+                              for store in fleet["stores"] if store in store_matrix.stores_of(size)))
     return sum(PLAN_PROBE_SECONDS if cell.get("probe") else
                modeled_case_seconds(fleet["selection"], cell["value_size"],
                                     cell["paper"]["workloads"])
@@ -762,6 +781,10 @@ def cloud_spec(selection, drops=()):
     # The old store runs took no per-case host snapshots.
     if fleet["key"] != "store" and not _compares_stores(fleet):
         spec["case_telemetry"] = True
+    if fleet.get("storage_machine", fleet["machine"]) != fleet["machine"]:
+        spec["storage_machine_type"] = fleet["storage_machine"]
+    if fleet.get("application_hosts", 1) != 1:
+        spec["application_hosts"] = fleet["application_hosts"]
     if _compares_stores(fleet) and fleet["owners"] and fleet["backend"] != "native":
         import store_trial
         memory = store_trial.memory_plan("tidehunter", fleet.get("value_size", 4096))
@@ -809,7 +832,9 @@ def _window(fleet, drops=()):
         "machine": fleet["machine"], "hosts": fleet["hosts"],
         "owners": fleet["owners"], "native": fleet["native"],
         "local_ssds": fleet["local_ssds"],
-        "local_ssd_gib": fleet["hosts"] * fleet["local_ssds"] * 14_000,
+        "local_ssd_gib": (fleet_roles.shape(fleet_roles.machine_types(spec))["local_ssd_gib"]
+                          if "storage_machine_type" in spec
+                          else fleet["hosts"] * fleet["local_ssds"] * 14_000),
         "reservation_hours": hours,
         "cases": [cell["case_id"] for cell in cells],
         "skip_case_ids": [], "case_count": len(cells),
@@ -841,6 +866,9 @@ def _estimated_cents(window, campaign):
     seconds = window["modeled_seconds"] + (
         0 if window["spec"].get("selection") in (W2, W2N, STORE, QUEUE_TEST, TRIAL, *MATRIX, *CUSTOM)
         else PLAN_FLEET_SECONDS)
+    if "storage_machine_type" in window["spec"]:
+        return sum(parallel_campaign._price_cents(seconds, 1, machine, campaign)
+                   for machine in fleet_roles.machine_types(window["spec"]))
     return parallel_campaign._price_cents(
         seconds, window["hosts"], window["machine"], campaign)
 

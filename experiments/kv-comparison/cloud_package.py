@@ -922,7 +922,7 @@ def _stage_case_binaries(output, packages, seals):
 
 def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None, spdk_prefix=None, nvmet_fix_prefix=None,
           *, focused=False, focused_valkey=False, case_packages=None, case_binaries=None, sui_tool=None,
-          sui_tool_native=None):
+          sui_tool_native=None, server_images=()):
     source, receipt = admit_build(snapshot_dir, build_dir, fdb_prefix, valkey_source,
                                   focused=focused, focused_valkey=focused_valkey)
     profile = "focused_valkey" if focused_valkey else "focused"
@@ -993,6 +993,12 @@ def stage(repo, snapshot_dir, build_dir, fdb_prefix, output, valkey_source=None,
             shutil.copyfile(original, output / "nvmet-fix" / name)
         if nvmet_fix_identity(output / "source", output / "nvmet-fix") != nvmet_fix:
             raise ValueError("nvmet fix identity changed while staging")
+    if "aerospike" in server_images:
+        import aerospike_store
+        aerospike_store.save_image(output / aerospike_store.ARCHIVE)
+    if "garnet" in server_images:
+        import shipped_images
+        shipped_images.save(shipped_images.GARNET, output / shipped_images.GARNET.archive)
     if case_packages is not None or case_binaries is not None:
         if not focused or focused_valkey:
             raise ValueError("Q0 case binaries require a focused TideHunter package")

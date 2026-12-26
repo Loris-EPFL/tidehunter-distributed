@@ -4437,9 +4437,9 @@ async fn the_relocation_marker_is_written_before_the_request() {
     );
 }
 
-/// A single-flight shard runs the same call on its own thread only when the
-/// cell opts in and the adapter completes calls on its caller; the artifact and
-/// the receipt say which path the window used.
+/// A single-flight shard runs the call on its own thread when the cell opts in,
+/// for every adapter alike; the artifact and the receipt say which path the
+/// window used.
 #[tokio::test]
 async fn caller_dispatch_keeps_measurement_semantics_and_drops_worker_threads() {
     // (adapter capability, execution.caller_dispatch)
@@ -4463,7 +4463,7 @@ async fn caller_dispatch_keeps_measurement_semantics_and_drops_worker_threads() 
             thread_cpu["scope"], "measurement_window",
             "the table states its window: {thread_cpu}"
         );
-        let direct_expected = on_caller && caller_dispatch;
+        let direct_expected = caller_dispatch;
         let expected_direct = u64::from(u8::from(direct_expected));
         let expected_workers = u64::from(u8::from(!direct_expected));
         assert_eq!(

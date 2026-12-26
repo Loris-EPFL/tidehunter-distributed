@@ -18,10 +18,12 @@ import urllib.request
 from pathlib import Path
 
 import aerospike_store
+import shipped_images
 import fabric_counters
 import industry_service
 import local
 import store_trial
+import valkey_group
 
 LABEL = "io.tidehunter.store-trial"
 TIKV_REGIONS = 48
@@ -76,8 +78,9 @@ def container(request):
     if kind == "aerospike":
         return argv + aerospike_store.container_arguments()
     if kind == "garnet":
-        return argv + ["--user", "0:0", "--entrypoint", "/app/GarnetServer",
-                       local.IMAGES["garnet"], *garnet_args(request)]
+        return argv + ["--user", "0:0", "--env", "DOTNET_GCDynamicAdaptationMode=0",
+                       "--pull", "never", "--entrypoint", "/app/GarnetServer",
+                       shipped_images.GARNET.tag, *garnet_args(request)]
     if kind == "valkey":
         # The image has no RDMA module: this container serves TCP only.
         return argv + ["--user", "0:0", "--entrypoint", "valkey-server", local.IMAGES["valkey_tcp"],
@@ -95,12 +98,22 @@ def garnet_args(request):
     return args
 
 
+def valkey_settings(request):
+    """`(processes, settings of each)`: the memory limit is the server's,
+    split over its processes. `processes` is no setting of Valkey's."""
+    settings = dict(request["settings"])
+    count = int(settings.pop("processes", 1))
+    if "maxmemory" in settings:
+        settings["maxmemory"] = str(int(settings["maxmemory"]) // count)
+    return count, settings
+
+
 def valkey_args(request, data):
     address = request["address"]
     args = ["--bind", address, "--port", "6379", "--protected-mode", "no", "--dir", str(data),
             "--cluster-enabled", "yes", "--cluster-config-file", f"{data}/nodes.conf",
             "--cluster-announce-ip", address]
-    for key, value in {**request["settings"], **request["wrong_settings"]}.items():
+    for key, value in {**valkey_settings(request)[1], **request["wrong_settings"]}.items():
         args += [f"--{key}", value]
     return args
 
@@ -117,6 +130,10 @@ def native_valkey(request):
             "--property", f"MemoryMax={request['memory_mib']}M", "--property", "MemorySwapMax=0",
             "--property", f"CPUQuota={request['cpus'] * 100}%",
             "--property", f"LimitNOFILE={local.TIKV_NOFILE}", "--property", "LimitMEMLOCK=infinity",
+            # The launcher pins every process (and the RDMA interrupts) to
+            # `cpus` vCPUs of one NUMA node.
+            sys.executable, "-B", str(Path(__file__).with_name("valkey_group.py")),
+            "--processes", str(valkey_settings(request)[0]), "--cpus", str(request["cpus"]),
             request["valkey_binary"], *valkey_args(request, directory / "data"),
             "--rdma-bind", address, "--rdma-port", "6380"]
 
@@ -148,10 +165,24 @@ def start(request):
     (directory / "config").mkdir()
     for name, text in config_files(request).items():
         (directory / "config" / name).write_text(text)
+    if store_trial.STORES[request["store"]]["kind"] == "aerospike":
+        aerospike_store.ensure_image()
+    if store_trial.STORES[request["store"]]["kind"] == "garnet":
+        shipped_images.ensure(shipped_images.GARNET)
     command = native_valkey(request) if request.get("valkey_binary") else container(request)
     identity = run(command, timeout=600).strip()
     return {"server": identity, "command": [str(part) for part in command],
             "files": config_files(request)}
+
+
+def restart(request):
+    """Write the config files again and restart the server on its data: some
+    settings are read only at start."""
+    directory = checked(request)
+    for name, text in config_files(request).items():
+        (directory / "config" / name).write_text(text)
+    run(["docker", "restart", "--time", "30", container_name(request)], timeout=180)
+    return {"files": config_files(request)}
 
 
 def http_json(address, path, body=None):
@@ -169,6 +200,7 @@ def settings(request):
     store, address = request["store"], request["address"]
     kind = store_trial.STORES[store]["kind"]
     command, image, limits = None, None, None
+    wanted = valkey_settings(request)[1] if kind == "valkey" else request["settings"]
     if request.get("valkey_binary"):
         shown = dict(line.split("=", 1) for line in run(
             ["systemctl", "show", unit_name(request), "-p", "ActiveState", "-p", "MemoryMax",
@@ -187,7 +219,7 @@ def settings(request):
     if kind in ("kvrocks", "valkey"):
         endpoint = f"{address}:6379"
         observed = {}
-        for key in request["settings"]:
+        for key in wanted:
             value = industry_service.request(endpoint, "CONFIG", "GET", key)
             observed[key] = value[1] if len(value) == 2 and value[0] == key else None
     elif kind == "garnet":
@@ -200,7 +232,7 @@ def settings(request):
         observed = http_json(f"{address}:20180", "/config")
     compare = (aerospike_store.differences if kind == "aerospike"
                else lambda planned, found: store_trial.differences(kind, planned, found))
-    wrong = compare(request["settings"], observed)
+    wrong = compare(wanted, observed)
     if limits != planned_limits:
         wrong.append(f"server limits: {limits}, planned {planned_limits}")
     return {"observed": observed, "differences": wrong, "image": image}
@@ -214,12 +246,17 @@ def cluster(request):
     """
     checked(request)
     addresses, store = request["addresses"], request["store"]
-    deadline = time.monotonic() + 120
+    # After a restart a server opens all its regions before they elect.
+    deadline = time.monotonic() + (600 if request.get("restarted") else 120)
     kind = store_trial.STORES[store]["kind"]
     if kind == "aerospike":
         return {"views": aerospike_store.cluster(addresses, stride=request["port_stride"])}
     if kind != "tikv":
         endpoints = [f"{address}:6379" for address in addresses]
+        if kind == "valkey":
+            count = valkey_settings(request)[0]
+            endpoints = [endpoint for address in addresses
+                         for endpoint in valkey_group.endpoints(address, count)]
         # Garnet and Valkey join by the same CLUSTER commands.
         industry_service.initialize("kvrocks" if kind == "kvrocks" else "garnet", endpoints,
                                     request["run"], 120)
@@ -247,22 +284,41 @@ def cluster(request):
         time.sleep(2)
     if http_json(pd, "/pd/api/v1/config/replicate").get("max-replicas") != 1:
         raise RuntimeError("the placement driver does not keep one copy")
-    # 32-byte keys are uniform hashes: equal prefixes give equal regions.
-    keys = [f"{i * 256 // TIKV_REGIONS:02X}" for i in range(1, TIKV_REGIONS)]
-    http_json(pd, "/pd/api/v1/regions/split", {"split_keys": keys, "retry_limit": 3})
-    regions = http_json(pd, "/pd/api/v1/regions")["regions"]
-    http_json(pd, "/pd/api/v1/regions/scatter",
-              {"regions_id": [row["id"] for row in regions], "group": request["run"], "retry_limit": 3})
+    # Restarted servers hold their regions already: moving them again would run
+    # beside the client's first calls.
+    if not request.get("restarted"):
+        # 32-byte keys are uniform hashes: equal prefixes give equal regions.
+        keys = [f"{i * 256 // TIKV_REGIONS:02X}" for i in range(1, TIKV_REGIONS)]
+        http_json(pd, "/pd/api/v1/regions/split", {"split_keys": keys, "retry_limit": 3})
+        regions = http_json(pd, "/pd/api/v1/regions")["regions"]
+        http_json(pd, "/pd/api/v1/regions/scatter",
+                  {"regions_id": [row["id"] for row in regions], "group": request["run"],
+                   "retry_limit": 3})
     identities = {row["store"]["id"] for row in up}
     while True:
         regions = http_json(pd, "/pd/api/v1/regions")["regions"]
         leaders = [row.get("leader", {}).get("store_id") for row in regions]
-        if set(leaders) == identities:
+        # PD keeps the leaders of before a restart until new heartbeats come:
+        # ask the stores themselves how many regions they lead now.
+        if set(leaders) == identities and sum(map(tikv_leader_count, addresses)) == len(regions):
             return {"regions": len(regions),
                     "leaders_per_store": {str(store_id): leaders.count(store_id) for store_id in identities}}
         if time.monotonic() > deadline:
-            raise RuntimeError("not every TiKV store leads a region")
+            raise RuntimeError(f"not every TiKV store leads a region: {len(regions)} regions, "
+                               f"PD says {[leaders.count(store_id) for store_id in identities]}, "
+                               f"the stores say {[tikv_leader_count(found) for found in addresses]}")
         time.sleep(2)
+
+
+def tikv_leader_count(address):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://{address}:20180/metrics", timeout=30) as response:
+            text = response.read(64 * 1024 * 1024).decode()
+    except OSError:
+        return 0
+    return int(sum(float(line.rsplit(" ", 1)[1]) for line in text.splitlines()
+                   if line.startswith('tikv_raftstore_region_count{type="leader"}')))
 
 
 def blob_bytes(request):
@@ -436,7 +492,9 @@ def compaction(request):
     if kind == "kvrocks":
         text = industry_service.request(f"{address}:6379", "INFO")
         for line in text.splitlines():
-            if ("compaction" in line or "flush" in line) and ":" in line:
+            # Write stalls too: how often level 0 slowed or stopped writes.
+            if any(word in line for word in ("compaction", "flush", "stall", "slowdown", "level0")) \
+                    and ":" in line:
                 name, _, value = line.partition(":")
                 raw[name] = value.strip()
         idle = all(value == "0" for name, value in raw.items() if "running" in name)
@@ -504,10 +562,17 @@ def activity(request):
         values = [int(x) for x in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
         return sum(values), values[3] + values[4]
 
+    processes = [process]
+    if request.get("valkey_binary"):  # the unit's main process is the launcher
+        processes = Path(f"/proc/{process}/task/{process}/children").read_text().split()
+
+    def ticks():
+        return {thread: row for each in processes for thread, row in thread_ticks(each).items()}
+
     seconds = 2
-    before, total_before = thread_ticks(process), machine()
+    before, total_before = ticks(), machine()
     time.sleep(seconds)
-    after, total_after = thread_ticks(process), machine()
+    after, total_after = ticks(), machine()
     tick = os.sysconf("SC_CLK_TCK")
     threads = {}
     for identity, (name, ticks) in after.items():
@@ -532,6 +597,45 @@ def net_counters(request):
     addresses = json.loads(run(["ip", "-j", "-4", "address"]))
     named = {row["ifname"]: [info["local"] for info in row.get("addr_info", [])] for row in addresses}
     return {"counters": counters, "addresses": named, "fabric": fabric_counters.sample()}
+
+
+def link(request):
+    """Set the receive ring of the data interface and the minimum retransmit
+    timeout of its routes, for the TCP loss test; read back what holds."""
+    def interface():
+        rows = json.loads(run(["ip", "-j", "-4", "address"]))
+        return next((row["ifname"] for row in rows
+                     if any(info.get("local") == request["address"] for info in row.get("addr_info", []))),
+                    None)
+
+    name = interface()
+    # A rehearsal holds the address on a dummy or loopback link: nothing to set.
+    if name is None or not Path("/sys/class/net", name, "device").exists():
+        return {"skipped": name}
+
+    def ring():
+        current = run(["ethtool", "-g", name]).split("Current hardware settings:", 1)[1]
+        return int(next(line.split()[1] for line in current.splitlines() if line.startswith("RX:")))
+
+    if ring() != request["rx"]:
+        run(["ethtool", "-G", name, "rx", request["rx"]])
+    # A ring change resets the link; wait until its address is back.
+    deadline = time.monotonic() + 60
+    while interface() != name:
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"{name} did not get its address back")
+        time.sleep(1)
+    time.sleep(5)
+    for route in run(["ip", "-4", "route", "show", "dev", name]).splitlines():
+        words = route.split()
+        while "rto_min" in words:
+            found = words.index("rto_min")
+            del words[found:found + 2]
+        if request.get("rto_min_ms"):
+            words += ["rto_min", f"{request['rto_min_ms']}ms"]
+        run(["ip", "-4", "route", "replace", *words, "dev", name])
+    return {"interface": name, "rx": ring(),
+            "routes": run(["ip", "-4", "route", "show", "dev", name]).splitlines()}
 
 
 def stop(request):
@@ -564,9 +668,13 @@ def images(request):
     for store in request["image_stores"]:
         kind = store_trial.STORES[store]["kind"]
         if kind == "aerospike":
-            pinned["aerospike"] = aerospike_store.IMAGE
-        elif kind in ("kvrocks", "garnet"):
+            aerospike_store.ensure_image()
+            pinned["aerospike"] = aerospike_store.TAG
+        elif kind == "kvrocks":
             pinned[kind] = local.IMAGES[kind]
+        elif kind == "garnet":
+            shipped_images.ensure(shipped_images.GARNET)
+            pinned[kind] = shipped_images.GARNET.tag
         elif kind == "tikv":
             pinned.update({name: local.IMAGES[name] for name in ("tikv", "pd")})
     return {"images": {name: run(["docker", "image", "inspect", "--format", "{{.Id}}", image]).strip()
@@ -598,15 +706,22 @@ def diagnose(request):
     if request.get("valkey_binary"):
         take("log", lambda: run(["journalctl", "-u", unit_name(request), "-n", "300",
                                  "--no-pager"]).splitlines())
-        take("main_thread", lambda: main_thread(run(
-            ["systemctl", "show", unit_name(request), "-p", "MainPID", "--value"]).strip()))
+        def servers():
+            launcher = run(["systemctl", "show", unit_name(request), "-p", "MainPID",
+                            "--value"]).strip()
+            children = Path(f"/proc/{launcher}/task/{launcher}/children").read_text().split()
+            return [main_thread(child) for child in children]
+
+        take("main_thread", servers)
     else:
         # Exit code, whether it still runs, and whether its limit killed it.
         take("container", lambda: json.loads(run(
             ["docker", "inspect", "--format", "{{json .State}}", container_name(request)])))
+        # Both streams: Aerospike logs to stderr.
         take("log", lambda: subprocess.run(
             ["docker", "logs", "--tail", "300", container_name(request)], check=True,
-            capture_output=True, text=True, timeout=60).stdout.splitlines())
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            timeout=60).stdout.splitlines())
         take("main_thread", lambda: main_thread(run(
             ["docker", "inspect", "--format", "{{.State.Pid}}",
              container_name(request)]).strip()))
@@ -624,10 +739,10 @@ def diagnose(request):
     return found
 
 
-ACTIONS = {"images": images, "start": start, "cluster": cluster, "settings": settings,
+ACTIONS = {"images": images, "start": start, "restart": restart, "cluster": cluster, "settings": settings,
            "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,
            "release": release, "memory": memory, "compaction": compaction, "compact": compact,
-           "activity": activity, "diagnose": diagnose}
+           "activity": activity, "diagnose": diagnose, "link": link}
 
 
 def main(argv):

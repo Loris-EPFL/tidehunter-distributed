@@ -2,6 +2,7 @@
 
     python3 store_matrix.py            prints the case list and the cost table
 """
+import re
 import store_trial
 
 REPEATS = 3
@@ -99,26 +100,6 @@ def jobs(selection, value_size, stores=None):
 
 
 # Fleets outside the packed matrix.
-def _kvrocks_lean():
-    """What the leaner client changes, at 4 KiB: Kvrocks without blob files,
-    one repeat of the kinds of cell; then with them, every cell that writes."""
-    cell = store_trial._cell
-    check = [cell("read", 1), cell("read", 16), cell("read", 64), cell("read", 16, batch=16),
-             cell("write", 16), cell("write", 64), cell("write", 16, batch=16), cell("mixed", 64)]
-    writes = [found for found in cells_of(4096, "kvrocks-blob")
-              if found["mix"]["put"] or found["mix"]["put_batch"]]
-    keys = keys_of("kvrocks", 4096)
-    return (("kvrocks", "kvrocks", keys,
-             [{**found, "name": f"{found['name']}-r1"} for found in check], {}, ()),
-            ("kvrocks-blob", "kvrocks-blob", keys, writes, {}, ()))
-
-
-# The memory-only rows: 60 GB, 20 GB per owner, stays in the owners' page cache.
-MEMORY_KEYS = 15_000_000
-MEMORY_QUEUES = 16
-RELOCATION_INTERVAL_SECONDS = 60
-
-
 def _memory():
     """TideHunter over RDMA with everything in the owners' page cache: every
     read repeat first, then more archive queues, the writes last, so that no
@@ -146,6 +127,12 @@ def _memory_kvrocks():
              {"worker_sweep": list(KVROCKS_WORKERS)}, ()))
 
 
+# The memory-only rows: 60 GB, 20 GB per owner, stays in the owners' page cache.
+MEMORY_KEYS = 15_000_000
+MEMORY_QUEUES = 16
+RELOCATION_INTERVAL_SECONDS = 10  # a pass reclaims about a file per owner
+
+
 # A worker of Kvrocks blocks in its device read and its connections wait for it,
 # so the worker count is measured before the matrix runs with the best one.
 KVROCKS_WORKERS = (16, 32, 64)
@@ -154,8 +141,9 @@ KVROCKS_WORKERS = (16, 32, 64)
 def _sweep(job):
     """The reread of each worker count, then the job's own with the best."""
     cell = store_trial._cell
-    cells = [cell("read", 16), cell("read", 64), cell("read", 16, batch=16), cell("write", 64),
-             cell("mixed", 64)]
+    cells = ([cell("read", 64, 30), cell("read", 16, 30, batch=64)] if job.get("short_sweep") else
+             [cell("read", 16), cell("read", 64), cell("read", 16, batch=16), cell("write", 64),
+              cell("mixed", 64)])
     swept = [{"archive_io_queues": None, "queues": f"w{count}", "server_config": {"workers": count},
               "cells": [{**found, "name": f"{found['name']}-w{count}"} for found in cells]}
              for count in job["worker_sweep"]]
@@ -165,29 +153,392 @@ def _sweep(job):
     job["case_limit_seconds"] += len(swept) * (store_trial.case_seconds(job["keys"], floor, cells))
 
 
-def _tcp():
-    """The TCP rows at 4 KiB."""
-    return (("tidehunter-tcp", "tidehunter-tcp", keys_of("tidehunter-tcp", 4096),
-             cells_of(4096, "tidehunter-tcp"), {}, ()),)
+def _each(cells):
+    return [{**found, "name": f"{found['name']}-r{repeat}"}
+            for repeat in range(1, REPEATS + 1) for found in cells]
 
 
-def _relocation():
-    """Overwrites of TideHunter over RDMA with relocation passes beside them."""
+# Aerospike's `service-threads`: its default of 80 (5 per processor) against the
+# least it advises for SSD (3 per processor) and twice the default. A read holds
+# a thread while it reads the device; the matrix runs with the best count.
+AEROSPIKE_THREADS = ("48", "80", "160")
+
+
+def _thread_sweep(job):
+    """A short reread of each thread count, then the job's own with the best:
+    the highest geometric mean of the sweep's rates."""
     cell = store_trial._cell
-    writes = [cell("write", 64), cell("write", 16, batch=16), cell("mixed", 64)]
-    writes = [{**found, "name": f"{found['name']}-r{repeat}"}
-              for repeat in range(1, REPEATS + 1) for found in writes]
-    writes += [cell("write", 64, store_trial.LONG_OVERWRITE_SECONDS), cell("read", 64)]
-    return (
-        ("relocation", "tidehunter", keys_of("tidehunter", 4096), writes,
-         # Passes start once the first cell has overwritten a part of the data.
-         {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 1}},
-         ()),
-    )
+    cells = [cell("read", 64, 30), cell("read", 16, 30, batch=16)]
+    swept = [{"archive_io_queues": None, "queues": f"t{count}", "variant": f"t{count}",
+              "server_settings": {"service.service-threads": count},
+              "cells": [{**found, "name": f"{found['name']}-t{count}"} for found in cells]}
+             for count in job["thread_sweep"]]
+    job["rereads"][-1]["server_settings"] = "best-variant"
+    job["rereads"][:0] = swept
+    floor = job["fill_floor_keys_per_second"]
+    job["case_limit_seconds"] += len(swept) * (store_trial.case_seconds(job["keys"], floor, cells))
 
 
-CUSTOM_CASES = {"kvrocks-lean": (4096, _kvrocks_lean), "relocation": (4096, _relocation),
-                "memory-kvrocks": (4096, _memory_kvrocks), "tcp": (4096, _tcp)}
+def _aerospike():
+    """The matrix of Aerospike at 4 KiB behind a sweep of its service threads."""
+    return (("aerospike", "aerospike", keys_of("aerospike", 4096), cells_of(4096, "aerospike"),
+             {"thread_sweep": list(AEROSPIKE_THREADS)}, ()),)
+
+
+def _reloc_tcp():
+    """TideHunter over RDMA: the long overwrite with relocation beside it and
+    the read after it. The fleet's name is from the TCP case it began with,
+    which is left out: why its fill stops a fleet is not known."""
+    cell = store_trial._cell
+    # The reads and the short writes over settled data are measured: only the
+    # long overwrite and the read after it are left.
+    writes = [cell("write", 64, store_trial.LONG_OVERWRITE_SECONDS), cell("read", 64)]
+    relocation = {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
+                                 "after_cells": 0}}
+    return (("relocation", "tidehunter", keys_of("tidehunter", 4096), writes, relocation, ()),)
+
+
+def _tikv_two():
+    """TiKV at 4 KiB driven from two application machines."""
+    return (("tikv-two", "tikv", keys_of("tikv", 4096), cells_of(4096, "tikv"), {}, ()),)
+
+
+# The stores whose single writes were client-limited: one client machine spent
+# under 95% of its callers' time inside their calls.
+TWO_CLIENT_WRITE_STORES = ("aerospike", "garnet")
+
+
+def _two_writes(store):
+    """The single writes of the matrix at 16 to 64 callers, driven from two
+    application machines."""
+    def cases():
+        cells = [found for found in cells_of(4096, store)
+                 if re.fullmatch(r"write-c(16|32|64)-r\d+", found["name"])]
+        return ((f"{store}-two", store, keys_of(store, 4096), cells, {"clients": 2}, ()),)
+    return cases
+
+
+# The two index formats of TideHunter, one data set each.
+INDEX_FORMATS = ("header", "uniform-744")
+
+
+def _index_ab(label, store, sizes, grouped):
+    """Point and batch reads of `store` under each index format, over its own
+    fill; no writes. `grouped` adds the grouped batch of 64 keys."""
+    def cases():
+        cell = store_trial._cell
+        cells = [cell("read", 16), cell("read", 64), cell("read", 16, batch=64)]
+        if grouped:
+            cells += [found for found in store_trial.grouped_cells()
+                      if found["name"] == "read-c16-g64"]
+        else:
+            cells.insert(0, cell("read", 1))
+        cells = [{**found, "name": f"{found['name']}-r{repeat}"}
+                 for repeat in range(1, REPEATS + 1) for found in cells]
+        return tuple((f"{label}-{form}", store, keys_of(store, size), cells,
+                      {"engine_override": {"index_format": form}, "value_size": size}, ())
+                     for size in sizes for form in INDEX_FORMATS)
+    return cases
+
+
+# The batched reads that run again with 16 reader threads per call.
+SINGLE_WIDE_CELLS = ("read-c16-b16", "read-c16-b64", "read-c16-g16", "read-c16-g64")
+
+
+def _single():
+    """Single-node TideHunter at 4 KiB on its own machines."""
+    return (("tidehunter-single", "tidehunter-single", keys_of("tidehunter-single", 4096),
+             cells_of(4096, "tidehunter-single"), {}, ()),)
+
+
+def _split_single(job):
+    """The reads, some batches again with 16 reader threads per call (not an
+    engine API), then the writes with relocation, each in a session of its own."""
+    every = job["rereads"][0]["cells"]
+    writes = [found for found in every
+              if found["mix"]["put"] or found["mix"]["put_batch"]
+              or found["name"] == "read-c64-recent"]
+    reads = [found for found in every if found not in writes]
+    wide = [{**found, "name": found["name"].replace("-r", "-w16-r")} for found in reads
+            if found["name"].rsplit("-r", 1)[0] in SINGLE_WIDE_CELLS]
+    queues = job["rereads"][0]["queues"]
+    # Once more with relocation free to reclaim all it can: each write cell
+    # once, then a long overwrite.
+    reclaim = [{**found, "name": f"{found['name']}-reclaim100"}
+               for found in writes if found["name"].endswith("-r1")]
+    reclaim.append({**store_trial._cell("write", 64, 300), "name": "write-c64-300s-reclaim100"})
+    job["rereads"] = [
+        {**job["rereads"][0], "cells": reads},
+        {"archive_io_queues": None, "queues": "w16", "options": {"native_read_width": 16},
+         "cells": wide},
+        {"archive_io_queues": None, "queues": "writes",
+         "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 1},
+         "cells": writes},
+        # One more overwrite with relocation free to reclaim all it can.
+        {"archive_io_queues": None, "queues": "reclaim100",
+         "options": {"relocation_max_reclaim_pct": 100},
+         "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 0},
+         "cells": reclaim}]
+    job["rereads"][0]["queues"] = queues
+    floor = job["fill_floor_keys_per_second"]
+    # Three more read-backs, and the cells run twice.
+    job["case_limit_seconds"] += (2 * store_trial.case_seconds(job["keys"], floor, [])
+                                  + store_trial.case_seconds(job["keys"], floor, reclaim))
+
+
+# Valkey's process count is measured first: it serves one main thread per
+# process, so one, two and four processes on the same eight cores fill 15M keys
+# and run a few cells; the matrix then takes the count with the highest
+# geometric mean of their rates.
+VALKEY_PROCESSES = (1, 2, 4)
+VALKEY_SWEEP_KEYS = 15_000_000
+
+
+def _valkey():
+    cell = store_trial._cell
+    check = [cell("read", 16), cell("read", 64), cell("write", 64), cell("mixed", 64),
+             cell("read", 16, batch=16)]
+    sweep = tuple(
+        (f"valkey-p{count}", "valkey", VALKEY_SWEEP_KEYS,
+         [{**found, "name": f"{found['name']}-p{count}"} for found in check],
+         {"settings_override": {"processes": str(count)}}, ())
+        for count in VALKEY_PROCESSES)
+    return sweep + (("valkey", "valkey", keys_of("valkey", 4096), cells_of(4096, "valkey"),
+                     {"settings_override": {"processes": "best"},
+                      "processes_sweep": {f"C4096-valkey-p{count}": count
+                                          for count in VALKEY_PROCESSES}}, ()),)
+
+
+# Fields a fleet of these cases carries beside the matrix's own.
+CUSTOM_FLEET_FIELDS = {"valkey": {"storage_machine": "z4m-highmem-32"},
+                       "tikv-two": {"application_hosts": 2},
+                       "single": {"hosts": FLEET_VMS["single"], "owners": 1, "backend": "native"}}
+CUSTOM_FLEET_FIELDS.update({f"{store}-two": {"application_hosts": 2}
+                            for store in TWO_CLIENT_WRITE_STORES})
+CUSTOM_FLEET_FIELDS["index-ab-single"] = CUSTOM_FLEET_FIELDS["single"]
+
+
+def _kvrocks_4k():
+    """Every cell of Kvrocks with blob files, then, on a fill of its own, the
+    random and grouped read batches without them."""
+    extra = [cell for cell in cells_of(4096, "kvrocks")
+             if cell["name"].startswith(("read-c16-b", "read-c16-g"))]
+    # 64 workers beat 32 by 10% in the sweep: a short read-only check of more,
+    # which leaves the fill untouched.
+    check = {"worker_sweep": [64, 96, 128], "short_sweep": True}
+    return (("kvrocks-blob", "kvrocks-blob", keys_of("kvrocks-blob", 4096),
+             cells_of(4096, "kvrocks-blob"), check, ()),
+            # A name of its own: a case id names one job over all fleets.
+            ("kvrocks-batches", "kvrocks", keys_of("kvrocks", 4096), extra, check, ()))
+
+
+# The best settings of each store's 4 KiB run, kept at every other size; the
+# settings that follow the memory size are `store_trial.scaled_settings`. An
+# empty entry is the store's own settings. A store missing here has no result
+# yet: its size fleets run its defaults and are not approved in `budget.json`.
+SIZE_SETTINGS = {
+    # 64 workers: the settings' own, best of 16/32/64.
+    "kvrocks": {},
+    "kvrocks-blob": {},
+    # No setting is swept for Garnet.
+    "garnet": {},
+    # Best of 48/80/160 at 4 KiB (maerospike-0705), within noise of 80.
+    "aerospike": {"service.service-threads": "160"},
+    # Provisional: no thread result yet, so TiKV's own thread pools. The best
+    # variant of `tikv-two` at 4 KiB (`tikv_two.VARIANTS`, read cells) replaces
+    # this entry when it exists. The other settings are the 4 KiB ones
+    # (`store_trial._TIKV`); at 256 B the block cache follows the memory.
+    "tikv": {},
+}
+
+
+def _sizes(stores, sizes):
+    """Each store's matrix at sizes other than 4 KiB, in one fleet."""
+    def fields(store, cells):
+        if store != "tidehunter":
+            return {}
+        # Its overwrites run with relocation passes beside them, after the
+        # reads. The single-node line gets its own sessions (`_split_single`).
+        reads = sum(1 for found in cells if not (found["mix"]["put"] or found["mix"]["put_batch"])
+                    and found["name"] != store_trial.RECENT_READ["name"])
+        return {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
+                               "after_cells": reads}}
+
+    def cases():
+        return tuple((store, store, keys_of(store, size), cells_of(size, store),
+                      {"value_size": size, **fields(store, cells_of(size, store))}, ())
+                     for store in stores for size in sizes if store in stores_of(size))
+    return sizes[0], cases
+
+
+def _redo(store, size, first_missing):
+    """A fill and the cells of `store` from `first_missing` on: what a case that
+    stopped there did not measure. Cells run in their usual order."""
+    def cases():
+        cells = cells_of(size, store)
+        names = [cell["name"] for cell in cells]
+        return ((f"{store}-redo", store, keys_of(store, size), cells[names.index(first_missing):],
+                 {}, ()),)
+    return size, cases
+
+
+# Kvrocks' compaction threads, set at run time on the filled data, and more
+# workers than the 4 KiB sweep had.
+TUNE_WORKERS = (128, 192, 256)
+TUNE_BACKGROUND_JOBS = (8, 16)
+TUNE_SUBCOMPACTIONS = (2, 4, 8)
+# Overwrites under the step's settings before its measured cell.
+TUNE_WARM_SECONDS = 120
+
+
+def _tune(job):
+    """A sweep only, each step a session of its own: more workers on reads,
+    then every pair of compaction settings on overwrites."""
+    cell = store_trial._cell
+    reads = [cell("read", 64, 30), cell("read", 16, 30, batch=64)]
+    writes = [{**cell("write", 64, TUNE_WARM_SECONDS), "name": "warm"}, cell("write", 64)]
+
+    def step(name, settings, cells):
+        return {"archive_io_queues": None, "queues": name,
+                "server_config": {"rocksdb.max_background_jobs": 8,
+                                  "rocksdb.max_subcompactions": 2, "workers": 64, **settings},
+                "cells": [{**found, "name": f"{found['name']}-{name}"} for found in cells]}
+
+    # What a step leaves behind slows the next: each write step waits for the
+    # store to settle, and the pairs run again in the reverse order.
+    pairs = [(jobs, split) for jobs in TUNE_BACKGROUND_JOBS for split in TUNE_SUBCOMPACTIONS]
+    order = [(*pair, "") for pair in pairs] + [(*pair, "-b") for pair in reversed(pairs)]
+    job["rereads"] = ([step(f"w{workers}", {"workers": workers}, reads) for workers in TUNE_WORKERS]
+                      + [{**step(f"j{jobs}-s{split}{again}",
+                                 {"rocksdb.max_background_jobs": jobs,
+                                  "rocksdb.max_subcompactions": split}, writes), "settle": True}
+                         for jobs, split, again in order])
+    floor = job["fill_floor_keys_per_second"]
+    job["case_limit_seconds"] += sum(
+        store_trial.case_seconds(job["keys"], floor, again["cells"])
+        + (store_trial.limits()["settle_seconds"] if again.get("settle") else 0)
+        for again in job["rereads"])
+
+
+def _kvrocks_tune(store):
+    """One store a fleet: its fifteen sessions fill a window."""
+    def cases():
+        return ((f"{store}-tune", store, keys_of(store, 4096), [], {"tune": True}, ()),)
+    return cases
+
+
+def _single_rest():
+    """A fill, then the single-node writes from the cell its 4 KiB case stopped
+    in, and the overwrites with relocation free to reclaim all it can."""
+    return (("tidehunter-single-rest", "tidehunter-single", keys_of("tidehunter-single", 4096),
+             cells_of(4096, "tidehunter-single"), {"writes_from": "mixed-c64-r2"}, ()),)
+
+
+def _rest_of_single(job):
+    _split_single(job)
+    sessions = {again["queues"]: again for again in job["rereads"]}
+    writes = sessions["writes"]["cells"]
+    first = [found["name"] for found in writes].index(job["writes_from"])
+    job["rereads"] = [{**sessions["writes"], "cells": writes[first:]}, sessions["reclaim100"]]
+
+
+# Repeats of the cells a stopped case is missing.
+REDO_CASES = {
+    # Stopped by a read of a half-written cells file (msingle-0404).
+    "single-rest": (4096, _single_rest),
+    # Stopped by timeouts in this cell (m07-0349).
+    "garnet-redo": _redo("garnet", 4096, "read-c16-b64-r3"),
+}
+
+
+SMALL_SIZES = (1024, 256)
+LARGE_SIZES = (16384, 65536)
+# name -> (first size, cases). One fleet per store for the small and one for the
+# large sizes; only Kvrocks' two small sizes fit one window with room to spare.
+SIZE_CASES = {
+    "kvrocks-small": _sizes(("kvrocks",), SMALL_SIZES),
+    "kvrocks-large": _sizes(("kvrocks", "kvrocks-blob"), LARGE_SIZES),
+    "tikv-1k": _sizes(("tikv",), (1024,)),
+    "tikv-256": _sizes(("tikv",), (256,)),
+    "tikv-large": _sizes(("tikv",), LARGE_SIZES),
+    "aerospike-1k": _sizes(("aerospike",), (1024,)),
+    "aerospike-256": _sizes(("aerospike",), (256,)),
+    "aerospike-large": _sizes(("aerospike",), LARGE_SIZES),
+    "garnet-1k": _sizes(("garnet",), (1024,)),
+    "garnet-256": _sizes(("garnet",), (256,)),
+    "garnet-large": _sizes(("garnet",), LARGE_SIZES),
+    "valkey-1k": _sizes(("valkey",), (1024,)),
+    "valkey-256": _sizes(("valkey",), (256,)),
+    "valkey-large": _sizes(("valkey",), LARGE_SIZES),
+    "tidehunter-1k": _sizes(("tidehunter",), (1024,)),
+    "tidehunter-256": _sizes(("tidehunter",), (256,)),
+    "tidehunter-large": _sizes(("tidehunter",), LARGE_SIZES),
+    "single-1k": _sizes(("tidehunter-single",), (1024,)),
+    "single-256": _sizes(("tidehunter-single",), (256,)),
+    "single-large": _sizes(("tidehunter-single",), LARGE_SIZES),
+}
+# The single-node line's machines, as at 4 KiB.
+CUSTOM_FLEET_FIELDS.update({name: {"hosts": FLEET_VMS["single"], "owners": 1, "backend": "native"}
+                            for name in SIZE_CASES if name.startswith("single-")})
+CUSTOM_FLEET_FIELDS["single-rest"] = CUSTOM_FLEET_FIELDS["single"]
+# Cases one client machine cannot drive (TiKV's costs about 65 us a call), and
+# servers that need the large machine (Valkey's data set in memory, the same
+# servers at every size).
+CUSTOM_FLEET_FIELDS.update({name: {"application_hosts": 2} for name in SIZE_CASES
+                            if name.startswith("tikv-")})
+CUSTOM_FLEET_FIELDS.update({name: {"storage_machine": "z4m-highmem-32"} for name in SIZE_CASES
+                            if name.startswith("valkey-")})
+
+
+# 16M keys of 4 KiB: the fill and each step's read-back stay short.
+LOSS_KEYS = 16_000_000
+CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
+                "memory-kvrocks": (4096, _memory_kvrocks), "valkey": (4096, _valkey),
+                "aerospike": (4096, _aerospike), "kvrocks-tune": (4096, _kvrocks_tune("kvrocks")),
+                "kvrocks-blob-tune": (4096, _kvrocks_tune("kvrocks-blob")),
+                **SIZE_CASES, **REDO_CASES}
+
+
+# The measured step of the TCP loss test: what holds on every host's data
+# interface, and the client's archive queues. The settings under test are then
+# changed by hand while the case holds the filled database open.
+LOSS_STEPS = (("base", {"rx": 512}, None),)
+# How long the case holds its database for that work.
+LOSS_HOLD_SECONDS = 3600
+
+
+def _loss_steps(job):
+    """One reopened session per step, each with the same four read cells twice."""
+    cell = store_trial._cell
+    grouped = next(found for found in store_trial.grouped_cells() if found["name"] == "read-c16-g64")
+    cells = [cell("read", 16, 30, batch=16), cell("read", 16, 30, batch=64),
+             {**grouped, "seconds": 30}, cell("read", 64, 30)]
+    job["rereads"] = [
+        {"archive_io_queues": queues, "queues": name, "link": link,
+         "cells": [{**found, "name": f"{found['name']}-r{repeat}-{name}"}
+                   for repeat in (1, 2) for found in cells]}
+        for name, link, queues in LOSS_STEPS]
+    job["hold_seconds"] = LOSS_HOLD_SECONDS
+    job["case_limit_seconds"] += LOSS_HOLD_SECONDS + len(LOSS_STEPS) * store_trial.case_seconds(
+        job["keys"], job["fill_floor_keys_per_second"], job["rereads"][0]["cells"])
+
+
+def _reloc_tcp_loss():
+    """Where TideHunter's NVMe/TCP reads lose packets: the TCP case alone."""
+    cells = [store_trial._cell("read", 16, batch=64)]
+    return (("tidehunter-tcp-loss", "tidehunter-tcp", LOSS_KEYS, cells,
+             {"loss_steps": True}, ()),)
+
+
+CUSTOM_CASES["reloc-tcp-loss"] = (4096, _reloc_tcp_loss)
+
+
+CUSTOM_CASES.update({f"{store}-two": (4096, _two_writes(store))
+                     for store in TWO_CLIENT_WRITE_STORES})
+
+
+CUSTOM_CASES["index-ab"] = (4096, _index_ab("index", "tidehunter", (4096,), True))
+CUSTOM_CASES["index-ab-single"] = (4096, _index_ab("index-single", "tidehunter-single", (4096, 256), False))
 
 
 def custom_jobs(selection, name):
@@ -195,11 +546,32 @@ def custom_jobs(selection, name):
     value_size, cases = CUSTOM_CASES[name]
     jobs = []
     for label, store, keys, cells, extra, more_queues in cases():
-        job = store_trial_case.make_job(selection, f"C{value_size}-{label}", store, value_size,
-                                        keys, cells)
+        size = extra.get("value_size", value_size)
+        # A tuning case has no cells of its own: its sweep brings them.
+        job = store_trial_case.make_job(selection, f"C{size}-{label}", store, size, keys,
+                                        cells or [store_trial.RECENT_READ])
+        if name in SIZE_CASES:
+            job["settings_override"] = {**SIZE_SETTINGS.get(store, {}), **job["settings_override"]}
+            if store == "tikv":
+                job["clients"] = 2
+        if extra.get("clients"):
+            job["settings_override"] = {**job["settings_override"], **SIZE_SETTINGS.get(store, {})}
         job = store_trial_case.reopened({**job, **extra})
+        if label == "tikv-two":
+            import tikv_two
+            job = tikv_two.sweep(job)
+        if job.get("loss_steps"):
+            _loss_steps(job)
+        if job.get("tune"):
+            _tune(job)
         if job.get("worker_sweep"):
             _sweep(job)
+        if job.get("thread_sweep"):
+            _thread_sweep(job)
+        if label == "tidehunter-single":
+            _split_single(job)
+        if job.get("writes_from"):
+            _rest_of_single(job)
         if more_queues:
             job["rereads"].append({"archive_io_queues": MEMORY_QUEUES, "queues": MEMORY_QUEUES,
                                    "cells": list(more_queues)})
@@ -230,6 +602,9 @@ def fleets(value_sizes=(4096, 256, 1024, 16384, 65536)):
             open_fleet = None
             for store in stores_of(value_size):
                 if (store == "tidehunter-single") != (vms == FLEET_VMS["single"]):
+                    continue
+                # Single-node at 4 KiB has a fleet of its own cases.
+                if store == "tidehunter-single" and value_size == 4096:
                     continue
                 hours = case_hours(store, value_size)
                 # A third of spare time: the fill rates are assumed.

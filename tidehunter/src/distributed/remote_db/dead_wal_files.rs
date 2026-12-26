@@ -410,6 +410,10 @@ fn retire_proofs(
         core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
         return Ok(false);
     }
+    core.table
+        .metrics()
+        .wal_retired_files
+        .inc_by(files.len() as u64);
     Ok(true)
 }
 
@@ -500,6 +504,10 @@ fn retire_dead(
         core.retirement_busy_replies.fetch_add(1, Ordering::Relaxed);
         return Ok(false);
     }
+    core.table
+        .metrics()
+        .wal_retired_files
+        .inc_by(files.len() as u64);
     Ok(true)
 }
 

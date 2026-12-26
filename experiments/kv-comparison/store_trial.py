@@ -24,7 +24,9 @@ LONG_OVERWRITE_SECONDS = 1800
 
 # Kvrocks 2.17 sizes its caches and buffers in MiB.
 _KVROCKS = {
-    "workers": "16",
+    # Measured 16, 32, 64 before the 4 KiB matrix: 89k, 96k, 105k calls/s (geometric
+    # mean of the sweep cells).
+    "workers": "64",
     "rocksdb.block_cache_size": str(SERVER_MEMORY_MIB // 3),
     "rocksdb.max_background_jobs": "8",
     "rocksdb.write_buffer_size": "256",
@@ -50,9 +52,12 @@ _TIKV = {
     "raft-engine.enable": True,
 }
 
-# Garnet 2.2.5: the log of values spills to the SSD, the index stays in memory,
+# Garnet 2.2.15: the log of values spills to the SSD, the index stays in memory,
 # the append-only file is committed at once and no reply waits for the commit.
 _GARNET = {
+    # Log, index and read cache outside the GC heap, whose limit is 75% of the
+    # container's memory: 24g+4g+4g+1g do not fit.
+    "--use-native-allocator": None,
     "--cluster": None,
     "--storage-tier": None,
     "--memory": "24g",
@@ -66,12 +71,15 @@ _GARNET = {
     # Garnet refuses an append-only page smaller than two log pages.
     "--page": "32m",
     "--aof-page-size": "64m",
-    "--compaction-type": "Lookup",
-    "--compaction-freq": "300",
+    # The maker's default, no compaction: with "Lookup" a read returned a live
+    # key as missing (microsoft/garnet#2510, open, in 2.2.15). The log only grows.
+    "--compaction-type": "None",
 }
 # Valkey 9.0.7, everything in memory: no eviction, no snapshot and no rewrite of
 # the append-only file, both of which would fork and could swap.
-VALKEY_MEMORY_MIB = 100 * 1024
+# 87.9M keys of 4 KiB over three servers cost 5,207 bytes each (measured), so
+# 142 GiB of data per server; 85% of this limit holds them.
+VALKEY_MEMORY_MIB = 170 * 1024
 _VALKEY = {
     "maxmemory": str(VALKEY_MEMORY_MIB * 1024**2),
     "maxmemory-policy": "noeviction",
@@ -150,7 +158,7 @@ STORES = {
                   "atomic_batches": False, "reply_after": _PROCESS_MEMORY},
     # A reference in memory: a smaller data set, more memory per server.
     "valkey": {"kind": "valkey", "chart": "memory", "settings": _VALKEY, "reference": True,
-               "memory_mib": 110 * 1024, "atomic_batches": False, "reply_after": _PAGE_CACHE},
+               "memory_mib": 205 * 1024, "atomic_batches": False, "reply_after": _PAGE_CACHE},
 }
 TRIAL_STORES = ("tidehunter", "kvrocks", "kvrocks-blob", "tikv")
 
@@ -188,6 +196,8 @@ def activity_problems(store, rows, judge=True):
                             f"its CPUs are {row['cpu_busy']:.0%} busy")
     return problems
 
+# A Garnet server of 40 GiB is stopped here, before the kernel kills it.
+GARNET_STOP_MIB = 39 * 1024
 # What a server host may use beside the store's share, page cache included:
 # the kernel, the OS and the container runtime.
 MEMORY_ALLOWANCE_MIB = 6 * 1024
@@ -209,6 +219,11 @@ def scale_of(store, value_size):
     return 3 if value_size == SMALL_MEMORY_VALUE_SIZE and not reference else 1
 
 
+# The single machine: the fleet's total less 5 GiB, which does not fit its
+# 119.4 GiB of memory.
+SINGLE_MEMORY_MIB = 114 * 1024
+
+
 def memory_plan(store, value_size):
     """The memory of each storage host and of the coordinator, page cache
     included. TideHunter's three owners and coordinator have together what the
@@ -222,7 +237,8 @@ def memory_plan(store, value_size):
         return {"server_memory_mib": owner, "coordinator_memory_mib": coordinator}
     total = STORAGE_HOSTS * owner + coordinator
     if kind == "single":
-        return {"server_memory_mib": total, "coordinator_memory_mib": total}
+        single = SINGLE_MEMORY_MIB // scale
+        return {"server_memory_mib": single, "coordinator_memory_mib": single}
     server = STORES[store].get("memory_mib", SERVER_MEMORY_MIB) // scale
     return {"server_memory_mib": server, "coordinator_memory_mib": coordinator}
 
@@ -239,8 +255,9 @@ def scaled_settings(store, value_size):
     if kind == "tikv":
         return {"storage.block-cache.capacity": f"{server * 2 // 5}MiB"}
     if kind == "garnet":
-        # The index needs about 64 bytes per 7 keys of a server's third.
-        return {"--memory": "8g", "--index": "1g", "--readcache-memory": "1g", "--aof-memory": "256m"}
+        # The maker's rule is 16 bytes of index per key: 1.33 GB for a server's
+        # third of the keys of 256 B.
+        return {"--memory": "8g", "--index": "2g", "--readcache-memory": "1g", "--aof-memory": "256m"}
     if kind == "aerospike":
         # Per data file.
         return {"namespace.storage-engine.max-write-cache": str(128 * 1024**2)}
@@ -262,7 +279,7 @@ FILL_REPORT_SECONDS = 120
 def limits(test=None, fill_floor=MIN_FILL_KEYS_PER_SECOND, memory_mib=SERVER_MEMORY_MIB):
     """Server limits and stop rules; `test` replaces them in a correctness run."""
     values = {"server_cpus": SERVER_CPUS, "server_memory_mib": memory_mib,
-              "rates": RATE_FLOORS, "share_in_calls": MIN_SHARE_IN_CALLS,
+              "rates": RATE_FLOORS, "garnet_stop_mib": GARNET_STOP_MIB, "share_in_calls": MIN_SHARE_IN_CALLS,
               "fill_keys_per_second": fill_floor,
               "fill_report_seconds": FILL_REPORT_SECONDS, "network_proof": True,
               # A cell at least this long records the servers' disk use, this often.
@@ -304,9 +321,9 @@ def case_seconds(keys, floor, cells):
 
 
 def batch_limits(value_size, cells):
-    """TideHunter's admitted batch: the widest one the cells send."""
+    """TideHunter's admitted batch: the widest one the cells or the fill send."""
     widest = max((cell.get("batch_size") or 1 for cell in cells), default=1)
-    widest = max(widest, 32)
+    widest = max(widest, GROUP_KEYS if value_size == GROUPED_VALUE_SIZE else 32)
     return {"max_operations": widest,
             "max_encoded_bytes": max(3 * 1024**2, (value_size + 2 * KEY_BYTES) * widest + 4096)}
 
@@ -399,7 +416,8 @@ def tikv_config(settings):
     tables = {}
     for path, value in settings.items():
         table, _, key = path.rpartition(".")
-        text = ("true" if value else "false") if isinstance(value, bool) else f'"{value}"'
+        text = (("true" if value else "false") if isinstance(value, bool)
+                else str(value) if isinstance(value, int) else f'"{value}"')
         tables.setdefault(table, []).append(f"{key} = {text}")
     tables.setdefault("raft-engine", []).append('dir = "/data/raft-engine"')
     return "".join(f"[{table}]\n" + "\n".join(lines) + "\n" for table, lines in sorted(tables.items()))

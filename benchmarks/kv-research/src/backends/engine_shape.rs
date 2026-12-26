@@ -4,6 +4,21 @@
 
 use crate::backend::BackendResult;
 use serde::Deserialize;
+use tidehunter::index::index_format::IndexFormatType;
+use tidehunter::index::uniform_lookup::UniformLookupIndex;
+use tidehunter::key_shape::KeySpaceConfig;
+
+/// The layout of the index blobs on disk.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+pub(crate) enum IndexFormat {
+    /// The engine's default, and Sui's.
+    #[default]
+    #[serde(rename = "header")]
+    Header,
+    /// The paper's optimistic index: one read of a window of 744 entries.
+    #[serde(rename = "uniform-744")]
+    Uniform744,
+}
 
 /// Absent from a backend's options, the client keeps its own small shape
 /// ([`MUTEXES`] x [`CELLS_PER_MUTEX`]) and the engine's defaults.
@@ -16,6 +31,35 @@ pub(crate) struct EngineShape {
     pub(crate) max_dirty_keys: usize,
     pub(crate) snapshot_written_bytes: u64,
     pub(crate) snapshot_unload_threshold: u64,
+    #[serde(default)]
+    pub(crate) index_format: IndexFormat,
+}
+
+/// `config` with the arm's index format.
+pub(crate) fn with_index_format(
+    config: KeySpaceConfig,
+    engine: Option<EngineShape>,
+) -> KeySpaceConfig {
+    match index_format_of(engine) {
+        IndexFormat::Header => config,
+        IndexFormat::Uniform744 => config.with_index_format(IndexFormatType::Uniform(
+            UniformLookupIndex::new_with_window_size(744),
+        )),
+    }
+}
+
+/// The index format that runs, as reported.
+pub(crate) fn index_format_of(engine: Option<EngineShape>) -> IndexFormat {
+    engine.map_or_else(IndexFormat::default, |engine| engine.index_format)
+}
+
+impl IndexFormat {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::Uniform744 => "uniform-744",
+        }
+    }
 }
 
 pub(crate) const MUTEXES: usize = 16;

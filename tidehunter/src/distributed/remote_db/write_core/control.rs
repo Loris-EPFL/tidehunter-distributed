@@ -332,9 +332,10 @@ impl WriteCore {
             stats.owner_drain_stop_fence += stop(DrainStop::Fence);
             stats.owner_drain_stop_limit += stop(DrainStop::Limit);
             stats.owner_drain_stop_credit += stop(DrainStop::Credit);
-            // Allocations this owner could not queue at the cap. Nonzero is not a
-            // loss (the dropped floor keeps the replay start at or below them), but
-            // sustained growth means the index is a whole snapshot interval behind.
+            // Extents merged into the newest queue entry at the cap. Not a loss:
+            // the replay start stays at or below them, only coarser. The queue
+            // holds one entry per batch and is sized in 4 KiB frames, so small
+            // batches packed into pages reach the cap without any lag.
             stats.allocation_cap_hits += accounting.cap_hits.load(Ordering::Relaxed);
         }
         stats

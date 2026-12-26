@@ -955,7 +955,8 @@ class Compute:
             raise ComputeError('instance identity or DELETE expiry mismatch')
         spec = rec.get('launch_spec', {})
         if (spec.get('deadline') != self.state['deadline'] or spec.get('policy') != self.state['policy']['name']
-                or spec.get('machine_type', 'z4m-highmem-16') != self.config.get('machine_type', 'z4m-highmem-16')):
+                or spec.get('machine_type', 'z4m-highmem-16')
+                != self.slot_machine(int(rec['name'].rsplit('-', 1)[1]))):
             raise ComputeError('persisted launch specification mismatch')
         scheduling = vm.get('scheduling', {})
         if scheduling.get('onHostMaintenance') != 'TERMINATE' or scheduling.get('automaticRestart') is not False:
@@ -1004,7 +1005,8 @@ class Compute:
         # The name's number is the slot, unless placement chose the roles.
         index = self.state.get('slots', {}).get(rec['name'], int(rec['name'].rsplit('-', 1)[1]))
         return {'index': index, 'role': 'coordinator' if index == 0 else 'owner', 'name': rec['name'],
-                'id': _id(rec['id']), 'zone': ZONE, 'internal_ip': ips[0], 'rdma_ip': ips[1]}
+                'id': _id(rec['id']), 'zone': ZONE, 'internal_ip': ips[0], 'rdma_ip': ips[1],
+                **({'machine_type': spec['machine_type']} if self.config.get('slot_machine_types') else {})}
 
     def _requested_identity(self, *, source_sha256, deadline):
         """The persisted identity fields this command asks to change."""
@@ -1098,6 +1100,11 @@ class Compute:
         finally:
             self._cleanup_until = None
 
+    def slot_machine(self, index):
+        """The machine type of the VM with creation index `index`."""
+        types = self.config.get('slot_machine_types')
+        return types[index] if types else self.config.get('machine_type', 'z4m-highmem-16')
+
     async def create_vm(self, index, image, deadline, startup):
         self._live()
         if type(index) is not int or index not in range(candidate_limit(self.state)) or not isinstance(startup, str) or not startup:
@@ -1121,7 +1128,7 @@ class Compute:
         rec = {'name': name, 'zone': ZONE, 'disk_token': uuid.uuid4().hex, 'uncertain': True,
                'image': image, 'startup_sha256': hashlib.sha256(startup.encode('utf-8')).hexdigest(),
                'launch_spec': {'deadline': self.state['deadline'], 'policy': policy['name'],
-                               'machine_type': self.config['machine_type'],
+                               'machine_type': self.slot_machine(index),
                                'ordinary_subnet': self.candidate['ordinary_subnet'],
                                'rdma_subnet': self.candidate['rdma_subnet']}}
         self.state['instances'].append(rec)

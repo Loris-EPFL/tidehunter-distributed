@@ -48,7 +48,7 @@ garnet = ["dep:redis", "dep:futures-util"]
 kvrocks = ["dep:redis", "dep:futures-util"]
 aerospike = ["dep:aerospike"]
 threefs = []
-valkey-rdma = ["dep:redis"]
+valkey-rdma = ["dep:redis", "dep:futures-util"]
 rocksdb = ["dep:rocksdb"]
 test-utils = ["tidehunter/test-utils", "tidehunter/test_methods"]
 

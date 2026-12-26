@@ -148,7 +148,8 @@ def admit_scratch(config, host, api):
         raise gcp_runtime.RuntimeSafetyError('storage instance identity mismatch')
     disks = instance.get('disks', [])
     scratch = [d for d in disks if d.get('type') == 'SCRATCH']
-    expected = gcp_runtime.LOCAL_SSD_COUNTS.get(config['machine_type'])
+    machine = host.get('machine_type') or config['machine_type']
+    expected = gcp_runtime.LOCAL_SSD_COUNTS.get(machine)
     if (not expected or len(scratch) != expected or
             any(d.get('interface') != 'NVME' or d.get('boot') for d in scratch)):
         raise gcp_runtime.RuntimeSafetyError('invalid API scratch disk inventory')
@@ -169,7 +170,7 @@ def admit_scratch(config, host, api):
     devices = [str(link.resolve(strict=True)) for link in links]
     if len(set(devices)) != expected or any(not re.fullmatch(r'/dev/nvme[0-9]+n[0-9]+', d) for d in devices):
         raise gcp_runtime.RuntimeSafetyError('invalid local SSD devices')
-    if config['machine_type'] == 'h4d-highmem-192-lssd':
+    if machine == 'h4d-highmem-192-lssd':
         indexes = [i for i, link in enumerate(links) if link.name == 'google-local-nvme-ssd-0']
         if len(indexes) != 1:
             raise gcp_runtime.RuntimeSafetyError('H4D scratch zero identity missing')

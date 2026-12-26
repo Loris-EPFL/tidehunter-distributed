@@ -4534,6 +4534,12 @@ class MeasurementCounterDeltaTests(unittest.TestCase):
             # live preparation does outside GCP.
             self.assertEqual(controller.live_data_address_field(
                 {}, transport="rdma", live=True), "address")
+        matrix = {"spec": {"selection": "fair_store_matrix_reloc-tcp"}}
+        for platform in (gcp, None):
+            with patch.object(controller, "platform_module", return_value=platform):
+                # The TCP arm of the store matrix uses the competitors' network.
+                self.assertEqual(controller.live_data_address_field(
+                    matrix, transport="tcp", live=True), "rdma_address")
         self.assertEqual(rdma["backend"], "tidehunter_nvme_rdma")
         self.assertEqual(tcp["backend"], "tidehunter_nvme_tcp")
         self.assertEqual(native["backend"], "native")

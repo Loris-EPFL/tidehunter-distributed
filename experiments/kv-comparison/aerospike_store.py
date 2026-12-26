@@ -7,10 +7,23 @@ running server's answers are compared with them.
 """
 
 import socket
+import subprocess
 import time
+from pathlib import Path
 
+# What the package is built from. Hosts never pull it: `save_image` puts it into
+# the package and `ensure_image` loads it there.
 IMAGE = ("aerospike/aerospike-server:8.2.0.2@sha256:"
          "efc554e47965cc8a27f89398f2316d736e7c28ca9c8abb009b891e905f84f75c")
+# A loaded archive keeps the tag, not the registry digest.
+TAG = "kv-aerospike:8.2.0.2"
+# The ID Docker gives this image: the image index with the containerd store, the
+# linux/amd64 configuration with the classic store. Both are content hashes.
+IMAGE_IDS = ("sha256:efc554e47965cc8a27f89398f2316d736e7c28ca9c8abb009b891e905f84f75c",
+             "sha256:ffac8f3f1db61b678169c5caf053b06081a015f54611ad96a663932dcae1d490")
+# The archive in the package, relative to its root, which holds `source/`.
+ARCHIVE = "runtime/images/aerospike-server.tar"
+PACKAGE_ARCHIVE = Path(__file__).resolve().parents[3] / ARCHIVE
 SERVER_VERSION = "8.2.0.2"
 NAMESPACE = "kv"
 SERVICE_PORT, FABRIC_PORT, HEARTBEAT_PORT, ADMIN_PORT = 3000, 3001, 3002, 3003
@@ -28,19 +41,29 @@ _ENGINE = "namespace.storage-engine."
 # still compared with what the server reports.
 _NOT_IN_FILE = (_ENGINE + "commit-to-device",)
 
-# The maker's figure for data on SSD is 5 service threads per processor; several
-# files take the place of several partitions; 128 KiB is its advice for NVMe.
-# `read-page-cache` lets reads use the memory the other stores also cache in.
+# The maker's figure for data on SSD is 5 service threads per processor (also the
+# default); several files take the place of several partitions; 128 KiB is its
+# advice for NVMe. `read-page-cache` lets reads use the memory the other stores
+# also cache in. ADAPTERS.md cites each.
 SETTINGS = {
     "service.service-threads": "80",
-    "service.cgroup-mem-tracking": "true",
+    # The default. When true, active page cache counts against the 90% of the
+    # container's memory at which the server refuses writes (Community cannot
+    # change that figure), and reads through the page cache fill the container.
+    "service.cgroup-mem-tracking": "false",
     "namespace.replication-factor": "1",
     "namespace.default-ttl": "0",
     "namespace.nsup-period": "0",
     "namespace.storage-engine": "device",
     FILES: "8",
-    _ENGINE + "filesize": str(128 * 1024**3),
-    _ENGINE + "direct-files": "true",
+    # 8 files make 640 GiB, the Community Edition's storage limit per node at
+    # one copy.
+    _ENGINE + "filesize": str(80 * 1024**3),
+    # The maker's default, and the only way files work on a disk with 4096-byte
+    # sectors (the cloud's Local SSD): for a file the server assumes a smallest
+    # I/O of 512 bytes (drv_ssd.c), and its first direct write fails with EINVAL.
+    # Flushed buffers then reach the file through the page cache.
+    _ENGINE + "direct-files": "false",
     _ENGINE + "read-page-cache": "true",
     _ENGINE + "flush-size": str(128 * 1024),
     # Blocks waiting for the SSD, per file. At the default of 64 MiB a burst of
@@ -96,11 +119,47 @@ def config_text(settings, address, addresses, host, stride=0):
     return "\n".join(lines) + "\n"
 
 
+def docker(*args, timeout=600):
+    return subprocess.run(["docker", *map(str, args)], check=True, capture_output=True, text=True,
+                          timeout=timeout).stdout.strip()
+
+
+def tag_image():
+    """`TAG` on the image this host has cached. A host that loaded it from an
+    archive has the tag but no registry digest to tag it from."""
+    try:
+        if docker("image", "inspect", "--format", "{{.Id}}", TAG, timeout=60) in IMAGE_IDS:
+            return
+    except subprocess.CalledProcessError:
+        pass  # no image of that name yet
+    docker("tag", IMAGE, TAG)
+
+
+def save_image(archive):
+    """Write the server image into the package. The builder has it cached."""
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    tag_image()
+    docker("save", "--output", archive, TAG)
+
+
+def ensure_image(archive=PACKAGE_ARCHIVE):
+    """The pinned image under `TAG` on this host, loaded from the package; a run
+    from a checkout, which has no archive, takes the builder's cached image."""
+    if archive.is_file():
+        docker("load", "--input", archive)
+    else:
+        tag_image()
+    found = docker("image", "inspect", "--format", "{{.Id}}", TAG, timeout=60)
+    if found not in IMAGE_IDS:
+        raise RuntimeError(f"{TAG} is {found}, not the pinned server image")
+    return found
+
+
 def container_arguments():
     """What follows the common `docker run` options (host network, CPU and
     memory limits, `/data` and `/config` mounts, open files)."""
     # The image's entrypoint writes its own configuration; start the server itself.
-    return ["--user", "0:0", "--entrypoint", "/usr/bin/asd", IMAGE,
+    return ["--user", "0:0", "--pull", "never", "--entrypoint", "/usr/bin/asd", TAG,
             "--foreground", "--config-file", CONFIG_PATH]
 
 
@@ -156,6 +215,16 @@ def differences(planned, observed):
     if "Community" not in observed.get("edition", ""):
         wrong.append(f"edition: not the Community Edition: {observed.get('edition')!r}")
     return wrong
+
+
+def apply(addresses, settings, stride=0):
+    """Set dynamic `service.` settings on every running server."""
+    for host, address in enumerate(addresses, 1):
+        for key, value in settings.items():
+            command = f"set-config:context=service;{key.removeprefix('service.')}={value}"
+            answer = info(address, command, service_port=port(SERVICE_PORT, host, stride))[command]
+            if answer != "ok":
+                raise RuntimeError(f"{address}: {command}: {answer}")
 
 
 def cluster(addresses, timeout=120, stride=0):

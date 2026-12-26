@@ -2433,10 +2433,14 @@ def live_data_address_field(config, *, transport, live=True):
     """The fleet address field a live data plane binds.
 
     The GCP RDMA fabric binds each host's `rdma_address`; NVMe/TCP and any
-    non-GCP platform bind `address`. Live preparation, owner target setup and the
-    NIC snapshot share this one rule, so a captured interface is always the one
-    the workload uses.
+    non-GCP platform bind `address`. The store matrix compares stores on one data
+    network, so its TCP arm binds `rdma_address` too, where the TCP competitors
+    are. Live preparation, owner target setup and the NIC snapshot share this one
+    rule, so a captured interface is always the one the workload uses.
     """
+    if (live and transport == "tcp"
+            and str(config.get("spec", {}).get("selection", "")).startswith("fair_store_matrix")):
+        return "rdma_address"
     if platform_module(config) and transport == "rdma" and live:
         return "rdma_address"
     return "address"
@@ -2473,7 +2477,8 @@ def nic_counter_snapshot(index, config, job=None):
         raise ValueError("fleet identity required for NIC counters")
     field = live_data_address_field(
         config,
-        transport="rdma" if (job or {}).get("backend") == "tidehunter_nvme_rdma" else None,
+        transport={"tidehunter_nvme_rdma": "rdma",
+                   "tidehunter_nvme_tcp": "tcp"}.get((job or {}).get("backend")),
         live=bool(job and job.get("nvmeof_route") == "live"))
     def address(host):
         value = host.get(field)
@@ -3631,7 +3636,7 @@ def guest_operation(config, request, clients, *, local_mode=None):
         command(["systemctl", "is-active", "--quiet", timer], timeout=10)
         if timestamp(receipt["deadline_utc"]) < timestamp(config["deadline_utc"]):
             raise SafetyError("guest independent TTL ends before campaign deadline")
-        images = {name: json.loads(command(["docker", "image", "inspect", image], timeout=30)) for name, image in local.IMAGES.items()}
+        images = local.image_inventory(lambda argv: command(argv, timeout=30))
         monitor_images_path = Path("/mnt/tidehunter") / config["prefix"] / "monitor-image-proof.json"
         monitor_images = (json.loads(monitor_images_path.read_text()) if monitor_images_path.is_file()
                           else {"complete": False, "gaps": ["bootstrap monitoring image receipt missing"]})
@@ -4216,11 +4221,13 @@ def guest_operation(config, request, clients, *, local_mode=None):
                 observed["monitoring"] = {"complete": False, "error": type(exc).__name__ + ": " + str(exc)}
             observed["monitoring"]["elapsed_seconds"] = time.monotonic() - started
         return observed
+    if action == "app_peer":
+        import fleet_app_hosts
+        return fleet_app_hosts.serve(config, request)
     if action == "store_trial":
         operation = request["operation"]
-        if operation not in ("images", "start", "cluster", "settings", "blobs", "net", "stop",
-                             "reserve", "release", "memory", "compaction", "compact", "activity",
-                             "diagnose"):
+        import store_trial_host
+        if operation not in store_trial_host.ACTIONS:
             raise SafetyError("invalid store comparison operation")
         script = Path(config["repository_root"]) / "experiments/kv-comparison/store_trial_host.py"
         with tempfile.NamedTemporaryFile("w", suffix=".json") as stream:

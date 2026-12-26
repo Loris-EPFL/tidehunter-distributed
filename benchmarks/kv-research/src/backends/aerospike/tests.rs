@@ -78,6 +78,27 @@ fn a_timed_out_row_stays_a_timeout() {
     assert_eq!(kind, Some(io::ErrorKind::TimedOut));
 }
 
+#[tokio::test]
+async fn the_open_retries_and_gives_up_after_its_wait() {
+    let mut tries = 0;
+    let (value, attempts) = within(Duration::from_secs(5), Duration::ZERO, || {
+        tries += 1;
+        let ok = tries == 3;
+        async move { ok.then_some(7).ok_or_else(|| invalid("not yet")) }
+    })
+    .await
+    .unwrap();
+    assert_eq!((value, attempts), (7, 3));
+
+    let error = within(Duration::ZERO, Duration::ZERO, || async {
+        Err::<(), _>(invalid("refused"))
+    })
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("after 1 attempts"), "{error}");
+    assert!(error.to_string().contains("refused"), "{error}");
+}
+
 #[test]
 fn options_refuse_a_second_copy_and_repeated_nodes() {
     let base = |nodes: serde_json::Value, factor: u64| {

@@ -205,6 +205,10 @@ pub struct ExecutionConfig {
     /// old and new comparison results stay on the same dispatch path.
     #[serde(default)]
     pub caller_dispatch: bool,
+    /// Which of the client machines of one run this is: each draws its own
+    /// keys in every timed cell. Zero keeps the streams of a single client.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub generator_stream: u64,
 }
 
 impl ExecutionConfig {
@@ -259,6 +263,15 @@ pub struct PhaseConfig {
     /// an earlier preload that stopped.
     #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub preload_start: u64,
+    /// Two client machines on one dataset: the fill or read-back of this
+    /// client covers only these logical ids, `[first, end)`. Reads still check
+    /// every key, because values are a function of the id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_range: Option<[u64; 2]>,
+    /// Before each timed cell print `cell-ready <name>` and wait for the line
+    /// `go <name>` on standard input, so two client machines start it together.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cell_gate_stdio: bool,
     /// Verify every externally prepared key and its deterministic payload instead
     /// of overwriting a sealed, read-only dataset during preload.
     #[serde(default)]
@@ -932,6 +945,11 @@ impl RunConfig {
             && !(1..=1024).contains(&batch)
         {
             return invalid("phases.preload_batch must be between 1 and 1024");
+        }
+        if let Some([first, end]) = self.phases.key_range
+            && (first >= end || end > self.dataset.keys)
+        {
+            return invalid("phases.key_range must be a non-empty range of the dataset's keys");
         }
         if let Some(group) = self.workload.group
             && (u64::from(self.workload.mix.get_many) != self.workload.mix.total_weight()

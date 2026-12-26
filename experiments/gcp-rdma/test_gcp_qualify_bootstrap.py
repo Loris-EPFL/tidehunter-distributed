@@ -106,6 +106,7 @@ class QualificationBootstrapTests(unittest.TestCase):
                 mock.patch.object(bootstrap, '_put',
                                   side_effect=lambda store, key, value: writes.__setitem__(key, value)), \
                 mock.patch.object(bootstrap, '_fleet_cleanup'), \
+                mock.patch.object(bootstrap, '_load_client_modules'), \
                 mock.patch.object(bootstrap, '_fleet_pair',
                                   side_effect=AssertionError('single host ran a pair')):
             proof = bootstrap._fleet_guest(solo, Path('/package'), time.time() + 600, Store(),
@@ -127,6 +128,7 @@ class QualificationBootstrapTests(unittest.TestCase):
                 mock.patch.object(bootstrap, '_put',
                                   side_effect=lambda store, key, value: writes.__setitem__(key, value)), \
                 mock.patch.object(bootstrap, '_fleet_cleanup'), \
+                mock.patch.object(bootstrap, '_load_client_modules'), \
                 mock.patch.object(bootstrap, '_fleet_pair') as pair:
             bootstrap._fleet_guest({'run_id': 'run-1', 'members': members}, Path('/package'),
                                    time.time() + 600, Store(), 'run-1-1',
@@ -629,6 +631,10 @@ class QualificationBootstrapTests(unittest.TestCase):
 
 class FleetBootstrapTests(unittest.TestCase):
     def setUp(self):
+        # No test loads a kernel module on the machine it runs on.
+        modules = mock.patch.object(bootstrap, '_load_client_modules')
+        modules.start()
+        self.addCleanup(modules.stop)
         self.members = [{'name': 'host-%d' % i, 'id': str(100 + i),
                          'rdma_ip': '10.1.0.%d' % (i + 1)} for i in range(6)]
         self.cfg = {'run_id': 'run-1', 'source_sha256': 'a' * 64,
@@ -674,6 +680,7 @@ class FleetBootstrapTests(unittest.TestCase):
                  mock.patch.object(bootstrap, '_fleet_nvmet_fix', return_value=None), \
                  mock.patch.object(bootstrap, '_bake', return_value={'wheel_sha256': 'd' * 64}), \
                  mock.patch.object(bootstrap, '_fleet_pair', side_effect=pair), \
+                 mock.patch.object(bootstrap, '_load_client_modules'), \
                  mock.patch.object(bootstrap, '_fleet_cleanup', side_effect=lambda run: events.append((i, 'cleanup', run))), \
                  mock.patch.object(bootstrap, '_put', side_effect=put):
                 bootstrap._fleet_guest(self.cfg, Path('/package'), time.time() + 100, store,

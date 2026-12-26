@@ -21,6 +21,7 @@ pub mod null;
 mod pool;
 #[cfg(any(feature = "aerospike", feature = "tikv"))]
 mod refused;
+pub(crate) mod relocation_driver;
 pub mod replay;
 #[cfg(any(
     feature = "valkey-tcp",

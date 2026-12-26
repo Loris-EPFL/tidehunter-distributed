@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import resource
 import shutil
 import subprocess
@@ -22,6 +23,7 @@ import aerospike_store
 import fabric_counters
 import industry_service
 import store_trial
+import valkey_group
 
 SERVER_HOSTS = store_trial.STORAGE_HOSTS
 CALL_CEILING = 10_000_000_000  # above what a 30 minute cell offers
@@ -99,7 +101,9 @@ def reopened(job):
     cells = job["cells"]
     queues = store_trial.DEFAULT_ARCHIVE_IO_QUEUES
     limit = (store_trial.case_seconds(job["keys"], floor, cells)
-             + job["keys"] // floor + 2 * store_trial.limits()["settle_seconds"])
+             # One read-back, and one more after each cell that timed out.
+             + (1 + MAX_TIMED_OUT_CELLS) * (job["keys"] // floor)
+             + 2 * store_trial.limits()["settle_seconds"])
     return {**job, "cells": [SETTLE_CELL], "case_limit_seconds": limit, "contained": False,
             "rereads": [{"archive_io_queues": None, "queues": queues, "cells": cells}]}
 
@@ -164,7 +168,7 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
     reopen = cells is not None
     cells = cells if reopen else job["cells"]
     if engine := store_trial.STORES[job["store"]].get("engine"):
-        options = {**options, "engine": engine}
+        options = {**options, "engine": {**engine, **job.get("engine_override", {})}}
     mix = {"read": 100, "put": 0, "delete": 0, "missing_read": 0, "get_many": 0, "put_batch": 0}
     # Each caller issues its own calls on a thread of its own, the same for
     # every store: handing them over from one dispatcher costs more than a call.
@@ -238,7 +242,9 @@ def reread(controller, job, again, options, floors, directory, environment, each
             raise RuntimeError("the earlier client's NVMe controllers did not disconnect")
         time.sleep(1)
     deadline_seconds = fill_deadline_seconds({**job, "cells": cells})
-    config = client_config(job, requeued_options(options, directory, again["archive_io_queues"]),
+    config = client_config({**job, "relocation": again.get("relocation", job.get("relocation"))},
+                           {**requeued_options(options, directory, again["archive_io_queues"]),
+                            **again.get("options", {})},
                            controller.config["source_revision"], deadline_seconds, cells)
     judged = Judge(directory / "result", floors)
     observed = []
@@ -247,7 +253,12 @@ def reread(controller, job, again, options, floors, directory, environment, each
     # call, and only a client that ended on its own has written its last counts.
     def tick():
         if not observed and remote:
-            controllers, wrong = queue_geometry_problems(job, queues)
+            # A named step keeps its queue count in `archive_io_queues`.
+            count = again["archive_io_queues"]
+            controllers, wrong = queue_geometry_problems(
+                job, count or (queues if isinstance(queues, int)
+                               else store_trial.DEFAULT_ARCHIVE_IO_QUEUES),
+                tcp_archive_queues=count)
             if wrong:
                 raise RuntimeError("NVMe queues differ from the plan: " + "; ".join(wrong))
             if controllers["archive"] >= SERVER_HOSTS:
@@ -277,6 +288,17 @@ def refused_connect(directory):
     before it started a cell."""
     log = directory / "client.log"
     return log.is_file() and REFUSED_CONNECT in log.read_text() and not measuring(directory / "result")
+
+
+def hold_open(directory, seconds):
+    """Keep the servers and their data up for work by hand until
+    `directory/release` exists or `seconds` passed. Returns the seconds held."""
+    release = directory / "release"
+    started = time.monotonic()
+    print(f"store-trial: holding the filled database; touch {release} to release", flush=True)
+    while not release.exists() and time.monotonic() - started < seconds:
+        time.sleep(10)
+    return round(time.monotonic() - started)
 
 
 def measuring(result):
@@ -364,7 +386,57 @@ def contained_reread(run, directory):
         return [], f"{type(error).__name__}: {error}"[:2000]
 
 
-def server_options(store, backend, data_addresses, pd_address, port_stride=0):
+# A read cell whose calls time out is a result of the store: it is marked and the
+# case goes on with the next cell in a new client. More than this many end it.
+MAX_TIMED_OUT_CELLS = 3
+
+
+def timed_out_cell(directory):
+    """`(cells, last)` of the session in `directory` when its client stopped only
+    because calls of its last cell, a read, timed out; else None."""
+    result = directory / "result"
+    if not ((result / "cells.json").is_file() and (result / "live.prom").is_file()):
+        return None
+    cells = json.loads((result / "cells.json").read_text())
+    last = cells[-1] if cells else {}
+    if (not last.get("error") or not last.get("timeouts_or_unknown_mutations")
+            or last.get("errors_or_wrong_values") or last.get("rejected")
+            or last["mix"]["put"] or last["mix"]["put_batch"]
+            or wrong_values((result / "live.prom").read_text())):
+        return None
+    return cells, last
+
+
+def read_past_timeouts(session, again, directory, failed, done_before):
+    """The cells of `session(again, directory)`, continued after each read cell
+    that timed out in a session of the cells that are left.
+
+    `failed` collects the case's marked cells; `done_before` says for each
+    session's result directory how many of `again`'s cells ran before it.
+    """
+    found, path = [], directory
+    while True:
+        rest = again["cells"][len(found):]
+        done_before[path / "result"] = len(found)
+        try:
+            return found + session({**again, "cells": rest}, path)
+        except RuntimeError:
+            stopped = timed_out_cell(path)
+            if stopped is None or len(failed) >= MAX_TIMED_OUT_CELLS:
+                raise
+            cells, last = stopped
+            if [cell["name"] for cell in cells] != [cell["name"] for cell in rest[:len(cells)]]:
+                raise
+            failed[last["name"]] = (f"{last['error']}: {last['timeouts_or_unknown_mutations']} "
+                                    "calls timed out")
+            print(f"store-trial: {last['name']} failed, going on: {failed[last['name']]}", flush=True)
+            found += cells
+            if len(found) == len(again["cells"]):
+                return found
+            path = directory.with_name(f"{directory.name}-restart{len(failed)}")
+
+
+def server_options(store, backend, data_addresses, pd_address, port_stride=0, processes=1):
     """The client options of a started server store."""
     kind = store_trial.STORES[store]["kind"]
     if kind == "aerospike":
@@ -375,17 +447,18 @@ def server_options(store, backend, data_addresses, pd_address, port_stride=0):
                 "pd_api_endpoints": [f"http://{pd_address}:2379"],
                 "required_replication_factor": 1,
                 "request_timeout_ms": store_trial.CALL_TIMEOUT_MS}
-    port = 6380 if backend == "valkey_rdma" else 6379
     contract = "periodic_sync" if kind == "valkey" else "page_cache"
-    return {"nodes": [f"{address}:{port}" for address in data_addresses], "cluster": True,
-            "required_replication_factor": 1, "required_primary_nodes": len(data_addresses),
+    nodes = [endpoint for address in data_addresses for endpoint in valkey_group.endpoints(
+        address, processes, rdma=backend == "valkey_rdma")]
+    return {"nodes": nodes, "cluster": True,
+            "required_replication_factor": 1, "required_primary_nodes": len(nodes),
             "request_timeout_ms": store_trial.CALL_TIMEOUT_MS, "ack_contract": contract,
             **({"calls_on_caller_thread": True}
                if backend in ("valkey_rdma", "kvrocks", "garnet") else {})}
 
 
 def queue_geometry_problems(job, archive_queues=store_trial.DEFAULT_ARCHIVE_IO_QUEUES,
-                            sysfs=Path("/sys/class/nvme")):
+                            sysfs=Path("/sys/class/nvme"), tcp_archive_queues=None):
     """NVMe-oF controllers whose queues differ from the plan, and how many of
     each kind exist: `({"write": n, "archive": n}, problems)`.
 
@@ -394,7 +467,7 @@ def queue_geometry_problems(job, archive_queues=store_trial.DEFAULT_ARCHIVE_IO_Q
     """
     transport = job["backend"].rsplit("_", 1)[1]
     write = (job["live_io_queues"], job["live_io_queue_size"])
-    archive = write
+    archive = write if tcp_archive_queues is None else (tcp_archive_queues, 128)
     if transport == "rdma":
         archive = (archive_queues, 64 if archive_queues > 4 else 128)
     wrong, controllers = [], {"write": 0, "archive": 0}
@@ -428,7 +501,10 @@ def traffic(rdma, before, after, address, minimum_bytes):
     if name is None:
         return {}, f"no interface holds {address}"
     moved = sum(after["counters"][name][way] - before["counters"][name][way] for way in ("rx", "tx"))
-    problem = (None if moved >= minimum_bytes
+    # This shows which interface the data took, not how much of it: TideHunter
+    # over TCP filled 360 GB with 353.5 GB counted on the NIC that carried it,
+    # and another interface carries about a hundredth.
+    problem = (None if moved >= minimum_bytes * 9 // 10
                else f"{name} moved {moved} bytes, the data alone is {minimum_bytes}")
     return {"interface": name, "bytes": moved}, problem
 
@@ -440,6 +516,19 @@ def filled_keys(metrics):
                    and 'phase="preload"' in line))
 
 
+def cells_so_far(result):
+    """The finished cells of a running client. It rewrites `cells.json` in
+    place after each cell, and a long case's file is megabytes: a read that
+    meets the writer finds none, and the next one does."""
+    path = result / "cells.json"
+    if not path.is_file():
+        return []
+    try:
+        return json.loads(path.read_text())
+    except json.JSONDecodeError:
+        return []
+
+
 class Judge:
     """Applies the per-cell stop rules to each new entry of `cells.json`."""
 
@@ -448,14 +537,11 @@ class Judge:
         self.judged_cells = 0
 
     def __call__(self):
-        path = self.result / "cells.json"
-        if not path.is_file():
-            return
-        cells = json.loads(path.read_text())
+        cells = cells_so_far(self.result)
         problems = []
         for cell in cells[self.judged_cells:]:
             problems += store_trial.cell_problems(cell, self.floors)
-        self.judged_cells = len(cells)
+        self.judged_cells = max(self.judged_cells, len(cells))
         if problems:
             raise RuntimeError("; ".join(problems))
 
@@ -497,9 +583,11 @@ class Watch:
         if self.kind == "single":
             moved, problem = {}, None  # no network: client and engine are one process
         else:
+            # Of two client machines this one, whose counters are read, loads half.
             moved, problem = traffic(self.job.get("backend", "").endswith("_rdma"),
                                      self.network_before, self.sample_network(),
-                                     self.floors["data_address"], keys * self.job["value_size"])
+                                     self.floors["data_address"],
+                                     keys * self.job["value_size"] // self.job.get("clients", 1))
         # On one machine all traffic stays on the loopback device and there are
         # no RDMA counters; a test limit says so.
         if not self.floors["network_proof"]:
@@ -529,8 +617,9 @@ class Hosts:
             # The single-machine reference has no storage host.
             self.servers = []
             return
-        if (len(nodes) < SERVER_HOSTS
-                or len(nodes) != SERVER_HOSTS and controller.local_mode is None):
+        # A second application machine comes after the storage hosts.
+        hosts = SERVER_HOSTS + job.get("clients", 1) - 1
+        if len(nodes) < SERVER_HOSTS or len(nodes) != hosts and controller.local_mode is None:
             raise ValueError(f"the store comparison runs on {SERVER_HOSTS} storage hosts")
         self.servers = [node["rdma_address"] for node in nodes[:SERVER_HOSTS]]
 
@@ -566,7 +655,7 @@ class Hosts:
         return result
 
     def servers_call(self, operation, **kwargs):
-        return [self.call(index, operation, **kwargs) for index in range(SERVER_HOSTS)]
+        return [self.call(index, operation, **kwargs) for index in range(len(self.servers))]
 
 
 def start_servers(hosts, store):
@@ -581,8 +670,9 @@ def start_servers(hosts, store):
              for line in row["differences"]]
     if wrong:
         raise RuntimeError("running settings differ from the plan: " + "; ".join(wrong))
+    settings = {**store_trial.STORES[store]["settings"], **hosts.job.get("settings_override", {})}
     return server_options(store, hosts.job["backend"], hosts.servers, hosts.coordinator,
-                          hosts.floors["port_stride"])
+                          hosts.floors["port_stride"], int(settings.get("processes", 1)))
 
 
 def run_client(controller, job, config, directory, deadline_seconds, watch, environment):
@@ -590,6 +680,9 @@ def run_client(controller, job, config, directory, deadline_seconds, watch, envi
     binary = Path(controller.config["binary"])
     path = directory / "config.json"
     path.write_text(json.dumps(config, indent=2, sort_keys=True))
+    if job.get("clients") == 2:
+        run_two_clients(controller, job, config, directory, deadline_seconds, watch, environment)
+        return
     argv = [binary, "--config", path, "--output", directory / "result"]
     kind = store_trial.STORES[job["store"]]["kind"]
     memory = job["coordinator_memory_mib"] if kind in ("tidehunter", "single") else None
@@ -625,6 +718,73 @@ def run_client(controller, job, config, directory, deadline_seconds, watch, envi
         raise RuntimeError(f"kv-research ended with code {process.returncode}")
 
 
+def run_two_clients(controller, job, config, directory, deadline_seconds, watch, environment):
+    """As `run_client`, on both application machines at once."""
+    import fleet_app_hosts
+    import two_clients
+    binary = controller.config["binary"]
+    machines = [
+        two_clients.Machine([], binary, directory / "client-a"),
+        two_clients.Machine(fleet_app_hosts.peer_argv(controller, job), binary,
+                            f"/tmp/th-two-clients-{controller.config['prefix']}-{job['case_id']}-{directory.name}")]
+
+    def tick():
+        if (controller.root / "campaign-stop").is_file():
+            raise RuntimeError("campaign stop requested by the operator")
+        watch()
+
+    two_clients.run(machines, config, directory,
+                    min(deadline_seconds, max(60, controller.remaining())), tick, environment)
+
+
+# The cells whose geometric mean picks Valkey's process count; the sweep names
+# them `<cell>-p<count>`.
+PROCESS_CELLS = ("read-c64", "read-c16-b16", "write-c64", "mixed-c64")
+
+
+def best_processes(cases, sweep):
+    """The process count whose sweep case, `sweep` naming each by its case ID,
+    has the highest geometric mean rate over `PROCESS_CELLS`, and every count's
+    score. Every count needs its completed result: a choice among fewer would
+    not be the one asked for."""
+    scores = {}
+    for case_id, count in sweep.items():
+        path = cases / case_id / "receipt.json"
+        found = json.loads(path.read_text()) if path.is_file() else {}
+        rates = {cell["name"].rsplit("-p", 1)[0]: cell["succeeded"] * 1e9 / cell["exposure_ns"]
+                 for cell in found.get("cells", ()) if cell.get("exposure_ns")}
+        missing = [name for name in PROCESS_CELLS if not rates.get(name)]
+        if found.get("status") != "completed" or missing:
+            raise RuntimeError(f"the sweep of {count} processes gave no result: "
+                               f"{case_id} is {found.get('status', 'absent')}, "
+                               f"without {', '.join(missing) or 'no cell'}")
+        scores[count] = geometric_mean(rates[name] for name in PROCESS_CELLS)
+    return max(scores, key=scores.get), scores
+
+
+# The keys and the cell of the check before a fill of two client machines.
+PAIR_CHECK_KEYS = 10_000
+PAIR_CHECK_SECONDS = 5
+
+
+def check_client_pair(controller, job, options, directory, environment):
+    """Both application machines run one short cell before the long fill, so a
+    broken channel to the second one ends the case in its first minutes. The
+    few keys have a namespace of their own."""
+    path = directory / "client-pair-check"
+    path.mkdir()
+    small = {**job, "keys": PAIR_CHECK_KEYS,
+             "cells": [store_trial._cell("read", 16, PAIR_CHECK_SECONDS)],
+             "key_namespace_hex": hashlib.sha256(job["key_namespace_hex"].encode()).hexdigest()[:32]}
+    config = client_config(small, options, controller.config["source_revision"], 600)
+    run_two_clients(controller, small, config, path, 600, lambda: None, environment)
+    cells = json.loads((path / "result/cells.json").read_text())
+    floors = {"client_cpus": os.cpu_count()}
+    if problems := [found for cell in cells for found in store_trial.cell_problems(cell, floors)]:
+        raise RuntimeError("the check of the two clients failed: " + "; ".join(problems))
+    return cells
+
+
 def run_case(controller, job, api_module):
     _job_validate(job)
     if controller.config.get("spec", {}).get("selection") != job["selection"]:
@@ -653,9 +813,15 @@ def run_case(controller, job, api_module):
     hosts = Hosts(controller, job, directory, floors)
     try:
         controller.guard()
+        if job.get("settings_override", {}).get("processes") == "best":
+            count, scores = best_processes(directory.parent, job["processes_sweep"])
+            job["settings_override"] = {**job["settings_override"], "processes": str(count)}
+            receipt["processes"] = {"chosen": count, "scores": scores}
         if job.get("check_case"):
             # Minutes into the window, not after the first store's fill.
-            receipt["images"] = [hosts.call(index, "images") for index in range(-1, SERVER_HOSTS)]
+            # The single-node fleet has no storage host.
+            receipt["images"] = [hosts.call(index, "images")
+                                 for index in range(-1, len(hosts.servers))]
         # Before the fill: the same limit holds from the first byte. A server
         # store's limit is its container's, so nothing may stay reserved.
         if kind in ("tidehunter", "single"):
@@ -671,6 +837,12 @@ def run_case(controller, job, api_module):
             rows = [(index, share, hosts.call(index, "memory"))
                     for index, share in memory_shares(job, kind)]
             receipt.setdefault("memory", {})[when] = rows
+            if store == "garnet":
+                for index, share, row in rows:
+                    if (index >= 0 and "parts_mib" in row
+                            and (held := store_memory_mib(row)) >= floors["garnet_stop_mib"]):
+                        raise RuntimeError(f"Garnet server {index + 1} holds {held} MiB of {share}: "
+                                           f"stopped before the kernel kills it ({when})")
             if warnings := memory_warnings(rows):
                 receipt.setdefault("memory_warnings", {})[when] = warnings
                 print(f"store-trial {job['case_id']}: memory {when}: " + "; ".join(warnings),
@@ -741,6 +913,9 @@ def run_case(controller, job, api_module):
         sampled = [time.monotonic()]
         unflushed = []
 
+        # Read cells that timed out, and where each continued session began.
+        failed_cells = {}
+        done_before = {}
         rows_started = set()
         current = {"cell": None, "since": 0.0, "judged": False}
 
@@ -750,10 +925,12 @@ def run_case(controller, job, api_module):
             are at work."""
             if not measuring(result):
                 return
-            done = result / "cells.json"
-            finished = len(json.loads(done.read_text())) if done.is_file() else 0
-            if (job.get("relocation") and result.parent != directory
-                    and finished >= job["relocation"]["after_cells"]):
+            finished = done_before.get(result, 0) + len(cells_so_far(result))
+            wanted = next((again.get("relocation", job.get("relocation"))
+                           for again in job.get("rereads", ())
+                           if re.sub(r"-(retry|restart\d+)$", "", result.parent.name)
+                           == f"reread-a{again['queues']}"), job.get("relocation"))
+            if wanted and result.parent != directory and finished >= wanted["after_cells"]:
                 Path(relocation_start_file(job)).touch()
             if current["judged"]:
                 return
@@ -782,10 +959,7 @@ def run_case(controller, job, api_module):
         def export_cells(result):
             """Send each finished cell to the bucket. A failed upload is recorded
             and tried again; it does not stop the case."""
-            path = result / "cells.json"
-            if not path.is_file():
-                return
-            found = json.loads(path.read_text())
+            found = cells_so_far(result)
             for number in range(exported.get(result, 0), len(found)):
                 try:
                     controller.export_cell(job["case_id"], result.parent.name, number,
@@ -836,6 +1010,10 @@ def run_case(controller, job, api_module):
                 controller.guard()
                 time.sleep(10)
 
+        if job.get("clients") == 2:
+            receipt["client_pair_check"] = check_client_pair(
+                controller, job, options, directory, api_module.environment(controller.config))
+            print(f"store-trial {job['case_id']}: both client machines ran the check cell", flush=True)
         deadline_seconds = fill_deadline_seconds(job)
         config = client_config(job, options, controller.config["source_revision"], deadline_seconds)
         run_client(controller, job, config, directory, deadline_seconds, tick,
@@ -852,6 +1030,11 @@ def run_case(controller, job, api_module):
             if wrong := store_trial.engine_differences(engine, running):
                 raise RuntimeError("the engine runs other settings than planned: "
                                    + "; ".join(wrong))
+            if wanted := job.get("engine_override", {}).get("index_format"):
+                found = running.get("keyshape_index_format")
+                receipt["engine"]["keyshape_index_format"] = found
+                if found != wanted:
+                    raise RuntimeError(f"index format: planned {wanted}, running {found}")
         cells = json.loads((directory / "result/cells.json").read_text())
         planned = [cell["name"] for cell in job["cells"]]
         receipt["cells"] = cells
@@ -862,23 +1045,51 @@ def run_case(controller, job, api_module):
             if kind not in ("tidehunter", "single"):
                 receipt["settle"] = settle()
         worker_scores = {}
+        variant_scores = {}
+        own_settings = job.get("settings_override", {})
         for again in job.get("rereads", ()):
             path = directory / f"reread-a{again['queues']}"
+            if (variant := again.get("server_settings")) is not None:
+                if variant == "best-variant":
+                    if not variant_scores:
+                        raise RuntimeError("no settings variant of the sweep gave a result")
+                    name = max(variant_scores, key=lambda found: variant_scores[found][0])
+                    variant = variant_scores[name][1]
+                    receipt["best_variant"] = name
+                job["settings_override"] = {**own_settings, **variant}
+                if kind == "aerospike":
+                    # Its thread count is dynamic: no restart and no cold start.
+                    aerospike_store.apply(hosts.servers, variant, hosts.floors["port_stride"])
+                else:
+                    # Thread pools are read at start: the server restarts on its data.
+                    hosts.servers_call("restart", timeout=600)
+                    # Above the 600 s the operation itself waits for the leaders.
+                    hosts.call(-1, "cluster", role="pd", timeout=660, restarted=True)
+                wrong = [line for row in hosts.servers_call("settings")
+                         for line in row["differences"]]
+                if wrong:
+                    raise RuntimeError("running settings differ from the plan: " + "; ".join(wrong))
+                receipt.setdefault("settings_settle", []).append({path.name: settle()})
             if wanted := again.get("server_config"):
                 if wanted == "best-workers":
                     wanted = {"workers": max(worker_scores, key=worker_scores.get, default=None)}
                     if wanted["workers"] is None:
                         raise RuntimeError("no worker count of the sweep gave a result")
                 receipt["server_config"] = set_server_config(options["nodes"], wanted)
+            if again.get("settle"):
+                receipt.setdefault("settled_before", {})[path.name] = settle()
 
-            def run():
-                nonlocal path
+            if wanted := again.get("link"):
+                for index in (-1, *range(len(hosts.servers))):
+                    hosts.call(index, "link", role="link", **wanted)
+
+            def session(plan, path):
                 if kind == "tidehunter":
                     # Queue pairs need contiguous memory on the owners.
                     hosts.servers_call("compact")
                 environment = api_module.environment(controller.config)
                 try:
-                    return reread(controller, job, again, options, floors, path, environment, each_row)
+                    return reread(controller, job, plan, options, floors, path, environment, each_row)
                 except RuntimeError as error:
                     if not (kind == "tidehunter" and refused_connect(path)):
                         raise
@@ -886,18 +1097,32 @@ def run_case(controller, job, api_module):
                     print(f"store-trial {job['case_id']}: reopen refused, trying once more", flush=True)
                     path = path.with_name(path.name + "-retry")
                     hosts.servers_call("compact")
-                    return reread(controller, job, again, options, floors, path, environment, each_row)
+                    return reread(controller, job, plan, options, floors, path, environment, each_row)
+
+            def run():
+                return read_past_timeouts(session, again, path, failed_cells, done_before)
 
             found, error = contained_reread(run, path) if contained else (run(), None)
             if error:
                 receipt.setdefault("reread_errors", {})[str(again["queues"])] = error
                 print(f"store-trial {job['case_id']}: reread failed: {error}", flush=True)
+            if again.get("settle"):
+                # What the step left behind: compaction state and write stalls.
+                receipt.setdefault("compaction_after", {})[path.name] = hosts.servers_call("compaction")
             cells += found
             planned += [cell["name"] for cell in found]
-            if "workers" in (again.get("server_config") or {}) and found:
+            if job.get("worker_sweep") and isinstance(again.get("server_config"), dict) and found:
                 worker_scores[again["server_config"]["workers"]] = geometric_mean(
-                    cell["succeeded"] * 1e9 / cell["exposure_ns"] for cell in found)
+                    cell["succeeded"] * 1e9 / cell["exposure_ns"]
+                    for cell in found if cell.get("exposure_ns"))
                 receipt["worker_scores"] = worker_scores
+            if "variant" in again and found:
+                variant_scores[again["variant"]] = (geometric_mean(
+                    cell["succeeded"] * 1e9 / cell["exposure_ns"]
+                    for cell in found if cell.get("exposure_ns")), again["server_settings"])
+                receipt["variant_scores"] = {name: score for name, (score, _) in variant_scores.items()}
+        if seconds := job.get("hold_seconds"):
+            receipt["held_seconds"] = hold_open(directory, seconds)
         receipt["time_inside_calls"] = {cell["name"]: store_trial.time_inside_calls(cell)
                                         for cell in cells if cell.get("exposure_ns")}
         receipt["client_limited"] = {cell["name"]: share for cell in cells
@@ -906,7 +1131,10 @@ def run_case(controller, job, api_module):
         receipt["below_rate_floor"] = {cell["name"]: rate for cell in cells
                                        if (rate := store_trial.below_floor(cell, floors)) is not None}
         problems = []
-        missing = [name for name in planned if name not in receipt["time_inside_calls"]]
+        if failed_cells:
+            receipt["failed_cells"] = failed_cells
+        missing = [name for name in planned
+                   if name not in receipt["time_inside_calls"] and name not in failed_cells]
         if missing:
             problems.append("cells without a result: " + ", ".join(missing))
         if watch.fill is None:

@@ -4,6 +4,7 @@
 use crate::backend::{
     AckContract, BackendInfo, BackendResult, BackendTransportError, BatchAtomicity, KvBackend,
 };
+use futures_util::future::{join_all, try_join_all};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -33,6 +34,8 @@ use diagnostics::*;
 pub mod replay;
 
 const POOL_SIZE: usize = super::pool::CONNECTIONS_PER_SERVER;
+/// Five servers with four processes each.
+const MAX_CLUSTER_PRIMARIES: usize = 20;
 const COMMIT: &str = "fe8d406c0b5a64ec897f6455e4de684629883764";
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,7 +61,8 @@ impl Options {
         let o: Self = serde_json::from_value(v.clone())?;
         o.ack_contract.validate_for("valkey_rdma")?;
         let listed = if o.cluster {
-            matches!(o.nodes.len(), 3 | 5)
+            // Three or five servers, each with one or more primary processes.
+            (3..=MAX_CLUSTER_PRIMARIES).contains(&o.nodes.len())
         } else {
             o.nodes.len() == 1
         };
@@ -69,7 +73,7 @@ impl Options {
             || o.request_timeout_ms > 60_000
         {
             return Err(invalid(
-                "Valkey RDMA requires RF1, one standalone or three or five cluster primaries, and timeout 1..=60000 ms",
+                "Valkey RDMA requires RF1, one standalone or 3 to 20 cluster primaries, and timeout 1..=60000 ms",
             ));
         }
         let mut unique = HashSet::new();
@@ -824,7 +828,7 @@ impl ValkeyRdmaBackend {
     /// connections are locked in owner order, so callers cannot deadlock.
     async fn batch_on_caller_thread(
         &self,
-        owners: [Vec<SlotGroup>; 5],
+        owners: Vec<Vec<SlotGroup>>,
         deadline: Instant,
     ) -> BackendResult<Vec<(Vec<usize>, Response)>> {
         let mut sent = Vec::with_capacity(owners.len());
@@ -860,7 +864,7 @@ impl ValkeyRdmaBackend {
 
     fn mget_timeout(&self, keys: &[Bytes], progress: &MgetProgress) -> io::Error {
         // (MGET commands, keys) per owner, recomputed only on this error path.
-        let mut load = [(0_usize, 0_usize); 5];
+        let mut load = vec![(0_usize, 0_usize); self.nodes.len()];
         for (s, indices) in self.slot_groups(keys) {
             let owner = &mut load[self.slots[s]];
             owner.0 += 1;
@@ -888,10 +892,11 @@ impl ValkeyRdmaBackend {
         keys: &[Bytes],
         id: Option<u64>,
     ) -> BackendResult<Vec<Option<Bytes>>> {
-        let progress: Arc<MgetProgress> = Arc::new(std::array::from_fn(|_| RequestProgress::new()));
+        let progress: Arc<MgetProgress> =
+            self.nodes.iter().map(|_| RequestProgress::new()).collect();
         let deadline = Instant::now() + self.timeout;
         timeout(self.timeout, async {
-            let mut owners: [Vec<SlotGroup>; 5] = std::array::from_fn(|_| Vec::new());
+            let mut owners: Vec<Vec<SlotGroup>> = self.nodes.iter().map(|_| Vec::new()).collect();
             for (s, indices) in self.slot_groups(keys) {
                 let mut args = vec![b"MGET".to_vec()];
                 args.extend(indices.iter().map(|&i| keys[i].to_vec()));
@@ -900,15 +905,14 @@ impl ValkeyRdmaBackend {
             let replies = if self.calls_on_caller_thread {
                 self.batch_on_caller_thread(owners, deadline).await?
             } else {
-                let [a, b, c, d, e] = owners;
-                let (a, b, c, d, e) = tokio::try_join!(
-                    self.pipeline_group("get_many", 0, a, deadline, id, &progress),
-                    self.pipeline_group("get_many", 1, b, deadline, id, &progress),
-                    self.pipeline_group("get_many", 2, c, deadline, id, &progress),
-                    self.pipeline_group("get_many", 3, d, deadline, id, &progress),
-                    self.pipeline_group("get_many", 4, e, deadline, id, &progress)
-                )?;
-                a.into_iter().chain(b).chain(c).chain(d).chain(e).collect()
+                let progress = &progress;
+                try_join_all(owners.into_iter().enumerate().map(|(owner, groups)| {
+                    self.pipeline_group("get_many", owner, groups, deadline, id, progress)
+                }))
+                .await?
+                .into_iter()
+                .flatten()
+                .collect()
             };
             let mut output = vec![None; keys.len()];
             for (indices, response) in replies {
@@ -937,10 +941,11 @@ impl ValkeyRdmaBackend {
         if entries.is_empty() {
             return Ok(());
         }
-        let progress: Arc<MgetProgress> = Arc::new(std::array::from_fn(|_| RequestProgress::new()));
+        let progress: Arc<MgetProgress> =
+            self.nodes.iter().map(|_| RequestProgress::new()).collect();
         let deadline = Instant::now() + self.timeout;
         timeout(self.timeout, async {
-            let mut owners: [Vec<SlotGroup>; 5] = std::array::from_fn(|_| Vec::new());
+            let mut owners: Vec<Vec<SlotGroup>> = self.nodes.iter().map(|_| Vec::new()).collect();
             for (index, (key, value)) in entries.iter().enumerate() {
                 let args = vec![b"SET".to_vec(), key.to_vec(), value.to_vec()];
                 owners[self.slots[slot(key)]].push((args, vec![index]));
@@ -948,16 +953,14 @@ impl ValkeyRdmaBackend {
             let replies = if self.calls_on_caller_thread {
                 self.batch_on_caller_thread(owners, deadline).await?
             } else {
-                let [a, b, c, d, e] = owners;
-                let (a, b, c, d, e) = tokio::join!(
-                    self.pipeline_group("put_batch", 0, a, deadline, None, &progress),
-                    self.pipeline_group("put_batch", 1, b, deadline, None, &progress),
-                    self.pipeline_group("put_batch", 2, c, deadline, None, &progress),
-                    self.pipeline_group("put_batch", 3, d, deadline, None, &progress),
-                    self.pipeline_group("put_batch", 4, e, deadline, None, &progress)
-                );
+                let progress = &progress;
+                // Every primary is awaited before the first error is returned.
+                let done = join_all(owners.into_iter().enumerate().map(|(owner, groups)| {
+                    self.pipeline_group("put_batch", owner, groups, deadline, None, progress)
+                }))
+                .await;
                 let mut replies = Vec::new();
-                for owner in [a, b, c, d, e] {
+                for owner in done {
                     replies.extend(owner?);
                 }
                 replies

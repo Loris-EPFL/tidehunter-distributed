@@ -69,7 +69,7 @@ def _admit_infrastructure_config(config):
         raise ValueError('unreviewed infrastructure configuration')
 
 
-async def infrastructure_preflight(config, base_image, execute):
+async def infrastructure_preflight(config, base_image, execute, machine_types=()):
     """Read the exact reviewed image, machine, subnets and Falcon profile."""
     _admit_infrastructure_config(config)
     candidate = {'zone': 'us-central1-a',
@@ -107,12 +107,12 @@ async def infrastructure_preflight(config, base_image, execute):
         raise ValueError('guest image identity differs from the reviewed base image')
     image['guest_image_read'] = {
         'service_account': GUEST_SERVICE_ACCOUNT, 'path': base_image, 'id': image['id']}
-    machine_type = config.get('machine_type', 'z4m-highmem-16')
-    machine = await describe(['compute', 'machine-types', 'describe', machine_type,
-                              '--zone=us-central1-a'], machine_type)
-    if not str(machine.get('selfLink', '')).endswith(
-            '/projects/mysten-research/zones/us-central1-a/machineTypes/' + machine_type):
-        raise ValueError('machine type identity mismatch')
+    for machine_type in machine_types or (config.get('machine_type', 'z4m-highmem-16'),):
+        machine = await describe(['compute', 'machine-types', 'describe', machine_type,
+                                  '--zone=us-central1-a'], machine_type)
+        if not str(machine.get('selfLink', '')).endswith(
+                '/projects/mysten-research/zones/us-central1-a/machineTypes/' + machine_type):
+            raise ValueError('machine type identity mismatch')
     ordinary = await describe(['compute', 'networks', 'subnets', 'describe', 'default',
                                '--region=us-central1'], 'default')
     rdma = await describe(['compute', 'networks', 'subnets', 'describe', 'falcon-rdma-us-central1-a',

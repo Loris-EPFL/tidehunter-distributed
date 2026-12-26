@@ -1,16 +1,25 @@
 """Stop rules, settings read-back and admission of the store comparison."""
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import aerospike_store
 import cloud_campaign
+import cloud_controller
+import fair_campaign
+import local
 import next_fleet_campaign
 import gcp_runtime  # on the path once the campaign modules are imported
+import gcp_image
 import store_matrix
 import store_trial
 import store_trial_case
+import shipped_images
 import store_trial_host
+from observability import campaign_monitor
 
 FLOORS = {**store_trial.limits(), "client_cpus": 16}
 
@@ -112,7 +121,7 @@ class Settings(unittest.TestCase):
                    "settings": store_trial.STORES["kvrocks"]["settings"], "wrong_settings": {}}
         text = store_trial_host.config_files(request)["kvrocks.conf"]
         self.assertIn("bind 10.0.0.3\n", text)
-        self.assertIn("workers 16\n", text)
+        self.assertIn("workers 64\n", text)
         request["wrong_settings"] = {"workers": "2"}
         self.assertIn("workers 2\n", store_trial_host.config_files(request)["kvrocks.conf"])
 
@@ -138,18 +147,48 @@ class Matrix(unittest.TestCase):
 
     def test_the_4_kib_case_has_every_cell_three_times_and_one_long_overwrite(self):
         cells = store_matrix.cells_of(4096, "tidehunter")
-        self.assertEqual(len(cells), 20 * 3 + 2)
+        self.assertEqual(len(cells), 24 * 3 + 2)
         # Every read of the settled data comes before the first write.
         writes = [bool(cell["mix"]["put"] or cell["mix"]["put_batch"]) for cell in cells]
-        self.assertEqual(writes.index(True), 8 * 3)
+        self.assertEqual(writes.index(True), 12 * 3)
         self.assertEqual(cells[-2]["name"], "read-c64-recent")
-        self.assertEqual(store_matrix.cells_of(1024, "tidehunter"), cells[:-1])
+        # The grouped batches are a case of 4 KiB only, on the data filled for them.
+        self.assertEqual({cell["group"] for cell in cells if "group" in cell}, {store_trial.GROUP_KEYS})
+        self.assertEqual(store_matrix.cells_of(1024, "tidehunter"),
+                         [cell for cell in cells[:-1] if "group" not in cell])
         self.assertEqual(cells[-1]["seconds"], 1800)
         self.assertEqual({cell.get("batch_size") for cell in cells}, {None, 4, 16, 32, 64})
         # A store whose batch is not atomic runs the same cells, and says so.
         self.assertEqual(store_matrix.cells_of(4096, "kvrocks"), cells)
         atomic = {name for name, plan in store_trial.STORES.items() if plan["atomic_batches"]}
         self.assertEqual(atomic, {"tidehunter", "tidehunter-tcp", "tidehunter-single"})
+
+    def test_the_process_count_with_the_highest_rate_over_the_four_cells_is_taken(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cases = Path(temporary)
+            sweep = {f"C4096-valkey-p{count}": count for count in (1, 2, 4)}
+            cells = store_trial_case.PROCESS_CELLS
+
+            def write(count, rate, other=1, status="completed", names=cells):
+                directory = cases / f"C4096-valkey-p{count}"
+                directory.mkdir(exist_ok=True)
+                rows = [{"name": f"{name}-p{count}", "succeeded": rate, "exposure_ns": 10**9}
+                        for name in names]
+                rows.append({"name": f"read-c16-p{count}", "succeeded": other,
+                             "exposure_ns": 10**9})
+                (directory / "receipt.json").write_text(
+                    json.dumps({"status": status, "cells": rows}))
+
+            write(1, 100)
+            # read-c16 is not scored: it would make 1 process the best.
+            write(2, 200)
+            write(4, 150)
+            write(1, 100, other=10**9)
+            self.assertEqual(store_trial_case.best_processes(cases, sweep)[0], 2)
+            for broken in ({"status": "failed"}, {"names": cells[:-1]}):
+                write(4, 900, **broken)
+                with self.assertRaisesRegex(RuntimeError, "4 processes"):
+                    store_trial_case.best_processes(cases, sweep)
 
     def test_valkey_holds_less_than_its_memory_and_only_where_it_must(self):
         self.assertEqual(store_matrix.jemalloc_class(4096 + 8), 5120)
@@ -158,7 +197,10 @@ class Matrix(unittest.TestCase):
             keys = store_matrix.valkey_keys(size)
             used = keys * (store_matrix.jemalloc_class(size + 8) + 128)
             self.assertLess(used, 3 * store_trial.VALKEY_MEMORY_MIB * 1024**2 * 0.86)
-            self.assertLess(keys, store_trial.keys_for(size, store_matrix.DATA_BYTES[size]))
+            self.assertLessEqual(keys, store_trial.keys_for(size, store_matrix.DATA_BYTES[size]))
+        # The 4 KiB comparison gives Valkey every key of the others.
+        self.assertEqual(store_matrix.valkey_keys(4096),
+                         store_trial.keys_for(4096, store_matrix.DATA_BYTES[4096]))
 
 
 class EnginePlan(unittest.TestCase):
@@ -195,7 +237,7 @@ class MatrixFleets(unittest.TestCase):
             self.assertTrue(note.startswith(("Approved by ", "NOT approved.")), selection)
             approved = note.startswith("Approved by ")
             self.assertEqual((campaign["cap_usd"], campaign["watch_stop_usd"]),
-                             (1600.0, 1600.0 if approved else 0.0), selection)
+                             (2500.0, 2500.0 if approved else 0.0), selection)
 
 
 class Observer(unittest.TestCase):
@@ -260,8 +302,10 @@ class Memory(unittest.TestCase):
             total = 3 * tidehunter["server_memory_mib"] + tidehunter["coordinator_memory_mib"]
             servers = 3 * store_trial.memory_plan("kvrocks", size)["server_memory_mib"]
             self.assertLess(abs(total - servers), servers * 0.01)
+            # One machine holds less than the fleet's total.
             single = store_trial.memory_plan("tidehunter-single", size)
-            self.assertEqual(single["coordinator_memory_mib"], total)
+            self.assertLessEqual(single["coordinator_memory_mib"], total)
+            self.assertLessEqual(single["coordinator_memory_mib"], store_trial.SINGLE_MEMORY_MIB)
         self.assertEqual(store_trial.memory_plan("valkey", 256)["server_memory_mib"],
                          store_trial.memory_plan("valkey", 4096)["server_memory_mib"])
 
@@ -291,13 +335,13 @@ class Report(unittest.TestCase):
 
 class Activity(unittest.TestCase):
     def test_one_busy_worker_on_an_idle_server_is_reported(self):
-        # The first trial: one connection, so one of Kvrocks' 16 workers ran.
-        row = {"connections": 1, "threads": {"worker": [1, 16], "rocksdb:low": [0, 8]},
+        # The first trial: one connection, so one of Kvrocks' workers ran.
+        row = {"connections": 1, "threads": {"worker": [1, 64], "rocksdb:low": [0, 8]},
                "cpu_busy": 0.04}
         problems = store_trial.activity_problems("kvrocks", [row])
         self.assertEqual(len(problems), 2)
-        self.assertIn("1 of 16 worker threads", problems[1])
-        at_work = {**row, "connections": 64, "threads": {"worker": [12, 16]}}
+        self.assertIn("1 of 64 worker threads", problems[1])
+        at_work = {**row, "connections": 64, "threads": {"worker": [48, 64]}}
         self.assertEqual(store_trial.activity_problems("kvrocks", [at_work]), [])
         # A server that is busy elsewhere is not held back by its workers.
         busy = {**at_work, "threads": {"worker": [2, 16]}, "cpu_busy": 0.9}
@@ -412,6 +456,337 @@ class Admission(unittest.TestCase):
                "test_limits": {"server_memory_mib": 2048}}
         with self.assertRaisesRegex(Refused, "test limits"):
             store_trial_case.run_case(Controller(), job, Api)
+
+
+
+class ShippedImages(unittest.TestCase):
+    def test_a_fleet_misses_an_image_until_the_package_carries_it(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            self.assertEqual(shipped_images.missing_images(("kvrocks", "tikv"), package), [])
+            self.assertEqual(len(shipped_images.missing_images(("garnet",), package)), 1)
+            archive = package / shipped_images.GARNET.archive
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(b"")
+            self.assertEqual(shipped_images.missing_images(("garnet",), package), [])
+
+
+# The comparison images the golden VM image was built with. It changes only with
+# a new VM image, whatever version a store moves to.
+GOLDEN_VM_IMAGES = (
+    "pingcap/pd:v8.5.4@sha256:672f499607a9f378f01ed0f78b2aa073d689b67ca1a820d58176660191db769b",
+    "pingcap/tikv:v8.5.4@sha256:12f547570dd2bfe56f20fd349c6b80335520a2ff7b0fd82c98071a507a9d202c",
+    "library/cassandra:5.0.9@sha256:3ea9333712c5692f3fe91d6c4dcc262df9e36338c4fdd1bc00a5e53f1137a1a0",
+    "foundationdb/foundationdb:7.3.77@sha256:559b178a137bbe09272ad6e3752531aa04e2ddacab8ccfa4ffa86467db033bea",
+    "valkey/valkey:9.0.7@sha256:7e1deda01b64ece3167d370ab5be3452d29734feec22cbcbc69b3a64f6859d6d",
+    "ghcr.io/microsoft/garnet:2.2.5@sha256:ef84a729cc054b048d8ed17113475890dc6389a8ea8725c34771efe785841137",
+    "apache/kvrocks:2.17.0@sha256:a1e99b3653fb900d5a17b80a9487f74079edc6d5e9b70e3103c01cbfc0d5146a",
+)
+
+
+class FirstStepsOfACase(unittest.TestCase):
+    def test_a_case_addresses_only_the_hosts_its_fleet_has(self):
+        class Stop(Exception):
+            pass
+
+        for selection, storage_hosts in (("fair_store_matrix_single", 1),
+                                         ("fair_store_matrix_aerospike", 3)):
+            job = next_fleet_campaign.fleet_cells(selection)[0]
+            called = []
+
+            class Controller:
+                local_mode = None
+                config = {"spec": {"selection": selection}, "prefix": "bench-hosts",
+                          "binary_blake2b512": "", "source_revision": "0" * 40,
+                          "fleet": {"coordinator": {"rdma_address": "10.0.0.1"},
+                                    "nodes": [{"rdma_address": f"10.0.0.{host + 2}"}
+                                              for host in range(
+                                                  0 if job["backend"] == "native" else storage_hosts)]}}
+
+                def guard(self):
+                    pass
+
+                def request(self, index, payload, **_):
+                    called.append((index, payload["operation"]))
+                    if payload["operation"] in ("start", "memory"):
+                        raise Stop(payload["operation"])
+                    return {}
+
+            with self.subTest(selection=selection), tempfile.TemporaryDirectory() as temporary:
+                controller = Controller()
+                controller.root = Path(temporary)
+                controller.config["fleet"]["data_root"] = temporary
+                # The single-node case starts no server: it ends at its client.
+                with (mock.patch.object(cloud_controller, "environment", side_effect=Stop("client")),
+                      self.assertRaisesRegex(RuntimeError, "Stop")):
+                    store_trial_case.run_case(controller, dict(job), cloud_controller)
+                hosts = len(controller.config["fleet"]["nodes"])
+                self.assertEqual({index for index, operation in called if operation == "images"},
+                                 set(range(-1, hosts)))
+                self.assertLessEqual({index for index, _ in called}, set(range(-1, hosts)))
+
+
+class CellsBeingRewritten(unittest.TestCase):
+    def test_a_read_that_meets_the_writer_is_judged_the_next_time(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            result = Path(temporary)
+            judge = store_trial_case.Judge(result, FLOORS)
+            done = [cell(), cell("read-c1", 1)]
+            (result / "cells.json").write_text(json.dumps(done)[:-40])
+            judge()
+            self.assertEqual(store_trial_case.cells_so_far(result), [])
+            (result / "cells.json").write_text(json.dumps([*done, cell(errors_or_wrong_values=1)]))
+            with self.assertRaisesRegex(RuntimeError, "errors_or_wrong_values"):
+                judge()
+
+
+class TimedOutReads(unittest.TestCase):
+    def cell(self, name, **failure):
+        return {"name": name, "mix": {"put": 0, "put_batch": 0}, **failure}
+
+    def run_sessions(self, timing_out, names=("a", "b", "c", "d", "e"), wrong=0):
+        """`names` read by a client that stops at each cell in `timing_out`."""
+        again = {"cells": [{"name": name} for name in names]}
+        failed, asked = {}, []
+
+        def session(plan, path):
+            asked.append([cell["name"] for cell in plan["cells"]])
+            done = []
+            for name in asked[-1]:
+                if name in timing_out:
+                    done.append(self.cell(name, error="a store call failed",
+                                          timeouts_or_unknown_mutations=16,
+                                          errors_or_wrong_values=wrong))
+                    (path / "result").mkdir(parents=True)
+                    (path / "result/cells.json").write_text(json.dumps(done))
+                    (path / "result/live.prom").write_text("")
+                    raise RuntimeError("kv-research ended with code 1")
+                done.append(self.cell(name))
+            return done
+
+        with tempfile.TemporaryDirectory() as temporary:
+            found = store_trial_case.read_past_timeouts(
+                session, again, Path(temporary) / "reread-a8", failed, {})
+        return found, failed, asked
+
+    def test_the_case_goes_on_with_the_cell_after_the_one_that_timed_out(self):
+        found, failed, asked = self.run_sessions({"b", "e"})
+        self.assertEqual([cell["name"] for cell in found], ["a", "b", "c", "d", "e"])
+        self.assertEqual(sorted(failed), ["b", "e"])
+        self.assertEqual(asked, [["a", "b", "c", "d", "e"], ["c", "d", "e"]])
+
+    def test_a_fourth_timed_out_cell_or_a_wrong_value_ends_the_case(self):
+        with self.assertRaises(RuntimeError):
+            self.run_sessions({"a", "b", "c", "d"})
+        with self.assertRaises(RuntimeError):
+            self.run_sessions({"b"}, wrong=1)
+
+
+def fake_host(argv, **_):
+    """What `store_trial_host.py OPERATION REQUEST` prints on a healthy host."""
+    script, operation, request = Path(argv[-3]), argv[-2], json.loads(Path(argv[-1]).read_text())
+    if script.name != "store_trial_host.py" or operation not in store_trial_host.ACTIONS:
+        raise AssertionError(f"no such host operation: {argv}")
+    disk = store_trial.separates_values(request["store"], FAKE_VALUE_SIZE[0]) is not False
+    answers = {
+        "settings": {"differences": [], "observed": {}, "image": ""},
+        "blobs": {"blob_bytes": 10**9 if disk else 0, "data_bytes": 10**9},
+        "compaction": {"idle": True, "raw": {}},
+        "activity": {"connections": None, "threads": {}, "cpu_busy": 1.0},
+        "memory": {"off": True},
+        "net": {},
+    }
+    return json.dumps(answers.get(operation, {}))
+
+
+FAKE_VALUE_SIZE = [0]
+
+
+def fake_client(controller, job, config, directory, deadline_seconds, watch, environment):
+    """A `kv-research` run in which every call succeeds."""
+    result = directory / "result"
+    result.mkdir(parents=True, exist_ok=True)
+    (result / "live.prom").write_text(
+        f'kv_comparison_keys_completed_total{{phase="preload"}} {job["keys"]}\n')
+    watch()
+    cells = []
+    for cell in config["phases"]["cells"]:
+        used = [name for name, share in cell["mix"].items() if share]
+        cells.append({**cell, "succeeded": 10**6, "exposure_ns": 10**9, "errors_or_wrong_values": 0,
+                      "distributions": {f"{name}.api.success": {"count": 10**6, "mean_ns": 10**5}
+                                        for name in used},
+                      "client_cpu": {"process": {"cpu_ticks": 10}, "clock_ticks_per_second": 100}})
+    (result / "cells.json").write_text(json.dumps(cells))
+    # What the client reports it ran: the engine settings of the plan.
+    engine = store_trial.STORES[job["store"]].get("engine", {})
+    running = {store_trial.ENGINE_READ_BACK[name]: value for name, value in engine.items()}
+    running["keyshape_index_format"] = job.get("engine_override", {}).get("index_format", "header")
+    (result / "manifest.json").write_text(json.dumps({"backend_info": {"configuration": running}}))
+    watch()
+
+
+class Healthy:
+    """The in-process stand-in for the guests: every request goes through the
+    controller's own `guest_operation`."""
+
+    def __init__(self, config):
+        self.config = config
+
+    def identity(self, index):
+        return {}
+
+    def guard(self):
+        pass
+
+    def request(self, index, request, **_):
+        return cloud_controller.guest_operation(
+            self.config, {**request, "operation_timeout": 60}, {}, local_mode=self)
+
+
+class FleetController:
+    request = cloud_controller.Controller.request
+
+    def __init__(self, root, selection, job):
+        servers = 0 if job["backend"] == "native" else store_trial.STORAGE_HOSTS
+        hosts = servers + job.get("clients", 1) - 1
+        self.root = root
+        self.config = {
+            "spec": {"selection": selection}, "prefix": "bench-path", "source_revision": "0" * 40,
+            "binary_blake2b512": "", "binary": "kv-research", "repository_root": str(root),
+            "fdb_library_dir": str(root),
+            "fleet": {"data_root": str(root), "coordinator": {"rdma_address": "10.0.0.1"},
+                      # The single-machine fleet has a second, unused machine.
+                      "nodes": [{"rdma_address": f"10.0.0.{host + 2}"} for host in range(max(1, hosts))]}}
+        self.local_mode = Healthy(self.config)
+
+    def remaining(self, export=False):
+        return 10**6
+
+    def guard(self):
+        pass
+
+    def export_cell(self, *_):
+        pass
+
+
+class ControllerPath(unittest.TestCase):
+    def test_every_case_of_every_launched_fleet_reaches_its_end(self):
+        fleets = [next_fleet_campaign.FLEET_BY_KEY["m07"],
+                  *(fleet for fleet in next_fleet_campaign.CUSTOM_FLEETS
+                    # The distributed TideHunter needs its owners.
+                    if not any(store_trial.STORES[store]["kind"] == "tidehunter"
+                               for store in fleet["stores"]))]
+        for fleet in fleets:
+            jobs = next_fleet_campaign.fleet_cells(fleet["selection"])
+            with tempfile.TemporaryDirectory() as temporary:
+                for job in jobs:
+                    with (self.subTest(fleet=fleet["key"], case=job["case_id"]),
+                          mock.patch.object(cloud_controller, "command", fake_host),
+                          mock.patch.object(cloud_controller, "guarded", lambda path, *_, **__: Path(path)),
+                          mock.patch.object(cloud_controller, "case_owner_job", lambda *_: {}),
+                          mock.patch.object(store_trial_case, "run_client", fake_client),
+                          mock.patch.object(store_trial_case, "run_two_clients", fake_client),
+                          mock.patch.object(store_trial_case, "traffic", lambda *_: ({}, None)),
+                          mock.patch.object(store_trial_case.aerospike_store, "apply", lambda *_: None),
+                          mock.patch.object(store_trial_case.industry_service, "request",
+                                            fake_config_command({})),
+                          mock.patch.object(store_trial_case.time, "sleep", lambda _: None)):
+                        FAKE_VALUE_SIZE[0] = job["value_size"]
+                        controller = FleetController(Path(temporary), fleet["selection"], job)
+                        receipt = store_trial_case.run_case(controller, dict(job), cloud_controller)
+                        self.assertEqual(receipt["status"], "completed")
+
+
+def fake_config_command(values):
+    """`CONFIG SET` and `CONFIG GET` of one server."""
+    def request(endpoint, _config, operation, name, value=None):
+        if operation == "SET":
+            values[endpoint, name] = str(value)
+            return "OK"
+        return [name, values[endpoint, name]]
+    return request
+
+
+class LaunchableFleets(unittest.TestCase):
+    def test_every_case_is_the_reviewed_case_of_its_id(self):
+        # A window is refused at emission when another fleet uses one of its
+        # case ids for a different job.
+        for fleet in (next_fleet_campaign.FLEET_BY_KEY["m07"], *next_fleet_campaign.CUSTOM_FLEETS):
+            for job in next_fleet_campaign.fleet_cells(fleet["selection"]):
+                with self.subTest(fleet=fleet["key"], case=job["case_id"]):
+                    fair_campaign.admit_reviewed_case(job)
+                    # TideHunter refuses a batch wider than it admits, the fill's too.
+                    if "batch_limits" in job:
+                        self.assertGreaterEqual(job["batch_limits"]["max_operations"],
+                                                job.get("preload_batch", 1))
+
+
+class CloudHost:
+    """The Docker cache of one machine of a fleet: the golden VM image, and what
+    a package's archives add under their tags. There is no registry."""
+
+    def __init__(self):
+        self.images = {image: "sha256:golden"
+                       for image in (*GOLDEN_VM_IMAGES, *campaign_monitor.images().values())}
+        self.loads = {aerospike_store.ARCHIVE: (aerospike_store.TAG, aerospike_store.IMAGE_IDS[0]),
+                      shipped_images.GARNET.archive: (shipped_images.GARNET.tag,
+                                                      shipped_images.GARNET.ids[0])}
+
+    def __call__(self, argv, **_):
+        verb = argv[1]
+        if verb == "load":
+            tag, identity = next(found for archive, found in self.loads.items()
+                                 if str(argv[-1]).endswith(Path(archive).name))
+            self.images[tag] = identity
+            return ""
+        source = argv[2] if verb == "tag" else argv[-1]
+        if source not in self.images:
+            raise subprocess.CalledProcessError(1, argv, stderr="No such image: " + source)
+        if verb == "tag":
+            self.images[argv[3]] = self.images[source]
+            return ""
+        return self.images[source] if "--format" in argv else "[{}]"
+
+
+class FleetImages(unittest.TestCase):
+    def test_every_image_a_machine_asks_for_is_on_it(self):
+        fleets = [fleet for fleet in next_fleet_campaign.FLEETS if "stores" in fleet]
+        with tempfile.TemporaryDirectory() as temporary:
+            archives = {image: Path(temporary) / Path(image).name
+                        for image in (aerospike_store.ARCHIVE, shipped_images.GARNET.archive)}
+            for archive in archives.values():
+                archive.write_bytes(b"")
+            for fleet in fleets:
+                with self.subTest(fleet=fleet["key"]):
+                    host = CloudHost()
+
+                    def docker(*args, **_):
+                        return host(["docker", *map(str, args)])
+
+                    with (mock.patch.object(aerospike_store, "docker", docker),
+                          mock.patch.object(aerospike_store.ensure_image, "__defaults__",
+                                            (archives[aerospike_store.ARCHIVE],)),
+                          mock.patch.object(shipped_images, "docker", docker),
+                          mock.patch.object(shipped_images, "package_archive",
+                                            lambda image: archives[image.archive]),
+                          mock.patch.object(store_trial_host, "run", host),
+                          mock.patch.object(store_trial_host, "checked", lambda _: Path(temporary))):
+                        # The builder's list of images for the VM image is this one.
+                        self.assertLessEqual(gcp_image.required_containers(), set(host.images))
+                        # The guest admits a host before any store loads its image.
+                        local.image_inventory(host)
+                        store_trial_host.images({"image_stores": list(fleet["stores"])})
+                        for store in fleet["stores"]:
+                            if store_trial.STORES[store]["kind"] in ("tidehunter", "single"):
+                                continue
+                            roles = ("server", "pd") if store == "tikv" else ("server",)
+                            for role in roles:
+                                argv = store_trial_host.container({
+                                    "store": store, "role": role, "host": 1, "run": "bench-images",
+                                    "address": "10.0.0.2", "pd_address": "10.0.0.1", "cpus": 16,
+                                    "memory_mib": 1024, "settings": {}, "wrong_settings": {}})
+                                self.assertTrue(set(argv) & set(host.images),
+                                                f"{store} {role} runs an image the host lacks: {argv}")
 
 
 if __name__ == "__main__":

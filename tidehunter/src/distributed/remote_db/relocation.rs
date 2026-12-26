@@ -1033,6 +1033,16 @@ impl ConcurrentRemoteDatabase {
         let (members, copied_through) = self
             .write_relocated_batch(keyspace, cell, chunk.as_slice())
             .map_err(LocalDbError::defer_relocation)?;
+        // Keys and values, without record framing.
+        let written: usize = chunk
+            .iter()
+            .map(|(key, value, _)| key.len() + value.len())
+            .sum();
+        self.write_core()
+            .table
+            .metrics()
+            .relocation_written_bytes
+            .inc_by(written as u64);
         let locations = self.write_core().table.locations();
         // The copy is only in the owner's page cache, and a re-point is only in
         // memory: any store that captures the re-point waits for the copies
