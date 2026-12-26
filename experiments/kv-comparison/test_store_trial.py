@@ -287,7 +287,13 @@ class Memory(unittest.TestCase):
                 directory = root / f"cpu/cpu{cpu}/topology"
                 directory.mkdir(parents=True)
                 (directory / "thread_siblings_list").write_text(f"{cpu % 8},{cpu % 8 + 8}\n")
-            self.assertEqual(store_trial_case.client_cpus(4, root), "0,1,8,9")
+            self.assertEqual(store_trial_case.client_cpus(4, root)[0], "0,1,8,9")
+            # A first node too small is passed over for one that holds them all.
+            (root / "node/node0/cpulist").write_text("0,8\n")
+            (root / "node/node1").mkdir()
+            (root / "node/node1/cpulist").write_text("1-3,9-11\n")
+            self.assertEqual(store_trial_case.client_cpus(4, root)[0], "1,2,9,10")
+            self.assertEqual(store_trial_case.client_cpus(8, root)[0], "0,1,2,3,8,9,10,11")
             with self.assertRaises(RuntimeError):
                 store_trial_case.client_cpus(10, root)
 

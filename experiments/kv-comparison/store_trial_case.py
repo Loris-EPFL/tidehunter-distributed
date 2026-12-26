@@ -610,23 +610,39 @@ def cell_net(samples, cells, addresses):
 
 
 def client_cpus(count, sysfs=Path("/sys/devices/system")):
-    """`count` processors of the first NUMA node, whole cores, as the list
-    systemd's `AllowedCPUs=` takes. The NIC's interrupts keep every processor."""
+    """`count` processors in whole cores, as the list systemd's `AllowedCPUs=`
+    takes: of the first NUMA node that holds them all, else of the nodes in
+    order. The NIC's interrupts keep every processor. Returns that list and the
+    layout it was chosen from, `{node: processors}`."""
     def parse(text):
         for part in text.strip().split(","):
             first, _, last = part.partition("-")
             yield from range(int(first), int(last or first) + 1)
 
-    chosen = []
-    for cpu in parse((sysfs / "node/node0/cpulist").read_text()):
-        if cpu not in chosen:
-            siblings = sysfs / f"cpu/cpu{cpu}/topology/thread_siblings_list"
-            chosen += parse(siblings.read_text())
-        if len(chosen) >= count:
-            break
-    if len(chosen) != count:
-        raise RuntimeError(f"node 0 has no {count} processors in whole cores: {chosen}")
-    return ",".join(map(str, sorted(chosen)))
+    layout = {path.name: (path / "cpulist").read_text().strip()
+              for path in sorted((sysfs / "node").glob("node[0-9]*"),
+                                 key=lambda path: int(path.name[4:]))}
+
+    def cores(node):
+        seen = []
+        for cpu in parse(layout[node]):
+            if cpu not in seen:
+                core = list(parse((sysfs / f"cpu/cpu{cpu}/topology/thread_siblings_list")
+                                  .read_text()))
+                seen += core
+                yield core
+
+    def take(nodes):
+        chosen = []
+        for core in (core for node in nodes for core in cores(node)):
+            if len(chosen) + len(core) <= count:
+                chosen += core
+        return chosen if len(chosen) == count else None
+
+    chosen = next(filter(None, (take([node]) for node in layout)), None) or take(layout)
+    if chosen is None:
+        raise RuntimeError(f"no {count} processors in whole cores: {layout}")
+    return ",".join(map(str, sorted(chosen))), layout
 
 
 def filled_keys(metrics):
@@ -903,7 +919,9 @@ def run_client(controller, job, config, directory, deadline_seconds, watch, envi
         if kind == "single":
             limits += ["--property", f"CPUQuota={store_trial.SERVER_CPUS * 100}%"]
         if pinned:
-            limits += ["--property", f"AllowedCPUs={client_cpus(pinned)}"]
+            allowed, layout = client_cpus(pinned)
+            print(f"store-trial {job['case_id']}: client pinned to {allowed} of {layout}", flush=True)
+            limits += ["--property", f"AllowedCPUs={allowed}"]
         argv = ["systemd-run", "--scope", "--quiet", "--collect",
                 f"--unit={client_scope(job, directory)}", *limits, *argv]
     # The client holds an open file per namespace of the owners' WALs, which a

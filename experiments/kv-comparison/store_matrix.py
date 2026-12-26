@@ -712,7 +712,8 @@ def _large_net(stores):
 
 
 for _fleet, _stores in (("aerospike", ("aerospike",)), ("garnet", ("garnet",)),
-                        ("kvrocks", ("kvrocks", "kvrocks-blob")),
+                        # Value files off only (Main).
+                        ("kvrocks", ("kvrocks",)),
                         ("tidehunter", ("tidehunter-tcp",))):
     CUSTOM_CASES[f"{_fleet}-large-net"] = _large_net(_stores)
     CUSTOM_FLEET_FIELDS[f"{_fleet}-large-net"] = {"machine": NET_CLIENT_MACHINE,
