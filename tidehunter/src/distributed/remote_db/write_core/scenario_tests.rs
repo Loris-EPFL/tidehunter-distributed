@@ -727,8 +727,12 @@ fn publication_failure_with_appended_successor_group_recovers_it_once() {
             connection.lock().leased_test_reaped_writes() >= reaped + 2
         });
         if successor_first {
-            // Deliver B's completion while A stays held.
+            // Deliver B's completion while A stays held: B is accepted on its
+            // own completion, before A.
             connection.lock().leased_test_release(held_b);
+            wait_for("B's receipt while A is held", || {
+                core.durable_receipt(4).is_some()
+            });
             connection.lock().leased_test_release(held_a);
         } else {
             // Deliver A; B stays held through the fail-stop.
