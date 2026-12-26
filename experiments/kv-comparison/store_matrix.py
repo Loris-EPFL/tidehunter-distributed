@@ -279,6 +279,9 @@ WINDOW_INFLIGHT_BYTES = 17 * 1024**2
 # pages given back, 30 GiB) and with all of them given back (H).
 WINDOW_MEMORY_SECONDS = 600
 WINDOW_MEMORY_ARMS = (("L", {"release_mib": 8 * 1024, "limit_mib": 30 * 1024}), ("H", {}))
+# Reads with 8, 16 and again 8 archive queues (64 deep), first, on the data as
+# filled.
+WINDOW_READ_ARMS = (("q8a", 8), ("q16", 16), ("q8b", 8))
 
 
 def _tidehunter_window():
@@ -307,6 +310,14 @@ def _window_steps(job):
         for arm, memory in WINDOW_MEMORY_ARMS]
     job["rereads"].append({"archive_io_queues": None, "queues": "readback", "relocation": None,
                            "cells": [cell("read", 16, 30)]})
+    reads = [cell("read", 16, 30, batch=16), cell("read", 16, 30, batch=64), cell("read", 64, 30)]
+    job["rereads"][:0] = [
+        {"archive_io_queues": queues, "queues": arm, "relocation": None,
+         "remote_overrides": {"live_nvme": {"max_inflight_bytes": WINDOW_INFLIGHT_BYTES,
+                                            "archive_queue_size": 64}},
+         "cells": [{**found, "name": f"{found['name']}-{arm}-r{repeat}"}
+                   for repeat in (1, 2) for found in reads]}
+        for arm, queues in WINDOW_READ_ARMS]
     job["case_limit_seconds"] += sum(
         store_trial.case_seconds(job["keys"], job["fill_floor_keys_per_second"], again["cells"])
         for again in job["rereads"])
