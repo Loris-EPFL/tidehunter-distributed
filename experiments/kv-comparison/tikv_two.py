@@ -26,12 +26,14 @@ SWEEP_READ_BACK_KEYS = 2_000_000
 SWEEP_SESSION_SECONDS = 600
 
 
-def sweep_cells(name):
-    """Point reads only: they come before any write, as in the matrix."""
+def sweep_cells(name, value_size=4096):
+    """Point reads only: they come before any write, as in the matrix. The
+    read-back is of the same bytes at every value size."""
     cell = store_trial._cell
     cells = [cell("read", 16, SWEEP_SECONDS), cell("read", 64, SWEEP_SECONDS),
              cell("read", 16, SWEEP_SECONDS, batch=16)]
-    return [{**found, "name": f"{found['name']}-{name}", "read_back_keys": SWEEP_READ_BACK_KEYS}
+    keys = SWEEP_READ_BACK_KEYS * 4096 // value_size
+    return [{**found, "name": f"{found['name']}-{name}", "read_back_keys": keys}
             for found in cells]
 
 
@@ -45,7 +47,7 @@ def sweep(job, variants=VARIANTS):
     """The job with two clients, one reread per variant before its own cells,
     which then run with the best one."""
     swept = [{"archive_io_queues": None, "queues": name, "variant": name,
-              "server_settings": settings, "cells": sweep_cells(name)}
+              "server_settings": settings, "cells": sweep_cells(name, job["value_size"])}
              for name, settings in variants]
     own = job["rereads"][-1]
     job = {**job, "clients": 2,
