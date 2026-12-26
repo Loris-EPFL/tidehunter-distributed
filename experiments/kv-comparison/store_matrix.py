@@ -2,6 +2,7 @@
 
     python3 store_matrix.py            prints the case list and the cost table
 """
+import re
 import store_trial
 
 REPEATS = 3
@@ -185,34 +186,59 @@ def _aerospike():
 
 
 def _reloc_tcp():
-    """TideHunter's grouped and random batches from the owners' page cache, and
-    over RDMA the long overwrite with relocation and the read after it. The TCP
-    case of the fleet's name is left out: why its fill stops a fleet is not
-    known."""
+    """TideHunter over RDMA: the long overwrite with relocation beside it and
+    the read after it. The fleet's name is from the TCP case it began with,
+    which is left out: why its fill stops a fleet is not known."""
     cell = store_trial._cell
     # The reads and the short writes over settled data are measured: only the
     # long overwrite and the read after it are left.
     writes = [cell("write", 64, store_trial.LONG_OVERWRITE_SECONDS), cell("read", 64)]
-
-    def relocation(after):
-        return {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
-                               "after_cells": after}}
-
-    grouped = {found["name"]: found for found in store_trial.grouped_cells()}
-    memory = _each([cell("read", callers) for callers in (1, 16, 64)]
-                   + [cell("read", 16, batch=size) for size in (4, 16, 64)]
-                   + [grouped[f"read-c16-g{size}"] for size in (4, 16, 64)])
-    faster = [{**found, "name": found["name"].replace("-r", f"-a{MEMORY_QUEUES}-r")}
-              for found in _each([cell("read", 64), cell("read", 16, batch=16),
-                                  cell("read", 16, batch=64), grouped["read-c16-g16"],
-                                  grouped["read-c16-g64"]])]
-    return (("memory-grouped", "tidehunter", MEMORY_KEYS, memory, {}, faster),
-            ("relocation", "tidehunter", keys_of("tidehunter", 4096), writes, relocation(0), ()))
+    relocation = {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
+                                 "after_cells": 0}}
+    return (("relocation", "tidehunter", keys_of("tidehunter", 4096), writes, relocation, ()),)
 
 
 def _tikv_two():
     """TiKV at 4 KiB driven from two application machines."""
     return (("tikv-two", "tikv", keys_of("tikv", 4096), cells_of(4096, "tikv"), {}, ()),)
+
+
+# The stores whose single writes were client-limited: one client machine spent
+# under 95% of its callers' time inside their calls.
+TWO_CLIENT_WRITE_STORES = ("aerospike", "garnet")
+
+
+def _two_writes(store):
+    """The single writes of the matrix at 16 to 64 callers, driven from two
+    application machines."""
+    def cases():
+        cells = [found for found in cells_of(4096, store)
+                 if re.fullmatch(r"write-c(16|32|64)-r\d+", found["name"])]
+        return ((f"{store}-two", store, keys_of(store, 4096), cells, {"clients": 2}, ()),)
+    return cases
+
+
+# The two index formats of TideHunter, one data set each.
+INDEX_FORMATS = ("header", "uniform-744")
+
+
+def _index_ab(label, store, sizes, grouped):
+    """Point and batch reads of `store` under each index format, over its own
+    fill; no writes. `grouped` adds the grouped batch of 64 keys."""
+    def cases():
+        cell = store_trial._cell
+        cells = [cell("read", 16), cell("read", 64), cell("read", 16, batch=64)]
+        if grouped:
+            cells += [found for found in store_trial.grouped_cells()
+                      if found["name"] == "read-c16-g64"]
+        else:
+            cells.insert(0, cell("read", 1))
+        cells = [{**found, "name": f"{found['name']}-r{repeat}"}
+                 for repeat in range(1, REPEATS + 1) for found in cells]
+        return tuple((f"{label}-{form}", store, keys_of(store, size), cells,
+                      {"engine_override": {"index_format": form}, "value_size": size}, ())
+                     for size in sizes for form in INDEX_FORMATS)
+    return cases
 
 
 # The batched reads that run again with 16 reader threads per call.
@@ -287,6 +313,9 @@ def _valkey():
 CUSTOM_FLEET_FIELDS = {"valkey": {"storage_machine": "z4m-highmem-32"},
                        "tikv-two": {"application_hosts": 2},
                        "single": {"hosts": FLEET_VMS["single"], "owners": 1, "backend": "native"}}
+CUSTOM_FLEET_FIELDS.update({f"{store}-two": {"application_hosts": 2}
+                            for store in TWO_CLIENT_WRITE_STORES})
+CUSTOM_FLEET_FIELDS["index-ab-single"] = CUSTOM_FLEET_FIELDS["single"]
 
 
 def _kvrocks_4k():
@@ -468,16 +497,12 @@ CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "t
                 **SIZE_CASES, **REDO_CASES}
 
 
-# The steps of the TCP loss test: what changes on every host's data interface
-# and in the client, one factor at a time; the last step repeats the first.
-LOSS_STEPS = (
-    ("base", {"rx": 512}, None),
-    ("ring", {"rx": 8128}, None),
-    ("ring-rto5", {"rx": 8128, "rto_min_ms": 5}, None),
-    ("ring-q2", {"rx": 8128}, 2),
-    ("ring-q16", {"rx": 8128}, 16),
-    ("base-again", {"rx": 512}, None),
-)
+# The measured step of the TCP loss test: what holds on every host's data
+# interface, and the client's archive queues. The settings under test are then
+# changed by hand while the case holds the filled database open.
+LOSS_STEPS = (("base", {"rx": 512}, None),)
+# How long the case holds its database for that work.
+LOSS_HOLD_SECONDS = 3600
 
 
 def _loss_steps(job):
@@ -491,7 +516,8 @@ def _loss_steps(job):
          "cells": [{**found, "name": f"{found['name']}-r{repeat}-{name}"}
                    for repeat in (1, 2) for found in cells]}
         for name, link, queues in LOSS_STEPS]
-    job["case_limit_seconds"] += len(LOSS_STEPS) * store_trial.case_seconds(
+    job["hold_seconds"] = LOSS_HOLD_SECONDS
+    job["case_limit_seconds"] += LOSS_HOLD_SECONDS + len(LOSS_STEPS) * store_trial.case_seconds(
         job["keys"], job["fill_floor_keys_per_second"], job["rereads"][0]["cells"])
 
 
@@ -503,6 +529,14 @@ def _reloc_tcp_loss():
 
 
 CUSTOM_CASES["reloc-tcp-loss"] = (4096, _reloc_tcp_loss)
+
+
+CUSTOM_CASES.update({f"{store}-two": (4096, _two_writes(store))
+                     for store in TWO_CLIENT_WRITE_STORES})
+
+
+CUSTOM_CASES["index-ab"] = (4096, _index_ab("index", "tidehunter", (4096,), True))
+CUSTOM_CASES["index-ab-single"] = (4096, _index_ab("index-single", "tidehunter-single", (4096, 256), False))
 
 
 def custom_jobs(selection, name):
@@ -518,6 +552,8 @@ def custom_jobs(selection, name):
             job["settings_override"] = {**SIZE_SETTINGS.get(store, {}), **job["settings_override"]}
             if store == "tikv":
                 job["clients"] = 2
+        if extra.get("clients"):
+            job["settings_override"] = {**job["settings_override"], **SIZE_SETTINGS.get(store, {})}
         job = store_trial_case.reopened({**job, **extra})
         if label == "tikv-two":
             import tikv_two

@@ -168,7 +168,7 @@ def client_config(job, options, revision, deadline_seconds, cells=None):
     reopen = cells is not None
     cells = cells if reopen else job["cells"]
     if engine := store_trial.STORES[job["store"]].get("engine"):
-        options = {**options, "engine": engine}
+        options = {**options, "engine": {**engine, **job.get("engine_override", {})}}
     mix = {"read": 100, "put": 0, "delete": 0, "missing_read": 0, "get_many": 0, "put_batch": 0}
     # Each caller issues its own calls on a thread of its own, the same for
     # every store: handing them over from one dispatcher costs more than a call.
@@ -288,6 +288,17 @@ def refused_connect(directory):
     before it started a cell."""
     log = directory / "client.log"
     return log.is_file() and REFUSED_CONNECT in log.read_text() and not measuring(directory / "result")
+
+
+def hold_open(directory, seconds):
+    """Keep the servers and their data up for work by hand until
+    `directory/release` exists or `seconds` passed. Returns the seconds held."""
+    release = directory / "release"
+    started = time.monotonic()
+    print(f"store-trial: holding the filled database; touch {release} to release", flush=True)
+    while not release.exists() and time.monotonic() - started < seconds:
+        time.sleep(10)
+    return round(time.monotonic() - started)
 
 
 def measuring(result):
@@ -1019,6 +1030,11 @@ def run_case(controller, job, api_module):
             if wrong := store_trial.engine_differences(engine, running):
                 raise RuntimeError("the engine runs other settings than planned: "
                                    + "; ".join(wrong))
+            if wanted := job.get("engine_override", {}).get("index_format"):
+                found = running.get("keyshape_index_format")
+                receipt["engine"]["keyshape_index_format"] = found
+                if found != wanted:
+                    raise RuntimeError(f"index format: planned {wanted}, running {found}")
         cells = json.loads((directory / "result/cells.json").read_text())
         planned = [cell["name"] for cell in job["cells"]]
         receipt["cells"] = cells
@@ -1105,6 +1121,8 @@ def run_case(controller, job, api_module):
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]
                     for cell in found if cell.get("exposure_ns")), again["server_settings"])
                 receipt["variant_scores"] = {name: score for name, (score, _) in variant_scores.items()}
+        if seconds := job.get("hold_seconds"):
+            receipt["held_seconds"] = hold_open(directory, seconds)
         receipt["time_inside_calls"] = {cell["name"]: store_trial.time_inside_calls(cell)
                                         for cell in cells if cell.get("exposure_ns")}
         receipt["client_limited"] = {cell["name"]: share for cell in cells

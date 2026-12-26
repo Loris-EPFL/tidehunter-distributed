@@ -898,6 +898,7 @@ fn an_engine_shape_reaches_the_large_table_and_bad_ones_are_refused() {
         max_dirty_keys: 1024,
         snapshot_written_bytes: 8 << 30,
         snapshot_unload_threshold: 15 << 29,
+        index_format: Default::default(),
     };
     let shape = serde_json::to_value(super::synthetic_shape(0, false, Some(engine)))
         .expect("keyspace shape serializes");

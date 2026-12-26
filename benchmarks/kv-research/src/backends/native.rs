@@ -9,7 +9,7 @@ mod shard_tests;
 use crate::backend::{
     BackendInfo, BackendResult, BatchAtomicity, KvBackend, native_error, unsupported,
 };
-use crate::backends::engine_shape::{EngineShape, shape_of};
+use crate::backends::engine_shape::{EngineShape, index_format_of, shape_of, with_index_format};
 use crate::backends::relocation_driver::{RelocationDriver, RelocationSchedule};
 use crate::backends::tidehunter::store_counters;
 use disk::DiskUse;
@@ -242,10 +242,13 @@ fn keyspace_shape(
         32,
         mutexes,
         KeyType::uniform(cells_per_mutex),
-        KeySpaceConfig::default().with_value_cache_size(value_cache_entries_per_cell(
-            value_cache_entries_per_keyspace,
+        with_index_format(
+            KeySpaceConfig::default().with_value_cache_size(value_cache_entries_per_cell(
+                value_cache_entries_per_keyspace,
+                engine,
+            )),
             engine,
-        )),
+        ),
     )
 }
 
@@ -558,6 +561,7 @@ impl NativeBackend {
                 "keyshape_mutexes": shape_of(self.engine).0,
                 "keyshape_cells_per_mutex": shape_of(self.engine).1,
                 "keyshape_total_cells": shape_of(self.engine).0 * shape_of(self.engine).1,
+                "keyshape_index_format": index_format_of(self.engine).name(),
                 "index_max_dirty_keys": self.config.max_dirty_keys,
                 "index_snapshot_written_bytes": self.config.snapshot_written_bytes,
                 "index_snapshot_unload_threshold_bytes": self.config.snapshot_unload_threshold,
