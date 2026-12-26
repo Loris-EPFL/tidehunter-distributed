@@ -3063,14 +3063,16 @@ async fn open_loop_window_stops_arrivals_at_its_wall_clock_bound() {
         "the operation count stays the hard ceiling, got {}",
         rows.len()
     );
-    let latest = rows
-        .iter()
-        .map(|row| row.split(',').nth(3).unwrap().parse::<u64>().unwrap())
-        .max()
-        .unwrap();
+    // `scheduled_ns` counts from the run origin, before setup and preload; the
+    // window opens with the first arrival, so bound the arrivals against that.
+    let arrivals = || {
+        rows.iter()
+            .map(|row| row.split(',').nth(3).unwrap().parse::<u64>().unwrap())
+    };
+    let span = arrivals().max().unwrap() - arrivals().min().unwrap();
     assert!(
-        latest < 1_500_000_000,
-        "no arrival after the window may be scheduled, latest at {latest} ns"
+        span < 1_000_000_000,
+        "no arrival after the window may be scheduled, arrivals span {span} ns"
     );
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(output.join("manifest.json")).unwrap()).unwrap();
