@@ -186,17 +186,27 @@ NVMe/TCP logs a warning. The open does not fail.
 
 ### Storage hosts: qdisc `fq`
 
-With the image's qdisc, large batches stall for 205 ms: the owners send bursts,
-packets are lost, and TCP waits for its retransmission timeout. `fq` on the
-data interface of each storage host removes the stalls:
+With the image's qdisc (`mq` with `fq_codel` leaves), large batches stall for
+205 ms: the owners send bursts, packets are lost, and TCP waits for its
+retransmission timeout. The candidate setting keeps `mq` and puts `fq` under
+every transmit queue of the data interface of each storage host:
 
 ```sh
-tc qdisc replace dev <data interface> root fq
+sysctl -w net.core.default_qdisc=fq
+tc qdisc replace dev <data interface> root mq
+tc qdisc show dev <data interface>   # mq at the root, fq under every queue
 ```
 
-The command replaces the root qdisc and does not survive a reboot. It has a
-price: in the diagnosis run single reads at 64 callers fell from 440,000 to
-380,000 per second.
+`root mq` makes new leaves only over the `mq` that the kernel set up. Over an
+`mq` that was set up by hand it keeps the old leaves; set each queue instead:
+`tc qdisc replace dev <data interface> parent <root handle>:<queue> fq`.
+
+A diagnosis run measured another form, `tc qdisc replace dev <data interface>
+root fq`: it removed the stalls, and single reads at 64 callers fell from
+440,000 to 380,000 per second. It replaces `mq` with one qdisc, so all transmit
+queues share one lock. No setting of this section survives a reboot unless the
+host image sets it.
 
 **NUMBERS PENDING: random batches, grouped batches and single reads with the
-image's qdisc and with `fq` (measurement of 26 December 2026).**
+image's qdisc, with `root fq` and with `fq` under `mq` (measurement of 26
+December 2026).**
