@@ -202,7 +202,8 @@ def _tidehunter_main():
     """TideHunter over RDMA, the whole 4 KiB matrix in one session: the reads,
     the first round of the writes, the long overwrite (early, so that a late
     failure loses little), the other rounds and the recent read. Relocation
-    runs beside everything that writes, at the engine's 5 percent."""
+    runs beside everything that writes, at the engine's 5 percent. A last
+    session overwrites once more with relocation free to reclaim all it can."""
     cells = cells_of(4096, "tidehunter")
     reads = [found for found in cells if found is not store_trial.RECENT_READ
              and not (found["mix"]["put"] or found["mix"]["put_batch"])]
@@ -215,7 +216,21 @@ def _tidehunter_main():
     relocation = {"relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS,
                                  "after_cells": len(reads)}}
     return (("tidehunter-main", "tidehunter", keys_of("tidehunter", 4096), ordered,
-             relocation, ()),)
+             {**relocation, "reclaim_last": 100}, ()),)
+
+
+def _reclaim_last(job):
+    """A session of its own after the others: the long overwrite with a
+    relocation pass allowed to reclaim `job["reclaim_last"]` percent of the log."""
+    cells = [{**store_trial._cell("write", 64, store_trial.LONG_OVERWRITE_SECONDS),
+              "name": f"write-c64-{store_trial.LONG_OVERWRITE_SECONDS}s-reclaim100"}]
+    job["rereads"].append(
+        {"archive_io_queues": None, "queues": "reclaim100",
+         "options": {"relocation_max_reclaim_pct": job["reclaim_last"]},
+         "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS, "after_cells": 0},
+         "cells": cells})
+    job["case_limit_seconds"] += store_trial.case_seconds(
+        job["keys"], job["fill_floor_keys_per_second"], cells)
 
 
 def _tikv_two():
@@ -569,7 +584,8 @@ CUSTOM_CASES.update({f"{store}-two": (4096, _two_writes(store))
 
 
 CUSTOM_CASES["index-ab"] = (4096, _index_ab("index", "tidehunter", (4096,), True))
-CUSTOM_CASES["index-ab-single"] = (4096, _index_ab("index-single", "tidehunter-single", (4096, 256), False))
+# 256 B waits until the single-node client's memory per key is explained.
+CUSTOM_CASES["index-ab-single"] = (4096, _index_ab("index-single", "tidehunter-single", (4096,), False))
 
 
 CUSTOM_CASES["tidehunter-main"] = (4096, _tidehunter_main)
@@ -606,6 +622,8 @@ def custom_jobs(selection, name):
             _split_single(job)
         if job.get("writes_from"):
             _rest_of_single(job)
+        if job.get("reclaim_last"):
+            _reclaim_last(job)
         if more_queues:
             job["rereads"].append({"archive_io_queues": MEMORY_QUEUES, "queues": MEMORY_QUEUES,
                                    "cells": list(more_queues)})

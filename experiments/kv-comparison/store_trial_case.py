@@ -988,6 +988,9 @@ def run_case(controller, job, api_module):
                 time.sleep(10)
 
         if job.get("clients") == 2:
+            receipt["placement_mark"] = ("two application machines: the fleet spans one availability "
+                                         "domain more than a one-client fleet; the domain of each "
+                                         "instance is in placement.json")
             receipt["client_pair_check"] = check_client_pair(
                 controller, job, options, directory, api_module.environment(controller.config))
             print(f"store-trial {job['case_id']}: both client machines ran the check cell", flush=True)
