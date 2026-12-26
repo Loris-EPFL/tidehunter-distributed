@@ -1874,6 +1874,15 @@ impl LiveController {
         self.registry.remove_intent(&self.intent_path)
     }
 }
+#[cfg(test)]
+impl LiveNamespaceResolver {
+    /// Looks for the controller below `root` instead of `/sys/class/nvme`, so
+    /// that a test can show a stand-in controller as live.
+    pub(super) fn set_controller_root_for_test(&mut self, root: PathBuf) {
+        self.controller_root = root;
+    }
+}
+
 #[cfg(any(test, feature = "test-utils"))]
 impl LiveController {
     /// A controller whose kernel object is already gone, so `disconnect` only
