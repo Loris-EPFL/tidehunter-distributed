@@ -618,6 +618,7 @@ LARGE_SIZES = (16384, 65536)
 # large sizes; only Kvrocks' two small sizes fit one window with room to spare.
 SIZE_CASES = {
     "kvrocks-small": _sizes(("kvrocks",), SMALL_SIZES),
+    "kvrocks-1k": _sizes(("kvrocks",), (1024,)),
     "kvrocks-large": _sizes(("kvrocks", "kvrocks-blob"), LARGE_SIZES),
     "tikv-1k": _sizes(("tikv",), (1024,)),
     "tikv-256": _sizes(("tikv",), (256,)),
