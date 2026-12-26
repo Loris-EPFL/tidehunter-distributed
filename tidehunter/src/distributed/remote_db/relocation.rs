@@ -24,8 +24,9 @@
 //!    exclusive, so that batch is not read) and otherwise at the durable end.
 //!    Terminal = the `Stop` batch, the first batch after `Stop` (other
 //!    streams) or the clean tail at the durable end; the clean tail is a
-//!    terminal only when the pass saw a `Stop` or a record at or above `Q`,
-//!    and without either the pass reports `NoWork`. The target is the native
+//!    terminal only when the pass saw a `Stop` or a record at or above `Q`, or
+//!    batches were published while it scanned (native sees those on its live
+//!    WAL), and otherwise the pass reports `NoWork`. The target is the native
 //!    rule `round_down_to_file(min(terminal, lo + budget))` with the per-owner
 //!    `relocation_max_reclaim_pct` budget. Each owner has its own WAL and disk,
 //!    so its budget is `pct` percent of that owner's span, with at least one
@@ -267,10 +268,10 @@ struct Cursor {
     start: Option<u64>,
     /// Set once nothing more will be fetched.
     upper: Option<u64>,
-    /// True when a scanned batch's version is at or above the scan cut `Q`:
+    /// True when a record at or above the scan cut `Q` is known to exist:
     /// native's scan stops at its first record at or above its upper limit.
-    /// A stream that ends without one ended at its durable end, where native
-    /// reaches `EndOfWal` and stops with terminal 0.
+    /// A scan that found none, with nothing published while it ran, ended
+    /// where native reaches `EndOfWal` and stops with terminal 0.
     above_cut: bool,
 }
 
@@ -393,7 +394,8 @@ impl ConcurrentRemoteDatabase {
         let _running = RelocationRunning::new(&core.relocation_running)?;
         // Relaxed: it only limits the log.
         core.retirement_warned.store(false, Ordering::Relaxed);
-        let (cut, streams, any_adopted_start) = self.freeze_relocation_scan(cancel)?;
+        let (cut, streams, any_adopted_start, frozen_publish) =
+            self.freeze_relocation_scan(cancel)?;
         let file = core.config.storage.wal_file_bytes;
         let pct = core.config.index.relocation_max_reclaim_pct;
         // Native reports the callbacks its filters produced even when the
@@ -533,6 +535,19 @@ impl ConcurrentRemoteDatabase {
                     // only where to stop. `Keep` and `Remove` copy nothing.
                     CallbackDecision::Keep | CallbackDecision::Remove => {}
                 }
+            }
+        }
+        // Native reads its live WAL, so a record appended while its scan ran
+        // lies at or above its `Q` and ends the scan there. This scan ends at
+        // the ends frozen with `Q`, so a publisher that was caught up gave it
+        // no such record: ask whether it published since. Those batches are at
+        // or above `Q`, and every record below a scanned end stays below it.
+        if stop.is_none()
+            && !cursors.iter().any(|cursor| cursor.above_cut)
+            && core.capture_publisher()?.published_next > frozen_publish
+        {
+            for cursor in &mut cursors {
+                cursor.above_cut = true;
             }
         }
         let reports = stream_reports(&cursors, stop, file, pct, core.epoch)?;
@@ -1124,11 +1139,12 @@ impl ConcurrentRemoteDatabase {
     /// `Q` and the retained streams' scan intervals, frozen together in one
     /// publication-actor capture. It returns after every batch published at
     /// that capture is synced, so each owner serves its pages up to the frozen
-    /// end: an owner adopts written bytes when it syncs them.
+    /// end: an owner adopts written bytes when it syncs them. The last result
+    /// is the capture's `published_next`.
     fn freeze_relocation_scan(
         &self,
         cancel: &AtomicBool,
-    ) -> Result<(Option<BatchVersion>, Vec<StreamScan>, bool), LocalDbError> {
+    ) -> Result<(Option<BatchVersion>, Vec<StreamScan>, bool, u64), LocalDbError> {
         let core = self.write_core();
         let q = core.table.last_processed();
         // One consistent view from the actor: `published_next` and the scan
@@ -1199,7 +1215,7 @@ impl ConcurrentRemoteDatabase {
                     _ => error,
                 })?;
         }
-        Ok((q, streams, any_adopted_start))
+        Ok((q, streams, any_adopted_start, published_next))
     }
 
     /// Give `cursor` a head batch or mark it ended. Batches above `Q` end
@@ -1349,12 +1365,11 @@ fn stream_reports(
             let lo = start - start % file;
             let processed_upper = cursor.upper.unwrap_or(cursor.scan.required_end);
             let ended = || processed_upper;
-            // No `Stop` and no record at or above `Q` anywhere in the scan:
-            // native's scan reaches `EndOfWal` and leaves the terminal at 0, so
-            // the pass performs no stripe (no copy, no cutoff, no retirement).
-            // The clean tail only becomes a terminal once some stream stopped
-            // at a record at or above `Q`, which is the position native stops
-            // at when its frontier lags the written data.
+            // No `Stop` and no record at or above `Q` known to exist: native's
+            // scan reaches `EndOfWal` and leaves the terminal at 0, so the pass
+            // performs no stripe (no copy, no cutoff, no retirement). The clean
+            // tail only becomes a terminal once such a record exists, scanned
+            // or published during the scan, which is where native stops.
             let no_stop = stop.is_none() && !cursors.iter().any(|cursor| cursor.above_cut);
             let terminal_position = match stop {
                 _ if no_stop => 0,
