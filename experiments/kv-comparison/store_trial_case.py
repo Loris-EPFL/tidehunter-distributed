@@ -580,6 +580,55 @@ def traffic(rdma, before, after, address, minimum_bytes):
     return {"interface": name, "bytes": moved}, problem
 
 
+def cell_net(samples, cells, addresses):
+    """Per cell of a session, between the samples taken when it started and when
+    it ended (`(cells finished, time, [client, servers...])`): the client's
+    inbound and each server's outbound Gbit/s on the interface that holds the
+    host's data address, and the retransmitted segments and timeouts of all."""
+    taken = {finished: (at, hosts) for finished, at, hosts in samples}
+    found = {}
+    for index, name in enumerate(cells):
+        if index not in taken or index + 1 not in taken:
+            continue
+        (start, before), (end, after) = taken[index], taken[index + 1]
+
+        def gbit(host, way):
+            interface = next((ifname for ifname, held in after[host]["addresses"].items()
+                              if addresses[host] in held), None)
+            if interface is None:
+                return None
+            moved = (after[host]["counters"][interface][way]
+                     - before[host]["counters"][interface][way])
+            return round(moved * 8 / (end - start) / 1e9, 2)
+
+        found[name] = {"client_in_gbit": gbit(0, "rx"),
+                       "server_out_gbit": [gbit(host, "tx") for host in range(1, len(after))],
+                       **{key: sum(row["tcp"][key] for row in after)
+                          - sum(row["tcp"][key] for row in before)
+                          for key in ("RetransSegs", "TCPTimeouts")}}
+    return found
+
+
+def client_cpus(count, sysfs=Path("/sys/devices/system")):
+    """`count` processors of the first NUMA node, whole cores, as the list
+    systemd's `AllowedCPUs=` takes. The NIC's interrupts keep every processor."""
+    def parse(text):
+        for part in text.strip().split(","):
+            first, _, last = part.partition("-")
+            yield from range(int(first), int(last or first) + 1)
+
+    chosen = []
+    for cpu in parse((sysfs / "node/node0/cpulist").read_text()):
+        if cpu not in chosen:
+            siblings = sysfs / f"cpu/cpu{cpu}/topology/thread_siblings_list"
+            chosen += parse(siblings.read_text())
+        if len(chosen) >= count:
+            break
+    if len(chosen) != count:
+        raise RuntimeError(f"node 0 has no {count} processors in whole cores: {chosen}")
+    return ",".join(map(str, sorted(chosen)))
+
+
 def filled_keys(metrics):
     """Keys the fill has completed, from the client's live Prometheus text."""
     return int(sum(float(line.rsplit(" ", 1)[1]) for line in metrics.splitlines()
@@ -847,10 +896,14 @@ def run_client(controller, job, config, directory, deadline_seconds, watch, envi
     argv = [binary, "--config", path, "--output", directory / "result"]
     kind = store_trial.STORES[job["store"]]["kind"]
     memory = job["coordinator_memory_mib"] if kind in ("tidehunter", "single") else None
-    if memory and controller.local_mode is None:
-        limits = ["--property", f"MemoryMax={memory}M", "--property", "MemorySwapMax=0"]
+    pinned = job.get("client_cpus")
+    if (memory or pinned) and controller.local_mode is None:
+        limits = (["--property", f"MemoryMax={memory}M", "--property", "MemorySwapMax=0"]
+                  if memory else [])
         if kind == "single":
             limits += ["--property", f"CPUQuota={store_trial.SERVER_CPUS * 100}%"]
+        if pinned:
+            limits += ["--property", f"AllowedCPUs={client_cpus(pinned)}"]
         argv = ["systemd-run", "--scope", "--quiet", "--collect",
                 f"--unit={client_scope(job, directory)}", *limits, *argv]
     # The client holds an open file per namespace of the owners' WALs, which a
@@ -1125,7 +1178,13 @@ def run_case(controller, job, api_module):
             receipt.setdefault("client_memory_raised", {})[result.parent.name] = found
             print(f"store-trial {job['case_id']}: client memory for the writes: {found}", flush=True)
 
-        samples, client_samples = {}, {}
+        samples, client_samples, net_samples = {}, {}, {}
+
+        def sample_net(result, finished):
+            taken = net_samples.setdefault(result, [])
+            if not taken or taken[-1][0] != finished:
+                taken.append((finished, time.time(), [
+                    hosts.call(index, "net") for index in (-1, *range(len(hosts.servers)))]))
 
         def sample_client(result, finished):
             taken = client_samples.setdefault(result, [])
@@ -1153,6 +1212,8 @@ def run_case(controller, job, api_module):
             hosts' memory and the stores' unfinished work; in a long cell, at the
             disk use."""
             export_cells(result)
+            if measuring(result) and job.get("net_samples"):
+                sample_net(result, len(cells_so_far(result)))
             if measuring(result) and session_of(result).get("client_reads"):
                 sample_client(result, len(cells_so_far(result)))
             if measuring(result) and (job.get("prove_resident")
@@ -1346,6 +1407,12 @@ def run_case(controller, job, api_module):
             if again.get("settle"):
                 # What the step left behind: compaction state and write stalls.
                 receipt.setdefault("compaction_after", {})[path.name] = hosts.servers_call("compaction")
+            if net_samples and found:
+                result = list(net_samples)[-1]
+                sample_net(result, len(cells_so_far(result)))
+                receipt.setdefault("cell_net", {}).update(cell_net(
+                    net_samples.pop(result), [cell["name"] for cell in found],
+                    [hosts.coordinator, *hosts.servers]))
             if failed := sorted({cell["arm_check_failed"] for cell in found
                                  if "arm_check_failed" in cell}):
                 receipt.setdefault("reread_errors", {})[str(again["queues"])] = "; ".join(failed)

@@ -608,7 +608,17 @@ def net_counters(request):
                                     for name in ("rx", "tx")}
     addresses = json.loads(run(["ip", "-j", "-4", "address"]))
     named = {row["ifname"]: [info["local"] for info in row.get("addr_info", [])] for row in addresses}
-    return {"counters": counters, "addresses": named, "fabric": fabric_counters.sample()}
+    return {"counters": counters, "addresses": named, "fabric": fabric_counters.sample(),
+            "tcp": {**snmp_row("/proc/net/snmp", "Tcp", "RetransSegs"),
+                    **snmp_row("/proc/net/netstat", "TcpExt", "TCPTimeouts")}}
+
+
+def snmp_row(path, group, name):
+    """`{name: value}` of a `/proc/net` table that names a group's columns on
+    one line and counts them on the next."""
+    names, values = [line.split()[1:] for line in Path(path).read_text().splitlines()
+                     if line.startswith(group + ":")]
+    return {name: int(values[names.index(name)])}
 
 
 def set_qdisc(name, wanted, maxrate=None):

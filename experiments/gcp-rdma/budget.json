@@ -67,7 +67,10 @@
    "fair_store_matrix_26": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_27": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
    "fair_store_matrix_28": "NOT approved. Real spending of the whole store comparison, the trial included, stays at most USD 2500 (user, 2026-12-26: raised by 500; a technical guard against runaway spending; campaign stop USD 4985 = 2485 + 2500). A GO sets this fleet's watch_stop_usd to 2500; it is admitted with spent_usd = the comparison's real spending so far, running ceilings included.",
-   "fair_store_matrix_tidehunter-large-tcp": "Approved by Main for the user (2026-12-26 23:35): distributed TideHunter over TCP at 16 and 64 KiB, at most USD 20. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_aerospike-large-net": "Approved by Main (2026-12-26 23:50), launch only on Main's word: the 16 and 64 KiB cells a 32 Gbit/s client limits, on a z4m-highmem-48 client. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_garnet-large-net": "Approved by Main (2026-12-26 23:50), launch only on Main's word: the 16 and 64 KiB cells a 32 Gbit/s client limits, on a z4m-highmem-48 client. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_kvrocks-large-net": "Approved by Main (2026-12-26 23:50), launch only on Main's word: the 16 and 64 KiB cells a 32 Gbit/s client limits, on a z4m-highmem-48 client. Real spending of the whole store comparison stays at most USD 2500.",
+   "fair_store_matrix_tidehunter-large-net": "Approved by Main (2026-12-26 23:50), launch only on Main's word: the 16 and 64 KiB cells a 32 Gbit/s client limits, on a z4m-highmem-48 client. Real spending of the whole store comparison stays at most USD 2500.",
    "fair_store_matrix_kvrocks-1k": "Approved by Main for the user (2026-12-26 23:20): Kvrocks at 1 KiB instead of kvrocks-small, 256 B being dropped. Real spending of the whole store comparison stays at most USD 2500.",
    "fair_store_matrix_kvrocks-large": "Approved by Main for the user (2026-12-26): kvrocks-large, other value sizes. Real spending of the whole store comparison stays at most USD 2500 (raised by the user 2026-12-26).",
    "fair_store_matrix_tikv-1k": "Approved by Main for the user (2026-12-26): size fleets with the values Main reviewed. Real spending of the whole store comparison stays at most USD 2500.",
@@ -291,7 +294,19 @@
     "cap_usd": 2500.0,
     "watch_stop_usd": 0.0
    },
-   "fair_store_matrix_tidehunter-large-tcp": {
+   "fair_store_matrix_aerospike-large-net": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_garnet-large-net": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_kvrocks-large-net": {
+    "cap_usd": 2500.0,
+    "watch_stop_usd": 2500.0
+   },
+   "fair_store_matrix_tidehunter-large-net": {
     "cap_usd": 2500.0,
     "watch_stop_usd": 2500.0
    },
