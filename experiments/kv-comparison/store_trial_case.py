@@ -403,6 +403,13 @@ def memory_warnings(rows):
             > store_trial.MEMORY_ALLOWANCE_MIB]
 
 
+def over_plan_at_start(marks, session):
+    """What the hosts held beyond their plan when `session` (or its retry)
+    took its first row."""
+    mark = re.compile(rf"in the first row of {re.escape(session)}(-retry|-restart\d+)*$")
+    return sorted({line for when, lines in marks.items() if mark.match(when) for line in lines})
+
+
 def wrong_values(metrics):
     """Reads that returned another value than the one written, or a key that
     should not exist, from the client's live Prometheus text."""
