@@ -308,9 +308,60 @@ def _kvrocks_4k():
             ("kvrocks", "kvrocks", keys_of("kvrocks", 4096), extra, check, ()))
 
 
+# The best settings of each store's 4 KiB run, kept at every other size; the
+# settings that follow the memory size are `store_trial.scaled_settings`. An
+# empty entry is the store's own settings. A store missing here has no result
+# yet: its size fleets run its defaults and are not approved in `budget.json`.
+SIZE_SETTINGS = {
+    # 64 workers: the settings' own, best of 16/32/64.
+    "kvrocks": {},
+    "kvrocks-blob": {},
+    # No setting is swept for Garnet.
+    "garnet": {},
+}
+
+
+def _sizes(stores, sizes):
+    """Each store's matrix at sizes other than 4 KiB, in one fleet."""
+    def cases():
+        return tuple((store, store, keys_of(store, size), cells_of(size, store),
+                      {"value_size": size}, ())
+                     for store in stores for size in sizes if store in stores_of(size))
+    return sizes[0], cases
+
+
+SMALL_SIZES = (1024, 256)
+LARGE_SIZES = (16384, 65536)
+# name -> (first size, cases). One fleet per store for the small and one for the
+# large sizes; only Kvrocks' two small sizes fit one window with room to spare.
+SIZE_CASES = {
+    "kvrocks-small": _sizes(("kvrocks",), SMALL_SIZES),
+    "kvrocks-large": _sizes(("kvrocks", "kvrocks-blob"), LARGE_SIZES),
+    "tikv-1k": _sizes(("tikv",), (1024,)),
+    "tikv-256": _sizes(("tikv",), (256,)),
+    "tikv-large": _sizes(("tikv",), LARGE_SIZES),
+    "aerospike-1k": _sizes(("aerospike",), (1024,)),
+    "aerospike-256": _sizes(("aerospike",), (256,)),
+    "aerospike-large": _sizes(("aerospike",), LARGE_SIZES),
+    "garnet-1k": _sizes(("garnet",), (1024,)),
+    "garnet-256": _sizes(("garnet",), (256,)),
+    "garnet-large": _sizes(("garnet",), LARGE_SIZES),
+    "valkey-1k": _sizes(("valkey",), (1024,)),
+    "valkey-256": _sizes(("valkey",), (256,)),
+    "valkey-large": _sizes(("valkey",), LARGE_SIZES),
+}
+# Cases one client machine cannot drive (TiKV's costs about 65 us a call), and
+# servers that need the large machine (Valkey's data set in memory, the same
+# servers at every size).
+CUSTOM_FLEET_FIELDS.update({name: {"application_hosts": 2} for name in SIZE_CASES
+                            if name.startswith("tikv-")})
+CUSTOM_FLEET_FIELDS.update({name: {"storage_machine": "z4m-highmem-32"} for name in SIZE_CASES
+                            if name.startswith("valkey-")})
+
+
 CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
                 "memory-kvrocks": (4096, _memory_kvrocks), "valkey": (4096, _valkey),
-                "aerospike": (4096, _aerospike)}
+                "aerospike": (4096, _aerospike), **SIZE_CASES}
 
 
 def custom_jobs(selection, name):
@@ -318,8 +369,12 @@ def custom_jobs(selection, name):
     value_size, cases = CUSTOM_CASES[name]
     jobs = []
     for label, store, keys, cells, extra, more_queues in cases():
-        job = store_trial_case.make_job(selection, f"C{value_size}-{label}", store, value_size,
-                                        keys, cells)
+        size = extra.get("value_size", value_size)
+        job = store_trial_case.make_job(selection, f"C{size}-{label}", store, size, keys, cells)
+        if name in SIZE_CASES:
+            job["settings_override"] = {**SIZE_SETTINGS.get(store, {}), **job["settings_override"]}
+            if store == "tikv":
+                job["clients"] = 2
         job = store_trial_case.reopened({**job, **extra})
         if label == "tikv-two":
             import tikv_two
