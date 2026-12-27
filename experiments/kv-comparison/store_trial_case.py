@@ -1734,7 +1734,8 @@ def run_case(controller, job, api_module):
             if not store_trial_rewrite.run(controller, job, hosts, options, directory, api_module,
                                            receipt, overwrite) and restart:
                 restart = None
-                receipt["restart_test"] = {"skipped": "a server did not survive the default rewrite"}
+                receipt["restart_test"] = {"status": "INCOMPLETE: not run",
+                                           "skipped": "a server did not survive the default rewrite"}
         if restart:
             import store_trial_restart
             settings = job["max_throughput"]
