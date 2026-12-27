@@ -2578,6 +2578,7 @@ async fn cells_measure_one_prepared_dataset_in_order_without_raw_rows() {
         group: None,
         distribution: None,
         offered_ops_per_second: None,
+        key_range: None,
     };
     let mut config = read_test_config();
     config.phases.preload = true;
@@ -2664,6 +2665,7 @@ async fn a_cell_with_a_rate_measures_latency_from_the_planned_start() {
         group: None,
         distribution: Some(crate::config::KeyDistribution::Zipf { exponent: 0.99 }),
         offered_ops_per_second: Some(500.0),
+        key_range: None,
     }];
     config.dataset.keys = 64;
     config.execution.concurrency = 32;
@@ -2712,6 +2714,7 @@ async fn a_late_paced_call_counts_from_its_planned_start() {
         group: None,
         distribution: None,
         offered_ops_per_second: Some(100.0),
+        key_range: None,
     }];
     config.dataset.keys = 8;
     config.execution.concurrency = 2;
@@ -2756,6 +2759,7 @@ async fn a_failed_call_stops_its_cell_and_leaves_no_rate() {
         group: None,
         distribution: None,
         offered_ops_per_second: None,
+        key_range: None,
     };
     let mut config = read_test_config();
     config.phases.preload = true;
@@ -2813,6 +2817,7 @@ async fn a_corrupted_read_in_a_cell_is_counted_as_a_wrong_value_in_live_metrics(
         group: None,
         distribution: None,
         offered_ops_per_second: None,
+        key_range: None,
     }];
     config.dataset.keys = 8;
     config.execution.concurrency = 1;
