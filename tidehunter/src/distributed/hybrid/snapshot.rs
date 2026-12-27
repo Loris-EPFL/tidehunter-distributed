@@ -45,7 +45,7 @@ use crate::distributed::remote_db::RemoteDatabase;
 use crate::distributed::storage::LocalDbError;
 use crate::distributed::types::BatchVersion;
 use crate::metrics::TimerExt;
-use crate::wal::position::WalFileId;
+use crate::wal::position::{IndexCut, WalFileId};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -222,6 +222,48 @@ pub(crate) fn rebuild_control_region(
     durable_ends: &[(u32, &AtomicU64)],
     durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
 ) -> Result<StoredSnapshot, LocalDbError> {
+    // A forced store without a relocation scan covers its whole frontier.
+    let scan_cut = promotion_cut.unwrap_or(<BatchVersion as IndexCut>::NONE);
+    rebuild(
+        table,
+        force_store.then_some(scan_cut),
+        promotion_cut,
+        older,
+        durable_ends,
+        durable,
+    )
+}
+
+/// The forced store that covers a relocation stripe: [`rebuild_control_region`]
+/// with the pass's scan cut, which may be below the flush frontier.
+pub(crate) fn rebuild_control_region_for_scan(
+    table: &HybridTable,
+    scan_cut: BatchVersion,
+    promotion_cut: BatchVersion,
+    older: &[OlderStream],
+    durable_ends: &[(u32, &AtomicU64)],
+    durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
+) -> Result<StoredSnapshot, LocalDbError> {
+    rebuild(
+        table,
+        Some(scan_cut),
+        Some(promotion_cut),
+        older,
+        durable_ends,
+        durable,
+    )
+}
+
+/// `forced` holds the scan cut of a forced store.
+fn rebuild(
+    table: &HybridTable,
+    forced: Option<BatchVersion>,
+    promotion_cut: Option<BatchVersion>,
+    older: &[OlderStream],
+    durable_ends: &[(u32, &AtomicU64)],
+    durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
+) -> Result<StoredSnapshot, LocalDbError> {
+    let force_store = forced.is_some();
     // One pass at a time (see `TableInner::pass`): the stored cut and the head
     // below are read under it, so no other pass can store between this pass
     // choosing its head and storing it.
@@ -268,21 +310,25 @@ pub(crate) fn rebuild_control_region(
 
     // Files written by this pass must not enter the relocation candidate set.
     let pre_snapshot_index_position = index_writer.position();
+    // Relocation writes blobs on its own thread during its copy. One in flight
+    // may have written below that position a blob its cell does not name yet,
+    // which the index GC below must see (native `db.rs:2655`).
+    large_table.wait_for_relocation_flushes();
     let layout = index_wal.layout().clone();
 
     // Pass 1: queue async flushes for cells stale by at least the threshold and
     // accumulate per-file live bytes; no I/O under a cell lock. `threshold` is
-    // an inclusive frontier: a cell is skipped when its `last_processed` is
-    // above it. The forced path therefore passes the current byte position (the
-    // hybrid analogue of native's `force_rebuild_control_region` using
-    // `wal_writer.position()`), which flushes every dirty cell — zero would skip
-    // them all, and the re-pointed cells are dirty whatever their byte age.
-    let threshold = if force_store {
-        table.value_bytes()
-    } else {
-        stale_threshold(table.value_bytes(), config.snapshot_unload_threshold)
+    // an inclusive frontier: a cell is skipped when its `flushed_at` is above
+    // it. A forced store takes the same threshold, as native ends a relocation
+    // stripe, and flushes whatever its age every cell behind the scan cut or
+    // with an unwritten re-point.
+    let threshold = stale_threshold(table.value_bytes(), config.snapshot_unload_threshold);
+    let alive_bytes = match forced {
+        Some(scan_cut) => {
+            large_table.flush_and_accumulate_for_relocation(loader, &layout, threshold, scan_cut)
+        }
+        None => large_table.flush_and_accumulate(loader, &layout, threshold),
     };
-    let alive_bytes = large_table.flush_and_accumulate(loader, &layout, threshold);
     large_table.flusher.barrier();
     #[cfg(test)]
     if let Some(error) = injected(SnapshotBoundary::AfterFlush) {
@@ -321,11 +367,22 @@ pub(crate) fn rebuild_control_region(
     // A relocation re-point puts copies above its cell's frontier, so their
     // floor is read too, after the capture: a re-point the capture saw raised it
     // before. A published frontier never covers a frame still in flight.
+    //
+    // A blob can also hold an older row than the latest write below its cut:
+    // a version it would have held was dropped as superseded
+    // (`IndexTable::insert_settled`) by a write at or above that cut. That
+    // write is below the applied cut, read after the capture, so a power cut
+    // cannot leave the older row without the write that replaced it.
     let named_through = snapshot
         .data
         .iter_cells()
         .map(|cell| cell.last_processed)
-        .fold(stored_head.max(table.relocation_floor()), Ord::max);
+        .fold(
+            stored_head
+                .max(table.relocation_floor())
+                .max(table.cuts().applied()),
+            Ord::max,
+        );
 
     // Sparse GC: a file is reclaimable iff no position in the snapshot names it
     // and it sits below both safety bounds — a file written during this pass
