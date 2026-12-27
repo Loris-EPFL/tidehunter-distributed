@@ -713,6 +713,7 @@ class Healthy:
 
 class FleetController:
     request = cloud_controller.Controller.request
+    tide_cleanup_forbidden = False
 
     def __init__(self, root, selection, job):
         servers = 0 if job["backend"] == "native" else store_trial.STORAGE_HOSTS
@@ -914,13 +915,28 @@ class GainCaseTest(unittest.TestCase):
         self.assertEqual(len(arms), 12)
         self.assertLess(names.index("after"), names.index(arms[0]))
         for name, options in zip(names, (options for _, options in sessions)):
-            relocating = name.startswith(("move", "flushers"))
+            relocating = name.startswith(("move", "paced"))
             self.assertEqual("relocation" in options, relocating, name)
-        flushers = {name: options["engine"]["flushers"] for name, options in
-                    zip(names, (options for _, options in sessions))
-                    if name.startswith("flushers")}
-        self.assertEqual(flushers, {"flushers8": 8, "flushers2": 2})
-        self.assertEqual(names[-1], "readback")
+        paced = {name: options["external_remote_config"]["index"]["paced_cleanup_save"]
+                 for name, options in zip(names, (options for _, options in sessions))
+                 if name.startswith("paced")}
+        self.assertEqual(paced, {"paced-off1": False, "paced-on": True, "paced-off2": False})
+        self.assertEqual(names[-5:],
+                         ["readback", "paced-off1", "paced-on", "paced-off2", "readback-paced"])
+
+    def test_a_paced_save_arm_counts_only_if_the_counters_show_what_it_asked_for(self):
+        paused = ('relocation_save_paused_mcs 1200\n'
+                  'relocation_save_pause_ends{reason="idle"} 3\nrelocation_stripes 5\n')
+        plain = "relocation_save_paused_mcs 0\nrelocation_stripes 5\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            metrics = Path(temporary) / "live.prom"
+            for text, asked, counts in ((paused, True, True), (plain, True, False),
+                                        (plain, False, True), (paused, False, False)):
+                metrics.write_text(text)
+                record = store_trial_case.paced_save_record(metrics, asked)
+                self.assertEqual(record["invalid"] is None, counts, (text, asked))
+            metrics.unlink()
+            self.assertIsNotNone(store_trial_case.paced_save_record(metrics, False)["invalid"])
 
 
 if __name__ == "__main__":

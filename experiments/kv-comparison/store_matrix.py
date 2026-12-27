@@ -971,16 +971,19 @@ store_trial_sui.add_job(CUSTOM_CASES, keys_of)
 #   3. the same grouped reads, every key read back first;
 #   4. reads under 3 and 1024 mapped index files (#728);
 #   5. the page-write window pick (#727), relocation off;
-#   6. the long overwrite with relocation at 8 and at 2 index flush threads;
-#   7. a read of every key.
+#   6. a read of every key;
+#   7. the long overwrite with relocation, the index save of a step spread while
+#      writers are busy (#732) off, on, off;
+#   8. a read of every key, which checks the values after the spread saves.
 GAIN_GROUPS = (16, 64)
 GAIN_MOVE_SESSIONS = 6
 GAIN_MOVE_SECONDS = 300
 GAIN_JUNK_KEYS = 10_000
 GAIN_READ_BACK_KEYS = 2_000_000
-GAIN_FLUSHERS = (8, 2)
-# Long enough for at least six relocation steps at one every 90 s.
-GAIN_FLUSHER_SECONDS = 720
+# `paced_cleanup_save` of the three arms: the second "off" shows the drift.
+GAIN_PACED = (("off1", False), ("on", True), ("off2", False))
+# Long enough for at least five relocation steps at one every 90 s.
+GAIN_PACED_SECONDS = 600
 
 
 def _tidehunter_gain():
@@ -1015,14 +1018,21 @@ def _gain_sessions(job):
              "cells": [{**found, "read_back_keys": GAIN_READ_BACK_KEYS}
                        for found in named(reads, arm)]}
             for arm, bound in INDEX_MAP_ARMS]
-    long = cell("write", 64, GAIN_FLUSHER_SECONDS)
-    flushers = [{**measure, "queues": f"flushers{count}", "relocation": relocating,
-                 "engine_flushers": count,
-                 "cells": [{**long, "name": f"{long['name']}-flushers{count}"}]}
-                for count in GAIN_FLUSHERS]
+    long = cell("write", 64, GAIN_PACED_SECONDS)
+    paced = [{**measure, "queues": f"paced-{arm}", "relocation": relocating,
+              "paced_save": on, "remote_overrides": {"index": {"paced_cleanup_save": on}},
+              "cells": [{**long, "name": f"{long['name']}-paced-{arm}"}]}
+             for arm, on in GAIN_PACED]
+
+    def readback(queues):
+        return {**plain, "queues": queues, "cells": [cell("read", 16, 30)]}
+
+    # The spread save is not reviewed for correctness: everything before it is
+    # checked and exported first.
+    paced[0]["export_before"] = True
     job["rereads"] = [grouped("before"), *move, grouped("after"), *maps,
-                      *window_pick_sessions(), *flushers,
-                      {**plain, "queues": "readback", "cells": [cell("read", 16, 30)]}]
+                      *window_pick_sessions(), readback("readback"), *paced,
+                      readback("readback-paced")]
     floor = job["fill_floor_keys_per_second"]
     job["case_limit_seconds"] += sum(store_trial.case_seconds(job["keys"], floor, again["cells"])
                                      for again in job["rereads"])

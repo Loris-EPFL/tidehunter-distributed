@@ -1169,6 +1169,8 @@ async fn open_with_shape_and_index(
     // the limit. The index assignment mirrors the lifecycle timeout above.
     effective_configuration["relocation_max_reclaim_pct"] =
         serde_json::json!(remote_config.index.relocation_max_reclaim_pct);
+    effective_configuration["index_paced_cleanup_save"] =
+        remote_config.index.paced_cleanup_save.into();
     effective_configuration["keyshape_index_format"] =
         index_format_of(options.engine).name().into();
     effective_configuration["client"]["leased_seal_mode"] =

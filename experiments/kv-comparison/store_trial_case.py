@@ -247,6 +247,29 @@ def overridden(options, overrides):
     return {**options, "external_remote_config": remote}
 
 
+def paced_save_record(metrics, paced):
+    """The cleanup counters of a session that asked for `paced_cleanup_save`, and
+    why its arm does not count: a spread save pauses, a plain one never does.
+    The counters start at zero in every session."""
+    found = {}
+    if metrics.is_file():
+        for line in metrics.read_text().splitlines():
+            if line.startswith(("relocation_", "wal_retired_files ")):
+                name, value = line.rsplit(None, 1)
+                found[name] = float(value)
+    paused = found.get("relocation_save_paused_mcs", 0)
+    ends = sum(value for name, value in found.items()
+               if name.startswith("relocation_save_pause_ends"))
+    invalid = None
+    if not found:
+        invalid = "no cleanup counters: the session left no metrics"
+    elif paced and not (paused and ends):
+        invalid = f"paced save asked for, but no pause ({paused} us, {ends} pause ends)"
+    elif not paced and (paused or ends):
+        invalid = f"paced save off, but it paused ({paused} us, {ends} pause ends)"
+    return {"paced": paced, "invalid": invalid, "counters": found}
+
+
 def picked_window(path):
     """The write window an earlier case of the fleet picked, from `path`. A case
     that runs on it does not start without one: its writes would not be rows of
@@ -1475,6 +1498,13 @@ def run_case(controller, job, api_module):
             if (bound := again.get("index_maps")) is not None:
                 again = {**again, "remote_overrides": {**again.get("remote_overrides", {}),
                                                        "index": {"max_index_maps": bound}}}
+            if again.get("export_before"):
+                # What follows runs code that may crash or hang the store.
+                try:
+                    controller.export_cell(job["case_id"], "before-" + str(again["queues"]), 10_001,
+                                           {"cells": cells, "receipt": receipt})
+                except Exception as error:
+                    receipt.setdefault("cell_export_errors", []).append(repr(error))
             if again.get("move"):
                 # The WAL files of the fill: what no session before this one wrote.
                 if "move" not in receipt:
@@ -1618,6 +1648,12 @@ def run_case(controller, job, api_module):
                 receipt.setdefault("reread_errors", {})[str(again["queues"])] = (
                     "the store held more than its plan: " + "; ".join(over))
                 found = [{**cell, "memory_over_plan": True} for cell in found]
+            if (paced := again.get("paced_save")) is not None:
+                record = paced_save_record(path / "result/live.prom", paced)
+                receipt.setdefault("paced_save", {})[path.name] = record
+                if problem := record["invalid"]:
+                    receipt.setdefault("reread_errors", {})[str(again["queues"])] = problem
+                    found = [{**cell, "arm_invalid": problem} for cell in found]
             if job.get("prove_resident") and found:
                 # The session whose cells these are: a retry has its own directory.
                 result = list(samples)[-1] if samples else None
