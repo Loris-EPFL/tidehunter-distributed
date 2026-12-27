@@ -99,6 +99,21 @@
         "C65536-kvrocks-blob": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks-blob", "use": ["callers", "batches", "sizes"], "marks": ["value files", "smaller data set (240 GB)"]}
       }
     },
+    "out-maerospike-large-net-0142": {
+      "why": "Aerospike on the large application machine: 4 KiB control, 16 KiB batched reads, 64 KiB; 0 errors",
+      "cases": {
+        "C4096-aerospike-net-control": {"store": "Aerospike", "transport": "TCP", "series": "aerospike-control", "use": [], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "page cache (direct-files false)", "control of the large machine"]},
+        "C16384-aerospike-net": {"store": "Aerospike", "transport": "TCP", "series": "aerospike", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "page cache (direct-files false)"]},
+        "C65536-aerospike-net": {"store": "Aerospike", "transport": "TCP", "series": "aerospike", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "page cache (direct-files false)", "smaller data set (240 GB)"]}
+      }
+    },
+    "out-mgarnet-large-net-0156": {
+      "why": "Garnet on the large application machine: 16 KiB batched reads, 64 KiB; 0 errors",
+      "cases": {
+        "C16384-garnet-net": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "no disk cleaning (compaction none; garnet#2510)"]},
+        "C65536-garnet-net": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "sizes"], "client": "z4m-highmem-48", "marks": ["client z4m-highmem-48, 16 CPUs", "no disk cleaning (compaction none; garnet#2510)", "smaller data set (240 GB)"]}
+      }
+    },
     "out-mvalkey-1449": {
       "why": "Valkey over RDMA 4 KiB complete (4574ebfa), 2 processes per server, 3 rounds, 0 errors; mixed-c16-r1 was paused by the watcher",
       "cases": {
