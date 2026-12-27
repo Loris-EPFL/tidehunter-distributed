@@ -91,6 +91,11 @@ jobs:
           - name: The largest native default value through the Sui adapter
             test: distributed::remote_db::large_value_tests::the_sui_adapter_takes_the_largest_native_default_value
     steps:
+      # The runner's cleaner of temporary files starts 15 minutes after boot and
+      # locks each directory under /tmp while it walks it. A database open below
+      # a locked directory fails with `AlreadyExists`.
+      - name: Stop the temporary file cleaner
+        run: sudo systemctl stop systemd-tmpfiles-clean.timer
       # The test sources' compile-time paths must exist where the tests run.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -137,6 +142,8 @@ jobs:
                 400, 425, 450, 475, 500, 525, 550, 575, 600, 625, 650, 675, 700, 725, 750,
                 775, 800, 825, 850, 875, 900, 925, 950, 975]
     steps:
+      - name: Stop the temporary file cleaner
+        run: sudo systemctl stop systemd-tmpfiles-clean.timer
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}

@@ -440,6 +440,13 @@ jobs:
           fetch-depth: ${{ matrix.profile != 'lint' && 1 || 0 }}
           persist-credentials: false
 
+      # The runner's cleaner of temporary files starts 15 minutes after boot and
+      # locks each directory under /tmp while it walks it. A database open below
+      # a locked directory fails with `AlreadyExists`.
+      - name: Stop the temporary file cleaner
+        if: matrix.profile != 'harness'
+        run: sudo systemctl stop systemd-tmpfiles-clean.timer
+
       - name: Set up repository Rust
         if: matrix.profile != 'harness'
         uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
