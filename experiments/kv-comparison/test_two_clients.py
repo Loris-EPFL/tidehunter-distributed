@@ -1,5 +1,10 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 
+import store_trial_case
 import two_clients
 
 
@@ -83,6 +88,19 @@ class TwoClientsTest(unittest.TestCase):
         parts = [two_clients.split_config(config, index) for index in range(2)]
         self.assertEqual([p["phases"]["key_range"] for p in parts], [[0, 5], [5, 9]])
         self.assertNotIn("read_back_keys", parts[0]["phases"]["cells"][0])
+
+    def test_a_run_on_one_client_starts_it_with_the_read_back_applied(self):
+        config = {"dataset": {"keys": 100}, "phases": {"cells": [
+            {"name": "read-c16-rp", "concurrency": 16, "read_back_keys": 9}]}}
+        job = {"store": "aerospike", "case_id": "C4096-aerospike", "coordinator_memory_mib": 1}
+        with tempfile.TemporaryDirectory() as temporary:
+            controller = SimpleNamespace(config={"binary": "true"}, local_mode=True,
+                                         root=Path(temporary), remaining=lambda: 60)
+            store_trial_case.run_client(controller, job, config, Path(temporary), 60,
+                                        lambda: None, None)
+            written = json.loads((Path(temporary) / "config.json").read_text())
+        self.assertEqual(written["phases"]["key_range"], [0, 9])
+        self.assertNotIn("read_back_keys", written["phases"]["cells"][0])
 
     def test_one_client_reads_back_the_keys_its_cells_ask_for(self):
         config = {"dataset": {"keys": 100}, "phases": {"cells": [

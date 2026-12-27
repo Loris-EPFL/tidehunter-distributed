@@ -23,6 +23,7 @@ import aerospike_store
 import fabric_counters
 import industry_service
 import store_trial
+import two_clients
 import valkey_group
 
 SERVER_HOSTS = store_trial.STORAGE_HOSTS
@@ -1061,7 +1062,6 @@ def run_client(controller, job, config, directory, deadline_seconds, watch, envi
 def run_two_clients(controller, job, config, directory, deadline_seconds, watch, environment):
     """As `run_client`, on both application machines at once."""
     import fleet_app_hosts
-    import two_clients
     binary = controller.config["binary"]
     machines = [
         two_clients.Machine([], binary, directory / "client-a"),
