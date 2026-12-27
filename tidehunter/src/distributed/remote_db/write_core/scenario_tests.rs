@@ -195,9 +195,11 @@ fn ring_wrap_under_full_slot_credits_waits_for_release_and_resolution() {
     }
     let stale_receipt = core.durable_receipt(2).unwrap();
     assert_eq!(core.sequencer.reuse_next(), 0);
-    // Sequences 0, 2 and 3 return their requests after their publication.
+    // Sequences 0, 2 and 3 return their requests after their publication. A
+    // release returns the owner's batch before the request, so wait for both.
     wait_for("only sequence 1 is unfinished", || {
-        core.admission.charges().partition_batches == 1
+        let charges = core.admission.charges();
+        charges.requests == 1 && charges.partition_batches == 1
     });
     let charges = core.admission.charges();
     assert_eq!((charges.slots, charges.requests), (CAPACITY as usize, 1));

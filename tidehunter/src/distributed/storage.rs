@@ -204,6 +204,7 @@ impl PartitionConfig {
                 RESEARCH_MAX_MAPS
             },
             direct_io: false,
+            random_maps: false,
             label: "wal".to_string(),
             kind: WalKind::Replay,
         }
@@ -435,6 +436,9 @@ pub(crate) enum LivePausePoint {
     RetirementBeforePersistence,
     AppendedPersistenceLocked,
     RetirementPersistenceLocked,
+    /// Retired files are unlinked and their directory synced; nothing is
+    /// cleared and nobody has been answered.
+    RetirementAfterUnlink,
 }
 
 #[cfg(test)]

@@ -79,11 +79,11 @@ impl WriteCore {
     }
 
     /// A snapshot that covers a relocation scan cut; see
-    /// `HybridTable::snapshot_for_relocation_with`. It flushes every dirty cell.
+    /// `HybridTable::snapshot_for_relocation_with`.
     ///
     /// It is the store that covers each relocation stripe. A re-point is in no
-    /// WAL, so this store must write it before the old file goes, and a periodic
-    /// store leaves a cell it flushed recently. It waits until every version
+    /// WAL, so this store must find it written before the old file goes, and a
+    /// periodic store leaves a cell it flushed recently. It waits until every version
     /// allocated when it runs is synced: the stripe's copies and the newer
     /// writes that hide its old values, whose files the adopted starts retire;
     /// native syncs the value WAL before it deletes files. Setting `cancel`

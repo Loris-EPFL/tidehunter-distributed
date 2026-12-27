@@ -1634,6 +1634,59 @@ fn a_held_latch_in_an_older_epoch_waits_for_the_flushed_writes() {
     a_held_latch_below_a_flush_stores_only_synced_blobs(true);
 }
 
+/// Overwrites drop a version that a flush below them would have written, so
+/// the blob keeps the older row: a store waits for the sync of the write that
+/// replaced it. `boundary` stops the store before that wait and the region.
+///
+/// Negative control: without the applied cut in `named_through`, the completed
+/// store leaves the first value after the power cut, although the second was
+/// synced.
+fn a_flush_below_a_dropped_version(boundary: Option<SnapshotBoundary>) {
+    let mut fixture = eager_two_owner_fixture();
+    let db = open(&fixture);
+    let epoch = serving_epoch(&db);
+    put_on(&db, 1, CUT_KEY, 0xa1);
+    flush_durable(&db);
+    flush_index(&db);
+    put_on(&db, 1, CUT_KEY, 0xb2);
+    flush_durable(&db);
+    let core = db.remote_for_test().write_core();
+    // Above 0xb2 and below 0xc3: a flush at this cut would write 0xb2.
+    let held = BatchVersion {
+        epoch: core.epoch,
+        sequence: core.next_sequence(),
+    };
+    put_on(&db, 1, CUT_KEY, 0xc3);
+    // Drops 0xb2: 0xc3 is below the applied cut.
+    put_on(&db, 1, CUT_KEY, 0xd4);
+    let latch = db.remote_for_test().hybrid_table().pin_cut(held);
+    if let Some(boundary) = boundary {
+        inject_snapshot_fault(boundary);
+    }
+    let stored = db.remote_for_test().write_core().flush_index();
+    assert_eq!(stored.is_err(), boundary.is_some(), "{stored:?}");
+    drop(latch);
+    let (db, _lost) = crash(&mut fixture, epoch, Some(1), move || {
+        // A store that failed leaves the database failed; the images are taken.
+        let _ = db.wait_for_background_threads_to_finish();
+    });
+    // A stored region holds the older row, so it needs the latest write;
+    // without one the previous region replays the synced 0xb2.
+    let expected = if boundary.is_none() { 0xd4 } else { 0xb2 };
+    assert_eq!(value_of(&db, CUT_KEY), Some(vec![expected; VALUE]));
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+#[test]
+fn a_store_over_a_dropped_version_waits_for_its_successor() {
+    a_flush_below_a_dropped_version(None);
+}
+
+#[test]
+fn a_stop_between_the_flush_and_the_store_replays_the_dropped_version() {
+    a_flush_below_a_dropped_version(Some(SnapshotBoundary::AfterFlush));
+}
+
 /// An owner that restarts under a live coordinator while a store waits for its
 /// sync cannot complete the wait: nothing is stored, and closing reports the
 /// deferred store.
@@ -3673,3 +3726,6 @@ fn a_held_checkpoint_during_a_stripe_defers_after_the_first_stripe() {
     let db = open(&fixture);
     assert_stripe_keys(&db, "after reopen");
 }
+
+#[path = "cleanup_save_tests.rs"]
+mod cleanup_save_tests;

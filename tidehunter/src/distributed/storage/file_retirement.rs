@@ -207,6 +207,13 @@ impl PartitionLog {
         self.r1_crash.store(cut as u8, Ordering::Release);
     }
 
+    /// The next WAL root install fails at `phase`: before the temporary file
+    /// (1), after its sync (2) or after the rename (3).
+    #[cfg(test)]
+    pub(crate) fn fail_next_wal_root(&self, phase: u8) {
+        self.fail_wal_root.store(phase, Ordering::Release);
+    }
+
     /// Wait until the WAL maintenance threads have handled every allocation
     /// made so far: a tracker round trip (every earlier allocation processed,
     /// its `MapFinalized` sent) followed by a mapper round trip (an empty
@@ -816,6 +823,8 @@ impl PartitionLog {
         if present.is_empty() && !pending.is_empty() {
             File::open(&self.path)?.sync_all()?;
         }
+        #[cfg(test)]
+        self.pause_live_at(LivePausePoint::RetirementAfterUnlink);
         #[cfg(test)]
         self.crash_at(CrashCut::AfterDirectorySync)?;
         Ok(())

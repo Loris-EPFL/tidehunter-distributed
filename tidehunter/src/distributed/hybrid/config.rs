@@ -1,13 +1,14 @@
 //! `HybridIndexConfig`: the native index configuration, unchanged.
 //!
 //! The coordinator runs the native single-node index stack, so it consumes the
-//! same native [`Config`] fields with the values Sui sets in
-//! `tidehunter_util::thdb_config` (frag size, mapping counts, dirty-key and
-//! snapshot thresholds, relocation policy, lock timeout). Every field keeps
-//! its native name, type and value and is passed to `LargeTable`,
-//! `IndexFlusher` and the control region unchanged; the only mechanism
-//! difference is that the byte-cadence thresholds are driven by the value-byte
-//! counter instead of a local WAL offset (plan §5, invariant I2b).
+//! same native [`Config`] fields. Without a configured value they are what Sui
+//! sets in `tidehunter_util::thdb_config` (frag size, value map count,
+//! dirty-key and snapshot thresholds, relocation policy, lock timeout), except
+//! the index map window ([`INDEX_MAPS`]). Every field keeps its native name and
+//! type and is passed to `LargeTable`, `IndexFlusher` and the control region
+//! unchanged; the only mechanism difference is that the byte-cadence
+//! thresholds are driven by the value-byte counter instead of a local WAL
+//! offset (plan §5, invariant I2b).
 //!
 //! Per-keyspace [`crate::key_shape::KeySpaceConfig`] is honored unchanged:
 //! Sui sets `value_cache_size` on its hot keyspaces (1000 by default), and the
@@ -26,8 +27,9 @@
 //! The index blob cache rows (`index_blob_cache_bytes`,
 //! `index_blob_cache_min_bytes`) pass through unchanged and drive the same
 //! [`crate::index_blob_cache::IndexBlobCache`] in the hybrid loader: the
-//! coordinator's index WAL is the native index WAL, so its blobs age out of
-//! the mmap window in the same way.
+//! coordinator's index WAL is the native index WAL, so a blob that ages out of
+//! the mmap window is cached in the same way. The default window
+//! ([`INDEX_MAPS`]) keeps every live fragment mapped, so none ages out.
 
 use crate::compressed_batch::BatchCodec;
 use crate::config::Config;
@@ -35,15 +37,28 @@ use crate::crc::CrcFrame;
 use crate::db::WalEntry;
 use crate::distributed::storage::LocalDbError;
 use crate::relocation::RelocationStrategy;
+use crate::wal::layout::{WalKind, WalLayout};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::time::Duration;
 
+/// The default `max_index_maps`: index WAL fragments the coordinator may keep
+/// mapped. A lookup `pread`s the blob of a fragment that is not mapped, so the
+/// window covers every live fragment instead of Sui's 3 maps, which hold the
+/// writer's fragment and its lookahead only.
+///
+/// It is a bound, not an allocation: the mapper maps a fragment when the writer
+/// reaches it, or at open when it holds live data, and drops the maps of a file
+/// before it deletes it. At 1 GiB fragments it covers 1 TiB of index WAL. Each
+/// GiB read through the mappings takes about 2 MiB of page tables.
+const INDEX_MAPS: usize = 1024;
+
 /// Index configuration of one hybrid coordinator database.
 ///
 /// Defaults are Sui's production values from `tidehunter_util::thdb_config`
-/// (1 GiB fragments, 8 index maps, 1,024 dirty keys, 8 GiB root cadence,
-/// 7.5 GiB unload threshold, 4 flusher threads, 10 GiB index WAL files).
+/// (1 GiB fragments, 8 maps, 1,024 dirty keys, 8 GiB root cadence, 7.5 GiB
+/// unload threshold, 4 flusher threads, 10 GiB index WAL files), except the
+/// index window, [`INDEX_MAPS`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HybridIndexConfig {
@@ -109,7 +124,7 @@ impl Default for HybridIndexConfig {
         Self {
             frag_size: 1024 * 1024 * 1024,
             max_maps: 8,
-            max_index_maps: Some(3),
+            max_index_maps: Some(INDEX_MAPS),
             max_dirty_keys: 1024,
             l0_max_entries: None,
             snapshot_written_bytes: 8 * 1024 * 1024 * 1024,
@@ -242,6 +257,17 @@ impl HybridIndexConfig {
             }
         }
         Ok(())
+    }
+
+    /// The layout of the coordinator's index WAL. Its mappings are advised
+    /// random: with every live fragment mapped, read-around on a page fault
+    /// would read up to the device's readahead for each lookup that misses the
+    /// page cache.
+    pub(crate) fn index_wal_layout(&self) -> WalLayout {
+        WalLayout {
+            random_maps: true,
+            ..self.to_native_config().wal_layout(WalKind::Index)
+        }
     }
 
     /// The native index [`Config`] this hybrid configuration describes.

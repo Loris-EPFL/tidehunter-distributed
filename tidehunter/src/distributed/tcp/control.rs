@@ -8,6 +8,7 @@
 
 use super::super::durability::DurabilityConfig;
 use super::super::durability::frontier::{Frontier, Syncer, flush_all};
+use super::super::nvmeof::live_target::Teardown;
 use super::super::storage::LogDurableProgress;
 use super::archive_retirement_wait;
 use super::durable_progress::{self, HubSender, PollIdentity, Wake};
@@ -42,9 +43,11 @@ mod storage_node;
 #[path = "control_tests.rs"]
 mod tests;
 
-/// Namespaces the deferred teardown removes per hold of the lifecycle gate;
-/// one takes about 10 ms on the CI kernel.
-const ARCHIVE_TEARDOWN_STEP: usize = 16;
+/// Namespaces the deferred teardown removes per hold of the lifecycle gate. A
+/// resolve of an exported file, a pin release and a grant take that gate, so
+/// each waits for one step, and a removal takes 7 to 45 ms. A larger step made
+/// reads miss their deadline right after a reopen.
+const ARCHIVE_TEARDOWN_STEP: usize = 1;
 const MAX_COMMANDS: usize = 64;
 const MAX_COMMAND_BYTES: usize = 256 * 1024 * 1024;
 // See `Shared::flush` for the capacity bound.
@@ -136,16 +139,20 @@ pub(super) struct ControlContext {
     /// Data-free live-control gate. Lock order: this gate, then the lifecycle
     /// gate, then the inventory, then `readers`. Fence, seal, generation trim,
     /// older-stream retirement, live read publication, live pin release and
-    /// target shutdown take it first. The scheduler orders serving retirement
-    /// against exclusive controls; it does not take this gate. Terminal
-    /// publication only `try_lock`s it and defers while it is held.
+    /// target shutdown take it first. The scheduler orders every file
+    /// retirement against exclusive controls; serving retirement does not take
+    /// this gate. Terminal publication only `try_lock`s it and defers while it
+    /// is held.
     pub(super) live_control_gate: Mutex<()>,
     /// Deferred teardown of superseded archive shards. Each worker takes the
     /// lifecycle gate then the inventory, matching the control lock order.
     pub(super) archive_revoker: Mutex<Vec<ArchiveRevokerHandle>>,
-    /// Archive shard NQNs whose deferred teardown failed and must be retried
-    /// before a retirement step can acknowledge a victim.
+    /// Archive shard NQNs whose deferred teardown failed. The next retirement
+    /// step starts their teardown again.
     pub(super) failed_archive_revoke: Mutex<Vec<String>>,
+    /// Archive shard NQNs that wait because a teardown was in flight when they
+    /// were superseded. The next retirement step starts their teardown.
+    pub(super) deferred_archive_revoke: Mutex<Vec<String>>,
     /// Background staging of the next epoch's archive shard after Seal.
     pub(super) archive_stager: Mutex<Vec<JoinHandle<Result<(), TcpError>>>>,
     /// Last background staging error, surfaced at the next archive open.
@@ -198,6 +205,10 @@ pub(super) struct ControlContext {
     /// Test hook: runs in the background stager before its first shard.
     #[cfg(test)]
     pub(super) before_stage_shard: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: runs in the next deferred teardown after its first removal,
+    /// with no gate held.
+    #[cfg(test)]
+    pub(super) after_first_teardown_step: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test hook: parks a `ResolveLiveRecords` after its file leases exist
     /// (counters incremented) and before the token is published.
     #[cfg(test)]
@@ -254,10 +265,20 @@ struct Queue {
     flush_failed: bool,
     // Stream operations between dequeue and completion/flush hand-off.
     active_appends: usize,
-    // Live exports and serving-stream retirements in flight. They exclude each
-    // other; both count in `active_appends`, so a fence or seal waits for them.
+    // Live exports and file retirements in flight. They exclude each other;
+    // both count in `active_appends`, so a fence or seal waits for them.
     active_exports: usize,
     active_retirements: usize,
+    // The older-stream ones among `active_retirements`: each holds the
+    // live-control gate in its handler.
+    active_sealed_retirements: usize,
+    // Resolves and pin releases in flight. An older-stream retirement starts
+    // only when there is none, so it cannot take the gate ahead of them.
+    active_gated: usize,
+    // Requests set aside while such a retirement runs, in arrival order: each
+    // would only park a worker on that gate, another such retirement included. They still count in `requests` and
+    // go back to the front of `work` when the last one leaves.
+    gated: VecDeque<ControlWork>,
     // An exclusive control is executing; nothing else may start.
     control_active: bool,
     /// Diagnostic: the request kind name of the exclusive control executing
@@ -635,6 +656,9 @@ impl ControlOwner {
                 active_appends: 0,
                 active_exports: 0,
                 active_retirements: 0,
+                active_sealed_retirements: 0,
+                active_gated: 0,
+                gated: VecDeque::new(),
                 control_active: false,
                 active_control: None,
                 last_blocker: None,
@@ -1075,12 +1099,16 @@ pub(super) fn is_export_request(request: &Request) -> bool {
     matches!(request, Request::OpenLiveExports { .. })
 }
 
-/// File maintenance of the serving stream and read-only file inventory. They
-/// overlap stream requests (no append ticket, no flush barrier) and never take
-/// control's exclusive slot, so writes, grants and
-/// prepared rollovers keep running while a seal or retirement syncs. Fence,
-/// seal and shutdown still wait for them as active stream work. An older
-/// sealed stream's retirement stays an exclusive lifecycle control.
+/// File retirement and read-only file inventory. They overlap stream requests
+/// and never take control's exclusive slot, so grants of published files,
+/// adoptions and durable-progress polls keep running while a retirement revokes
+/// namespaces and unlinks files. Fence, seal and shutdown still wait for them
+/// as active stream work.
+///
+/// The retirement of an older sealed stream's files also holds the live-control
+/// and lifecycle gates in its handler. Live read publication, pin release and
+/// another older-stream retirement are set aside until it ends; a grant that
+/// must first publish its file waits for it in its worker.
 pub(super) fn is_maintenance_request(request: &Request) -> bool {
     is_retirement_request(request)
         || matches!(
@@ -1091,29 +1119,56 @@ pub(super) fn is_maintenance_request(request: &Request) -> bool {
         )
 }
 
-/// Maintenance that revokes and unlinks files of the serving stream. Only this
-/// maintenance excludes live export creation; the read-only inventory,
-/// relocation and retirement file pages overlap exports like any stream work.
+/// Maintenance that revokes and unlinks WAL files, of the serving stream or of
+/// an older sealed one. Only this maintenance excludes live export creation and
+/// sealed replay pages; the read-only inventory, relocation and retirement file
+/// pages overlap them like any stream work.
 fn is_retirement_request(request: &Request) -> bool {
+    matches!(request, Request::RetireWalFiles { .. })
+}
+
+/// Retirement of an older sealed stream's files. It takes the owner-wide flush
+/// barrier, which the serving stream's retirement does not.
+fn is_sealed_retirement(request: &Request) -> bool {
     matches!(
         request,
         Request::RetireWalFiles {
             authority_epoch,
             epoch,
             ..
-        } if epoch == authority_epoch
+        } if epoch != authority_epoch
     )
+}
+
+/// Stream requests whose handler takes the live-control gate.
+fn is_gated_stream_request(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::ResolveLiveRecords { .. } | Request::ReleaseLiveEpochPin { .. }
+    )
+}
+
+/// Requests that may start beside a retirement and whose handler takes the
+/// live-control gate. A second older-stream retirement is one: admitted, it
+/// would park a worker and overtake the requests set aside before it.
+fn takes_live_control_gate(request: &Request) -> bool {
+    is_gated_stream_request(request) || is_sealed_retirement(request)
 }
 
 /// How a dequeued command holds the owner.
 #[derive(Clone, Copy)]
 enum WorkClass {
-    /// Appends, grants, adoptions and record resolution.
+    /// Appends, grants and adoptions.
     Stream,
+    /// Record resolution and pin release: stream work under the live-control
+    /// gate.
+    GatedStream,
     /// Read-only file inventory and relocation pages.
     Maintenance,
-    /// Serving-stream retirement: maintenance that revokes and unlinks files.
+    /// File retirement: maintenance that revokes and unlinks files.
     Retirement,
+    /// The same for an older sealed stream, under the live-control gate.
+    SealedRetirement,
     /// Live export creation.
     Export,
     /// Everything else: an exclusive barrier for the whole owner.
@@ -1127,9 +1182,18 @@ impl WorkClass {
     fn enter(self, queue: &mut Queue) {
         match self {
             Self::Stream | Self::Maintenance => queue.active_appends += 1,
+            Self::GatedStream => {
+                queue.active_appends += 1;
+                queue.active_gated += 1;
+            }
             Self::Retirement => {
                 queue.active_appends += 1;
                 queue.active_retirements += 1;
+            }
+            Self::SealedRetirement => {
+                queue.active_appends += 1;
+                queue.active_retirements += 1;
+                queue.active_sealed_retirements += 1;
             }
             Self::Export => {
                 queue.active_appends += 1;
@@ -1144,9 +1208,25 @@ impl WorkClass {
     fn leave(self, queue: &mut Queue) {
         match self {
             Self::Stream | Self::Maintenance => queue.active_appends -= 1,
+            Self::GatedStream => {
+                queue.active_appends -= 1;
+                queue.active_gated -= 1;
+            }
             Self::Retirement => {
                 queue.active_appends -= 1;
                 queue.active_retirements -= 1;
+            }
+            Self::SealedRetirement => {
+                queue.active_appends -= 1;
+                queue.active_retirements -= 1;
+                queue.active_sealed_retirements -= 1;
+                if queue.active_sealed_retirements == 0 {
+                    // Back to the front in arrival order. The worker that
+                    // leaves dequeues next and wakes the others.
+                    while let Some(work) = queue.gated.pop_back() {
+                        queue.work.push_front(work);
+                    }
+                }
             }
             Self::Export => {
                 queue.active_appends -= 1;
@@ -1164,9 +1244,9 @@ impl WorkClass {
 /// A read-only page of a sealed owner epoch. Its handler accepts only a
 /// `Sealed` (or abandoned) source generation, so the bytes it reads are
 /// immutable and stream work on the active epoch cannot change them. The live
-/// control gate still orders it against fence, seal and generation trim, and a
-/// trim of its own generation is an exclusive control. It therefore must not
-/// wait for active stream work before it starts.
+/// control gate still orders it against fence, seal and generation trim. It
+/// therefore does not wait for active stream work before it starts, except for
+/// a file retirement, which may unlink files of its source epoch.
 pub(super) fn is_sealed_replay_page(request: &Request) -> bool {
     matches!(request, Request::ReplayLiveWal { .. })
 }
@@ -1276,18 +1356,26 @@ impl Queue {
     /// How the front request would run now, or `None` if it must wait or the
     /// queue is empty. Stream requests overlap; the log orders their state
     /// changes. Exports overlap stream work and read-only file pages, but not a
-    /// serving retirement, and that retirement waits for an export that has not
-    /// started. Exclusive controls wait for all earlier stream, maintenance and
+    /// file retirement, and a retirement waits for an export in flight, an
+    /// older stream's also for resolves and pin releases in flight. A
+    /// sealed replay page starts beside stream work but waits for a retirement.
+    /// Other exclusive controls wait for all earlier stream, maintenance and
     /// export operations, including stream requests, and block later work until
     /// completion.
     fn runnable(&self) -> Option<WorkClass> {
         match self.work.front() {
             None => None,
             Some(_) if self.control_active => None,
+            Some(front) if is_gated_stream_request(&front.request) => Some(WorkClass::GatedStream),
             Some(front) if is_stream_request(&front.request) => Some(WorkClass::Stream),
             Some(front) if is_maintenance_request(&front.request) => {
                 if is_retirement_request(&front.request) {
-                    (self.active_exports == 0).then_some(WorkClass::Retirement)
+                    let (class, gate_free) = if is_sealed_retirement(&front.request) {
+                        (WorkClass::SealedRetirement, self.active_gated == 0)
+                    } else {
+                        (WorkClass::Retirement, true)
+                    };
+                    (self.active_exports == 0 && gate_free).then_some(class)
                 } else {
                     Some(WorkClass::Maintenance)
                 }
@@ -1295,7 +1383,9 @@ impl Queue {
             Some(front) if is_export_request(&front.request) => {
                 (self.active_retirements == 0).then_some(WorkClass::Export)
             }
-            Some(front) if is_sealed_replay_page(&front.request) => Some(WorkClass::Control),
+            Some(front) if is_sealed_replay_page(&front.request) => {
+                (self.active_retirements == 0).then_some(WorkClass::Control)
+            }
             Some(_) => (self.active_appends == 0).then_some(WorkClass::Control),
         }
     }
@@ -1303,6 +1393,18 @@ impl Queue {
     /// Wake one worker if the front can run. Otherwise remember what gates the
     /// FIFO, so that a slow request can name its head-of-line blocker.
     fn wake_for_front(&mut self, ready: &Condvar) {
+        // An exclusive control queued behind a set-aside request cannot start
+        // before it returns: the retirement holds an append ticket.
+        while self.active_sealed_retirements > 0
+            && self
+                .work
+                .front()
+                .is_some_and(|work| takes_live_control_gate(&work.request))
+        {
+            if let Some(work) = self.work.pop_front() {
+                self.gated.push_back(work);
+            }
+        }
         if self.runnable().is_some() {
             ready.notify_one();
         } else if let Some(front) = self.work.front() {
@@ -1697,7 +1799,9 @@ fn run(shared: &Shared) {
         // self-adopt an unrelated predecessor or wait for durable metadata.
         // Lifecycle controls other than pin release still drain the ordered flush queue.
         // File maintenance needs no flush: a sealed file's bytes are already
-        // covered by the WAL root's synced end.
+        // covered by the WAL root's synced end. The retirement of an older
+        // sealed stream still takes it, on its own worker: only its scheduling
+        // differs from the other exclusive controls.
         // Live export creation reads file names and inodes and grants no
         // bytes: an owner-wide flush would only delay a read. So despite its
         // name, `read_owned_barrier` means "takes no owner-wide flush".
@@ -1723,7 +1827,7 @@ fn run(shared: &Shared) {
             | Request::StatsDetailed
             | Request::PartitionStats
             | Request::LiveTargetStats => true,
-            request => is_maintenance_request(request),
+            request => is_maintenance_request(request) && !is_sealed_retirement(request),
         };
         let (barrier_ok, barrier_wait_ns, barrier_expired) = if read_owned_barrier {
             (true, 0, false)
@@ -1925,26 +2029,31 @@ impl ControlContext {
         }
         self.inventory.lock().active(epoch)
     }
-    /// Queue the deferred teardown of superseded archive shards. Does not
-    /// join earlier workers, so ArchiveReady is never delayed by a previous
-    /// teardown. A spawn failure keeps the NQNs for the next retirement retry.
-    fn reap_finished_revokers(&self) {
+    /// Join the teardowns that ended and keep what failed for a retry. Returns
+    /// whether one panicked, which poisons the owner.
+    fn reap_finished_revokers(&self) -> bool {
         let mut handles = self.archive_revoker.lock();
+        let mut panicked = false;
         let mut index = 0;
         while index < handles.len() {
             if handles[index].is_finished() {
                 let handle = handles.remove(index);
                 match handle.join() {
                     Ok(Ok(())) => {}
-                    Ok(Err((pending, _))) => {
+                    Ok(Err((pending, error))) => {
+                        eprintln!("warning: deferred archive teardown failed: {error}");
                         self.failed_archive_revoke.lock().extend(pending);
                     }
-                    Err(_) => self.poison_readers(),
+                    Err(_) => {
+                        self.poison_readers();
+                        panicked = true;
+                    }
                 }
             } else {
                 index += 1;
             }
         }
+        panicked
     }
 
     fn reap_finished_stagers(&self) {
@@ -1969,22 +2078,29 @@ impl ControlContext {
         *self.archive_stager_epoch.lock() = None;
     }
 
+    /// Queue the deferred teardown of superseded archive shards. Does not
+    /// join earlier workers, so ArchiveReady is never delayed by a previous
+    /// teardown. A spawn failure keeps the NQNs for the next retirement retry.
+    /// Behind a teardown in flight they are deferred.
     fn spawn_archive_revoke(&self, pending: Vec<String>) {
         self.reap_finished_revokers();
         // At most one revoker in flight; a later batch waits for the next
-        // retirement retry instead of spawning another worker.
+        // retirement step instead of spawning another worker.
         if !self.archive_revoker.lock().is_empty() {
-            self.failed_archive_revoke.lock().extend(pending);
+            self.deferred_archive_revoke.lock().extend(pending);
             return;
         }
         let inventory = self.inventory.clone();
         let lifecycle = self.lifecycle.clone();
         let worker_pending = pending.clone();
+        #[cfg(test)]
+        let mut after_first_step = self.after_first_teardown_step.lock().take();
         match thread::Builder::new()
             .name("archive-revoker".into())
             // The gates are released after each step, so a grant or a
             // publication of the new epoch waits for one step at most.
             .spawn(move || {
+                let mut teardown = Teardown::new(&worker_pending);
                 loop {
                     let mut lifecycle = lifecycle.lock();
                     let mut inventory = inventory.lock();
@@ -1992,7 +2108,7 @@ impl ControlContext {
                         return Ok(());
                     };
                     let step = inventory
-                        .released(|| target.teardown_step(&worker_pending, ARCHIVE_TEARDOWN_STEP));
+                        .released(|| target.teardown_step(&mut teardown, ARCHIVE_TEARDOWN_STEP));
                     match step {
                         Ok(true) => return Ok(()),
                         Ok(false) => {}
@@ -2000,6 +2116,10 @@ impl ControlContext {
                     }
                     drop(inventory);
                     parking_lot::MutexGuard::unlock_fair(lifecycle);
+                    #[cfg(test)]
+                    if let Some(hook) = after_first_step.take() {
+                        hook();
+                    }
                 }
             }) {
             Ok(handle) => self.archive_revoker.lock().push(handle),
@@ -2090,10 +2210,29 @@ impl ControlContext {
         *self.archive_stager_epoch.lock() = None;
     }
 
-    /// Wait for every deferred archive teardown and retry any failed one.
-    /// Returns a typed error until the teardown succeeds, so a retirement
-    /// step that can free a sealed file refuses while an old archive shard
-    /// still exports it.
+    /// The deferred teardown, as a retirement step meets it. The step never
+    /// waits for one, which takes one removal per superseded namespace while
+    /// everything behind the step waits: it removes the superseded exports of
+    /// its own files before it unlinks them (`revoke_unpublished_file`). Once
+    /// none is in flight, the step starts the failed and the deferred ones
+    /// beside itself.
+    fn settle_archive_revoker(&self) -> Result<(), TcpError> {
+        if self.reap_finished_revokers() {
+            return Err(TcpError::new("archive revoker panicked; restart required"));
+        }
+        if !self.archive_revoker.lock().is_empty() {
+            return Ok(());
+        }
+        let mut pending = std::mem::take(&mut *self.failed_archive_revoke.lock());
+        pending.append(&mut self.deferred_archive_revoke.lock());
+        if !pending.is_empty() {
+            self.spawn_archive_revoke(pending);
+        }
+        Ok(())
+    }
+
+    /// Wait for every deferred archive teardown, and run the failed and the
+    /// deferred ones. Returns a typed error until they succeed.
     pub(super) fn join_archive_revoker(&self) -> Result<(), TcpError> {
         let handles = std::mem::take(&mut *self.archive_revoker.lock());
         let mut first_error = None;
@@ -2114,7 +2253,8 @@ impl ControlContext {
             self.poison_readers();
             return Err(TcpError::new("archive revoker panicked; restart required"));
         }
-        let failed = std::mem::take(&mut *self.failed_archive_revoke.lock());
+        let mut failed = std::mem::take(&mut *self.failed_archive_revoke.lock());
+        failed.append(&mut self.deferred_archive_revoke.lock());
         if !failed.is_empty() {
             let mut lifecycle = self.lifecycle.lock();
             let mut inventory = self.inventory.lock();
@@ -2286,15 +2426,7 @@ impl ControlContext {
         if size.is_ok_and(|size| size <= limit as u64) {
             return Ok(response);
         }
-        let released = {
-            let mut lifecycle = self.lifecycle.lock();
-            NodeInventory::release_live_pin(
-                &mut self.inventory.lock(),
-                lifecycle.as_mut(),
-                epoch,
-                token,
-            )
-        };
+        let released = NodeInventory::release_live_pin(&mut self.inventory.lock(), epoch, token);
         if let Err(error) = released {
             self.poison_readers();
             return Err(error);
@@ -2628,17 +2760,14 @@ impl ControlContext {
         _drain_log: impl FnOnce(&Arc<super::super::storage::PartitionLog>) -> Result<(), TcpError>,
     ) -> Result<Response, TcpError> {
         if let Request::ReleaseLiveEpochPin { epoch, token } = &request {
+            // No lifecycle gate, as for a lease of exported files: a release
+            // only removes a pin, and the pin checks it could pass by either
+            // hold the live-control gate or closed the file's counter.
             let (result, failed) = {
                 let _gate = self.live_control_gate.lock();
-                let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
                 let result = if inventory.live_pins.contains_key(token) {
-                    NodeInventory::release_live_pin(
-                        &mut inventory,
-                        lifecycle.as_mut(),
-                        *epoch,
-                        *token,
-                    )
+                    NodeInventory::release_live_pin(&mut inventory, *epoch, *token)
                 } else {
                     Err(TcpError::new(
                         "unknown live epoch pin; outcome may be unknown",
@@ -2741,9 +2870,9 @@ impl ControlContext {
                 victims,
                 proofs,
             } => {
+                self.settle_archive_revoker()?;
                 let _gate = self.live_control_gate.lock();
                 self.join_archive_stager();
-                self.join_archive_revoker()?;
                 let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
                 NodeInventory::invalidate_staged_archive(&mut inventory, &mut lifecycle)?;
@@ -2780,9 +2909,9 @@ impl ControlContext {
                 identities,
                 map_revision,
             } => {
+                self.settle_archive_revoker()?;
                 let _gate = self.live_control_gate.lock();
                 self.join_archive_stager();
-                self.join_archive_revoker()?;
                 let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
                 NodeInventory::invalidate_staged_archive(&mut inventory, &mut lifecycle)?;
@@ -3080,7 +3209,7 @@ impl ControlContext {
                     return Err(TcpError::new("retirement of a future stream"));
                 }
                 if epoch == authority_epoch {
-                    // The scheduler counts serving retirement as active stream
+                    // The scheduler counts a retirement as active stream
                     // work. Fence, Seal and target shutdown wait for that work
                     // to finish. Do not block live read publication here: the
                     // coordinator has drained the victims, whose pins are
@@ -3102,9 +3231,9 @@ impl ControlContext {
                         "older sealed stream retirement takes no Exact witness",
                     ));
                 }
+                self.settle_archive_revoker()?;
                 let _gate = self.live_control_gate.lock();
                 self.join_archive_stager();
-                self.join_archive_revoker()?;
                 let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
                 NodeInventory::invalidate_staged_archive(&mut inventory, &mut lifecycle)?;

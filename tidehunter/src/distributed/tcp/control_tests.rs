@@ -97,6 +97,127 @@ fn live_poll() -> Request {
     }
 }
 
+/// A queue holding `request` at its front while `retirements` file
+/// retirements run.
+fn queued_beside(request: Request, retirements: usize) -> Queue {
+    let (completed, _) = mpsc::sync_channel(1);
+    Queue {
+        work: VecDeque::from([ControlWork {
+            id: 1,
+            session: 0,
+            request,
+            limits: TcpLimits::default(),
+            measured: false,
+            queued: None,
+            submitted: None,
+            charge: 1,
+            completed,
+            progress: None,
+        }]),
+        requests: 1,
+        bytes: 1,
+        stopped: false,
+        flush_failed: false,
+        active_appends: retirements,
+        active_exports: 0,
+        active_retirements: retirements,
+        active_sealed_retirements: 0,
+        active_gated: 0,
+        gated: VecDeque::new(),
+        control_active: false,
+        active_control: None,
+        last_blocker: None,
+    }
+}
+
+/// While a file retirement runs, of the serving stream or of an older sealed
+/// one, the active stream's work, read-only file pages and another retirement
+/// start. Export creation, sealed replay pages and lifecycle controls wait.
+#[test]
+fn a_retirement_holds_back_only_exports_replay_pages_and_lifecycle_controls() {
+    let retire = |epoch| Request::RetireWalFiles {
+        authority_epoch: 3,
+        epoch,
+        files: Vec::new(),
+        witness: None,
+    };
+    let replay = || Request::ReplayLiveWal {
+        authority_epoch: 3,
+        source_epoch: 1,
+        from: live_wire::ReplayCursor::at(0),
+        limit: 1,
+        require_end: 0,
+    };
+    let beside = [
+        Request::lease(3),
+        Request::PreleaseLiveExtent {
+            epoch: 3,
+            after: [1; 16],
+        },
+        Request::AdoptLiveExtent {
+            epoch: 3,
+            token: [1; 16],
+            through: 0,
+            close: false,
+        },
+        Request::DurableProgress {
+            authority_epoch: 3,
+            epoch: 3,
+            after: 0,
+            max_wait_ms: 0,
+            sync: false,
+        },
+        Request::RetirementFiles {
+            authority_epoch: 3,
+            epoch: 1,
+            after: None,
+            limit: 1,
+        },
+        retire(1),
+        retire(3),
+    ];
+    for request in beside {
+        let name = request_kind_name(&request);
+        assert!(
+            queued_beside(request, 1).runnable().is_some(),
+            "{name} waited for a retirement"
+        );
+    }
+    let held_back = [
+        Request::OpenLiveExports { authority_epoch: 3 },
+        replay(),
+        Request::Fence {
+            epoch: 4,
+            starts: Vec::new(),
+            unsynced_bytes: 0,
+        },
+        Request::Seal { epoch: 3 },
+        Request::ShutdownLiveTarget { epoch: 3 },
+    ];
+    for request in held_back {
+        let name = request_kind_name(&request);
+        assert!(
+            queued_beside(request, 1).runnable().is_none(),
+            "{name} started beside a retirement"
+        );
+    }
+    // With no retirement in flight an older stream's runs at once, and so does
+    // a replay page.
+    assert!(matches!(
+        queued_beside(retire(1), 0).runnable(),
+        Some(WorkClass::SealedRetirement)
+    ));
+    assert!(queued_beside(replay(), 0).runnable().is_some());
+    // A resolve or pin release in flight goes to the gate before an older
+    // stream's retirement; the serving stream's takes no gate.
+    for (epoch, starts) in [(1, false), (3, true)] {
+        let mut queue = queued_beside(retire(epoch), 0);
+        queue.active_appends = 1;
+        queue.active_gated = 1;
+        assert_eq!(queue.runnable().is_some(), starts, "epoch {epoch}");
+    }
+}
+
 /// An exclusive control leaves two stream requests runnable. The worker that
 /// dequeues the first wakes another for the second, so the second completes
 /// while the first is still paused.
@@ -121,9 +242,12 @@ fn a_dequeue_wakes_a_worker_for_the_next_runnable_request() {
     receive(&completions, 1);
     receive(&completions, 2);
     third_entered.recv_timeout(PROGRESS_CAP).unwrap();
-    receive(&completions, 4);
+    // Requests 3 and 4 are on two workers. The one that reaches the hook first
+    // is paused, whichever it is, and the other completes meanwhile.
+    let other = completions.recv_timeout(PROGRESS_CAP).unwrap().id;
+    assert!([3, 4].contains(&other), "request {other} completed");
     release_third.send(()).unwrap();
-    receive(&completions, 3);
+    receive(&completions, if other == 3 { 4 } else { 3 });
     live_fencing::shutdown(&node, 1);
 }
 
@@ -1307,7 +1431,7 @@ pub(super) mod live_fencing {
                         files: vec![lease.into_read_pin()],
                     },
                 );
-                NodeInventory::release_live_pin(inventory, slot.as_mut(), 1, token).unwrap();
+                NodeInventory::release_live_pin(inventory, 1, token).unwrap();
                 assert!(!inventory.live_pins.contains_key(&token));
                 let target = slot.as_mut().unwrap();
                 assert_eq!(
@@ -1801,6 +1925,290 @@ pub(super) mod live_fencing {
         shutdown(&node, 1);
     }
 
+    /// Retiring the files of older sealed streams stops none of the active
+    /// stream's work, with two generations asked for; export creation still
+    /// waits, and the second retirement does not overtake a gated request.
+    /// An owner that ran it as an exclusive control held every adoption back
+    /// for as long as the namespaces and files took to go.
+    #[test]
+    fn older_stream_retirements_do_not_hold_back_the_active_stream() {
+        use crate::distributed::storage::{LivePausePoint, RetireProof};
+
+        let temp = tempdir::TempDir::new("sealed-retirement-overlap").unwrap();
+        let (config, node) = open_live(temp.path());
+        leased_history(&node, &config, 1);
+        let older = lease(&node, 2);
+        adopt_leased_frame(&node, &config, &older, 0, older.extent.start);
+        fence_prepared(&node, 3);
+        let active = lease(&node, 3);
+
+        let retire = |epoch| Request::RetireWalFiles {
+            authority_epoch: 3,
+            epoch,
+            files: vec![RetireProof {
+                file_start: 0,
+                inode: None,
+                seal_generation: None,
+            }],
+            witness: None,
+        };
+        // Held inside the handler, with the live-control and lifecycle gates.
+        let (entered, resume) = node
+            .sealed_log_for_test(1)
+            .pause_live(LivePausePoint::RetirementPersistenceLocked);
+        let (first_done, first) = mpsc::sync_channel(1);
+        assert!(command(&node, 1, retire(1), 4096, &first_done).is_ok());
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
+        // Pin releases take the gate the retirement holds. Admitted to workers,
+        // with a second retirement they would leave none for the adoption.
+        let release = || Request::ReleaseLiveEpochPin {
+            epoch: 3,
+            token: [7; 16],
+        };
+        let (release_done, released) = mpsc::sync_channel(3);
+        assert!(command(&node, 4, release(), 1, &release_done).is_ok());
+        let (second_done, second) = mpsc::sync_channel(1);
+        assert!(command(&node, 2, retire(2), 4096, &second_done).is_ok());
+        for id in 5..7 {
+            assert!(command(&node, id, release(), 1, &release_done).is_ok());
+        }
+
+        adopt_leased_frame(&node, &config, &active, 0, active.extent.start);
+        let Response::DurableProgress(_) = extent_exchange(
+            &node,
+            Request::DurableProgress {
+                authority_epoch: 3,
+                epoch: 3,
+                after: 0,
+                max_wait_ms: 0,
+                sync: false,
+            },
+        ) else {
+            panic!("expected durable progress")
+        };
+        let Response::LiveLeased(_) = extent_exchange(
+            &node,
+            Request::PreleaseLiveExtent {
+                epoch: 3,
+                after: active.extent.token,
+            },
+        ) else {
+            panic!("expected a prelease")
+        };
+
+        let (export_done, export) = mpsc::sync_channel(1);
+        assert!(
+            command(
+                &node,
+                3,
+                Request::OpenLiveExports { authority_epoch: 3 },
+                4096,
+                &export_done,
+            )
+            .is_ok()
+        );
+        {
+            let queue = node.control.shared.queue.lock();
+            assert_eq!(queue.active_retirements, 1);
+            assert_eq!(
+                queue.gated.iter().map(|work| work.id).collect::<Vec<_>>(),
+                [4, 2, 5, 6],
+                "gated requests keep their arrival order"
+            );
+            assert!(
+                queue.work.iter().any(|work| work.id == 3),
+                "an export started beside a retirement"
+            );
+        }
+
+        resume.send(()).unwrap();
+        for (id, done) in [(1, first), (2, second)] {
+            assert!(matches!(
+                receive(&done, id).response.unwrap(),
+                Response::Retired(RetirementOutcome::Completed)
+            ));
+        }
+        assert!(matches!(
+            receive(&export, 3).response.unwrap(),
+            Response::LiveExports(_)
+        ));
+        // Served after the retirements: no pin has that token.
+        for _ in 4..7 {
+            let completion = released.recv_timeout(PROGRESS_CAP).unwrap();
+            assert!(completion.response.is_err());
+        }
+        shutdown(&node, 3);
+    }
+
+    /// A resolve or pin release already on a worker reaches the live-control
+    /// gate before an older stream's retirement that arrives after it.
+    #[test]
+    fn an_older_stream_retirement_starts_after_the_gated_requests_in_flight() {
+        use crate::distributed::storage::RetireProof;
+
+        let temp = tempdir::TempDir::new("sealed-retirement-after-release").unwrap();
+        let (config, node) = open_live(temp.path());
+        leased_history(&node, &config, 1);
+        // Held on its worker, before it takes the gate.
+        let (entered, resume) = node.control.pause_next_stream_request();
+        let (release_done, released) = mpsc::sync_channel(1);
+        let release = Request::ReleaseLiveEpochPin {
+            epoch: 2,
+            token: [7; 16],
+        };
+        assert!(command(&node, 1, release, 1, &release_done).is_ok());
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
+        let (retired_done, retired) = mpsc::sync_channel(1);
+        let retire = Request::RetireWalFiles {
+            authority_epoch: 2,
+            epoch: 1,
+            files: vec![RetireProof {
+                file_start: 0,
+                inode: None,
+                seal_generation: None,
+            }],
+            witness: None,
+        };
+        assert!(command(&node, 2, retire, 4096, &retired_done).is_ok());
+        {
+            let queue = node.control.shared.queue.lock();
+            assert!(
+                queue.work.iter().any(|work| work.id == 2) && queue.runnable().is_none(),
+                "the retirement started ahead of a pin release in flight"
+            );
+        }
+        resume.send(()).unwrap();
+        assert!(receive(&released, 1).response.is_err());
+        assert!(matches!(
+            receive(&retired, 2).response.unwrap(),
+            Response::Retired(RetirementOutcome::Completed)
+        ));
+        shutdown(&node, 2);
+    }
+
+    /// Two sealed older streams, the retirement of the first held inside its
+    /// handler, and behind it set aside in this order: a pin release, the
+    /// second stream's retirement, another pin release (request ids 4, 2, 5
+    /// behind 1). Returns what resumes the first and the one channel all
+    /// replies go to, which has room for a duplicate.
+    fn set_aside_behind_an_older_retirement(
+        config: &NodeConfig,
+        node: &StorageNode,
+    ) -> (
+        mpsc::SyncSender<()>,
+        mpsc::SyncSender<reactor::WorkCompletion>,
+        mpsc::Receiver<reactor::WorkCompletion>,
+    ) {
+        use crate::distributed::storage::{LivePausePoint, RetireProof};
+
+        leased_history(node, config, 1);
+        let older = lease(node, 2);
+        adopt_leased_frame(node, config, &older, 0, older.extent.start);
+        fence_prepared(node, 3);
+        let retire = |epoch| Request::RetireWalFiles {
+            authority_epoch: 3,
+            epoch,
+            files: vec![RetireProof {
+                file_start: 0,
+                inode: None,
+                seal_generation: None,
+            }],
+            witness: None,
+        };
+        let release = || Request::ReleaseLiveEpochPin {
+            epoch: 3,
+            token: [7; 16],
+        };
+        let (entered, resume) = node
+            .sealed_log_for_test(1)
+            .pause_live(LivePausePoint::RetirementPersistenceLocked);
+        let (done, completions) = mpsc::sync_channel(16);
+        assert!(command(node, 1, retire(1), 4096, &done).is_ok());
+        entered.recv_timeout(PROGRESS_CAP).unwrap();
+        assert!(command(node, 4, release(), 1, &done).is_ok());
+        assert!(command(node, 2, retire(2), 4096, &done).is_ok());
+        assert!(command(node, 5, release(), 1, &done).is_ok());
+        let gated: Vec<u64> = node
+            .control
+            .shared
+            .queue
+            .lock()
+            .gated
+            .iter()
+            .map(|work| work.id)
+            .collect();
+        assert_eq!(gated, [4, 2, 5], "the requests behind the retirement");
+        (resume, done, completions)
+    }
+
+    /// A fence that queues behind set-aside requests replies after all of
+    /// them: they go back ahead of it, in the order they arrived.
+    #[test]
+    fn a_fence_behind_set_aside_requests_replies_after_them() {
+        let temp = tempdir::TempDir::new("fence-behind-set-aside").unwrap();
+        let (config, node) = open_live(temp.path());
+        let (resume, done, completions) = set_aside_behind_an_older_retirement(&config, &node);
+        let fence = Request::Fence {
+            epoch: 4,
+            starts: Vec::new(),
+            unsynced_bytes: 0,
+        };
+        assert!(command(&node, 6, fence, 1, &done).is_ok());
+        {
+            let queue = node.control.shared.queue.lock();
+            assert!(
+                queue.work.iter().map(|work| work.id).eq([6]) && queue.runnable().is_none(),
+                "the fence started beside an older stream's retirement"
+            );
+        }
+        resume.send(()).unwrap();
+        // Each of these starts only when the one before it has left, so the
+        // order of the replies is the order of the queue.
+        for (id, succeeds) in [(1, true), (4, false), (2, true), (5, false), (6, true)] {
+            let response = receive(&completions, id).response;
+            assert_eq!(response.is_ok(), succeeds, "request {id}");
+        }
+        wait_prepared(&node.log_for_test(4), 1);
+        shutdown(&node, 4);
+    }
+
+    /// Dropping the control owner while requests are set aside answers each
+    /// of them once: the worker that ends the retirement serves them before it
+    /// stops.
+    #[test]
+    fn dropping_the_owner_answers_every_set_aside_request_once() {
+        let temp = tempdir::TempDir::new("drop-with-set-aside").unwrap();
+        let (config, node) = open_live(temp.path());
+        let (resume, done, completions) = set_aside_behind_an_older_retirement(&config, &node);
+        let shared = Arc::clone(&node.control.shared);
+        let dropping = std::thread::spawn(move || drop(node));
+        // The drop has told the workers to stop and now joins them.
+        let deadline = Instant::now() + PROGRESS_CAP;
+        while !shared.queue.lock().stopped {
+            assert!(
+                Instant::now() < deadline,
+                "the drop never stopped the queue"
+            );
+            std::thread::yield_now();
+        }
+        resume.send(()).unwrap();
+        dropping.join().unwrap();
+        drop(shared);
+        drop(done);
+        let mut answered = Vec::new();
+        loop {
+            match completions.recv_timeout(PROGRESS_CAP) {
+                Ok(completion) => answered.push(completion.id),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("a request is still held after the drop: {answered:?}")
+                }
+            }
+        }
+        answered.sort_unstable();
+        assert_eq!(answered, [1, 2, 4, 5], "each request once after the drop");
+    }
+
     #[test]
     fn permanent_owner_resolves_active_record_resolution() {
         let temp = tempdir::TempDir::new("permanent-controls").unwrap();
@@ -1842,7 +2250,7 @@ pub(super) mod live_fencing {
 
     /// Write one single-batch frame at `offset` of the open leased extent and
     /// adopt it without closing the extent; returns the adopted receipt.
-    fn adopt_leased_frame(
+    pub(in crate::distributed::tcp::control) fn adopt_leased_frame(
         node: &StorageNode,
         config: &NodeConfig,
         leased: &LiveLeased,
@@ -1877,7 +2285,10 @@ pub(super) mod live_fencing {
         }
     }
 
-    fn lease(node: &StorageNode, epoch: u64) -> LiveLeased {
+    pub(in crate::distributed::tcp::control) fn lease(
+        node: &StorageNode,
+        epoch: u64,
+    ) -> LiveLeased {
         let Response::LiveLeased(leased) = extent_exchange(node, Request::lease(epoch)) else {
             panic!("expected lease")
         };
@@ -3232,6 +3643,8 @@ fn max_reads_and_live_resolution_follow_the_negotiated_limit() {
 
 #[path = "control_tests/lifetime_export_tests.rs"]
 mod lifetime_export_tests;
+#[path = "control_tests/teardown_tests.rs"]
+mod teardown_tests;
 
 /// Releasing a read pin drops in-memory file counters and appends no data, so
 /// it must not join the owner-wide flush barrier. With the syncer parked the
@@ -3435,7 +3848,7 @@ fn consecutive_archive_opens_replace_previous_archive() {
 }
 
 #[test]
-fn ack_archive_retirement_waits_for_deferred_archive_teardown() {
+fn an_archive_ack_does_not_wait_for_the_deferred_teardown() {
     let temp = tempdir::TempDir::new("archive-retire-wait").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
@@ -3446,52 +3859,31 @@ fn ack_archive_retirement_waits_for_deferred_archive_teardown() {
         Ok(())
     });
     node.set_archive_revoker_for_test(handle);
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-    let request_node = node.clone();
-    let request = std::thread::spawn(move || {
-        let (completed, completions) = mpsc::sync_channel(1);
-        assert!(
-            command(
-                &request_node,
-                1,
-                Request::AckArchiveRetirement {
-                    epoch: 1,
-                    request_id: 1,
-                    identities: Vec::new(),
-                    map_revision: 1,
-                },
-                4096,
-                &completed,
-            )
-            .is_ok()
-        );
-        let completion = receive(&completions, 1);
-        done_tx.send(completion.response).unwrap();
-    });
     entered_rx
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("archive revoker started");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !node.archive_revoker_taken_for_test() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "AckArchiveRetirement did not take the archive revoker handle"
-        );
-        std::thread::yield_now();
-    }
+    let (completed, completions) = mpsc::sync_channel(1);
     assert!(
-        done_rx.try_recv().is_err(),
-        "AckArchiveRetirement completed before the deferred teardown finished"
+        command(
+            &node,
+            1,
+            Request::AckArchiveRetirement {
+                epoch: 1,
+                request_id: 1,
+                identities: Vec::new(),
+                map_revision: 1,
+            },
+            4096,
+            &completed,
+        )
+        .is_ok()
     );
-    release_tx.send(()).unwrap();
-    let response = done_rx
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("AckArchiveRetirement completed after the deferred teardown");
+    // An exclusive control: everything behind it waits as long as it does.
     assert!(
-        response.is_err(),
+        receive(&completions, 1).response.is_err(),
         "AckArchiveRetirement without an open archive must return an error"
     );
-    request.join().unwrap();
+    release_tx.send(()).unwrap();
     live_fencing::shutdown(&node, 1);
 }
 
@@ -3746,94 +4138,6 @@ fn staging_failure_does_not_quarantine_the_owner() {
     };
     assert_eq!(ready.epoch, 2);
     live_fencing::shutdown(&node, 2);
-}
-
-#[test]
-fn failed_deferred_teardown_refuses_retirement_and_retries() {
-    let temp = tempdir::TempDir::new("archive-retire-fail").unwrap();
-    let (_, node) = live_fencing::open_live(temp.path());
-    let Response::LiveLeased(_) = live_fencing::extent_exchange(&node, Request::lease(1)) else {
-        panic!("expected lease");
-    };
-    assert!(matches!(
-        live_fencing::extent_exchange(&node, Request::Seal { epoch: 1 }),
-        Response::Sealed
-    ));
-    node.join_archive_stager_for_test();
-    let staged = staged_archive_nqns(&node);
-    assert_eq!(staged.len(), 1, "seal must stage one archive shard");
-    let staged_nqn = staged[0].clone();
-    let handle = std::thread::spawn(move || {
-        Err((vec![staged_nqn], TcpError::new("injected teardown failure")))
-    });
-    node.set_archive_revoker_for_test(handle);
-    node.with_live_target(|target| {
-        target.set_configfs_hook(Box::new(|_| {
-            Err(io::Error::other("injected teardown failure"))
-        }));
-    });
-    let (completed, completions) = mpsc::sync_channel(1);
-    assert!(
-        command(
-            &node,
-            1,
-            Request::AckArchiveRetirement {
-                epoch: 1,
-                request_id: 1,
-                identities: Vec::new(),
-                map_revision: 1,
-            },
-            4096,
-            &completed,
-        )
-        .is_ok()
-    );
-    let completion = receive(&completions, 1);
-    let error = match completion.response {
-        Ok(_) => panic!("retirement must refuse while the deferred teardown fails"),
-        Err(error) => error,
-    };
-    assert!(
-        error.to_string().contains("injected teardown failure"),
-        "retirement must report the teardown cause: {error}"
-    );
-    // Clear the hook: the next attempt retries the teardown, succeeds, and
-    // reaches the normal archive-not-open path.
-    node.with_live_target(|target| target.set_configfs_hook(Box::new(|_| Ok(()))));
-    let (completed, completions) = mpsc::sync_channel(1);
-    assert!(
-        command(
-            &node,
-            2,
-            Request::AckArchiveRetirement {
-                epoch: 1,
-                request_id: 1,
-                identities: Vec::new(),
-                map_revision: 1,
-            },
-            4096,
-            &completed,
-        )
-        .is_ok()
-    );
-    let completion = receive(&completions, 2);
-    let error = match completion.response {
-        Ok(_) => panic!("no archive is open for epoch 1"),
-        Err(error) => error,
-    };
-    assert!(
-        error.to_string().contains("archive snapshot is not open"),
-        "the retry must reach the normal archive-not-open path: {error}"
-    );
-    assert!(
-        !temp
-            .path()
-            .join("configfs/subsystems")
-            .join(&staged[0])
-            .exists(),
-        "the retried teardown must remove the staged shard"
-    );
-    live_fencing::shutdown(&node, 1);
 }
 
 #[test]
@@ -4721,9 +5025,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             error.to_string().contains("injected crash") || error.to_string().contains("Invalid"),
             "step {step} did not reach the injected crash: {error}"
         );
-        node.inventory
-            .lock()
-            .save_live_target_marker()
+        node.with_lifecycle(|inventory, slot| inventory.save_live_target_marker(slot))
             .expect("the target marker must persist for reopen");
         drop(node);
         let reopened = live_fencing::reopen_live(temp.path(), config);
@@ -5368,9 +5670,7 @@ fn archive_retirement_owner_restart_completes_cleanup() {
         .root
         .join(format!("epoch_{:016x}", entry.generation))
         .join(format!("wal_{:016x}", entry.file_index));
-    node.inventory
-        .lock()
-        .save_live_target_marker()
+    node.with_lifecycle(|inventory, slot| inventory.save_live_target_marker(slot))
         .expect("the target marker must persist for reopen");
     drop(node);
     let reopened = live_fencing::reopen_live(temp.path(), config);
@@ -5538,9 +5838,7 @@ fn archive_retirement_crash_after_root_install_cleans_up_on_restart() {
             .contains("injected seal or retirement crash"),
         "the root install crash must be injected: {error}"
     );
-    node.inventory
-        .lock()
-        .save_live_target_marker()
+    node.with_lifecycle(|inventory, slot| inventory.save_live_target_marker(slot))
         .expect("the target marker must persist for reopen");
     drop(node);
     let reopened = live_fencing::reopen_live(temp.path(), config.clone());
@@ -6211,9 +6509,7 @@ fn archive_retirement_post_restart_stale_requests_return_not_found() {
         panic!("expected epoch-2 lease");
     };
     node.stop_file_preparers_for_test();
-    node.inventory
-        .lock()
-        .save_live_target_marker()
+    node.with_lifecycle(|inventory, slot| inventory.save_live_target_marker(slot))
         .expect("the target marker must persist for reopen");
     drop(node);
     let reopened = live_fencing::reopen_live(temp.path(), config);

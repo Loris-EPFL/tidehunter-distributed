@@ -1435,6 +1435,7 @@ impl StorageNode {
             live_control_gate: Mutex::new(()),
             archive_revoker: Mutex::new(Vec::new()),
             failed_archive_revoke: Mutex::new(Vec::new()),
+            deferred_archive_revoke: Mutex::new(Vec::new()),
             archive_stager: Mutex::new(Vec::new()),
             failed_archive_stage: Mutex::new(None),
             archive_stager_epoch: Arc::new(Mutex::new(None)),
@@ -1461,6 +1462,8 @@ impl StorageNode {
             before_replay_live_wal: Mutex::new(None),
             #[cfg(test)]
             before_stage_shard: Mutex::new(None),
+            #[cfg(test)]
+            after_first_teardown_step: Mutex::new(None),
             #[cfg(test)]
             before_publish_live_leases: Mutex::new(None),
             #[cfg(test)]
@@ -1864,6 +1867,12 @@ impl StorageNode {
     }
 
     #[cfg(test)]
+    pub(crate) fn archive_revoker_finished_for_test(&self) -> bool {
+        let handles = self.control_context.archive_revoker.lock();
+        handles.iter().all(|handle| handle.is_finished())
+    }
+
+    #[cfg(test)]
     pub(crate) fn archive_revoker_taken_for_test(&self) -> bool {
         self.control_context.archive_revoker.lock().is_empty()
     }
@@ -1907,6 +1916,11 @@ impl StorageNode {
     #[cfg(test)]
     pub(crate) fn set_before_stage_shard_hook(&self, hook: Box<dyn FnOnce() + Send>) {
         *self.control_context.before_stage_shard.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_first_teardown_step_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.control_context.after_first_teardown_step.lock() = Some(hook);
     }
 
     #[cfg(test)]

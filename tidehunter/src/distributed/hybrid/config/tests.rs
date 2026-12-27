@@ -3,14 +3,19 @@
 use super::HybridIndexConfig;
 use crate::compressed_batch::BatchCodec;
 use crate::config::Config;
+use crate::context::ReadType;
+use crate::metrics::Metrics;
+use crate::wal::layout::WalKind;
+use crate::wal::position::{WalFileId, WalPosition};
+use crate::wal::{PreparedWalWrite, Wal, WalWriter};
 use std::time::Duration;
 
 #[test]
-fn defaults_are_suis_production_values() {
+fn defaults_are_suis_production_values_but_the_index_window() {
     let config = HybridIndexConfig::default();
     assert_eq!(config.frag_size, 1024 * 1024 * 1024);
     assert_eq!(config.max_maps, 8);
-    assert_eq!(config.max_index_maps, Some(3));
+    assert_eq!(config.max_index_maps, Some(1024));
     assert_eq!(config.max_dirty_keys, 1024);
     assert_eq!(config.snapshot_written_bytes, 8 * 1024 * 1024 * 1024);
     assert_eq!(
@@ -29,6 +34,126 @@ fn defaults_are_suis_production_values() {
     assert!(config.metrics_enabled);
     assert_eq!(config.memory_gauge_interval_secs, 0);
     assert!(!config.batch_compression_requested());
+}
+
+/// With the default window a lookup reads every live index fragment through
+/// its mapping: while the writer advances, after a reopen and after further
+/// writes. A deleted file loses its maps.
+#[test]
+fn the_default_index_window_keeps_live_fragments_mapped() {
+    // Four frames of 1,000 bytes fill a fragment, four fragments a file.
+    const FRAGMENT: u64 = 4096;
+    let layout = HybridIndexConfig {
+        frag_size: FRAGMENT,
+        wal_file_size: 4 * FRAGMENT,
+        ..HybridIndexConfig::default()
+    }
+    .index_wal_layout();
+    let dir = tempdir::TempDir::new("hybrid-index-maps").unwrap();
+    let write = |writer: &WalWriter, frames: usize| -> Vec<WalPosition> {
+        let positions = (0..frames)
+            .map(|_| {
+                writer
+                    .write(&PreparedWalWrite::new(&vec![7u8; 1000]))
+                    .unwrap()
+                    .into_wal_position()
+            })
+            .collect();
+        // The mapper has handled every finalized fragment before the reads.
+        writer.wal_tracker_barrier();
+        writer.gc(0).unwrap();
+        positions
+    };
+    let assert_mapped = |wal: &Wal, positions: &[WalPosition], when: &str| {
+        for &position in positions {
+            let read = wal.random_reader_at(position, 0).unwrap().read_type();
+            assert_eq!(
+                read,
+                ReadType::Mapped,
+                "{when}: fragment {}",
+                position.offset() / FRAGMENT
+            );
+        }
+    };
+
+    // The oldest file holds the first 16 live positions, in four fragments.
+    let delete_oldest = |wal: &Wal, writer: &WalWriter, live: &mut Vec<WalPosition>, file| {
+        let mapped = wal.mapped_fragments();
+        writer
+            .delete_files(vec![WalFileId::from_u64(file)])
+            .unwrap();
+        assert_eq!(wal.mapped_fragments(), mapped - 4, "maps of file {file}");
+        assert!(live.drain(..16).all(|position| !wal.is_reachable(position)));
+        assert_mapped(wal, live, "after a file is deleted");
+    };
+
+    let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+    let writer = wal.writer_after(None).unwrap();
+    let mut live = write(&writer, 48);
+    assert_mapped(&wal, &live, "while the writer advances");
+    // The writer's own finalized fragments.
+    delete_oldest(&wal, &writer, &mut live, 0);
+    drop(writer);
+    drop(wal);
+
+    let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
+    let writer = wal
+        .writer_after_premapped(live.last().copied(), live.iter().copied())
+        .unwrap();
+    assert_mapped(&wal, &live, "after a reopen");
+    live.extend(write(&writer, 32));
+    assert_mapped(&wal, &live, "after further writes");
+    // Fragments mapped at the open.
+    delete_oldest(&wal, &writer, &mut live, 1);
+}
+
+/// The distributed index mappings carry the random-read advice and whole
+/// frames are copied with `pread`; the single-node layout of the same
+/// configuration does neither.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_distributed_index_mappings_are_advised_random() {
+    let config = HybridIndexConfig {
+        frag_size: 4096,
+        wal_file_size: 4 * 4096,
+        ..HybridIndexConfig::default()
+    };
+    let single = config.to_native_config().wal_layout(WalKind::Index);
+    for (layout, random, whole_frame) in [
+        (config.index_wal_layout(), true, ReadType::Syscall),
+        (single, false, ReadType::Mapped),
+    ] {
+        let dir = tempdir::TempDir::new("hybrid-index-advice").unwrap();
+        let wal = Wal::open(dir.path(), layout, Metrics::new()).unwrap();
+        let writer = wal.writer_after(None).unwrap();
+        let position = writer
+            .write(&PreparedWalWrite::new(&vec![7u8; 1000]))
+            .unwrap()
+            .into_wal_position();
+        assert_eq!(wal.read(position).unwrap().0, whole_frame);
+        assert_eq!(
+            wal.random_reader_at(position, 0).unwrap().read_type(),
+            ReadType::Mapped,
+            "lookups read the mapping either way"
+        );
+        // `rr` in `VmFlags` is the kernel's random-read advice.
+        let name = dir.path().file_name().unwrap().to_str().unwrap();
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let flags: Vec<&str> = smaps
+            .split_inclusive('\n')
+            .skip_while(|line| !line.contains(name))
+            .find(|line| line.starts_with("VmFlags:"))
+            .into_iter()
+            .collect();
+        let [flags] = flags[..] else {
+            panic!("no mapping of the index WAL in smaps");
+        };
+        assert_eq!(
+            flags.split_whitespace().any(|flag| flag == "rr"),
+            random,
+            "{flags}"
+        );
+    }
 }
 
 #[test]
