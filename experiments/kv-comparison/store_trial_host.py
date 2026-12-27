@@ -352,7 +352,9 @@ def tikv_leader_count(address):
 def blob_bytes(request):
     directory = checked(request)
     pattern = store_trial.STORES[request["store"]].get("tier_files", "*.blob")
-    return {"blob_bytes": sum(path.stat().st_size for path in (directory / "data").rglob(pattern)
+    return {"files": {suffix: sum(1 for _ in (directory / "data").rglob("*" + suffix))
+                      for suffix in (".sst", ".blob")},
+            "blob_bytes": sum(path.stat().st_size for path in (directory / "data").rglob(pattern)
                               if path.is_file()),
             # The space the files take, not their length: some servers preallocate sparsely.
             "data_bytes": sum(path.stat().st_blocks * 512
@@ -559,8 +561,7 @@ def memory(request):
 
 
 def rocksdb_log(data):
-    """The compaction options RocksDB printed when Kvrocks opened its database,
-    and how many table and value files it holds."""
+    """The compaction options RocksDB printed when Kvrocks opened its database."""
     wanted = ("max_subcompactions", "target_file_size_base", "max_bytes_for_level_base",
               "max_open_files", "blob_file_size")
     found = {}
@@ -572,8 +573,7 @@ def rocksdb_log(data):
                 key, _, value = line.partition(" Options.")[2].partition(":")
                 if key.strip() in wanted:
                     found.setdefault(key.strip(), set()).add(value.strip())
-    files = {suffix: sum(1 for _ in database.glob("*" + suffix)) for suffix in (".sst", ".blob")}
-    return {**{key: sorted(values) for key, values in found.items()}, "files": files}
+    return {key: sorted(values) for key, values in found.items()}
 
 
 def compaction(request):

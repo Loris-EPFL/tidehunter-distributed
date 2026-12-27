@@ -1234,7 +1234,9 @@ KVROCKS_BLOB_FILES = {4096: ("4", 32 * 1024**2), 16384: ("1", 8 * 1024**2),
 
 
 def _kvrocks_blob_files():
-    """The value-file rows of Kvrocks again with `KVROCKS_BLOB_FILES`: at 4 KiB
+    """The value-file rows of Kvrocks again with `KVROCKS_BLOB_FILES` and eight
+    subcompactions, which the published 4 KiB row did not have (it ran 2, with a
+    level base of 256 MiB), so a change there is not the file sizes' alone: at 4 KiB
     every cell of its matrix, client pinned as in the big client's rows, then
     the write maximum; at 16 and 64 KiB the cells of `_big_value_files`."""
     def settings(size):
@@ -1250,12 +1252,12 @@ def _kvrocks_blob_files():
              "pinned_session": matrix, "no_planned_cells": True,
              "max_throughput": {"loads": ["put1"], "fixed": []}, "max_parts": ["writes"]}
     large = tuple(
-        (f"{label}-files", store, keys, planned,
+        (f"{label}-sub8-files", store, keys, planned,
          {**extra, "settings_override": {**_big_settings(store, extra["value_size"]),
                                          **KVROCKS_COMPANIONS,
                                          **settings(extra["value_size"])}}, more)
         for label, store, keys, planned, extra, more in _large_net(("kvrocks-blob",))[1]())
-    return (("kvrocks-blob-files", "kvrocks-blob", keys_of("kvrocks-blob", 4096), [], small, ()),
+    return (("kvrocks-blob-sub8-files", "kvrocks-blob", keys_of("kvrocks-blob", 4096), [], small, ()),
             *large)
 
 

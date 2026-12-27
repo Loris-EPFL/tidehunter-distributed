@@ -1569,6 +1569,10 @@ def run_case(controller, job, api_module):
             if error:
                 receipt.setdefault("reread_errors", {})[str(again["queues"])] = error
                 print(f"store-trial {job['case_id']}: reread failed: {error}", flush=True)
+            if kind == "kvrocks":
+                # Beyond `max_open_files` RocksDB reopens tables, which slows reads.
+                receipt.setdefault("files_after", {})[path.name] = [
+                    row["files"] for row in hosts.servers_call("blobs")]
             if again.get("settle"):
                 # What the step left behind: compaction state and write stalls.
                 receipt.setdefault("compaction_after", {})[path.name] = hosts.servers_call("compaction")

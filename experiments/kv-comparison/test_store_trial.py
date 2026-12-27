@@ -675,7 +675,8 @@ def fake_host(argv, **_):
     disk = store_trial.separates_values(request["store"], FAKE_VALUE_SIZE[0]) is not False
     answers = {
         "settings": {"differences": [], "observed": {}, "image": ""},
-        "blobs": {"blob_bytes": 10**9 if disk else 0, "data_bytes": 10**9},
+        "blobs": {"blob_bytes": 10**9 if disk else 0, "data_bytes": 10**9,
+                  "files": {".sst": 1, ".blob": 1 if disk else 0}},
         "compaction": {"idle": True, "raw": {}},
         "activity": {"connections": None, "threads": {}, "cpu_busy": 1.0},
         "memory": {"off": True},
