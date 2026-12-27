@@ -6,8 +6,13 @@ use super::*;
 #[path = "cleanup_sweep_tests.rs"]
 mod cleanup_sweep_tests;
 
-/// `shape` with sixteen cells in keyspace "a".
-fn many_cell_shape() -> KeyShape {
+/// The one key of "s" that stops a pass once its other records no longer do.
+const LAST_STOP: u64 = 3;
+
+/// `shape` with sixteen cells in keyspace "a". "s" stops a pass at each of its
+/// records while `every` is set; with it clear a pass keeps them and stops at
+/// [`LAST_STOP`].
+fn many_cell_shape_stopping(every: Arc<AtomicBool>) -> KeyShape {
     let mut builder = KeyShapeBuilder::new();
     builder.add_key_space_config("a", 8, 4, KeyType::uniform(4), KeySpaceConfig::new());
     // The stop marker's keyspace, as in `shape`.
@@ -16,7 +21,14 @@ fn many_cell_shape() -> KeyShape {
         8,
         1,
         KeyType::uniform(1),
-        KeySpaceConfig::new().with_relocation_filter(|_: &[u8], _: &[u8]| Decision::StopRelocation),
+        KeySpaceConfig::new().with_relocation_filter(move |record: &[u8], _: &[u8]| {
+            // Relaxed: set before the pass that reads it starts.
+            if every.load(Ordering::Relaxed) || record == key(LAST_STOP) {
+                Decision::StopRelocation
+            } else {
+                Decision::Keep
+            }
+        }),
     );
     builder.build()
 }

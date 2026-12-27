@@ -126,8 +126,9 @@ fn verify(db: &Db, model: &mut Model, context: &str) {
 fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
     let context = format!("seed {seed}, {stop:?}, lost {lost:?}, certified {certify}");
     let mut random = Random(seed);
-    let mut fixture =
-        fixture_with_owners(2, many_cell_shape(), 128 * KIB as usize, 256 * KIB as usize);
+    let every = Arc::new(AtomicBool::new(true));
+    let shape = many_cell_shape_stopping(Arc::clone(&every));
+    let mut fixture = fixture_with_owners(2, shape, 128 * KIB as usize, 256 * KIB as usize);
     // One stripe for `Written`: a later stripe would write the young cells.
     if !matches!(stop, Stop::Written) {
         fixture.config.index.relocation_stripe_bytes = FILE;
@@ -242,6 +243,8 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
         }
         mutate(&db, &mut model, &mut random, CELLS * 2, certify);
     }
+    // Read at the open after the crash: the further pass reclaims every stream.
+    fixture.config.index.relocation_max_reclaim_pct = 100;
     let (db, _) = crash(&mut fixture, epoch, lost, move || {
         let _ = release.send(());
         relocation.join().expect("relocation thread");
@@ -250,17 +253,62 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
         let _ = db.wait_for_background_threads_to_finish();
     });
     verify(&db, &mut model, &context);
-    // The next cleanup reclaims from what the images hold.
+    // The next cleanup, with the Stop moved above everything: every value the
+    // images hold leaves the stream the crash ended, and its files go. Work
+    // that a view, a start or a cut wrong after recovery would hide stays.
     mutate(&db, &mut model, &mut random, CELLS * KEYS_PER_CELL, true);
-    stop_marker(&db);
+    // A pass reclaims whole files of an owner's two streams, the crashed one
+    // first. With more than a file in each new stream, all of the crashed one
+    // is within reach. Keys outside the model, so that no old value dies.
+    for write in 0..FILE / VALUE as u64 + 8 {
+        for owner in 0..2 {
+            put_on(&db, owner, PAD_BASE + write % 4, 1);
+        }
+    }
+    // Relaxed: the pass below starts after this.
+    every.store(false, Ordering::Relaxed);
+    let mut batch = db.write_batch();
+    batch.write(db.ks("s"), key(LAST_STOP), fill_value(LAST_STOP));
+    batch.commit().expect("write the last Stop");
     flush_durable(&db);
+    let held = addresses_in(&db, &model, epoch);
+    assert!(
+        !held.is_empty(),
+        "{context}: premise: values in the crashed stream"
+    );
     let report = pass(&db);
     assert!(
-        report.stored_target.is_some() && report.copied_survivors > 0,
-        "{context}: the further pass moved nothing: {report:?}"
+        report.stored_target.is_some(),
+        "{context}: the further pass stored nothing: {report:?}"
     );
     verify(&db, &mut model, &format!("{context}, after a further pass"));
+    let stayed = addresses_in(&db, &model, epoch);
+    assert!(stayed.is_empty(), "{context}: not moved: {stayed:?}");
+    for address in held {
+        let (owner, file) = (address.partition as usize, address.offset / FILE);
+        assert!(
+            !owner_wal_exists(&fixture, owner, epoch, file),
+            "{context}: owner {owner} keeps file {file} of epoch {epoch}: {report:?}"
+        );
+    }
     db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// Where the live values of the model's keys are in the streams of `epoch`.
+fn addresses_in(db: &Db, model: &Model, epoch: u64) -> Vec<PhysicalValueAddress> {
+    let table = db.remote_for_test().hybrid_table();
+    model
+        .keys()
+        .filter_map(|&sequence| {
+            let position = table
+                .get(db.ks("a"), &key(sequence), newest_cut())
+                .expect("lookup")?;
+            let address = position
+                .resolve_address(table.locations())
+                .expect("the indexed position resolves");
+            (address.segment_generation == epoch).then_some(address)
+        })
+        .collect()
 }
 
 /// `TH_CLEANUP_SEEDS` rounds from `TH_CLEANUP_SEED` over every stop, each with
