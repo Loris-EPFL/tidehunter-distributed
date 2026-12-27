@@ -136,6 +136,22 @@ class Settings(unittest.TestCase):
         request["wrong_settings"] = {"workers": "2"}
         self.assertIn("workers 2\n", store_trial_host.config_files(request)["kvrocks.conf"])
 
+    def test_the_cluster_waits_until_every_server_sees_every_link_up(self):
+        state = "cluster_state:ok\r\ncluster_slots_assigned:16384\r\ncluster_known_nodes:2\r\n"
+        up = ("a 10.0.0.3:6379@16379 myself,master - 0 0 1 connected 0-8191\n"
+              "b 10.0.0.4:6379@16379 master - 0 0 2 connected 8192-16383\n")
+        down = up.replace("2 connected", "2 disconnected")
+        # The first round finds a link down on the second server.
+        views = [up, down, up, up]
+        request = {"store": "garnet", "role": "server", "run": "x",
+                   "directory": "/mnt/store-trial/x", "addresses": ["10.0.0.3", "10.0.0.4"]}
+        with (mock.patch.object(store_trial_host.industry_service, "initialize"),
+              mock.patch.object(store_trial_host.industry_service, "request",
+                                lambda _, *command: state if command[1] == "INFO" else views.pop(0)),
+              mock.patch.object(store_trial_host.time, "sleep")):
+            store_trial_host.cluster(request)
+        self.assertEqual(views, [])
+
     def test_only_a_store_trial_directory_is_removed(self):
         for directory in ("/mnt/data", "relative/store-trial/x", "/mnt/store-trial/../x"):
             with self.assertRaises(ValueError):

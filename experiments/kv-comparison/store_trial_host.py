@@ -250,6 +250,17 @@ def settings(request):
     return {"observed": observed, "differences": wrong, "image": image}
 
 
+def joined(nodes, members):
+    """Whether one server's `CLUSTER NODES` shows every member as a healthy
+    primary with its link up, which the client asks of every server."""
+    rows = [line.split() for line in nodes.splitlines() if line]
+    return len(rows) == members and all(
+        len(row) >= 8 and row[3] == "-" and row[7] == "connected"
+        and "master" in (flags := row[2].split(","))
+        and not {"slave", "fail", "fail?", "handshake", "noaddr"}.intersection(flags)
+        for row in rows)
+
+
 def cluster(request):
     """Join the servers into one cluster of one copy and prove every server
     holds a part. Runs on the application host, with every server started.
@@ -276,11 +287,15 @@ def cluster(request):
             # The client asks every server; gossip reaches the others later.
             states = [industry_service.info(industry_service.request(endpoint, "CLUSTER", "INFO"))
                       for endpoint in endpoints]
+            # The state can be "ok" while a link between two servers is down.
+            views = [industry_service.request(endpoint, "CLUSTER", "NODES")
+                     for endpoint in endpoints]
             if all(state.get("cluster_state") == "ok" and state.get("cluster_slots_assigned") == "16384"
-                   and state.get("cluster_known_nodes") == str(len(endpoints)) for state in states):
+                   and state.get("cluster_known_nodes") == str(len(endpoints)) for state in states) \
+                    and all(joined(view, len(endpoints)) for view in views):
                 return {"cluster_info": states}
             if time.monotonic() > deadline:
-                raise RuntimeError(f"the cluster is not ready: {states}")
+                raise RuntimeError(f"the cluster is not ready: {states}; nodes seen: {views}")
             time.sleep(1)
     pd = f"{request['pd_address']}:2379"
     while True:
