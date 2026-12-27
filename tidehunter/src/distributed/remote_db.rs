@@ -533,10 +533,13 @@ fn default_owner_append_occupancy() -> usize {
 impl RemoteDatabaseConfig {
     /// Takes the index rows of the native [`crate::config::Config`] the caller
     /// resolved for a native database (Sui's `thdb_config`), so a remote
-    /// database indexes with exactly the values a native one would.
+    /// database indexes with exactly the values a native one would. The paced
+    /// cleanup save, which native has not, stays as it was.
     #[must_use]
     pub fn with_native_index(mut self, native: &crate::config::Config) -> Self {
+        let paced_cleanup_save = self.index.paced_cleanup_save;
         self.index = HybridIndexConfig::from_native(native);
+        self.index.paced_cleanup_save = paced_cleanup_save;
         self
     }
 
