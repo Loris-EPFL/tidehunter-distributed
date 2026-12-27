@@ -68,11 +68,14 @@ fn a_relocation_store_that_fails_after_its_drain_stops_the_database() {
         .remote_for_test()
         .relocation_pass(false, &AtomicBool::new(false));
     assert!(failed.is_err(), "premise: the store failed: {failed:?}");
+    // Before anything else stores or fails: only the failed pass itself can
+    // have stopped the database. The key is outside the ones read back, since a
+    // refused batch may still be replayed.
+    let mut batch = db.write_batch();
+    batch.write(db.ks("a"), key(KEYS), fill_value(1));
+    let written = batch.commit();
     let latch = core.table.pin_cut(held);
     let next = core.flush_index();
-    let mut batch = db.write_batch();
-    batch.write(db.ks("a"), key(0), fill_value(1));
-    let written = batch.commit();
     drop(latch);
     reopen_and_read(&mut fixture, epoch, move || {
         let _ = db.wait_for_background_threads_to_finish();
