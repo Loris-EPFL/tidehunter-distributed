@@ -312,6 +312,9 @@ pub struct Metrics {
     /// region and reclaimed the WAL below its end, or below the control
     /// region's replay position when that is lower.
     pub relocation_stripes: MetricIntCounter,
+    /// Sealed WAL files of the distributed backend the owners accepted to
+    /// delete once relocation moved their live records.
+    pub wal_retired_files: MetricIntCounter,
     pub relocation_terminal_position: MetricIntGauge,
     /// Bytes of live records in each side WAL (`wal` label) below its tail
     /// file, as counted by the last relocation run.
@@ -747,6 +750,7 @@ impl Metrics {
 
             relocation_target_position: gauge!("relocation_target_position", registry, enabled),
             relocation_stripes: counter!("relocation_stripes", registry, enabled),
+            wal_retired_files: counter!("wal_retired_files", registry, enabled),
             relocation_terminal_position: gauge!("relocation_terminal_position", registry, enabled),
             side_wal_live_bytes: gauge_vec!("side_wal_live_bytes", &["wal"], registry, enabled),
             side_wal_file_bytes: gauge_vec!("side_wal_file_bytes", &["wal"], registry, enabled),
