@@ -19,6 +19,7 @@ import gcp_image
 import store_matrix
 import store_trial
 import store_trial_case
+import store_trial_max
 import shipped_images
 import store_trial_host
 from observability import campaign_monitor
@@ -277,6 +278,28 @@ class Memory(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("host 1", problems[0])
         self.assertEqual(store_trial_case.memory_problems([(0, 80 * 1024, row)]), [])
+
+    def test_an_arm_without_one_of_its_cells_is_not_chosen_and_stops_nothing(self):
+        rates = {"A1": {"read": 100.0, "write": 100.0}, "A1b": {"read": 100.0},
+                 "A2": {"read": 500.0}, "A3": {"read": 130.0, "write": 130.0}}
+        self.assertEqual(store_trial_case.link_choice(rates), "A3")
+
+    def test_the_window_is_the_smallest_with_most_of_the_gain_and_no_longer_tail(self):
+        def arm(window, rate, p999):
+            return [{"name": f"write-c16-60s-win{window}-r{repeat}", "succeeded": rate * repeat // 2,
+                     "exposure_ns": 10**9,
+                     "distributions": {"put.api.success": {"p999_upper_bound_ns": p999}}}
+                    for repeat in (1, 2, 3)]
+
+        def chosen(**arms):
+            return store_trial_case.window_choice(
+                {window: arm(window, *arms[f"w{window}"]) for window in (2, 4, 8, 15)})["chosen"]
+
+        self.assertEqual(chosen(w2=(1000, 10), w4=(1140, 10), w8=(1150, 10), w15=(1150, 10)), 4)
+        self.assertEqual(chosen(w2=(1000, 10), w4=(1100, 10), w8=(1200, 12), w15=(1200, 10)), 8)
+        self.assertEqual(chosen(w2=(1000, 10), w4=(1100, 10), w8=(1200, 13), w15=(1200, 20)), 4)
+        self.assertEqual(chosen(w2=(1000, 10), w4=(1050, 10), w8=(1080, 10), w15=(1090, 10)), 15)
+        self.assertEqual(chosen(w2=(1000, 10), w4=(900, 10), w8=(950, 10), w15=(990, 10)), 2)
 
     def test_the_pinned_client_takes_whole_cores_of_the_first_node(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -716,6 +739,8 @@ class FleetController:
 
 class ControllerPath(unittest.TestCase):
     def test_every_case_of_every_launched_fleet_reaches_its_end(self):
+        # The stand-in client of the max-throughput loads; it imports this module.
+        from test_store_trial_max import StandInProcess
         fleets = [next_fleet_campaign.FLEET_BY_KEY["m07"],
                   *(fleet for fleet in next_fleet_campaign.CUSTOM_FLEETS
                     # The distributed TideHunter needs its owners.
@@ -731,6 +756,7 @@ class ControllerPath(unittest.TestCase):
                           mock.patch.object(cloud_controller, "case_owner_job", lambda *_: {}),
                           mock.patch.object(store_trial_case, "run_client", fake_client),
                           mock.patch.object(store_trial_case, "run_two_clients", fake_client),
+                          mock.patch.object(store_trial_max, "Process", StandInProcess),
                           mock.patch.object(store_trial_case, "traffic", lambda *_: ({}, None)),
                           mock.patch.object(store_trial_case.aerospike_store, "apply", lambda *_: None),
                           mock.patch.object(store_trial_case.industry_service, "request",

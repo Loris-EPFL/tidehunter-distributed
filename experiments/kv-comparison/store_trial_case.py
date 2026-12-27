@@ -244,6 +244,25 @@ def overridden(options, overrides):
     return {**options, "external_remote_config": remote}
 
 
+def picked_window(path):
+    """The write window an earlier case of the fleet picked, from `path`. A case
+    that runs on it does not start without one: its writes would not be rows of
+    the final settings."""
+    choice = json.loads(path.read_text()) if path.is_file() else {"error": "no window was picked"}
+    if "error" in choice:
+        raise RuntimeError(f"no write window to run with: {choice['error']}")
+    return choice
+
+
+def final_options(options, settings):
+    """`options` with the write window and archive queues of a `max-*` case's
+    final settings, for the parts that take no session."""
+    overrides = copy.deepcopy(settings.get("remote_overrides", {}))
+    if queues := settings.get("archive_io_queues"):
+        overrides.setdefault("live_nvme", {})["archive_io_queues"] = queues
+    return overridden(options, overrides) if overrides else options
+
+
 def writes(cell):
     return bool(cell["mix"]["put"] or cell["mix"]["put_batch"])
 
@@ -272,6 +291,10 @@ def reread(controller, job, again, options, floors, directory, environment, each
                        **again.get("options", {})}
     if overrides := again.get("remote_overrides"):
         session_options = overridden(session_options, overrides)
+    if flushers := again.get("engine_flushers"):
+        # `client_config` takes the engine's settings from the store's plan and
+        # the job's overrides, not from these options.
+        job = {**job, "engine_override": {**job.get("engine_override", {}), "flushers": flushers}}
     config = client_config({**job, "relocation": again.get("relocation", job.get("relocation")),
                             "unverified": again.get("unverified")},
                            session_options, controller.config["source_revision"],
@@ -304,6 +327,12 @@ def reread(controller, job, again, options, floors, directory, environment, each
         if remote and not observed and measuring(directory / "result"):
             arm_check(f"a cell started without the {queues} archive I/O queues")
         each_tick(directory / "result")
+        # A window arm's counters as its first cell starts, beside those at its
+        # end.
+        if (again.get("window_arm") and measuring(directory / "result")
+                and not (start := directory / "result/live-start.prom").is_file()
+                and (live := directory / "result/live.prom").is_file()):
+            start.write_bytes(live.read_bytes())
         if job.get("write_memory") and not raised and measuring(directory / "result"):
             done = len(cells_so_far(directory / "result"))
             if done < len(cells) and writes(cells[done]):
@@ -319,6 +348,9 @@ def reread(controller, job, again, options, floors, directory, environment, each
         manifest = json.loads((directory / "result/manifest.json").read_text())
         if problem := window_problem(wanted, config, manifest):
             arm_check(problem)
+        if lines := [line for line in (directory / "client.log").read_text().splitlines()
+                     if "reduc" in line.lower()]:
+            arm_check("the client reports a reduction: " + lines[0][:200])
     if remote and not observed:
         arm_check(f"the {queues} archive I/O queues were never observed")
     found = json.loads((directory / "result/cells.json").read_text())
@@ -609,6 +641,30 @@ def cell_net(samples, cells, addresses):
     return found
 
 
+def arm_record(window, config, directory, found, samples):
+    """Everything about one window arm's session, sent before the next reopen:
+    what it asked for and opened with, the client's log and metrics, its cells
+    with their per-second series, and the hosts' counters around each cell."""
+    def text(name):
+        path = directory / name
+        return path.read_text()[-4 * 1024**2:] if path.is_file() else None
+
+    remote = config["backend"]["options"]["external_remote_config"] if config else {}
+    manifest = text("result/manifest.json")
+    log = text("client.log")
+    return {"window_arm": window,
+            "asked": {"target_inflight": remote.get("target_inflight"),
+                      "max_inflight_bytes": remote.get("live_nvme", {}).get("max_inflight_bytes")},
+            "opened": json.loads(manifest)["backend_info"]["configuration"].get("client")
+            if manifest else None,
+            # The archive queues the client says it opened per owner.
+            "archive_geometry": [line for line in (log or "").splitlines()
+                                 if line.startswith("live archive geometry")],
+            "client_log": log, "metrics": text("result/metrics.prom"),
+            "metrics_at_start": text("result/live-start.prom"),
+            "live_metrics": text("result/live.prom"), "cells": found, "host_samples": samples}
+
+
 def client_cpus(count, sysfs=Path("/sys/devices/system")):
     """`count` processors in whole cores, as the list systemd's `AllowedCPUs=`
     takes: of the first NUMA node that holds them all, else of the nodes in
@@ -784,6 +840,43 @@ def device_reads(samples, names):
     return found
 
 
+def window_choice(arms):
+    """The write window of the final rows from `{window: [cells]}`. A cell's
+    value is the median of its repeats; an arm's gain is the geometric mean of
+    its rates over the window 2 arm's. The smallest window with at least 90% of
+    the best gain, whose p99.9 is nowhere more than 25% above the window 4
+    arm's (Main); the engine's 2 when no arm gains, 4 when the arms with the
+    gain all have the longer tail. 256-caller cells, run once, do not count."""
+    def medians(cells, value):
+        found = {}
+        for cell in cells:
+            name = re.sub(r"-win\d+-r\d+$", "", cell["name"])
+            if "c256" not in name:
+                found.setdefault(name, []).append(value(cell))
+        return {name: sorted(values)[len(values) // 2] for name, values in found.items()}
+
+    def slowest(cell):
+        return max(found["p999_upper_bound_ns"] for found in api_successes(cell))
+
+    rates = {window: medians(cells, lambda c: c["succeeded"] * 1e9 / c["exposure_ns"])
+             for window, cells in arms.items()}
+    tails = {window: medians(cells, slowest) for window, cells in arms.items()}
+    found = {"chosen": 2, "rates": rates, "p999_ns": tails,
+             "per_second": {cell["name"]: cell.get("steady_state", {}).get("per_second_completions")
+                            for cells in arms.values() for cell in cells}}
+    # The base of the gains and the tail every arm is held to must be measured.
+    if 2 not in rates or 4 not in rates or any(set(rates[w]) != set(rates[2]) for w in (2, 4)):
+        return {**found, "error": "arms 2 and 4 are not complete: no window can be picked"}
+    gains = {window: geometric_mean(own[name] / rates[2][name] for name in own) - 1
+             for window, own in rates.items() if set(own) == set(rates[2])}
+    best = max(gains.values())
+    if best > 0:
+        found["chosen"] = next(
+            (window for window in sorted(gains) if gains[window] >= 0.9 * best
+             and all(tails[window][name] <= 1.25 * tails[4][name] for name in tails[4])), 4)
+    return {**found, "gains": gains}
+
+
 def rates_by_cell(found, arm):
     """Calls per second of each cell of an arm's session, the mean of its
     repeats, by the cell's name without the arm and repeat."""
@@ -799,9 +892,16 @@ def rates_by_cell(found, arm):
 STALL_P99_NS = 50_000_000
 
 
+def api_successes(cell):
+    """The latency summaries of a cell's successful calls, one per operation; the
+    client names them `<operation>.api.success`."""
+    return [found for name, found in cell.get("distributions", {}).items()
+            if name.endswith(".api.success")]
+
+
 def stalled(cells):
-    return any(ops.get("api", {}).get("success", {}).get("p99_upper_bound_ns", 0) > STALL_P99_NS
-               for cell in cells for ops in cell.get("distributions", {}).values())
+    return any(found.get("p99_upper_bound_ns", 0) > STALL_P99_NS
+               for cell in cells for found in api_successes(cell))
 
 
 def link_choice(rates):
@@ -812,10 +912,13 @@ def link_choice(rates):
     if "A1" not in rates:
         return None
     base = {cell: sum(found) / len(found) for cell, found in
-            ((cell, [rates[arm][cell] for arm in ("A1", "A1b") if arm in rates])
+            ((cell, [rates[arm][cell] for arm in ("A1", "A1b")
+                     if arm in rates and cell in rates[arm]])
              for cell in rates["A1"])}
-    kept = {arm: geometric_mean(found.values()) for arm, found in rates.items()
-            if arm not in ("A1", "A1b") and all(found[cell] >= 0.9 * base[cell] for cell in base)}
+    # An arm without a cell of the base is not compared: it did not finish.
+    kept = {arm: geometric_mean(found[cell] for cell in base) for arm, found in rates.items()
+            if arm not in ("A1", "A1b")
+            and all(cell in found and found[cell] >= 0.9 * base[cell] for cell in base)}
     best = max(kept, key=kept.get, default=None)
     return best if best and kept[best] >= 1.1 * geometric_mean(base.values()) else None
 
@@ -994,6 +1097,14 @@ def check_client_pair(controller, job, options, directory, environment):
 
 
 def run_case(controller, job, api_module):
+    if job.get("window_from_fleet"):
+        job = {**job, "window": picked_window(controller.root / "window-choice.json")}
+        if (left := controller.remaining()) < job["needs_seconds"]:
+            raise RuntimeError(f"the case needs {job['needs_seconds']} s and the fleet has "
+                               f"{left:.0f} s left")
+    if job.get("sui_trace"):
+        import store_trial_sui
+        return store_trial_sui.run_case(controller, job, api_module)
     _job_validate(job)
     if controller.config.get("spec", {}).get("selection") != job["selection"]:
         raise api_module.SafetyError("store-comparison selection differs from admitted fleet")
@@ -1230,7 +1341,7 @@ def run_case(controller, job, api_module):
             hosts' memory and the stores' unfinished work; in a long cell, at the
             disk use."""
             export_cells(result)
-            if measuring(result) and job.get("net_samples"):
+            if measuring(result) and (job.get("net_samples") or session_of(result).get("window_arm")):
                 sample_net(result, len(cells_so_far(result)))
             if measuring(result) and session_of(result).get("client_reads"):
                 sample_client(result, len(cells_so_far(result)))
@@ -1317,10 +1428,14 @@ def run_case(controller, job, api_module):
             import store_trial_max
             max_run = store_trial_max.MaxRun(controller, job, hosts, options, directory, api_module,
                                              receipt, judge_memory, raise_client_memory)
-            max_run.reads()
+            parts = job.get("max_parts", ("reads", "writes"))
+            if "reads" in parts:
+                max_run.reads()
         worker_scores = {}
         variant_scores = {}
         link_rates, link_settings, stalled_arms, chosen_link = {}, {}, set(), None
+        link_rings = {}
+        window_cells = {}
         own_settings = job.get("settings_override", {})
         for again in job.get("rereads", ()):
             if (only := again.get("only_if_stalled")) and only not in stalled_arms:
@@ -1333,6 +1448,11 @@ def run_case(controller, job, api_module):
                     print(f"store-trial {job['case_id']}: no queueing arm is 10% above the "
                           f"image's: {again['queues']} is not run", flush=True)
                     continue
+            if again.get("window_pick"):
+                receipt["window"] = job["window"]
+                again = {**again, "remote_overrides": {
+                    **again.get("remote_overrides", {}),
+                    "target_inflight": job["window"]["chosen"]}}
             if (bound := again.get("index_maps")) is not None:
                 again = {**again, "remote_overrides": {**again.get("remote_overrides", {}),
                                                        "index": {"max_index_maps": bound}}}
@@ -1377,6 +1497,11 @@ def run_case(controller, job, api_module):
                 if wanted := again.get("server_link"):
                     if wanted == "best-link":
                         wanted = link_settings[chosen_link]
+                        # An arm measured with a client ring of its own carries
+                        # it into the matrix.
+                        if ring := link_rings.get(chosen_link):
+                            receipt.setdefault("client_links", {})["matrix"] = hosts.call(
+                                -1, "link", role="link", **ring)
                     rows = [hosts.call(index, "link", role="link", **wanted)
                             for index in range(len(hosts.servers))]
                     if controller.local_mode is None and any("skipped" in row for row in rows):
@@ -1435,12 +1560,30 @@ def run_case(controller, job, api_module):
                 receipt.setdefault("compaction_after", {})[path.name] = hosts.servers_call("compaction")
             if count := again.get("client_cpus", job.get("client_cpus")):
                 found = [{**cell, "client_cpus": count} for cell in found]
+            samples_of = []
             if net_samples and found:
                 result = list(net_samples)[-1]
                 sample_net(result, len(cells_so_far(result)))
+                samples_of = net_samples.pop(result)
                 receipt.setdefault("cell_net", {}).update(cell_net(
-                    net_samples.pop(result), [cell["name"] for cell in found],
+                    samples_of, [cell["name"] for cell in found],
                     [hosts.coordinator, *hosts.servers]))
+            if window := again.get("window_arm"):
+                # The session whose cells these are: a refused reopen left the
+                # first directory without them.
+                retry = path.with_name(path.name + "-retry")
+                run_path = retry if retry.is_dir() else path
+                used = run_path / "config.json"
+                record = arm_record(window, json.loads(used.read_text()) if used.is_file() else None,
+                                    run_path, found, samples_of)
+                # Once more before the next reopen: the record is nowhere else
+                # until the case ends.
+                for attempt in (1, 2):
+                    try:
+                        controller.export_cell(job["case_id"], run_path.name, 10_000, record)
+                        break
+                    except Exception as error:
+                        receipt.setdefault("cell_export_errors", []).append(repr(error))
             if failed := sorted({cell["arm_check_failed"] for cell in found
                                  if "arm_check_failed" in cell}):
                 receipt.setdefault("reread_errors", {})[str(again["queues"])] = "; ".join(failed)
@@ -1473,6 +1616,8 @@ def run_case(controller, job, api_module):
             cells += found
             planned += [cell["name"] for cell in found]
             sound = not (over or failed)
+            if window and sound:
+                window_cells.setdefault(window, []).extend(found)
             if job.get("worker_sweep") and isinstance(again.get("server_config"), dict) and found and sound:
                 worker_scores[again["server_config"]["workers"]] = geometric_mean(
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]
@@ -1494,6 +1639,7 @@ def run_case(controller, job, api_module):
             if "link_arm" in again and found and sound:
                 arm = again["link_arm"]
                 link_rates[arm], link_settings[arm] = rates_by_cell(found, arm), again["server_link"]
+                link_rings[arm] = again.get("client_link")
                 if stalled(found):
                     stalled_arms.add(arm)
                 receipt["link_rates"] = link_rates
@@ -1503,7 +1649,16 @@ def run_case(controller, job, api_module):
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]
                     for cell in found if cell.get("exposure_ns")), again["server_settings"])
                 receipt["variant_scores"] = {name: score for name, (score, _) in variant_scores.items()}
-        if max_run:
+        # Picked from whatever arms ran, for this case's export and a later case.
+        if window_cells:
+            receipt["window"] = window_choice(window_cells)
+            print(f"store-trial {job['case_id']}: write window {receipt['window']['chosen']} "
+                  f"of {receipt['window'].get('gains')} {receipt['window'].get('error', '')}",
+                  flush=True)
+            for path_of in (directory / "window-choice.json",
+                            controller.root / "window-choice.json"):
+                path_of.write_text(json.dumps(receipt["window"]))
+        if max_run and "writes" in parts:
             max_run.writes()
         if seconds := job.get("hold_seconds"):
             receipt["held_seconds"] = hold_open(directory, seconds)
@@ -1540,7 +1695,13 @@ def run_case(controller, job, api_module):
             raise RuntimeError("; ".join(problems))
         if job.get("restart_test"):
             import store_trial_restart
-            store_trial_restart.run(controller, job, hosts, options, directory, api_module, receipt)
+            settings = job["max_throughput"]
+            store_trial_restart.run(
+                controller, job, hosts,
+                final_options(options, settings) if isinstance(settings, dict) else options,
+                directory, api_module, receipt)
+        if max_run:
+            max_run.verdict()
         receipt["status"] = "completed"
     except BaseException as error:
         failure = error

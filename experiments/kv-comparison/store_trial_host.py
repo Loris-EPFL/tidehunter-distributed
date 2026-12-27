@@ -13,6 +13,7 @@ import ctypes
 import json
 import mmap
 import os
+import re
 import subprocess
 import sys
 import time
@@ -378,6 +379,53 @@ def drop_caches():
     Path("/proc/sys/vm/drop_caches").write_text("3")
 
 
+def drop_page_cache(request):
+    """Empty the page cache and keep the reserved huge pages."""
+    files = memory_files(request)
+    if files is None or not files[2]:
+        return {"off": True}
+    drop_caches()
+    return {"dropped": True}
+
+
+DROP_UNIT = "th-sui-drop"
+
+
+def drop_every(request):
+    """Empty the page cache every `seconds` until `stop_dropping`: reads then find
+    there only what a data set far larger than memory would leave."""
+    files = memory_files(request)
+    if files is None or not files[2]:
+        return {"off": True}
+    run(["systemd-run", f"--unit={DROP_UNIT}", "--collect", "--property", "RuntimeMaxSec=900",
+         "/bin/sh", "-c", "while :; do echo 1 > /proc/sys/vm/drop_caches; "
+                          f"sleep {float(request['seconds'])}; done"])
+    return {"dropping": True}
+
+
+def stop_dropping(request):
+    files = memory_files(request)
+    if files is None or not files[2]:
+        return {"off": True}
+    active = subprocess.run(["systemctl", "is-active", "--quiet", DROP_UNIT],
+                            timeout=60).returncode == 0
+    if active:
+        run(["systemctl", "stop", DROP_UNIT])
+    return {"was_active": active}
+
+
+def wal_files(request):
+    """The WAL files below `root` that hold data: a prepared next file is zeros."""
+    root = Path(request["root"])
+    found = []
+    for path in sorted(root.rglob("wal_*")):
+        if path.is_file():
+            with path.open("rb") as wal:
+                if any(wal.read(4096)):
+                    found.append(str(path.relative_to(root)))
+    return {"files": found}
+
+
 def reserve(request):
     """Leave this host `share_mib` of normal memory beside the OS's, page cache
     included, by reserving the rest as huge pages. A short reservation fails."""
@@ -610,9 +658,15 @@ def net_counters(request):
                                     for name in ("rx", "tx")}
     addresses = json.loads(run(["ip", "-j", "-4", "address"]))
     named = {row["ifname"]: [info["local"] for info in row.get("addr_info", [])] for row in addresses}
+    disks = {row[2]: {"read_sectors": int(row[5]), "written_sectors": int(row[9])}
+             for row in (line.split() for line in Path("/proc/diskstats").read_text().splitlines())
+             if re.fullmatch(r"nvme\d+n\d+", row[2])}
     return {"counters": counters, "addresses": named, "fabric": fabric_counters.sample(),
             "tcp": {**snmp_row("/proc/net/snmp", "Tcp", "RetransSegs"),
-                    **snmp_row("/proc/net/netstat", "TcpExt", "TCPTimeouts")}}
+                    **snmp_row("/proc/net/netstat", "TcpExt", "TCPTimeouts")},
+            # The clock ticks of all processors, by state, since boot.
+            "disks": disks, "cpu_ticks": [int(tick) for tick in
+                                          Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]]}
 
 
 def snmp_row(path, group, name):
@@ -874,7 +928,8 @@ ACTIONS = {"max_sample": store_trial_max_sample.sample,
            "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,
            "release": release, "memory": memory, "compaction": compaction, "compact": compact,
            "activity": activity, "diagnose": diagnose, "link": link, "resident": resident,
-           "writes_memory": writes_memory}
+           "writes_memory": writes_memory, "drop_caches": drop_page_cache, "wal_files": wal_files,
+           "drop_every": drop_every, "stop_dropping": stop_dropping}
 
 
 def main(argv):

@@ -1,5 +1,6 @@
 """The rule of the max-throughput loads, the numbers it is fed, and a case that
 runs them through the controller with stand-in clients."""
+import json
 import tempfile
 import time
 import unittest
@@ -150,7 +151,10 @@ class NumbersTest(unittest.TestCase):
 class JobsTest(unittest.TestCase):
     def test_every_store_has_a_case_on_one_machine_with_its_pinned_cells_first(self):
         for suffix, (store, _) in max_test.CASES.items():
-            job, = store_matrix.custom_jobs("x", f"max-{suffix}")
+            # The Sui trace job of `store_trial_sui` follows one fleet's job, and
+            # the big client's 16 and 64 KiB cells (no loads) follow another's.
+            job, = [found for found in store_matrix.custom_jobs("x", f"max-{suffix}")
+                    if found.get("max_throughput")]
             self.assertEqual(job["store"], store)
             self.assertTrue(job["max_throughput"] and job["restart_test"])
             self.assertNotIn("clients", job)
@@ -162,7 +166,8 @@ class JobsTest(unittest.TestCase):
 
     def test_the_replaced_fleets_keep_their_cells_after_the_pinned_ones(self):
         for suffix, (replaced, _) in max_test.REPLACED.items():
-            job, = store_matrix.custom_jobs("x", f"max-{suffix}")
+            # The 16 KiB calls of `LARGE_SINGLE_FLEETS` follow as a second case.
+            job = store_matrix.custom_jobs("x", f"max-{suffix}")[0]
             planned, = store_matrix.custom_jobs("x", replaced)
             self.assertNotIn("clients", job)
             self.assertEqual(job["settings_override"], planned["settings_override"])
@@ -245,11 +250,21 @@ class StandInProcess:
         pass
 
 
+class FailingProcess(StandInProcess):
+    """A client that ends before its first gate, as a missing binary does."""
+
+    def _gate(self):
+        self.code = 127
+
+
 class CaseTest(unittest.TestCase):
-    def test_a_case_keeps_its_cells_and_measures_reads_before_writes(self):
-        job, = next(case_test.next_fleet_campaign.fleet_cells(fleet["selection"])
+    def run_aerospike(self, process):
+        """The `max-aerospike` case through the controller with `process` as its
+        clients; returns the case's receipt as written."""
+        job, _ = next(case_test.next_fleet_campaign.fleet_cells(fleet["selection"])
                     for fleet in case_test.next_fleet_campaign.CUSTOM_FLEETS
                     if fleet["key"].endswith("max-aerospike"))
+        job = {key: value for key, value in job.items() if key != "restart_test"}
         StandInProcess.started = []
         with (tempfile.TemporaryDirectory() as temporary,
               mock.patch.object(cloud_controller, "command", case_test.fake_host),
@@ -261,10 +276,25 @@ class CaseTest(unittest.TestCase):
               mock.patch.object(store_trial_case, "traffic", lambda *_: ({}, None)),
               mock.patch.object(store_trial_case.aerospike_store, "apply", lambda *_: None),
               mock.patch.object(store_trial_case.time, "sleep", lambda _: None),
-              mock.patch.object(max_test, "Process", StandInProcess)):
+              mock.patch.object(max_test, "Process", process)):
             case_test.FAKE_VALUE_SIZE[0] = job["value_size"]
             controller = case_test.FleetController(Path(temporary), job["selection"], job)
-            receipt = store_trial_case.run_case(controller, dict(job), cloud_controller)
+            written = Path(temporary) / "cases" / job["case_id"] / "receipt.json"
+            try:
+                store_trial_case.run_case(controller, dict(job), cloud_controller)
+            except RuntimeError:
+                pass  # the receipt says what failed
+            return job, json.loads(written.read_text())
+
+    def test_a_case_whose_loads_never_ran_keeps_its_cells_and_fails(self):
+        _, receipt = self.run_aerospike(FailingProcess)
+        self.assertTrue(receipt["cells"])
+        self.assertEqual(receipt["status"], "failed")
+        self.assertIn("no maximum of get1", receipt["error"])
+        self.assertIn("no read of every key after the writes", receipt["error"])
+
+    def test_a_case_keeps_its_cells_and_measures_reads_before_writes(self):
+        job, receipt = self.run_aerospike(StandInProcess)
         self.assertEqual(receipt["status"], "completed")
         found = receipt["max_throughput"]
         self.assertEqual(found["errors"], [])
@@ -288,10 +318,62 @@ class CaseTest(unittest.TestCase):
                                    "lat-get1-common": None, "lat-put1-p50": 64_000,
                                    "lat-put1-p80": 102_400, "lat-put1-common": 80_000})
         self.assertIn("above", found["fixed"]["lat-get1-common"]["no_result"])
+        self.assertTrue(found["fixed"]["lat-get1-p80"]["sustained"])
         self.assertEqual(found["fixed"]["lat-put1-common"]["calls_per_second"], [80_000, 80_000])
         self.assertEqual(sorted(found["fixed"]["zipf-mixed"]["latency"]), ["put", "read"])
         self.assertTrue(receipt["cells"])
         self.assertEqual(found["read_back_after_writes"], job["keys"])
+
+    def assert_same_case(self, added, partner):
+        """A case added to a maximum fleet runs as its partner rows: same data,
+        memory and settings, the pinned big client, no loads."""
+        for field in ("value_size", "keys", "server_memory_mib", "coordinator_memory_mib",
+                      "settings_override"):
+            self.assertEqual(added[field], partner[field], field)
+        self.assertEqual(added["client_cpus"], store_matrix.NET_CLIENT_CPUS)
+        self.assertFalse({"max_throughput", "restart_test"} & set(added))
+
+    def names(self, job):
+        return [cell["name"] for again in job["rereads"] for cell in again["cells"]]
+
+    def test_the_added_16_kib_cells_match_the_stores_large_rows(self):
+        for store in ("aerospike", "garnet"):
+            with self.subTest(store):
+                _, added = store_matrix.custom_jobs("s", f"max-{store}")
+                large = next(job for job in store_matrix.custom_jobs("s", f"{store}-large")
+                             if job["value_size"] == 16384)
+                self.assert_same_case(added, large)
+                # Every large-row cell but the batched read, which `-large-net` has.
+                self.assertEqual(self.names(added),
+                                 [name for name in self.names(large)
+                                  if not name.startswith("read-c16-b16")])
+
+    def test_the_kvrocks_write_check_runs_on_the_machine_of_the_4_kib_rows(self):
+        _, check = store_matrix.custom_jobs("s", "kvrocks-1k")
+        self.assertEqual(check["value_size"], 4096)
+        self.assertNotIn("machine", store_matrix.CUSTOM_FLEET_FIELDS.get("kvrocks-1k", {}))
+        self.assertEqual(check["settings_override"], store_matrix.KVROCKS_COMPANIONS)
+        self.assertEqual(self.names(check),
+                         [f"write-c{callers}-r{repeat}" for repeat in (1, 2, 3)
+                          for callers in (16, 64)] + ["write-c64-1800s"])
+
+    def test_the_subcompaction_case_writes_as_kvrocks_large_net_with_one_setting_more(self):
+        _, added = store_matrix.custom_jobs("s", "max-kvrocks")
+        partner = store_matrix.custom_jobs("s", "kvrocks-large-net")[0]
+        self.assert_same_case(added, {**partner, "settings_override": {
+            **partner["settings_override"], "rocksdb.max_subcompactions": "8"}})
+        self.assertEqual(self.names(added),
+                         [name for name in self.names(partner) if name.startswith("write-")])
+
+    def test_value_files_on_run_the_cells_of_kvrocks_large_net(self):
+        _, *added = store_matrix.custom_jobs("s", "max-kvrocks-blob")
+        partners = store_matrix.custom_jobs("s", "kvrocks-large-net")
+        self.assertEqual([job["value_size"] for job in added], [16384, 65536])
+        for job, partner in zip(added, partners):
+            self.assertEqual(job["store"], "kvrocks-blob")
+            self.assertEqual(self.names(job), self.names(partner))
+            self.assert_same_case(job, {**partner, "keys": job["keys"],
+                                        "settings_override": partner["settings_override"]})
 
 
 if __name__ == "__main__":

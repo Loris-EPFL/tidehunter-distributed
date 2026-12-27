@@ -70,6 +70,8 @@ SHARES = (("p50", 0.5), ("p80", 0.8))
 # for each.
 COMMON_RATES = {"get1": 200_000, "put1": 80_000}
 COMMON_BELOW = 0.95
+# An offered rate is sustained when at least this share of it was achieved.
+SUSTAINED = 0.98
 
 
 def _latency(of, operation):
@@ -88,8 +90,6 @@ FIXED_REPEATS = 2
 # The kinds of call a cell may hold, as its mix and histograms name them.
 OPERATIONS = ("read", "get_many", "put", "put_batch")
 NOTES = (
-    f"Zipfian {ZIPF_EXPONENT}: rank is the key id, so the hot keys are the ids written first in "
-    "the fill, together; keys are hashed, so they are spread over the servers",
     "latency at an offered rate: the calls are planned at the rate across the callers (512, each a "
     "thread with its own share, as wrk2); a caller starts a call at its planned time, or at once "
     "when its previous call ran past it, and the latency is counted from the planned time",
@@ -97,6 +97,17 @@ NOTES = (
     "one. Gbit/s are those of the network interfaces, which count no RDMA on the cloud hosts: the "
     "payload is beside them",
 )
+
+
+def zipf_note(kind):
+    """Where the hot keys of the Zipfian loads are."""
+    # TideHunter keeps one write batch on one owner (FAIRNESS-AUDIT-2026-12-25).
+    placed = ("TideHunter places a batch of the fill on one owner, so the 64 hottest keys, about "
+              "23% of the Zipfian calls, are on one server (see server_load)"
+              if kind == "tidehunter" else
+              "each key is placed by its own hash, so the hot keys are spread over the servers")
+    return (f"Zipfian {ZIPF_EXPONENT}: rank is the key id, so the hot keys are the ids written "
+            f"first in the fill, in batches of 64 consecutive ids; {placed}")
 SECONDS = 30
 # A doubling of the callers that brings less than this counts as flat.
 GAIN = 1.05
@@ -224,11 +235,22 @@ def summarize_fixed(fixed, records):
     if not valid:
         return {**result, "no_result": "no valid run"}
     result["calls_per_second"] = [found["rate"] for found in valid]
+    if fixed.of:
+        # Callers that fell behind made the rate lower than offered: the latency
+        # is then that of an overloaded store or client.
+        result["sustained"] = all(found["rate"] >= SUSTAINED * rate for found in valid)
     result["latency"] = {
         operation: {key: [found["latency"][operation][key] for found in valid]
                     for key in valid[0]["latency"][operation]}
         for operation in valid[0]["latency"]}
     result["full"] = sorted({line for found in valid for line in found["full"]})
+    if fixed.zipf:
+        # Per server, per run: a hot server shows here.
+        result["server_load"] = [
+            [{key: server.get(key) for key in ("cpu_busy", "cores_full", "disk_read_bytes_s",
+                                               "net_tx_bytes_s")}
+             for server in found["servers"]]
+            for found in valid]
     return result
 
 
@@ -616,18 +638,35 @@ class MaxRun:
         self.records = {load.name: [] for load in (*LOADS, *FIXED)}
         self.sessions = 0
         self.exported = 0
-        self.report = {"rule": RULE, "notes": list(NOTES), "loads": {}, "fixed": {},
+        # The kinds of load this case was asked for, by `reads()` and `writes()`.
+        self.asked = set()
+        self.report = {"rule": RULE, "notes": [zipf_note(kind), *NOTES], "loads": {}, "fixed": {},
                        "cells": [], "errors": []}
         receipt["max_throughput"] = self.report
 
     def reads(self):
+        self.asked.add("read")
         self._guarded(lambda: self._loads(("read",)))
 
     def writes(self):
         """The loads that write, mixed ones among them."""
+        self.asked.add("write")
         self._guarded(self._default_server_link)
         self._guarded(lambda: self._loads(("write", "mixed")))
         self._guarded(self._read_back)
+
+    def verdict(self):
+        """Raise where the loads did not deliver: a maximum of every load asked
+        for and, after writes, the read of every key. Called after everything
+        else of the case has run, so that a failed load costs no other
+        measurement."""
+        problems = [f"no maximum of {load.name}" for load in LOADS
+                    if load.operation in self.asked
+                    and "calls_per_second" not in self.report["loads"].get(load.name, {})]
+        if "write" in self.asked and "read_back_after_writes" not in self.report:
+            problems.append("no read of every key after the writes")
+        if problems:
+            raise CaseError("max throughput: " + "; ".join(problems + self.report["errors"])[:2000])
 
     def _default_server_link(self):
         """The case's `fq` reads leave `fq` on the servers; the loads write with

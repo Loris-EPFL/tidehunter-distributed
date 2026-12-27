@@ -154,6 +154,10 @@ pub struct WorkloadConfig {
     /// `phases.preload_batch` of the same size wrote in one batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<u64>,
+    /// Draw keys from the logical ids `[first, end)` of the dataset only; absent:
+    /// the whole dataset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_range: Option<[u64; 2]>,
     #[serde(default)]
     pub put_key_policy: PutKeyPolicy,
     /// Absent reads are strict unless a cell opts into the legacy mixed rule.
@@ -565,6 +569,9 @@ pub struct CellConfig {
     /// callers (`execution.paced_ops_per_second`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offered_ops_per_second: Option<f64>,
+    /// `workload.key_range` of this cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_range: Option<[u64; 2]>,
 }
 
 impl RunConfig {
@@ -624,6 +631,7 @@ impl RunConfig {
             one.execution.paced_ops_per_second = Some(rate);
             one.execution.client_shards = Some(cell.concurrency);
         }
+        one.workload.key_range = cell.key_range;
         one
     }
 
@@ -985,6 +993,22 @@ impl RunConfig {
             && (first >= end || end > self.dataset.keys)
         {
             return invalid("phases.key_range must be a non-empty range of the dataset's keys");
+        }
+        if let Some([first, end]) = self.workload.key_range {
+            // Group reads stay aligned to the fill's batches from the range's start.
+            if first >= end
+                || end > self.dataset.keys
+                || !matches!(self.workload.distribution, KeyDistribution::Uniform)
+                || self
+                    .workload
+                    .group
+                    .is_some_and(|group| first % group != 0 || end - first < group)
+                || self.workload.mix.missing_read != 0
+            {
+                return invalid(
+                    "workload.key_range needs a non-empty range of the dataset's keys, uniform keys, no missing reads and a group-aligned start",
+                );
+            }
         }
         if let Some(group) = self.workload.group
             && (u64::from(self.workload.mix.get_many) != self.workload.mix.total_weight()
