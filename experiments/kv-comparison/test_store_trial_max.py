@@ -155,6 +155,14 @@ class JobsTest(unittest.TestCase):
             # the big client's 16 and 64 KiB cells (no loads) and Aerospike's
             # hot-key job follow another's.
             job = store_matrix.custom_jobs("x", f"max-{suffix}")[0]
+            if suffix == "valkey-p4":
+                # `max-valkey`'s loads alone, with four processes per server.
+                self.assertEqual((job["settings_override"]["processes"], job["rereads"],
+                                  job.get("restart_test"), "default_rewrite" in job),
+                                 ("4", [], None, False))
+                self.assertEqual(job["max_throughput"]["loads"],
+                                 ["get1", "get16", "group16", "put1"])
+                continue
             self.assertEqual(job["store"], store)
             self.assertTrue(job["max_throughput"])
             self.assertEqual("restart_test" in job, store not in ("kvrocks-blob", "tidehunter-tcp"))

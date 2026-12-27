@@ -6,6 +6,7 @@ The request gives the window as epoch seconds, so a late start shortens the
 window instead of moving it past the cell.
 """
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -59,9 +60,27 @@ def fabric_bytes(root=Path("/sys/class/infiniband")):
                  for name in ("port_rcv_data", "port_xmit_data"))
 
 
+def server_processes(root=Path("/proc")):
+    """`{pid: (ticks of the process, ticks of its main thread)}` of every Valkey
+    server: its main thread does the RDMA work, so a full one is its limit."""
+    found = {}
+    for directory in root.glob("[0-9]*"):
+        try:
+            if (directory / "comm").read_text().strip() != "valkey-server":
+                continue
+            found[directory.name] = tuple(
+                sum(int(value) for value in (path / "stat").read_text().rsplit(")", 1)[1]
+                    .split()[11:13])
+                for path in (directory, directory / "task" / directory.name))
+        except OSError:
+            continue
+    return found
+
+
 def snapshot():
     return {"time": time.time(), "cpu": cpu_ticks(Path("/proc/stat").read_text()),
-            "devices": device_stats(), "net": interface_bytes(), "fabric": fabric_bytes()}
+            "devices": device_stats(), "net": interface_bytes(), "fabric": fabric_bytes(),
+            "processes": server_processes()}
 
 
 def difference(before, after):
@@ -88,6 +107,13 @@ def difference(before, after):
         "net_rx_bytes_s": (after["net"][0] - before["net"][0]) / seconds,
         "net_tx_bytes_s": (after["net"][1] - before["net"][1]) / seconds,
     }
+    if after.get("processes"):
+        # In CPUs: of each server process, and of its main thread alone.
+        ticks = os.sysconf("SC_CLK_TCK") * seconds
+        found["server_processes"] = {
+            pid: [round((new - old) / ticks, 3)
+                  for new, old in zip(counts, before["processes"][pid])]
+            for pid, counts in after["processes"].items() if pid in before["processes"]}
     if after["fabric"] is not None and before["fabric"] is not None:
         found["rdma_rx_bytes_s"] = (after["fabric"][0] - before["fabric"][0]) / seconds
         found["rdma_tx_bytes_s"] = (after["fabric"][1] - before["fabric"][1]) / seconds
