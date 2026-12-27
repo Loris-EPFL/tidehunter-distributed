@@ -4,12 +4,14 @@
 //!
 //! `TH_TEARDOWN_CRASH_ROUNDS` (default 3) and `TH_TEARDOWN_CRASH_SEED` select
 //! the rounds. A seed fixes the cut steps, the injected delays and the keys
-//! each thread picks; the threads' interleaving is the machine's.
+//! each thread picks; the threads' interleaving is the machine's. In two of
+//! three cuts of each kind the step is armed only after cleanup has removed an
+//! older file.
 //!
 //! A cut counts as overlapping when at that instant (1) superseded namespaces
 //! still wait for the teardown (they have no port link), (2) the owner holds
-//! read pins and (3) a retirement pass is running or this phase has removed
-//! older files. The test prints each cut and requires at least one overlap.
+//! read pins and (3) this phase has removed older files. The test prints each
+//! cut and requires an overlap for each kind of death.
 use super::*;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -185,13 +187,12 @@ struct Cut {
     waiting: usize,
     pins: usize,
     retired: usize,
-    retiring: bool,
     parked: bool,
 }
 
 impl Cut {
     fn overlaps(&self) -> bool {
-        self.waiting > 0 && self.pins > 0 && (self.retiring || self.retired > 0)
+        self.waiting > 0 && self.pins > 0 && self.retired > 0
     }
 }
 
@@ -205,19 +206,26 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
-/// Readers, one writer and cleanup run until the target takes its `step`th
-/// step; there the coordinator fail-stops and `at_cut` sees the owner parked.
+/// Where a phase is cut: at the `step`th target step from the start, or from
+/// the first older file that cleanup removed.
+#[derive(Clone, Copy)]
+struct Plan {
+    step: usize,
+    after_retirement: bool,
+}
+
+/// Readers, one writer and cleanup run until the planned target step; there the
+/// coordinator fail-stops and `at_cut` sees the owner parked.
 fn run_to_cut(
     fixture: &Fixture,
     db: &ConcurrentRemoteDatabase,
     model: &Model,
     target: &Target,
-    step: usize,
+    plan: Plan,
     seed: u64,
     at_cut: impl FnOnce(),
 ) -> Cut {
     let stop = AtomicBool::new(false);
-    let retiring = AtomicBool::new(false);
     let current = db.epoch;
     let older = older_files(fixture, current);
     // A failure before the cut is a failure of the test; after it, expected.
@@ -250,23 +258,26 @@ fn run_to_cut(
         }
         scope.spawn(|| {
             while !stop.load(Ordering::SeqCst) {
-                retiring.store(true, Ordering::SeqCst);
                 if let Err(error) = retire(db) {
                     failed("cleanup", error);
                 }
-                retiring.store(false, Ordering::SeqCst);
             }
         });
 
-        target.cut.store(step, Ordering::SeqCst);
-        // Fewer target steps than `step` cut by time instead.
+        if plan.after_retirement {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while older_files(fixture, current) >= older && Instant::now() < deadline {
+                thread::yield_now();
+            }
+        }
+        target.cut.store(plan.step, Ordering::SeqCst);
+        // Fewer target steps than planned cut by time instead.
         let parked = target.parked.recv_timeout(Duration::from_secs(5)).is_ok();
         let cut = Cut {
             floor: model.acknowledged(),
             waiting: waiting_namespaces(fixture),
             pins: fixture.node().live_pins_for_test(),
             retired: older.saturating_sub(older_files(fixture, current)),
-            retiring: retiring.load(Ordering::SeqCst),
             parked,
         };
         stop.store(true, Ordering::SeqCst);
@@ -285,36 +296,53 @@ fn kill_coordinator(db: ConcurrentRemoteDatabase) {
 }
 
 /// One round: two reopens pile up superseded exports, then the two cuts.
-/// Returns how many of them overlapped.
-fn round(seed: u64) -> usize {
+/// Returns whether the coordinator's and the owner's cut overlapped.
+fn round(index: u64, seed: u64) -> [bool; 2] {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut fixture = Fixture::new();
     fixture.config.resume_transient_writes = false;
     let model = Model::new();
+    let fill = |db: &ConcurrentRemoteDatabase| {
+        for write in 0..SETUP_PASSES * KEYS {
+            model.write(db, write % KEYS).unwrap();
+        }
+    };
     let mut db = fixture.open();
     for _ in 0..2 {
-        for write in 0..SETUP_PASSES * KEYS {
-            model.write(&db, write % KEYS).unwrap();
-        }
+        fill(&db);
         db.shutdown().unwrap();
         db = fixture.open();
     }
-    for write in 0..SETUP_PASSES * KEYS {
-        model.write(&db, write % KEYS).unwrap();
-    }
+    fill(&db);
     db.shutdown().unwrap();
-    let mut delay = || Duration::from_millis(rng.gen_range(5..=30));
+    // Slow enough that superseded namespaces are left after the first
+    // retirement.
+    let mut delay = || Duration::from_millis(rng.gen_range(40..=80));
     let (first_delay, second_delay) = (delay(), delay());
-    let (first_step, second_step) = (rng.gen_range(1..=120), rng.gen_range(1..=120));
+    let mut plan = |death: u64| {
+        let after_retirement = (index + death) % 3 != 2;
+        Plan {
+            // After a retirement only a few steps: the teardown ends.
+            step: rng.gen_range(1..=if after_retirement { 8 } else { 60 }),
+            after_retirement,
+        }
+    };
+    let (first_plan, second_plan) = (plan(0), plan(1));
 
     // The coordinator dies; the owner's teardown goes on into the next open.
     let target = slow_target(&fixture, first_delay);
     let db = fixture.open();
-    let first = run_to_cut(&fixture, &db, &model, &target, first_step, seed, || {});
+    let first = run_to_cut(&fixture, &db, &model, &target, first_plan, seed, || {});
     kill_coordinator(db);
-    let target = slow_target(&fixture, second_delay);
+    // Its sessions are closed: none of its pins stays.
+    wait_for_no_pins(&fixture, seed);
     let db = fixture.open();
     model.recovered(&db, &first.floor);
+    // A clean reopen gives the second cut a whole teardown of its own.
+    fill(&db);
+    db.shutdown().unwrap();
+    let target = slow_target(&fixture, second_delay);
+    let db = fixture.open();
 
     // The owner dies: its state is frozen while the step is parked.
     let image = fixture.root.path().join("crash-image");
@@ -326,7 +354,7 @@ fn round(seed: u64) -> usize {
             &db,
             &model,
             &target,
-            second_step,
+            second_plan,
             seed.rotate_left(17),
             || {
                 for name in CRASH_STATE {
@@ -365,6 +393,27 @@ fn round(seed: u64) -> usize {
     }
     model.recovered(&db, &model.acknowledged());
     db.shutdown().unwrap();
+    wait_for_no_pins(&fixture, seed);
+    let db = fixture.open();
+    model.recovered(&db, &model.acknowledged());
+    db.shutdown().unwrap();
+
+    for (death, cut) in [("coordinator", &first), ("owner", &second)] {
+        eprintln!(
+            "teardown-crash seed={seed} death={death} parked={} waiting_namespaces={} pins={} \
+             retired_files={} overlap={}",
+            cut.parked,
+            cut.waiting,
+            cut.pins,
+            cut.retired,
+            cut.overlaps()
+        );
+    }
+    [first.overlaps(), second.overlaps()]
+}
+
+/// A closed control session releases its pins on the owner's side.
+fn wait_for_no_pins(fixture: &Fixture, seed: u64) {
     let deadline = Instant::now() + PROGRESS_CAP;
     while fixture.node().live_pins_for_test() != 0 {
         assert!(
@@ -374,33 +423,25 @@ fn round(seed: u64) -> usize {
         );
         thread::yield_now();
     }
-    let db = fixture.open();
-    model.recovered(&db, &model.acknowledged());
-    db.shutdown().unwrap();
-
-    for (death, cut) in [("coordinator", &first), ("owner", &second)] {
-        eprintln!(
-            "teardown-crash seed={seed} death={death} parked={} waiting_namespaces={} pins={} \
-             retired_files={} retiring={} overlap={}",
-            cut.parked,
-            cut.waiting,
-            cut.pins,
-            cut.retired,
-            cut.retiring,
-            cut.overlaps()
-        );
-    }
-    usize::from(first.overlaps()) + usize::from(second.overlaps())
 }
 
 #[test]
 fn reads_during_teardown_and_retirement_survive_coordinator_and_owner_crashes() {
     let rounds = env_number("TH_TEARDOWN_CRASH_ROUNDS", DEFAULT_ROUNDS);
     let base = env_number("TH_TEARDOWN_CRASH_SEED", DEFAULT_SEED);
-    let overlaps: usize = (0..rounds).map(|index| round(base + index)).sum();
-    eprintln!("teardown-crash rounds={rounds} overlapping_cuts={overlaps}");
+    let mut overlaps = [0; 2];
+    for index in 0..rounds {
+        for (count, overlapped) in overlaps.iter_mut().zip(round(index, base + index)) {
+            *count += usize::from(overlapped);
+        }
+    }
+    let [coordinator, owner] = overlaps;
+    eprintln!(
+        "teardown-crash rounds={rounds} overlapping_coordinator_cuts={coordinator} \
+         overlapping_owner_cuts={owner}"
+    );
     assert!(
-        overlaps > 0,
-        "no cut met teardown, pins and retirement at once in {rounds} rounds from seed {base}"
+        coordinator > 0 && owner > 0,
+        "a kind of death never met teardown, pins and retirement in {rounds} rounds from {base}"
     );
 }
