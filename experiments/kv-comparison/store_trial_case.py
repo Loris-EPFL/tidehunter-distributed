@@ -612,6 +612,25 @@ def cell_net(samples, cells, addresses):
     return found
 
 
+def arm_record(window, config, directory, found, samples):
+    """Everything about one window arm's session, sent before the next reopen:
+    what it asked for and opened with, the client's log and metrics, its cells
+    with their per-second series, and the hosts' counters around each cell."""
+    def text(name):
+        path = directory / name
+        return path.read_text()[-4 * 1024**2:] if path.is_file() else None
+
+    remote = config["backend"]["options"]["external_remote_config"] if config else {}
+    manifest = text("result/manifest.json")
+    return {"window_arm": window,
+            "asked": {"target_inflight": remote.get("target_inflight"),
+                      "max_inflight_bytes": remote.get("live_nvme", {}).get("max_inflight_bytes")},
+            "opened": json.loads(manifest)["backend_info"]["configuration"].get("client")
+            if manifest else None,
+            "client_log": text("client.log"), "metrics": text("result/metrics.prom"),
+            "live_metrics": text("result/live.prom"), "cells": found, "host_samples": samples}
+
+
 def client_cpus(count, sysfs=Path("/sys/devices/system")):
     """`count` processors in whole cores, as the list systemd's `AllowedCPUs=`
     takes: of the first NUMA node that holds them all, else of the nodes in
@@ -792,8 +811,8 @@ def window_choice(arms):
     value is the median of its repeats; an arm's gain is the geometric mean of
     its rates over the window 2 arm's. The smallest window with at least 90% of
     the best gain, whose p99.9 is nowhere more than 25% above the window 4
-    arm's; the engine's 2 when no arm gains 10%. 256-caller cells, run once,
-    do not count."""
+    arm's (Main); the engine's 2 when no arm gains, 4 when the arms with the
+    gain all have the longer tail. 256-caller cells, run once, do not count."""
     def medians(cells, value):
         found = {}
         for cell in cells:
@@ -818,7 +837,7 @@ def window_choice(arms):
     gains = {window: geometric_mean(own[name] / rates[2][name] for name in own) - 1
              for window, own in rates.items() if set(own) == set(rates[2])}
     best = max(gains.values())
-    if best >= 0.1:
+    if best > 0:
         found["chosen"] = next(
             (window for window in sorted(gains) if gains[window] >= 0.9 * best
              and all(tails[window][name] <= 1.25 * tails[4][name] for name in tails[4])), 4)
@@ -1271,7 +1290,7 @@ def run_case(controller, job, api_module):
             hosts' memory and the stores' unfinished work; in a long cell, at the
             disk use."""
             export_cells(result)
-            if measuring(result) and job.get("net_samples"):
+            if measuring(result) and (job.get("net_samples") or session_of(result).get("window_arm")):
                 sample_net(result, len(cells_so_far(result)))
             if measuring(result) and session_of(result).get("client_reads"):
                 sample_client(result, len(cells_so_far(result)))
@@ -1481,12 +1500,23 @@ def run_case(controller, job, api_module):
                 receipt.setdefault("compaction_after", {})[path.name] = hosts.servers_call("compaction")
             if count := again.get("client_cpus", job.get("client_cpus")):
                 found = [{**cell, "client_cpus": count} for cell in found]
+            samples_of = []
             if net_samples and found:
                 result = list(net_samples)[-1]
                 sample_net(result, len(cells_so_far(result)))
+                samples_of = net_samples.pop(result)
                 receipt.setdefault("cell_net", {}).update(cell_net(
-                    net_samples.pop(result), [cell["name"] for cell in found],
+                    samples_of, [cell["name"] for cell in found],
                     [hosts.coordinator, *hosts.servers]))
+            if window := again.get("window_arm"):
+                run_path = path if (path / "config.json").is_file() else path.with_name(path.name + "-retry")
+                used = run_path / "config.json"
+                try:
+                    controller.export_cell(job["case_id"], run_path.name, 10_000, arm_record(
+                        window, json.loads(used.read_text()) if used.is_file() else None,
+                        run_path, found, samples_of))
+                except Exception as error:
+                    receipt.setdefault("cell_export_errors", []).append(repr(error))
             if failed := sorted({cell["arm_check_failed"] for cell in found
                                  if "arm_check_failed" in cell}):
                 receipt.setdefault("reread_errors", {})[str(again["queues"])] = "; ".join(failed)
@@ -1519,7 +1549,7 @@ def run_case(controller, job, api_module):
             cells += found
             planned += [cell["name"] for cell in found]
             sound = not (over or failed)
-            if (window := again.get("window_arm")) and sound:
+            if window and sound:
                 window_cells.setdefault(window, []).extend(found)
             if job.get("worker_sweep") and isinstance(again.get("server_config"), dict) and found and sound:
                 worker_scores[again["server_config"]["workers"]] = geometric_mean(

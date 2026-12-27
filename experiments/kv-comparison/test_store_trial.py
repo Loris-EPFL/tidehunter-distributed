@@ -292,7 +292,8 @@ class Memory(unittest.TestCase):
         self.assertEqual(chosen(w2=(1000, 10), w4=(1140, 10), w8=(1150, 10), w15=(1150, 10)), 4)
         self.assertEqual(chosen(w2=(1000, 10), w4=(1100, 10), w8=(1200, 12), w15=(1200, 10)), 8)
         self.assertEqual(chosen(w2=(1000, 10), w4=(1100, 10), w8=(1200, 13), w15=(1200, 20)), 4)
-        self.assertEqual(chosen(w2=(1000, 10), w4=(1050, 10), w8=(1080, 10), w15=(1090, 10)), 2)
+        self.assertEqual(chosen(w2=(1000, 10), w4=(1050, 10), w8=(1080, 10), w15=(1090, 10)), 15)
+        self.assertEqual(chosen(w2=(1000, 10), w4=(900, 10), w8=(950, 10), w15=(990, 10)), 2)
 
     def test_the_pinned_client_takes_whole_cores_of_the_first_node(self):
         with tempfile.TemporaryDirectory() as temporary:

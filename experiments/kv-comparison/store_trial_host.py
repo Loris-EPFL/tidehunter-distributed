@@ -13,6 +13,7 @@ import ctypes
 import json
 import mmap
 import os
+import re
 import subprocess
 import sys
 import time
@@ -608,9 +609,15 @@ def net_counters(request):
                                     for name in ("rx", "tx")}
     addresses = json.loads(run(["ip", "-j", "-4", "address"]))
     named = {row["ifname"]: [info["local"] for info in row.get("addr_info", [])] for row in addresses}
+    disks = {row[2]: {"read_sectors": int(row[5]), "written_sectors": int(row[9])}
+             for row in (line.split() for line in Path("/proc/diskstats").read_text().splitlines())
+             if re.fullmatch(r"nvme\d+n\d+", row[2])}
     return {"counters": counters, "addresses": named, "fabric": fabric_counters.sample(),
             "tcp": {**snmp_row("/proc/net/snmp", "Tcp", "RetransSegs"),
-                    **snmp_row("/proc/net/netstat", "TcpExt", "TCPTimeouts")}}
+                    **snmp_row("/proc/net/netstat", "TcpExt", "TCPTimeouts")},
+            # The clock ticks of all processors, by state, since boot.
+            "disks": disks, "cpu_ticks": [int(tick) for tick in
+                                          Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]]}
 
 
 def snmp_row(path, group, name):
