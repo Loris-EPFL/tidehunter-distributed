@@ -255,7 +255,12 @@ fn a_checkpoint_taken_during_the_copy_keeps_its_values() {
 /// retired under the checkpoint.
 #[test]
 fn a_crash_with_a_checkpoint_held_during_the_copy_loses_no_value() {
-    for (lost, passed) in [(None, false), (Some(0), false), (None, true), (Some(0), true)] {
+    for (lost, passed) in [
+        (None, false),
+        (Some(0), false),
+        (None, true),
+        (Some(0), true),
+    ] {
         let context = format!("lost {lost:?}, passed {passed}");
         let (mut fixture, db) = fixture_and_data();
         let epoch = serving_epoch(&db);
