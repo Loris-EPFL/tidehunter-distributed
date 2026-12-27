@@ -8,8 +8,8 @@
 //!
 //! The test that always runs holds the overlap still: the teardown parks after
 //! its first removal, every key is read, and the cut is taken while the first
-//! older-stream retirement is parked between its unlink and its reply. Every
-//! cut of its fixed seeds must overlap.
+//! older-stream retirement is parked between its unlink and its reply. Both of
+//! its cuts, one per kind of death, must overlap.
 //!
 //! The seeded test cuts at a seeded step of the target instead, so where a cut
 //! falls is the machine's. It runs only with `TH_TEARDOWN_CRASH_ROUNDS` set to
@@ -25,8 +25,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 const DEFAULT_SEED: u64 = 0x7ea7_d04e;
-/// Rounds of the held test: each has one coordinator and one owner death.
-const HELD_SEEDS: [u64; 2] = [DEFAULT_SEED, DEFAULT_SEED + 1];
 const READERS: usize = 3;
 /// Keys the writer keeps rewriting. The others stay in older files until
 /// cleanup moves them, so reads cover old and new files.
@@ -674,9 +672,9 @@ fn wait_for_no_pins(fixture: &Fixture, seed: u64) {
 
 #[test]
 fn reads_during_a_held_teardown_and_retirement_survive_coordinator_and_owner_crashes() {
-    for seed in HELD_SEEDS {
-        assert_eq!(round(Mode::Held, seed), [true, true], "seed {seed}");
-    }
+    // One round: the cuts are held in place, so further seeds would only pick
+    // other keys.
+    assert_eq!(round(Mode::Held, DEFAULT_SEED), [true, true]);
 }
 
 #[test]
