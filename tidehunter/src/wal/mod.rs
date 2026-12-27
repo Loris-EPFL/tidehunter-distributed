@@ -1039,10 +1039,10 @@ impl Wal {
     /// `whole_frame` says the caller will copy the entire frame. A map whose
     /// pages were not pre-faulted (a read-only historical map, or an owner
     /// map the deferred prefault has not populated yet; see `Wal::populate_maps`)
-    /// is then resolved to the file
-    /// instead: the WAL fd carries `POSIX_FADV_RANDOM`, so copying a cold
-    /// frame through such a map would fault it in one page at a time, while a
-    /// single `pread` fetches the whole range at once. Partial reads keep
+    /// or a map advised random (`WalLayout::random_maps`) is then resolved to
+    /// the file instead: copying a cold frame through such a map would fault it
+    /// in piece by piece, while a single `pread` fetches the whole range at
+    /// once. Partial reads keep
     /// using the map; they touch a handful of pages. The file always exists
     /// while such a map does: premapping requires it at open and
     /// `delete_files` skips files that have a map.
@@ -1054,7 +1054,7 @@ impl Wal {
         );
         let (map, offset) = self.layout.locate(pos.offset);
         if let Some(map) = self.get_map(map)
-            && (map.populated || !whole_frame)
+            && (!whole_frame || map.populated && !self.layout.random_maps)
         {
             return Some(FrameSource::Mapped(map, offset));
         }
@@ -1936,6 +1936,7 @@ mod tests {
             wal_file_size: 10 << 12,
             kind: WalKind::Replay,
             label: WalKind::Replay.name().to_string(),
+            random_maps: false,
         };
         let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
         assert_eq!(wal.file_ids(), vec![WalFileId(0)]);
@@ -2117,6 +2118,7 @@ mod tests {
             wal_file_size: 8 * 4096,
             kind: WalKind::Replay,
             label: "wal".to_string(),
+            random_maps: false,
         };
         let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
         let writer = wal.wal_iterator_for_writer(0).unwrap().into_writer(None);
@@ -2206,6 +2208,7 @@ mod tests {
             wal_file_size: 8 * 4096,
             kind: WalKind::Replay,
             label: "wal".to_string(),
+            random_maps: false,
         };
         let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
         let writer = wal.wal_iterator_for_writer(0).unwrap().into_writer(None);
@@ -2253,6 +2256,7 @@ mod tests {
                 wal_file_size: 8 * 4096,
                 kind: WalKind::Replay,
                 label: "wal".to_string(),
+                random_maps: false,
             };
             let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
             let writer = wal.wal_iterator_for_writer(0).unwrap().into_writer(None);
@@ -2332,6 +2336,7 @@ mod tests {
             wal_file_size: 10 << 12,
             kind: WalKind::Replay,
             label: WalKind::Replay.name().to_string(),
+            random_maps: false,
         };
         // todo - add second test case when there is no space for skip marker after large
         let large = vec![1u8; 1024 - 8 - CrcFrame::CRC_HEADER_LENGTH * 3 - 9];
@@ -2474,6 +2479,7 @@ mod tests {
             wal_file_size: 10 << 12,
             kind: WalKind::Replay,
             label: WalKind::Replay.name().to_string(),
+            random_maps: false,
         };
         let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
         let wal_writer = wal.wal_iterator_for_writer(0).unwrap().into_writer(None);
@@ -2537,6 +2543,7 @@ mod tests {
             wal_file_size: 10 << 12,
             kind: WalKind::Replay,
             label: WalKind::Replay.name().to_string(),
+            random_maps: false,
         };
         let wal = Wal::open(dir.path(), layout, Metrics::new()).unwrap();
         let wal_iterator = wal.wal_iterator_for_writer(0).unwrap();
@@ -2588,6 +2595,7 @@ mod tests {
             wal_file_size: 10 << 12,
             kind: WalKind::Replay,
             label: WalKind::Replay.name().to_string(),
+            random_maps: false,
         };
 
         // Write an entry into the WAL and extract just the position (not the guard)
@@ -2624,6 +2632,7 @@ mod tests {
             wal_file_size: 8192,
             kind: WalKind::Replay,
             label: WalKind::Replay.name().to_string(),
+            random_maps: false,
         };
         let wal = Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap();
         let writer = wal.wal_iterator_for_writer(0).unwrap().into_writer(None);
@@ -2669,6 +2678,7 @@ mod tests {
             wal_file_size: 1024 << 12, // 4MB to handle 1000 writes
             kind: WalKind::Replay,
             label: WalKind::Replay.name().to_string(),
+            random_maps: false,
         };
 
         let wal = Arc::new(Wal::open(dir.path(), layout.clone(), Metrics::new()).unwrap());
@@ -2758,6 +2768,7 @@ mod tests {
             wal_file_size: 1024 << 12, // 4MB
             kind: WalKind::Replay,
             label: WalKind::Replay.name().to_string(),
+            random_maps: false,
         };
 
         let pos1 = {
@@ -2814,6 +2825,7 @@ mod tests {
             wal_file_size,
             kind: WalKind::Index,
             label: WalKind::Index.name().to_string(),
+            random_maps: false,
         }
     }
 
@@ -3103,6 +3115,7 @@ mod tests {
             wal_file_size: 2048,
             kind: WalKind::Replay,
             label: WalKind::Replay.name().to_string(),
+            random_maps: false,
         };
         let data = vec![7u8; payload_len];
         let end = {

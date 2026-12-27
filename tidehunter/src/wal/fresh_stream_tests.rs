@@ -18,6 +18,7 @@ fn layout(frag_size: u64) -> WalLayout {
         wal_file_size: 8 * frag_size,
         label: "index".to_string(),
         kind: WalKind::Index,
+        random_maps: false,
     }
 }
 
