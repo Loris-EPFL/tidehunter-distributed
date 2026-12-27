@@ -82,6 +82,7 @@ fn the_report_splits_losses_at_the_kill() {
     assert_eq!(report["lost_acknowledged_before_kill"], 2);
     assert_eq!(report["lost_acknowledged_before_kill_oldest_s"], 1.0);
     assert_eq!(report["lost_acknowledged_after_kill"], 1);
+    assert_eq!(report["lost_acknowledged_after_kill_first_s"], 0.5);
     assert_eq!(report["lost_acknowledged_after_kill_latest_s"], 0.5);
 }
 

@@ -22,6 +22,9 @@ from pathlib import Path
 
 import store_trial
 
+# A server that takes writes at the rate while a key that failed stays
+# unreadable this long after the kill has come back without it.
+GONE_AFTER_SECONDS = 180
 DEFAULTS = {
     "write_rate": 10_000, "read_rate": 7_000, "probe_rate": 3_000, "probe_keys": 300,
     "pre_seconds": 75,
@@ -33,6 +36,9 @@ DEFAULTS = {
     "client_grace_seconds": 60,
     "since_before_kill_seconds": 60,
     "call_timeout_ms": 5_000,
+    "gone_after_seconds": GONE_AFTER_SECONDS,
+    # Every Nth write of K2, whose kill should lose nothing, is logged as
+    # acknowledged but not sent: the check must find exactly these.
     "drop_every": 0,
     # Garnet loads its files only with `--recover`, which the matrix's command
     # does not have.
@@ -41,8 +47,8 @@ DEFAULTS = {
 # Of the rate before the kill.
 RECOVERED = 0.9
 WINDOW_SECONDS = 5
-# Runs of the application per test, each with a quarter of the test's keys.
-INCARNATIONS = 4
+# Runs of the application per test, each with keys of its own.
+INCARNATIONS = 2
 SERVER = 0
 OPEN_LIMIT_SECONDS = 900
 STOP_SECONDS = 40
@@ -66,13 +72,13 @@ def settings(job):
 
 
 def key_ranges(keys, test, probe_keys):
-    """The ids test number `test` writes, one quarter per run of the
-    application, and the probe keys, which no test writes."""
-    written = keys * 2 // 5
+    """The ids test number `test` writes, one part per run of the application,
+    and the probe keys, which no test writes."""
+    written = keys * 9 // 20
     low = test * written
-    quarter = written // INCARNATIONS
+    part = written // INCARNATIONS
     probe_low = 2 * written
-    return ([(low + run * quarter, low + (run + 1) * quarter) for run in range(INCARNATIONS)],
+    return ([(low + run * part, low + (run + 1) * part) for run in range(INCARNATIONS)],
             (probe_low, min(keys, probe_low + probe_keys)))
 
 
@@ -269,7 +275,7 @@ class Test:
                 "probe_ids": list(self.probes),
                 "epoch": 16 * self.number + run + 1, "write_rate": self.settings["write_rate"],
                 "read_rate": self.settings["read_rate"], "probe_rate": self.settings["probe_rate"],
-                "drop_every": self.settings["drop_every"]}
+                "drop_every": self.settings["drop_every"] if self.number == 1 else 0}
 
     def launch(self, run):
         """The prefix of the application's command: TideHunter's holds the index
@@ -359,7 +365,14 @@ class Test:
             timeline, events = self.observe()
             self.record.update(analyze(timeline, events, t_kill, client_killed))
             self.record["application_runs"] = run + 1
+            # A key written twice hides the loss of its first write.
+            self.record["keys_written_twice"] = any(
+                sum(row["writes_ok"] for row in timeline) > high - low
+                for low, high in self.ranges[:1])
             self.record["errors_seen"] = (self.directory / "errors.log").read_text().splitlines()
+            if drop := self.plan(run)["drop_every"]:
+                self.record["injected_losses"] = injected_losses(
+                    (self.directory / "acks.bin").read_bytes(), drop, self.since_ns(t_kill))
             self.note(f"first read after {self.record['first_read_s']} s, rates back after "
                       f"{self.record['rates_recovered_s']} s; reading the acknowledged keys")
             self.record["verify"] = self.verify(run, t_kill)
@@ -389,6 +402,12 @@ class Test:
             if now - t_kill >= self.settings["recover_limit_seconds"]:
                 self.note("the rates did not come back within the limit")
                 return run
+            if (now - t_kill >= self.settings["gone_after_seconds"]
+                    and found["probe_keys_with_failed_reads"] and found["first_read_s"] is None
+                    and rate(timeline, "writes_ok", now - 60, now)
+                    >= RECOVERED * found["writes_per_s_before"]):
+                self.note("the server takes writes but not one failed key is read again")
+                return run
             again = None
             if not self.application.alive():
                 again = f"the application ended by itself: {self.application.tail()[-500:]}"
@@ -400,7 +419,7 @@ class Test:
                 writes = rate(timeline, "writes_ok", now - span - 1, now - 1)
                 low = writes < RECOVERED * found["writes_per_s_before"]
                 if self.kind == "tidehunter":
-                    since = self.record["kill"].get("t_ready", t_kill) + 4
+                    since = self.record["kill"].get("t_ready", t_kill) + 1
                 else:
                     since = (t_kill + found["first_read_s"] + self.settings["client_grace_seconds"]
                              if found["first_read_s"] is not None
@@ -419,17 +438,31 @@ class Test:
             run += 1
             self.application = self.open_application(run)
 
+    def since_ns(self, t_kill):
+        return int((t_kill - self.settings["since_before_kill_seconds"]) * 1e9)
+
     def verify(self, run, t_kill):
         plan = self.directory / "plan-verify.json"
         plan.write_text(json.dumps(self.plan(run), indent=1))
-        since = int((t_kill - self.settings["since_before_kill_seconds"]) * 1e9)
         with (self.directory / "verify.log").open("w") as log:
             subprocess.run(
                 [*self.launch("verify"), self.binary, "--restart-verify", str(plan),
-                 str(self.directory), str(since), str(int(t_kill * 1e9))],
+                 str(self.directory), str(self.since_ns(t_kill)), str(int(t_kill * 1e9))],
                 stdout=log, stderr=subprocess.STDOUT, env=self.environment, check=True,
                 timeout=VERIFY_LIMIT_SECONDS)
         return json.loads((self.directory / "verify.json").read_text())
+
+
+def injected_losses(log, drop_every, since_ns):
+    """How many keys the check must find old: those whose injected write the
+    log holds with a time the check reads."""
+    keys = set()
+    for offset in range(0, len(log) - 23, 24):
+        key, version, at_ns = (int.from_bytes(log[offset + part:offset + part + 8], "little")
+                               for part in (0, 8, 16))
+        if at_ns >= since_ns and (version & (1 << 40) - 1) % drop_every == drop_every - 1:
+            keys.add(key)
+    return len(keys)
 
 
 def restart_local_owner(mode, case, index):
@@ -564,10 +597,6 @@ def run(controller, job, hosts, options, directory, api_module, receipt):
                                            {"restart_test": test.record, "settings": chosen})
                 except Exception as error:  # noqa: BLE001 - the receipt holds it too
                     test.note(f"not exported: {error!r}"[:300])
-            if number == 0 and test.record.get("rates_recovered_s") is None:
-                report["skipped"] = "the store did not recover from K1: no K2"
-                print(f"store-trial {job['case_id']}: restart: {report['skipped']}", flush=True)
-                break
     except Exception as error:  # noqa: BLE001 - kept with the case
         report["error"] = f"{type(error).__name__}: {error}"[:4000]
         print(f"store-trial {job['case_id']}: restart test failed: {report['error']}", flush=True)

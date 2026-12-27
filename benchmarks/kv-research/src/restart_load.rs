@@ -648,6 +648,7 @@ fn verify_report(
         "lost_acknowledged_before_kill": before.len(),
         "lost_acknowledged_before_kill_oldest_s": before.iter().copied().reduce(f64::max),
         "lost_acknowledged_after_kill": after.len(),
+        "lost_acknowledged_after_kill_first_s": after.iter().copied().reduce(f64::max).map(|age| -age),
         "lost_acknowledged_after_kill_latest_s": after.iter().copied().reduce(f64::min).map(|age| -age),
         "examples": examples,
     })
