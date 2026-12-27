@@ -84,6 +84,14 @@ class TwoClientsTest(unittest.TestCase):
         self.assertEqual([p["phases"]["key_range"] for p in parts], [[0, 5], [5, 9]])
         self.assertNotIn("read_back_keys", parts[0]["phases"]["cells"][0])
 
+    def test_one_client_reads_back_the_keys_its_cells_ask_for(self):
+        config = {"dataset": {"keys": 100}, "phases": {"cells": [
+            {"name": "read-c16-rp", "concurrency": 16, "read_back_keys": 9}]}}
+        part = two_clients.one_client(config)
+        self.assertEqual(part["phases"]["key_range"], [0, 9])
+        self.assertNotIn("read_back_keys", part["phases"]["cells"][0])
+        self.assertIn("read_back_keys", config["phases"]["cells"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

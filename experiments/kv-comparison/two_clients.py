@@ -36,12 +36,11 @@ def split_callers(callers):
     return (callers + 1) // 2, callers // 2
 
 
-def split_config(config, index):
-    """The config of client `index` (0 or 1) of the two-client run of `config`."""
-    part = copy.deepcopy(config)
-    cells = []
-    # A short session on already verified data may read back fewer keys: its
-    # cells carry `read_back_keys`. Every read in a cell is still checked.
+def take_read_back(part):
+    """Removes `read_back_keys`, which `kv-research` does not know, from the cells
+    of `part` and returns the keys its reopen reads back. A short session on
+    already verified data may read back fewer keys than the dataset holds; every
+    read in a cell is still checked."""
     read_back = part["dataset"]["keys"]
     for cell in part["phases"]["cells"]:
         wanted = cell.pop("read_back_keys", None)
@@ -49,6 +48,24 @@ def split_config(config, index):
             if part["phases"].get("preload"):
                 raise ValueError("a fill writes every key")
             read_back = min(read_back, wanted)
+    return read_back
+
+
+def one_client(config):
+    """The config of the run of `config` on one client machine."""
+    part = copy.deepcopy(config)
+    read_back = take_read_back(part)
+    if read_back < part["dataset"]["keys"]:
+        part["phases"]["key_range"] = [0, read_back]
+    return part
+
+
+def split_config(config, index):
+    """The config of client `index` (0 or 1) of the two-client run of `config`."""
+    part = copy.deepcopy(config)
+    cells = []
+    read_back = take_read_back(part)
+    for cell in part["phases"]["cells"]:
         if UNMEASURED in cell["name"]:
             cells.append(cell)
             continue
