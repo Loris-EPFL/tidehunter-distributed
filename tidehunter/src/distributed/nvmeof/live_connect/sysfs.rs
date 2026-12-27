@@ -18,6 +18,84 @@ pub(super) fn note_namespace_watch_degraded(reason: &str) {
     }
 }
 
+/// How long a wait goes without the disk before it first asks the controller
+/// to scan again.
+const RESCAN_AFTER: Duration = Duration::from_millis(100);
+/// The longest pause between two such requests; the pause doubles up to it.
+const RESCAN_MAX_PAUSE: Duration = Duration::from_secs(2);
+
+static NAMESPACE_RESCANS: AtomicU64 = AtomicU64::new(0);
+static NAMESPACE_RESCAN_LOGGED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn namespace_rescan_requests_total() -> u64 {
+    NAMESPACE_RESCANS.load(Ordering::Relaxed)
+}
+
+/// The rescan requests of one wait for a namespace disk.
+///
+/// The one notice of a new namespace can be spent without a disk: nvmet sends
+/// it before it marks the namespace enabled (`nvmet_ns_enable`), and Identify
+/// Namespace List takes no subsystem lock, so a host that lists at once does
+/// not see the namespace and gets no second notice. Asking the controller to
+/// scan again is then the only thing that brings the disk.
+pub(super) struct NamespaceRescan {
+    due: Instant,
+    pause: Duration,
+    /// Why a request failed; no further one is made.
+    failure: Option<io::Error>,
+}
+
+impl NamespaceRescan {
+    pub(super) fn new() -> Self {
+        Self {
+            due: Instant::now() + RESCAN_AFTER,
+            pause: RESCAN_AFTER,
+            failure: None,
+        }
+    }
+
+    /// The latest instant at which a wait for a kernel event has to return.
+    pub(super) fn wake_by(&self, deadline: Instant) -> Instant {
+        match self.failure {
+            None => self.due.min(deadline),
+            Some(_) => deadline,
+        }
+    }
+
+    /// Ask `controller` (its sysfs directory) to scan, once the pause is over.
+    pub(super) fn request_if_due(&mut self, controller: &Path) {
+        let now = Instant::now();
+        if self.failure.is_some() || now < self.due {
+            return;
+        }
+        let requested = OpenOptions::new()
+            .write(true)
+            .open(controller.join("rescan_controller"))
+            .and_then(|mut attribute| attribute.write_all(b"1"));
+        if let Err(error) = requested {
+            self.failure = Some(error);
+            return;
+        }
+        NAMESPACE_RESCANS.fetch_add(1, Ordering::Relaxed);
+        if !NAMESPACE_RESCAN_LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!("live namespace without a disk; asking its controller to scan again");
+        }
+        self.pause = (self.pause * 2).min(RESCAN_MAX_PAUSE);
+        self.due = now + self.pause;
+    }
+
+    /// `error` of the wait, with why the controller could not be asked.
+    pub(super) fn explain(&self, error: io::Error) -> io::Error {
+        match &self.failure {
+            Some(cause) if error.kind() == io::ErrorKind::TimedOut => io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{error}; asking the controller to scan again failed: {cause}"),
+            ),
+            _ => error,
+        }
+    }
+}
+
 /// A sysfs attribute read during controller teardown can return ENODEV, which
 /// Rust does not map to NotFound. Keep each call site's existing NotFound
 /// semantics for both errors; ENODEV proves no more absence than NotFound does.

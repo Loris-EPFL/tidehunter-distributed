@@ -68,7 +68,10 @@ pub(super) mod tests;
 
 pub use registry::LiveConnectionRegistry;
 pub(crate) use registry::RegistryMode;
-pub(crate) use sysfs::{NamespaceWatch, NamespaceWatchFactory, namespace_watch_degraded_total};
+pub(crate) use sysfs::{
+    NamespaceWatch, NamespaceWatchFactory, namespace_rescan_requests_total,
+    namespace_watch_degraded_total,
+};
 
 use inline::{InlineGate, KernelProbe};
 use registry::*;
@@ -1434,13 +1437,28 @@ impl LiveNamespaceResolver {
     /// immediately. With a kernel watch between passes it blocks until a
     /// namespace/controller event or the operation deadline; when the watch is
     /// unavailable it rescans with exponential backoff capped at 20 ms until
-    /// the operation deadline. There is no fixed appear window.
+    /// the operation deadline. There is no fixed appear window. A disk that
+    /// stays away makes it ask the controller to scan again, see
+    /// [`NamespaceRescan`].
     fn wait_for_namespace_disk(
         &self,
         expected_nsid: u32,
         expected_uuid: [u8; 16],
         deadline: Instant,
+        watch: Option<&mut (dyn NamespaceWatch + 'static)>,
+    ) -> io::Result<(PathBuf, String)> {
+        let mut rescan = NamespaceRescan::new();
+        self.scan_until_namespace_disk(expected_nsid, expected_uuid, deadline, watch, &mut rescan)
+            .map_err(|error| rescan.explain(error))
+    }
+
+    fn scan_until_namespace_disk(
+        &self,
+        expected_nsid: u32,
+        expected_uuid: [u8; 16],
+        deadline: Instant,
         mut watch: Option<&mut (dyn NamespaceWatch + 'static)>,
+        rescan: &mut NamespaceRescan,
     ) -> io::Result<(PathBuf, String)> {
         let mut backoff = Duration::from_millis(1);
         loop {
@@ -1473,10 +1491,17 @@ impl LiveNamespaceResolver {
                 }
                 return Err(error);
             }
+            rescan.request_if_due(&self.pinned());
             match watch.as_deref_mut() {
                 Some(watch) => {
-                    watch.wait(&self.name, deadline)?;
-                    backoff = Duration::from_millis(1);
+                    let wake = rescan.wake_by(deadline);
+                    match watch.wait(&self.name, wake) {
+                        Ok(()) => backoff = Duration::from_millis(1),
+                        // The next request is due, not the deadline.
+                        Err(error)
+                            if error.kind() == io::ErrorKind::TimedOut && wake < deadline => {}
+                        Err(error) => return Err(error),
+                    }
                 }
                 None => {
                     let wait = remaining(deadline)
