@@ -25,8 +25,18 @@ import valkey_group
 PERCENTAGE, MIN_SIZE = "100", "64mb"
 CELL = "write-c64-default-rewrite"
 REWRITE_LIMIT_SECONDS = 600
-# The six rewrites, the reopened session and the overwrite.
-EXTRA_SECONDS = 6 * 300 + 900 + store_trial.LONG_OVERWRITE_SECONDS
+# The six rewrites, the reopened session, the overwrite, and as long again for
+# rewrites between the write cells of the loads.
+EXTRA_SECONDS = 2 * 6 * 300 + 900 + store_trial.LONG_OVERWRITE_SECONDS
+# A log grows at most at the application machine's link, split over the three
+# servers (100 Gbit/s).
+SERVER_BYTES_PER_SECOND = 100e9 / 8 / 3
+# The log's share of the disk a write cell may at most reach before it starts,
+# the new file of a rewrite included, and the share at which a cell is stopped.
+ROOM_SHARE, FULL_SHARE = 0.85, 0.90
+DISK_CHECK_SECONDS = 30
+# Per key in the log beside the value: the command, the key and the lengths.
+LOG_KEY_BYTES = 70
 FIELDS = ("used_memory", "used_memory_rss", "aof_current_size", "aof_base_size",
           "aof_rewrite_in_progress", "aof_last_bgrewrite_status", "aof_last_write_status",
           "current_cow_peak", "aof_last_cow_size", "latest_fork_usec", "total_forks", "loading")
@@ -49,6 +59,52 @@ def disk(request):
     usage = shutil.disk_usage(host.checked(request))
     return {"total_bytes": usage.total, "used_bytes": usage.used, "free_bytes": usage.free,
             "overcommit_memory": Path("/proc/sys/vm/overcommit_memory").read_text().strip()}
+
+
+def disks(hosts):
+    return [hosts.call(index, "disk") for index in range(len(hosts.servers))]
+
+
+def make_room(hosts, job, endpoints, seconds, tick, record, share=ROOM_SHARE):
+    """Before a write cell of `seconds`, with the automatic rewrite off: rewrite
+    each log, one after the other and outside any measured time, where a cell at
+    the link's full rate could end above `ROOM_SHARE` of a server's disk, the
+    rewrite's own new file included. Returns whether the cell then fits below
+    `FULL_SHARE`; a cell that does not is not run."""
+    growth = seconds * SERVER_BYTES_PER_SECOND
+    base = job["keys"] * (job["value_size"] + LOG_KEY_BYTES) / len(hosts.servers)
+
+    def fits(rows, share):
+        return all(row["used_bytes"] + growth + base <= share * row["total_bytes"] for row in rows)
+
+    found = {"seconds": seconds, "disks": disks(hosts)}
+    if fits(found["disks"], share):
+        return True
+    record.setdefault("room_rewrites", []).append(found)
+    started = time.monotonic()
+    found["rewrites"] = [rewrite(endpoint, tick) for endpoint in endpoints]
+    found["rewrite_seconds"] = round(time.monotonic() - started, 1)
+    found["disks_after"] = disks(hosts)
+    found["fits"] = fits(found["disks_after"], FULL_SHARE)
+    print(f"store-trial {job['case_id']}: rewrite for room: " + json.dumps(found), flush=True)
+    return found["fits"]
+
+
+class DiskGuard:
+    """Raises from a session's tick once a server's disk is `FULL_SHARE` full:
+    the cell ends with the client, the servers keep running."""
+
+    def __init__(self, hosts):
+        self.hosts, self.checked, self.peak = hosts, 0.0, 0.0
+
+    def __call__(self):
+        if time.monotonic() - self.checked < DISK_CHECK_SECONDS:
+            return
+        self.checked = time.monotonic()
+        share = max(row["used_bytes"] / row["total_bytes"] for row in disks(self.hosts))
+        self.peak = max(self.peak, share)
+        if share >= FULL_SHARE:
+            raise RuntimeError(f"disk {share:.0%} full: the write cell is stopped")
 
 
 def state(endpoint):
@@ -130,8 +186,9 @@ def alive(endpoints):
 
 
 def run(controller, job, hosts, options, directory, api_module, receipt, overwrite):
-    """`overwrite(cells)` reopens the database and runs them. Returns whether
-    every server still answers, so that the recovery test can follow."""
+    """`overwrite(cells, check)` reopens the database and runs them, calling
+    `check()` while they run. Returns whether every server still answers, so
+    that the recovery test can follow."""
     chosen = job["default_rewrite"] if isinstance(job["default_rewrite"], dict) else {}
     if chosen and "test_limits" not in job:
         raise ValueError("only a rehearsal changes the default rewrite")
@@ -171,7 +228,16 @@ def run(controller, job, hosts, options, directory, api_module, receipt, overwri
                 industry_service.request(endpoint, "CONFIG", "SET",
                                          "auto-aof-rewrite-percentage", PERCENTAGE)
             cell = dict(store_trial._cell("write", 64, seconds), name=CELL)
-            report["cells"] = overwrite([cell])
+            if "room_share" in chosen:
+                # A rehearsal's log is far from any limit: the rewrite between
+                # cells is made to run.
+                make_room(hosts, job, endpoints, seconds, controller.guard, report,
+                          chosen["room_share"])
+            guard = DiskGuard(hosts)
+            try:
+                report["cells"] = overwrite([cell], guard)
+            finally:
+                report["disk_peak_share"] = round(guard.peak, 3)
     except (api_module.SafetyError, api_module.InfrastructureError):
         raise
     except Exception as error:  # noqa: BLE001 - a result of the store, kept with the case
@@ -188,15 +254,17 @@ def run(controller, job, hosts, options, directory, api_module, receipt, overwri
             except Exception as error:  # noqa: BLE001 - evidence only
                 report.setdefault("diagnose_errors", []).append(str(error)[:300])
     export(1, {"default_rewrite": report})
-    lines = (directory / "rewrite-samples.jsonl")
+    samples = directory / "rewrite-samples.jsonl"
     print(f"store-trial {job['case_id']}: default rewrite summary: " + json.dumps({
         "error": report.get("error"), "servers_down": report["servers_down"],
         "cells": [{"name": cell["name"], "succeeded": cell["succeeded"],
                    "seconds": round(cell["exposure_ns"] / 1e9, 1),
                    "errors": cell["errors_or_wrong_values"]}
                   for cell in report.get("cells", ())],
-        "samples": sum(1 for _ in lines.open()) if lines.is_file() else 0,
+        "samples": len(samples.read_text().splitlines()) if samples.is_file() else 0,
         "sample_errors": sampler.errors, "peaks": sampler.peaks,
+        "disk_peak_share": report.get("disk_peak_share"),
         "disk": [report.get(name) for name in ("disk_before", "disk_after")],
+        "room_rewrites": report.get("room_rewrites"),
         "export_errors": report.get("export_errors")}), flush=True)
     return not report["servers_down"]
