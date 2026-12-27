@@ -25,6 +25,8 @@ import valkey_group
 PERCENTAGE, MIN_SIZE = "100", "64mb"
 CELL = "write-c64-default-rewrite"
 REWRITE_LIMIT_SECONDS = 600
+# A server whose disk is busy answers late: only one silent this long is down.
+ANSWER_SECONDS = 120
 # The six rewrites, the reopened session, the overwrite, and as long again for
 # rewrites between the write cells of the loads.
 EXTRA_SECONDS = 2 * 6 * 300 + 900 + store_trial.LONG_OVERWRITE_SECONDS
@@ -135,6 +137,19 @@ class DiskGuard:
             raise RuntimeError(f"disk {share:.0%} full: the write cell is stopped")
 
 
+def ask(endpoint, *command):
+    """`industry_service.request`, sent again while no answer comes in its
+    5 s, for `ANSWER_SECONDS`."""
+    deadline = time.monotonic() + ANSWER_SECONDS
+    while True:
+        try:
+            return industry_service.request(endpoint, *command)
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(1)
+
+
 def state(endpoint):
     found = industry_service.info(industry_service.request(endpoint, "INFO"))
     return {name: found[name] for name in FIELDS if name in found}
@@ -185,7 +200,7 @@ def rewrite(endpoint, tick):
         deadline = time.monotonic() + REWRITE_LIMIT_SECONDS
         while True:
             tick()
-            found = industry_service.info(industry_service.request(endpoint, "INFO", "persistence"))
+            found = industry_service.info(ask(endpoint, "INFO", "persistence"))
             if (found["aof_rewrite_in_progress"] == "0"
                     and found.get("aof_rewrite_scheduled", "0") == "0"):
                 return found
@@ -196,7 +211,12 @@ def rewrite(endpoint, tick):
 
     settled()
     started = time.monotonic()
-    industry_service.request(endpoint, "BGREWRITEAOF")
+    try:
+        ask(endpoint, "BGREWRITEAOF")
+    except RuntimeError as error:
+        # Sent again after a late answer: the first one started it.
+        if "already in progress" not in str(error):
+            raise
     found = settled()
     return {"endpoint": endpoint, "seconds": round(time.monotonic() - started, 1),
             "status": found["aof_last_bgrewrite_status"],
@@ -207,7 +227,7 @@ def alive(endpoints):
     down = []
     for endpoint in endpoints:
         try:
-            industry_service.request(endpoint, "PING")
+            ask(endpoint, "PING")
         except (OSError, RuntimeError) as error:
             down.append(f"{endpoint}: {error}"[:200])
     return down
@@ -249,10 +269,8 @@ def run(controller, job, hosts, options, directory, api_module, receipt, overwri
                 print(f"store-trial {job['case_id']}: rewrite {report['rewrites'][-1]}", flush=True)
             room("disk_rewritten")
             for endpoint in endpoints:
-                industry_service.request(endpoint, "CONFIG", "SET",
-                                         "auto-aof-rewrite-min-size", MIN_SIZE)
-                industry_service.request(endpoint, "CONFIG", "SET",
-                                         "auto-aof-rewrite-percentage", PERCENTAGE)
+                ask(endpoint, "CONFIG", "SET", "auto-aof-rewrite-min-size", MIN_SIZE)
+                ask(endpoint, "CONFIG", "SET", "auto-aof-rewrite-percentage", PERCENTAGE)
             cell = dict(store_trial._cell("write", 64, seconds), name=CELL)
             if "room_share" in chosen:
                 # A rehearsal's log is far from any limit: the rewrite between
