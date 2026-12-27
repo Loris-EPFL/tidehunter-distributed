@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::distributed::codec::Mutation;
+use crate::distributed::hybrid::read::MAX_PAGE_RECORDS;
 use std::collections::BTreeMap;
 
 const GROUPS: u64 = 16;
@@ -180,6 +181,41 @@ fn shape_stopping_at(newest: &Arc<AtomicU64>) -> KeyShape {
         }),
     );
     builder.build()
+}
+
+/// A copy chunk is written once it holds 4 MiB, also when the configured
+/// relocation batch and the admission budget allow far more: it is held in
+/// memory and written at once.
+#[test]
+fn a_copy_chunk_stays_within_its_bound() {
+    const RECORDS: u64 = 1600;
+    let mut fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
+    fixture.config.max_pending_bytes = 64 * 1024 * 1024;
+    fixture.config.index.relocation_batch_max_bytes = Some(64 * 1024 * 1024);
+    let db = open(&fixture);
+    for sequence in 0..RECORDS {
+        put_on(&db, 0, sequence, 3);
+    }
+    for _ in 0..2 {
+        for at in 0..PAD_ROUND {
+            put_on(&db, 0, padding(0, at), 7);
+        }
+    }
+    stop_marker(&db);
+    flush_durable(&db);
+    let report = pass(&db);
+    // Over 10 MiB, but for what the last, partial file holds.
+    assert!(report.copied_survivors > RECORDS * 4 / 5, "{report:?}");
+    let largest = db
+        .remote_for_test()
+        .write_core()
+        .test_hooks
+        .lock()
+        .relocation_largest_chunk;
+    // The bound and the page that crossed it.
+    let bound = (4 << 20) + MAX_PAGE_RECORDS * VALUE;
+    assert!(largest <= bound, "a chunk of {largest} bytes");
+    db.wait_for_background_threads_to_finish().unwrap();
 }
 
 /// Parks a pass after its first copies and before any re-point, runs `during`,

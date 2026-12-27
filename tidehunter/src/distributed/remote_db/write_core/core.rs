@@ -265,6 +265,8 @@ pub(in crate::distributed::remote_db) struct TestHooks {
     /// Test-only, one-shot: a stripe's list loses one survivor, as if the walk
     /// had not met it.
     pub relocation_forget_survivor: bool,
+    /// Test-only: the most value bytes one relocation copy chunk held.
+    pub relocation_largest_chunk: usize,
     /// Parks the shutdown snapshot: sends on the first, waits on the second.
     pub checkpoint_pause: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
     /// Fails the shutdown snapshot before it stores anything.
