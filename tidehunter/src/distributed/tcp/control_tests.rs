@@ -1914,7 +1914,8 @@ pub(super) mod live_fencing {
     }
 
     /// Retiring the files of older sealed streams stops none of the active
-    /// stream's work, two generations at once; export creation still waits.
+    /// stream's work, with two generations asked for; export creation still
+    /// waits, and the second retirement does not overtake a gated request.
     /// An owner that ran it as an exclusive control held every adoption back
     /// for as long as the namespaces and files took to go.
     #[test]
@@ -1946,17 +1947,18 @@ pub(super) mod live_fencing {
         let (first_done, first) = mpsc::sync_channel(1);
         assert!(command(&node, 1, retire(1), 4096, &first_done).is_ok());
         entered.recv_timeout(PROGRESS_CAP).unwrap();
+        // Pin releases take the gate the retirement holds. Admitted to workers,
+        // with a second retirement they would leave none for the adoption.
+        let release = || Request::ReleaseLiveEpochPin {
+            epoch: 3,
+            token: [7; 16],
+        };
+        let (release_done, released) = mpsc::sync_channel(3);
+        assert!(command(&node, 4, release(), 1, &release_done).is_ok());
         let (second_done, second) = mpsc::sync_channel(1);
         assert!(command(&node, 2, retire(2), 4096, &second_done).is_ok());
-        // Pin releases take the gate the retirements hold. Admitted to workers,
-        // two of them would leave none for the adoption behind them.
-        let (release_done, released) = mpsc::sync_channel(3);
-        for id in 4..7 {
-            let release = Request::ReleaseLiveEpochPin {
-                epoch: 3,
-                token: [7; 16],
-            };
-            assert!(command(&node, id, release, 1, &release_done).is_ok());
+        for id in 5..7 {
+            assert!(command(&node, id, release(), 1, &release_done).is_ok());
         }
 
         adopt_leased_frame(&node, &config, &active, 0, active.extent.start);
@@ -1995,7 +1997,12 @@ pub(super) mod live_fencing {
         );
         {
             let queue = node.control.shared.queue.lock();
-            assert_eq!(queue.active_retirements, 2);
+            assert_eq!(queue.active_retirements, 1);
+            assert_eq!(
+                queue.gated.iter().map(|work| work.id).collect::<Vec<_>>(),
+                [4, 2, 5, 6],
+                "gated requests keep their arrival order"
+            );
             assert!(
                 queue.work.iter().any(|work| work.id == 3),
                 "an export started beside a retirement"

@@ -263,7 +263,7 @@ struct Queue {
     // live-control gate in its handler.
     active_sealed_retirements: usize,
     // Requests set aside while such a retirement runs, in arrival order: each
-    // would only park a worker on that gate. They still count in `requests` and
+    // would only park a worker on that gate, another such retirement included. They still count in `requests` and
     // go back to the front of `work` when the last one leaves.
     gated: VecDeque<ControlWork>,
     // An exclusive control is executing; nothing else may start.
@@ -1092,9 +1092,9 @@ pub(super) fn is_export_request(request: &Request) -> bool {
 /// as active stream work.
 ///
 /// The retirement of an older sealed stream's files also holds the live-control
-/// and lifecycle gates in its handler. Live read publication and pin release
-/// are set aside until it ends; a grant that must first publish its file waits
-/// for it in its worker.
+/// and lifecycle gates in its handler. Live read publication, pin release and
+/// another older-stream retirement are set aside until it ends; a grant that
+/// must first publish its file waits for it in its worker.
 pub(super) fn is_maintenance_request(request: &Request) -> bool {
     is_retirement_request(request)
         || matches!(
@@ -1126,12 +1126,14 @@ fn is_sealed_retirement(request: &Request) -> bool {
     )
 }
 
-/// Stream requests whose handler takes the live-control gate.
+/// Requests that may start beside a retirement and whose handler takes the
+/// live-control gate. A second older-stream retirement is one: admitted, it
+/// would park a worker and overtake the requests set aside before it.
 fn takes_live_control_gate(request: &Request) -> bool {
     matches!(
         request,
         Request::ResolveLiveRecords { .. } | Request::ReleaseLiveEpochPin { .. }
-    )
+    ) || is_sealed_retirement(request)
 }
 
 /// How a dequeued command holds the owner.
