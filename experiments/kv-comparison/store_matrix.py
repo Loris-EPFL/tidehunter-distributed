@@ -937,7 +937,7 @@ def _tuned(job, settings):
     for again in job["rereads"]:
         again["archive_io_queues"] = queues
         again["remote_overrides"] = {"target_inflight": window,
-                                     "live_nvme": {"max_inflight_bytes": WINDOW_INFLIGHT_BYTES}}
+                                     "live_nvme": {"max_inflight_bytes": WINDOW_PICK_BYTES}}
 
 
 # TideHunter's small sizes keep every unflushed version of their keys in the

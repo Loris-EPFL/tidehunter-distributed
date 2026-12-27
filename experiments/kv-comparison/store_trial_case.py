@@ -319,6 +319,9 @@ def reread(controller, job, again, options, floors, directory, environment, each
         manifest = json.loads((directory / "result/manifest.json").read_text())
         if problem := window_problem(wanted, config, manifest):
             arm_check(problem)
+        if lines := [line for line in (directory / "client.log").read_text().splitlines()
+                     if "reduc" in line.lower()]:
+            arm_check("the client reports a reduction: " + lines[0][:200])
     if remote and not observed:
         arm_check(f"the {queues} archive I/O queues were never observed")
     found = json.loads((directory / "result/cells.json").read_text())
@@ -806,16 +809,20 @@ def window_choice(arms):
     rates = {window: medians(cells, lambda c: c["succeeded"] * 1e9 / c["exposure_ns"])
              for window, cells in arms.items()}
     tails = {window: medians(cells, slowest) for window, cells in arms.items()}
-    gains = {window: geometric_mean(found[name] / rates[2][name] for name in found) - 1
-             for window, found in rates.items()}
+    found = {"chosen": 2, "rates": rates, "p999_ns": tails,
+             "per_second": {cell["name"]: cell.get("steady_state", {}).get("per_second_completions")
+                            for cells in arms.values() for cell in cells}}
+    # The base of the gains and the tail every arm is held to must be measured.
+    if 2 not in rates or 4 not in rates or any(set(rates[w]) != set(rates[2]) for w in (2, 4)):
+        return {**found, "error": "arms 2 and 4 are not complete: no window can be picked"}
+    gains = {window: geometric_mean(own[name] / rates[2][name] for name in own) - 1
+             for window, own in rates.items() if set(own) == set(rates[2])}
     best = max(gains.values())
-    chosen = 2
     if best >= 0.1:
-        chosen = next((window for window in sorted(gains)
-                       if gains[window] >= 0.9 * best
-                       and all(tails[window][name] <= 1.25 * tails[4][name] for name in tails[4])),
-                      4)
-    return {"chosen": chosen, "gains": gains, "rates": rates, "p999_ns": tails}
+        found["chosen"] = next(
+            (window for window in sorted(gains) if gains[window] >= 0.9 * best
+             and all(tails[window][name] <= 1.25 * tails[4][name] for name in tails[4])), 4)
+    return {**found, "gains": gains}
 
 
 def rates_by_cell(found, arm):
@@ -1366,7 +1373,9 @@ def run_case(controller, job, api_module):
                 if "window" not in receipt:
                     receipt["window"] = window_choice(window_cells)
                     print(f"store-trial {job['case_id']}: write window "
-                          f"{receipt['window']['chosen']} of {receipt['window']['gains']}", flush=True)
+                          f"{receipt['window']['chosen']} of {receipt['window'].get('gains')} "
+                          f"{receipt['window'].get('error', '')}", flush=True)
+                    (directory / "window-choice.json").write_text(json.dumps(receipt["window"]))
                 again = {**again, "remote_overrides": {
                     **again.get("remote_overrides", {}),
                     "target_inflight": receipt["window"]["chosen"]}}
