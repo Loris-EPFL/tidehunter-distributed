@@ -24,44 +24,85 @@ impl Client {
             after,
             limit,
         })? {
-            Response::FileInventoryPage(reply)
-                if reply.partition == partition
-                    && reply.source_generation == source_generation
-                    && reply.rows.len() <= usize::from(limit)
-                    && reply
-                        .rows
-                        .windows(2)
-                        .all(|pair| pair[0].file_start < pair[1].file_start)
-                    && reply.rows.iter().all(|row| {
-                        row.file_start % bytes == 0
-                            && after.is_none_or(|after| row.file_start > after)
-                            && row.logical_bytes <= bytes
-                            && row.file_start.checked_add(bytes).is_some_and(|end| {
-                                row.validated_through.is_none_or(|through| through <= end)
-                                    && row.seal.is_none_or(|seal| {
-                                        seal.start == row.file_start
-                                            && seal.end == end
-                                            && seal.device == row.device
-                                            && seal.inode == row.inode
-                                            && reply
-                                                .wal_synced_end
-                                                .is_some_and(|synced| end <= synced)
-                                    })
-                            })
-                    })
-                    && reply
-                        .wal_scan_from
-                        .zip(reply.wal_synced_end)
-                        .is_none_or(|(scan, synced)| scan <= synced) =>
-            {
-                Ok(*reply)
+            Response::FileInventoryPage(reply) => {
+                match page_fault(&reply, partition, source_generation, after, limit, bytes) {
+                    None => Ok(*reply),
+                    Some(fault) => {
+                        self.wrong_response("FileInventoryPage", format_args!("{fault}"))
+                    }
+                }
             }
-            response => self.wrong_variant(
-                "FileInventoryPage",
-                &response,
-                "FileInventoryPage for the requested partition and generation, within the page \
-                 limit, with strictly increasing file-aligned starts after the cursor",
-            ),
+            response => self.wrong_variant("FileInventoryPage", &response, "FileInventoryPage"),
         }
     }
+}
+
+/// The first condition that the reply to a page request does not meet.
+fn page_fault(
+    reply: &FileInventoryReply,
+    partition: u32,
+    source_generation: u64,
+    after: Option<u64>,
+    limit: u16,
+    wal_file_bytes: u64,
+) -> Option<String> {
+    if reply.partition != partition {
+        return Some(format!("partition {}, asked {partition}", reply.partition));
+    }
+    if reply.source_generation != source_generation {
+        return Some(format!(
+            "source generation {}, asked {source_generation}",
+            reply.source_generation
+        ));
+    }
+    if reply.rows.len() > usize::from(limit) {
+        return Some(format!("{} rows above the limit {limit}", reply.rows.len()));
+    }
+    if let Some((scan, synced)) = reply.wal_scan_from.zip(reply.wal_synced_end)
+        && scan > synced
+    {
+        return Some(format!(
+            "wal_scan_from {scan} above wal_synced_end {synced}"
+        ));
+    }
+    let mut previous = after;
+    for row in &reply.rows {
+        let start = row.file_start;
+        if previous.is_some_and(|previous| start <= previous) {
+            return Some(format!(
+                "file start {start} not above the cursor or the row before"
+            ));
+        }
+        previous = Some(start);
+        if !start.is_multiple_of(wal_file_bytes) {
+            return Some(format!("file start {start} not file aligned"));
+        }
+        if row.logical_bytes > wal_file_bytes {
+            return Some(format!(
+                "file {start}: {} bytes above the file size",
+                row.logical_bytes
+            ));
+        }
+        let Some(end) = start.checked_add(wal_file_bytes) else {
+            return Some(format!("file {start}: end overflows"));
+        };
+        if let Some(through) = row.validated_through
+            && through > end
+        {
+            return Some(format!(
+                "file {start}: validated through {through}, above its end {end}"
+            ));
+        }
+        let Some(seal) = row.seal else { continue };
+        if (seal.start, seal.end, seal.device, seal.inode) != (start, end, row.device, row.inode) {
+            return Some(format!("file {start}: seal {seal:?} names another file"));
+        }
+        if reply.wal_synced_end.is_none_or(|synced| end > synced) {
+            return Some(format!(
+                "file {start}: seal ends at {end}, above wal_synced_end {:?}",
+                reply.wal_synced_end
+            ));
+        }
+    }
+    None
 }

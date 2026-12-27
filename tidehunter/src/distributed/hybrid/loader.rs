@@ -868,8 +868,7 @@ impl Loader for HybridLoader {
     }
 }
 
-/// Sentinel for an unset offset: an empty stream's front, or a cleared
-/// dropped floor.
+/// Sentinel for an unset offset: an empty stream's front.
 pub(crate) const UNSET_OFFSET: u64 = u64::MAX;
 
 /// Per-stream allocation queue capacity for one snapshot interval.
@@ -894,12 +893,10 @@ pub(crate) fn allocation_capacity(
 /// One stream's published allocation watermarks.
 ///
 /// Only the owner worker writes these atomics; the snapshot reads them. The
-/// extent queue, its `drain_to(target)` and the `dropped_max_version`
-/// bookkeeping are worker-local in S7, not here. `front` is the minimum
+/// extent queue and its `drain_to(target)` are worker-local in S7, not here. `front` is the minimum
 /// outstanding offset, or [`UNSET_OFFSET`] when nothing is outstanding; `tail`
-/// is the highest published end; `dropped_floor` is the minimum offset the
-/// worker dropped at its queue cap; `outstanding` is metrics/evidence only and
-/// is not part of the reader's gate.
+/// is the highest published end; `outstanding` is metrics/evidence only and is
+/// not part of the reader's gate.
 #[derive(Debug)]
 struct StreamState {
     /// Published partition id; initialised to the dense slot index and
@@ -907,7 +904,6 @@ struct StreamState {
     partition: AtomicU32,
     front: AtomicU64,
     tail: AtomicU64,
-    dropped_floor: AtomicU64,
     outstanding: AtomicU32,
     /// Fencing generation of this stream (immutable while serving).
     generation: AtomicU64,
@@ -919,7 +915,6 @@ impl StreamState {
             partition: AtomicU32::new(partition),
             front: AtomicU64::new(UNSET_OFFSET),
             tail: AtomicU64::new(0),
-            dropped_floor: AtomicU64::new(UNSET_OFFSET),
             outstanding: AtomicU32::new(0),
             generation: AtomicU64::new(0),
         }
@@ -929,11 +924,10 @@ impl StreamState {
 /// The publish-side allocation view shared by the owner workers and the
 /// snapshot pass.
 ///
-/// `fronts()` is `min(front, tail, dropped_floor)` per stream. Independent
-/// atomic stores are safe: the reader takes `tail` first, so a tail load that
-/// observes a new reservation is followed by loads that observe its front
-/// store (the worker stores front before tail); an older/stale front or floor
-/// only makes the result older, never newer. `outstanding` is not a gate: a
+/// `fronts()` is `min(front, tail)` per stream. Independent atomic stores are
+/// safe: the reader takes `tail` first, so a tail load that observes a new
+/// reservation is followed by a load that observes its front store (the worker
+/// stores front before tail); an older/stale front only makes the result older, never newer. `outstanding` is not a gate: a
 /// stale zero with a new tail would return the tail above an allocated but
 /// unapplied extent.
 #[derive(Debug)]
@@ -990,14 +984,6 @@ impl AllocationView {
             .store(outstanding, Ordering::Release);
     }
 
-    /// Publishes the lowest offset dropped at the worker's queue cap; pass
-    /// [`UNSET_OFFSET`] to clear it.
-    pub(crate) fn publish_dropped_floor(&self, stream: u32, offset: u64) {
-        self.state(stream)
-            .dropped_floor
-            .store(offset, Ordering::Release);
-    }
-
     /// Publishes the owner fencing generation of this stream.
     pub(crate) fn publish_generation(&self, stream: u32, generation: u64) {
         self.state(stream)
@@ -1016,13 +1002,10 @@ impl AllocationView {
     /// The per-stream replay table for a snapshot (plan invariant I3/I4).
     ///
     /// Caller contract: `front` is [`UNSET_OFFSET`] **iff** the worker's queue
-    /// is empty, and `dropped_floor` is cleared only after every skipped
-    /// extent is represented (the worker publishes a front at or below the
-    /// skipped offset before clearing the floor). Under that contract
-    /// `min(front, tail, dropped_floor) <=` every unrepresented offset. If the
-    /// caller publishes an unset front while its queue is non-empty, the
-    /// minimum degenerates to the tail and can skip an unapplied extent; the
-    /// `ExtentQueue` must never do that.
+    /// is empty. Under that contract `min(front, tail) <=` every unrepresented
+    /// offset. If the caller publishes an unset front while its queue is
+    /// non-empty, the minimum degenerates to the tail and can skip an unapplied
+    /// extent; the `ExtentQueue` must never do that.
     pub(crate) fn fronts(&self) -> Vec<StreamFront> {
         self.streams
             .iter()
@@ -1031,14 +1014,13 @@ impl AllocationView {
                 // store is visible. An older front only widens replay.
                 let tail = stream.tail.load(Ordering::Acquire);
                 let front = stream.front.load(Ordering::Acquire);
-                let dropped = stream.dropped_floor.load(Ordering::Acquire);
                 let generation = stream.generation.load(Ordering::Acquire);
                 let partition = stream.partition.load(Ordering::Acquire);
                 // `synced_end` is set by the store (`bounded_fronts`).
                 StreamFront {
                     partition,
                     generation,
-                    replay_from: front.min(tail).min(dropped),
+                    replay_from: front.min(tail),
                     synced_end: 0,
                 }
             })
@@ -1049,15 +1031,14 @@ impl AllocationView {
         &self.streams[stream as usize]
     }
 
-    /// Raw `(tail, front, dropped_floor, outstanding)` for tests that need to
+    /// Raw `(tail, front, outstanding)` for tests that need to
     /// model a reader's interleaving.
     #[cfg(test)]
-    pub(crate) fn raw(&self, stream: u32) -> (u64, u64, u64, u32) {
+    pub(crate) fn raw(&self, stream: u32) -> (u64, u64, u32) {
         let state = self.state(stream);
         (
             state.tail.load(Ordering::Acquire),
             state.front.load(Ordering::Acquire),
-            state.dropped_floor.load(Ordering::Acquire),
             state.outstanding.load(Ordering::Acquire),
         )
     }

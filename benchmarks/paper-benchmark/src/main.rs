@@ -39,6 +39,8 @@ mod storage;
 
 #[cfg(test)]
 mod digest_tests;
+#[cfg(test)]
+mod phase_failure_tests;
 
 macro_rules! report {
     ($report: expr, $($arg:tt)*) => {
@@ -541,42 +543,44 @@ pub fn main() {
     let write_sec = if run_failure.is_some() {
         String::new()
     } else if stress.parameters.reuse.is_none() {
-        let measured = stress.measure(
+        match stress.measure(
             stress.parameters.write_threads,
             StressThread::run_writes,
             &mut report,
-        );
-        let elapsed = measured.elapsed;
-        let written = stress.parameters.writes * stress.parameters.write_threads;
-        let written_bytes = written * stress.parameters.write_size;
-        let msecs = (elapsed.as_millis() as usize).max(1);
-        let write_sec = dec_div(written / msecs * 1000);
-        report!(
-            report,
-            "Write test done in {elapsed:?}: {} writes/s, {}/sec",
-            write_sec,
-            byte_div(written_bytes / msecs * 1000)
-        );
-        let phase_report = crate::batch::PhaseReport {
-            phase: "write",
-            calls: measured.calls as u64,
-            keys: measured.keys as u64,
-            elapsed_ns: elapsed.as_nanos().min(u64::MAX as u128) as u64,
-            write_batch_size: stress.parameters.write_batch_size,
-            read_batch_size: stress.parameters.read_batch_size,
-            mean_latency_micros: measured.mean_micros,
-            percentiles_micros: measured.percentiles_micros,
-            read_strategy: stress.storage.read_strategy(),
-            occupancy: measured.occupancy.as_ref(),
-        };
-        report!(report, "{}", phase_report.raw_line());
-        if stress.worker_failed.load(Ordering::Relaxed) && run_failure.is_none() {
-            run_failure = Some("benchmark worker thread panicked".to_owned());
+        ) {
+            Ok(measured) => {
+                let elapsed = measured.elapsed;
+                let written = stress.parameters.writes * stress.parameters.write_threads;
+                let written_bytes = written * stress.parameters.write_size;
+                let msecs = (elapsed.as_millis() as usize).max(1);
+                let write_sec = dec_div(written / msecs * 1000);
+                report!(
+                    report,
+                    "Write test done in {elapsed:?}: {} writes/s, {}/sec",
+                    write_sec,
+                    byte_div(written_bytes / msecs * 1000)
+                );
+                let phase_report = crate::batch::PhaseReport {
+                    phase: "write",
+                    calls: measured.calls as u64,
+                    keys: measured.keys as u64,
+                    elapsed_ns: elapsed.as_nanos().min(u64::MAX as u128) as u64,
+                    write_batch_size: stress.parameters.write_batch_size,
+                    read_batch_size: stress.parameters.read_batch_size,
+                    mean_latency_micros: measured.mean_micros,
+                    percentiles_micros: measured.percentiles_micros,
+                    read_strategy: stress.storage.read_strategy(),
+                    occupancy: measured.occupancy.as_ref(),
+                };
+                report!(report, "{}", phase_report.raw_line());
+                write_sec
+            }
+            Err(failure) => {
+                report!(report, "Write test failed: {failure}");
+                run_failure = Some(failure);
+                String::new()
+            }
         }
-        if let Some(failure) = stress.storage.failure() {
-            run_failure = Some(failure);
-        }
-        write_sec
     } else {
         report!(report, "Skipping writes because reuse is specified");
         String::new()
@@ -660,38 +664,42 @@ pub fn main() {
                 stress.worker_failed.store(true, Ordering::Relaxed);
             }
         }
-        if stress.worker_failed.load(Ordering::Relaxed) && run_failure.is_none() {
-            run_failure = Some("benchmark worker thread panicked".to_owned());
+        // A background write can fail after the measured threads ended.
+        match measured.and_then(|measured| stress.failure().map_or(Ok(measured), Err)) {
+            Ok(measured) => {
+                let elapsed = measured.elapsed;
+                let total_calls = measured.calls;
+                let total_keys = measured.keys;
+                let total_bytes = total_keys * stress.parameters.write_size;
+                let msecs = (elapsed.as_millis() as usize).max(1);
+                let ops_sec = dec_div(total_calls / msecs * 1000);
+                report!(
+                    report,
+                    "Mixed test done in {elapsed:?}: {} ops/s, {}/sec",
+                    ops_sec,
+                    byte_div(total_bytes / msecs * 1000),
+                );
+                let phase_report = crate::batch::PhaseReport {
+                    phase: "mixed",
+                    calls: measured.calls as u64,
+                    keys: measured.keys as u64,
+                    elapsed_ns: elapsed.as_nanos().min(u64::MAX as u128) as u64,
+                    write_batch_size: stress.parameters.write_batch_size,
+                    read_batch_size: stress.parameters.read_batch_size,
+                    mean_latency_micros: measured.mean_micros,
+                    percentiles_micros: measured.percentiles_micros,
+                    read_strategy: stress.storage.read_strategy(),
+                    occupancy: measured.occupancy.as_ref(),
+                };
+                report!(report, "{}", phase_report.raw_line());
+                ops_sec
+            }
+            Err(failure) => {
+                report!(report, "Mixed test failed: {failure}");
+                run_failure = Some(failure);
+                String::new()
+            }
         }
-        if let Some(failure) = stress.storage.failure() {
-            run_failure = Some(failure);
-        }
-        let elapsed = measured.elapsed;
-        let total_calls = measured.calls;
-        let total_keys = measured.keys;
-        let total_bytes = total_keys * stress.parameters.write_size;
-        let msecs = (elapsed.as_millis() as usize).max(1);
-        let ops_sec = dec_div(total_calls / msecs * 1000);
-        report!(
-            report,
-            "Mixed test done in {elapsed:?}: {} ops/s, {}/sec",
-            ops_sec,
-            byte_div(total_bytes / msecs * 1000),
-        );
-        let phase_report = crate::batch::PhaseReport {
-            phase: "mixed",
-            calls: measured.calls as u64,
-            keys: measured.keys as u64,
-            elapsed_ns: elapsed.as_nanos().min(u64::MAX as u128) as u64,
-            write_batch_size: stress.parameters.write_batch_size,
-            read_batch_size: stress.parameters.read_batch_size,
-            mean_latency_micros: measured.mean_micros,
-            percentiles_micros: measured.percentiles_micros,
-            read_strategy: stress.storage.read_strategy(),
-            occupancy: measured.occupancy.as_ref(),
-        };
-        report!(report, "{}", phase_report.raw_line());
-        ops_sec
     };
     {
         let total_app_bytes = stress.app_bytes_written.load(Ordering::Relaxed);
@@ -751,14 +759,7 @@ pub fn main() {
     // Graceful close at a known point: the run never exits unclean after a
     // workload. A latched operation failure is reported only after all worker
     // threads have joined and close still runs.
-    let failure = run_failure
-        .or_else(|| stress.storage.failure())
-        .or_else(|| {
-            stress
-                .worker_failed
-                .load(Ordering::Relaxed)
-                .then(|| "benchmark worker thread panicked".to_owned())
-        });
+    let failure = run_failure.or_else(|| stress.failure());
     let result = finalize_distributed_run(
         &mut stress.storage,
         matches!(stress.parameters.backend, Backend::Dist),
@@ -898,7 +899,12 @@ fn run_measure_open(
             pos_to_key_value(pos, params.key_len, params.write_size, &params.key_layout);
         let t = Instant::now();
         let found = storage.get(&key);
-        latencies_us.push(t.elapsed().as_micros() as u64);
+        let elapsed = t.elapsed();
+        if storage.failed() {
+            // The caller reports the failure; a partial sample is no result.
+            return;
+        }
+        latencies_us.push(elapsed.as_micros() as u64);
         if let Some(actual) = found {
             hits += 1;
             // After a clean reopen every key we check should round-trip exactly;
@@ -959,6 +965,11 @@ fn run_digest(
     let lt_iterations = 4usize;
     let key_at =
         |pos: u64| pos_to_key_value(pos, params.key_len, params.write_size, &params.key_layout).0;
+    // A failed query ends the check: no digest of neutral answers is written.
+    let checked = || match storage.failure() {
+        Some(failure) => Err(failure),
+        None => Ok(()),
+    };
     let mut answers: Vec<u8> = Vec::new();
     // Get block: tag 0 absent; tag 1 present + u64 length + value.
     for pos in 0..total_keys + missing {
@@ -970,10 +981,12 @@ fn run_digest(
             }
             None => answers.push(0),
         }
+        checked()?;
     }
     // Exists block: tag 0 false, tag 1 true.
     for pos in 0..total_keys + missing {
         answers.push(u8::from(storage.exists(&key_at(pos))));
+        checked()?;
     }
     // Lt block: tag 2 + u32 count + each u64 length + value.
     let mut lt = |pos: u64| {
@@ -984,11 +997,12 @@ fn run_digest(
             answers.extend_from_slice(&(value.len() as u64).to_le_bytes());
             answers.extend_from_slice(value);
         }
+        checked()
     };
     for pos in 0..lt_positions {
-        lt(pos);
+        lt(pos)?;
     }
-    lt(total_keys);
+    lt(total_keys)?;
     let queries = 2 * (total_keys + missing) + lt_positions + 1;
     let digest = ring::digest::digest(&ring::digest::SHA256, &answers);
     let hex: String = digest
@@ -1139,12 +1153,24 @@ impl Stress {
         (manual_stop, threads)
     }
 
+    /// Why the running phase failed: the backend's first failure, or a
+    /// panicked worker.
+    fn failure(&self) -> Option<String> {
+        self.storage.failure().or_else(|| {
+            self.worker_failed
+                .load(Ordering::Relaxed)
+                .then(|| "benchmark worker thread panicked".to_owned())
+        })
+    }
+
+    /// Runs one phase on `n` threads. A failed phase has no result and prints
+    /// no result line.
     pub fn measure<F: FnOnce(StressThread) + Clone + Send + 'static>(
         &self,
         n: usize,
         f: F,
         report: &mut Report,
-    ) -> MeasuredPhase {
+    ) -> Result<MeasuredPhase, String> {
         let storage = self.storage.clone();
         let sampler = crate::occupancy::OccupancySampler::start(
             move || storage.occupancy_snapshot(),
@@ -1160,6 +1186,9 @@ impl Stress {
         }
         let elapsed = start.elapsed();
         let occupancy = sampler.map(crate::occupancy::OccupancySampler::finish);
+        if let Some(failure) = self.failure() {
+            return Err(failure);
+        }
         let total_ops = operations_counter.load(Ordering::Relaxed);
         let total_keys = keys_counter.load(Ordering::Relaxed);
         let latency = latency.drain();
@@ -1215,7 +1244,7 @@ impl Stress {
             p(4),
             p(5)
         );
-        MeasuredPhase {
+        Ok(MeasuredPhase {
             elapsed,
             calls: total_ops,
             keys: total_keys,
@@ -1229,7 +1258,7 @@ impl Stress {
                 p_upper(5),
             ],
             occupancy,
-        }
+        })
     }
 
     #[allow(clippy::type_complexity)]
@@ -1389,6 +1418,9 @@ impl StressThread {
                 self.db.insert_batch(items);
             }
             let elapsed = timer.elapsed();
+            if self.db.failed() {
+                break;
+            }
             let latency_ns = elapsed.as_nanos() as u64;
             // Clamp to the histogram's max recordable value (2^LATENCY_HISTOGRAM_MAX_VALUE_POWER)
             let latency = elapsed
@@ -1423,6 +1455,9 @@ impl StressThread {
             let pos = self.global_pos(pos as usize);
             let (key, value) = self.key_value(pos);
             self.db.insert(key.into(), value.into());
+            if self.db.failed() {
+                break;
+            }
             self.app_bytes_written
                 .fetch_add(bytes_per_op, Ordering::Relaxed);
             thread::sleep(
@@ -1509,6 +1544,9 @@ impl StressThread {
                         thread_rng.fill(&mut key[..]);
                         let timer = Instant::now();
                         let result = self.db.get_lt(&key, iterations);
+                        if self.db.failed() {
+                            break;
+                        }
                         let result = if result.len() == iterations {
                             "found"
                         } else if result.is_empty() {
@@ -1530,11 +1568,17 @@ impl StressThread {
                         // For exists mode, we expect the key to exist if pos < self.parameters.writes
                         // since those were written in the initial write phase
                         if pos < self.global_pos(self.parameters.writes - 1) {
-                            assert!(exists, "Key should exist but was not found");
+                            assert!(
+                                exists || self.db.failed(),
+                                "Key should exist but was not found"
+                            );
                         }
                         (timer.elapsed(), 1)
                     }
                 };
+                if self.db.failed() {
+                    break;
+                }
                 let latency_ns = elapsed.as_nanos() as u64;
                 // Clamp to the histogram's max recordable value (2^LATENCY_HISTOGRAM_MAX_VALUE_POWER)
                 let latency = elapsed
@@ -1634,6 +1678,9 @@ impl StressThread {
                         len,
                     )
                 };
+                if self.db.failed() {
+                    break;
+                }
 
                 let latency_ns = elapsed.as_nanos() as u64;
                 // Clamp to the histogram's max recordable value (2^LATENCY_HISTOGRAM_MAX_VALUE_POWER)

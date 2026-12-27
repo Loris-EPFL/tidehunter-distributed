@@ -401,18 +401,86 @@ impl std::error::Error for DefinitiveFabricsRejection {
 }
 
 pub(crate) fn error_chain_contains<T: 'static + std::error::Error>(error: &io::Error) -> bool {
-    let Some(cause) = error.get_ref() else {
-        return false;
-    };
-    let mut current: &(dyn std::error::Error + 'static) = cause;
+    error_chain_find::<T>(error).is_some()
+}
+
+/// The first `T` in the source chain of `error`.
+fn error_chain_find<T: 'static + std::error::Error>(error: &io::Error) -> Option<&T> {
+    let mut current: &(dyn std::error::Error + 'static) = error.get_ref()?;
     loop {
-        if current.is::<T>() {
-            return true;
+        if let Some(found) = current.downcast_ref::<T>() {
+            return Some(found);
         }
-        match current.source() {
-            Some(next) => current = next,
-            None => return false,
+        current = current.source()?;
+    }
+}
+
+/// A definitive rejection (no controller was created, so no I/O was sent on
+/// one) whose cause passes by itself: `ECONNRESET` (an RDMA connect the target
+/// rejected, for example when it cannot allocate the queue pair; a TCP connect
+/// it reset), `ECONNREFUSED` (TCP, no listener or a full backlog) and `ENOMEM`
+/// (this host could not allocate the controller or its queues).
+pub(crate) fn is_refused_connect(error: &io::Error) -> bool {
+    // Two walks: `source` of an `io::Error` skips the error it wraps, so one
+    // walk from `error` would jump over the rejection's `FabricsWriteError`.
+    let errno = error_chain_find::<DefinitiveFabricsRejection>(error)
+        .and_then(|rejection| error_chain_find::<FabricsWriteError>(&rejection.cause))
+        .and_then(|write| write.cause.raw_os_error());
+    matches!(
+        errno,
+        Some(libc::ECONNRESET | libc::ECONNREFUSED | libc::ENOMEM)
+    )
+}
+
+const REFUSED_CONNECT_FIRST_BACKOFF: Duration = Duration::from_millis(1);
+const REFUSED_CONNECT_MAX_BACKOFF: Duration = Duration::from_millis(100);
+/// Time a retry needs beyond twice the last attempt, so that a slower attempt
+/// is not cut by its deadline.
+const REFUSED_CONNECT_MARGIN: Duration = Duration::from_millis(10);
+
+/// Run `connect`, and run it again while it is refused
+/// ([`is_refused_connect`]), with a growing backoff. `until` names the instant
+/// before which another attempt may start, or `None` when none may; it is read
+/// again before and after every wait, so a lease that ends during a wait stops
+/// the retries. An attempt starts only with more time left than twice the last
+/// one plus [`REFUSED_CONNECT_MARGIN`]: a connect cut by its deadline ends
+/// worker-uncertain and quarantines the controller. The last refusal is
+/// returned. Sleeps on the calling thread:
+/// no caller may hold a lock that another path needs.
+pub(crate) fn retry_refused_connect<T>(
+    nqn: &str,
+    mut until: impl FnMut() -> Option<Instant>,
+    mut connect: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut timed = move || {
+        let started = Instant::now();
+        (connect(), started.elapsed())
+    };
+    let (mut result, mut took) = timed();
+    let mut backoff = REFUSED_CONNECT_FIRST_BACKOFF;
+    let mut logged = false;
+    loop {
+        let refusal = match result {
+            Err(error) if is_refused_connect(&error) => error,
+            other => return other,
+        };
+        let Some(left) = until().and_then(|at| at.checked_duration_since(Instant::now())) else {
+            return Err(refusal);
+        };
+        if !logged {
+            logged = true;
+            eprintln!(
+                "live controller connect refused, retrying: nqn={nqn}: {refusal} (if this \
+                 repeats, raise vm.min_free_kbytes on the storage owner)"
+            );
         }
+        std::thread::sleep(backoff.min(left));
+        let needed = took * 2 + REFUSED_CONNECT_MARGIN;
+        if until().is_none_or(|at| at.saturating_duration_since(Instant::now()) <= needed) {
+            return Err(refusal);
+        }
+        backoff = (backoff * 2).min(REFUSED_CONNECT_MAX_BACKOFF);
+        (result, took) = timed();
     }
 }
 
@@ -920,7 +988,10 @@ impl LiveController {
             }
         };
         match controller.verify_queue_geometry() {
-            Ok(()) => Ok(controller),
+            Ok(()) => {
+                controller.log_fewer_queues();
+                Ok(controller)
+            }
             Err(error) => Err(connect_error_after_cleanup(
                 error,
                 controller.disconnect_inner(Instant::now() + CLEANUP_TIMEOUT),
@@ -1506,10 +1577,26 @@ impl LiveController {
         self.record_queue_geometry(&self.pinned())?;
         self.verify()
     }
+    /// Say so when the host or the target gave fewer queues than asked.
+    fn log_fewer_queues(&self) {
+        let target = &self.resolver.target;
+        let asked = target.geometry.io_queues;
+        if let Some(&(queue_count, _)) = self.resolver.queue.get()
+            && queue_count <= asked
+        {
+            eprintln!(
+                "live NVMe controller {} ({}): {} of {asked} I/O queues granted; reads use those (`archive_io_queues` sets the count)",
+                self.resolver.name,
+                target.nqn,
+                queue_count - 1,
+            );
+        }
+    }
     /// Checks the geometry under `path` and keeps what it observed. Recorded
     /// once per controller lifetime: a reconnect creates a new resolver.
     fn record_queue_geometry(&self, path: &Path) -> io::Result<()> {
-        let observed = verify_queue_geometry(path, self.resolver.target.geometry)?;
+        let floor = self.registry.inner.io_queue_floor;
+        let observed = verify_queue_geometry(path, self.resolver.target.geometry, floor)?;
         self.resolver
             .queue
             .set(observed)
@@ -1806,6 +1893,15 @@ impl LiveController {
         self.registry.remove_intent(&self.intent_path)
     }
 }
+#[cfg(test)]
+impl LiveNamespaceResolver {
+    /// Looks for the controller below `root` instead of `/sys/class/nvme`, so
+    /// that a test can show a stand-in controller as live.
+    pub(super) fn set_controller_root_for_test(&mut self, root: PathBuf) {
+        self.controller_root = root;
+    }
+}
+
 #[cfg(any(test, feature = "test-utils"))]
 impl LiveController {
     /// A controller whose kernel object is already gone, so `disconnect` only

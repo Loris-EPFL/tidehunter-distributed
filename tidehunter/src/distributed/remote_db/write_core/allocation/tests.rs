@@ -63,66 +63,105 @@ fn drain_pops_only_below_the_stored_target() {
     assert_eq!(replay_from(&view), 300);
 }
 
-/// A reservation the cap cannot hold is never silent: its offset becomes the
-/// floor, which keeps `replay_from` at or below it until the stored cut passes
-/// its version.
+/// A reservation the cap cannot hold is folded into the newest entry: the start
+/// stays at or below it until the stored cut passes the run's highest version.
 #[test]
-fn a_cap_hit_pins_the_floor_until_the_target_passes_it() {
+fn a_cap_hit_keeps_the_extent_until_the_target_passes_its_run() {
+    let view = view();
+    let mut queue = queue(&view, 2);
+    queue.reserve(version(1), 0, 100);
+    queue.reserve(version(2), 100, 200);
+    queue.reserve(version(3), 200, 300);
+    assert_eq!(queue.cap_hits(), 1);
+    assert_eq!(queue.queued(), 2);
+    // Batch 3 is not below its own target: the run (2 and 3) stays whole.
+    queue.drain_to(version(3));
+    assert_eq!(replay_from(&view), 100);
+    queue.drain_to(version(4));
+    assert_eq!(replay_from(&view), 300);
+}
+
+/// A capacity of one still keeps two entries, so that the run can close behind
+/// the head.
+#[test]
+fn a_capacity_of_one_still_advances() {
     let view = view();
     let mut queue = queue(&view, 1);
     queue.reserve(version(1), 0, 100);
     queue.reserve(version(2), 100, 200);
-    assert_eq!(queue.cap_hits(), 1);
-    assert_eq!(queue.queued(), 1);
-    // Head 0 is still older than the dropped extent, so the floor is hidden.
-    assert_eq!(replay_from(&view), 0);
-    queue.drain_to(version(2));
-    // Head popped, but the dropped batch 2 is *not* below target 2, so the
-    // floor still starts replay at the dropped extent.
-    assert_eq!(replay_from(&view), 100);
+    queue.reserve(version(3), 200, 300);
     queue.drain_to(version(3));
-    // Target passed the dropped version: the floor is released and only the
-    // tail remains.
-    assert_eq!(replay_from(&view), 200);
-    assert_eq!(queue.cap_hits(), 1);
+    assert_eq!(replay_from(&view), 100);
+    queue.reserve(version(4), 300, 400);
+    queue.drain_to(version(4));
+    assert_eq!(replay_from(&view), 300);
 }
 
-/// RustReview's WL sequence: releasing the dropped floor must never leave the
-/// start at the tail above an extent the stored cut does not cover. The negative
-/// control is the earlier code, which published the front only when something
-/// popped and only when no floor was set: step 4 then returned `tail` (E's end),
-/// above E's offset, so recovery never replayed E.
-///
-/// To reproduce the failure deliberately, remove the `was_empty` head publish in
-/// `reserve` — the hazard is that *fill-while-floor-set* store, not the floor's
-/// release; dropping the cap arm's bookkeeping alone would not fail this test.
+/// Continuous writes at the cap with a drain that trails them: the start must
+/// keep moving, or no value-WAL file is ever retired while writes run.
 #[test]
-fn releasing_the_floor_restores_the_start_above_the_new_head() {
+fn the_start_advances_under_continuous_writes_at_the_cap() {
     let view = view();
-    let mut queue = queue(&view, 1);
-    // v7 is dropped at the cap (v6 already holds the single slot).
-    queue.reserve(version(6), 0, 100);
-    queue.reserve(version(7), 100, 200);
-    assert_eq!(queue.cap_hits(), 1);
-    // Drain to the *dropped* version: v6 pops (`6 < 7`) and the floor stays
-    // (`7 > 7` is false), so replay still starts at the dropped extent. A drain
-    // to 6 would pop nothing, which is a different state.
-    queue.drain_to(version(7));
-    assert_eq!(queue.queued(), 0);
-    assert_eq!(replay_from(&view), 100);
-    // E (v9) is reserved while the floor is set.
-    queue.reserve(version(9), 900, 1000);
-    assert_eq!(replay_from(&view), 100);
-    // A drain whose target passes the dropped version but not E clears the
-    // floor. The start must still be at E's offset, not E's end.
-    queue.drain_to(version(8));
-    let e_offset = 900;
+    let mut queue = queue(&view, 8);
+    let mut next = 0;
+    let mut starts = Vec::new();
+    for _ in 0..20 {
+        for _ in 0..10 {
+            queue.reserve(version(next), next * 100, (next + 1) * 100);
+            next += 1;
+        }
+        // The cut trails the newest write by half a round.
+        queue.drain_to(version(next - 5));
+        starts.push(replay_from(&view));
+    }
+    assert!(queue.cap_hits() > 0);
     assert!(
-        replay_from(&view) <= e_offset,
-        "replay start {} is above the uncovered extent at {e_offset}",
-        replay_from(&view),
+        starts.windows(2).all(|pair| pair[0] <= pair[1]),
+        "{starts:?}"
     );
-    assert_eq!(replay_from(&view), e_offset);
+    assert!(
+        starts[19] > starts[10],
+        "the replay start is pinned under continuous writes: {starts:?}"
+    );
+}
+
+/// Any interleaving of reservations and drains, against a list of every extent:
+/// the published start is never above an extent that no stored cut represents.
+#[test]
+fn the_start_never_passes_an_unrepresented_extent() {
+    let seeds = if cfg!(miri) { 3 } else { 40 };
+    for capacity in [1, 2, 3, 7] {
+        for seed in 1_u64..seeds {
+            let view = view();
+            let mut queue = queue(&view, capacity);
+            let mut extents: Vec<(u64, u64)> = Vec::new();
+            let mut covered = 0;
+            let mut state = seed;
+            for _ in 0..200 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let next = extents.len() as u64;
+                if !state.is_multiple_of(4) {
+                    queue.reserve(version(next), next * 100, (next + 1) * 100);
+                    extents.push((next, next * 100));
+                } else {
+                    covered = covered.max(state / 4 % (next + 1));
+                    queue.drain_to(version(covered));
+                }
+                let start = replay_from(&view);
+                for &(sequence, offset) in &extents {
+                    assert!(
+                        sequence < covered || start <= offset,
+                        "capacity {capacity} seed {seed}: start {start} above extent {sequence}"
+                    );
+                }
+            }
+            // Once a cut covers everything, the start is the tail.
+            queue.drain_to(version(extents.len() as u64));
+            assert_eq!(replay_from(&view), extents.len() as u64 * 100);
+        }
+    }
 }
 
 /// A drain that removes nothing must leave the published start untouched.

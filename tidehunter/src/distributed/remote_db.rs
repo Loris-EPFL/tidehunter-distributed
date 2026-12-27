@@ -168,6 +168,18 @@ pub(crate) fn expected_controller_nqns(
     (expected, scope_prefixes)
 }
 
+/// The module parameter that `open` warns about when it is off.
+const NVME_TCP_WQ_UNBOUND: &str = "/sys/module/nvme_tcp/parameters/wq_unbound";
+
+/// The warning for an NVMe/TCP host whose `wq_unbound` reads off. `None` when it
+/// is on, and on a kernel without the parameter.
+fn bound_nvme_tcp_warning(wq_unbound: std::io::Result<String>) -> Option<&'static str> {
+    (wq_unbound.ok()?.trim_end() == "N").then_some(
+        "warning: nvme_tcp runs with wq_unbound=N, its I/O worker starves beside busy callers; \
+         see docs/distributed-read-tuning.md, NVMe/TCP host settings",
+    )
+}
+
 /// Distinct packed page writes in flight per extent when `target_inflight` is
 /// absent: the design's §19.2 default. Two lets a rewrite of an open page
 /// overlap a write of the fresh page above it; one reproduces the
@@ -595,6 +607,11 @@ impl RemoteDatabaseConfig {
     /// Without a live route the value is [`Self::timeout`]. This document
     /// requires `live_nvme`, so the configured timeout still shows through
     /// whenever it exceeds the transport budget.
+    ///
+    /// A write whose controller connect the owner refuses retries it for up to
+    /// two `live_nvme.connect_timeout_ms` before it fails. Set
+    /// [`Self::timeout`] above that, or a caller can see an unknown outcome
+    /// while the connect is still retried.
     pub fn effective_outcome_timeout(&self) -> Duration {
         const TRANSPORT_MARGIN: Duration = Duration::from_secs(1);
         self.timeout.max(
@@ -1159,7 +1176,7 @@ pub struct RecoveryStats {
     /// Batches below the loaded region's cut that replay read again and did not
     /// apply, because the stored blobs already hold them. Sources: the
     /// per-stream fragment floor, a retained generation with no stored row
-    /// (replayed from offset 0), the dropped floor at the extent-queue cap, and
+    /// (replayed from offset 0), the start of a merged run at the extent-queue cap, and
     /// an older-generation row carried forward. Not part of `tail_batches`.
     pub below_cut_skipped: u64,
     /// Per-open credential parsing/configuration, before parallel connections.
@@ -1270,8 +1287,9 @@ pub struct PipelineStats {
     pub owner_drain_stop_fence: u64,
     pub owner_drain_stop_limit: u64,
     pub owner_drain_stop_credit: u64,
-    /// Owner-worker extent-queue cap hits: each one widens the snapshot's replay
-    /// table instead of tracking an extent individually.
+    /// Owner-worker extent-queue cap hits: extents merged into the newest queue
+    /// entry instead of being tracked individually, which makes the snapshot's
+    /// replay table coarser.
     pub allocation_cap_hits: u64,
 }
 
@@ -1643,6 +1661,10 @@ impl RemoteDatabase {
                     &path.join("live-nvme-connections"),
                     super::nvmeof::live_connect::RegistryMode::Adopt,
                     super::nvmeof::live_connect::keep_alive_tmo(config.live_nvme.io_timeout_ms),
+                    super::tcp::live_archive::archive_queue_floor(
+                        &config.live_nvme,
+                        crate::parallelism::available(),
+                    ),
                 )
                 .map_err(|error| {
                     LocalDbError::with_kind(error.kind(), format!("connection registry: {error}"))
@@ -1853,6 +1875,7 @@ impl RemoteDatabase {
         // current exports and ask the pool for its device budget: RDMA uses
         // the device limits, TCP has no MR/QP limit.
         let mut archive_budget = None;
+        let mut nvme_tcp = false;
         if let Some(pool) = live_pool.as_ref() {
             // Ask every owner at once. The first fabric in endpoint order
             // sizes the archive budget.
@@ -1866,6 +1889,7 @@ impl RemoteDatabase {
                 Ok(client.live_fabric())
             })?;
             if let Some((transport, address, service)) = fabrics.into_iter().flatten().next() {
+                nvme_tcp = transport == super::nvmeof::NvmeofTransport::Tcp;
                 archive_budget = pool
                     .resource_budget(transport, (&address, service))
                     .map_err(|error| LocalDbError::with_kind(error.kind(), error.to_string()))?;
@@ -1894,6 +1918,7 @@ impl RemoteDatabase {
             &reports,
             &config.live_nvme,
             archive_budget,
+            crate::parallelism::available(),
         )
         .map_err(|error| {
             LocalDbError::with_kind(std::io::ErrorKind::OutOfMemory, error.to_string())
@@ -2277,6 +2302,13 @@ impl RemoteDatabase {
         recovery_stats.controller_connect_ns = live_metrics
             .as_ref()
             .map_or(0, |metrics| metrics.controller_connect_ns());
+        // After the connects of this open: the first one loads `nvme_tcp`.
+        if nvme_tcp
+            && let Some(warning) =
+                bound_nvme_tcp_warning(std::fs::read_to_string(NVME_TCP_WQ_UNBOUND))
+        {
+            eprintln!("{warning}");
+        }
         recovery_stats.created_connections += prepared_reads.clients.len() as u64;
         let lanes_per_owner = RemoteDatabaseConfig::READ_CONNECTIONS_PER_OWNER;
         for (index, client) in prepared_reads.clients.iter_mut().enumerate() {

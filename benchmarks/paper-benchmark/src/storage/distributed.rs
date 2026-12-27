@@ -408,6 +408,10 @@ impl Storage for Arc<DistributedTidehunter> {
         DistributedTidehunter::failure(self.as_ref())
     }
 
+    fn failed(&self) -> bool {
+        self.failure.get().is_some()
+    }
+
     fn name(&self) -> &'static str {
         // A distinct Prometheus label keeps a native scrape and a distributed
         // scrape distinguishable. The benchmark log lines carry no db name, so

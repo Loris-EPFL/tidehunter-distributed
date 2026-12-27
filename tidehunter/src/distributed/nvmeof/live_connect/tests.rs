@@ -138,7 +138,7 @@ fn queue_geometry_admission_requires_exact_readable_kernel_attributes() {
     std::fs::write(path.join("queue_count"), "5\n").unwrap();
     std::fs::write(path.join("sqsize"), "127\n").unwrap();
     assert_eq!(
-        verify_queue_geometry(path, LiveQueueGeometry::default()).unwrap(),
+        verify_queue_geometry(path, LiveQueueGeometry::default(), None).unwrap(),
         (5, 127)
     );
     for (geometry, count, size) in [
@@ -154,38 +154,100 @@ fn queue_geometry_admission_requires_exact_readable_kernel_attributes() {
     ] {
         std::fs::write(path.join("queue_count"), count).unwrap();
         std::fs::write(path.join("sqsize"), size).unwrap();
-        verify_queue_geometry(path, geometry).unwrap();
+        verify_queue_geometry(path, geometry, None).unwrap();
     }
 
     std::fs::write(path.join("queue_count"), "17\n").unwrap();
-    assert_eq!(
-        verify_queue_geometry(path, LiveQueueGeometry::default())
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::InvalidData
-    );
+    let refused = verify_queue_geometry(path, LiveQueueGeometry::default(), None).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidData, "{refused}");
+    for setting in ["queue_geometry.io_queues", "archive_io_queues"] {
+        assert!(
+            refused.to_string().contains(setting),
+            "the refusal must name {setting}: {refused}"
+        );
+    }
     std::fs::write(path.join("queue_count"), "5\n").unwrap();
     std::fs::write(path.join("sqsize"), "31\n").unwrap();
     assert_eq!(
-        verify_queue_geometry(path, LiveQueueGeometry::default())
+        verify_queue_geometry(path, LiveQueueGeometry::default(), None)
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidData
     );
     std::fs::write(path.join("sqsize"), "not-a-number\n").unwrap();
     assert_eq!(
-        verify_queue_geometry(path, LiveQueueGeometry::default())
+        verify_queue_geometry(path, LiveQueueGeometry::default(), None)
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidData
     );
     std::fs::remove_file(path.join("sqsize")).unwrap();
     assert_eq!(
-        verify_queue_geometry(path, LiveQueueGeometry::default())
+        verify_queue_geometry(path, LiveQueueGeometry::default(), None)
             .unwrap_err()
             .kind(),
         io::ErrorKind::NotFound
     );
+}
+
+/// A host or a target can grant fewer I/O queues than asked: the kernel then
+/// creates the controller with fewer. Above the floor such a controller is kept.
+#[test]
+fn fewer_granted_queues_are_kept_down_to_the_floor() {
+    let temp = tempdir::TempDir::new("granted-queues").unwrap();
+    let target = LiveConnectTarget {
+        nqn: "nqn.2026-01.test:archive".into(),
+        uuid: [1; 16],
+        nsid: 1,
+        bytes: 4096,
+        block_size: 4096,
+        address: "127.0.0.1".into(),
+        service: 4420,
+        transport: NvmeofTransport::Tcp,
+        geometry: LiveQueueGeometry {
+            io_queues: 16,
+            queue_size: 64,
+        },
+    };
+    std::fs::write(temp.path().join("sqsize"), "63\n").unwrap();
+    for (name, floor, granted, kept) in [
+        ("floor", Some(8), 8, true),
+        ("above", Some(8), 12, true),
+        ("all", Some(8), 16, true),
+        ("below", Some(8), 7, false),
+        ("more", Some(8), 17, false),
+        ("explicit", None, 12, false),
+        ("explicit-all", None, 16, true),
+    ] {
+        let registry = LiveConnectionRegistry::open_with_keep_alive(
+            &temp.path().join(name),
+            RegistryMode::Retire,
+            KEEP_ALIVE_TMO_SECS,
+            floor,
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("queue_count"),
+            format!("{}\n", granted + 1),
+        )
+        .unwrap();
+        let controller = LiveController::deleted_for_test(&registry, temp.path(), &target).unwrap();
+        let checked = controller.record_queue_geometry(temp.path());
+        assert_eq!(
+            checked.is_ok(),
+            kept,
+            "floor {floor:?}, granted {granted}: {checked:?}"
+        );
+        // The evidence shows the queues the controller has, not those asked.
+        assert_eq!(
+            controller
+                .resolver()
+                .evidence()
+                .map(|evidence| evidence.queue_count),
+            kept.then_some(granted + 1),
+            "floor {floor:?}, granted {granted}"
+        );
+    }
 }
 
 #[test]
@@ -2819,6 +2881,44 @@ fn a_crash_after_reconcile_leaves_the_adoptable_controller_and_intent() {
     );
 }
 
+/// A restart keeps a leftover controller that got fewer queues than asked: the
+/// floor is known when the open reconciles.
+#[test]
+fn reopen_keeps_a_controller_with_fewer_granted_queues() {
+    let temp = tempdir::TempDir::new("adopt-fewer-queues").unwrap();
+    let mut target = adoption_target("nqn.2026-01.test:archive", 1);
+    target.geometry.io_queues = 16;
+    let (registry, root) = adoption_registry(temp.path());
+    let controller_dir = fixture_controller(
+        &root,
+        9,
+        &target,
+        ADOPT_HOST,
+        ADOPT_HOST_ID,
+        "live",
+        LiveQueueGeometry {
+            io_queues: 12,
+            ..target.geometry
+        },
+    );
+    let intent_path = registry.reserve(&adoption_intent(&target)).unwrap();
+    drop(registry);
+    let _registry = LiveConnectionRegistry::open_rooted(
+        &temp.path().join("registry"),
+        &root,
+        &temp.path().join("no-udev-queue"),
+        RegistryMode::Adopt,
+        KEEP_ALIVE_TMO_SECS,
+        Some(8),
+    )
+    .unwrap();
+    assert!(
+        controller_dir.exists() && !controller_dir.join("delete_controller").exists(),
+        "the controller with 12 of 16 queues survives the reconcile"
+    );
+    assert!(intent_path.exists(), "its intent remains for the adoption");
+}
+
 #[test]
 fn already_connected_outcome_retries_only_when_no_controller_remains() {
     let temp = tempdir::TempDir::new("adopt-ealready").unwrap();
@@ -4132,4 +4232,85 @@ fn live_controller_without_expected_namespace_short_deadline_stays_timeout() {
         !crate::distributed::nvmeof::live_namespace::controller_lost(&error),
         "a plain deadline expiry must not be retryable as controller loss: {error}"
     );
+}
+
+fn refusal(errno: i32) -> io::Error {
+    transient_fabrics_rejection(fabrics_connect_error(io::Error::from_raw_os_error(errno)))
+}
+
+#[test]
+fn only_refusals_that_pass_by_themselves_are_retried() {
+    for errno in [libc::ECONNRESET, libc::ECONNREFUSED, libc::ENOMEM] {
+        assert!(is_refused_connect(&refusal(errno)), "errno {errno}");
+    }
+    for error in [
+        refusal(libc::EINVAL),
+        ambiguous_fabrics_failure(fabrics_connect_error(io::Error::from_raw_os_error(
+            libc::ECONNRESET,
+        ))),
+        io::Error::from_raw_os_error(libc::ECONNRESET),
+    ] {
+        assert!(!is_refused_connect(&error), "{error}");
+        let mut connects = 0;
+        let result: io::Result<()> = retry_refused_connect(
+            "nqn",
+            || Some(Instant::now() + Duration::from_secs(60)),
+            || {
+                connects += 1;
+                Err(io::Error::new(error.kind(), error.to_string()))
+            },
+        );
+        assert!(result.is_err() && connects == 1, "{connects} connects");
+    }
+}
+
+#[test]
+fn no_retry_starts_with_less_time_left_than_an_attempt_takes() {
+    let until = Instant::now() + Duration::from_secs(3);
+    let mut connects = 0;
+    let result: io::Result<()> = retry_refused_connect(
+        "nqn",
+        || Some(until),
+        || {
+            connects += 1;
+            // An attempt that takes most of the bound.
+            std::thread::sleep(Duration::from_secs(2));
+            Err(refusal(libc::ECONNRESET))
+        },
+    );
+    assert!(result.is_err_and(|error| is_refused_connect(&error)));
+    assert_eq!(connects, 1, "a second attempt could not finish in time");
+}
+
+#[test]
+fn a_refused_connect_is_retried_until_it_succeeds_or_may_not_start() {
+    // (refusals before success, times `until` allows, connects made)
+    for (refusals, allowed, expected) in [
+        (5, u32::MAX, 6),
+        // It may not start: no wait and no second connect.
+        (5, 0, 1),
+        // It ends during the first wait: no connect after it.
+        (5, 1, 1),
+        (5, 2, 2),
+    ] {
+        let mut asked = 0;
+        let mut connects = 0;
+        let result = retry_refused_connect(
+            "nqn",
+            || {
+                asked += 1;
+                (asked <= allowed).then(|| Instant::now() + Duration::from_secs(60))
+            },
+            || {
+                connects += 1;
+                if connects > refusals {
+                    Ok(())
+                } else {
+                    Err(refusal(libc::ECONNRESET))
+                }
+            },
+        );
+        assert_eq!(connects, expected, "{refusals} refusals, {allowed} allowed");
+        assert_eq!(result.is_ok(), connects > refusals, "{result:?}");
+    }
 }

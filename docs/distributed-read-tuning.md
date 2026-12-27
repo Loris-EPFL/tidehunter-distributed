@@ -15,8 +15,8 @@ no read threads. Paths are under `tidehunter/src/distributed/`.
 | `read_cache_bytes` | 8 MiB | Coordinator value cache |
 | `live_nvme.queue_geometry.io_queues` | 4 | I/O queues of the current controller, 1 to 16 |
 | `live_nvme.queue_geometry.queue_size` | 128 | Queue size, 2 to 128 |
-| `live_nvme.archive_io_queues` | `io_queues` | I/O queues of the archive controller |
-| `live_nvme.archive_queue_size` | 128 | Archive queue size |
+| `live_nvme.archive_io_queues` | `io_queues`; RDMA: at least `min(16, CPUs)`, or `min(8, CPUs)` when 16 cost too much (section 5) | I/O queues of the archive controller, 1 to 16; they read the sealed data |
+| `live_nvme.archive_queue_size` | 128; RDMA: 64 above 4 archive queues | Archive queue size, 2 to 128 |
 | `live_nvme.archive_read_io_cap` | none | Cap on the archive I/O queues |
 
 Sources: `remote_db.rs`, `nvmeof/mod.rs`, `tcp/live_client.rs`.
@@ -49,6 +49,39 @@ reads for that long, but not the other owners' own rings.
 - `max_pending_reads` should cover the threads that read at once. More rings
   only hold memory; fewer make callers wait until their deadline.
 - Keep the queue geometry unless a measurement shows queue slots are the limit.
+- On RDMA, the archive queue count limits the reads of sealed data of one owner.
+  A host that must use few queues sets `archive_io_queues`, or
+  `archive_read_io_cap`; a low `queue_geometry.io_queues` alone does not.
+- Each archive controller of 16 queues of 64 takes 16 queue pairs and 1,024
+  queue entries on its owner, twice as many as 8 queues of 64.
+- A host or a target can grant fewer queues than asked. Without
+  `archive_io_queues`, the coordinator takes the granted count if it is at
+  least `max(queue_geometry.io_queues, min(8, CPUs))`, and logs it. With an
+  explicit `archive_io_queues`, or below that count, the open fails: set
+  `archive_io_queues` to the granted count, and `queue_geometry.io_queues` too
+  if it is higher.
+
+### Memory on a storage owner
+
+A new RDMA queue pair needs contiguous memory on the owner: with irdma and
+queue size 128, a 2 MiB block. An owner whose page cache fills memory can lack
+one for a moment. The kernel then logs `nvmet_rdma: failed to create_qp
+ret= -12` and the coordinator sees `Connection reset by peer` on the connect.
+Raise `vm.min_free_kbytes` on the owner to keep such blocks free; no value is
+measured here.
+
+The coordinator retries a refused connect (`ECONNRESET`, `ECONNREFUSED`,
+`ENOMEM`), with a backoff of 1 to 100 ms, and logs `live controller connect
+refused, retrying` once per series:
+
+- writes: at the first write, on a resume and when the writer moves to a new
+  subsystem, until `connect_timeout_ms` passes or the coordinator lease ends;
+  one write can do this twice, so set the database `timeout` above
+  `2 x connect_timeout_ms`;
+- the archive connects of an open, until `connect_timeout_ms` passes.
+
+A refused connect of a read during operation is not retried: that read fails
+with a transient error, and the database stays open.
 
 ## 4. Find the limit
 
@@ -60,7 +93,8 @@ reads for that long, but not the other owners' own rings.
 ## 5. RDMA budget
 
 A controller with `q` I/O queues, `p` poll queues and queue size `s` costs
-`q + p + 1` QPs and `(q + p + 1) x s` MRs. The open charges, for each owner,
+`q + p + 1` QPs and `(q + p + 1) x s` MRs: an archive controller of 16 x 64
+costs 1,088 MRs and 17 QPs, one of 8 x 64 costs 576 and 9. The open charges, for each owner,
 its current controllers plus one spare and one archive controller per 1,024
 archived files; and one reconnect controller (`tcp/live_archive.rs`,
 `nvmeof/target_accounting.rs`). The controllers of the previous open are
@@ -72,11 +106,22 @@ reaching owners over a second card with smaller limits can exceed them. An RDMA
 owner that cannot read its limits does not start. On irdma the limits are
 16,383 MRs and 2,044 QPs. A TCP owner checks no budget.
 
-When the plan does not fit, the open shrinks the queues only as far as needed:
-fewer archive I/O queues, then shallower archive queues down to 16, then fewer
-and shallower queues of the current controllers. It logs `live archive budget
-gate reduced the queues`. It fails only when one queue of 16 for every
-controller does not fit.
+Without `archive_io_queues` the plan takes 16 archive queues only when they fit
+the coordinator and every owner, and leave each writer 3 WAL subsystems (the one
+it writes, the next, and one more) or as many as 8 queues leave it. With 3
+owners this is so at 1 archive shard each (6 subsystems, 7 with 8 queues) and
+not at 3 shards each (8 queues keep 5 subsystems, 16 would leave 2).
+
+Else it takes the plan of 8 queues. When that does not fit, the open shrinks the
+queues only as far as needed: shallower archive queues down to 32, then fewer
+archive I/O queues, then archive queues of 16, then fewer and shallower queues
+of the current controllers. In both cases it logs `live archive budget gate
+reduced the queues` with the reason. It fails only when one queue of 16 for
+every controller does not fit.
+
+The coordinator also applies each owner's limits, reported at the fence: a
+smaller owner device gets fewer queues. An explicit `archive_io_queues` is not
+lowered for an owner; the owner refuses what it cannot take.
 
 ### Writes per open under an RDMA budget
 
@@ -109,9 +154,66 @@ fragment_bytes)`, before these sizes. Archived data takes controllers from the
 same budget, so the limit falls as the archive grows. To raise it, use a larger
 `wal_file_bytes` or fewer owners per RDMA device. TCP has no such limit.
 
+The gate keeps as many archive queues as fit, and the writers get what is left.
+With many archive shards this can leave an owner only its current subsystem and
+one spare (2,048 WAL files) until a reopen: 2 instead of 23 subsystems for 2
+owners with 34 shards each at write queues 4 x 32, and 2 instead of 5 for 1
+owner with 24 shards at 4 x 128. The refusal is the `StorageFull` error above.
+A smaller `archive_io_queues` or `archive_queue_size` leaves the writers more.
+The default of 16 queues never leaves a writer fewer than 3 subsystems where 8
+queues leave 3 or more, nor fewer than 8 queues leave otherwise.
+
 Each open also bounds the writers so that the next open fits with everything
 they write archived: what an open accepted can always be opened again. As the
 archive fills the device, the limit falls to zero; the database then opens and
 reads, and every write is refused, relocation and cell drops too, so nothing
 in the database shrinks the archive. Only a device with more MRs, or fewer
 owners per device, raises the limit again.
+
+## 6. NVMe/TCP host settings
+
+The engine changes no host setting. This section states what was measured; it
+claims no best set of host settings. Set the application host setting before a
+database serves load over NVMe/TCP.
+
+### Application host: `nvme_tcp wq_unbound=1`
+
+By default the kernel's `nvme_tcp` I/O worker of a queue is bound to one CPU.
+Callers that keep that CPU busy starve it, and replies wait in the socket. In a
+diagnosis run (three storage hosts, 4 KiB values, 64 callers, el9 5.14 kernel)
+the unbound worker raised single reads from 242,000 to 440,000 per second and
+lowered their p99 from 3.9 ms to 0.64 ms. In two full runs of the store
+comparison, the same row was 270,000 per second without it and 362,000 with it.
+
+The kernel reads the parameter when the module loads. Set it before the first
+connection:
+
+```text
+# /etc/modprobe.d/nvme-tcp.conf
+options nvme_tcp wq_unbound=1
+```
+
+On a running host, with no NVMe/TCP controller connected:
+
+```sh
+modprobe -r nvme_tcp && modprobe nvme_tcp wq_unbound=1
+```
+
+A later write to `/sys/module/nvme_tcp/parameters/wq_unbound` does not change
+the workqueue, but the parameter then reads `Y`. When it reads `N`, the open of
+a database over NVMe/TCP logs a warning; the open does not fail. The check
+misses two cases: a parameter written later, and an open without sealed data on
+a host that has not loaded `nvme_tcp` yet.
+
+### Storage hosts: the 205 ms stall of large batches
+
+Random batches of 64 keys can stall for 205 ms, the TCP retransmission
+timeout. Cause: burst loss from the storage hosts. Measured on them:
+
+- A cap of 3 Gbit/s per connection (the qdisc `fq` with `maxrate 3gbit`)
+  removed the stalls in one diagnosis run. It also slowed single reads at 64
+  callers, from 440,000 to 380,000 per second.
+- Plain `fq` does not remove them: in a full run with it on every storage host,
+  the p99 of random batches of 64 stayed at 206 ms.
+
+The best storage host setting is not known, so none is advised.

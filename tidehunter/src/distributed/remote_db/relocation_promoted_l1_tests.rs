@@ -34,13 +34,21 @@ const KEY: u64 = 0;
 /// The eager fixture with one promotion trigger: every cell holding more than
 /// two keys flushes as L1 rather than as L0.
 fn promoted_fixture() -> Fixture {
+    fixture_with_shards(None)
+}
+
+/// [`promoted_fixture`]; with `shard_threshold` the promoted L1 is sharded.
+fn fixture_with_shards(shard_threshold: Option<usize>) -> Fixture {
     Fixture::new_with_root(
         tempdir::TempDir::new("hybrid-promoted-l1").expect("temp dir"),
         1,
         8192,
         shape(),
         32,
-        |config| {
+        move |config| {
+            if shard_threshold.is_some() {
+                config.index.index_auto_shard_threshold = shard_threshold;
+            }
             // Zero stale window: every dirty cell is flushed by `flush_index`,
             // so the promotion happens on that store and is observable.
             config.index.snapshot_unload_threshold = 0;
@@ -102,6 +110,63 @@ fn wal_files(fixture: &Fixture, owner: usize, generation: u64) -> Vec<u64> {
         .collect();
     files.sort_unstable();
     files
+}
+
+/// A checkpoint's as-of entry lives only in the cell's on-disk level, under
+/// newer writes and a delete that live in memory. The pass re-points that older
+/// version too, so the checkpoint keeps reading it after its file is gone.
+fn a_checkpoint_keeps_promoted_values_under_newer_writes(shard_threshold: Option<usize>) {
+    let fixture = fixture_with_shards(shard_threshold);
+    let db = open(&fixture);
+    let generation = db.remote_for_test().write_core().epoch;
+    let ks = db.ks("a");
+    fill_and_promote(&db);
+    let (cut, pin) = db.remote_for_test().hybrid_table().pin_checkpoint();
+    let mut batch = db.write_batch();
+    batch.write(ks, key(KEY), vec![0xEE; VALUE]);
+    batch.delete(ks, key(KEY + 1));
+    batch.commit().expect("write above the checkpoint");
+    db.remote_for_test()
+        .write_core()
+        .flush_durable()
+        .expect("certify the writes above the checkpoint");
+
+    let report = db
+        .remote_for_test()
+        .relocation_pass(false, &AtomicBool::new(false))
+        .expect("relocation pass");
+    assert!(!report.deferred, "{report:?}");
+    assert!(
+        !wal_files(&fixture, 0, generation).contains(&0),
+        "premise: file 0 was reclaimed: {report:?}"
+    );
+    for sequence in 0..WRITES {
+        let read = super::super::pipeline_tests::read_at_cut(
+            db.remote_for_test(),
+            ks,
+            &key(sequence),
+            cut,
+        )
+        .expect("checkpoint read");
+        assert_eq!(
+            read.map(|bytes| bytes.to_vec()),
+            Some(vec![(sequence % 251) as u8; VALUE]),
+            "key {sequence} at the checkpoint"
+        );
+    }
+    drop(pin);
+    db.wait_for_background_threads_to_finish().expect("settle");
+    drop(fixture);
+}
+
+#[test]
+fn a_checkpoint_keeps_its_l1_values_under_newer_writes_across_a_pass() {
+    a_checkpoint_keeps_promoted_values_under_newer_writes(None);
+}
+
+#[test]
+fn a_checkpoint_keeps_its_sharded_values_under_newer_writes_across_a_pass() {
+    a_checkpoint_keeps_promoted_values_under_newer_writes(Some(1024));
 }
 
 /// The pass copies the promoted cell's as-of entry, re-points it and stores

@@ -2,16 +2,21 @@
 //! the initiator MR/QP budget gate from the live controller pool.
 //!
 //! CPU queue count is a soft preference; the initiator device MR/QP budget is
-//! the only hard, fail-fast gate. The per-owner reserve is one extra current
-//! shard at the write geometry, and the reconnect reserve is one
-//! largest-geometry controller. The budget and accounting are the same as the
-//! live controller pool: RDMA uses the device limits, TCP has no MR/QP limit.
+//! the only hard, fail-fast gate here. Each owner checks its own device before
+//! it exports; the default geometry is chosen to pass that check too. The
+//! per-owner reserve is one extra current shard at the write geometry, and the
+//! reconnect reserve is one largest-geometry controller. The budget and
+//! accounting are the same as the live controller pool: RDMA uses the device
+//! limits, TCP has no MR/QP limit.
+
+use std::borrow::Cow;
 
 use crate::distributed::nvmeof::LiveQueueGeometry;
 use crate::distributed::nvmeof::live_pool::{
     ControllerBudgetExhausted, ControllerResourceBudget, controller_resources,
 };
 use crate::distributed::nvmeof::live_storage::FILES_PER_SUBSYSTEM;
+use crate::distributed::nvmeof::target_accounting::ArchiveBudget;
 use crate::distributed::tcp::live_client::{DEFAULT_ARCHIVE_QUEUE_SIZE, LiveClientConfig};
 use crate::distributed::tcp::live_wire::FencePrepareReport;
 
@@ -26,26 +31,82 @@ pub(crate) struct ArchiveOpenPlan {
     pub writer_subsystems: u64,
 }
 
+/// Archive I/O queues an RDMA host takes without `archive_io_queues`, when it
+/// has the CPUs: the queue count is the read rate limit of an owner.
+const HOST_ARCHIVE_IO_QUEUES: u32 = 16;
+
+/// The count the plan uses when [`HOST_ARCHIVE_IO_QUEUES`] do not fit a device
+/// or leave a writer too little room.
+const FALLBACK_ARCHIVE_IO_QUEUES: u32 = 8;
+
+/// The WAL subsystems that more archive queues must leave each writer: the one
+/// it writes, the one it rolls into while the first stays connected (the
+/// current shard and the spare of the budget plan), and one more.
+const MIN_WRITER_SUBSYSTEMS: u64 = 3;
+
+/// Up to this count an RDMA archive controller keeps
+/// `DEFAULT_ARCHIVE_QUEUE_SIZE`; above it, [`MANY_QUEUES_ARCHIVE_QUEUE_SIZE`].
+const DEEP_ARCHIVE_MAX_QUEUES: u32 = 4;
+
+/// Archive queue size above [`DEEP_ARCHIVE_MAX_QUEUES`] queues: 8 x 64 has the
+/// tags and the owner memory of 4 x 128.
+const MANY_QUEUES_ARCHIVE_QUEUE_SIZE: u32 = 64;
+
 /// The archive read geometry for `read_geometry` and the optional archive
 /// overrides. The archive controller serves every sealed generation through
-/// one controller, so its I/O queue count defaults to the base read geometry
-/// unless `archive_io_queues` sets it explicitly. Its queue size defaults to
-/// `DEFAULT_ARCHIVE_QUEUE_SIZE` (128) unless `archive_queue_size` sets it.
-/// Lanes above the archive queue count share archive queues round-robin.
-/// `archive_read_io_cap` can only lower the count. The open validates explicit
-/// values against the target limits.
+/// one controller. `host_cpus` is `Some` on a transport with an MR/QP budget
+/// (RDMA) and `None` otherwise (TCP).
+///
+/// I/O queues, without `archive_io_queues`: the read geometry's count, on RDMA
+/// raised to `min(16, host_cpus)`. `archive_read_io_cap` can only lower it.
+///
+/// Queue size, without `archive_queue_size`: 128, on RDMA 64 when the count
+/// after the cap is above 4.
+///
+/// The kernel picks the queue from the CPU that submits the read. The open
+/// validates explicit values against the target limits.
 pub(crate) fn archive_geometry(
     read_geometry: LiveQueueGeometry,
     archive_io_queues: Option<u32>,
     archive_queue_size: Option<u32>,
     configured_cap: Option<u32>,
+    host_cpus: Option<usize>,
 ) -> LiveQueueGeometry {
-    let base_io = archive_io_queues.unwrap_or(read_geometry.io_queues);
+    let default_io = host_cpus.map_or(read_geometry.io_queues, |cpus| {
+        let host_queues = cpus.min(HOST_ARCHIVE_IO_QUEUES as usize) as u32;
+        read_geometry.io_queues.max(host_queues)
+    });
+    let base_io = archive_io_queues.unwrap_or(default_io);
     let io_queues = configured_cap.map_or(base_io, |cap| cap.min(base_io));
+    let default_size = if host_cpus.is_some() && io_queues > DEEP_ARCHIVE_MAX_QUEUES {
+        MANY_QUEUES_ARCHIVE_QUEUE_SIZE
+    } else {
+        DEFAULT_ARCHIVE_QUEUE_SIZE
+    };
     LiveQueueGeometry {
         io_queues,
-        queue_size: archive_queue_size.unwrap_or(DEFAULT_ARCHIVE_QUEUE_SIZE),
+        queue_size: archive_queue_size.unwrap_or(default_size),
     }
+}
+
+/// The fewest I/O queues a connect of this coordinator takes when it asked for
+/// more: those of the plan with [`FALLBACK_ARCHIVE_IO_QUEUES`], and no fewer
+/// than the write queues. So a host or a target that grants fewer queues than
+/// the default archive geometry asks for still opens. `None` with an explicit
+/// `archive_io_queues`: the open gets that count or fails.
+pub(crate) fn archive_queue_floor(config: &LiveClientConfig, host_cpus: usize) -> Option<u32> {
+    if config.archive_io_queues.is_some() {
+        return None;
+    }
+    let write = config.queue_geometry;
+    let fallback = archive_geometry(
+        write,
+        None,
+        None,
+        config.archive_read_io_cap,
+        Some(host_cpus.min(FALLBACK_ARCHIVE_IO_QUEUES as usize)),
+    );
+    Some(write.io_queues.max(fallback.io_queues))
 }
 
 /// Compute one archive open plan per owner and validate the coordinator's
@@ -56,19 +117,36 @@ pub(crate) fn archive_geometry(
 /// budget gate shrinks the queues only as far as the plan needs (see
 /// [`geometry_candidates`]), and bounds each writer so that the next open fits.
 ///
+/// `host_cpus` is the CPU count of this host, for the default archive queues
+/// (see [`archive_geometry`]). The default count is used only when it passes
+/// every owner's check and leaves each writer [`MIN_WRITER_SUBSYSTEMS`], or all
+/// that [`FALLBACK_ARCHIVE_IO_QUEUES`] leave it; else the plan is the one of
+/// the fallback count. An explicit `archive_io_queues` wins and is left to the
+/// owners' check.
+///
 /// `reports` are in endpoint order. The returned plans are in the same order.
 pub(crate) fn plan_archive_open(
     reports: &[FencePrepareReport],
     config: &LiveClientConfig,
     budget: Option<ControllerResourceBudget>,
+    host_cpus: usize,
 ) -> Result<Vec<ArchiveOpenPlan>, ControllerBudgetExhausted> {
     let write_geometry = config.queue_geometry;
-    let base_geometry = archive_geometry(
-        write_geometry,
-        config.archive_io_queues,
-        config.archive_queue_size,
-        config.archive_read_io_cap,
-    );
+    let rdma_cpus = budget.map(|_| host_cpus);
+    let geometry_for = |cpus| {
+        archive_geometry(
+            write_geometry,
+            config.archive_io_queues,
+            config.archive_queue_size,
+            config.archive_read_io_cap,
+            cpus,
+        )
+    };
+    let base_geometry = geometry_for(rdma_cpus);
+    // Differs from the base only when the default takes more than the fallback
+    // count.
+    let fallback_geometry =
+        geometry_for(rdma_cpus.map(|cpus| cpus.min(FALLBACK_ARCHIVE_IO_QUEUES as usize)));
     let mut shard_counts = Vec::with_capacity(reports.len());
     for report in reports {
         let archive_shards = u32::try_from(
@@ -97,38 +175,99 @@ pub(crate) fn plan_archive_open(
             })
             .collect());
     };
-    let candidates = geometry_candidates(write_geometry, base_geometry);
+    let candidates = geometry_candidates(write_geometry, fallback_geometry);
     let smallest = candidates[candidates.len() - 1];
+    let cap = reopenable_subsystems(reports, smallest, budget);
     let plan_at = |(write, archive)| {
-        plan_archive_open_with_geometry(reports, &shard_counts, write, archive, budget)
+        let mut plans =
+            plan_archive_open_with_geometry(reports, &shard_counts, write, archive, budget)?;
+        for plan in &mut plans {
+            plan.writer_subsystems = plan.writer_subsystems.min(cap);
+        }
+        Ok(plans)
     };
-    let fitting = candidates
-        .iter()
-        .find_map(|&geometry| plan_at(geometry).ok().map(|plans| (geometry, plans)));
+    let owners_take = |(write, archive)| {
+        config.archive_io_queues.is_some() || owners_fit(reports, &shard_counts, write, archive)
+    };
+    let fitting = candidates.iter().find_map(|&geometry| {
+        let plans = owners_take(geometry).then(|| plan_at(geometry).ok())??;
+        Some((geometry, plans))
+    });
     // The smallest geometry uses the least: when it does not fit, none does.
-    let ((write, archive), mut plans) = match fitting {
+    // An owner that cannot take even that one refuses it with its own limits.
+    let (mut chosen, mut plans) = match fitting {
         Some(found) => found,
         None => (smallest, plan_at(smallest)?),
     };
-    if (write, archive) != (write_geometry, base_geometry) {
+    let mut reason = Cow::Borrowed("the queues do not fit every device");
+    let preferred = (write_geometry, base_geometry);
+    if base_geometry != fallback_geometry
+        && owners_take(preferred)
+        && let Ok(more) = plan_at(preferred)
+    {
+        let room =
+            |plans: &[ArchiveOpenPlan]| plans.first().map_or(0, |plan| plan.writer_subsystems);
+        let left = room(&more);
+        if left >= room(&plans).min(MIN_WRITER_SUBSYSTEMS) {
+            (chosen, plans) = (preferred, more);
+        } else {
+            reason = Cow::Owned(format!(
+                "{} archive queues would leave a writer {left} WAL subsystems",
+                base_geometry.io_queues
+            ));
+        }
+    }
+    if chosen != preferred {
+        let (write, archive) = chosen;
         eprintln!(
-            "live archive budget gate reduced the queues (max_mr={} max_qp={}): write {write_geometry:?} -> {write:?}, archive {base_geometry:?} -> {archive:?}",
+            "live archive budget gate reduced the queues ({reason}; max_mr={} max_qp={}): write {write_geometry:?} -> {write:?}, archive {base_geometry:?} -> {archive:?}",
             budget.max_mr, budget.max_qp,
         );
     }
-    let cap = reopenable_subsystems(reports, smallest, budget);
-    for plan in &mut plans {
-        plan.writer_subsystems = plan.writer_subsystems.min(cap);
-    }
     Ok(plans)
+}
+
+/// Whether every owner takes the geometry on its own device, which can be
+/// smaller than the initiator's: the check the owner runs before it exports.
+fn owners_fit(
+    reports: &[FencePrepareReport],
+    shard_counts: &[u32],
+    write_geometry: LiveQueueGeometry,
+    archive_geometry: LiveQueueGeometry,
+) -> bool {
+    reports
+        .iter()
+        .zip(shard_counts)
+        .all(|(report, &archive_shards)| {
+            let owner = ArchiveBudget {
+                max_mr: report.max_mr,
+                max_qp: report.max_qp,
+                reserve_mr: 0,
+                reserve_qp: 0,
+            };
+            owner
+                .validate_archive(
+                    u64::from(report.current_controllers),
+                    write_geometry,
+                    u64::from(archive_shards),
+                    archive_geometry,
+                )
+                .is_ok()
+        })
 }
 
 /// The smallest queue depth the kernel takes for a fabrics controller.
 const MIN_QUEUE_SIZE: u32 = 16;
 
-/// Write and archive geometries to plan with, the configured ones first: fewer
-/// archive I/O queues, then shallower archive queues, then fewer and shallower
-/// queues of the current controllers.
+/// The gate shallows the archive queues to this size before it takes queues
+/// away: the queue count limits the read rate.
+const DEPTH_STEP_QUEUE_SIZE: u32 = 32;
+
+/// Write and archive geometries to plan with, the configured ones first:
+/// shallower archive queues down to [`DEPTH_STEP_QUEUE_SIZE`], then fewer
+/// archive I/O queues,
+/// then shallower archive queues, then fewer and shallower queues of the
+/// current controllers.
 fn geometry_candidates(
     write: LiveQueueGeometry,
     base: LiveQueueGeometry,
@@ -137,14 +276,16 @@ fn geometry_candidates(
         let next = (geometry.queue_size / 2).max(MIN_QUEUE_SIZE);
         std::mem::replace(&mut geometry.queue_size, next) > next
     };
-    let mut candidates: Vec<_> = (1..=base.io_queues)
-        .rev()
-        .map(|io_queues| (write, LiveQueueGeometry { io_queues, ..base }))
-        .collect();
-    let mut archive = LiveQueueGeometry {
-        io_queues: 1,
-        ..base
-    };
+    let mut candidates = vec![(write, base)];
+    let mut archive = base;
+    while archive.queue_size > DEPTH_STEP_QUEUE_SIZE {
+        archive.queue_size = (archive.queue_size / 2).max(DEPTH_STEP_QUEUE_SIZE);
+        candidates.push((write, archive));
+    }
+    for io_queues in (1..base.io_queues).rev() {
+        archive.io_queues = io_queues;
+        candidates.push((write, archive));
+    }
     while shallower(&mut archive) {
         candidates.push((write, archive));
     }

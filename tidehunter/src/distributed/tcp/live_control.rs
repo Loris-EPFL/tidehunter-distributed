@@ -43,6 +43,25 @@ pub(crate) struct ClientLiveArchive {
 }
 
 impl ClientLiveArchive {
+    /// A map of `shards` and their `entries`, without an owner that serves it.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        epoch: u64,
+        shards: Vec<LiveArchiveShard>,
+        entries: Vec<LiveArchiveEntry>,
+    ) -> Self {
+        Self {
+            epoch,
+            map_revision: 1,
+            shards: shards.into_iter().map(|s| (s.shard, s)).collect(),
+            entries: entries
+                .into_iter()
+                .map(|e| ((e.generation, e.file_index), e))
+                .collect(),
+            pages: 1,
+        }
+    }
+
     pub(crate) fn resolve(&self, generation: u64, file: u64) -> Option<ClientArchiveBinding> {
         let entry = self.entries.get(&(generation, file))?;
         let shard = self.shards.get(&entry.shard)?;

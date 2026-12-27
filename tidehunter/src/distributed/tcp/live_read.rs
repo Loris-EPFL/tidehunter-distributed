@@ -1339,6 +1339,7 @@ impl LiveReadCache {
             connect_deadline,
             true,
             true,
+            false,
         ) {
             Ok(mut grant) => {
                 lease.disarm();
@@ -1843,6 +1844,7 @@ impl LiveReadCache {
             deadline,
             true,
             true,
+            false,
         ) {
             Ok(mut grant) => {
                 lease.disarm();
@@ -1961,6 +1963,7 @@ impl LiveReadCache {
                 Instant::now() + timeout,
                 false,
                 false,
+                false,
             ) {
                 Ok(grant) => {
                     self.next_grant += 1;
@@ -2058,6 +2061,7 @@ impl LiveReadCache {
                 Instant::now() + timeout,
                 false,
                 false,
+                true,
             ) {
                 Ok(grant) => grant,
                 Err(ConnectError::PoolFull(error)) => {
@@ -2109,41 +2113,51 @@ impl LiveReadCache {
         connect_deadline: Instant,
         attach: bool,
         evict_lost_on_namespace_error: bool,
+        // Only for the connects of the open: it sleeps on this thread, which
+        // during operation is the owner's resolver.
+        retry_refused: bool,
     ) -> Result<Grant, ConnectError> {
         let (Some(config), Some(pool)) = (&client.live_config, &client.live_pool) else {
             return Err(failed("live controller pool unavailable"));
         };
         let setup = LiveReadTiming::start(&client.live_counters, LiveTimingStage::NamespaceSetup);
         let owner_incarnation = Some(client.connected_status().incarnation);
-        let acquisition = if scope.generation == authority_epoch || scope.archive_slots.is_some() {
-            // The serving generation uses the permanent per-owner export and
-            // an archive shard is a read-only shared controller; neither is a
-            // per-generation retirement-eviction target here.
-            pool.acquire_shared(
-                &target,
-                &config.host_nqn,
-                config.host_id,
-                access,
-                owner_incarnation,
-                connect_deadline,
-            )
-        } else {
-            // Older generations are tagged with their WAL subsystem so the
-            // owner's retirement eviction (`evict_files`) disconnects them.
-            pool.acquire_file(
-                &target,
-                &config.host_nqn,
-                config.host_id,
-                access,
-                owner_incarnation,
-                connect_deadline,
-                (
-                    scope.partition,
-                    scope.generation,
-                    scope.subsystem * scope.files_per_subsystem,
-                ),
-            )
+        let acquire = || {
+            if scope.generation == authority_epoch || scope.archive_slots.is_some() {
+                // The serving generation uses the permanent per-owner export
+                // and an archive shard is a read-only shared controller;
+                // neither is a per-generation retirement-eviction target here.
+                pool.acquire_shared(
+                    &target,
+                    &config.host_nqn,
+                    config.host_id,
+                    access,
+                    owner_incarnation,
+                    connect_deadline,
+                )
+            } else {
+                // Older generations are tagged with their WAL subsystem so the
+                // owner's retirement eviction (`evict_files`) disconnects them.
+                pool.acquire_file(
+                    &target,
+                    &config.host_nqn,
+                    config.host_id,
+                    access,
+                    owner_incarnation,
+                    connect_deadline,
+                    (
+                        scope.partition,
+                        scope.generation,
+                        scope.subsystem * scope.files_per_subsystem,
+                    ),
+                )
+            }
         };
+        let acquisition = crate::distributed::nvmeof::live_connect::retry_refused_connect(
+            &target.nqn,
+            || retry_refused.then_some(connect_deadline),
+            acquire,
+        );
         let (lease, acquisition, timings) = acquisition.map_err(|error| {
             if error.kind() == std::io::ErrorKind::WouldBlock {
                 ConnectError::PoolFull(error)
