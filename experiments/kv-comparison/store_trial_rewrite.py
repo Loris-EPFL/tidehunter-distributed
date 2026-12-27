@@ -87,22 +87,33 @@ def make_room(hosts, job, endpoints, seconds, tick, record, share=ROOM_SHARE):
     each log, one after the other and outside any measured time, where a cell at
     the link's full rate could end above `ROOM_SHARE` of a server's disk, the
     rewrite's own new file included. Returns whether the cell then fits below
-    `FULL_SHARE`; a cell that does not is not run."""
+    `FULL_SHARE`; a cell that does not is not run. The room is checked also
+    where `admit` found no way to rewrite (`job["default_rewrite"]` is None)."""
     growth = seconds * SERVER_BYTES_PER_SECOND
     base = job["keys"] * (job["value_size"] + LOG_KEY_BYTES) / len(hosts.servers)
 
-    def fits(rows, share):
-        return all(row["used_bytes"] + growth + base <= share * row["total_bytes"] for row in rows)
+    def fits(rows, share, new_file=base):
+        return all(row["used_bytes"] + growth + new_file <= share * row["total_bytes"]
+                   for row in rows)
 
-    found = {"seconds": seconds, "disks": disks(hosts)}
-    if fits(found["disks"], share):
-        return True
-    record.setdefault("room_rewrites", []).append(found)
-    started = time.monotonic()
-    found["rewrites"] = [rewrite(endpoint, tick) for endpoint in endpoints]
-    found["rewrite_seconds"] = round(time.monotonic() - started, 1)
-    found["disks_after"] = disks(hosts)
-    found["fits"] = fits(found["disks_after"], FULL_SHARE)
+    found = {"seconds": seconds}
+    try:
+        found["disks"] = disks(hosts)
+        if fits(found["disks"], share):
+            return True
+        record.setdefault("room_rewrites", []).append(found)
+        if job["default_rewrite"] is None:
+            found["fits"] = fits(found["disks"], FULL_SHARE, 0)
+        else:
+            started = time.monotonic()
+            found["rewrites"] = [rewrite(endpoint, tick) for endpoint in endpoints]
+            found["rewrite_seconds"] = round(time.monotonic() - started, 1)
+            found["disks_after"] = disks(hosts)
+            found["fits"] = fits(found["disks_after"], FULL_SHARE)
+    except Exception as error:  # noqa: BLE001 - room that is not proven is not there
+        found["error"], found["fits"] = f"{type(error).__name__}: {error}"[:500], False
+        if found not in record.setdefault("room_rewrites", []):
+            record["room_rewrites"].append(found)
     print(f"store-trial {job['case_id']}: rewrite for room: " + json.dumps(found), flush=True)
     return found["fits"]
 

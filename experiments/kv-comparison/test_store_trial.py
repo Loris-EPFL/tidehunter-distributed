@@ -809,7 +809,7 @@ def fake_config_command(values):
 
 class RewriteRoom(unittest.TestCase):
     def test_a_write_cell_that_could_fill_a_disk_rewrites_the_logs_first(self):
-        job = {"case_id": "c", "keys": 87_890_625, "value_size": 4096}
+        job = {"case_id": "c", "keys": 87_890_625, "value_size": 4096, "default_rewrite": True}
         total = 3000 * 1024**3
 
         class Hosts:
@@ -853,6 +853,20 @@ class RewriteRoom(unittest.TestCase):
         self.assertEqual(asked, ["10.0.0.2:6479"])
         self.assertIn("connection refused", receipt["default_rewrite"]["skipped"])
         self.assertIsNone(job["default_rewrite"])
+
+        # Its write cells stay guarded: no rewrite is tried, and a cell that
+        # could fill a disk is not run.
+        class Hosts:
+            servers = [1]
+
+            def call(self, *_):
+                return {"used_bytes": used, "total_bytes": 3000 * 1024**3}
+
+        job.update(keys=87_890_625, value_size=4096)
+        with mock.patch.object(store_trial_rewrite, "rewrite", side_effect=AssertionError):
+            for used, expected in ((0, True), (2900 * 1024**3, False)):
+                self.assertEqual(store_trial_rewrite.make_room(
+                    Hosts(), job, ["a"], 30, lambda: None, {}), expected)
 
     def test_a_full_disk_stops_the_cell(self):
         class Hosts:
