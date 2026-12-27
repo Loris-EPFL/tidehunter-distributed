@@ -689,6 +689,35 @@ fn a_failed_owner_trim_of_a_pending_retirement_heals_at_the_next_open() {
     reopen_with_running_owners(true);
 }
 
+/// An acknowledgement whose budget is spent leaves the generation for a later
+/// open instead of failing this one.
+#[test]
+fn an_unacknowledged_archive_retirement_defers_the_trim() {
+    let (fixture, first, _second) = retire_generation_one();
+    let root = fixture.temp.path().join("authority");
+    let deferred = RemoteDatabase::open_inner_local_fixture(
+        &root,
+        &fixture.shape,
+        fixture.config.clone(),
+        Some(OpenInterruption::Trim(
+            super::fencing_generations::TrimCrash::ArchiveAckTimeout,
+        )),
+    );
+    match deferred {
+        Ok(db) => drop(db),
+        Err(error) => panic!("an unacknowledged retirement failed the open: {error}"),
+    }
+    let directory = fixture
+        .owner_database_root(0)
+        .join(format!("epoch_{first:016x}"));
+    assert!(directory.exists(), "the deferred open trimmed {first}");
+    let db = Db::open_remote_local_fixture(&root, fixture.shape.clone(), fixture.config.clone())
+        .expect("the next open finishes the retirement");
+    read_back(&db, "after the deferral", 0..WRITES + EXTRA);
+    assert!(!directory.exists(), "the next open left {directory:?}");
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
 fn retained_generations(db: &Db) -> Vec<u64> {
     db.remote_for_test()
         .write_core()
