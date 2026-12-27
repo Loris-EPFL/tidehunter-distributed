@@ -95,7 +95,7 @@ jobs:
       # locks each directory under /tmp while it walks it. A database open below
       # a locked directory fails with `AlreadyExists`.
       - name: Stop the temporary file cleaner
-        run: sudo systemctl stop systemd-tmpfiles-clean.timer
+        run: sudo systemctl stop systemd-tmpfiles-clean.timer systemd-tmpfiles-clean.service
       # The test sources' compile-time paths must exist where the tests run.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -143,7 +143,7 @@ jobs:
                 775, 800, 825, 850, 875, 900, 925, 950, 975]
     steps:
       - name: Stop the temporary file cleaner
-        run: sudo systemctl stop systemd-tmpfiles-clean.timer
+        run: sudo systemctl stop systemd-tmpfiles-clean.timer systemd-tmpfiles-clean.service
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}

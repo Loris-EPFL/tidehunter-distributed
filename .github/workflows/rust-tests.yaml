@@ -445,7 +445,7 @@ jobs:
       # a locked directory fails with `AlreadyExists`.
       - name: Stop the temporary file cleaner
         if: matrix.profile != 'harness'
-        run: sudo systemctl stop systemd-tmpfiles-clean.timer
+        run: sudo systemctl stop systemd-tmpfiles-clean.timer systemd-tmpfiles-clean.service
 
       - name: Set up repository Rust
         if: matrix.profile != 'harness'
