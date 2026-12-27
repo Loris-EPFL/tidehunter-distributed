@@ -3094,21 +3094,44 @@ fn export_write_wait_metrics(
 }
 
 /// What the runner of the client processes answered for a waiting cell.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum CellGate {
-    Go,
+    /// Measure it; with a rate, offer that one instead of the planned.
+    Go(Option<f64>),
     /// Not measured: it has no entry in `cells.json`.
     Skip,
 }
 
-/// The answer on `line` for the waiting cell `name`: `go <name>` or `skip <name>`.
+/// The answer on `line` for the waiting cell `name`: `go <name>`,
+/// `go <name> <calls per second>` or `skip <name>`.
 fn cell_gate(name: &str, line: &str) -> BackendResult<CellGate> {
-    match line.trim_end().split_once(' ') {
-        Some(("go", found)) if found == name => Ok(CellGate::Go),
-        Some(("skip", found)) if found == name => Ok(CellGate::Skip),
-        _ => Err(invalid(&format!(
+    let words: Vec<&str> = line.trim_end().split(' ').collect();
+    let answer = match words.as_slice() {
+        ["go", found] if *found == name => Some(CellGate::Go(None)),
+        ["go", found, rate] if *found == name => rate
+            .parse::<f64>()
+            .ok()
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .map(|rate| CellGate::Go(Some(rate))),
+        ["skip", found] if *found == name => Some(CellGate::Skip),
+        _ => None,
+    };
+    answer.ok_or_else(|| {
+        invalid(&format!(
             "cell {name}: no start line for it on standard input, got {line:?}"
-        ))),
+        ))
+    })
+}
+
+/// Let this thread's sleeps end on time: Linux delays them by up to 50 µs to
+/// batch wakeups. Best effort: without it paced calls start later by as much,
+/// which their `scheduling` time shows.
+fn tighten_timer_slack() {
+    let Ok(thread) = std::fs::read_link("/proc/thread-self") else {
+        return;
+    };
+    if let Some(id) = thread.file_name().and_then(|id| id.to_str()) {
+        let _ = std::fs::write(format!("/proc/{id}/timerslack_ns"), "1");
     }
 }
 
@@ -3153,6 +3176,7 @@ fn client_stream(config: &RunConfig, stream: u64) -> Vec<WorkloadGenerator> {
                 Arc::clone(&next_put_index),
             )
             .with_group(config.workload.group)
+            .with_key_range(config.workload.key_range)
         })
         .collect()
 }
@@ -3437,8 +3461,15 @@ async fn run_client_phase<B: KvBackend>(
     let mut sweep_cursor = 0;
     match config.execution.mode {
         ExecutionMode::ClosedLoop | ExecutionMode::Interference => {
+            // Paced: this thread's one caller has its own share of a schedule.
+            let paced = config.execution.paced_ops_per_second;
+            if paced.is_some() {
+                tighten_timer_slack();
+            }
             while scheduled_index < count {
-                if phase_end.is_some_and(|end| Instant::now() >= end) {
+                // A paced caller that is late still makes every call planned
+                // inside the window.
+                if paced.is_none() && phase_end.is_some_and(|end| Instant::now() >= end) {
                     window_ended = true;
                     break;
                 }
@@ -3495,12 +3526,27 @@ async fn run_client_phase<B: KvBackend>(
                     }
                     continue;
                 }
+                let due = paced.map(|rate| {
+                    schedule.epoch + Duration::from_secs_f64(scheduled_index as f64 / rate)
+                });
+                if let Some(due) = due {
+                    if phase_end.is_some_and(|end| due >= end) {
+                        window_ended = true;
+                        break;
+                    }
+                    // Nothing is in flight here, so only this caller waits.
+                    thread::sleep(due.saturating_duration_since(Instant::now()));
+                }
                 let work = if sweep_keys {
                     client_sweep_item(generator, &mut sweep_cursor, schedule)?
                 } else {
                     generator.next_item()?
                 };
-                let scheduled = duration_ns(origin.elapsed());
+                // Latency counts from the planned start of a paced call.
+                let scheduled = duration_ns(match due {
+                    Some(due) => due.saturating_duration_since(origin),
+                    None => origin.elapsed(),
+                });
                 reporter.offered(phase, work.operation.as_str(), work.keys.len() as u64);
                 if Instant::now() >= next_snapshot {
                     reporter.snapshot()?;
@@ -4578,12 +4624,22 @@ async fn run_cells<B: KvBackend>(
 ) -> BackendResult<()> {
     let mut cells = Vec::with_capacity(config.phases.cells.len());
     for (stream, cell) in (1_u64..).zip(&config.phases.cells) {
-        let one = config.cell_config(cell);
+        let mut one = config.cell_config(cell);
         // The upper half selects the client machine, the lower the cell.
         let mut generators =
             client_stream(&one, stream + (config.execution.generator_stream << 32));
-        if config.phases.cell_gate_stdio && wait_for_cell_go(&cell.name).await? == CellGate::Skip {
-            continue;
+        if config.phases.cell_gate_stdio {
+            match wait_for_cell_go(&cell.name).await? {
+                CellGate::Skip => continue,
+                CellGate::Go(None) => {}
+                CellGate::Go(Some(_)) if cell.offered_ops_per_second.is_none() => {
+                    return Err(invalid(&format!(
+                        "cell {}: a rate for a closed loop",
+                        cell.name
+                    )));
+                }
+                CellGate::Go(rate) => one.execution.paced_ops_per_second = rate,
+            }
         }
         let started_unix_s = unix_seconds();
         let thread_cpu = Arc::new(crate::thread_cpu::ThreadCpuRecorder::default());
@@ -4612,6 +4668,12 @@ async fn run_cells<B: KvBackend>(
         result["batch_size"] = serde_json::json!(one.workload.batch_size);
         if let Some(group) = cell.group {
             result["group"] = serde_json::json!(group);
+        }
+        if let Some(distribution) = &cell.distribution {
+            result["distribution"] = serde_json::to_value(distribution)?;
+        }
+        if let Some(rate) = one.execution.paced_ops_per_second {
+            result["offered_ops_per_second"] = serde_json::json!(rate);
         }
         result["mix"] = serde_json::to_value(&cell.mix)?;
         result["client_cpu"] = client_cpu;

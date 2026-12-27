@@ -239,7 +239,7 @@ class MatrixFleets(unittest.TestCase):
             self.assertTrue(note.startswith(("Approved by ", "NOT approved.")), selection)
             approved = note.startswith("Approved by ")
             self.assertEqual((campaign["cap_usd"], campaign["watch_stop_usd"]),
-                             (2500.0, 2500.0 if approved else 0.0), selection)
+                             (3000.0, 3000.0 if approved else 0.0), selection)
 
 
 class Observer(unittest.TestCase):
@@ -277,6 +277,53 @@ class Memory(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("host 1", problems[0])
         self.assertEqual(store_trial_case.memory_problems([(0, 80 * 1024, row)]), [])
+
+    def test_the_window_is_the_smallest_with_most_of_the_gain_and_no_longer_tail(self):
+        def arm(window, rate, p999):
+            return [{"name": f"write-c16-60s-win{window}-r{repeat}", "succeeded": rate * repeat // 2,
+                     "exposure_ns": 10**9,
+                     "distributions": {"write": {"api": {"success": {"p999_upper_bound_ns": p999}}}}}
+                    for repeat in (1, 2, 3)]
+
+        def chosen(**arms):
+            return store_trial_case.window_choice(
+                {window: arm(window, *arms[f"w{window}"]) for window in (2, 4, 8, 15)})["chosen"]
+
+        self.assertEqual(chosen(w2=(1000, 10), w4=(1140, 10), w8=(1150, 10), w15=(1150, 10)), 4)
+        self.assertEqual(chosen(w2=(1000, 10), w4=(1100, 10), w8=(1200, 12), w15=(1200, 10)), 8)
+        self.assertEqual(chosen(w2=(1000, 10), w4=(1100, 10), w8=(1200, 13), w15=(1200, 20)), 4)
+        self.assertEqual(chosen(w2=(1000, 10), w4=(1050, 10), w8=(1080, 10), w15=(1090, 10)), 15)
+        self.assertEqual(chosen(w2=(1000, 10), w4=(900, 10), w8=(950, 10), w15=(990, 10)), 2)
+
+    def test_the_pinned_client_takes_whole_cores_of_the_first_node(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "node/node0").mkdir(parents=True)
+            (root / "node/node0/cpulist").write_text("0-3,8-11\n")
+            for cpu in (0, 1, 2, 3, 8, 9, 10, 11):
+                directory = root / f"cpu/cpu{cpu}/topology"
+                directory.mkdir(parents=True)
+                (directory / "thread_siblings_list").write_text(f"{cpu % 8},{cpu % 8 + 8}\n")
+            self.assertEqual(store_trial_case.client_cpus(4, root)[0], "0,1,8,9")
+            # A first node too small is passed over for one that holds them all.
+            (root / "node/node0/cpulist").write_text("0,8\n")
+            (root / "node/node1").mkdir()
+            (root / "node/node1/cpulist").write_text("1-3,9-11\n")
+            self.assertEqual(store_trial_case.client_cpus(4, root)[0], "1,2,9,10")
+            self.assertEqual(store_trial_case.client_cpus(8, root)[0], "0,1,2,3,8,9,10,11")
+            with self.assertRaises(RuntimeError):
+                store_trial_case.client_cpus(10, root)
+
+    def test_the_network_of_a_cell_is_what_moved_between_its_two_samples(self):
+        def host(address, rx, tx, resent):
+            return {"addresses": {"rdma0": [address]}, "tcp": {"RetransSegs": resent, "TCPTimeouts": 0},
+                    "counters": {"rdma0": {"rx": rx, "tx": tx}}}
+
+        samples = [(0, 10.0, [host("a", 0, 0, 1), host("b", 0, 0, 2)]),
+                   (1, 12.0, [host("a", 10**9, 0, 1), host("b", 0, 10**9, 5)])]
+        found = store_trial_case.cell_net(samples, ["first", "second"], ["a", "b"])
+        self.assertEqual(found, {"first": {"client_in_gbit": 4.0, "server_out_gbit": [4.0],
+                                           "RetransSegs": 3, "TCPTimeouts": 0}})
 
     def test_the_write_window_is_read_from_the_manifest_of_a_real_session(self):
         found = json.loads((Path(__file__).parent / "testdata/window_w2a.json").read_text())

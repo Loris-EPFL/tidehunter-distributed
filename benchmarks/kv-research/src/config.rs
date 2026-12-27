@@ -154,6 +154,10 @@ pub struct WorkloadConfig {
     /// `phases.preload_batch` of the same size wrote in one batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<u64>,
+    /// Draw keys from the logical ids `[first, end)` of the dataset only; absent:
+    /// the whole dataset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_range: Option<[u64; 2]>,
     #[serde(default)]
     pub put_key_policy: PutKeyPolicy,
     /// Absent reads are strict unless a cell opts into the legacy mixed rule.
@@ -209,6 +213,13 @@ pub struct ExecutionConfig {
     /// keys in every timed cell. Zero keeps the streams of a single client.
     #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub generator_stream: u64,
+    /// Closed loop with one caller per client shard: the calls of this many per
+    /// second are planned across the callers, each call starts at its planned
+    /// time, or at once when its caller's previous one ran past it, and its
+    /// `response` time counts from the planned time. Set for a cell with an
+    /// offered rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paced_ops_per_second: Option<f64>,
 }
 
 impl ExecutionConfig {
@@ -551,6 +562,16 @@ pub struct CellConfig {
     /// `workload.group` of this cell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<u64>,
+    /// `workload.distribution` of this cell; absent: the run's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribution: Option<KeyDistribution>,
+    /// Offer this many calls per second, planned across the `concurrency`
+    /// callers (`execution.paced_ops_per_second`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offered_ops_per_second: Option<f64>,
+    /// `workload.key_range` of this cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_range: Option<[u64; 2]>,
 }
 
 impl RunConfig {
@@ -603,6 +624,14 @@ impl RunConfig {
         one.workload.mix = cell.mix.clone();
         one.workload.batch_size = cell.batch_size.unwrap_or(self.workload.batch_size);
         one.workload.group = cell.group;
+        if let Some(distribution) = &cell.distribution {
+            one.workload.distribution = distribution.clone();
+        }
+        if let Some(rate) = cell.offered_ops_per_second {
+            one.execution.paced_ops_per_second = Some(rate);
+            one.execution.client_shards = Some(cell.concurrency);
+        }
+        one.workload.key_range = cell.key_range;
         one
     }
 
@@ -965,6 +994,22 @@ impl RunConfig {
         {
             return invalid("phases.key_range must be a non-empty range of the dataset's keys");
         }
+        if let Some([first, end]) = self.workload.key_range {
+            // Group reads stay aligned to the fill's batches from the range's start.
+            if first >= end
+                || end > self.dataset.keys
+                || !matches!(self.workload.distribution, KeyDistribution::Uniform)
+                || self
+                    .workload
+                    .group
+                    .is_some_and(|group| first % group != 0 || end - first < group)
+                || self.workload.mix.missing_read != 0
+            {
+                return invalid(
+                    "workload.key_range needs a non-empty range of the dataset's keys, uniform keys, no missing reads and a group-aligned start",
+                );
+            }
+        }
         if let Some(group) = self.workload.group
             && (u64::from(self.workload.mix.get_many) != self.workload.mix.total_weight()
                 || !matches!(self.workload.distribution, KeyDistribution::Uniform)
@@ -1025,6 +1070,16 @@ impl RunConfig {
             && self.execution.mode == ExecutionMode::Interference
         {
             return invalid("interference mode requires execution.client_shards=1");
+        }
+        if let Some(rate) = self.execution.paced_ops_per_second
+            && (!rate.is_finite()
+                || rate <= 0.0
+                || self.execution.mode != ExecutionMode::ClosedLoop
+                || self.execution.effective_client_shards() != self.execution.concurrency)
+        {
+            return invalid(
+                "execution.paced_ops_per_second needs a positive rate, a closed loop and one caller per client shard",
+            );
         }
         if self.execution.caller_dispatch && self.execution.mode != ExecutionMode::ClosedLoop {
             return invalid("execution.caller_dispatch requires closed_loop mode");

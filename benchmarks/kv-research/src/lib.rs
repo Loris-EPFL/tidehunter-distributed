@@ -23,6 +23,7 @@ pub mod backends;
 pub mod config;
 pub mod relocation_fuel;
 pub mod report;
+pub mod restart_load;
 pub mod runner;
 pub mod sui_trace;
 pub(crate) mod thread_cpu;

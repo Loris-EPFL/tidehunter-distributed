@@ -49,7 +49,7 @@ def sweep(job, variants):
               "server_settings": settings, "cells": sweep_cells(name, job["value_size"])}
              for name, settings in variants]
     own = job["rereads"][-1]
-    job = {**job, "clients": 2,
+    job = {**job, "clients": job.get("clients", 2),
            "rereads": swept + [{**own, "server_settings": "best-variant"}]}
     cells = sum(cell["seconds"] + 30 for cell in swept[0]["cells"])
     job["case_limit_seconds"] += len(swept) * (cells + SWEEP_SESSION_SECONDS)
