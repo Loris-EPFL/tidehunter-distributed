@@ -6,7 +6,6 @@ use super::completion::DrainStop;
 use super::core::WriteCore;
 use super::publisher_actor::{CaptureView, ColdWaiterGuard, ControlMsg};
 use crate::distributed::hybrid::StoredSnapshot;
-use crate::distributed::hybrid::pacing::PaceSignals;
 use crate::distributed::hybrid::region::OlderStream;
 use crate::distributed::types::BatchVersion;
 use crate::lock_metrics::{self, EvidenceSource};
@@ -94,42 +93,9 @@ impl WriteCore {
         q: BatchVersion,
         cancel: &AtomicBool,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        self.store_for_scan(q, cancel, None)
-    }
-
-    /// [`Self::snapshot_table_for_relocation`] after one stripe of a
-    /// relocation pass: paced when the index is configured so
-    /// (`hybrid/pacing.rs`).
-    pub(in crate::distributed::remote_db) fn snapshot_table_for_stripe(
-        &self,
-        q: BatchVersion,
-        cancel: &AtomicBool,
-    ) -> Result<StoredSnapshot, LocalDbError> {
-        let owner_near_full = || {
-            self.clients.iter().enumerate().any(|(owner, client)| {
-                // Relaxed: a hint, as in admission.
-                let end = client.granted_end.load(Ordering::Relaxed);
-                self.room.past_half(owner, end)
-            })
-        };
-        let signals = PaceSignals {
-            cancel,
-            gate: &self.save_pause,
-            owner_near_full: &owner_near_full,
-        };
-        let pace = self.table.config().paced_cleanup_save.then_some(&signals);
-        self.store_for_scan(q, cancel, pace)
-    }
-
-    fn store_for_scan(
-        &self,
-        q: BatchVersion,
-        cancel: &AtomicBool,
-        pace: Option<&PaceSignals<'_>>,
-    ) -> Result<StoredSnapshot, LocalDbError> {
         let (older, durable_ends) = self.region_streams()?;
         self.table
-            .snapshot_for_relocation_with(q, pace, &older, &durable_ends, |_| {
+            .snapshot_for_relocation_with(q, &older, &durable_ends, |_| {
                 self.await_store_durable(self.sequencer.next(), cancel, &mut None)
             })
     }

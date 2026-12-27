@@ -320,14 +320,6 @@ pub struct Metrics {
     /// than the list for log order holds.
     #[cfg(feature = "experimental-distributed")]
     pub relocation_key_order_stripes: MetricIntCounter,
-    /// Microseconds paced index saves of relocation stripes spent paused.
-    #[cfg(feature = "experimental-distributed")]
-    pub relocation_save_paused_mcs: MetricIntCounter,
-    /// Pauses of paced index saves by why they ended (`reason` label):
-    /// `elapsed`, `idle`, `cancel`, and the two bounds `replay` and
-    /// `owner_room`, after which the save pauses no more.
-    #[cfg(feature = "experimental-distributed")]
-    pub relocation_save_pause_ends: MetricIntCounterVec,
     pub relocation_terminal_position: MetricIntGauge,
     /// Bytes of live records in each side WAL (`wal` label) below its tail
     /// file, as counted by the last relocation run.
@@ -771,15 +763,6 @@ impl Metrics {
             #[cfg(feature = "experimental-distributed")]
             relocation_key_order_stripes: counter!(
                 "relocation_key_order_stripes",
-                registry,
-                enabled
-            ),
-            #[cfg(feature = "experimental-distributed")]
-            relocation_save_paused_mcs: counter!("relocation_save_paused_mcs", registry, enabled),
-            #[cfg(feature = "experimental-distributed")]
-            relocation_save_pause_ends: counter_vec!(
-                "relocation_save_pause_ends",
-                &["reason"],
                 registry,
                 enabled
             ),
