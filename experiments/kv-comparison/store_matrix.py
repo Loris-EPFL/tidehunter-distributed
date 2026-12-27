@@ -263,9 +263,11 @@ def _tidehunter_memory():
     kinds = ("-g", "-b", "")
     cells.sort(key=lambda found: next(rank for rank, kind in enumerate(kinds)
                                       if re.search(rf"^read-c\d+{kind}\d*-r\d+$", found["name"])))
+    # Once more only where more queues than every session's default would run.
     more = [{**found, "name": found["name"].replace("-r", f"-a{MEMORY_QUEUES}-r")}
             for found in cells if re.fullmatch(r"(read-c16-g64|read-c16-b64|read-c64)-r\d+",
-                                               found["name"])]
+                                               found["name"])
+            and MEMORY_QUEUES != store_trial.DEFAULT_ARCHIVE_IO_QUEUES]
     return (("tidehunter-memory", "tidehunter", keys_of("tidehunter", 4096), cells,
              {"server_memory_mib": PAGE_CACHE_OWNER_MIB, "prove_resident": True}, more),)
 
