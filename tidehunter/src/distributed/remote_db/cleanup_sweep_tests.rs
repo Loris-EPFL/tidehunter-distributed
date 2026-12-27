@@ -197,10 +197,15 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
         let result = pass_db
             .remote_for_test()
             .relocation_pass(false, &AtomicBool::new(false));
-        let failed = result.is_err();
+        // Whether it stored, or that it failed. Sent before the wake below, so
+        // that a round woken by a pass that ended sees its outcome.
+        let _ = finished.send(
+            result
+                .map(|report| report.stored_target.is_some())
+                .map_err(drop),
+        );
         // Also wakes a round whose stop the pass did not reach.
         let _ = entered.try_send(());
-        let _ = finished.send(failed);
     });
     // A round whose pass does not reach its stop tests nothing.
     if let Some((parked, resume)) = storing {
@@ -209,8 +214,8 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
         resume.send(()).expect("resume the store");
         assert_eq!(
             outcome.recv_timeout(WAIT),
-            Ok(false),
-            "{context}: the pass failed"
+            Ok(Ok(true)),
+            "{context}: the pass failed or stored nothing"
         );
         assert!(
             core.table.large_table().dirty_cells_for_test() > 0,
@@ -227,8 +232,12 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
             ),
             _ => assert_eq!(
                 outcome.recv_timeout(WAIT),
-                Ok(!matches!(stop, Stop::Never)),
-                "{context}: whether the pass failed"
+                Ok(if matches!(stop, Stop::Never) {
+                    Ok(true)
+                } else {
+                    Err(())
+                }),
+                "{context}: the whole pass stores, a stopped one fails"
             ),
         }
         mutate(&db, &mut model, &mut random, CELLS * 2, certify);
@@ -245,7 +254,11 @@ fn round(seed: u64, stop: Stop, lost: Option<usize>, certify: bool) {
     mutate(&db, &mut model, &mut random, CELLS * KEYS_PER_CELL, true);
     stop_marker(&db);
     flush_durable(&db);
-    pass(&db);
+    let report = pass(&db);
+    assert!(
+        report.stored_target.is_some() && report.copied_survivors > 0,
+        "{context}: the further pass moved nothing: {report:?}"
+    );
     verify(&db, &mut model, &format!("{context}, after a further pass"));
     db.wait_for_background_threads_to_finish().unwrap();
 }
