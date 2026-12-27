@@ -61,12 +61,17 @@ impl NodeInventory {
             let target = live_target(inventory, slot)?;
             if let Some(target) = target {
                 // A superseded subsystem that waits for the deferred teardown
-                // can still export a victim: no namespace may export a file
-                // that is unlinked below.
+                // can still export a file that is unlinked below: a victim, or
+                // one an earlier retirement left pending.
                 let superseded = inventory.released(|| {
-                    files.iter().try_for_each(|&start| {
-                        target.revoke_unpublished_file(&log.wal_file_path(start))
-                    })
+                    let pending = log.pending_file_retirements();
+                    files
+                        .iter()
+                        .copied()
+                        .chain(pending.iter().map(|entry| entry.start))
+                        .try_for_each(|start| {
+                            target.revoke_unpublished_file(&log.wal_file_path(start))
+                        })
                 });
                 if let Err(error) = superseded {
                     inventory.set_healthy(false);

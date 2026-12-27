@@ -147,8 +147,8 @@ pub(super) struct ControlContext {
     /// Deferred teardown of superseded archive shards. Each worker takes the
     /// lifecycle gate then the inventory, matching the control lock order.
     pub(super) archive_revoker: Mutex<Vec<ArchiveRevokerHandle>>,
-    /// Archive shard NQNs whose deferred teardown failed and must be retried
-    /// before a retirement step can acknowledge a victim.
+    /// Archive shard NQNs whose deferred teardown failed. The next retirement
+    /// step starts their teardown again.
     pub(super) failed_archive_revoke: Mutex<Vec<String>>,
     /// Archive shard NQNs that wait because a teardown was in flight when they
     /// were superseded. The next retirement step starts their teardown.
@@ -2025,23 +2025,31 @@ impl ControlContext {
         }
         self.inventory.lock().active(epoch)
     }
-    fn reap_finished_revokers(&self) {
+    /// Join the teardowns that ended and keep what failed for a retry. Returns
+    /// whether one panicked, which poisons the owner.
+    fn reap_finished_revokers(&self) -> bool {
         let mut handles = self.archive_revoker.lock();
+        let mut panicked = false;
         let mut index = 0;
         while index < handles.len() {
             if handles[index].is_finished() {
                 let handle = handles.remove(index);
                 match handle.join() {
                     Ok(Ok(())) => {}
-                    Ok(Err((pending, _))) => {
+                    Ok(Err((pending, error))) => {
+                        eprintln!("warning: deferred archive teardown failed: {error}");
                         self.failed_archive_revoke.lock().extend(pending);
                     }
-                    Err(_) => self.poison_readers(),
+                    Err(_) => {
+                        self.poison_readers();
+                        panicked = true;
+                    }
                 }
             } else {
                 index += 1;
             }
         }
+        panicked
     }
 
     fn reap_finished_stagers(&self) {
@@ -2193,27 +2201,22 @@ impl ControlContext {
     }
 
     /// The deferred teardown, as a retirement step meets it. The step never
-    /// waits for a teardown in flight, which takes one removal per superseded
-    /// namespace while everything behind the step waits: it removes the
-    /// superseded exports of its own files before it unlinks them
-    /// (`revoke_unpublished_file`). A failed teardown is retried and reported,
-    /// and a deferred one started, once none is in flight.
+    /// waits for one, which takes one removal per superseded namespace while
+    /// everything behind the step waits: it removes the superseded exports of
+    /// its own files before it unlinks them (`revoke_unpublished_file`). Once
+    /// none is in flight, the step starts the failed and the deferred ones
+    /// beside itself.
     fn settle_archive_revoker(&self) -> Result<(), TcpError> {
-        if self
-            .archive_revoker
-            .lock()
-            .iter()
-            .any(|handle| !handle.is_finished())
-        {
+        if self.reap_finished_revokers() {
+            return Err(TcpError::new("archive revoker panicked; restart required"));
+        }
+        if !self.archive_revoker.lock().is_empty() {
             return Ok(());
         }
-        let deferred = std::mem::take(&mut *self.deferred_archive_revoke.lock());
-        if let Err(error) = self.join_archive_revoker() {
-            self.deferred_archive_revoke.lock().extend(deferred);
-            return Err(error);
-        }
-        if !deferred.is_empty() {
-            self.spawn_archive_revoke(deferred);
+        let mut pending = std::mem::take(&mut *self.failed_archive_revoke.lock());
+        pending.append(&mut self.deferred_archive_revoke.lock());
+        if !pending.is_empty() {
+            self.spawn_archive_revoke(pending);
         }
         Ok(())
     }

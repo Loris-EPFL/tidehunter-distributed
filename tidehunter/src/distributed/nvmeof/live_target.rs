@@ -192,6 +192,9 @@ pub struct LiveTargetManager {
     pins: HashMap<(String, u32), File>,
     /// Subsystems whose port links are gone and whose teardown is pending.
     unpublished: BTreeSet<String>,
+    /// The unpublished ones that a later archive replaced and whose deferred
+    /// teardown is pending. A retirement leaves them to it.
+    superseded: BTreeSet<String>,
     /// Set by the first failed change: no further configfs change is made.
     poisoned: Option<String>,
     fixture: bool,
@@ -558,6 +561,7 @@ impl LiveTargetManager {
             sealed_inode: sealed_meta.ino(),
             exports: Vec::new(),
             unpublished: BTreeSet::new(),
+            superseded: BTreeSet::new(),
             pins: HashMap::new(),
             poisoned: None,
             fixture,
@@ -1526,6 +1530,18 @@ impl LiveTargetManager {
         Ok(owned)
     }
 
+    /// Unpublish the subsystems a new archive replaced and leave their removal
+    /// to the deferred teardown.
+    pub fn supersede_subsystems(&mut self, nqns: &[String]) -> io::Result<()> {
+        self.unpublish_subsystems(nqns)?;
+        self.superseded.extend(nqns.iter().cloned());
+        Ok(())
+    }
+
+    pub fn is_superseded(&self, nqn: &str) -> bool {
+        self.superseded.contains(nqn)
+    }
+
     /// Remove the port links of the named owned subsystems: nvmet deletes every
     /// controller attached through them (`nvmet_port_del_ctrls`), and no new
     /// one can attach. The namespaces stay enabled until `teardown_step`
@@ -1575,6 +1591,7 @@ impl LiveTargetManager {
             self.exports.retain(|export| export.binding.nqn != *nqn);
             self.pins.retain(|(owner, _), _| owner != nqn);
             self.unpublished.remove(nqn);
+            self.superseded.remove(nqn);
             teardown.nqns = rest;
         }
         Ok(true)
@@ -1638,8 +1655,10 @@ impl LiveTargetManager {
             let ns = ns_root.join(&ns_name);
             // The listing can be older than this hold of the lifecycle gate:
             // a retirement may have removed the namespace since.
-            if fs::symlink_metadata(self.full(&ns)?).is_err() {
-                continue;
+            match fs::symlink_metadata(self.full(&ns)?) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(path_error("inspect configfs namespace", &ns, error)),
             }
             let nsid = ns_name.to_str().and_then(|name| name.parse::<u32>().ok());
             if let Some(published) = self.seal_enabled_namespace(nqn, &ns, nsid)? {

@@ -11,6 +11,9 @@ use std::path::Path;
 
 type Member = PhysicalValueAddress;
 
+/// The archive epoch of the subsystem that [`superseded_namespaces`] adds.
+const EARLIER_EPOCH: u64 = 1;
+
 /// Write one record into the next live extent of `epoch` and name it.
 fn written_member(node: &StorageNode, config: &NodeConfig, epoch: u64) -> (LiveLeased, Member) {
     let leased = lease(node, epoch);
@@ -99,12 +102,12 @@ fn superseded_namespaces(root: &Path, config: &NodeConfig, node: &StorageNode, c
                 block_size: 4096,
             };
             (
-                archive_export_name(database, partition, 1000, 0, slot, 999, slot),
+                archive_export_name(database, partition, EARLIER_EPOCH, 0, slot, 999, slot),
                 file,
             )
         })
         .collect();
-    let nqn = archive_shard_nqn(database, partition, 1000, 0);
+    let nqn = archive_shard_nqn(database, partition, EARLIER_EPOCH, 0);
     node.with_live_target(|target| {
         target.export_archive_shard(&nqn, &items).unwrap();
         target.publish_archive_shard(&nqn).unwrap();
@@ -234,6 +237,190 @@ fn reads_and_grants_go_through_while_the_teardown_holds_the_lifecycle_gate() {
     shutdown(&node, 2);
     // The target that was shut down refuses the rest of the teardown.
     let _ = node.join_archive_revoker_for_test();
+}
+
+/// A retirement that arrives during a long teardown gets the gate after one
+/// removal and does not wait for the rest.
+#[test]
+fn a_retirement_during_a_teardown_answers_after_one_removal() {
+    // Two configfs steps per removal.
+    const STEP: Duration = Duration::from_millis(25);
+    let temp = tempdir::TempDir::new("retire-beside-teardown").unwrap();
+    let (config, node, file, _) = reopened(temp.path());
+    superseded_namespaces(temp.path(), &config, &node, 48);
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(1);
+    node.with_live_target(|target| {
+        let mut first = true;
+        target.set_configfs_hook(Box::new(move |_| {
+            if std::thread::current().name() == Some("archive-revoker") {
+                if std::mem::take(&mut first) {
+                    let _ = entered_tx.send(());
+                    let _ = resume_rx.recv_timeout(PROGRESS_CAP);
+                }
+                std::thread::sleep(STEP);
+            }
+            Ok(())
+        }));
+    });
+    open_archive(&node);
+    entered_rx
+        .recv_timeout(PROGRESS_CAP)
+        .expect("the teardown started");
+    let before = namespaces(temp.path()).len();
+    let (done, completions) = mpsc::sync_channel(1);
+    let retire = Request::RetireWalFiles {
+        authority_epoch: 2,
+        epoch: 1,
+        files: vec![RetireProof {
+            file_start: 0,
+            inode: None,
+            seal_generation: None,
+        }],
+        witness: None,
+    };
+    assert!(command(&node, 1, retire, 4096, &done).is_ok());
+    // It holds the live-control gate and waits for the lifecycle gate.
+    let deadline = Instant::now() + PROGRESS_CAP;
+    while node.control_context.live_control_gate.try_lock().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "the retirement never reached the gates"
+        );
+        std::thread::yield_now();
+    }
+    let started = Instant::now();
+    resume_tx.send(()).unwrap();
+    let response = receive(&completions, 1).response;
+    let waited = started.elapsed();
+    let removed = before - namespaces(temp.path()).len();
+    eprintln!("the retirement answered after {waited:?} and {removed} removals of {before}");
+    assert!(
+        matches!(
+            response,
+            Ok(Response::Retired(RetirementOutcome::Completed))
+        ),
+        "the retirement did not complete"
+    );
+    assert_eq!(
+        exports_of(temp.path(), &file),
+        0,
+        "a namespace still exports the unlinked file"
+    );
+    // Its own two exports and at most two removals of the teardown.
+    assert!(
+        removed <= 4,
+        "the retirement waited {waited:?}, for {removed} of {before} removals"
+    );
+    node.join_archive_revoker_for_test()
+        .expect("the teardown finds the file gone and succeeds");
+    shutdown(&node, 2);
+}
+
+/// A retirement after a failed teardown retries it beside itself: it does not
+/// wait for the removals that are left, and it is not refused.
+#[test]
+fn a_retirement_retries_a_failed_teardown_beside_itself() {
+    // Two configfs steps per removal.
+    const STEP: Duration = Duration::from_millis(25);
+    let temp = tempdir::TempDir::new("retire-after-failed-teardown").unwrap();
+    let (config, node, file, _) = reopened(temp.path());
+    superseded_namespaces(temp.path(), &config, &node, 48);
+    node.with_live_target(|target| {
+        let mut failed = false;
+        target.set_configfs_hook(Box::new(move |_| {
+            if std::thread::current().name() == Some("archive-revoker") {
+                if !std::mem::replace(&mut failed, true) {
+                    return Err(io::Error::other("injected teardown failure"));
+                }
+                std::thread::sleep(STEP);
+            }
+            Ok(())
+        }));
+    });
+    open_archive(&node);
+    let deadline = Instant::now() + PROGRESS_CAP;
+    while !node.archive_revoker_finished_for_test() {
+        assert!(Instant::now() < deadline, "the teardown never failed");
+        std::thread::yield_now();
+    }
+    let before = namespaces(temp.path()).len();
+    let response = extent_exchange(
+        &node,
+        Request::RetireWalFiles {
+            authority_epoch: 2,
+            epoch: 1,
+            files: vec![RetireProof {
+                file_start: 0,
+                inode: None,
+                seal_generation: None,
+            }],
+            witness: None,
+        },
+    );
+    let removed = before - namespaces(temp.path()).len();
+    assert!(
+        matches!(response, Response::Retired(RetirementOutcome::Completed)),
+        "the retirement did not complete"
+    );
+    assert!(!file.exists(), "the retired file is still linked");
+    // Its own two exports and at most two removals of the retry.
+    assert!(
+        removed <= 4,
+        "the retirement waited for {removed} of {before} removals"
+    );
+    node.join_archive_revoker_for_test()
+        .expect("the retry finishes the teardown");
+    assert!(
+        !temp
+            .path()
+            .join("configfs/subsystems")
+            .join(archive_shard_nqn(
+                config.partition.inventory.database,
+                config.partition.partition,
+                EARLIER_EPOCH,
+                0
+            ))
+            .exists(),
+        "the retry left the superseded subsystem"
+    );
+    shutdown(&node, 2);
+}
+
+/// A shard staged for the archive that is not open yet exports the older
+/// stream's files. A retirement still removes it before it unlinks one.
+#[test]
+fn a_retirement_before_the_archive_opens_removes_the_staged_shard() {
+    let temp = tempdir::TempDir::new("retire-beside-staged").unwrap();
+    let (_, node, file, _) = reopened(temp.path());
+    assert_eq!(
+        exports_of(temp.path(), &file),
+        2,
+        "the file has its own export and one in the staged shard"
+    );
+    let response = extent_exchange(
+        &node,
+        Request::RetireWalFiles {
+            authority_epoch: 2,
+            epoch: 1,
+            files: vec![RetireProof {
+                file_start: 0,
+                inode: None,
+                seal_generation: None,
+            }],
+            witness: None,
+        },
+    );
+    assert!(
+        matches!(response, Response::Retired(RetirementOutcome::Completed)),
+        "the retirement did not complete"
+    );
+    assert_eq!(
+        exports_of(temp.path(), &file),
+        0,
+        "a namespace still exports the unlinked file"
+    );
+    shutdown(&node, 2);
 }
 
 /// A teardown in flight that does not finish until the sender is used or
