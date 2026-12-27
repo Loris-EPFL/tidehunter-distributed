@@ -256,7 +256,7 @@ impl NodeInventory {
         let old_nqns = inventory
             .released(|| {
                 let old = target.owned_subsystem_nqns_except(&keep_nqns)?;
-                target.unpublish_subsystems(&old)?;
+                target.supersede_subsystems(&old)?;
                 Ok::<_, io::Error>(old)
             })
             .map_err(TcpError::component)?;
@@ -393,6 +393,8 @@ impl NodeInventory {
     /// Tear down every staged archive shard that is not part of the current
     /// archive snapshot. A retirement that frees a sealed file must not leave
     /// a staged shard exporting it; the next open falls back to the full build.
+    /// Superseded shards are not staged: their teardown is pending, removes one
+    /// namespace at a time, and the retirement removes its own files' exports.
     pub(in crate::distributed::tcp) fn invalidate_staged_archive<H: InventoryAccess>(
         inventory: &mut H,
         slot: &mut LifecycleSlot,
@@ -416,7 +418,7 @@ impl NodeInventory {
             .released(|| target.owned_archive_subsystem_nqns())
             .map_err(TcpError::component)?
             .into_iter()
-            .filter(|nqn| !keep.iter().any(|keep| keep == nqn))
+            .filter(|nqn| !keep.iter().any(|keep| keep == nqn) && !target.is_superseded(nqn))
             .collect();
         if !staged.is_empty() {
             inventory

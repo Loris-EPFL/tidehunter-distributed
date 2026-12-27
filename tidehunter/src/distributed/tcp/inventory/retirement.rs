@@ -60,6 +60,22 @@ impl NodeInventory {
             }
             let target = live_target(inventory, slot)?;
             if let Some(target) = target {
+                // A superseded subsystem that waits for the deferred teardown
+                // can still export a file that is unlinked below: a victim, or
+                // one an earlier retirement left pending. Nothing is committed
+                // yet, so a failure leaves the owner healthy for a retry.
+                inventory
+                    .released(|| {
+                        let pending = log.pending_file_retirements();
+                        files
+                            .iter()
+                            .copied()
+                            .chain(pending.iter().map(|entry| entry.start))
+                            .try_for_each(|start| {
+                                target.revoke_unpublished_file(&log.wal_file_path(start))
+                            })
+                    })
+                    .map_err(TcpError::component)?;
                 if let Err(error) = Self::revoke_live_files(inventory, target, epoch, &files) {
                     inventory.set_healthy(false);
                     return Err(error);
@@ -513,6 +529,32 @@ impl NodeInventory {
         };
         Ok(revoked)
     }
+}
+
+/// Finish the retirement of the files `pending` that `log`'s durable root names,
+/// as its acknowledgement would: unlink, sync the directory, drop the target
+/// tombstones. Repeatable after any crash. The entries stay in the root: the
+/// caller clears them or deletes the whole generation.
+pub(super) fn finish_pending_files(
+    target: Option<&mut LiveTarget>,
+    log: &PartitionLog,
+    pending: &[crate::distributed::storage::PendingRetirement],
+) -> Result<(), TcpError> {
+    let Some(target) = target else {
+        return log
+            .unlink_pending_retirements(pending)
+            .map_err(TcpError::component);
+    };
+    // A superseded subsystem that waits for the deferred teardown can still
+    // export one of the files.
+    for entry in pending {
+        target
+            .revoke_unpublished_file(&log.wal_file_path(entry.start))
+            .map_err(TcpError::component)?;
+    }
+    log.unlink_pending_retirements(pending)
+        .map_err(TcpError::component)?;
+    finish_tombstones(target, log, pending, |_| {})
 }
 
 /// Remove each retired inode's tombstone after its unlink and directory sync.

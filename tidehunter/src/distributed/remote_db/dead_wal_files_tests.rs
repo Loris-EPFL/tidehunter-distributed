@@ -806,7 +806,26 @@ fn a_serving_retirement_is_busy_while_a_resolve_holds_an_unpublished_pin() {
     let db = fixture.open();
     let generation = db.epoch;
     churn(&db, 0, KEYS);
-    let (cut, pin) = db.hybrid_table().pin_checkpoint();
+    // The publication watermark may lag the acknowledged writes, and no pass
+    // re-points above a held cut: pin until the cut reaches past WAL file 0, or
+    // no pass ever proposes that file.
+    let deadline = Instant::now() + PROGRESS_CAP;
+    let (cut, pin) = loop {
+        let (cut, pin) = db.hybrid_table().pin_checkpoint();
+        if db
+            .hybrid_table()
+            .get(KeySpace(0), &key(KEYS - 1), cut)
+            .unwrap()
+            .is_some_and(|last| last.offset() >= FILE_BYTES)
+        {
+            break (cut, pin);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "premise: the pinned cut reaches past WAL file 0"
+        );
+        thread::yield_now();
+    };
     let stale = db
         .hybrid_table()
         .get(KeySpace(0), &key(0), cut)
