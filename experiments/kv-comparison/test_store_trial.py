@@ -1000,10 +1000,6 @@ class GainCaseTest(unittest.TestCase):
                 (directory / "client.log").write_text(store_trial_case.REFUSED_CONNECT)
                 raise RuntimeError("kv-research ended with code 1")
             fake_client(controller, job, config, directory, *rest)
-            if name.startswith("paced-on"):
-                (directory / "result/live.prom").write_text(
-                    'relocation_save_paused_mcs 1200\n'
-                    'relocation_save_pause_ends{reason="idle"} 3\nrelocation_stripes 5\n')
             # What the client of a window arm says it opened with.
             (directory / "client.log").write_text("")
             manifest = json.loads((directory / "result/manifest.json").read_text())
@@ -1029,18 +1025,13 @@ class GainCaseTest(unittest.TestCase):
         names = [name.removeprefix("reread-a") for name, _ in sessions]
         return job, receipt, names, sessions, configs
 
-    def test_a_paced_arm_whose_reopen_was_refused_is_judged_by_the_session_that_ran(self):
-        _, receipt, names, _, _ = self.gain_case(files_gone_after=6, refused="paced-on")
-        self.assertIn("paced-on-retry", names)
-        self.assertIsNone(receipt["paced_save"]["reread-apaced-on"]["invalid"])
-
     def test_files_left_after_cleanup_leave_the_grouped_reads_unmeasured(self):
         _, receipt, names, _, _ = self.gain_case(files_gone_after=10**6)
         self.assertEqual(receipt["move"]["sessions"], 6)
         self.assertNotIn("after", names)
         self.assertIn("3 of the fill's oldest files", receipt["reread_errors"]["after"])
         self.assertEqual(sum(name.startswith("win") for name in names), 12)
-        self.assertEqual(names[-4:], ["paced-off1", "paced-on", "paced-off2", "readback-paced"])
+        self.assertEqual(names[-1], "readback")
 
     def test_the_move_stops_once_no_file_of_the_fill_is_left_and_the_arms_run_without_relocation(self):
         job, receipt, names, sessions, configs = self.gain_case(files_gone_after=6)
@@ -1064,30 +1055,8 @@ class GainCaseTest(unittest.TestCase):
         self.assertEqual(len(arms), 12)
         self.assertLess(names.index("after"), names.index(arms[0]))
         for name, options in zip(names, (options for _, options in sessions)):
-            relocating = name.startswith(("move", "paced"))
-            self.assertEqual("relocation" in options, relocating, name)
-        paced = {name: options["external_remote_config"]["index"]["paced_cleanup_save"]
-                 for name, options in zip(names, (options for _, options in sessions))
-                 if name.startswith("paced")}
-        self.assertEqual(paced, {"paced-off1": False, "paced-on": True, "paced-off2": False})
-        self.assertEqual(names[-5:],
-                         ["readback", "paced-off1", "paced-on", "paced-off2", "readback-paced"])
-
-    def test_a_paced_save_arm_counts_only_if_the_counters_show_what_it_asked_for(self):
-        no_step = "relocation_save_paused_mcs 0\nrelocation_stripes 0\n"
-        paused = ('relocation_save_paused_mcs 1200\n'
-                  'relocation_save_pause_ends{reason="idle"} 3\nrelocation_stripes 5\n')
-        plain = "relocation_save_paused_mcs 0\nrelocation_stripes 5\n"
-        with tempfile.TemporaryDirectory() as temporary:
-            metrics = Path(temporary) / "live.prom"
-            for text, asked, counts in ((paused, True, True), (plain, True, False),
-                                        (plain, False, True), (paused, False, False),
-                                        (no_step, False, False)):
-                metrics.write_text(text)
-                record = store_trial_case.paced_save_record(metrics, asked)
-                self.assertEqual(record["invalid"] is None, counts, (text, asked))
-            metrics.unlink()
-            self.assertIsNotNone(store_trial_case.paced_save_record(metrics, False)["invalid"])
+            self.assertEqual("relocation" in options, name.startswith("move"), name)
+        self.assertEqual(names[-1], "readback")
 
 
 if __name__ == "__main__":

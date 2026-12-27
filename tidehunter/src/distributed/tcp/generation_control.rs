@@ -234,6 +234,9 @@ impl Client {
 pub(crate) enum OwnerTrimCrash {
     /// A zero-end seal for an abandoned generation was installed.
     AfterEmptySeal,
+    /// The files of a pending retirement are unlinked and their tombstones
+    /// dropped; the ledger still names the generation.
+    AfterPendingFiles,
     /// Ledger without the generation and with `trim_pending` is installed.
     AfterLedger,
     /// The lookahead marker was removed but its directory was not synced.
@@ -252,5 +255,28 @@ pub(crate) enum OwnerTrimCrash {
 impl StorageNode {
     pub(crate) fn fail_next_generation_trim(&self, point: OwnerTrimCrash) {
         self.inventory.lock().fail_next_trim(point);
+    }
+
+    /// Arm a crash cut on the log of a sealed generation, whatever serves now.
+    pub(crate) fn arm_sealed_crash_cut(
+        &self,
+        generation: u64,
+        cut: crate::distributed::storage::CrashCut,
+    ) {
+        self.inventory
+            .lock()
+            .sealed_log_for_test(generation)
+            .arm_crash_cut(cut);
+    }
+
+    /// Park the next trim after it detached the generation, with the
+    /// inventory held. Returns (entered, resume).
+    pub(crate) fn pause_next_trim_after_detach(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        self.inventory.lock().pause_trim_after_detach()
     }
 }

@@ -1463,6 +1463,8 @@ impl StorageNode {
             #[cfg(test)]
             before_stage_shard: Mutex::new(None),
             #[cfg(test)]
+            after_first_teardown_step: Mutex::new(None),
+            #[cfg(test)]
             before_publish_live_leases: Mutex::new(None),
             #[cfg(test)]
             live_exports_served: AtomicUsize::new(0),
@@ -1914,6 +1916,11 @@ impl StorageNode {
     #[cfg(test)]
     pub(crate) fn set_before_stage_shard_hook(&self, hook: Box<dyn FnOnce() + Send>) {
         *self.control_context.before_stage_shard.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_first_teardown_step_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.control_context.after_first_teardown_step.lock() = Some(hook);
     }
 
     #[cfg(test)]

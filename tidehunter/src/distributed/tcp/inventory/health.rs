@@ -12,6 +12,8 @@ pub(in crate::distributed::tcp) type ActiveStream = Arc<ArcSwapOption<(u64, Arc<
 pub(super) struct Health {
     healthy: bool,
     active: ActiveStream,
+    /// The first failure that only a restart clears.
+    failure: Option<String>,
 }
 
 impl Health {
@@ -20,6 +22,7 @@ impl Health {
         Self {
             healthy: true,
             active: Arc::default(),
+            failure: None,
         }
     }
 
@@ -32,6 +35,17 @@ impl Health {
     pub(super) fn set(&mut self, healthy: bool, active: Option<(u64, Arc<PartitionLog>)>) {
         self.healthy = healthy;
         self.active.store(active.map(Arc::new));
+        if healthy {
+            self.failure = None;
+        }
+    }
+
+    pub(super) fn record_failure(&mut self, cause: String) {
+        self.failure.get_or_insert(cause);
+    }
+
+    pub(super) fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
     }
 
     pub(super) fn stream(&self) -> ActiveStream {

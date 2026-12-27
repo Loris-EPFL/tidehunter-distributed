@@ -90,30 +90,14 @@ pub struct HybridIndexConfig {
     /// owner WAL files and at least one file (native
     /// [`Config::relocation_stripe_bytes`]). The distributed pass shares one
     /// stripe among all owner streams.
+    ///
+    /// A stripe holds 40 bytes per live value while it copies them in log
+    /// order: at most 640 MiB (2^24 values; briefly half as much again while
+    /// the list grows), shown as `memory_estimate{ks="relocation",
+    /// kind="log_order"}`. A stripe with more live values is copied in key
+    /// order and counted in `relocation_key_order_stripes`.
     pub relocation_stripe_bytes: u64,
     pub relocation_batch_max_bytes: Option<usize>,
-    /// Spreads the index save that ends a relocation stripe over time while
-    /// callers are busy writing (`hybrid/pacing.rs`). Native has no such
-    /// pacing. Off by default.
-    ///
-    /// No guarantee changes; the replay after a crash during a paced save is
-    /// longer. The byte trigger of the root is off during a pass, as native's
-    /// (`db.rs:801-824`), so such a replay holds in both engines the writes
-    /// of up to one `snapshot_written_bytes` interval before the pass and of
-    /// the stripe's copy and save; native's default interval is 128 GiB
-    /// (`config.rs:246`), this engine's 8 GiB. Pacing adds at most four
-    /// intervals of writes and never more than 32 GiB, after which the save
-    /// runs at full speed; dead files wait that much longer too.
-    ///
-    /// A pause also ends when an owner stream is past half of its byte or
-    /// file limit. Those limits (32 TiB of stream offsets, 16,384 files of
-    /// `wal_file_bytes`) never act on a normal disk, and the client does not
-    /// know an owner's free space: there only the 32 GiB replay bound limits
-    /// the extra dead data a paced save keeps, and a full disk stays the
-    /// error it is without pacing. An RDMA controller budget lowers the byte
-    /// limit, and can then act.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub paced_cleanup_save: bool,
     pub index_min_occupancy_pct: u8,
     pub metrics_enabled: bool,
     /// Seconds between cold memory-gauge walks. 0 disables the walk (and its
@@ -162,7 +146,6 @@ impl Default for HybridIndexConfig {
             relocation_max_reclaim_pct: 5,
             relocation_stripe_bytes: 64 * 1024 * 1024 * 1024,
             relocation_batch_max_bytes: None,
-            paced_cleanup_save: false,
             index_min_occupancy_pct: 15,
             metrics_enabled: true,
             memory_gauge_interval_secs: 0,
@@ -363,7 +346,6 @@ impl HybridIndexConfig {
             relocation_max_reclaim_pct: config.relocation_max_reclaim_pct,
             relocation_stripe_bytes: config.relocation_stripe_bytes,
             relocation_batch_max_bytes: config.relocation_batch_max_bytes,
-            paced_cleanup_save: false,
             index_min_occupancy_pct: config.index_min_occupancy_pct,
             metrics_enabled: config.metrics_enabled,
             memory_gauge_interval_secs: config.memory_gauge_interval_secs,

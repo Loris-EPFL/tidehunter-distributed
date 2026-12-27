@@ -85,9 +85,6 @@ HYBRID_INDEX_FIELDS = (
     "index_auto_shard_threshold", "batch_codec", "compressed_batch_cache_bytes",
     "index_blob_cache_bytes", "index_blob_cache_min_bytes", "wal_generations",
 )
-# Index fields with no native setting. The engine writes one only when it is on.
-HYBRID_ONLY_INDEX_FIELDS = ("paced_cleanup_save",)
-
 # RemoteDatabaseConfig top-level fields.  The shared index rows live in its
 # nested `index` field and are checked by the HybridIndexConfig table.
 REMOTE_CONFIG_FIELDS = (
@@ -1037,8 +1034,7 @@ def _validate_fields(native_config, distributed_index, remote_config):
     if unknown_native:
         errors.append("native Config fields missing from the settings table: "
                       + ", ".join(unknown_native))
-    unknown_index = sorted(set(distributed_index) - set(HYBRID_INDEX_FIELDS)
-                           - set(HYBRID_ONLY_INDEX_FIELDS))
+    unknown_index = sorted(set(distributed_index) - set(HYBRID_INDEX_FIELDS))
     if unknown_index:
         errors.append("HybridIndexConfig fields missing from the settings table: "
                       + ", ".join(unknown_index))

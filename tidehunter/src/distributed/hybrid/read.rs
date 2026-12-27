@@ -621,6 +621,95 @@ impl ValueReader {
         Ok(entries.into_iter().zip(crcs).collect())
     }
 
+    /// Relocation's read in log order: rows of any keyspace, each
+    /// `(keyspace, position, sum)` bound to its index entry by the
+    /// [`index_key_sum`] of the entry's key instead of the key itself. Answers
+    /// each record with its full key and verified CRC, in row order.
+    pub(crate) fn read_moved_records(
+        &self,
+        rows: &[(KeySpace, VersionPosition, u32)],
+    ) -> Result<Vec<SourceRecord>, LocalDbError> {
+        let frames = self.fetch_page(rows.iter().map(|row| row.1))?;
+        let mut records = Vec::with_capacity(rows.len());
+        let mut frames = frames.into_iter();
+        // One decode per run of a keyspace: the read is one page, so that
+        // neighbours of different keyspaces still merge.
+        for run in rows.chunk_by(|a, b| a.0 == b.0) {
+            let desc = self.shape.ks(run[0].0);
+            let mut crcs = Vec::with_capacity(run.len());
+            let members = run
+                .iter()
+                .zip(frames.by_ref())
+                .map(|(&(_, position, sum), frame)| {
+                    crcs.push(record_crc(&frame));
+                    (MemberKey::<&Bytes>::Summed(sum), position, frame)
+                })
+                .collect();
+            for (outcome, crc) in self.decode_page(desc, members).into_iter().zip(crcs) {
+                let entry = outcome.inspect_err(|_| {
+                    self.decode_failures.fetch_add(1, Ordering::Relaxed);
+                })?;
+                records.push((entry, crc));
+            }
+        }
+        if records.len() != rows.len() {
+            return Err(LocalDbError::new("decode page returned the wrong count"));
+        }
+        Ok(records)
+    }
+
+    /// [`Self::read_moved_records`] for one row, on the single-record path, for
+    /// a page that failed.
+    pub(crate) fn read_moved_record(
+        &self,
+        &(keyspace, position, sum): &(KeySpace, VersionPosition, u32),
+    ) -> Result<SourceRecord, LocalDbError> {
+        Self::check_position(position)?;
+        let frame = self.fetch(position)?;
+        let desc = self.shape.ks(keyspace);
+        let entry =
+            decode_entry_at(desc, MemberKey::Summed(sum), position, &frame).inspect_err(|_| {
+                self.decode_failures.fetch_add(1, Ordering::Relaxed);
+            })?;
+        Ok((entry, record_crc(&frame)))
+    }
+
+    /// The record frames of one page of positions, in order.
+    fn fetch_page(
+        &self,
+        positions: impl ExactSizeIterator<Item = VersionPosition>,
+    ) -> Result<Vec<Bytes>, LocalDbError> {
+        let rows = positions.len();
+        Self::check_page_len(rows)?;
+        #[cfg(test)]
+        self.injected_read_many_fault()?;
+        #[cfg(test)]
+        self.fetched_members
+            .fetch_add(rows as u64, Ordering::Relaxed);
+        let mut wanted = Vec::with_capacity(rows);
+        for (slot, position) in positions.enumerate() {
+            Self::check_position(position)?;
+            // No hit or miss is counted here: the identity cache is not part of
+            // this read, and the scalar reduced read counts neither.
+            let (node, address) = self.resolve(position)?;
+            wanted.push((node, slot, address));
+        }
+        #[cfg(test)]
+        self.injected_dead_owner(&wanted)?;
+        let mut batch = ReadBatch::new(
+            &self.lanes,
+            vec![None; rows],
+            wanted,
+            Instant::now() + self.read_timeout,
+        )?;
+        self.drain(&mut batch)?;
+        batch
+            .values
+            .into_iter()
+            .map(|frame| frame.ok_or_else(|| LocalDbError::new("missing remote read result")))
+            .collect()
+    }
+
     /// One batched read; `observe` sees each record frame before it is decoded.
     fn read_entry_page<K: RowKey>(
         &self,
@@ -628,38 +717,16 @@ impl ValueReader {
         rows: &[(K, VersionPosition)],
         mut observe: impl FnMut(&Bytes),
     ) -> Result<Vec<Option<(Bytes, Bytes)>>, LocalDbError> {
-        Self::check_page_len(rows.len())?;
-        #[cfg(test)]
-        self.injected_read_many_fault()?;
-        #[cfg(test)]
-        self.fetched_members
-            .fetch_add(rows.len() as u64, Ordering::Relaxed);
-        let mut wanted = Vec::with_capacity(rows.len());
-        for (slot, (_, position)) in rows.iter().enumerate() {
-            Self::check_position(*position)?;
-            // No hit or miss is counted here: the identity cache is not part of
-            // this read, and the scalar reduced read counts neither.
-            let (node, address) = self.resolve(*position)?;
-            wanted.push((node, slot, address));
-        }
-        #[cfg(test)]
-        self.injected_dead_owner(&wanted)?;
-        let mut batch = ReadBatch::new(
-            &self.lanes,
-            vec![None; rows.len()],
-            wanted,
-            Instant::now() + self.read_timeout,
-        )?;
-        self.drain(&mut batch)?;
+        let frames = self.fetch_page(rows.iter().map(|row| row.1))?;
         let desc = self.shape.ks(ks);
-        let mut members = Vec::with_capacity(rows.len());
-        for (slot, (indexed_key, position)) in rows.iter().enumerate() {
-            let frame = batch.values[slot]
-                .take()
-                .ok_or_else(|| LocalDbError::new("missing remote read result"))?;
-            observe(&frame);
-            members.push((MemberKey::Indexed(indexed_key), *position, frame));
-        }
+        let members = rows
+            .iter()
+            .zip(frames)
+            .map(|((indexed_key, position), frame)| {
+                observe(&frame);
+                (MemberKey::Indexed(indexed_key), *position, frame)
+            })
+            .collect();
         let outcomes = self.decode_page(desc, members);
         if rows.len() != outcomes.len() {
             return Err(LocalDbError::new("decode page returned the wrong count"));
@@ -881,6 +948,16 @@ pub(super) enum MemberKey<K> {
     /// the member's key must reduce to it. A hashed keyspace is not checked, as
     /// it would hash every row: as native, the address names the record.
     Indexed(K),
+    /// The [`index_key_sum`] of the index key, for a relocation that does not
+    /// hold the keys; otherwise as [`Self::Indexed`].
+    Summed(u32),
+}
+
+/// A short stand-in for a reduced key of keyspace `desc`.
+pub(crate) fn index_key_sum(desc: &KeySpaceDesc, index_key: &[u8]) -> u32 {
+    let mut hasher = crc32fast::Hasher::new_with_initial(u32::from(desc.id().0));
+    hasher.update(index_key);
+    hasher.finalize()
 }
 
 impl<K> MemberKey<K> {
@@ -888,6 +965,7 @@ impl<K> MemberKey<K> {
         match self {
             Self::Full(full) => MemberKey::Full(key(full)),
             Self::Indexed(indexed) => MemberKey::Indexed(key(indexed)),
+            Self::Summed(sum) => MemberKey::Summed(sum),
         }
     }
 }
@@ -897,6 +975,7 @@ impl MemberKey<Bytes> {
         match self {
             Self::Full(key) => MemberKey::Full(key),
             Self::Indexed(key) => MemberKey::Indexed(key),
+            Self::Summed(sum) => MemberKey::Summed(*sum),
         }
     }
 }
@@ -975,6 +1054,10 @@ pub(super) fn decode_entry_at(
         MemberKey::Indexed(indexed) => {
             matches!(desc.key_indexing(), KeyIndexing::Hash)
                 || desc.reduce_key(&key).as_ref() == indexed
+        }
+        MemberKey::Summed(sum) => {
+            matches!(desc.key_indexing(), KeyIndexing::Hash)
+                || index_key_sum(desc, &desc.reduce_key(&key)) == sum
         }
     };
     if named {

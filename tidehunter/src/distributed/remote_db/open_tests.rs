@@ -10,10 +10,16 @@ use super::pipeline_tests::Fixture;
 use super::tests::{checkpoint_put, fail_stop_without_checkpoint};
 use super::write_core::write::owner_pin::on_owner;
 use super::*;
+use crate::distributed::nvmeof::live_connect::{
+    LiveConnectTarget, definitive_rejection_of_errno_for_test,
+};
+use crate::distributed::nvmeof::live_target::CommissioningDouble;
 use crate::distributed::tcp::StorageNode;
 use crate::distributed::test_bounds::PROGRESS_CAP;
+use crate::key_shape::KeyType;
 use std::fs;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
 
 /// A cut above every version of every epoch: the lookup answers "what is
 /// indexed now", including a batch the publication cut has not covered yet.
@@ -243,17 +249,11 @@ fn non_default_native_values_reach_the_table() {
         num_flusher_threads: 2,
         ..crate::config::Config::default()
     };
-    let mut config = fixture.config.clone();
-    config.index.paced_cleanup_save = true;
-    let config = config.with_native_index(&native);
+    let config = fixture.config.clone().with_native_index(&native);
     let db = fixture
         .try_open_with(config)
         .expect("open with native values");
     let table = db.core.table.config();
-    assert!(
-        table.paced_cleanup_save,
-        "a setting native has not survives"
-    );
     assert_eq!(table.max_dirty_keys, 77);
     assert_eq!(table.snapshot_written_bytes, 123 * 1024 * 1024);
     assert_eq!(table.snapshot_unload_threshold, 100 * 1024 * 1024);
@@ -349,6 +349,112 @@ fn recovery_stats_report_the_table_open_timer() {
         stats.table_open_ns,
         stats.checkpoint_load_ns
     );
+}
+
+/// A commissioning controller whose first `refusals` connects the owner's
+/// target rejects. It counts the namespaces it write-protected.
+struct RefusingCommissioning {
+    refusals: usize,
+    protected: Arc<AtomicUsize>,
+}
+
+impl CommissioningDouble for RefusingCommissioning {
+    fn connect(&mut self, _: &LiveConnectTarget, _: &str, _: Instant) -> std::io::Result<()> {
+        if self.refusals == 0 {
+            return Ok(());
+        }
+        self.refusals -= 1;
+        Err(definitive_rejection_of_errno_for_test(libc::EIO))
+    }
+
+    fn set_read_only_member(&mut self, _: u32, _: [u8; 16], _: Instant) -> std::io::Result<()> {
+        self.protected.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn disconnect(&mut self, _: Instant) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Two owners with written data, whose next write-protect connects are
+/// rejected `refusals` times each. Returns the open database and each owner's
+/// count of protected namespaces.
+fn refusing_owners(refusals: usize) -> (Fixture, RemoteDatabase, Vec<Arc<AtomicUsize>>) {
+    let fixture = Fixture::new_with_root(
+        tempdir::TempDir::new("refused-protect").unwrap(),
+        2,
+        128,
+        KeyShape::new_single(4, 1, KeyType::uniform(1)),
+        2,
+        // Above the owners' 20 s connect deadline.
+        |config| config.timeout = Duration::from_secs(60),
+        |_| {},
+    );
+    let db = fixture.open();
+    write_keys(&db);
+    let protected = fixture
+        .nodes
+        .iter()
+        .map(|node| {
+            let protected = Arc::new(AtomicUsize::new(0));
+            let double = RefusingCommissioning {
+                refusals,
+                protected: protected.clone(),
+            };
+            node.with_live_target(|target| target.set_commissioning_double(Box::new(double)));
+            protected
+        })
+        .collect();
+    (fixture, db, protected)
+}
+
+#[test]
+fn close_succeeds_when_the_write_protect_connect_works_after_rejections() {
+    let (fixture, db, protected) = refusing_owners(3);
+    db.shutdown().expect("the close retries the connect");
+    drop(db);
+    for (owner, protected) in protected.iter().enumerate() {
+        assert!(
+            protected.load(Ordering::Relaxed) > 0,
+            "owner {owner} must have protected its export"
+        );
+    }
+    fixture.open().shutdown().expect("reopen without a restart");
+}
+
+#[test]
+fn open_names_every_owner_that_could_not_write_protect() {
+    let (mut fixture, db, protected) = refusing_owners(usize::MAX);
+    db.shutdown().expect_err("no connect works by the deadline");
+    drop(db);
+    let error = fixture
+        .try_open_with(fixture.config.clone())
+        .err()
+        .expect("the owners refuse")
+        .to_string();
+    for (endpoint, protected) in fixture.config.endpoints.iter().zip(&protected) {
+        assert_eq!(
+            protected.load(Ordering::Relaxed),
+            0,
+            "nothing was protected"
+        );
+        assert!(
+            error.contains(&format!("connect {}: ", endpoint.address)),
+            "{error}"
+        );
+    }
+    for part in [
+        "node requires restart and sealed recovery",
+        "write-protect of epoch",
+        "Input/output error",
+        "); restart this owner process, then reopen",
+    ] {
+        assert_eq!(error.matches(part).count(), 2, "{part} per owner: {error}");
+    }
+    fixture.stop_owners();
+    fixture.restart_owners().expect("restart");
+    fixture.open().shutdown().expect("reopen after the restart");
 }
 
 /// Per owner: the namespaces its permanent exports exposed, then the inline

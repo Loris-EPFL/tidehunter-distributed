@@ -1004,11 +1004,6 @@ GAIN_MOVE_SESSIONS = 6
 GAIN_MOVE_SECONDS = 300
 GAIN_JUNK_KEYS = 10_000
 GAIN_READ_BACK_KEYS = 2_000_000
-# `paced_cleanup_save` of the three arms: the second "off" shows the drift.
-GAIN_PACED = (("off1", False), ("on", True), ("off2", False))
-# Long enough for at least five relocation steps at one every 90 s.
-GAIN_PACED_SECONDS = 600
-
 
 def _tidehunter_gain():
     return (("tidehunter-gain", "tidehunter", keys_of("tidehunter", 4096),
@@ -1042,21 +1037,9 @@ def _gain_sessions(job):
              "cells": [{**found, "read_back_keys": GAIN_READ_BACK_KEYS}
                        for found in named(reads, arm)]}
             for arm, bound in INDEX_MAP_ARMS]
-    long = cell("write", 64, GAIN_PACED_SECONDS)
-    paced = [{**measure, "queues": f"paced-{arm}", "relocation": relocating,
-              "paced_save": on, "remote_overrides": {"index": {"paced_cleanup_save": on}},
-              "cells": [{**long, "name": f"{long['name']}-paced-{arm}"}]}
-             for arm, on in GAIN_PACED]
-
-    def readback(queues):
-        return {**plain, "queues": queues, "cells": [cell("read", 16, 30)]}
-
-    # The spread save is not reviewed for correctness: everything before it is
-    # checked and exported first.
-    paced[0]["export_before"] = True
+    readback = {**plain, "queues": "readback", "cells": [cell("read", 16, 30)]}
     job["rereads"] = [grouped("before"), *move, {**grouped("after"), "needs_moved": True}, *maps,
-                      *window_pick_sessions(), readback("readback"), *paced,
-                      readback("readback-paced")]
+                      *window_pick_sessions(), readback]
     floor = job["fill_floor_keys_per_second"]
     job["case_limit_seconds"] += sum(store_trial.case_seconds(job["keys"], floor, again["cells"])
                                      for again in job["rereads"])

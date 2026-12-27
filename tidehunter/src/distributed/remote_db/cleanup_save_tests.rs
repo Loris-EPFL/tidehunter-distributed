@@ -3,18 +3,11 @@
 
 use super::*;
 
-#[path = "cleanup_pacing_tests.rs"]
-mod cleanup_pacing_tests;
 #[path = "cleanup_sweep_tests.rs"]
 mod cleanup_sweep_tests;
 
 /// The one key of "s" that stops a pass once its other records no longer do.
 const LAST_STOP: u64 = 3;
-
-/// [`many_cell_shape_stopping`] at every record of "s".
-fn many_cell_shape() -> KeyShape {
-    many_cell_shape_stopping(Arc::new(AtomicBool::new(true)))
-}
 
 /// `shape` with sixteen cells in keyspace "a". "s" stops a pass at each of its
 /// records while `every` is set; with it clear a pass keeps them and stops at
@@ -26,8 +19,8 @@ fn many_cell_shape_stopping(every: Arc<AtomicBool>) -> KeyShape {
     builder.add_key_space_config(
         "s",
         8,
-        4,
-        KeyType::uniform(4),
+        1,
+        KeyType::uniform(1),
         KeySpaceConfig::new().with_relocation_filter(move |record: &[u8], _: &[u8]| {
             // Relaxed: set before the pass that reads it starts.
             if every.load(Ordering::Relaxed) || record == key(LAST_STOP) {

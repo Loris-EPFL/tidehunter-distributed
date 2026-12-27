@@ -3850,6 +3850,93 @@ fn resolver_waits_for_a_late_namespace_event_past_the_old_window() {
     assert_eq!(dev, "259:7");
 }
 
+/// Put the disk of the fixture namespace of `controllers/nvme7` under
+/// `block_root` in one step, as `device_add_disk` shows it.
+fn publish_fixture_disk(temp: &tempdir::TempDir, controllers: &Path, block_root: &Path) {
+    let staged = temp.path().join("staged-disk");
+    std::fs::create_dir_all(&staged).unwrap();
+    std::os::unix::fs::symlink(controllers.join("nvme7"), staged.join("device")).unwrap();
+    let uuid = "01010101-0101-0101-0101-010101010101";
+    for (attribute, value) in [
+        ("hidden", "0\n".to_owned()),
+        ("nsid", "1\n".to_owned()),
+        ("uuid", format!("{uuid}\n")),
+        ("wwid", format!("uuid.{uuid}\n")),
+        ("dev", "259:7\n".to_owned()),
+    ] {
+        std::fs::write(staged.join(attribute), value).unwrap();
+    }
+    std::fs::rename(staged, block_root.join("nvme7n1")).unwrap();
+}
+
+#[test]
+fn a_lost_namespace_notice_is_healed_by_asking_the_controller_to_scan_again() {
+    let temp = tempdir::TempDir::new("namespace-lost-notice").unwrap();
+    let (resolver, controllers, block_root) = namespace_resolver_fixture(&temp, "nvme7", None);
+    let attribute = controllers.join("nvme7").join("rescan_controller");
+    std::fs::write(&attribute, "").unwrap();
+    let events = TestNamespaceEvents::new();
+    let mut watch = TestNamespaceWatch {
+        events: events.clone(),
+        waiting: None,
+    };
+    let before = namespace_rescan_requests_total();
+    // The kernel: the notice of the new namespace is spent and no disk came.
+    // The third scan it is asked for lists the namespace.
+    let kernel = std::thread::spawn(move || {
+        let mut asked = 0;
+        let give_up = Instant::now() + PROGRESS_CAP;
+        while asked < 3 {
+            assert!(Instant::now() < give_up, "asked to scan {asked} times");
+            if std::fs::read(&attribute).unwrap() == b"1" {
+                asked += 1;
+                std::fs::write(&attribute, "").unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        publish_fixture_disk(&temp, &controllers, &block_root);
+        events.signal();
+        temp
+    });
+    let watch_ref: &mut dyn NamespaceWatch = &mut watch;
+    let found = resolver.wait_for_namespace_disk(
+        1,
+        [1; 16],
+        Instant::now() + PROGRESS_CAP,
+        Some(watch_ref),
+    );
+    let _temp = kernel.join().unwrap();
+    let (path, _) = found.expect("asking again brings the disk");
+    assert_eq!(path, PathBuf::from("/dev/nvme7n1"));
+    let requests = namespace_rescan_requests_total() - before;
+    assert!(requests >= 3, "counted {requests} rescan requests");
+}
+
+#[test]
+fn a_refused_rescan_request_leaves_the_wait_and_names_the_cause() {
+    let temp = tempdir::TempDir::new("namespace-rescan-refused").unwrap();
+    let (resolver, controllers, _block_root) = namespace_resolver_fixture(&temp, "nvme7", None);
+    // A directory cannot be opened for writing, whoever runs the test.
+    std::fs::create_dir(controllers.join("nvme7").join("rescan_controller")).unwrap();
+    let mut watch = TestNamespaceWatch {
+        events: TestNamespaceEvents::new(),
+        waiting: None,
+    };
+    let deadline = Instant::now() + Duration::from_millis(400);
+    let watch_ref: &mut dyn NamespaceWatch = &mut watch;
+    let error = resolver
+        .wait_for_namespace_disk(1, [1; 16], deadline, Some(watch_ref))
+        .expect_err("no disk and no way to ask for one");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert!(Instant::now() >= deadline, "gave up early: {error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("asking the controller to scan again failed")
+            && message.contains(&io::Error::from_raw_os_error(libc::EISDIR).to_string()),
+        "{message}"
+    );
+}
+
 #[test]
 fn resolver_falls_back_to_rescan_when_watch_open_fails_and_namespace_is_visible() {
     let temp = tempdir::TempDir::new("namespace-watch-open-fails").unwrap();

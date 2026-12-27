@@ -318,6 +318,73 @@ fn a_retirement_during_a_teardown_answers_after_one_removal() {
     shutdown(&node, 2);
 }
 
+/// A reader's pin taken before a fence holds only the read-pin counters of the
+/// log that the fence replaces, so the new log sees the file as free. The
+/// owner's own pin table still refuses its retirement, and lets it through once
+/// the reader's connection closed.
+#[test]
+fn a_pin_from_before_the_fence_keeps_its_file_from_retirement() {
+    let temp = tempdir::TempDir::new("pin-across-fence").unwrap();
+    let (config, node) = open_live(temp.path());
+    let (leased, member) = written_member(&node, &config, 1);
+    let file = leased.extent.segment.path;
+    let (done, completions) = mpsc::sync_channel(1);
+    let pin = Request::ResolveLiveRecords {
+        authority_epoch: 1,
+        members: vec![member],
+    };
+    assert!(command(&node, 1, pin, 4096, &done).is_ok());
+    assert!(
+        matches!(
+            receive(&completions, 1).response,
+            Ok(Response::LiveRecords(_))
+        ),
+        "the reader got no pin"
+    );
+    fence(&node, 2).expect("fence of epoch 2");
+    node.stop_file_preparers_for_test();
+    assert_eq!(node.live_pins_for_test(), 1, "the fence dropped the pin");
+
+    let retire = || Request::RetireWalFiles {
+        authority_epoch: 2,
+        epoch: 1,
+        files: vec![RetireProof {
+            file_start: 0,
+            inode: None,
+            seal_generation: None,
+        }],
+        witness: None,
+    };
+    let refused = extent_exchange(&node, retire());
+    assert!(file.exists(), "a pinned file left the directory");
+    let log = node.source_log_for_test(2, 1);
+    assert!(
+        log.pending_file_retirements().is_empty()
+            && log.retained_file_indices().unwrap().contains(&0),
+        "the owner's inventory retired a pinned file"
+    );
+    drop(log);
+    assert!(
+        matches!(refused, Response::Retired(RetirementOutcome::Busy)),
+        "the retirement of a pinned file was not refused"
+    );
+
+    // The reader's control connection closes.
+    node.release_session_pins(0);
+    assert!(
+        matches!(
+            extent_exchange(&node, retire()),
+            Response::Retired(RetirementOutcome::Completed)
+        ),
+        "the released file was not retired"
+    );
+    assert!(
+        !file.exists(),
+        "the released file is still in the directory"
+    );
+    shutdown(&node, 2);
+}
+
 /// A retirement whose removal of a superseded export fails has unlinked
 /// nothing, and the owner accepts the retry.
 #[test]

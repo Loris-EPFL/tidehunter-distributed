@@ -180,15 +180,20 @@ fn bound_nvme_tcp_warning(wq_unbound: std::io::Result<String>) -> Option<&'stati
     )
 }
 
-/// Distinct packed page writes in flight per extent when `target_inflight` is
-/// absent: the design's §19.2 default. Two lets a rewrite of an open page
-/// overlap a write of the fresh page above it; one reproduces the
-/// single-page-write sequence exactly.
+/// Distinct packed page writes in flight per owner stream when
+/// `target_inflight` is absent. One reproduces the single-page-write sequence
+/// exactly.
+///
+/// Measured with 4 KiB puts, three owners over NVMe/RDMA, 30 s cells and three
+/// rounds, as the geometric mean of 16 callers, 64 callers and 16 callers with
+/// batches of 16: relative to 2, a window of 4 gained 8%, 8 gained 11% and 15
+/// gained 10%. Eight is the smallest of them within 90% of the best, and its
+/// p99.9 latency stayed within 9% of that of 4.
 ///
 /// A confirmed batch above an unfinished earlier one is lost by a coordinator
 /// crash (`docs/distributed/DURABILITY_TIERS.md`), so a wider window puts more
 /// confirmed batches behind a stalled write.
-pub(crate) const PACKED_PAGE_INFLIGHT_DEFAULT: usize = 2;
+pub(crate) const PACKED_PAGE_INFLIGHT_DEFAULT: usize = 8;
 
 /// The page writes a queue must hold without `target_inflight`. A wider default
 /// window needs no more: a page flush without queue credit waits for the writes
@@ -533,13 +538,10 @@ fn default_owner_append_occupancy() -> usize {
 impl RemoteDatabaseConfig {
     /// Takes the index rows of the native [`crate::config::Config`] the caller
     /// resolved for a native database (Sui's `thdb_config`), so a remote
-    /// database indexes with exactly the values a native one would. The paced
-    /// cleanup save, which native has not, stays as it was.
+    /// database indexes with exactly the values a native one would.
     #[must_use]
     pub fn with_native_index(mut self, native: &crate::config::Config) -> Self {
-        let paced_cleanup_save = self.index.paced_cleanup_save;
         self.index = HybridIndexConfig::from_native(native);
-        self.index.paced_cleanup_save = paced_cleanup_save;
         self
     }
 
@@ -1402,19 +1404,6 @@ impl RemoteDatabase {
     /// current position.
     pub(crate) fn owner_stream_tail_bytes(&self) -> u64 {
         self.core.table.owner_stream_tail_bytes()
-    }
-
-    /// Whether cleanup saves are paced, so that the snapshot thread samples the
-    /// writer signal.
-    pub(crate) fn paces_cleanup_save(&self) -> bool {
-        self.core.table.config().paced_cleanup_save
-    }
-
-    pub(crate) fn sample_writer_load(
-        &self,
-        load: &mut crate::distributed::hybrid::pacing::WriterLoad,
-    ) {
-        self.core.table.sample_writer_load(load);
     }
 
     /// Whether a relocation pass is running, which turns off the snapshot
