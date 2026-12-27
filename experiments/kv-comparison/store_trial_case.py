@@ -292,8 +292,9 @@ def reread(controller, job, again, options, floors, directory, environment, each
     if overrides := again.get("remote_overrides"):
         session_options = overridden(session_options, overrides)
     if flushers := again.get("engine_flushers"):
-        session_options = {**session_options,
-                           "engine": {**session_options["engine"], "flushers": flushers}}
+        # `client_config` takes the engine's settings from the store's plan and
+        # the job's overrides, not from these options.
+        job = {**job, "engine_override": {**job.get("engine_override", {}), "flushers": flushers}}
     config = client_config({**job, "relocation": again.get("relocation", job.get("relocation")),
                             "unverified": again.get("unverified")},
                            session_options, controller.config["source_revision"],
