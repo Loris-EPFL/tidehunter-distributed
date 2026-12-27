@@ -935,8 +935,22 @@ def _kvrocks_writes_check():
     return (("kvrocks-4k-check", "kvrocks", keys_of("kvrocks", 4096), cells, extra, ()),)
 
 
+def _kvrocks_subcompactions():
+    """The 16 KiB writes of `kvrocks-large-net` once more with eight
+    subcompactions per compaction, values in the tree (Main)."""
+    size = LARGE_SIZES[0]
+    names = {"write-c16", "write-c16-b16"}
+    cells = [found for found in cells_of(size, "kvrocks")
+             if re.sub(r"-r\d+$", "", found["name"]) in names]
+    extra = {"value_size": size, "client_cpus": NET_CLIENT_CPUS, "net_samples": True,
+             "settings_override": {**_big_settings("kvrocks", size), **KVROCKS_COMPANIONS,
+                                   "rocksdb.max_subcompactions": "8"}}
+    return (("kvrocks-sub8", "kvrocks", keys_of("kvrocks", size), cells, extra, ()),)
+
+
 BIG_CLIENT_CASES = {"max-aerospike": lambda: _big_singles("aerospike"),
                     "max-garnet": lambda: _big_singles("garnet"),
+                    "max-kvrocks": _kvrocks_subcompactions,
                     "max-kvrocks-blob": _big_value_files}
 # The further cases of each fleet: the big client's and, on the small one,
 # Kvrocks' check beside its 1 KiB rows.
