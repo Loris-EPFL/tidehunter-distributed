@@ -942,6 +942,12 @@ fn fields(s: &LiveNvmeStats) -> Vec<(&'static str, u64, bool, &'static str)> {
             false,
             "Namespace resolutions that fell back from kernel uevents to bounded sysfs rescans",
         ),
+        (
+            "namespace_rescan_requests_total",
+            crate::distributed::nvmeof::live_connect::namespace_rescan_requests_total(),
+            false,
+            "Controller rescans asked for while an expected namespace had no disk",
+        ),
     ]);
     // Lock evidence of the whole process: one row per class and part,
     // named exactly as the JSON delta fields, so a scrape and an artifact rank
