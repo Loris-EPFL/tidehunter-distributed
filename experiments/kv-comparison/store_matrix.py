@@ -964,11 +964,12 @@ store_trial_sui.add_job(CUSTOM_CASES, keys_of)
 # The gain fleet (Main): what the next engine revision's candidates are worth,
 # on one fill on the small client, in this order so that no measurement moves
 # the data of an earlier one:
-#   1. grouped reads of the data as filled;
-#   2. relocation free to reclaim all it can, with overwrites of a junk range
-#      only (a pass acts only on writes newer than its cut), until no WAL file
-#      of the fill is left, or `GAIN_MOVE_SESSIONS` sessions;
-#   3. the same grouped reads, every key read back first;
+#   1. grouped reads of the first keys of the fill, which lie in the oldest WAL
+#      file of each owner; the reopen's read-back of those keys warms them;
+#   2. cleanup of just those files (a reclaim share of 0 is one file per owner)
+#      beside one light writer of a junk range (a pass acts only on writes newer
+#      than its cut), until they are gone, or `GAIN_MOVE_SESSIONS` sessions;
+#   3. the same grouped reads of the same keys, not measured if a file is left;
 #   4. reads under 3 and 1024 mapped index files (#728);
 #   5. the page-write window pick (#727), relocation off;
 #   6. a read of every key;
@@ -976,6 +977,7 @@ store_trial_sui.add_job(CUSTOM_CASES, keys_of)
 #      writers are busy (#732) off, on, off;
 #   8. a read of every key, which checks the values after the spread saves.
 GAIN_GROUPS = (16, 64)
+# 30 minutes of cleanup at most.
 GAIN_MOVE_SESSIONS = 6
 GAIN_MOVE_SECONDS = 300
 GAIN_JUNK_KEYS = 10_000
@@ -1002,13 +1004,13 @@ def _gain_sessions(job):
                 for repeat in repeats for found in cells]
 
     def grouped(queues):
-        return {**plain, "queues": queues, "client_reads": True,
+        return {**plain, "queues": queues, "client_reads": True, "fill_head": True,
                 "cells": named([_grouped(size) for size in GAIN_GROUPS], queues)}
 
     first = (job["keys"] - GAIN_JUNK_KEYS) // store_trial.GROUP_KEYS * store_trial.GROUP_KEYS
-    junk = {**cell("write", 16, GAIN_MOVE_SECONDS), "key_range": [first, job["keys"]]}
+    junk = {**cell("write", 1, GAIN_MOVE_SECONDS), "key_range": [first, job["keys"]]}
     move = [{**measure, "queues": f"move{number}", "relocation": relocating, "move": True,
-             "options": {"relocation_max_reclaim_pct": 100},
+             "options": {"relocation_max_reclaim_pct": 0},
              "cells": [{**junk, "name": f"{junk['name']}-move{number}"}]}
             for number in range(1, GAIN_MOVE_SESSIONS + 1)]
     reads = [cell("read", 16, 30, batch=64), cell("read", 64, 30)]
@@ -1030,7 +1032,7 @@ def _gain_sessions(job):
     # The spread save is not reviewed for correctness: everything before it is
     # checked and exported first.
     paced[0]["export_before"] = True
-    job["rereads"] = [grouped("before"), *move, grouped("after"), *maps,
+    job["rereads"] = [grouped("before"), *move, {**grouped("after"), "needs_moved": True}, *maps,
                       *window_pick_sessions(), readback("readback"), *paced,
                       readback("readback-paced")]
     floor = job["fill_floor_keys_per_second"]

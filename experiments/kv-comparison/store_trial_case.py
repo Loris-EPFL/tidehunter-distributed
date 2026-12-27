@@ -270,6 +270,22 @@ def paced_save_record(metrics, paced):
     return {"paced": paced, "invalid": invalid, "counters": found}
 
 
+def fill_head_keys(job):
+    """The first keys of the fill that lie in the oldest WAL file of each of the
+    three owners with room to spare: what half of one file per owner holds."""
+    file_bytes = job.get("owner_wal_file_bytes", 10737377280)
+    keys = min(job["keys"], file_bytes * SERVER_HOSTS // 2 // (job["value_size"] + 64))
+    return keys // store_trial.GROUP_KEYS * store_trial.GROUP_KEYS
+
+
+def oldest_files(files):
+    """The oldest WAL file of every log directory among `files`."""
+    first = {}
+    for name in sorted(files):
+        first.setdefault(os.path.dirname(name), name)
+    return list(first.values())
+
+
 def picked_window(path):
     """The write window an earlier case of the fleet picked, from `path`. A case
     that runs on it does not start without one: its writes would not be rows of
@@ -1438,7 +1454,8 @@ def run_case(controller, job, api_module):
             running = manifest["backend_info"]["configuration"]
             receipt["engine"] = {name: running.get(name)
                                  for name in store_trial.ENGINE_READ_BACK.values()}
-            if wrong := store_trial.engine_differences(engine, running):
+            if wrong := store_trial.engine_differences(
+                    {**engine, **job.get("engine_override", {})}, running):
                 raise RuntimeError("the engine runs other settings than planned: "
                                    + "; ".join(wrong))
             if wanted := job.get("engine_override", {}).get("index_format"):
@@ -1479,8 +1496,23 @@ def run_case(controller, job, api_module):
             return found
         window_cells = {}
         own_settings = job.get("settings_override", {})
+        if any(again.get("move") for again in job.get("rereads", ())):
+            # Listed before any reopen: each owner's directory holds the fill only.
+            receipt["move"] = {"files_before": [oldest_files(found) for found in data_files()],
+                               "sessions": 0}
         for again in job.get("rereads", ()):
             if (only := again.get("only_if_stalled")) and only not in stalled_arms:
+                continue
+            if again.get("fill_head"):
+                head = fill_head_keys(job)
+                receipt["fill_head_keys"] = head
+                again = {**again, "cells": [{**cell, "key_range": [0, head], "read_back_keys": head}
+                                            for cell in again["cells"]]}
+            if again.get("needs_moved") and (left := sum(map(len, receipt["move"].get(
+                    "files_left", receipt["move"]["files_before"])))):
+                problem = f"not measured: {left} of the fill's oldest files are left after cleanup"
+                receipt.setdefault("reread_errors", {})[str(again["queues"])] = problem
+                print(f"store-trial {job['case_id']}: grouped reads after cleanup {problem}", flush=True)
                 continue
             if again.get("server_link") == "best-link":
                 if "best_link" not in receipt:
@@ -1505,12 +1537,9 @@ def run_case(controller, job, api_module):
                                            {"cells": cells, "receipt": receipt})
                 except Exception as error:
                     receipt.setdefault("cell_export_errors", []).append(repr(error))
-            if again.get("move"):
-                # The WAL files of the fill: what no session before this one wrote.
-                if "move" not in receipt:
-                    receipt["move"] = {"files_before": data_files(), "sessions": 0}
-                elif not any(receipt["move"]["files_left"]):
-                    continue
+            if again.get("move") and "files_left" in receipt["move"] \
+                    and not any(receipt["move"]["files_left"]):
+                continue
             path = directory / f"reread-a{again['queues']}"
             if (variant := again.get("server_settings")) is not None:
                 if variant == "best-variant":
@@ -1681,8 +1710,8 @@ def run_case(controller, job, api_module):
                 left = [sorted(set(old) & set(new)) for old, new
                         in zip(receipt["move"]["files_before"], data_files())]
                 receipt["move"].update(files_left=left, sessions=receipt["move"]["sessions"] + 1)
-                print(f"store-trial {job['case_id']}: {sum(map(len, left))} WAL files of the fill "
-                      f"left after {again['queues']}", flush=True)
+                print(f"store-trial {job['case_id']}: {sum(map(len, left))} of the fill's oldest "
+                      f"files left after {again['queues']}: {left}", flush=True)
             if again.get("relocation") and (metrics := path / "result/live.prom").is_file():
                 # The counter starts at zero in every session.
                 receipt.setdefault("relocation_steps", {})[path.name] = next(

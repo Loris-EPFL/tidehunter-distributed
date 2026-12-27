@@ -18,6 +18,7 @@ import gcp_runtime  # on the path once the campaign modules are imported
 import gcp_image
 import store_matrix
 import store_trial
+import two_clients
 import store_trial_case
 import store_trial_max
 import shipped_images
@@ -870,7 +871,7 @@ class GainController(FleetController):
 class GainCaseTest(unittest.TestCase):
     def test_the_move_stops_once_no_file_of_the_fill_is_left_and_the_arms_run_without_relocation(self):
         job, = next_fleet_campaign.fleet_cells("fair_store_matrix_tidehunter-gain")
-        listings, sessions = [], []
+        listings, sessions, configs = [], [], {}
 
         def host(argv, **kwargs):
             if argv[-2] == "wal_files":
@@ -883,6 +884,7 @@ class GainCaseTest(unittest.TestCase):
 
         def client(controller, job, config, directory, *rest):
             sessions.append((directory.name, config["backend"]["options"]))
+            configs[directory.name.removeprefix("reread-a")] = two_clients.one_client(config)
             fake_client(controller, job, config, directory, *rest)
             # What the client of a window arm says it opened with.
             (directory / "client.log").write_text("")
@@ -912,6 +914,18 @@ class GainCaseTest(unittest.TestCase):
                          ["before", "move1", "move2", "after"])
         self.assertEqual(receipt["move"]["sessions"], 2)
         self.assertEqual(sum(map(len, receipt["move"]["files_left"])), 0)
+        # The cleanup takes one file per owner, and both grouped sessions read
+        # and read back only the keys of those files.
+        head = receipt["fill_head_keys"]
+        self.assertLess(head * job["value_size"] * 2, 10737377280 * 3)
+        for name, options in zip(names, (options for _, options in sessions)):
+            if name.startswith("move"):
+                self.assertEqual(options["relocation_max_reclaim_pct"], 0)
+        for name in ("before", "after"):
+            found = configs[name]
+            self.assertEqual(found["phases"]["key_range"], [0, head])
+            self.assertEqual({tuple(cell["key_range"]) for cell in found["phases"]["cells"]},
+                             {(0, head)})
         self.assertEqual(len(arms), 12)
         self.assertLess(names.index("after"), names.index(arms[0]))
         for name, options in zip(names, (options for _, options in sessions)):
