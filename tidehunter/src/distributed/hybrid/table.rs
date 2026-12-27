@@ -51,6 +51,9 @@ use super::loader::{
     validate_blob_tag,
 };
 use super::location::LocationTable;
+#[cfg(test)]
+use super::pacing::SavePaceTest;
+use super::pacing::{PaceSignals, WriterLoad};
 use super::position::VersionPosition;
 use super::region::{
     HybridControlRegion, HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront,
@@ -89,11 +92,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tidehunter_sync_core::pending::{DirtyFlag, DirtyQueue};
 
 /// The live-read cut of `native` visibility: above every real version, in
@@ -255,6 +258,12 @@ pub(crate) struct TableInner {
     /// generation, so a non-zero value is a broken invariant that stays
     /// visible instead of silently dropping the row. Relaxed: diagnostic only.
     older_rows_without_end: AtomicU64,
+    /// The writer signal of paced cleanup saves, set by the snapshot thread's
+    /// samples. A hint that publishes no data: `Relaxed`.
+    writers_busy: AtomicBool,
+    /// See [`SavePaceTest`].
+    #[cfg(test)]
+    save_pace_test: Mutex<Option<SavePaceTest>>,
     /// Event-driven promotion threads, one per mutex shard, registered by the
     /// opener (native `Db::pending_promotion_threads`). `len()` is the shard
     /// count publication hashes against.
@@ -549,6 +558,9 @@ impl HybridTable {
             drop_cells_floor: CutFront::new(<BatchVersion as IndexCut>::NONE),
             relocation_floor: CutFront::new(<BatchVersion as IndexCut>::NONE),
             older_rows_without_end: AtomicU64::new(0),
+            writers_busy: AtomicBool::new(false),
+            #[cfg(test)]
+            save_pace_test: Mutex::new(None),
             pending_promotion_threads: (0..config.num_pending_promotion_threads.max(1))
                 .map(|_| OnceLock::new())
                 .collect(),
@@ -645,14 +657,17 @@ impl HybridTable {
     /// Relocation re-points *old* versions, so the head does not move and the
     /// ordinary pass is a no-op on an idle database or under a held checkpoint,
     /// forever. The forced pass re-writes the region at the stored head after
-    /// force-flushing every dirty cell: native `rebuild_control_region_from`,
-    /// where the cut stays and the blob content changes. It stores nothing when
+    /// flushing the dirty cells behind `q`, those holding an unwritten re-point
+    /// and those past the unload threshold: native
+    /// `rebuild_control_region_from(stripe_end.max(..))`, where the cut stays
+    /// and the blob content changes. It stores nothing when
     /// its cut is below the stored cut or a re-point is in no blob. The flush
     /// clamp is `last_processed_at_capture`; a `q` above it cannot be covered
     /// (promotion would pass a held cut), so the caller defers.
     pub(crate) fn snapshot_for_relocation_with(
         &self,
         q: BatchVersion,
+        pace: Option<&PaceSignals<'_>>,
         older: &[OlderStream],
         durable_ends: &[(u32, &AtomicU64)],
         durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
@@ -668,10 +683,11 @@ impl HybridTable {
                 replay_from: snapshot::stored_serving_replay_from(self),
             });
         }
-        snapshot::rebuild_control_region(
+        snapshot::rebuild_control_region_for_scan(
             self,
-            true,
-            Some(promotion_cut),
+            q,
+            pace,
+            promotion_cut,
             older,
             durable_ends,
             durable,
@@ -684,7 +700,7 @@ impl HybridTable {
         &self,
         q: BatchVersion,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_for_relocation_with(q, &[], &[], |_| Ok(true))
+        self.snapshot_for_relocation_with(q, None, &[], &[], |_| Ok(true))
     }
 }
 
@@ -1011,6 +1027,21 @@ impl TableInner {
     /// byte cadence (A26/A27).
     pub(crate) fn value_bytes(&self) -> u64 {
         self.cuts.bytes()
+    }
+
+    /// Takes one sample of the writer signal for paced cleanup saves.
+    pub(crate) fn sample_writer_load(&self, load: &mut WriterLoad) {
+        let busy = load.sample(Instant::now(), self.value_bytes());
+        self.writers_busy.store(busy, Ordering::Relaxed);
+    }
+
+    pub(crate) fn writers_busy(&self) -> bool {
+        self.writers_busy.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_pace_test(&self) -> parking_lot::MutexGuard<'_, Option<SavePaceTest>> {
+        self.save_pace_test.lock()
     }
 
     #[cfg(test)]
@@ -1396,6 +1427,33 @@ impl TableInner {
             .get_index_for_cell(context, cell, self.loader.as_ref(), q)?
             .map(|view| view.into_table(context))
             .unwrap_or_default())
+    }
+
+    /// Writes the re-points of `cell` to the index, as native relocation does
+    /// during its copy (`relocation/mod.rs` `relocate_stripe`). A failed index
+    /// write panics, as on a flusher thread, and stops the database.
+    pub(crate) fn flush_repointed_cell(
+        &self,
+        ks: KeySpace,
+        cell: &CellId,
+    ) -> Result<(), LocalDbError> {
+        self.check_background_health()?;
+        let context = self.contexts.ks_context(ks);
+        // `self` as the loader, as a flusher thread has it: it knows which
+        // entries were reclaimed.
+        let dropped = self
+            .health
+            .run(BackgroundThread::Relocator, || {
+                self.table.flush_repointed_cell(context, cell, self)
+            })
+            .map_err(|error| match error {
+                CellUpdateError::Background(error) => {
+                    LocalDbError::new(format!("relocation flush: {error:?}"))
+                }
+                CellUpdateError::Loader(error) => error,
+            })?;
+        self.loader.retire_index_blobs(&dropped);
+        Ok(())
     }
 
     /// Applies one chunk of a relocation pass to a cell's in-memory index.
