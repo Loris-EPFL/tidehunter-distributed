@@ -87,15 +87,17 @@ pub struct HybridIndexConfig {
     /// of up to one `snapshot_written_bytes` interval before the pass and of
     /// the stripe's copy and save; native's default interval is 128 GiB
     /// (`config.rs:246`), this engine's 8 GiB. Pacing adds at most four
-    /// intervals of writes (32 GiB at the defaults), after which the save
+    /// intervals of writes and never more than 32 GiB, after which the save
     /// runs at full speed; dead files wait that much longer too.
     ///
     /// A pause also ends when an owner stream is past half of its byte or
-    /// file limit. Those limits (32 TiB of stream offsets and 16,384 files of
-    /// `wal_file_bytes`; lower under an RDMA controller budget) may lie far
-    /// above the owner's disk, whose free space the client does not know.
-    /// Then only the replay bound limits the dead data a paced save keeps,
-    /// and a full disk stays the error it is without pacing.
+    /// file limit. Those limits (32 TiB of stream offsets, 16,384 files of
+    /// `wal_file_bytes`) never act on a normal disk, and the client does not
+    /// know an owner's free space: there only the 32 GiB replay bound limits
+    /// the extra dead data a paced save keeps, and a full disk stays the
+    /// error it is without pacing. An RDMA controller budget lowers the byte
+    /// limit, and can then act.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub paced_cleanup_save: bool,
     pub index_min_occupancy_pct: u8,
     pub metrics_enabled: bool,

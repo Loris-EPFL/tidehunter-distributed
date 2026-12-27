@@ -53,6 +53,20 @@ fn a_trickle_is_idle() {
     }
 }
 
+/// The comparison profile with native's 128 GiB interval must not let a paced
+/// save add 512 GiB of replay.
+#[test]
+fn a_long_root_interval_does_not_lengthen_the_replay_limit() {
+    const GIB: u64 = 1 << 30;
+    for (interval, limit) in [(8, 32), (128, 32), (1, 4)] {
+        assert_eq!(
+            replay_limit(interval * GIB),
+            limit * GIB,
+            "interval of {interval} GiB"
+        );
+    }
+}
+
 #[test]
 fn the_pause_shrinks_so_that_the_rest_fits_the_replay_limit() {
     let second = Duration::from_secs(1);
