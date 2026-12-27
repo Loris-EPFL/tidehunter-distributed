@@ -311,12 +311,12 @@ def window_pick_sessions():
     session also writes with 256 callers. `store_trial_case.window_choice`
     reads them."""
     cell = store_trial._cell
-    cells = [cell("write", 16, 60), cell("write", 64, 60), cell("write", 16, 60, batch=16)]
+    cells = [cell("write", 16, 30), cell("write", 64, 30), cell("write", 16, 30, batch=16)]
     sessions = []
     for repeat in range(1, 4):
         order = WINDOW_PICK_ARMS[repeat - 1:] + WINDOW_PICK_ARMS[:repeat - 1]
         for window in order:
-            own = cells + ([cell("write", 256, 60)] if repeat == 1 else [])
+            own = cells + ([cell("write", 256, 30)] if repeat == 1 else [])
             sessions.append({
                 "archive_io_queues": None, "queues": f"win{window}-{repeat}", "relocation": None,
                 "unverified": True, "window_arm": window,
@@ -766,7 +766,7 @@ def pinned_cells(store):
 # 256 MiB (bytes; MiB), for the fleets not run yet (Main, KvrocksBlob).
 KVROCKS_COMPANIONS = {"rocksdb.max_bytes_for_level_base": str(1024**3),
                       "rocksdb.max_total_wal_size": "3072"}
-KVROCKS_COMPANION_FLEETS = ("kvrocks-large-net", "max-kvrocks")
+KVROCKS_COMPANION_FLEETS = ("kvrocks-large-net", "max-kvrocks", "kvrocks-1k")
 KVROCKS_OVERWRITE_SECONDS = 600
 
 
@@ -1060,8 +1060,84 @@ def _index_map_arms(job):
         for again in job["rereads"][:len(INDEX_MAP_ARMS)])
 
 
+# The window fleet's choice could not be told from noise: `tidehunter-final`
+# picks it itself and carries the 4 KiB matrix (Main). Two cases, each on a fill
+# of its own, so the matrix's writes meet a store that was only filled and read,
+# as `mtidehunter-main-1512` did:
+#   A: the default control's reads, the matrix's reads and the index-map arms,
+#      the control's writes, then the window pick;
+#   B: the matrix's writes with the picked window, its long overwrite, the reads
+#      after the writes and two probes of the relocation passes, last so that an
+#      overrun costs only them.
+# The maximum test, restart and Sui are the fleet `max-tidehunter`'s, after the
+# pick: the launcher holds a fleet for 6 hours at most.
+FINAL_B_NEEDS_SECONDS = 9000
+
+
+def _tidehunter_final(selection):
+    main = custom_jobs(selection, "tidehunter-main")[0]
+    matrix, reclaim = main["rereads"]
+    settings = {"archive_io_queues": 16,
+                "remote_overrides": {"live_nvme": {"max_inflight_bytes": WINDOW_PICK_BYTES}}}
+    reads = [cell for cell in matrix["cells"]
+             if not writes_of(cell) and cell["name"] != store_trial.RECENT_READ["name"]]
+    writes = [cell for cell in matrix["cells"] if cell not in reads]
+    job = {key: value for key, value in main.items() if key != "reclaim_last"}
+    job.update(net_samples=True, case_id="C4096-tidehunter-final")
+    matrix_reads = {**matrix, **settings, "queues": "matrix-reads", "relocation": None,
+                    "matrix": True, "cells": reads}
+    measured = {"rereads": [matrix_reads], "keys": job["keys"], "case_limit_seconds": 0,
+                "fill_floor_keys_per_second": job["fill_floor_keys_per_second"]}
+    _index_map_arms(measured)
+    _late_reads(measured)
+    *arms_and_reads, late = measured["rereads"]
+    # The control against `mtidehunter-main-1512` three times, not the other
+    # fleets' two (Main).
+    plain = {"archive_io_queues": None, "relocation": None}
+    control = [{**plain, "queues": "pinned-reads",
+                "cells": [cell for cell in _control_cells() if not writes_of(cell)]},
+               {**plain, "queues": "pinned-writes",
+                "relocation": {**main["relocation"], "after_cells": 0},
+                "cells": [cell for cell in _control_cells() if writes_of(cell)]}]
+    pick = [{**session, "archive_io_queues": 16} for session in window_pick_sessions()]
+    relocation = {**main["relocation"], "after_cells": 0}
+    matrix_writes = {**matrix, **settings, "queues": "matrix-writes", "window_pick": True,
+                     "relocation": relocation, "cells": writes}
+    # What a relocation pass costs, against the long overwrite of the matrix:
+    # with a slower index flush (the matrix flushes with 8 threads), and with
+    # all the client's processors (Main).
+    long = store_trial._cell("write", 64, KVROCKS_OVERWRITE_SECONDS)
+    probes = [{**matrix_writes, "queues": queues, **changed,
+               "cells": [{**long, "name": f"{long['name']}-{queues}"}]}
+              for queues, changed in (("flushers2", {"engine_flushers": 2}),
+                                      ("unpinned", {"client_cpus": None}))]
+    after = [matrix_writes, {**reclaim, **settings, "window_pick": True}, late, *probes]
+    sessions = {"a": [control[0], *arms_and_reads, control[1], *pick], "b": after}
+    # Every cell of the two cases is pinned, as the rows of the small machine
+    # that they stand beside; only one probe is not.
+    sessions = {part: [{"client_cpus": NET_CLIENT_CPUS, **again} for again in found]
+                for part, found in sessions.items()}
+
+    def limit(found):
+        return 3600 + sum(store_trial.case_seconds(
+            job["keys"], job["fill_floor_keys_per_second"], again["cells"]) for again in found)
+
+    first = {**job, "rereads": sessions["a"], "case_limit_seconds": limit(sessions["a"])}
+    second = {**job, "case_id": f"{job['case_id']}-b", "rereads": sessions["b"],
+              "window_from_fleet": True, "needs_seconds": FINAL_B_NEEDS_SECONDS,
+              "case_limit_seconds": limit(sessions["b"])}
+    return [first, second]
+
+
+CUSTOM_CASES["tidehunter-final"] = (
+    4096, lambda: (("tidehunter-final", "tidehunter", keys_of("tidehunter", 4096), [], {}, ()),))
+CUSTOM_FLEET_FIELDS["tidehunter-final"] = dict(NET_FIELDS)
+
+
 def custom_jobs(selection, name):
     import store_trial_case
+    if name == "tidehunter-final":
+        return _tidehunter_final(selection)
     value_size, cases = CUSTOM_CASES[name]
     jobs = []
     for label, store, keys, cells, extra, more_queues in cases():
@@ -1087,6 +1163,12 @@ def custom_jobs(selection, name):
         job = store_trial_case.reopened({**job, **extra})
         if job.get("max_throughput"):
             store_trial_max.finish_job(job)
+        if name == "max-tidehunter" and TUNED:
+            # Its loads, restart test and Sui run under the one final setting.
+            settings = {"archive_io_queues": TUNED[1], "remote_overrides": {
+                "target_inflight": TUNED[0],
+                "live_nvme": {"max_inflight_bytes": WINDOW_PICK_BYTES}}}
+            job["final_settings" if job.get("sui_trace") else "max_throughput"] = settings
         if job.get("restart_test"):
             import store_trial_restart
             job["case_limit_seconds"] += store_trial_restart.extra_seconds(job)

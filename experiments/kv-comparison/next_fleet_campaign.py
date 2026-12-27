@@ -172,7 +172,7 @@ def _custom_fleet(rank, name, value_size, cases):
             "owners": fields.get("owners", base["owners"] + extra),
             "stores": tuple(dict.fromkeys(case[1] for case in found)),
             "sizes": tuple(dict.fromkeys(case[4].get("value_size", value_size) for case in found)),
-            "reservation_hours": store_matrix.MAX_FLEET_HOURS}
+            "reservation_hours": fields.get("reservation_hours", store_matrix.MAX_FLEET_HOURS)}
 
 
 CUSTOM_FLEETS = tuple(

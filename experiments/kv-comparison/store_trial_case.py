@@ -244,6 +244,25 @@ def overridden(options, overrides):
     return {**options, "external_remote_config": remote}
 
 
+def picked_window(path):
+    """The write window an earlier case of the fleet picked, from `path`. A case
+    that runs on it does not start without one: its writes would not be rows of
+    the final settings."""
+    choice = json.loads(path.read_text()) if path.is_file() else {"error": "no window was picked"}
+    if "error" in choice:
+        raise RuntimeError(f"no write window to run with: {choice['error']}")
+    return choice
+
+
+def final_options(options, settings):
+    """`options` with the write window and archive queues of a `max-*` case's
+    final settings, for the parts that take no session."""
+    overrides = copy.deepcopy(settings.get("remote_overrides", {}))
+    if queues := settings.get("archive_io_queues"):
+        overrides.setdefault("live_nvme", {})["archive_io_queues"] = queues
+    return overridden(options, overrides) if overrides else options
+
+
 def writes(cell):
     return bool(cell["mix"]["put"] or cell["mix"]["put_batch"])
 
@@ -272,6 +291,9 @@ def reread(controller, job, again, options, floors, directory, environment, each
                        **again.get("options", {})}
     if overrides := again.get("remote_overrides"):
         session_options = overridden(session_options, overrides)
+    if flushers := again.get("engine_flushers"):
+        session_options = {**session_options,
+                           "engine": {**session_options["engine"], "flushers": flushers}}
     config = client_config({**job, "relocation": again.get("relocation", job.get("relocation")),
                             "unverified": again.get("unverified")},
                            session_options, controller.config["source_revision"],
@@ -1054,6 +1076,11 @@ def check_client_pair(controller, job, options, directory, environment):
 
 
 def run_case(controller, job, api_module):
+    if job.get("window_from_fleet"):
+        job = {**job, "window": picked_window(controller.root / "window-choice.json")}
+        if (left := controller.remaining()) < job["needs_seconds"]:
+            raise RuntimeError(f"the case needs {job['needs_seconds']} s and the fleet has "
+                               f"{left:.0f} s left")
     if job.get("sui_trace"):
         import store_trial_sui
         return store_trial_sui.run_case(controller, job, api_module)
@@ -1380,7 +1407,9 @@ def run_case(controller, job, api_module):
             import store_trial_max
             max_run = store_trial_max.MaxRun(controller, job, hosts, options, directory, api_module,
                                              receipt, judge_memory, raise_client_memory)
-            max_run.reads()
+            parts = job.get("max_parts", ("reads", "writes"))
+            if "reads" in parts:
+                max_run.reads()
         worker_scores = {}
         variant_scores = {}
         link_rates, link_settings, stalled_arms, chosen_link = {}, {}, set(), None
@@ -1398,15 +1427,10 @@ def run_case(controller, job, api_module):
                           f"image's: {again['queues']} is not run", flush=True)
                     continue
             if again.get("window_pick"):
-                if "window" not in receipt:
-                    receipt["window"] = window_choice(window_cells)
-                    print(f"store-trial {job['case_id']}: write window "
-                          f"{receipt['window']['chosen']} of {receipt['window'].get('gains')} "
-                          f"{receipt['window'].get('error', '')}", flush=True)
-                    (directory / "window-choice.json").write_text(json.dumps(receipt["window"]))
+                receipt["window"] = job["window"]
                 again = {**again, "remote_overrides": {
                     **again.get("remote_overrides", {}),
-                    "target_inflight": receipt["window"]["chosen"]}}
+                    "target_inflight": job["window"]["chosen"]}}
             if (bound := again.get("index_maps")) is not None:
                 again = {**again, "remote_overrides": {**again.get("remote_overrides", {}),
                                                        "index": {"max_index_maps": bound}}}
@@ -1590,7 +1614,16 @@ def run_case(controller, job, api_module):
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]
                     for cell in found if cell.get("exposure_ns")), again["server_settings"])
                 receipt["variant_scores"] = {name: score for name, (score, _) in variant_scores.items()}
-        if max_run:
+        # Picked from whatever arms ran, for this case's export and a later case.
+        if window_cells:
+            receipt["window"] = window_choice(window_cells)
+            print(f"store-trial {job['case_id']}: write window {receipt['window']['chosen']} "
+                  f"of {receipt['window'].get('gains')} {receipt['window'].get('error', '')}",
+                  flush=True)
+            for path_of in (directory / "window-choice.json",
+                            controller.root / "window-choice.json"):
+                path_of.write_text(json.dumps(receipt["window"]))
+        if max_run and "writes" in parts:
             max_run.writes()
         if seconds := job.get("hold_seconds"):
             receipt["held_seconds"] = hold_open(directory, seconds)
@@ -1627,7 +1660,11 @@ def run_case(controller, job, api_module):
             raise RuntimeError("; ".join(problems))
         if job.get("restart_test"):
             import store_trial_restart
-            store_trial_restart.run(controller, job, hosts, options, directory, api_module, receipt)
+            settings = job["max_throughput"]
+            store_trial_restart.run(
+                controller, job, hosts,
+                final_options(options, settings) if isinstance(settings, dict) else options,
+                directory, api_module, receipt)
         receipt["status"] = "completed"
     except BaseException as error:
         failure = error

@@ -259,6 +259,9 @@ def replay(engine, owners, open_client, start_file, drop_caches, device_bytes, w
 def client_settings(job, options, directory, revision, relocation):
     """The backend of one session: that of the fleet's other rows of the store."""
     changed = store_trial_case.requeued_options(options, directory, None)
+    if "final_settings" in job and "external_remote_config" in changed:
+        # The fleet's one write window and archive queues, as its other rows.
+        changed = store_trial_case.final_options(changed, job["final_settings"])
     if relocation:
         job = {**job, "relocation": {"interval_seconds": RELOCATION_INTERVAL_SECONDS}}
         changed["relocation_max_reclaim_pct"] = 100
