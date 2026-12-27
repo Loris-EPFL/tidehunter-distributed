@@ -574,6 +574,18 @@ def _redo(store, size, first_missing):
     return size, cases
 
 
+def _garnet_checkpoint():
+    """Garnet's long overwrite once more with the maker's scheduled checkpoint,
+    which cuts the append-only file so that a restart replays little: a fill, one
+    minute of writes, the long overwrite and the recovery tests (Main)."""
+    names = {"write-c64-r1", f"write-c64-{store_trial.LONG_OVERWRITE_SECONDS}s"}
+    cells = [cell for cell in cells_of(4096, "garnet") if cell["name"] in names]
+    # The recovery tests read `max_throughput`; False: no loads.
+    extra = {"settings_override": {"--checkpoint-freq": "300"}, "max_throughput": False,
+             "restart_test": {"garnet_recover": True}}
+    return (("garnet-ckpt", "garnet", keys_of("garnet", 4096), cells, extra, ()),)
+
+
 # Kvrocks' compaction threads, set at run time on the filled data, and more
 # workers than the 4 KiB sweep had.
 TUNE_WORKERS = (128, 192, 256)
@@ -1205,6 +1217,10 @@ def _tidehunter_final(selection):
 CUSTOM_CASES["tidehunter-final"] = (
     4096, lambda: (("tidehunter-final", "tidehunter", keys_of("tidehunter", 4096), [], {}, ()),))
 CUSTOM_FLEET_FIELDS["tidehunter-final"] = dict(NET_FIELDS)
+# Last, so that no other fleet's window number moves. The model charges a store
+# its whole matrix; this case runs two cells. The window holds the case's limit.
+CUSTOM_CASES["garnet-ckpt"] = (4096, _garnet_checkpoint)
+CUSTOM_FLEET_FIELDS["garnet-ckpt"] = {"job_hours": {"garnet": 1.2}, "reservation_hours": 2}
 
 
 def custom_jobs(selection, name):
