@@ -184,7 +184,16 @@ fn bound_nvme_tcp_warning(wq_unbound: std::io::Result<String>) -> Option<&'stati
 /// absent: the design's §19.2 default. Two lets a rewrite of an open page
 /// overlap a write of the fresh page above it; one reproduces the
 /// single-page-write sequence exactly.
+///
+/// A confirmed batch above an unfinished earlier one is lost by a coordinator
+/// crash (`docs/distributed/DURABILITY_TIERS.md`), so a wider window puts more
+/// confirmed batches behind a stalled write.
 pub(crate) const PACKED_PAGE_INFLIGHT_DEFAULT: usize = 2;
+
+/// The page writes a queue must hold without `target_inflight`. A wider default
+/// window needs no more: a page flush without queue credit waits for the writes
+/// in flight.
+const PACKED_PAGE_WRITES_ROOM: usize = 2;
 
 /// The seal rule an owner worker applies to leased frames.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -337,10 +346,11 @@ pub struct RemoteDatabaseConfig {
     /// Adaptive leased seal policy: the owner keeps at most this many frames
     /// in flight, whatever `ceil(unresolved / leased_min_batches_per_frame)`
     /// would allow. Absent means the transport flight window, the §5.5 clamp;
-    /// packed pages set 2. A configured value must satisfy
-    /// `page_writes * max_write_bytes <= page write budget` (two write
-    /// windows, 64 MiB cap), where `max_write_bytes` is the largest page
-    /// write; else open fails.
+    /// packed pages use `PACKED_PAGE_INFLIGHT_DEFAULT`. A configured value
+    /// must satisfy `page_writes * max_write_bytes <= page write budget` (two
+    /// write windows, 64 MiB cap), where `max_write_bytes` is the largest page
+    /// write; without one the budget must hold two page writes. Else open
+    /// fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_inflight: Option<usize>,
     /// Experiment knob: microseconds a ready group may wait at the in-flight
@@ -898,7 +908,7 @@ impl RemoteDatabaseConfig {
                 // The page writes in flight at their largest size fit the
                 // writer's page write budget. Its page flush waits for queue
                 // credit under `max_inflight_bytes`.
-                let page_writes = self.target_inflight.unwrap_or(PACKED_PAGE_INFLIGHT_DEFAULT);
+                let page_writes = self.target_inflight.unwrap_or(PACKED_PAGE_WRITES_ROOM);
                 let budget = crate::distributed::tcp::LiveClientConfig::page_write_budget_for(
                     live.max_inflight_bytes,
                 );
