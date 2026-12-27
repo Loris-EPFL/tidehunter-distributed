@@ -833,7 +833,7 @@ CUSTOM_FLEET_FIELDS["tidehunter-memory"] = {
 # `(target_inflight, archive_io_queues)` from `tidehunter-window`, for the
 # repeats labelled with them and for TideHunter's small sizes; `None` until it
 # has shown more than 10% on writes or reads (Main).
-TUNED = (4, 16)
+TUNED = None
 TUNED_REPEATS = ("tidehunter-main", "tidehunter-large")
 # The TCP repeat depends on its own arms (`_qdisc_arms`), not on `TUNED`.
 CUSTOM_CASES["tidehunter-tcp-tuned"] = CUSTOM_CASES["tidehunter-tcp"]
