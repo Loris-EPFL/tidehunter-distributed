@@ -76,7 +76,8 @@ pub struct LiveClientConfig {
     pub owner_identities: std::collections::BTreeMap<u32, LiveInitiatorIdentity>,
     pub max_inflight_requests: usize,
     /// Optional software window. None uses queue credit and owner append occupancy only.
-    /// Receipts always release in frame order.
+    /// A frame's receipts release when its own write completes; only an extent
+    /// tail marker holds back the frames behind it.
     #[serde(default)]
     pub leased_write_window: Option<usize>,
     pub max_inflight_bytes: usize,
