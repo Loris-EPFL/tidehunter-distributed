@@ -1436,11 +1436,12 @@ impl TableInner {
     ) -> Result<(), LocalDbError> {
         self.check_background_health()?;
         let context = self.contexts.ks_context(ks);
+        // `self` as the loader, as a flusher thread has it: it knows which
+        // entries were reclaimed.
         let dropped = self
             .health
             .run(BackgroundThread::Relocator, || {
-                self.table
-                    .flush_repointed_cell(context, cell, self.loader.as_ref())
+                self.table.flush_repointed_cell(context, cell, self)
             })
             .map_err(|error| match error {
                 CellUpdateError::Background(error) => {

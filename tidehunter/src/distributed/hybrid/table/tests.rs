@@ -32,6 +32,7 @@ mod parallel_insert_drop;
 mod parallel_insert_promotion;
 mod parallel_insert_review;
 mod pending_promotion;
+mod repoint_flush;
 mod resident;
 mod same_key_order;
 mod shard_preload;
