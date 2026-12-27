@@ -574,6 +574,18 @@ def _redo(store, size, first_missing):
     return size, cases
 
 
+def _garnet_checkpoint():
+    """Garnet's long overwrite once more with the maker's scheduled checkpoint,
+    which cuts the append-only file so that a restart replays little: a fill, one
+    minute of writes, the long overwrite and the recovery tests (Main)."""
+    names = {"write-c64-r1", f"write-c64-{store_trial.LONG_OVERWRITE_SECONDS}s"}
+    cells = [cell for cell in cells_of(4096, "garnet") if cell["name"] in names]
+    # The recovery tests read `max_throughput`; False: no loads.
+    extra = {"settings_override": {"--checkpoint-freq": "300"}, "max_throughput": False,
+             "restart_test": {"garnet_recover": True}}
+    return (("garnet-ckpt", "garnet", keys_of("garnet", 4096), cells, extra, ()),)
+
+
 # Kvrocks' compaction threads, set at run time on the filled data, and more
 # workers than the 4 KiB sweep had.
 TUNE_WORKERS = (128, 192, 256)
@@ -686,7 +698,11 @@ CUSTOM_FLEET_FIELDS.update({name: {"storage_machine": "z4m-highmem-32"} for name
 
 # 16M keys of 4 KiB: the fill and each step's read-back stay short.
 LOSS_KEYS = 16_000_000
-CUSTOM_CASES = {"kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
+# The model charges a store its whole matrix; this case runs two cells. The
+# window holds the case's limit (the fill at its floor and a slow recovery).
+CUSTOM_FLEET_FIELDS["garnet-ckpt"] = {"job_hours": {"garnet": 1.2}, "reservation_hours": 4}
+CUSTOM_CASES = {"garnet-ckpt": (4096, _garnet_checkpoint),
+                "kvrocks-4k": (4096, _kvrocks_4k), "single": (4096, _single), "tikv-two": (4096, _tikv_two), "reloc-tcp": (4096, _reloc_tcp),
                 "memory-kvrocks": (4096, _memory_kvrocks), "valkey": (4096, _valkey),
                 "valkey-tcp": (4096, _valkey_tcp),
                 "aerospike": (4096, _aerospike), "kvrocks-tune": (4096, _kvrocks_tune("kvrocks")),
