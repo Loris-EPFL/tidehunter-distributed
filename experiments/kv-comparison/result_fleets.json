@@ -84,6 +84,12 @@
         "C65536-garnet": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "sizes"], "marks": ["no disk cleaning (compaction none; garnet#2510)", "smaller data set (240 GB)"]}
       }
     },
+    "out-mgarnet-ckpt-1452": {
+      "why": "Garnet 4 KiB write cells with a checkpoint every 300 s, 0 errors; its check of acknowledged writes did not run",
+      "cases": {
+        "C4096-garnet-ckpt": {"store": "Garnet", "transport": "TCP", "series": "garnet-ckpt", "use": [], "marks": ["a second Garnet setting: checkpoint every 300 s", "no disk cleaning of the store log (compaction none; garnet#2510)"]}
+      }
+    },
     "out-mgarnet-1k-0359": {
       "why": "Garnet 1 KiB, 3 rounds, 0 errors",
       "cases": {
