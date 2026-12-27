@@ -779,8 +779,10 @@ def pinned_cells(store):
 KVROCKS_COMPANIONS = {"rocksdb.max_bytes_for_level_base": str(1024**3),
                       "rocksdb.max_total_wal_size": "3072"}
 KVROCKS_COMPANION_FLEETS = ("kvrocks-large-net", "max-kvrocks", "kvrocks-1k")
-# Eight subcompactions remove the write pauses of the default (KvrocksBlob).
-# Rows run with it carry `-sub8` in their case's name.
+# Under the default, writes pause for seconds. With eight subcompactions no
+# second without a write was seen so far: 6 minutes at 16 KiB, the compaction
+# backlog still rising, and `kvrocks-1k` (KvrocksBlob). Rows run with it carry
+# `-sub8` in their case's name.
 KVROCKS_SUBCOMPACTIONS = {"rocksdb.max_subcompactions": "8"}
 KVROCKS_OVERWRITE_SECONDS = 600
 
