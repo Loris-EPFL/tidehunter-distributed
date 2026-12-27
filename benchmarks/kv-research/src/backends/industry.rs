@@ -88,13 +88,13 @@ impl Options {
         let o = Self::deserialize(value)?;
         o.ack_contract.validate_for(store.name())?;
         if !o.cluster
-            || !matches!(o.nodes.len(), 3 | 5)
+            || !matches!(o.nodes.len(), 1 | 3 | 5)
             || o.required_primary_nodes != o.nodes.len()
             || o.required_replication_factor != 1
             || o.request_timeout_ms == 0
         {
             return Err(invalid(
-                "requires cluster=true, three or five primary endpoints (required_primary_nodes each), RF1, and a nonzero timeout",
+                "requires cluster=true, one, three or five primary endpoints (required_primary_nodes each), RF1, and a nonzero timeout",
             ));
         }
         let mut unique = HashSet::new();
