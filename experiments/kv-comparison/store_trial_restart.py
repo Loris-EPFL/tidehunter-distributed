@@ -40,6 +40,9 @@ DEFAULTS = {
     # Every Nth write of K2, whose kill should lose nothing, is logged as
     # acknowledged but not sent: the check must find exactly these.
     "drop_every": 0,
+    # A test whose check fails by this setting, to rehearse what follows a
+    # failed test.
+    "fail_check_of": "",
     # Garnet loads its files only with `--recover`, which the matrix's command
     # does not have.
     "garnet_recover": False,
@@ -316,10 +319,10 @@ class Test:
         deadline = time.monotonic() + OPEN_LIMIT_SECONDS
         refused = 0
         while True:
-            if self.kind == "tidehunter":
-                # Queue pairs need contiguous memory on the owners, as before
-                # each session of the case.
-                self.hosts.servers_call("compact")
+            # After a kill the time counts, and no other store has this step:
+            # compact then only when the store refused the open.
+            if "kill" not in self.record or refused:
+                self.compact()
             application = Application(self, self.directory, run)
             while application.alive() and not application.ready():
                 self.tick()
@@ -336,6 +339,18 @@ class Test:
             if time.monotonic() >= deadline or (refused >= 3 and "kill" not in self.record):
                 raise RuntimeError(f"the application did not open the store: {application.tail()}")
             time.sleep(1)
+
+    def compact(self):
+        """TideHunter's queue pairs need contiguous memory on the owners, as
+        before each session of the case."""
+        if self.kind != "tidehunter":
+            return
+        started = time.monotonic()
+        self.hosts.servers_call("compact")
+        if "kill" in self.record:
+            spent = round(time.monotonic() - started, 1)
+            self.record["compaction_after_kill_s"] = round(
+                self.record.get("compaction_after_kill_s", 0) + spent, 1)
 
     def observe(self):
         return lines(self.directory / "timeline.jsonl"), lines(self.directory / "events.jsonl")
@@ -479,6 +494,8 @@ class Test:
         return int((t_kill - self.settings["since_before_kill_seconds"]) * 1e9)
 
     def verify(self, run, t_kill):
+        if self.settings["fail_check_of"] == self.name:
+            raise RuntimeError("the check failed by the setting `fail_check_of`")
         plan = self.directory / "plan-verify.json"
         plan.write_text(json.dumps(self.plan(run), indent=1))
         with (self.directory / "verify.log").open("w") as log:
@@ -647,12 +664,18 @@ def run(controller, job, hosts, options, directory, api_module, receipt):
                 except Exception as error:  # noqa: BLE001 - the receipt holds it too
                     test.note(f"not exported: {error!r}"[:300])
         if (store_trial.STORES[job["store"]]["kind"] == "tidehunter"
-                and any("error" in test for test in report["tests"])):
+                and any("error" in test or test.get("application_closed_cleanly") is False
+                        for test in report["tests"])):
             # An owner a failed test left unhealthy refuses the clean stop the
             # case ends with: fresh processes take it.
-            report["owners_restarted_after_error"] = [
-                restart_owner(controller, job, hosts, index)["t_ready"]
-                for index in range(len(hosts.servers))]
+            try:
+                report["owners_restarted_after_error"] = [
+                    restart_owner(controller, job, hosts, index)["t_ready"]
+                    for index in range(len(hosts.servers))]
+            except Exception as error:  # noqa: BLE001 - the case's stop then fails visibly
+                report["owner_restart_error"] = f"{type(error).__name__}: {error}"[:4000]
+                print(f"store-trial {job['case_id']}: restart: the owners were not restarted: "
+                      f"{report['owner_restart_error']}", flush=True)
     except Exception as error:  # noqa: BLE001 - kept with the case
         report["error"] = f"{type(error).__name__}: {error}"[:4000]
         print(f"store-trial {job['case_id']}: restart test failed: {report['error']}", flush=True)
