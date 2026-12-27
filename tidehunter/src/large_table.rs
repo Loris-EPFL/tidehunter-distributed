@@ -36,6 +36,7 @@ use rand::rngs::ThreadRng;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+use std::cell::LazyCell;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -844,9 +845,12 @@ impl<P: IndexPosition> LargeTable<P> {
                 Some(value),
                 |cut| loader.flushed_at_bytes(cut),
                 || loader.insert_anchor_bound(),
+                || loader.last_processed(),
             );
         } else {
-            entry.insert_native(reduced_key, v, full_key, Some(value));
+            entry.insert_native(reduced_key, v, full_key, Some(value), || {
+                loader.last_processed()
+            });
         }
 
         let index_size = entry.data.len();
@@ -894,9 +898,10 @@ impl<P: IndexPosition> LargeTable<P> {
                 v,
                 |cut| loader.flushed_at_bytes(cut),
                 || loader.insert_anchor_bound(),
+                || loader.last_processed(),
             );
         } else {
-            entry.remove_native(k.clone(), v);
+            entry.remove_native(k.clone(), v, || loader.last_processed());
         }
         Ok(())
     }
@@ -2822,6 +2827,20 @@ impl<P: IndexPosition> LargeTable<P> {
         }
     }
 
+    /// Test-only: positions held in the in-memory overlays of all cells.
+    #[cfg(all(test, feature = "experimental-distributed"))]
+    pub(crate) fn data_position_count_for_test(&self) -> usize {
+        let mut count = 0;
+        for ks_table in &self.table {
+            for mutex in ks_table.rows.mutexes() {
+                for entry in mutex.lock().entries.iter() {
+                    count += entry.data.data_position_count();
+                }
+            }
+        }
+        count
+    }
+
     /// Test-only view of an entry's state name (the state enum is private).
     #[cfg(test)]
     pub(crate) fn entry_state_for_test(&self, context: &KsContext, cell: &CellId) -> String {
@@ -3603,10 +3622,17 @@ impl<P: IndexPosition> LargeTableEntry<P> {
 
     /// Native insert, matching upstream: `mark_dirty` reads the tracker
     /// frontier on the empty edge and the LRU update changes only the gauge.
-    pub fn insert_native(&mut self, k: Bytes, v: P, full_key: Bytes, lru_value: Option<&Bytes>) {
+    pub fn insert_native(
+        &mut self,
+        k: Bytes,
+        v: P,
+        full_key: Bytes,
+        lru_value: Option<&Bytes>,
+        settled: impl FnOnce() -> P::Cut,
+    ) {
         self.mark_dirty_native(v);
         self.insert_bloom_filter(&k);
-        if self.data.make_mut().insert(k.clone(), v) == WriteOrder::Stale {
+        if self.data.make_mut().insert_settled(k.clone(), v, settled) == WriteOrder::Stale {
             self.count_stale_update("insert");
             return;
         }
@@ -3621,9 +3647,9 @@ impl<P: IndexPosition> LargeTableEntry<P> {
     }
 
     /// Native remove, matching upstream.
-    pub fn remove_native(&mut self, k: Bytes, v: P) {
+    pub fn remove_native(&mut self, k: Bytes, v: P, settled: impl FnOnce() -> P::Cut) {
         self.mark_dirty_native(v);
-        if self.data.make_mut().remove(k.clone(), v) == WriteOrder::Stale {
+        if self.data.make_mut().remove_settled(k.clone(), v, settled) == WriteOrder::Stale {
             self.count_stale_update("remove");
             return;
         }
@@ -3649,6 +3675,8 @@ impl<P: IndexPosition> LargeTableEntry<P> {
 
     /// Records the write of `k` at position `v`.
     /// The lru_value must be provided if LRU is configured.
+    /// `settled` is [`IndexTable::insert_settled`]'s.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert(
         &mut self,
         k: Bytes,
@@ -3657,10 +3685,11 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         lru_value: Option<&Bytes>,
         flushed_at: impl FnOnce(P::Cut) -> u64,
         anchor_bound: impl FnOnce() -> P::Cut,
+        settled: impl FnOnce() -> P::Cut,
     ) {
         self.mark_dirty(v, flushed_at, anchor_bound);
         self.insert_bloom_filter(&k);
-        if self.data.make_mut().insert(k.clone(), v) == WriteOrder::Stale {
+        if self.data.make_mut().insert_settled(k.clone(), v, settled) == WriteOrder::Stale {
             // Nothing else changes: the key and dirty counts are per key, and
             // the value LRU holds the live value, which is the newer write's.
             self.count_stale_update("insert");
@@ -3688,9 +3717,10 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         v: P,
         flushed_at: impl FnOnce(P::Cut) -> u64,
         anchor_bound: impl FnOnce() -> P::Cut,
+        settled: impl FnOnce() -> P::Cut,
     ) {
         self.mark_dirty(v, flushed_at, anchor_bound);
-        if self.data.make_mut().remove(k.clone(), v) == WriteOrder::Stale {
+        if self.data.make_mut().remove_settled(k.clone(), v, settled) == WriteOrder::Stale {
             // See `insert`.
             self.count_stale_update("remove");
             return;
@@ -3897,11 +3927,15 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             if removed > 0 {
                 self.context.pending_table_len.add(-(removed as i64));
             }
+            // One frontier read for the whole call, made only if something is
+            // overwritten.
+            let settled = LazyCell::new(|| loader.last_processed());
             for committed_change in committed {
                 self.apply_committed_change(
                     committed_change,
                     |cut| cut.byte_position(),
                     <P::Cut as IndexCut>::NONE,
+                    || *settled,
                 );
             }
             return;
@@ -3915,11 +3949,13 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         if removed > 0 {
             self.context.pending_table_len.add(-(removed as i64));
         }
+        let settled = LazyCell::new(|| loader.last_processed());
         for committed_change in committed {
             self.apply_committed_change(
                 committed_change,
                 |cut| loader.flushed_at_bytes(cut),
                 anchor_bound,
+                || *settled,
             );
         }
     }
@@ -3931,11 +3967,13 @@ impl<P: IndexPosition> LargeTableEntry<P> {
             if removed > 0 {
                 self.context.pending_table_len.add(-(removed as i64));
             }
+            let settled = LazyCell::new(|| loader.last_processed());
             for committed_change in committed {
                 self.apply_committed_change(
                     committed_change,
                     |cut| cut.byte_position(),
                     <P::Cut as IndexCut>::NONE,
+                    || *settled,
                 );
             }
             return;
@@ -3945,11 +3983,13 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         if removed > 0 {
             self.context.pending_table_len.add(-(removed as i64));
         }
+        let settled = LazyCell::new(|| loader.last_processed());
         for committed_change in committed {
             self.apply_committed_change(
                 committed_change,
                 |cut| loader.flushed_at_bytes(cut),
                 anchor_bound,
+                || *settled,
             );
         }
     }
@@ -3966,6 +4006,8 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                 committed_change,
                 |cut| cut.byte_position(),
                 <P::Cut as IndexCut>::NONE,
+                // No loader here, so no frontier: nothing is dropped.
+                || <P::Cut as IndexCut>::NONE,
             );
         }
     }
@@ -3975,6 +4017,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
         committed_change: CommittedChange<P>,
         flushed_at: impl Fn(P::Cut) -> u64,
         anchor_bound: P::Cut,
+        settled: impl FnOnce() -> P::Cut,
     ) {
         // todo perf - report_loaded_keys_count and make_mut calls can be done once
         // Committed batch ops get the same stale-update ordering as direct writes.
@@ -3989,6 +4032,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                     lru_value.as_ref(),
                     flushed_at,
                     || anchor_bound,
+                    settled,
                 );
             } else {
                 self.insert_native(
@@ -3996,6 +4040,7 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                     committed_change.value,
                     full_key,
                     lru_value.as_ref(),
+                    settled,
                 );
             }
         } else if P::SEPARATE_CADENCE {
@@ -4004,9 +4049,10 @@ impl<P: IndexPosition> LargeTableEntry<P> {
                 committed_change.value,
                 flushed_at,
                 || anchor_bound,
+                settled,
             );
         } else {
-            self.remove_native(committed_change.key, committed_change.value);
+            self.remove_native(committed_change.key, committed_change.value, settled);
         }
     }
 
