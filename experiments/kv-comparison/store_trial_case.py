@@ -1054,6 +1054,9 @@ def check_client_pair(controller, job, options, directory, environment):
 
 
 def run_case(controller, job, api_module):
+    if job.get("sui_trace"):
+        import store_trial_sui
+        return store_trial_sui.run_case(controller, job, api_module)
     _job_validate(job)
     if controller.config.get("spec", {}).get("selection") != job["selection"]:
         raise api_module.SafetyError("store-comparison selection differs from admitted fleet")

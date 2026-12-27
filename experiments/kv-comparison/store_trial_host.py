@@ -379,6 +379,27 @@ def drop_caches():
     Path("/proc/sys/vm/drop_caches").write_text("3")
 
 
+def drop_page_cache(request):
+    """Empty the page cache and keep the reserved huge pages."""
+    files = memory_files(request)
+    if files is None or not files[2]:
+        return {"off": True}
+    drop_caches()
+    return {"dropped": True}
+
+
+def wal_files(request):
+    """The WAL files below `root` that hold data: a prepared next file is zeros."""
+    root = Path(request["root"])
+    found = []
+    for path in sorted(root.rglob("wal_*")):
+        if path.is_file():
+            with path.open("rb") as wal:
+                if any(wal.read(4096)):
+                    found.append(str(path.relative_to(root)))
+    return {"files": found}
+
+
 def reserve(request):
     """Leave this host `share_mib` of normal memory beside the OS's, page cache
     included, by reserving the rest as huge pages. A short reservation fails."""
@@ -881,7 +902,7 @@ ACTIONS = {"max_sample": store_trial_max_sample.sample,
            "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,
            "release": release, "memory": memory, "compaction": compaction, "compact": compact,
            "activity": activity, "diagnose": diagnose, "link": link, "resident": resident,
-           "writes_memory": writes_memory}
+           "writes_memory": writes_memory, "drop_caches": drop_page_cache, "wal_files": wal_files}
 
 
 def main(argv):
