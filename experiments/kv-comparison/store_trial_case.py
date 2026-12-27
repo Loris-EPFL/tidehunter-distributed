@@ -1708,12 +1708,16 @@ def run_case(controller, job, api_module):
         if job.get("default_rewrite"):
             import store_trial_rewrite
 
-            def overwrite(cells):
+            def overwrite(cells, check):
+                def tick(result):
+                    check()
+                    each_row(result)
+
                 return reread(controller, job,
                               {"queues": "rewrite", "cells": cells, "unverified": True,
                                "archive_io_queues": None},
                               options, floors, directory / "reread-arewrite",
-                              api_module.environment(controller.config), each_row,
+                              api_module.environment(controller.config), tick,
                               raise_client_memory)
 
             if not store_trial_rewrite.run(controller, job, hosts, options, directory, api_module,

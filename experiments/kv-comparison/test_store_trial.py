@@ -680,6 +680,7 @@ def fake_host(argv, **_):
         "activity": {"connections": None, "threads": {}, "cpu_busy": 1.0},
         "memory": {"off": True},
         "net": {},
+        "disk": {"used_bytes": 0, "total_bytes": 3 * 10**12, "free_bytes": 3 * 10**12},
     }
     return json.dumps(answers.get(operation, {}))
 
@@ -804,6 +805,48 @@ def fake_config_command(values):
             return "OK"
         return [name, values[endpoint, name]]
     return request
+
+
+class RewriteRoom(unittest.TestCase):
+    def test_a_write_cell_that_could_fill_a_disk_rewrites_the_logs_first(self):
+        job = {"case_id": "c", "keys": 87_890_625, "value_size": 4096}
+        total = 3000 * 1024**3
+
+        class Hosts:
+            servers = [1, 2, 3]
+
+            def __init__(self, used):
+                self.used = used
+
+            def call(self, _index, _operation):
+                return {"used_bytes": self.used[0], "total_bytes": total,
+                        "free_bytes": total - self.used[0]}
+
+        def rewrite(endpoint, _tick):
+            used[0] = after[0]
+            return {"endpoint": endpoint}
+
+        for before, after, cell, expected, rewritten in (
+                # Room for the cell at the link's rate: nothing is done.
+                (total // 2, None, 30, True, False),
+                (int(total * 0.8), [total // 10], 60, True, True),
+                # A rewrite that frees nothing: the cell is not run.
+                (int(total * 0.88), [int(total * 0.88)], 60, False, True)):
+            used, record = [before], {}
+            with mock.patch.object(store_trial_rewrite, "rewrite", rewrite):
+                found = store_trial_rewrite.make_room(Hosts(used), job, ["a", "b"], cell,
+                                                      lambda: None, record)
+            self.assertEqual((found, "room_rewrites" in record), (expected, rewritten))
+
+    def test_a_full_disk_stops_the_cell(self):
+        class Hosts:
+            servers = [1]
+
+            def call(self, *_):
+                return {"used_bytes": 91, "total_bytes": 100}
+
+        with self.assertRaisesRegex(RuntimeError, "91% full"):
+            store_trial_rewrite.DiskGuard(Hosts())()
 
 
 class LaunchableFleets(unittest.TestCase):
