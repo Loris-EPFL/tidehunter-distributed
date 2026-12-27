@@ -77,6 +77,26 @@ pub struct HybridIndexConfig {
     /// stripe among all owner streams.
     pub relocation_stripe_bytes: u64,
     pub relocation_batch_max_bytes: Option<usize>,
+    /// Spreads the index save that ends a relocation stripe over time while
+    /// callers are busy writing (`hybrid/pacing.rs`). Native has no such
+    /// pacing. Off by default.
+    ///
+    /// No guarantee changes; the replay after a crash during a paced save is
+    /// longer. The byte trigger of the root is off during a pass, as native's
+    /// (`db.rs:801-824`), so such a replay holds in both engines the writes
+    /// of up to one `snapshot_written_bytes` interval before the pass and of
+    /// the stripe's copy and save; native's default interval is 128 GiB
+    /// (`config.rs:246`), this engine's 8 GiB. Pacing adds at most four
+    /// intervals of writes (32 GiB at the defaults), after which the save
+    /// runs at full speed; dead files wait that much longer too.
+    ///
+    /// A pause also ends when an owner stream is past half of its byte or
+    /// file limit. Those limits (32 TiB of stream offsets and 16,384 files of
+    /// `wal_file_bytes`; lower under an RDMA controller budget) may lie far
+    /// above the owner's disk, whose free space the client does not know.
+    /// Then only the replay bound limits the dead data a paced save keeps,
+    /// and a full disk stays the error it is without pacing.
+    pub paced_cleanup_save: bool,
     pub index_min_occupancy_pct: u8,
     pub metrics_enabled: bool,
     /// Seconds between cold memory-gauge walks. 0 disables the walk (and its
@@ -125,6 +145,7 @@ impl Default for HybridIndexConfig {
             relocation_max_reclaim_pct: 5,
             relocation_stripe_bytes: 64 * 1024 * 1024 * 1024,
             relocation_batch_max_bytes: None,
+            paced_cleanup_save: false,
             index_min_occupancy_pct: 15,
             metrics_enabled: true,
             memory_gauge_interval_secs: 0,
@@ -314,6 +335,7 @@ impl HybridIndexConfig {
             relocation_max_reclaim_pct: config.relocation_max_reclaim_pct,
             relocation_stripe_bytes: config.relocation_stripe_bytes,
             relocation_batch_max_bytes: config.relocation_batch_max_bytes,
+            paced_cleanup_save: false,
             index_min_occupancy_pct: config.index_min_occupancy_pct,
             metrics_enabled: config.metrics_enabled,
             memory_gauge_interval_secs: config.memory_gauge_interval_secs,

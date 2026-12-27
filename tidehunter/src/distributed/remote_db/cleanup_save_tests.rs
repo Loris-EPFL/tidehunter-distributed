@@ -3,6 +3,8 @@
 
 use super::*;
 
+#[path = "cleanup_pacing_tests.rs"]
+mod cleanup_pacing_tests;
 #[path = "cleanup_sweep_tests.rs"]
 mod cleanup_sweep_tests;
 
