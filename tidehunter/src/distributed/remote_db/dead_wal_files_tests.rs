@@ -1138,7 +1138,10 @@ fn older_generation_crash_cuts_under_writes_keep_every_acknowledged_write() {
         let deadline = Instant::now() + Duration::from_secs(120);
         while fixture.wal_files(older).contains(&0) {
             retire(&db).unwrap();
-            assert!(Instant::now() < deadline, "{cut:?}: file 0 was never retired");
+            assert!(
+                Instant::now() < deadline,
+                "{cut:?}: file 0 was never retired"
+            );
         }
         assert_eq!(logical_state(&db), state, "{cut:?}");
         db.shutdown().unwrap();
