@@ -93,7 +93,8 @@
     "out-mkvrocks-1k-1225": {
       "why": "Kvrocks 1 KiB without value files, 8 subcompactions, 3 rounds, 0 errors",
       "cases": {
-        "C1024-kvrocks-sub8": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks", "use": ["callers", "batches", "sizes"], "marks": ["no value files", "level base 1 GiB, WAL limit 3 GiB", "8 subcompactions"]}
+        "C1024-kvrocks-sub8": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks", "use": ["callers", "batches", "sizes"], "marks": ["no value files", "level base 1 GiB, WAL limit 3 GiB", "8 subcompactions and companion settings; defaults not measured at 1 KiB; the same 4 KiB cells differed by up to 16% between fleets"]},
+        "C4096-kvrocks-4k-check-sub8": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks-4k-check", "use": [], "marks": ["no value files", "level base 1 GiB, WAL limit 3 GiB", "8 subcompactions and companion settings", "4 KiB check of this setting; not mixed with the published rows (writes: mmemory-kvrocks-2247)"]}
       }
     },
     "out-mtikv-1k-0415": {
