@@ -18,6 +18,14 @@ There is one durability, the single-node one (`durability/mod.rs`):
 A confirmed write is lost if its owner loses its page cache (kernel crash or
 power loss) before a sync, or if an earlier write of the order is lost (below).
 
+A process crash keeps every confirmed write that has no unfinished earlier
+write. A batch is confirmed when its own page write completes, and each owner
+stream has several page writes under way (`PACKED_PAGE_INFLIGHT_DEFAULT`, or
+`target_inflight`). So a confirmed batch can sit above an earlier one that is
+not written yet: more writes in flight put more confirmed batches there.
+Single-node has the same rule: its replay stops at the first record that is not
+complete (`wal_replay.rs`).
+
 ## Owner sync
 
 Each owner WAL has one frontier and one syncer thread (`value-wal-syncer`,
