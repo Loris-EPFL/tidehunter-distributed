@@ -885,7 +885,9 @@ class GainController(FleetController):
 
 
 class GainCaseTest(unittest.TestCase):
-    def test_the_move_stops_once_no_file_of_the_fill_is_left_and_the_arms_run_without_relocation(self):
+    def gain_case(self, files_gone_after):
+        """The case against a fake client; the fill's files are listed
+        `files_gone_after` times before they are gone."""
         job, = next_fleet_campaign.fleet_cells("fair_store_matrix_tidehunter-gain")
         listings, sessions, configs = [], [], {}
 
@@ -895,7 +897,7 @@ class GainCaseTest(unittest.TestCase):
                 # One listing asks the three owners: the fill's files are listed
                 # before the move and after its first session, and are gone after
                 # the second.
-                return json.dumps({"files": ["wal_0"] if len(listings) <= 6 else ["wal_1"]})
+                return json.dumps({"files": ["wal_0"] if len(listings) <= files_gone_after else ["wal_1"]})
             return fake_host(argv, **kwargs)
 
         def client(controller, job, config, directory, *rest):
@@ -925,6 +927,18 @@ class GainCaseTest(unittest.TestCase):
             receipt = json.loads(
                 (Path(temporary) / "cases" / job["case_id"] / "receipt.json").read_text())
         names = [name.removeprefix("reread-a") for name, _ in sessions]
+        return job, receipt, names, sessions, configs
+
+    def test_files_left_after_cleanup_leave_the_grouped_reads_unmeasured(self):
+        _, receipt, names, _, _ = self.gain_case(files_gone_after=10**6)
+        self.assertEqual(receipt["move"]["sessions"], 6)
+        self.assertNotIn("after", names)
+        self.assertIn("3 of the fill's oldest files", receipt["reread_errors"]["after"])
+        self.assertEqual(sum(name.startswith("win") for name in names), 12)
+        self.assertEqual(names[-4:], ["paced-off1", "paced-on", "paced-off2", "readback-paced"])
+
+    def test_the_move_stops_once_no_file_of_the_fill_is_left_and_the_arms_run_without_relocation(self):
+        job, receipt, names, sessions, configs = self.gain_case(files_gone_after=6)
         arms = [name for name in names if name.startswith("win")]
         self.assertEqual([name for name in names if name.startswith(("before", "move", "after"))],
                          ["before", "move1", "move2", "after"])
@@ -955,13 +969,15 @@ class GainCaseTest(unittest.TestCase):
                          ["readback", "paced-off1", "paced-on", "paced-off2", "readback-paced"])
 
     def test_a_paced_save_arm_counts_only_if_the_counters_show_what_it_asked_for(self):
+        no_step = "relocation_save_paused_mcs 0\nrelocation_stripes 0\n"
         paused = ('relocation_save_paused_mcs 1200\n'
                   'relocation_save_pause_ends{reason="idle"} 3\nrelocation_stripes 5\n')
         plain = "relocation_save_paused_mcs 0\nrelocation_stripes 5\n"
         with tempfile.TemporaryDirectory() as temporary:
             metrics = Path(temporary) / "live.prom"
             for text, asked, counts in ((paused, True, True), (plain, True, False),
-                                        (plain, False, True), (paused, False, False)):
+                                        (plain, False, True), (paused, False, False),
+                                        (no_step, False, False)):
                 metrics.write_text(text)
                 record = store_trial_case.paced_save_record(metrics, asked)
                 self.assertEqual(record["invalid"] is None, counts, (text, asked))

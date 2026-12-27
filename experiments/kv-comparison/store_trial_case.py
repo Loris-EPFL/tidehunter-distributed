@@ -263,6 +263,8 @@ def paced_save_record(metrics, paced):
     invalid = None
     if not found:
         invalid = "no cleanup counters: the session left no metrics"
+    elif not found.get("relocation_stripes"):
+        invalid = "no cleanup step completed"
     elif paced and not (paused and ends):
         invalid = f"paced save asked for, but no pause ({paused} us, {ends} pause ends)"
     elif not paced and (paused or ends):
@@ -1495,6 +1497,7 @@ def run_case(controller, job, api_module):
                 raise RuntimeError(f"an owner without a WAL file below {root}: {found}")
             return found
         window_cells = {}
+        unexported = False
         own_settings = job.get("settings_override", {})
         if any(again.get("move") for again in job.get("rereads", ())):
             # Listed before any reopen: each owner's directory holds the fill only.
@@ -1532,11 +1535,21 @@ def run_case(controller, job, api_module):
                                                        "index": {"max_index_maps": bound}}}
             if again.get("export_before"):
                 # What follows runs code that may crash or hang the store.
-                try:
-                    controller.export_cell(job["case_id"], "before-" + str(again["queues"]), 10_001,
-                                           {"cells": cells, "receipt": receipt})
-                except Exception as error:
-                    receipt.setdefault("cell_export_errors", []).append(repr(error))
+                for attempt in (1, 2, 3):
+                    try:
+                        controller.export_cell(job["case_id"], "before-" + str(again["queues"]), 10_001,
+                                               {"cells": cells, "receipt": receipt})
+                        break
+                    except Exception as error:
+                        receipt.setdefault("cell_export_errors", []).append(repr(error))
+                        time.sleep(20)
+                else:
+                    unexported = True
+            if "paced_save" in again and unexported:
+                problem = "not run: what came before could not be exported"
+                receipt.setdefault("reread_errors", {})[str(again["queues"])] = problem
+                print(f"store-trial {job['case_id']}: {again['queues']} {problem}", flush=True)
+                continue
             if again.get("move") and "files_left" in receipt["move"] \
                     and not any(receipt["move"]["files_left"]):
                 continue
