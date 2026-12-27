@@ -1106,6 +1106,13 @@ def run_case(controller, job, api_module):
         if (left := controller.remaining()) < job["needs_seconds"]:
             raise RuntimeError(f"the case needs {job['needs_seconds']} s and the fleet has "
                                f"{left:.0f} s left")
+    # An earlier case could not stop its owners: their data and targets are still
+    # on the hosts, and the controller, which keeps that data, would refuse this
+    # case's stop as well.
+    if (store_trial.STORES.get(job.get("store"), {}).get("kind") == "tidehunter"
+            and controller.tide_cleanup_forbidden):
+        raise RuntimeError("not started on owners an earlier case left behind: "
+                           f"{controller.tide_cleanup_forbidden}")
     if job.get("sui_trace"):
         import store_trial_sui
         return store_trial_sui.run_case(controller, job, api_module)
@@ -1739,8 +1746,16 @@ def run_case(controller, job, api_module):
                 if kind == "tikv":
                     teardown.append(hosts.call(-1, "stop", role="pd", timeout=300, export=True))
         except Exception as error:
-            receipt["teardown_error"] = f"{type(error).__name__}: {error}"[:2000]
-            failure = failure or error
+            found = f"{type(error).__name__}: {error}"[:2000]
+            if failure is None and "restart_test" in receipt and receipt["status"] == "completed":
+                # Only the stop after the recovery test failed: the cells were
+                # checked before it. The controller still keeps the owners' data.
+                receipt["restart_test"]["teardown_error"] = found
+                print(f"store-trial {job['case_id']}: restart: teardown failed: {found}",
+                      flush=True)
+            else:
+                receipt["teardown_error"] = found
+                failure = failure or error
         for name in ("config.json", "result/cells.json", "result/summary.json"):
             if (directory / name).is_file():
                 receipt["artifacts_sha256"][name] = hashlib.sha256((directory / name).read_bytes()).hexdigest()

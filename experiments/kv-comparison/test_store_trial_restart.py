@@ -1,6 +1,13 @@
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
+import cloud_controller
+import store_trial
+import store_trial_case
 import store_trial_restart as restart
+import test_store_trial as harness
 
 KILL = 1000.0
 
@@ -84,6 +91,56 @@ class Keys(unittest.TestCase):
         # At 10,000 writes a second a run of the application lasts 10 minutes
         # before it writes a key twice.
         self.assertGreater(ranges[0][1] - ranges[0][0], 6_000_000)
+
+
+class OwnersNotStopped(unittest.TestCase):
+    """A stop of TideHunter that fails after the case's cells were checked."""
+
+    def run_case(self, temporary, restart_test, forbidden=False):
+        job = store_trial_case.reopened(store_trial_case.make_job(
+            "test", "C4096-tidehunter", "tidehunter", 4096, 1000,
+            [store_trial.RECENT_READ]))
+        if restart_test:
+            # The fleets' cases with the test are the max-throughput ones.
+            job.update(restart_test=True, max_throughput=False)
+
+        def stop_tide():
+            controller.tide_cleanup_forbidden = "Tidehunter exact unit cleanup incomplete"
+            raise cloud_controller.InfrastructureError("live owner did not exit gracefully")
+
+        def recovery_test(*arguments):
+            arguments[-1]["restart_test"] = {"tests": []}
+
+        with (mock.patch.object(cloud_controller, "command", harness.fake_host),
+              mock.patch.object(cloud_controller, "guarded", lambda path, *_, **__: Path(path)),
+              mock.patch.object(cloud_controller, "case_owner_job", lambda *_: {}),
+              mock.patch.object(store_trial_case, "run_client", harness.fake_client),
+              mock.patch.object(store_trial_case, "traffic", lambda *_: ({}, None)),
+              mock.patch.object(store_trial_case.time, "sleep", lambda _: None),
+              mock.patch.object(restart, "run", recovery_test)):
+            harness.FAKE_VALUE_SIZE[0] = job["value_size"]
+            controller = harness.FleetController(Path(temporary), "test", job)
+            controller.tide_cleanup_forbidden = forbidden
+            controller.prepare_tide = lambda *_: {"external_remote_config": {"live_nvme": {}}}
+            controller.stop_tide = stop_tide
+            return store_trial_case.run_case(controller, job, cloud_controller)
+
+    def test_a_completed_case_with_a_recovery_test_records_it_and_does_not_fail(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            receipt = self.run_case(temporary, restart_test=True)
+        self.assertEqual(receipt["status"], "completed")
+        self.assertIn("did not exit gracefully", receipt["restart_test"]["teardown_error"])
+        self.assertNotIn("teardown_error", receipt)
+
+    def test_without_a_recovery_test_the_case_fails_as_before(self):
+        with (tempfile.TemporaryDirectory() as temporary,
+              self.assertRaises(cloud_controller.InfrastructureError)):
+            self.run_case(temporary, restart_test=False)
+
+    def test_no_further_tidehunter_case_starts_on_owners_left_behind(self):
+        with (tempfile.TemporaryDirectory() as temporary,
+              self.assertRaisesRegex(RuntimeError, "not started")):
+            self.run_case(temporary, restart_test=False, forbidden="cleanup incomplete")
 
 
 class Settings(unittest.TestCase):
