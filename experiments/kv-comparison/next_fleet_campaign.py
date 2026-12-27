@@ -497,7 +497,10 @@ def fleet_cells(selection):
             jobs = (store_matrix.custom_jobs(selection, fleet["custom"]) if "custom" in fleet
                     else store_matrix.jobs(selection, fleet["value_size"], fleet["stores"]))
             # Minutes into the window: the images the fleet needs are present.
-            jobs[0].update(check_case=True, image_stores=list(fleet["stores"]))
+            # The TideHunter block's cases are independent, each with its own
+            # fill: one that fails must not end the fleet before the next runs.
+            jobs[0].update(check_case=fleet.get("custom") not in store_matrix.HELD_FLEETS,
+                           image_stores=list(fleet["stores"]))
         elif fleet["key"] == "queues":
             jobs = _queue_jobs(fleet)
         elif fleet["key"] == "store":
