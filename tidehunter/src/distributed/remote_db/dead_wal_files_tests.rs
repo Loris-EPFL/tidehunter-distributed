@@ -1737,5 +1737,6 @@ fn writes_roll_into_a_later_file_while_a_retirement_is_parked_before_unlink() {
     }
 }
 
+mod coordinator_crash;
 mod r1_events;
 mod teardown_crash;

@@ -410,6 +410,73 @@ fn trim_retired_generation_with_unwritten_lookahead() {
     );
 }
 
+/// A retirement with a durable root and no unlink (its acknowledgement never
+/// came) below the sealed end: the trim unlinks the file, not while a read pin
+/// holds the generation, and also after the owner restarted between the unlink
+/// and the trim.
+fn trim_pending_retirement(crash_after_unlink: bool) {
+    use crate::distributed::storage::RetireProof;
+
+    let temporary = tempdir::TempDir::new("owner-trim-pending").unwrap();
+    let (mut inventory, root) = sealed_with_one_frame(temporary.path());
+    let below = wal_name(&epoch_path(&root, 1), 0);
+    let ahead = wal_name(&epoch_path(&root, 1), 1);
+    File::create(&ahead)
+        .unwrap()
+        .set_len(inventory.config.partition.wal_file_bytes)
+        .unwrap();
+    {
+        let log = inventory.logs.get(&1).unwrap();
+        let proof = [RetireProof {
+            file_start: 0,
+            inode: None,
+            seal_generation: None,
+        }];
+        let reservation = log
+            .reserve_sealed_retirement(&proof)
+            .unwrap()
+            .expect("no pin holds the file");
+        log.install_sealed_retirement_root(reservation).unwrap();
+    }
+    assert!(below.exists(), "premise: nothing unlinked {below:?}");
+    assert!(inventory.pin_file_for_test([7; 16], 1, 1, 1));
+    assert!(trim(&mut inventory, 2, 1).is_err(), "a pin holds the trim");
+    assert!(below.exists() && ahead.exists(), "a refused trim unlinked");
+    inventory.release_session_pins(1);
+    let authority = if crash_after_unlink {
+        let log = inventory.logs.get(&1).unwrap();
+        log.unlink_pending_retirements(&log.pending_file_retirements())
+            .unwrap();
+        drop(inventory);
+        inventory = open_live(temporary.path());
+        fence(&mut inventory, 3);
+        3
+    } else {
+        2
+    };
+    trim(&mut inventory, authority, 1).unwrap();
+    assert!(!epoch_path(&root, 1).exists());
+    assert_eq!(inventory.manifest.trim_pending, None);
+    trim(&mut inventory, authority, 1).unwrap();
+    drop(inventory);
+    let reopened = open_live(temporary.path());
+    assert!(
+        !ledger(&reopened)
+            .iter()
+            .any(|(generation, _)| *generation == 1)
+    );
+}
+
+#[test]
+fn trim_unlinks_a_pending_retirement_below_the_sealed_end() {
+    trim_pending_retirement(false);
+}
+
+#[test]
+fn trim_after_an_owner_restart_between_the_pending_unlink_and_the_trim() {
+    trim_pending_retirement(true);
+}
+
 fn trim_live_fixture(root: &Path) -> (NodeConfig, PathBuf) {
     use crate::distributed::nvmeof::{LiveTargetConfig, NvmeofTransport};
     let configfs = root.join("configfs");
