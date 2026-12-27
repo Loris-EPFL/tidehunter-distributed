@@ -144,8 +144,8 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
     );
     // A fence drains the namespace by disabling and enabling it. The kernel
     // must keep the protection across that, also for a controller that
-    // connects afterwards, and an attached host must keep its open file.
-    // Direct I/O: a page-cache read would not reach the target.
+    // connects afterwards. A file an attached host holds open reads the same
+    // bytes or fails. Direct I/O: a page-cache read would not reach the target.
     let held = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECT)
@@ -155,16 +155,23 @@ fn write_protect_blocks_a_remote_write_and_keeps_the_export() {
         .drain(std::slice::from_ref(&binding))
         .expect("drain the protected namespace under an attached controller");
     // The host handles the namespace-changed event on its own work queue and
-    // gives no signal to wait on. The read below holds with or without it.
+    // gives no signal to wait on. A scan that runs between the disable and the
+    // enable removes the disk, and the open file then ends (capacity 0) or
+    // fails with EIO.
     std::thread::sleep(Duration::from_secs(1));
     let mut block = Box::new(DirectBlock([0; 4096]));
-    held.read_exact_at(&mut block.0, 0)
-        .expect("read through the file opened before the drain");
-    assert_eq!(
-        &block.0[..16],
-        &[0xab; 16],
-        "the open file read other bytes after the drain"
-    );
+    match held.read_exact_at(&mut block.0, 0) {
+        Ok(()) => assert_eq!(
+            &block.0[..16],
+            &[0xab; 16],
+            "the open file read other bytes after the drain"
+        ),
+        Err(error) => assert!(
+            error.kind() == std::io::ErrorKind::UnexpectedEof
+                || error.raw_os_error() == Some(libc::EIO),
+            "read through the file opened before the drain: {error}"
+        ),
+    }
     drop(held);
     controller
         .disconnect(Instant::now() + Duration::from_secs(20))

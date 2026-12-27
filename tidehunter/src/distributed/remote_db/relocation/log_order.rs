@@ -32,6 +32,11 @@ const MAX_LISTED_SURVIVORS: usize = 1 << 24;
 /// step copies the whole list. Smaller in tests, so that they cross parts.
 const PART_SHIFT: u32 = if cfg!(test) { 20 } else { 30 };
 
+/// Most value bytes one copy chunk gathers before it is written, under the
+/// configured relocation batch: the pass holds the chunk in memory and writes
+/// it at once, where key order holds one cell's survivors.
+const MAX_CHUNK_BYTES: usize = 4 << 20;
+
 /// [`Survivor::new`] before the copy.
 const PENDING: u64 = u64::MAX;
 /// [`Survivor::new`] of an entry with no record to copy: a delete, or a stale
@@ -297,7 +302,7 @@ impl ConcurrentRemoteDatabase {
 
     /// Reads the listed records and writes their copies in log order.
     fn copy_listed(&self, listed: &mut Listed, cancel: &AtomicBool) -> Result<(), LocalDbError> {
-        let limit = self.relocation_batch_max_bytes();
+        let limit = self.relocation_batch_max_bytes().min(MAX_CHUNK_BYTES);
         // Every page takes from each stream in turn, so that all owners read
         // at once.
         let location =
