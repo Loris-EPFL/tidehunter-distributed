@@ -2559,7 +2559,13 @@ def admit_publication_arm(job, executed_remote):
             raise mismatch
         for key, value in overrides.items():
             actual = executed_remote.get(key)
-            if type(actual) is not type(value) or actual != value:
+            # A table override is merged into the prepared table: its entries
+            # are what must have run.
+            if isinstance(value, dict) and isinstance(actual, dict):
+                if any(name not in actual or actual[name] != entry
+                       for name, entry in value.items()):
+                    raise mismatch
+            elif type(actual) is not type(value) or actual != value:
                 raise mismatch
 
 

@@ -380,15 +380,19 @@ class CaseDispatchTests(unittest.TestCase):
             cloud_controller.admit_case_dispatch({**job, "selection": "fair_unknown"})
 
 
-class InflightCellTests(unittest.TestCase):
-    def test_the_extra_cells_follow_the_planned_ones_and_set_the_engine_field(self):
-        cells = campaign.fleet_cells(campaign.SCALING[-1])
-        extra = [cell for cell in cells if cell.get("extra")]
-        self.assertEqual(cells[-len(extra):], extra)
-        self.assertEqual([cell["remote_config_overrides"]["target_inflight"] for cell in extra],
-                         [2, 1, 1, 2])
-        self.assertEqual(len({cell["case_id"] for cell in cells}), len(cells))
-        self.assertTrue(all(cell["keys"] < cells[0]["keys"] // 5 for cell in extra))
+class QueuePanelTests(unittest.TestCase):
+    def test_a_panel_cell_is_judged_by_the_read_queues_it_ran(self):
+        job = campaign.fleet_cells(campaign.QUEUE_TEST)[0]
+        queues = job["live_io_queues"]
+        self.assertEqual(job["remote_config_overrides"]["live_nvme"],
+                         {"archive_io_queues": queues})
+        ran = {**job["remote_config_overrides"],
+               "live_nvme": {"host_nqn": "nqn", "archive_io_queues": queues}}
+        cloud_campaign.admit_publication_arm(job, ran)
+        for other in ({"host_nqn": "nqn"}, {"host_nqn": "nqn", "archive_io_queues": queues + 1}):
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                cloud_campaign.admit_publication_arm(job, {**ran, "live_nvme": other})
+
 
 if __name__ == "__main__":
     unittest.main()

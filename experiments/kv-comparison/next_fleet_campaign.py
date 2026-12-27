@@ -401,29 +401,6 @@ def _device_jobs(fleet):
     return jobs
 
 
-# Packed page writes in flight (engine default 2) against one, on the five-owner
-# fleet after its planned cells. Each cell has its own small fill; the order
-# cancels a drift of the fleet. They are extra: the window ends without them when
-# its time does not reach them.
-INFLIGHT_ORDER = (2, 1, 1, 2)
-INFLIGHT_DATA_BYTES = 48 * 10**9
-
-
-def _inflight_jobs(fleet):
-    jobs = []
-    for index, target in enumerate(INFLIGHT_ORDER):
-        workloads = [paper_campaign._parallel_workload("write", callers)
-                     for callers in (1, 16, 64)]
-        workloads.append(paper_campaign._device_batch_workload("write", 16, 16))
-        job = _paper_cell(fleet, 4096, workloads,
-                          f"paper-inflight{target}-{index}", INFLIGHT_DATA_BYTES)
-        job["remote_config_overrides"] = {**job["remote_config_overrides"],
-                                          "target_inflight": target}
-        job["extra"] = True
-        jobs.append(job)
-    return jobs
-
-
 # Live I/O queues per owner, one cell each, the base count again third to
 # show a drift of the fleet. The device may refuse the last count (it has fewer
 # completion vectors); that is a result and the window ends with the others. Each cell fills anew: more than the owner's page
@@ -446,8 +423,12 @@ def _queue_jobs(fleet):
         job = _paper_cell(fleet, 4096, workloads, f"paper-queues{queues}-{index}",
                           QUEUE_TEST_DATA_BYTES)
         job["paper"]["gap_seconds"] = QUEUE_TEST_GAP_SECONDS
-        # The archive read controller takes this count too.
         job["live_io_queues"] = queues
+        # The reads after a reopen go through the archive read controller, whose
+        # own default on RDMA is 16 whatever the write queues are: the panel
+        # sets both to the count.
+        job["remote_config_overrides"] = {**job.get("remote_config_overrides", {}),
+                                          "live_nvme": {"archive_io_queues": queues}}
         jobs.append(job)
     jobs[0]["check_case"] = True
     return jobs
@@ -525,8 +506,6 @@ def fleet_cells(selection):
             jobs = _sui_jobs(fleet)
         else:
             jobs = _device_jobs(fleet)
-        if selection == SCALING[-1]:
-            jobs.extend(_inflight_jobs(fleet))
         if selection in (W1A, W1B):
             jobs.insert(0, _probe_job(jobs[0]))
         if selection in SCALING:
@@ -706,7 +685,7 @@ def _modeled_seconds(fleet, cells):
     return sum(PLAN_PROBE_SECONDS if cell.get("probe") else
                modeled_case_seconds(fleet["selection"], cell["value_size"],
                                     cell["paper"]["workloads"])
-               for cell in cells if not cell.get("extra"))
+               for cell in cells)
 
 
 def _reservation_hours(fleet, cells):
