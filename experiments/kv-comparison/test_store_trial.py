@@ -442,9 +442,14 @@ class Reopen(unittest.TestCase):
             (directory / "client.log").write_text(
                 f"stage=live_group: {store_trial_case.REFUSED_CONNECT}: reset by peer")
             self.assertTrue(store_trial_case.refused_connect(directory))
+            (directory / "client.log").write_text('message: "remote read deadline expired"')
+            retried = store_trial_case.REOPEN_RETRIED
+            self.assertEqual(store_trial_case.ended_before_a_cell(directory, retried),
+                             "remote read deadline expired")
+            self.assertFalse(store_trial_case.refused_connect(directory))
             (directory / "result").mkdir()
             (directory / "result/live.prom").write_text('a{phase="measurement"} 1\n')
-            self.assertFalse(store_trial_case.refused_connect(directory))
+            self.assertIsNone(store_trial_case.ended_before_a_cell(directory, retried))
 
 
 class Queues(unittest.TestCase):

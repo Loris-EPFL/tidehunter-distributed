@@ -421,11 +421,26 @@ def window_problem(wanted, config, manifest):
 REFUSED_CONNECT = "live controller connect rejected: transient fabrics connect failure"
 
 
+def ended_before_a_cell(directory, messages):
+    """The one of `messages` on which the client of the session in `directory`
+    ended before it started a cell, else None."""
+    log = directory / "client.log"
+    if not log.is_file() or measuring(directory / "result"):
+        return None
+    text = log.read_text()
+    return next((message for message in messages if message in text), None)
+
+
 def refused_connect(directory):
     """Whether the client of the session in `directory` ended on that refusal
     before it started a cell."""
-    log = directory / "client.log"
-    return log.is_file() and REFUSED_CONNECT in log.read_text() and not measuring(directory / "result")
+    return ended_before_a_cell(directory, (REFUSED_CONNECT,)) is not None
+
+
+# A TideHunter session that ended on one of these before its first cell is run
+# once more, and noted. The second: reads just after a reopen can wait out their
+# deadline behind the owners' removal of superseded exports.
+REOPEN_RETRIED = (REFUSED_CONNECT, "remote read deadline expired")
 
 
 def hold_open(directory, seconds):
@@ -1639,10 +1654,11 @@ def run_case(controller, job, api_module):
                     return reread(controller, job_here, plan, options, floors, path, environment,
                                   each_row, raise_client_memory)
                 except RuntimeError as error:
-                    if not (kind == "tidehunter" and refused_connect(path)):
+                    if not (kind == "tidehunter" and (why := ended_before_a_cell(path, REOPEN_RETRIED))):
                         raise
-                    receipt.setdefault("reopen_retried", []).append(f"{path.name}: {error}")
-                    print(f"store-trial {job['case_id']}: reopen refused, trying once more", flush=True)
+                    receipt.setdefault("reopen_retried", []).append(f"{path.name}: {why}: {error}")
+                    print(f"store-trial {job['case_id']}: {path.name}: {why}, trying once more",
+                          flush=True)
                     path = path.with_name(path.name + "-retry")
                     hosts.servers_call("compact")
                     ran.append(path)
