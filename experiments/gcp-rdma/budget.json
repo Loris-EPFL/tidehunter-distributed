@@ -72,6 +72,8 @@
    "fair_store_matrix_kvrocks-large-net": "Approved by Main (2026-12-26 23:50), launch only on Main's word: the 16 and 64 KiB cells a 32 Gbit/s client limits, on a z4m-highmem-48 client. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_tidehunter-large-net": "Approved by Main (2026-12-26 23:50), launch only on Main's word: the 16 and 64 KiB cells a 32 Gbit/s client limits, on a z4m-highmem-48 client. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_tidehunter-final": "Approved by Main (2026-12-27): the write window's pick and TideHunter's 4 KiB matrix, at most USD 145. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
+   "fair_store_matrix_max-tidehunter": "Approved by Main (2026-12-27): TideHunter's maximum fleet of the frozen block, at most USD 145. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
+   "fair_store_matrix_max-tidehunter-tcp": "Approved by Main (2026-12-27): TideHunter's maximum fleet over TCP of the frozen block, at most USD 145. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_kvrocks-1k": "Approved by Main for the user (2026-12-26 23:20): Kvrocks at 1 KiB instead of kvrocks-small, 256 B being dropped. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_max-aerospike": "Approved by Main (2026-12-27): the store's maximum fleet. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
    "fair_store_matrix_max-garnet": "Approved by Main (2026-12-27): the store's maximum fleet. Real spending of the whole store comparison stays at most USD 3000 (user, 2026-12-27).",
@@ -320,6 +322,14 @@
     "watch_stop_usd": 3000.0
    },
    "fair_store_matrix_tidehunter-final": {
+    "cap_usd": 3000.0,
+    "watch_stop_usd": 3000.0
+   },
+   "fair_store_matrix_max-tidehunter": {
+    "cap_usd": 3000.0,
+    "watch_stop_usd": 3000.0
+   },
+   "fair_store_matrix_max-tidehunter-tcp": {
     "cap_usd": 3000.0,
     "watch_stop_usd": 3000.0
    },
