@@ -54,6 +54,11 @@ SETTINGS = {
     "namespace.replication-factor": "1",
     "namespace.default-ttl": "0",
     "namespace.nsup-period": "0",
+    # Acts only when copies are merged, as after a server comes back: writes
+    # acknowledged while it was down survive its return (the default keeps the
+    # record with the higher generation). The maximum fleet onwards; the rows
+    # measured before kept the default.
+    "namespace.conflict-resolution-policy": "last-update-time",
     "namespace.storage-engine": "device",
     FILES: "8",
     # 8 files make 640 GiB, the Community Edition's storage limit per node at
