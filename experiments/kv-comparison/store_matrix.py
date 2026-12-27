@@ -748,9 +748,24 @@ def pinned_cells(store):
     control = [cell(operation, callers) for operation in ("read", "write")
                for callers in (16, 64)]
     limited = [one(*spec) for spec in NET_4K_CELLS.get(store, ())]
+    # Kvrocks runs under new settings here (`KVROCKS_COMPANIONS`): its writes
+    # three times and a long overwrite, to set them beside its earlier rows.
+    again = [cell("write", callers) for callers in (16, 64)] if store == "kvrocks" else []
+    long = ([{**cell("write", 64, KVROCKS_OVERWRITE_SECONDS),
+              "name": f"write-c64-{KVROCKS_OVERWRITE_SECONDS}s"}] if store == "kvrocks" else [])
     return sorted([{**item, "name": f"{item['name']}-r{repeat}"}
                    for repeats, part in ((2, control), (3, limited))
-                   for repeat in range(1, repeats + 1) for item in part], key=writes_of)
+                   for repeat in range(1, repeats + 1) for item in part]
+                  + [{**item, "name": f"{item['name']}-r3"} for item in again] + long,
+                  key=writes_of)
+
+
+# The two settings that the documentation pairs with Kvrocks' write buffer of
+# 256 MiB (bytes; MiB), for the fleets not run yet (Main, KvrocksBlob).
+KVROCKS_COMPANIONS = {"rocksdb.max_bytes_for_level_base": str(1024**3),
+                      "rocksdb.max_total_wal_size": "3072"}
+KVROCKS_COMPANION_FLEETS = ("kvrocks-large-net", "max-kvrocks")
+KVROCKS_OVERWRITE_SECONDS = 600
 
 
 def _control_cells():
@@ -774,6 +789,13 @@ def _large_net(stores):
         for store in stores:
             for size in LARGE_SIZES:
                 cells = _net_cells(size)
+                if store == "kvrocks":
+                    # Every cell of the size: its settings changed, so its
+                    # earlier small-machine rows do not stand beside these.
+                    own = cells_of(size, store)
+                    names = {found["name"] for found in own}
+                    cells = sorted(own + [found for found in cells if found["name"] not in names],
+                                   key=writes_of)
                 extra = {"value_size": size, "client_cpus": NET_CLIENT_CPUS, "net_samples": True}
                 if store.startswith("tidehunter"):
                     extra["relocation"] = {
@@ -1043,6 +1065,8 @@ def custom_jobs(selection, name):
                 job["settings_override"]["maxmemory"] = str(VALKEY_1K_MEMORY_MIB * 1024**2)
         if extra.get("clients"):
             job["settings_override"] = {**job["settings_override"], **SIZE_SETTINGS.get(store, {})}
+        if name in KVROCKS_COMPANION_FLEETS and store == "kvrocks":
+            job["settings_override"] = {**job["settings_override"], **KVROCKS_COMPANIONS}
         if name in NET_PINNED_FLEETS:
             job["client_cpus"] = NET_CLIENT_CPUS
             job["clients"] = 1
