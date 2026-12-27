@@ -180,7 +180,9 @@ pub(super) type LifecycleSlot = Option<super::super::nvmeof::live_target::LiveTa
 /// sealed markers). It is held across their file and directory syncs, so
 /// their records reach disk in the order they were decided, and each effect
 /// that needs a durable record (a configfs object, an export, a revocation)
-/// runs only after that record's sync returned.
+/// runs only after that record's sync returned. Pins are memory only: a pin of
+/// exported files is added, and any pin released, under the live-control gate
+/// and the inventory alone (`control/publication.rs`).
 ///
 /// Lock order: the control context's live-control gate → lifecycle gate →
 /// `NodeInventory` →
@@ -932,8 +934,7 @@ impl NodeInventory {
     /// Test-only: persist the installed live target marker so a reopened node
     /// can recover the same target identity.
     #[cfg(test)]
-    pub(super) fn save_live_target_marker(&self) -> Result<(), TcpError> {
-        let slot = self.lifecycle.lock();
+    pub(super) fn save_live_target_marker(&self, slot: &LifecycleSlot) -> Result<(), TcpError> {
         let target = slot
             .as_ref()
             .ok_or_else(|| TcpError::new("live target not installed"))?;
@@ -1583,10 +1584,8 @@ impl NodeInventory {
             .is_none()
     }
 
-    /// The caller holds the lifecycle gate; `target` is its content.
     pub(super) fn release_live_pin<H: InventoryAccess>(
         inventory: &mut H,
-        _target: Option<&mut LiveTarget>,
         epoch: u64,
         token: [u8; 16],
     ) -> Result<(), TcpError> {

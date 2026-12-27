@@ -209,6 +209,7 @@ mod tests {
             wal_file_size: frag_size * 10,
             kind: WalKind::Replay,
             label: WalKind::Replay.name().to_string(),
+            random_maps: false,
         }
     }
 }
