@@ -885,9 +885,10 @@ class GainController(FleetController):
 
 
 class GainCaseTest(unittest.TestCase):
-    def gain_case(self, files_gone_after):
+    def gain_case(self, files_gone_after, refused=None):
         """The case against a fake client; the fill's files are listed
-        `files_gone_after` times before they are gone."""
+        `files_gone_after` times before they are gone. The first connect of the
+        session `refused` is refused."""
         job, = next_fleet_campaign.fleet_cells("fair_store_matrix_tidehunter-gain")
         listings, sessions, configs = [], [], {}
 
@@ -902,8 +903,17 @@ class GainCaseTest(unittest.TestCase):
 
         def client(controller, job, config, directory, *rest):
             sessions.append((directory.name, config["backend"]["options"]))
-            configs[directory.name.removeprefix("reread-a")] = two_clients.one_client(config)
+            name = directory.name.removeprefix("reread-a")
+            configs[name] = two_clients.one_client(config)
+            if name == refused:
+                directory.mkdir(exist_ok=True)
+                (directory / "client.log").write_text(store_trial_case.REFUSED_CONNECT)
+                raise RuntimeError("kv-research ended with code 1")
             fake_client(controller, job, config, directory, *rest)
+            if name.startswith("paced-on"):
+                (directory / "result/live.prom").write_text(
+                    'relocation_save_paused_mcs 1200\n'
+                    'relocation_save_pause_ends{reason="idle"} 3\nrelocation_stripes 5\n')
             # What the client of a window arm says it opened with.
             (directory / "client.log").write_text("")
             manifest = json.loads((directory / "result/manifest.json").read_text())
@@ -928,6 +938,11 @@ class GainCaseTest(unittest.TestCase):
                 (Path(temporary) / "cases" / job["case_id"] / "receipt.json").read_text())
         names = [name.removeprefix("reread-a") for name, _ in sessions]
         return job, receipt, names, sessions, configs
+
+    def test_a_paced_arm_whose_reopen_was_refused_is_judged_by_the_session_that_ran(self):
+        _, receipt, names, _, _ = self.gain_case(files_gone_after=6, refused="paced-on")
+        self.assertIn("paced-on-retry", names)
+        self.assertIsNone(receipt["paced_save"]["reread-apaced-on"]["invalid"])
 
     def test_files_left_after_cleanup_leave_the_grouped_reads_unmeasured(self):
         _, receipt, names, _, _ = self.gain_case(files_gone_after=10**6)

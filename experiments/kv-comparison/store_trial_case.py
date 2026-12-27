@@ -1614,6 +1614,10 @@ def run_case(controller, job, api_module):
                     hosts.call(-1, "link", role="link", **wanted)
                 continue
 
+            # The directory each session ran in, in order: a refused reopen and a
+            # timed-out cell go on in another one, and the counters are there.
+            ran = []
+
             def session(plan, path):
                 job_here = job
                 if "client_cpus" in again:
@@ -1630,6 +1634,7 @@ def run_case(controller, job, api_module):
                     # Queue pairs need contiguous memory on the owners.
                     hosts.servers_call("compact")
                 environment = api_module.environment(controller.config)
+                ran.append(path)
                 try:
                     return reread(controller, job_here, plan, options, floors, path, environment,
                                   each_row, raise_client_memory)
@@ -1640,6 +1645,7 @@ def run_case(controller, job, api_module):
                     print(f"store-trial {job['case_id']}: reopen refused, trying once more", flush=True)
                     path = path.with_name(path.name + "-retry")
                     hosts.servers_call("compact")
+                    ran.append(path)
                     return reread(controller, job_here, plan, options, floors, path, environment,
                                   each_row, raise_client_memory)
 
@@ -1666,18 +1672,16 @@ def run_case(controller, job, api_module):
                     samples_of, [cell["name"] for cell in found],
                     [hosts.coordinator, *hosts.servers]))
             if window := again.get("window_arm"):
-                # The session whose cells these are: a refused reopen left the
-                # first directory without them.
-                retry = path.with_name(path.name + "-retry")
-                run_path = retry if retry.is_dir() else path
+                run_path = ran[-1]
                 used = run_path / "config.json"
-                record = arm_record(window, json.loads(used.read_text()) if used.is_file() else None,
-                                    run_path, found, samples_of)
                 # Once more before the next reopen: the record is nowhere else
-                # until the case ends.
+                # until the case ends. A session too broken to describe must not
+                # end the case either.
                 for attempt in (1, 2):
                     try:
-                        controller.export_cell(job["case_id"], run_path.name, 10_000, record)
+                        config = json.loads(used.read_text()) if used.is_file() else None
+                        controller.export_cell(job["case_id"], run_path.name, 10_000,
+                                               arm_record(window, config, run_path, found, samples_of))
                         break
                     except Exception as error:
                         receipt.setdefault("cell_export_errors", []).append(repr(error))
@@ -1691,7 +1695,7 @@ def run_case(controller, job, api_module):
                     "the store held more than its plan: " + "; ".join(over))
                 found = [{**cell, "memory_over_plan": True} for cell in found]
             if (paced := again.get("paced_save")) is not None:
-                record = paced_save_record(path / "result/live.prom", paced)
+                record = paced_save_record(ran[-1] / "result/live.prom", paced)
                 receipt.setdefault("paced_save", {})[path.name] = record
                 if problem := record["invalid"]:
                     receipt.setdefault("reread_errors", {})[str(again["queues"])] = problem
@@ -1725,7 +1729,7 @@ def run_case(controller, job, api_module):
                 receipt["move"].update(files_left=left, sessions=receipt["move"]["sessions"] + 1)
                 print(f"store-trial {job['case_id']}: {sum(map(len, left))} of the fill's oldest "
                       f"files left after {again['queues']}: {left}", flush=True)
-            if again.get("relocation") and (metrics := path / "result/live.prom").is_file():
+            if again.get("relocation") and (metrics := ran[-1] / "result/live.prom").is_file():
                 # The counter starts at zero in every session.
                 receipt.setdefault("relocation_steps", {})[path.name] = next(
                     (int(line.split()[1]) for line in metrics.read_text().splitlines()
@@ -1743,7 +1747,7 @@ def run_case(controller, job, api_module):
                 receipt.setdefault("client_device_reads", {}).update(
                     device_reads(client_samples.pop(result), [cell["name"] for cell in found]))
             if "index_maps" in again:
-                found_metrics = path / "result/live.prom"
+                found_metrics = ran[-1] / "result/live.prom"
                 receipt.setdefault("index_lookups", {})[str(again["queues"])] = [
                     line for line in (found_metrics.read_text().splitlines()
                                       if found_metrics.is_file() else ())
