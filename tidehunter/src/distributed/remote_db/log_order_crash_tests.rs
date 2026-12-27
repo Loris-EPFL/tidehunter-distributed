@@ -243,6 +243,47 @@ fn a_checkpoint_taken_during_the_copy_keeps_its_values() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
+/// A checkpoint held from the copy on, overwrites, and a crash or a power cut
+/// of the owner: with the pass still copying, and after it has stored and
+/// retired under the checkpoint.
+#[test]
+fn a_crash_with_a_checkpoint_held_during_the_copy_loses_no_value() {
+    for (lost, passed) in [(None, false), (Some(0), false), (None, true), (Some(0), true)] {
+        let context = format!("lost {lost:?}, passed {passed}");
+        let (mut fixture, db) = fixture_and_data();
+        let epoch = serving_epoch(&db);
+        let parked = park_pass(&db, Park::Copy);
+        let checkpoint = db.checkpoint();
+        for sequence in 0..KEYS {
+            write(&db, sequence, 1000 + sequence);
+        }
+        flush_durable(&db);
+        let parked = if passed {
+            assert!(parked.resume(), "{context}: the pass stores");
+            None
+        } else {
+            Some(parked)
+        };
+        let (db, _) = crash(&mut fixture, epoch, lost, move || {
+            drop(checkpoint);
+            if let Some(parked) = parked {
+                let _ = parked.resume();
+            }
+            let _ = db.wait_for_background_threads_to_finish();
+        });
+        let value = |sequence| 1000 + sequence;
+        if passed {
+            // The pass left nothing to move.
+            assert_data(&db, value, &context);
+            pass(&db);
+            assert_data(&db, value, &context);
+            db.wait_for_background_threads_to_finish().unwrap();
+        } else {
+            finish(&fixture, db, epoch, value, &context);
+        }
+    }
+}
+
 /// Another coordinator takes the database over, from a copy of the authority's
 /// files, while the pass of this one is parked and this one is alive. The stale
 /// pass retires nothing, and the new coordinator finishes.
