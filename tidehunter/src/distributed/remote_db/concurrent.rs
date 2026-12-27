@@ -23,6 +23,17 @@ use tidehunter_sync_core::ledger::{Ledger, Limits, MAX_PACKED_HIGH};
 /// most these.
 const RELOCATION_COPIES_IN_FLIGHT: usize = 16;
 
+/// How many of `copies`, at most `fit`, the next copy batch takes: it ends
+/// between two written groups (source versions) when one group ends inside it,
+/// so a group that fits one batch is not spread over two owners.
+fn group_prefix_len(copies: &[(KeySpace, Bytes, Bytes, BatchVersion)], fit: usize) -> usize {
+    let starts_group = |&at: &usize| copies[at - 1].3 != copies[at].3;
+    if fit >= copies.len() || starts_group(&fit) {
+        return fit;
+    }
+    (1..fit).rev().find(starts_group).unwrap_or(fit)
+}
+
 mod reads;
 
 /// The write bounds, fixed at open.
@@ -1096,9 +1107,7 @@ impl ConcurrentRemoteDatabase {
     /// error; the copies already written stay unreferenced in the log.
     pub(crate) fn write_relocated_batch(
         &self,
-        keyspace: KeySpace,
-        cell: &crate::cell::CellId,
-        copies: &[(Bytes, Bytes, BatchVersion)],
+        copies: &[(KeySpace, Bytes, Bytes, BatchVersion)],
     ) -> Result<(Vec<RelocatedMember>, BatchVersion), LocalDbError> {
         #[cfg(test)]
         if let Some(fault) = self.write_core().test_hooks.lock().owner_fault.clone()
@@ -1109,8 +1118,8 @@ impl ConcurrentRemoteDatabase {
         let limits = self.config.storage.batch_limits;
         let mutations: Vec<Mutation> = copies
             .iter()
-            .map(|(key, value, _)| Mutation::Put {
-                keyspace,
+            .map(|(keyspace, key, value, _)| Mutation::Put {
+                keyspace: *keyspace,
                 key: key.clone(),
                 value: value.clone(),
             })
@@ -1122,12 +1131,14 @@ impl ConcurrentRemoteDatabase {
         let core = &self.database.core;
         loop {
             while start < mutations.len() && in_flight.len() < RELOCATION_COPIES_IN_FLIGHT {
-                let take = CompleteBatch::fitting_prefix_len(&mutations[start..], limits);
-                if take == 0 {
-                    return Err(LocalDbError::new(format!(
-                        "a relocation copy in cell {cell:?} exceeds the batch limits"
-                    )));
+                let fit = CompleteBatch::fitting_prefix_len(&mutations[start..], limits);
+                if fit == 0 {
+                    return Err(LocalDbError::new(
+                        "a relocation copy exceeds the batch limits",
+                    ));
                 }
+                // One batch goes to one owner, side by side.
+                let take = group_prefix_len(&copies[start..], fit);
                 // Waits for admission only when no copy of this call is
                 // unfinished: an unfinished one holds a slot until this thread
                 // finishes it.

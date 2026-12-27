@@ -3729,3 +3729,5 @@ fn a_held_checkpoint_during_a_stripe_defers_after_the_first_stripe() {
 
 #[path = "cleanup_save_tests.rs"]
 mod cleanup_save_tests;
+#[path = "log_order_tests.rs"]
+mod log_order_tests;

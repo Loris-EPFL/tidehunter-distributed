@@ -3,7 +3,6 @@
 use super::super::pipeline_tests::Fixture;
 use super::super::write_core::write::owner_pin::on_owner;
 use super::*;
-use crate::cell::CellId;
 use crate::distributed::hybrid::{SnapshotConfig, spawn_snapshot_thread};
 use crate::distributed::tcp::HeldWrite;
 use crate::key_shape::{KeyShape, KeyType};
@@ -51,6 +50,7 @@ fn relocation_copies_above_the_admission_window_all_publish() {
     let copies: Vec<_> = (0..4 * WINDOW)
         .map(|key| {
             (
+                KeySpace(0),
                 Bytes::copy_from_slice(&key.to_be_bytes()),
                 Bytes::from(vec![7; 32]),
                 BatchVersion {
@@ -60,9 +60,7 @@ fn relocation_copies_above_the_admission_window_all_publish() {
             )
         })
         .collect();
-    let (members, _) = db
-        .write_relocated_batch(KeySpace(0), &CellId::Integer(0), &copies)
-        .unwrap();
+    let (members, _) = db.write_relocated_batch(&copies).unwrap();
     assert_eq!(members.len(), copies.len());
     db.shutdown().unwrap();
 }

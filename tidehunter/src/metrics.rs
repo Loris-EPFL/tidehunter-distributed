@@ -312,6 +312,10 @@ pub struct Metrics {
     /// region and reclaimed the WAL below its end, or below the control
     /// region's replay position when that is lower.
     pub relocation_stripes: MetricIntCounter,
+    /// Index entries that a relocation stripe in log order found below its
+    /// target and had no copy for. Their stream keeps its start.
+    #[cfg(feature = "experimental-distributed")]
+    pub relocation_unmet_survivors: MetricIntCounter,
     /// Microseconds paced index saves of relocation stripes spent paused.
     #[cfg(feature = "experimental-distributed")]
     pub relocation_save_paused_mcs: MetricIntCounter,
@@ -755,6 +759,8 @@ impl Metrics {
 
             relocation_target_position: gauge!("relocation_target_position", registry, enabled),
             relocation_stripes: counter!("relocation_stripes", registry, enabled),
+            #[cfg(feature = "experimental-distributed")]
+            relocation_unmet_survivors: counter!("relocation_unmet_survivors", registry, enabled),
             #[cfg(feature = "experimental-distributed")]
             relocation_save_paused_mcs: counter!("relocation_save_paused_mcs", registry, enabled),
             #[cfg(feature = "experimental-distributed")]
