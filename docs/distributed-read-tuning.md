@@ -172,7 +172,8 @@ owners per device, raises the limit again.
 
 ## 6. NVMe/TCP host settings
 
-The engine changes no host setting. Set the application host setting before a
+The engine changes no host setting. This section states what was measured; it
+claims no best set of host settings. Set the application host setting before a
 database serves load over NVMe/TCP.
 
 ### Application host: `nvme_tcp wq_unbound=1`
@@ -207,10 +208,12 @@ a host that has not loaded `nvme_tcp` yet.
 ### Storage hosts: the 205 ms stall of large batches
 
 Random batches of 64 keys can stall for 205 ms, the TCP retransmission
-timeout. Cause: burst loss from the storage hosts. Remedy: under
-investigation. The qdisc `fq` on the storage hosts is not a remedy: in a full
-run with it on every storage host, the p99 of random batches of 64 stayed at
-206 ms. No storage host setting is advised yet.
+timeout. Cause: burst loss from the storage hosts. Measured on them:
 
-**NUMBERS PENDING: random batches, grouped batches and single reads of the next
-TCP measurement.**
+- A cap of 3 Gbit/s per connection (the qdisc `fq` with `maxrate 3gbit`)
+  removed the stalls in one diagnosis run. It also slowed single reads at 64
+  callers, from 440,000 to 380,000 per second.
+- Plain `fq` does not remove them: in a full run with it on every storage host,
+  the p99 of random batches of 64 stayed at 206 ms.
+
+The best storage host setting is not known, so none is advised.
