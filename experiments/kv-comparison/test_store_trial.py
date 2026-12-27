@@ -950,7 +950,7 @@ class GainCaseTest(unittest.TestCase):
         self.assertLess(head * job["value_size"] * 2, 10737377280 * 3)
         for name, options in zip(names, (options for _, options in sessions)):
             if name.startswith("move"):
-                self.assertEqual(options["relocation_max_reclaim_pct"], 0)
+                self.assertEqual(options["relocation_max_reclaim_pct"], 1)
         for name in ("before", "after"):
             found = configs[name]
             self.assertEqual(found["phases"]["key_range"], [0, head])

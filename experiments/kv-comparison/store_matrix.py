@@ -966,9 +966,10 @@ store_trial_sui.add_job(CUSTOM_CASES, keys_of)
 # the data of an earlier one:
 #   1. grouped reads of the first keys of the fill, which lie in the oldest WAL
 #      file of each owner; the reopen's read-back of those keys warms them;
-#   2. cleanup of just those files (a reclaim share of 0 is one file per owner)
-#      beside one light writer of a junk range (a pass acts only on writes newer
-#      than its cut), until they are gone, or `GAIN_MOVE_SESSIONS` sessions;
+#   2. cleanup of just those files (a reclaim share of 1% is one file per owner,
+#      a file being more than 1% of its data) beside one light writer of a junk
+#      range (a pass acts only on writes newer than its cut), until they are
+#      gone, or `GAIN_MOVE_SESSIONS` sessions;
 #   3. the same grouped reads of the same keys, not measured if a file is left;
 #   4. reads under 3 and 1024 mapped index files (#728);
 #   5. the page-write window pick (#727), relocation off;
@@ -1010,7 +1011,7 @@ def _gain_sessions(job):
     first = (job["keys"] - GAIN_JUNK_KEYS) // store_trial.GROUP_KEYS * store_trial.GROUP_KEYS
     junk = {**cell("write", 1, GAIN_MOVE_SECONDS), "key_range": [first, job["keys"]]}
     move = [{**measure, "queues": f"move{number}", "relocation": relocating, "move": True,
-             "options": {"relocation_max_reclaim_pct": 0},
+             "options": {"relocation_max_reclaim_pct": 1},
              "cells": [{**junk, "name": f"{junk['name']}-move{number}"}]}
             for number in range(1, GAIN_MOVE_SESSIONS + 1)]
     reads = [cell("read", 16, 30, batch=64), cell("read", 64, 30)]
