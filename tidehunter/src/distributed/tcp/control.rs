@@ -136,9 +136,10 @@ pub(super) struct ControlContext {
     /// Data-free live-control gate. Lock order: this gate, then the lifecycle
     /// gate, then the inventory, then `readers`. Fence, seal, generation trim,
     /// older-stream retirement, live read publication, live pin release and
-    /// target shutdown take it first. The scheduler orders serving retirement
-    /// against exclusive controls; it does not take this gate. Terminal
-    /// publication only `try_lock`s it and defers while it is held.
+    /// target shutdown take it first. The scheduler orders every file
+    /// retirement against exclusive controls; serving retirement does not take
+    /// this gate. Terminal publication only `try_lock`s it and defers while it
+    /// is held.
     pub(super) live_control_gate: Mutex<()>,
     /// Deferred teardown of superseded archive shards. Each worker takes the
     /// lifecycle gate then the inventory, matching the control lock order.
@@ -254,10 +255,20 @@ struct Queue {
     flush_failed: bool,
     // Stream operations between dequeue and completion/flush hand-off.
     active_appends: usize,
-    // Live exports and serving-stream retirements in flight. They exclude each
-    // other; both count in `active_appends`, so a fence or seal waits for them.
+    // Live exports and file retirements in flight. They exclude each other;
+    // both count in `active_appends`, so a fence or seal waits for them.
     active_exports: usize,
     active_retirements: usize,
+    // The older-stream ones among `active_retirements`: each holds the
+    // live-control gate in its handler.
+    active_sealed_retirements: usize,
+    // Resolves and pin releases in flight. An older-stream retirement starts
+    // only when there is none, so it cannot take the gate ahead of them.
+    active_gated: usize,
+    // Requests set aside while such a retirement runs, in arrival order: each
+    // would only park a worker on that gate, another such retirement included. They still count in `requests` and
+    // go back to the front of `work` when the last one leaves.
+    gated: VecDeque<ControlWork>,
     // An exclusive control is executing; nothing else may start.
     control_active: bool,
     /// Diagnostic: the request kind name of the exclusive control executing
@@ -635,6 +646,9 @@ impl ControlOwner {
                 active_appends: 0,
                 active_exports: 0,
                 active_retirements: 0,
+                active_sealed_retirements: 0,
+                active_gated: 0,
+                gated: VecDeque::new(),
                 control_active: false,
                 active_control: None,
                 last_blocker: None,
@@ -1075,12 +1089,16 @@ pub(super) fn is_export_request(request: &Request) -> bool {
     matches!(request, Request::OpenLiveExports { .. })
 }
 
-/// File maintenance of the serving stream and read-only file inventory. They
-/// overlap stream requests (no append ticket, no flush barrier) and never take
-/// control's exclusive slot, so writes, grants and
-/// prepared rollovers keep running while a seal or retirement syncs. Fence,
-/// seal and shutdown still wait for them as active stream work. An older
-/// sealed stream's retirement stays an exclusive lifecycle control.
+/// File retirement and read-only file inventory. They overlap stream requests
+/// and never take control's exclusive slot, so grants of published files,
+/// adoptions and durable-progress polls keep running while a retirement revokes
+/// namespaces and unlinks files. Fence, seal and shutdown still wait for them
+/// as active stream work.
+///
+/// The retirement of an older sealed stream's files also holds the live-control
+/// and lifecycle gates in its handler. Live read publication, pin release and
+/// another older-stream retirement are set aside until it ends; a grant that
+/// must first publish its file waits for it in its worker.
 pub(super) fn is_maintenance_request(request: &Request) -> bool {
     is_retirement_request(request)
         || matches!(
@@ -1091,29 +1109,56 @@ pub(super) fn is_maintenance_request(request: &Request) -> bool {
         )
 }
 
-/// Maintenance that revokes and unlinks files of the serving stream. Only this
-/// maintenance excludes live export creation; the read-only inventory,
-/// relocation and retirement file pages overlap exports like any stream work.
+/// Maintenance that revokes and unlinks WAL files, of the serving stream or of
+/// an older sealed one. Only this maintenance excludes live export creation and
+/// sealed replay pages; the read-only inventory, relocation and retirement file
+/// pages overlap them like any stream work.
 fn is_retirement_request(request: &Request) -> bool {
+    matches!(request, Request::RetireWalFiles { .. })
+}
+
+/// Retirement of an older sealed stream's files. It takes the owner-wide flush
+/// barrier, which the serving stream's retirement does not.
+fn is_sealed_retirement(request: &Request) -> bool {
     matches!(
         request,
         Request::RetireWalFiles {
             authority_epoch,
             epoch,
             ..
-        } if epoch == authority_epoch
+        } if epoch != authority_epoch
     )
+}
+
+/// Stream requests whose handler takes the live-control gate.
+fn is_gated_stream_request(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::ResolveLiveRecords { .. } | Request::ReleaseLiveEpochPin { .. }
+    )
+}
+
+/// Requests that may start beside a retirement and whose handler takes the
+/// live-control gate. A second older-stream retirement is one: admitted, it
+/// would park a worker and overtake the requests set aside before it.
+fn takes_live_control_gate(request: &Request) -> bool {
+    is_gated_stream_request(request) || is_sealed_retirement(request)
 }
 
 /// How a dequeued command holds the owner.
 #[derive(Clone, Copy)]
 enum WorkClass {
-    /// Appends, grants, adoptions and record resolution.
+    /// Appends, grants and adoptions.
     Stream,
+    /// Record resolution and pin release: stream work under the live-control
+    /// gate.
+    GatedStream,
     /// Read-only file inventory and relocation pages.
     Maintenance,
-    /// Serving-stream retirement: maintenance that revokes and unlinks files.
+    /// File retirement: maintenance that revokes and unlinks files.
     Retirement,
+    /// The same for an older sealed stream, under the live-control gate.
+    SealedRetirement,
     /// Live export creation.
     Export,
     /// Everything else: an exclusive barrier for the whole owner.
@@ -1127,9 +1172,18 @@ impl WorkClass {
     fn enter(self, queue: &mut Queue) {
         match self {
             Self::Stream | Self::Maintenance => queue.active_appends += 1,
+            Self::GatedStream => {
+                queue.active_appends += 1;
+                queue.active_gated += 1;
+            }
             Self::Retirement => {
                 queue.active_appends += 1;
                 queue.active_retirements += 1;
+            }
+            Self::SealedRetirement => {
+                queue.active_appends += 1;
+                queue.active_retirements += 1;
+                queue.active_sealed_retirements += 1;
             }
             Self::Export => {
                 queue.active_appends += 1;
@@ -1144,9 +1198,25 @@ impl WorkClass {
     fn leave(self, queue: &mut Queue) {
         match self {
             Self::Stream | Self::Maintenance => queue.active_appends -= 1,
+            Self::GatedStream => {
+                queue.active_appends -= 1;
+                queue.active_gated -= 1;
+            }
             Self::Retirement => {
                 queue.active_appends -= 1;
                 queue.active_retirements -= 1;
+            }
+            Self::SealedRetirement => {
+                queue.active_appends -= 1;
+                queue.active_retirements -= 1;
+                queue.active_sealed_retirements -= 1;
+                if queue.active_sealed_retirements == 0 {
+                    // Back to the front in arrival order. The worker that
+                    // leaves dequeues next and wakes the others.
+                    while let Some(work) = queue.gated.pop_back() {
+                        queue.work.push_front(work);
+                    }
+                }
             }
             Self::Export => {
                 queue.active_appends -= 1;
@@ -1164,9 +1234,9 @@ impl WorkClass {
 /// A read-only page of a sealed owner epoch. Its handler accepts only a
 /// `Sealed` (or abandoned) source generation, so the bytes it reads are
 /// immutable and stream work on the active epoch cannot change them. The live
-/// control gate still orders it against fence, seal and generation trim, and a
-/// trim of its own generation is an exclusive control. It therefore must not
-/// wait for active stream work before it starts.
+/// control gate still orders it against fence, seal and generation trim. It
+/// therefore does not wait for active stream work before it starts, except for
+/// a file retirement, which may unlink files of its source epoch.
 pub(super) fn is_sealed_replay_page(request: &Request) -> bool {
     matches!(request, Request::ReplayLiveWal { .. })
 }
@@ -1276,18 +1346,26 @@ impl Queue {
     /// How the front request would run now, or `None` if it must wait or the
     /// queue is empty. Stream requests overlap; the log orders their state
     /// changes. Exports overlap stream work and read-only file pages, but not a
-    /// serving retirement, and that retirement waits for an export that has not
-    /// started. Exclusive controls wait for all earlier stream, maintenance and
+    /// file retirement, and a retirement waits for an export in flight, an
+    /// older stream's also for resolves and pin releases in flight. A
+    /// sealed replay page starts beside stream work but waits for a retirement.
+    /// Other exclusive controls wait for all earlier stream, maintenance and
     /// export operations, including stream requests, and block later work until
     /// completion.
     fn runnable(&self) -> Option<WorkClass> {
         match self.work.front() {
             None => None,
             Some(_) if self.control_active => None,
+            Some(front) if is_gated_stream_request(&front.request) => Some(WorkClass::GatedStream),
             Some(front) if is_stream_request(&front.request) => Some(WorkClass::Stream),
             Some(front) if is_maintenance_request(&front.request) => {
                 if is_retirement_request(&front.request) {
-                    (self.active_exports == 0).then_some(WorkClass::Retirement)
+                    let (class, gate_free) = if is_sealed_retirement(&front.request) {
+                        (WorkClass::SealedRetirement, self.active_gated == 0)
+                    } else {
+                        (WorkClass::Retirement, true)
+                    };
+                    (self.active_exports == 0 && gate_free).then_some(class)
                 } else {
                     Some(WorkClass::Maintenance)
                 }
@@ -1295,7 +1373,9 @@ impl Queue {
             Some(front) if is_export_request(&front.request) => {
                 (self.active_retirements == 0).then_some(WorkClass::Export)
             }
-            Some(front) if is_sealed_replay_page(&front.request) => Some(WorkClass::Control),
+            Some(front) if is_sealed_replay_page(&front.request) => {
+                (self.active_retirements == 0).then_some(WorkClass::Control)
+            }
             Some(_) => (self.active_appends == 0).then_some(WorkClass::Control),
         }
     }
@@ -1303,6 +1383,18 @@ impl Queue {
     /// Wake one worker if the front can run. Otherwise remember what gates the
     /// FIFO, so that a slow request can name its head-of-line blocker.
     fn wake_for_front(&mut self, ready: &Condvar) {
+        // An exclusive control queued behind a set-aside request cannot start
+        // before it returns: the retirement holds an append ticket.
+        while self.active_sealed_retirements > 0
+            && self
+                .work
+                .front()
+                .is_some_and(|work| takes_live_control_gate(&work.request))
+        {
+            if let Some(work) = self.work.pop_front() {
+                self.gated.push_back(work);
+            }
+        }
         if self.runnable().is_some() {
             ready.notify_one();
         } else if let Some(front) = self.work.front() {
@@ -1697,7 +1789,9 @@ fn run(shared: &Shared) {
         // self-adopt an unrelated predecessor or wait for durable metadata.
         // Lifecycle controls other than pin release still drain the ordered flush queue.
         // File maintenance needs no flush: a sealed file's bytes are already
-        // covered by the WAL root's synced end.
+        // covered by the WAL root's synced end. The retirement of an older
+        // sealed stream still takes it, on its own worker: only its scheduling
+        // differs from the other exclusive controls.
         // Live export creation reads file names and inodes and grants no
         // bytes: an owner-wide flush would only delay a read. So despite its
         // name, `read_owned_barrier` means "takes no owner-wide flush".
@@ -1723,7 +1817,7 @@ fn run(shared: &Shared) {
             | Request::StatsDetailed
             | Request::PartitionStats
             | Request::LiveTargetStats => true,
-            request => is_maintenance_request(request),
+            request => is_maintenance_request(request) && !is_sealed_retirement(request),
         };
         let (barrier_ok, barrier_wait_ns, barrier_expired) = if read_owned_barrier {
             (true, 0, false)
@@ -3080,7 +3174,7 @@ impl ControlContext {
                     return Err(TcpError::new("retirement of a future stream"));
                 }
                 if epoch == authority_epoch {
-                    // The scheduler counts serving retirement as active stream
+                    // The scheduler counts a retirement as active stream
                     // work. Fence, Seal and target shutdown wait for that work
                     // to finish. Do not block live read publication here: the
                     // coordinator has drained the victims, whose pins are
