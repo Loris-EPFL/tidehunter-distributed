@@ -627,6 +627,10 @@ fn a_batch_split_across_relocation_replies_keeps_its_order_and_stop() {
         batch.write(a, key(sequence, 0), tiny);
     }
     batch.commit().unwrap();
+    // A commit returns before the cut a pass scans up to covers its batch: the
+    // tracker advances that cut afterwards, as native's does. A pass started
+    // now could stop at this batch.
+    db.flush().unwrap();
     let generation = address(&db, a, 0).segment_generation;
     assert!(fixture.wal_file_exists(0, generation, 0));
 

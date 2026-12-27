@@ -1104,6 +1104,12 @@ impl ConcurrentRemoteDatabase {
         chunk: &mut [RelocatedValue],
     ) -> Result<Vec<RelocatedMember>, LocalDbError> {
         #[cfg(test)]
+        {
+            let bytes = chunk.iter().map(|(_, _, value, _)| value.len()).sum();
+            let mut hooks = self.write_core().test_hooks.lock();
+            hooks.relocation_largest_chunk = hooks.relocation_largest_chunk.max(bytes);
+        }
+        #[cfg(test)]
         if std::mem::take(&mut self.write_core().test_hooks.lock().relocation_damage_copy)
             && let Some((_, _, value, _)) = chunk.first_mut()
         {
