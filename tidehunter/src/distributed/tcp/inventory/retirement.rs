@@ -60,6 +60,18 @@ impl NodeInventory {
             }
             let target = live_target(inventory, slot)?;
             if let Some(target) = target {
+                // A superseded subsystem that waits for the deferred teardown
+                // can still export a victim: no namespace may export a file
+                // that is unlinked below.
+                let superseded = inventory.released(|| {
+                    files.iter().try_for_each(|&start| {
+                        target.revoke_unpublished_file(&log.wal_file_path(start))
+                    })
+                });
+                if let Err(error) = superseded {
+                    inventory.set_healthy(false);
+                    return Err(TcpError::component(error));
+                }
                 if let Err(error) = Self::revoke_live_files(inventory, target, epoch, &files) {
                     inventory.set_healthy(false);
                     return Err(error);

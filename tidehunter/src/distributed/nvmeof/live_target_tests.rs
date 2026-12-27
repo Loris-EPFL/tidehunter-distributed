@@ -1197,7 +1197,7 @@ fn a_marker_is_published_only_after_its_file_and_directory_are_synced() {
         }
         let seal = || match batch {
             true => manager.write_sealed_all(files.iter().copied()),
-            false => manager.write_sealed(&second),
+            false => manager.write_sealed(&second).map(drop),
         };
         FAIL_MARKED_SYNC.lock().push(if fail_directory {
             directory.clone()
@@ -2239,15 +2239,17 @@ fn a_file_is_retired_while_its_old_export_waits_for_teardown() {
     manager.export_archive_shard(&nqns[0], &items).unwrap();
     manager.publish_archive_shard(&nqns[0]).unwrap();
     manager.unpublish_subsystems(&nqns).unwrap();
+    let mut teardown = super::Teardown::new(&nqns);
     assert!(
-        !manager.teardown_step(&nqns, 1).unwrap(),
+        !manager.teardown_step(&mut teardown, 1).unwrap(),
         "one step of one namespace leaves the other"
     );
+    // The other one is listed already and goes with its file.
     for (_, file) in &items {
         fs::remove_file(&file.path).unwrap();
         manager.retire_deleted_file(file).unwrap();
     }
-    assert!(manager.teardown_step(&nqns, usize::MAX).unwrap());
+    assert!(manager.teardown_step(&mut teardown, 1).unwrap());
     assert!(manager.owned_subsystem_nqns_except(&[]).unwrap().is_empty());
     // A marker a dead process staged is removed by the next open.
     let staged = f.config.state_dir.join("sealed/.pending-left");

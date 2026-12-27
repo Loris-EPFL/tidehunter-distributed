@@ -1431,7 +1431,7 @@ pub(super) mod live_fencing {
                         files: vec![lease.into_read_pin()],
                     },
                 );
-                NodeInventory::release_live_pin(inventory, slot.as_mut(), 1, token).unwrap();
+                NodeInventory::release_live_pin(inventory, 1, token).unwrap();
                 assert!(!inventory.live_pins.contains_key(&token));
                 let target = slot.as_mut().unwrap();
                 assert_eq!(
@@ -2250,7 +2250,7 @@ pub(super) mod live_fencing {
 
     /// Write one single-batch frame at `offset` of the open leased extent and
     /// adopt it without closing the extent; returns the adopted receipt.
-    fn adopt_leased_frame(
+    pub(in crate::distributed::tcp::control) fn adopt_leased_frame(
         node: &StorageNode,
         config: &NodeConfig,
         leased: &LiveLeased,
@@ -2285,7 +2285,10 @@ pub(super) mod live_fencing {
         }
     }
 
-    fn lease(node: &StorageNode, epoch: u64) -> LiveLeased {
+    pub(in crate::distributed::tcp::control) fn lease(
+        node: &StorageNode,
+        epoch: u64,
+    ) -> LiveLeased {
         let Response::LiveLeased(leased) = extent_exchange(node, Request::lease(epoch)) else {
             panic!("expected lease")
         };
@@ -3640,6 +3643,8 @@ fn max_reads_and_live_resolution_follow_the_negotiated_limit() {
 
 #[path = "control_tests/lifetime_export_tests.rs"]
 mod lifetime_export_tests;
+#[path = "control_tests/teardown_tests.rs"]
+mod teardown_tests;
 
 /// Releasing a read pin drops in-memory file counters and appends no data, so
 /// it must not join the owner-wide flush barrier. With the syncer parked the
@@ -3843,7 +3848,7 @@ fn consecutive_archive_opens_replace_previous_archive() {
 }
 
 #[test]
-fn ack_archive_retirement_waits_for_deferred_archive_teardown() {
+fn an_archive_ack_does_not_wait_for_the_deferred_teardown() {
     let temp = tempdir::TempDir::new("archive-retire-wait").unwrap();
     let (_, node) = live_fencing::open_live(temp.path());
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
@@ -3854,52 +3859,31 @@ fn ack_archive_retirement_waits_for_deferred_archive_teardown() {
         Ok(())
     });
     node.set_archive_revoker_for_test(handle);
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-    let request_node = node.clone();
-    let request = std::thread::spawn(move || {
-        let (completed, completions) = mpsc::sync_channel(1);
-        assert!(
-            command(
-                &request_node,
-                1,
-                Request::AckArchiveRetirement {
-                    epoch: 1,
-                    request_id: 1,
-                    identities: Vec::new(),
-                    map_revision: 1,
-                },
-                4096,
-                &completed,
-            )
-            .is_ok()
-        );
-        let completion = receive(&completions, 1);
-        done_tx.send(completion.response).unwrap();
-    });
     entered_rx
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("archive revoker started");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !node.archive_revoker_taken_for_test() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "AckArchiveRetirement did not take the archive revoker handle"
-        );
-        std::thread::yield_now();
-    }
+    let (completed, completions) = mpsc::sync_channel(1);
     assert!(
-        done_rx.try_recv().is_err(),
-        "AckArchiveRetirement completed before the deferred teardown finished"
+        command(
+            &node,
+            1,
+            Request::AckArchiveRetirement {
+                epoch: 1,
+                request_id: 1,
+                identities: Vec::new(),
+                map_revision: 1,
+            },
+            4096,
+            &completed,
+        )
+        .is_ok()
     );
-    release_tx.send(()).unwrap();
-    let response = done_rx
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("AckArchiveRetirement completed after the deferred teardown");
+    // An exclusive control: everything behind it waits as long as it does.
     assert!(
-        response.is_err(),
+        receive(&completions, 1).response.is_err(),
         "AckArchiveRetirement without an open archive must return an error"
     );
-    request.join().unwrap();
+    release_tx.send(()).unwrap();
     live_fencing::shutdown(&node, 1);
 }
 
@@ -4175,6 +4159,12 @@ fn failed_deferred_teardown_refuses_retirement_and_retries() {
         Err((vec![staged_nqn], TcpError::new("injected teardown failure")))
     });
     node.set_archive_revoker_for_test(handle);
+    // A retirement step reports a failure only of a teardown that ended.
+    let deadline = Instant::now() + PROGRESS_CAP;
+    while !node.archive_revoker_finished_for_test() {
+        assert!(Instant::now() < deadline, "the failed teardown never ended");
+        std::thread::yield_now();
+    }
     node.with_live_target(|target| {
         target.set_configfs_hook(Box::new(|_| {
             Err(io::Error::other("injected teardown failure"))
@@ -5129,9 +5119,7 @@ fn archive_open_crash_cuts_recover_and_retry_returns_same_snapshot() {
             error.to_string().contains("injected crash") || error.to_string().contains("Invalid"),
             "step {step} did not reach the injected crash: {error}"
         );
-        node.inventory
-            .lock()
-            .save_live_target_marker()
+        node.with_lifecycle(|inventory, slot| inventory.save_live_target_marker(slot))
             .expect("the target marker must persist for reopen");
         drop(node);
         let reopened = live_fencing::reopen_live(temp.path(), config);
@@ -5776,9 +5764,7 @@ fn archive_retirement_owner_restart_completes_cleanup() {
         .root
         .join(format!("epoch_{:016x}", entry.generation))
         .join(format!("wal_{:016x}", entry.file_index));
-    node.inventory
-        .lock()
-        .save_live_target_marker()
+    node.with_lifecycle(|inventory, slot| inventory.save_live_target_marker(slot))
         .expect("the target marker must persist for reopen");
     drop(node);
     let reopened = live_fencing::reopen_live(temp.path(), config);
@@ -5946,9 +5932,7 @@ fn archive_retirement_crash_after_root_install_cleans_up_on_restart() {
             .contains("injected seal or retirement crash"),
         "the root install crash must be injected: {error}"
     );
-    node.inventory
-        .lock()
-        .save_live_target_marker()
+    node.with_lifecycle(|inventory, slot| inventory.save_live_target_marker(slot))
         .expect("the target marker must persist for reopen");
     drop(node);
     let reopened = live_fencing::reopen_live(temp.path(), config.clone());
@@ -6619,9 +6603,7 @@ fn archive_retirement_post_restart_stale_requests_return_not_found() {
         panic!("expected epoch-2 lease");
     };
     node.stop_file_preparers_for_test();
-    node.inventory
-        .lock()
-        .save_live_target_marker()
+    node.with_lifecycle(|inventory, slot| inventory.save_live_target_marker(slot))
         .expect("the target marker must persist for reopen");
     drop(node);
     let reopened = live_fencing::reopen_live(temp.path(), config);

@@ -8,6 +8,7 @@
 
 use super::super::durability::DurabilityConfig;
 use super::super::durability::frontier::{Frontier, Syncer, flush_all};
+use super::super::nvmeof::live_target::Teardown;
 use super::super::storage::LogDurableProgress;
 use super::archive_retirement_wait;
 use super::durable_progress::{self, HubSender, PollIdentity, Wake};
@@ -42,9 +43,11 @@ mod storage_node;
 #[path = "control_tests.rs"]
 mod tests;
 
-/// Namespaces the deferred teardown removes per hold of the lifecycle gate;
-/// one takes about 10 ms on the CI kernel.
-const ARCHIVE_TEARDOWN_STEP: usize = 16;
+/// Namespaces the deferred teardown removes per hold of the lifecycle gate. A
+/// resolve of an exported file, a pin release and a grant take that gate, so
+/// each waits for one step, and a removal takes 7 to 45 ms. A larger step made
+/// reads miss their deadline right after a reopen.
+const ARCHIVE_TEARDOWN_STEP: usize = 1;
 const MAX_COMMANDS: usize = 64;
 const MAX_COMMAND_BYTES: usize = 256 * 1024 * 1024;
 // See `Shared::flush` for the capacity bound.
@@ -147,6 +150,9 @@ pub(super) struct ControlContext {
     /// Archive shard NQNs whose deferred teardown failed and must be retried
     /// before a retirement step can acknowledge a victim.
     pub(super) failed_archive_revoke: Mutex<Vec<String>>,
+    /// Archive shard NQNs that wait because a teardown was in flight when they
+    /// were superseded. The next retirement step starts their teardown.
+    pub(super) deferred_archive_revoke: Mutex<Vec<String>>,
     /// Background staging of the next epoch's archive shard after Seal.
     pub(super) archive_stager: Mutex<Vec<JoinHandle<Result<(), TcpError>>>>,
     /// Last background staging error, surfaced at the next archive open.
@@ -2019,9 +2025,6 @@ impl ControlContext {
         }
         self.inventory.lock().active(epoch)
     }
-    /// Queue the deferred teardown of superseded archive shards. Does not
-    /// join earlier workers, so ArchiveReady is never delayed by a previous
-    /// teardown. A spawn failure keeps the NQNs for the next retirement retry.
     fn reap_finished_revokers(&self) {
         let mut handles = self.archive_revoker.lock();
         let mut index = 0;
@@ -2063,12 +2066,16 @@ impl ControlContext {
         *self.archive_stager_epoch.lock() = None;
     }
 
+    /// Queue the deferred teardown of superseded archive shards. Does not
+    /// join earlier workers, so ArchiveReady is never delayed by a previous
+    /// teardown. A spawn failure keeps the NQNs for the next retirement retry.
+    /// Behind a teardown in flight they are deferred.
     fn spawn_archive_revoke(&self, pending: Vec<String>) {
         self.reap_finished_revokers();
         // At most one revoker in flight; a later batch waits for the next
-        // retirement retry instead of spawning another worker.
+        // retirement step instead of spawning another worker.
         if !self.archive_revoker.lock().is_empty() {
-            self.failed_archive_revoke.lock().extend(pending);
+            self.deferred_archive_revoke.lock().extend(pending);
             return;
         }
         let inventory = self.inventory.clone();
@@ -2079,6 +2086,7 @@ impl ControlContext {
             // The gates are released after each step, so a grant or a
             // publication of the new epoch waits for one step at most.
             .spawn(move || {
+                let mut teardown = Teardown::new(&worker_pending);
                 loop {
                     let mut lifecycle = lifecycle.lock();
                     let mut inventory = inventory.lock();
@@ -2086,7 +2094,7 @@ impl ControlContext {
                         return Ok(());
                     };
                     let step = inventory
-                        .released(|| target.teardown_step(&worker_pending, ARCHIVE_TEARDOWN_STEP));
+                        .released(|| target.teardown_step(&mut teardown, ARCHIVE_TEARDOWN_STEP));
                     match step {
                         Ok(true) => return Ok(()),
                         Ok(false) => {}
@@ -2184,10 +2192,34 @@ impl ControlContext {
         *self.archive_stager_epoch.lock() = None;
     }
 
-    /// Wait for every deferred archive teardown and retry any failed one.
-    /// Returns a typed error until the teardown succeeds, so a retirement
-    /// step that can free a sealed file refuses while an old archive shard
-    /// still exports it.
+    /// The deferred teardown, as a retirement step meets it. The step never
+    /// waits for a teardown in flight, which takes one removal per superseded
+    /// namespace while everything behind the step waits: it removes the
+    /// superseded exports of its own files before it unlinks them
+    /// (`revoke_unpublished_file`). A failed teardown is retried and reported,
+    /// and a deferred one started, once none is in flight.
+    fn settle_archive_revoker(&self) -> Result<(), TcpError> {
+        if self
+            .archive_revoker
+            .lock()
+            .iter()
+            .any(|handle| !handle.is_finished())
+        {
+            return Ok(());
+        }
+        let deferred = std::mem::take(&mut *self.deferred_archive_revoke.lock());
+        if let Err(error) = self.join_archive_revoker() {
+            self.deferred_archive_revoke.lock().extend(deferred);
+            return Err(error);
+        }
+        if !deferred.is_empty() {
+            self.spawn_archive_revoke(deferred);
+        }
+        Ok(())
+    }
+
+    /// Wait for every deferred archive teardown, and run the failed and the
+    /// deferred ones. Returns a typed error until they succeed.
     pub(super) fn join_archive_revoker(&self) -> Result<(), TcpError> {
         let handles = std::mem::take(&mut *self.archive_revoker.lock());
         let mut first_error = None;
@@ -2208,7 +2240,8 @@ impl ControlContext {
             self.poison_readers();
             return Err(TcpError::new("archive revoker panicked; restart required"));
         }
-        let failed = std::mem::take(&mut *self.failed_archive_revoke.lock());
+        let mut failed = std::mem::take(&mut *self.failed_archive_revoke.lock());
+        failed.append(&mut self.deferred_archive_revoke.lock());
         if !failed.is_empty() {
             let mut lifecycle = self.lifecycle.lock();
             let mut inventory = self.inventory.lock();
@@ -2380,15 +2413,7 @@ impl ControlContext {
         if size.is_ok_and(|size| size <= limit as u64) {
             return Ok(response);
         }
-        let released = {
-            let mut lifecycle = self.lifecycle.lock();
-            NodeInventory::release_live_pin(
-                &mut self.inventory.lock(),
-                lifecycle.as_mut(),
-                epoch,
-                token,
-            )
-        };
+        let released = NodeInventory::release_live_pin(&mut self.inventory.lock(), epoch, token);
         if let Err(error) = released {
             self.poison_readers();
             return Err(error);
@@ -2722,17 +2747,14 @@ impl ControlContext {
         _drain_log: impl FnOnce(&Arc<super::super::storage::PartitionLog>) -> Result<(), TcpError>,
     ) -> Result<Response, TcpError> {
         if let Request::ReleaseLiveEpochPin { epoch, token } = &request {
+            // No lifecycle gate, as for a lease of exported files: a release
+            // only removes a pin, and the pin checks it could pass by either
+            // hold the live-control gate or closed the file's counter.
             let (result, failed) = {
                 let _gate = self.live_control_gate.lock();
-                let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
                 let result = if inventory.live_pins.contains_key(token) {
-                    NodeInventory::release_live_pin(
-                        &mut inventory,
-                        lifecycle.as_mut(),
-                        *epoch,
-                        *token,
-                    )
+                    NodeInventory::release_live_pin(&mut inventory, *epoch, *token)
                 } else {
                     Err(TcpError::new(
                         "unknown live epoch pin; outcome may be unknown",
@@ -2835,9 +2857,9 @@ impl ControlContext {
                 victims,
                 proofs,
             } => {
+                self.settle_archive_revoker()?;
                 let _gate = self.live_control_gate.lock();
                 self.join_archive_stager();
-                self.join_archive_revoker()?;
                 let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
                 NodeInventory::invalidate_staged_archive(&mut inventory, &mut lifecycle)?;
@@ -2874,9 +2896,9 @@ impl ControlContext {
                 identities,
                 map_revision,
             } => {
+                self.settle_archive_revoker()?;
                 let _gate = self.live_control_gate.lock();
                 self.join_archive_stager();
-                self.join_archive_revoker()?;
                 let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
                 NodeInventory::invalidate_staged_archive(&mut inventory, &mut lifecycle)?;
@@ -3196,9 +3218,9 @@ impl ControlContext {
                         "older sealed stream retirement takes no Exact witness",
                     ));
                 }
+                self.settle_archive_revoker()?;
                 let _gate = self.live_control_gate.lock();
                 self.join_archive_stager();
-                self.join_archive_revoker()?;
                 let mut lifecycle = self.lifecycle.lock();
                 let mut inventory = self.inventory.lock();
                 NodeInventory::invalidate_staged_archive(&mut inventory, &mut lifecycle)?;
