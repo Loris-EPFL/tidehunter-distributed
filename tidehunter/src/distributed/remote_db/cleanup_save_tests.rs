@@ -3,6 +3,24 @@
 
 use super::*;
 
+#[path = "cleanup_sweep_tests.rs"]
+mod cleanup_sweep_tests;
+
+/// `shape` with sixteen cells in keyspace "a".
+fn many_cell_shape() -> KeyShape {
+    let mut builder = KeyShapeBuilder::new();
+    builder.add_key_space_config("a", 8, 4, KeyType::uniform(4), KeySpaceConfig::new());
+    // The stop marker's keyspace, as in `shape`.
+    builder.add_key_space_config(
+        "s",
+        8,
+        1,
+        KeyType::uniform(1),
+        KeySpaceConfig::new().with_relocation_filter(|_: &[u8], _: &[u8]| Decision::StopRelocation),
+    );
+    builder.build()
+}
+
 /// The re-points of a cell are written during the copy, so none waits in memory
 /// for the store that covers the stripe.
 #[test]
