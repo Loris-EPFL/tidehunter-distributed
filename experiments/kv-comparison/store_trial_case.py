@@ -1008,6 +1008,8 @@ def run_client(controller, job, config, directory, deadline_seconds, watch, envi
     """Run `kv-research`; `watch()` may raise to stop it."""
     binary = Path(controller.config["binary"])
     path = directory / "config.json"
+    if job.get("clients") != 2:
+        config = two_clients.one_client(config)
     path.write_text(json.dumps(config, indent=2, sort_keys=True))
     if job.get("clients") == 2:
         run_two_clients(controller, job, config, directory, deadline_seconds, watch, environment)

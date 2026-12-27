@@ -19,16 +19,22 @@ def timeline(start, end, rates, skip=()):
 
 
 class Analyze(unittest.TestCase):
-    def test_recovery_is_when_the_rates_come_back_and_stay(self):
-        # Down from the kill, back at 1020, a dip at 1030-1040, good from 1040.
+    def test_recovery_is_when_the_rates_come_back_and_hold(self):
+        # Down from the kill, back at 1020 for less than the time they must
+        # hold, good from 1040, one stall long after.
         def rates(t):
-            good = t <= KILL or 1020 < t <= 1030 or t > 1040
+            good = t <= KILL or 1020 < t <= 1030 or 1040 < t <= 1070 or t > 1072
             return (100, 100) if good else (100, 0)
 
         found = restart.analyze(timeline(900, 1080, rates), [], KILL, False)
         self.assertEqual(found["writes_per_s_before"], 100)
-        # The first window of 5 s at 90% that no later one breaks.
         self.assertEqual(found["rates_recovered_s"], 40)
+        self.assertTrue(found["rates_fell_again"])
+
+    def test_a_short_outage_of_one_servers_keys_is_not_averaged_away(self):
+        rows = timeline(900, 1040, lambda t: (100, 100) if not 1000 < t <= 1002 else (100, 67))
+        found = restart.analyze(rows, [], KILL, False)
+        self.assertEqual(found["rates_recovered_s"], 2)
 
     def test_lines_that_are_not_a_second_long_lose_no_call(self):
         rows = [{"t": 900 + 1.3 * number, "seconds": 1.3, "reads_ok": 130, "writes_ok": 130,

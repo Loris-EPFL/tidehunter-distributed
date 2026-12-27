@@ -46,7 +46,11 @@ DEFAULTS = {
 }
 # Of the rate before the kill.
 RECOVERED = 0.9
-WINDOW_SECONDS = 5
+# A wider window averages a short outage of one server's share away: 2 s of
+# a third of the calls failing are under 90% only in a window of 2 or 3 s.
+WINDOW_SECONDS = 2
+# The rates are back once every window has been at them this long.
+STABLE_SECONDS = 15
 # Runs of the application per test, each with keys of its own.
 INCARNATIONS = 2
 SERVER = 0
@@ -136,8 +140,8 @@ def analyze(timeline, events, t_kill, client_killed):
     whose reads had failed; after an application kill, the first good read of
     the new application. `failed_reads_back_s`: the time by which every probe
     key that failed was read again. `rates_recovered_s`: the start of the first
-    window after which every window, to the end of the run, has reads and
-    writes at 90% of the rate before the kill."""
+    `STABLE_SECONDS` in which every window has reads and writes at 90% of the
+    rate before the kill. `rates_fell_again`: a later window was below."""
     last = max((row["t"] for row in timeline if row["t"] <= t_kill - 0.5), default=None)
     pre = {field: 0.0 for field in ("reads_ok", "writes_ok")}
     if last is not None:
@@ -163,16 +167,21 @@ def analyze(timeline, events, t_kill, client_killed):
     else:
         first = min((event["up"] for event in events
                      if event.get("up", 0) > t_kill and event["probe"] in failed), default=None)
-    recovered = None
+    recovered, fell_again = None, False
     if pre["reads_ok"] and pre["writes_ok"]:
+        since = None
         start = math.ceil(t_kill)
         while start + WINDOW_SECONDS <= end:
             good = all(rate(timeline, field, start, start + WINDOW_SECONDS) >= RECOVERED * pre[field]
                        for field in pre)
-            if good and recovered is None:
-                recovered = start
-            elif not good:
-                recovered = None
+            if not good:
+                since = None
+                fell_again = recovered is not None
+            elif since is None:
+                since = start
+            if (recovered is None and since is not None
+                    and start + WINDOW_SECONDS - since >= STABLE_SECONDS):
+                recovered = since
             start += 1
     until = first if first is not None else end
     meanwhile = None
@@ -189,6 +198,7 @@ def analyze(timeline, events, t_kill, client_killed):
         "failed_reads_back_s": (round(max(back.values()) - t_kill, 2)
                                 if failed and len(back) == len(failed) else None),
         "rates_recovered_s": None if recovered is None else round(recovered - t_kill, 1),
+        "rates_fell_again": fell_again,
         "probe_keys_with_failed_reads": len(failed),
         "meanwhile": meanwhile,
         "not_sent": sum(row["not_sent"] for row in timeline if row["t"] > t_kill),
@@ -201,8 +211,7 @@ def finished(found, t_kill, now, least_after_seconds):
     return (found["rates_recovered_s"] is not None
             # A client that retries until the server is back fails no read.
             and (found["first_read_s"] is not None or not found["probe_keys_with_failed_reads"])
-            and now - t_kill >= least_after_seconds
-            and now - t_kill - found["rates_recovered_s"] >= 3 * WINDOW_SECONDS)
+            and now - t_kill >= least_after_seconds)
 
 
 class Application:

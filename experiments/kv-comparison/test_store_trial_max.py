@@ -156,7 +156,8 @@ class JobsTest(unittest.TestCase):
             job, = [found for found in store_matrix.custom_jobs("x", f"max-{suffix}")
                     if found.get("max_throughput")]
             self.assertEqual(job["store"], store)
-            self.assertTrue(job["max_throughput"] and job["restart_test"])
+            self.assertTrue(job["max_throughput"])
+            self.assertEqual("restart_test" in job, store not in ("kvrocks-blob", "tidehunter-tcp"))
             self.assertNotIn("clients", job)
             pinned, = job["rereads"]
             self.assertEqual(pinned["client_cpus"], store_matrix.NET_CLIENT_CPUS)
@@ -356,6 +357,14 @@ class CaseTest(unittest.TestCase):
         self.assertEqual(self.names(check),
                          [f"write-c{callers}-r{repeat}" for repeat in (1, 2, 3)
                           for callers in (16, 64)] + ["write-c64-1800s"])
+
+    def test_the_subcompaction_case_writes_as_kvrocks_large_net_with_one_setting_more(self):
+        _, added = store_matrix.custom_jobs("s", "max-kvrocks")
+        partner = store_matrix.custom_jobs("s", "kvrocks-large-net")[0]
+        self.assert_same_case(added, {**partner, "settings_override": {
+            **partner["settings_override"], "rocksdb.max_subcompactions": "8"}})
+        self.assertEqual(self.names(added),
+                         [name for name in self.names(partner) if name.startswith("write-")])
 
     def test_value_files_on_run_the_cells_of_kvrocks_large_net(self):
         _, *added = store_matrix.custom_jobs("s", "max-kvrocks-blob")
