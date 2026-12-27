@@ -7,10 +7,13 @@ is written in the frames of the original checkpoints, its multi-gets are read
 same plan then runs on the single-node engine, on the client's machine.
 
 A row is the recorded multi-gets or the same reads in random sets, at a number
-of callers, from a dropped page cache (cold, the main row) or from a primed one
-(warm). `kv-research sui-trace` holds the database open and runs one command of
-this module at a time; every value it reads is checked byte for byte.
+of callers. In a cold row, the main one, every machine that holds data empties
+its page cache every `DROP_SECONDS`: the trace would fit in memory, Sui's data
+does not. A warm row reads from a primed cache. `kv-research sui-trace` holds
+the database open and runs one command of this module at a time; every value it
+reads is checked byte for byte.
 """
+import contextlib
 import hashlib
 import json
 import lzma
@@ -35,13 +38,13 @@ CALLERS = (64, 16, 1)
 SETS = ("recorded", "shuffled")
 STATES = ("s0", "s1")
 ROW_SECONDS = 30
-MAX_PASSES = 60
+DROP_SECONDS = 0.2
 REPLY = "@sui "
 # Records of one batch: a checkpoint is one frame, but for the largest.
 BATCH_RECORDS = 512
-# Junk that fills each owner's first WAL file (10 GiB) past the load, so that
-# relocation retires it.
-JUNK_BYTES_PER_OWNER = 11 * 1024**3
+# Junk after the single-node load fills its WAL file (10 GiB), so that relocation
+# can retire it. The owners' files are sealed by the next open already.
+JUNK_BYTES = {"distributed": 0, "single": 11 * 1024**3}
 JUNK_WRITERS = 8
 RELOCATION_SECONDS = 900
 RELOCATION_INTERVAL_SECONDS = 10
@@ -49,8 +52,15 @@ RELOCATION_INTERVAL_SECONDS = 10
 # under way meanwhile.
 CHURN_MILLIS = 5000
 CHURN_WRITERS = 16
-# A case's time budget, for the fleet's plan: it is not a row that runs.
-BUDGET_SECONDS = 3000
+# The job's limit: Main's ceiling of USD 13 on four machines. Within it, what
+# runs last is left out first: the distributed cold rows, then its warm rows,
+# then the single-node engine.
+CASE_SECONDS = 3500
+TEARDOWN_SECONDS = 300
+# Seconds that must be left to begin the warm rows of a state, and the
+# single-node engine.
+WARM_NEEDS = {"s0": 900, "s1": 120}
+SINGLE_NEEDS = 1000
 
 
 def add_job(cases, keys_of):
@@ -58,7 +68,7 @@ def add_job(cases, keys_of):
     size, build = cases[FLEET]
 
     def with_trace():
-        nominal = {**store_trial._cell("read", store_trial.FILL_CALLERS, BUDGET_SECONDS,
+        nominal = {**store_trial._cell("read", store_trial.FILL_CALLERS, CASE_SECONDS,
                                        batch=BATCH_RECORDS),
                    "name": "sui-trace-not-a-row"}
         return (*build(),
@@ -144,43 +154,39 @@ def difference(before, after):
     return [None if old is None or new is None else new - old for old, new in zip(before, after)]
 
 
-def read_rows(client, engine, state, drop_caches, device_bytes, keep, callers=CALLERS,
-              seconds=ROW_SECONDS, moved=None):
-    """The cold rows, then the warm ones. `keep(row)` takes each pass at once;
-    `moved` is what relocation did before these rows."""
+def read_rows(client, engine, state, cold, device_bytes, keep, callers=CALLERS,
+              seconds=ROW_SECONDS, moved=None, warm=lambda: True):
+    """The cold rows, then the warm ones while `warm()`. `cold()` keeps the page
+    caches empty around a row and yields the proof of it; `moved` is what
+    relocation did before these rows."""
 
-    def one(temperature, name, count, number, millis, once):
+    def one(name, count):
         before = device_bytes()
-        found = client.command("read", millis / 1000 + 600, set=name, callers=count,
-                               millis=millis, once=once)
-        row = {"engine": engine, "state": state, "temperature": temperature, "set": name,
-               "callers": count, "pass": number,
-               "device_read_bytes": difference(before, device_bytes()), **found}
-        if moved:
-            row["load_moved_share"] = moved["share"]
-        if temperature == "warm":
-            row["primed_whole_set"] = primed["whole_set"]
+        found = client.command("read", seconds + 600, set=name, callers=count,
+                               millis=seconds * 1000, once=False)
+        return {"engine": engine, "state": state, "set": name, "callers": count,
+                "device_read_bytes": difference(before, device_bytes()),
+                **({"load_moved_share": moved["share"]} if moved else {}), **found}
+
+    def done(row):
         keep(row)
-        checked(found, f"{engine} {state} {temperature} {name} c{count} pass {number}")
-        return found
+        checked(row, f"{engine} {state} {row['temperature']} {row['set']} c{row['callers']}")
 
     for count in callers:
         for name in SETS:
-            left, number = seconds * 1000, 0
-            # One pass reads each multi-get once: a short one is repeated, from
-            # a dropped cache again, until the row has run its time.
-            while left > 0 and number < MAX_PASSES:
-                drop_caches()
-                found = one("cold", name, count, number, int(left), True)
-                left -= max(1, found["elapsed_ns"] // 1_000_000)
-                number += 1
+            with cold() as proof:
+                row = one(name, count)
+            done({**row, **proof, "temperature": "cold"})
+    if not warm():
+        return
     # Both sets read the same records: one whole pass brings them into the cache.
     primed = client.command("read", 3600, set="recorded", callers=max(callers),
                             millis=1_800_000, once=True)
     checked(primed, f"{engine} {state} priming")
     for count in callers:
         for name in SETS:
-            one("warm", name, count, 0, seconds * 1000, False)
+            done({**one(name, count), "temperature": "warm",
+                  "primed_whole_set": primed["whole_set"]})
 
 
 def files_left(load_files, now):
@@ -202,9 +208,9 @@ def share_moved(load, load_files, left, before, after):
             "relocation_written_bytes": written, "loaded_value_bytes": load["value_bytes"]}
 
 
-def replay(engine, owners, open_client, start_file, drop_caches, device_bytes, wal_files, keep,
-           junk_bytes=JUNK_BYTES_PER_OWNER, callers=CALLERS, seconds=ROW_SECONDS,
-           relocation_seconds=RELOCATION_SECONDS):
+def replay(engine, owners, open_client, start_file, cold, device_bytes, wal_files, keep,
+           junk_bytes, callers=CALLERS, seconds=ROW_SECONDS,
+           relocation_seconds=RELOCATION_SECONDS, time_left=lambda: float("inf")):
     """Load, S0 rows, relocation, S1 rows on one database. `open_client(name,
     relocation)` opens it again for each step, so that every row reads sealed
     files with cold client caches. `wal_files()` names, per owner, the WAL
@@ -223,18 +229,26 @@ def replay(engine, owners, open_client, start_file, drop_caches, device_bytes, w
 
     def load(client):
         found["load"] = client.command("load", 1800)
+        found["load_files"] = wal_files()
+        if len(found["load_files"]) != owners or not all(found["load_files"]):
+            raise RuntimeError(f"no WAL file with data after the load: {found['load_files']}")
+        if junk_bytes:
+            found["junk"] = client.command("junk", 1800, bytes=junk_bytes, writers=JUNK_WRITERS)
 
     def relocate(client):
-        found["junk"] = client.command("junk", 1800, bytes=junk_bytes * owners,
-                                       writers=JUNK_WRITERS)
         before = client.command("counters", 600)
         began = time.monotonic()
+        limit = min(relocation_seconds, max(60, time_left() - 300))
         Path(start_file).touch()
         try:
             while True:
                 client.command("churn", 600, millis=CHURN_MILLIS, writers=CHURN_WRITERS)
                 left = files_left(found["load_files"], wal_files())
-                if not any(left) or time.monotonic() - began >= relocation_seconds:
+                now = client.command("counters", 600)["counters"]
+                print(f"sui-trace {engine}: relocation {time.monotonic() - began:.0f} s: "
+                      f"{sum(map(len, left))} files of the load left, "
+                      f"{now.get('relocation_stripes')} stripes", flush=True)
+                if not any(left) or time.monotonic() - began >= limit:
                     break
         finally:
             Path(start_file).unlink()
@@ -244,15 +258,16 @@ def replay(engine, owners, open_client, start_file, drop_caches, device_bytes, w
 
     Path(start_file).unlink(missing_ok=True)
     session("load", False, load)
-    found["load_files"] = wal_files()
-    if len(found["load_files"]) != owners or not all(found["load_files"]):
-        raise RuntimeError(f"no WAL file with data after the load: {found['load_files']}")
     for state in STATES:
         if state == "s1":
             session("relocate", True, relocate)
+            if not found["moved"]["share"]:
+                # Its rows would be those of S0 under another name.
+                found["s1_skipped"] = "relocation moved nothing"
+                break
         session(state, False, lambda client, state=state: read_rows(
-            client, engine, state, drop_caches, device_bytes, keep, callers, seconds,
-            found.get("moved")))
+            client, engine, state, cold, device_bytes, keep, callers, seconds,
+            found.get("moved"), lambda: time_left() > WARM_NEEDS[state]))
     return found
 
 
@@ -300,7 +315,9 @@ def summaries(passes):
         row = {"passes": len(parts), "seconds": seconds, "multigets": multigets,
                "values": values, "values_per_second": values / seconds,
                "values_per_multiget": values / multigets if multigets else None,
-               **{key: parts[0][key] for key in ("load_moved_share", "primed_whole_set")
+               **{key: parts[0][key]
+                  for key in ("load_moved_share", "primed_whole_set",
+                              "cache_dropped_throughout", "resident_bytes_after_drop")
                   if key in parts[0]}}
         for latency in ("latency", "latency_two_or_more"):
             medians = sorted(part[latency]["p50_ns"] for part in parts)
@@ -344,6 +361,13 @@ def run_case(controller, job, api_module):
     store_trial_case._job_validate(job)
     if controller.config.get("spec", {}).get("selection") != job["selection"]:
         raise api_module.SafetyError("store-comparison selection differs from admitted fleet")
+    if "test_limits" in job and controller.local_mode is None:
+        raise api_module.SafetyError("test limits are for local correctness runs, never a cloud fleet")
+    # A rehearsal shortens the rows and reads a part of the trace.
+    short = job["sui_trace"] if isinstance(job["sui_trace"], dict) else {}
+    if short and "test_limits" not in job:
+        raise ValueError("only a rehearsal shortens the trace job")
+    deadline = time.monotonic() + job["case_limit_seconds"] - TEARDOWN_SECONDS
     job = dict(job)
     api_module.apply_case_namespace(job, job, controller.config["prefix"])
     floors = store_trial_case.job_limits(job)
@@ -372,7 +396,7 @@ def run_case(controller, job, api_module):
         passes.append(row)
         receipt["rows"] = summaries(passes)
         print(f"store-trial {job['case_id']}: {row['engine']} {row['state']} "
-              f"{row['temperature']} {row['set']} c{row['callers']} pass {row['pass']}: "
+              f"{row['temperature']} {row['set']} c{row['callers']}: "
               f"{row['values'] * 1e9 / row['elapsed_ns']:.0f} values/s", flush=True)
         (directory / "passes.json").write_text(json.dumps(passes, indent=2))
         try:
@@ -402,26 +426,46 @@ def run_case(controller, job, api_module):
             clients.append(client)
             return client
 
+        def data_call(operation, **fields):
+            return [hosts.call(index, operation, **fields) for index in data_indices]
+
         # `indices` are the hosts whose page cache holds the database: the
         # owners' values and, last, the client's index.
-        def drop_caches():
+        @contextlib.contextmanager
+        def cold():
             for index in indices:
                 hosts.call(index, "drop_caches", timeout=900)
+            proof = {"resident_bytes_after_drop":
+                     [row["resident_bytes"] for row in data_call("resident", root=str(root))]}
+            started = [hosts.call(index, "drop_every", seconds=DROP_SECONDS) for index in indices]
+            stopped = []
+            try:
+                yield proof
+            finally:
+                stopped += [hosts.call(index, "stop_dropping") for index in indices]
+            proof["cache_dropped_throughout"] = all(
+                "off" not in up and down.get("was_active") is True
+                for up, down in zip(started, stopped))
+            if controller.local_mode is None and not proof["cache_dropped_throughout"]:
+                raise RuntimeError(f"the page cache was not emptied during the row: {started} {stopped}")
 
         def device_bytes():
             return [hosts.call(index, "resident", root=str(root), device_only=True)
                     ["device_read_bytes"] for index in indices]
 
         def wal_files():
-            return [hosts.call(index, "wal_files", root=str(root))["files"]
-                    for index in data_indices]
+            return [row["files"] for row in data_call("wal_files", root=str(root))]
 
-        return replay(engine, owner_count, open_client, start_file, drop_caches, device_bytes,
-                      wal_files, keep)
+        return replay(engine, owner_count, open_client, start_file, cold, device_bytes,
+                      wal_files, keep, short.get("junk_bytes", JUNK_BYTES)[engine],
+                      callers=tuple(short.get("callers", CALLERS)),
+                      seconds=short.get("seconds", ROW_SECONDS),
+                      time_left=lambda: deadline - time.monotonic())
 
     try:
         tick()
-        source = Path(controller.config["repository_root"]) / "experiments/kv-comparison" / TRACE
+        source = (Path(controller.config["repository_root"]) / "experiments/kv-comparison"
+                  / short.get("trace", TRACE))
         trace, receipt["trace_sha256"] = unpack(source, directory)
         receipt["reservation"] = [
             hosts.call(index, "reserve", timeout=900, share_mib=share,
@@ -432,12 +476,19 @@ def run_case(controller, job, api_module):
         receipt["distributed"] = run_engine(
             "distributed", len(hosts.servers), job, options, [*owners, -1], list(owners),
             data_root / "cells" / job["case_id"], trace)
-        single.mkdir(parents=True)
-        native = {"path": str(single / "database"), "key_count": job["keys"]}
-        receipt["single"] = run_engine("single", 1, {**job, "store": "tidehunter-single"}, native,
-                                       [-1], [-1], single, trace)
+        if deadline - time.monotonic() > SINGLE_NEEDS:
+            single.mkdir(parents=True)
+            native = {"path": str(single / "database"), "key_count": job["keys"],
+                      **short.get("native", {})}
+            receipt["single"] = run_engine("single", 1, {**job, "store": "tidehunter-single"},
+                                           native, [-1], [-1], single, trace)
+        else:
+            receipt["single_skipped"] = "not enough of the job's time left"
         receipt["memory"] = [(index, share, hosts.call(index, "memory"))
                              for index, share in shares]
+        if unmoved := [name for name in ("distributed", "single")
+                       if "s1_skipped" in receipt.get(name, {})]:
+            raise RuntimeError("no S1 rows, relocation moved nothing: " + ", ".join(unmoved))
         receipt["status"] = "completed"
     except BaseException as error:
         failure = error

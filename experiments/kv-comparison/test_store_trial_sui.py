@@ -1,3 +1,4 @@
+import contextlib
 import json
 import lzma
 import struct
@@ -55,15 +56,14 @@ class TraceTests(unittest.TestCase):
 class FakeClient:
     """Answers reads as a database that returns every value."""
 
-    def __init__(self, elapsed_ms):
-        self.elapsed_ms = elapsed_ms
+    def __init__(self):
         self.commands = []
 
     def command(self, op, seconds, **fields):
         self.commands.append((op, fields))
         latency = {"p50_ns": 1, "p99_ns": 2, "p999_ns": 3}
         side = {"observation": {"live_nvmeof": None}}
-        if self.commands[-1][1].get("set") == "shuffled":
+        if fields.get("set") == "shuffled":
             done = len(self.commands)
             before, side = ({"observation": {"live_nvmeof": {
                 "completed_read_ops": 5 * reads, "completed_read_bytes": 4096 * reads}}}
@@ -71,46 +71,57 @@ class FakeClient:
         else:
             before = side
         return {"op": op, "wrong": 0, "missing": 0, "errors": 0, "values": 10, "multigets": 2,
-                "value_bytes": 100, "elapsed_ns": self.elapsed_ms * 1_000_000, "whole_set": True,
+                "value_bytes": 100, "elapsed_ns": 30_000_000_000, "whole_set": True,
                 "latency": latency, "latency_two_or_more": latency, "before": before, "after": side}
 
 
 class RowTests(unittest.TestCase):
-    def rows(self, client):
-        drops, kept = [], []
+    def rows(self, client, **kwargs):
+        dropped, kept = [], []
         read_bytes = iter(range(0, 10**9, 4096))
-        store_trial_sui.read_rows(client, "distributed", "s0", lambda: drops.append(len(client.commands)),
-                                  lambda: [next(read_bytes)], kept.append, callers=(1,), seconds=30)
-        return drops, kept
 
-    def test_a_short_cold_pass_is_repeated_from_a_dropped_cache(self):
-        client = FakeClient(elapsed_ms=12_000)
-        drops, kept = self.rows(client)
-        cold = [row for row in kept if row["temperature"] == "cold"]
-        self.assertEqual([(row["set"], row["pass"]) for row in cold],
-                         [(name, number) for name in ("recorded", "shuffled") for number in range(3)])
-        self.assertEqual(len(drops), 6)
-        self.assertEqual([fields["millis"] for _, fields in client.commands[:3]],
-                         [30_000, 18_000, 6_000])
-        # The warm rows follow one priming pass that is no row.
-        self.assertEqual(len(client.commands), 6 + 1 + 2)
+        @contextlib.contextmanager
+        def cold():
+            yield {"cache_dropped_throughout": True}
+            dropped.append(client.commands[-1][1]["set"])
+
+        store_trial_sui.read_rows(client, "distributed", "s0", cold,
+                                  lambda: [next(read_bytes)], kept.append, callers=(1,), **kwargs)
+        return dropped, kept
+
+    def test_each_cold_row_reads_with_the_cache_dropped_and_warm_rows_after_priming(self):
+        client = FakeClient()
+        dropped, kept = self.rows(client)
+        self.assertEqual(dropped, ["recorded", "shuffled"])
+        self.assertEqual([(row["temperature"], row["set"]) for row in kept],
+                         [("cold", "recorded"), ("cold", "shuffled"),
+                          ("warm", "recorded"), ("warm", "shuffled")])
+        # One priming command between them, which is no row.
+        self.assertEqual(len(client.commands), 5)
         table = store_trial_sui.summaries(kept)
         row = table["distributed-s0-cold-recorded-c1"]
-        self.assertEqual((row["passes"], row["values"], row["values_per_multiget"]), (3, 30, 5.0))
-        self.assertEqual(row["device_bytes_per_value_byte"], 3 * 4096 / 300)
+        self.assertEqual((row["values"], row["values_per_multiget"]), (10, 5.0))
+        self.assertEqual(row["device_bytes_per_value_byte"], 4096 / 100)
+        self.assertTrue(row["cache_dropped_throughout"])
         self.assertNotIn("commands_per_multiget", row)
         row = table["distributed-s0-cold-shuffled-c1"]
         self.assertEqual((row["commands_per_multiget"], row["values_per_command"],
-                          row["merged_members"]), (2.5, 2.0, 15))
+                          row["merged_members"]), (2.5, 2.0, 5))
+
+    def test_warm_rows_are_left_out_when_time_runs_short(self):
+        client = FakeClient()
+        _, kept = self.rows(client, warm=lambda: False)
+        self.assertEqual([row["temperature"] for row in kept], ["cold", "cold"])
 
     def test_a_wrong_value_ends_the_job_after_the_row_is_kept(self):
-        client = FakeClient(elapsed_ms=60_000)
+        client = FakeClient()
         client.command = lambda op, seconds, **fields: {
             "wrong": 1, "missing": 0, "errors": 0, "first_problem": "record 3", "elapsed_ns": 1,
             "values": 1}
         kept = []
         with self.assertRaisesRegex(RuntimeError, "record 3"):
-            store_trial_sui.read_rows(client, "single", "s1", lambda: None, lambda: [0],
+            store_trial_sui.read_rows(client, "single", "s1",
+                                      lambda: contextlib.nullcontext({}), lambda: [0],
                                       kept.append, callers=(1,))
         self.assertEqual(len(kept), 1)
 
@@ -133,6 +144,9 @@ class MovedTests(unittest.TestCase):
 class PlanTests(unittest.TestCase):
     def test_the_job_follows_the_rows_of_the_max_fleet(self):
         jobs = store_matrix.custom_jobs("selection", "max-tidehunter")
+        # Main's ceiling for the job.
+        self.assertLessEqual(jobs[1]["case_limit_seconds"] * 4 * store_matrix.VM_USD_PER_HOUR,
+                             13 * 3600)
         self.assertEqual([bool(job.get("sui_trace")) for job in jobs], [False, True])
         rows, trace = jobs
         # The owners and the client are those of the fleet's rows.

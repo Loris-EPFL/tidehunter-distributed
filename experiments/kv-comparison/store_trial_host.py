@@ -386,6 +386,32 @@ def drop_page_cache(request):
     return {"dropped": True}
 
 
+DROP_UNIT = "th-sui-drop"
+
+
+def drop_every(request):
+    """Empty the page cache every `seconds` until `stop_dropping`: reads then find
+    there only what a data set far larger than memory would leave."""
+    files = memory_files(request)
+    if files is None or not files[2]:
+        return {"off": True}
+    run(["systemd-run", f"--unit={DROP_UNIT}", "--collect", "--property", "RuntimeMaxSec=900",
+         "/bin/sh", "-c", "while :; do echo 1 > /proc/sys/vm/drop_caches; "
+                          f"sleep {float(request['seconds'])}; done"])
+    return {"dropping": True}
+
+
+def stop_dropping(request):
+    files = memory_files(request)
+    if files is None or not files[2]:
+        return {"off": True}
+    active = subprocess.run(["systemctl", "is-active", "--quiet", DROP_UNIT],
+                            timeout=60).returncode == 0
+    if active:
+        run(["systemctl", "stop", DROP_UNIT])
+    return {"was_active": active}
+
+
 def wal_files(request):
     """The WAL files below `root` that hold data: a prepared next file is zeros."""
     root = Path(request["root"])
@@ -883,7 +909,8 @@ ACTIONS = {"max_sample": store_trial_max_sample.sample,
            "blobs": blob_bytes, "net": net_counters, "stop": stop, "reserve": reserve,
            "release": release, "memory": memory, "compaction": compaction, "compact": compact,
            "activity": activity, "diagnose": diagnose, "link": link, "resident": resident,
-           "writes_memory": writes_memory, "drop_caches": drop_page_cache, "wal_files": wal_files}
+           "writes_memory": writes_memory, "drop_caches": drop_page_cache, "wal_files": wal_files,
+           "drop_every": drop_every, "stop_dropping": stop_dropping}
 
 
 def main(argv):

@@ -926,6 +926,8 @@ def custom_jobs(selection, name):
             _rest_of_single(job)
         if job.get("reclaim_last"):
             _reclaim_last(job)
+        if job.get("sui_trace"):
+            job["case_limit_seconds"] = store_trial_sui.CASE_SECONDS
         if job.get("fq_reads"):
             _fq_session(job)
         if job.get("window_steps"):
