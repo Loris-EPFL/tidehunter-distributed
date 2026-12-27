@@ -205,6 +205,10 @@ pub(super) struct ControlContext {
     /// Test hook: runs in the background stager before its first shard.
     #[cfg(test)]
     pub(super) before_stage_shard: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test hook: runs in the next deferred teardown after its first removal,
+    /// with no gate held.
+    #[cfg(test)]
+    pub(super) after_first_teardown_step: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test hook: parks a `ResolveLiveRecords` after its file leases exist
     /// (counters incremented) and before the token is published.
     #[cfg(test)]
@@ -2089,6 +2093,8 @@ impl ControlContext {
         let inventory = self.inventory.clone();
         let lifecycle = self.lifecycle.clone();
         let worker_pending = pending.clone();
+        #[cfg(test)]
+        let mut after_first_step = self.after_first_teardown_step.lock().take();
         match thread::Builder::new()
             .name("archive-revoker".into())
             // The gates are released after each step, so a grant or a
@@ -2110,6 +2116,10 @@ impl ControlContext {
                     }
                     drop(inventory);
                     parking_lot::MutexGuard::unlock_fair(lifecycle);
+                    #[cfg(test)]
+                    if let Some(hook) = after_first_step.take() {
+                        hook();
+                    }
                 }
             }) {
             Ok(handle) => self.archive_revoker.lock().push(handle),
