@@ -184,6 +184,8 @@ fn packed_worker_seals_withheld_groups_across_a_rollover() {
     let fixture = Fixture::new(20 * 1024);
     let mut client = fixture.writer();
     client.leased_test_no_window(8);
+    // The two held page writes fill the window.
+    client.set_packed_page_inflight(2);
     let _holds = [0, 1].map(|frame| client.leased_test_hold(HeldWrite::Frame(frame)));
     let (worker, failure) = start_worker(&fixture, client);
 

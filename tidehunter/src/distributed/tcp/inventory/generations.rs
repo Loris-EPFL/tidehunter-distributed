@@ -474,11 +474,15 @@ impl NodeInventory {
         if matches!(state, Some(EpochState::Preparing | EpochState::Active)) {
             return Ok((TrimReadiness::Blocked, "live-or-future"));
         }
+        // Files the durable root already names retired but whose acknowledgement
+        // never came: they may still be present, and the trim unlinks them.
+        let mut pending = Vec::new();
         let frontier = if state == Some(EpochState::Sealed) {
             let Some(log) = inventory.logs.get(&generation) else {
                 return Ok((TrimReadiness::Blocked, "cleanup"));
             };
             let end = log.appended_frontier();
+            pending = log.pending_file_retirements();
             Some((end, log.trim_retired_prefix(end)))
         } else {
             None
@@ -517,7 +521,12 @@ impl NodeInventory {
                 if !retired {
                     return Ok((TrimReadiness::Blocked, "durability proof"));
                 }
-                if ids.iter().any(|id| *id < end.div_ceil(file_bytes)) {
+                let unretired = |id: &u64| {
+                    let start = id.saturating_mul(file_bytes);
+                    *id < end.div_ceil(file_bytes)
+                        && !pending.iter().any(|entry| entry.start == start)
+                };
+                if ids.iter().any(unretired) {
                     return Ok((TrimReadiness::Blocked, "durability proof"));
                 }
             }
@@ -646,14 +655,6 @@ impl NodeInventory {
                             return Err(TcpError::new("injected owner crash after empty seal"));
                         }
                     }
-                    if let Some(target) = target.as_deref_mut()
-                        && let Some(log) = detached.as_ref()
-                    {
-                        let pending = log.pending_file_retirements();
-                        inventory.released(|| {
-                            super::retirement::finish_tombstones(target, log, &pending, |_| {})
-                        })?;
-                    }
                     if let Some(target) = target.as_deref_mut() {
                         let keys: Vec<_> = inventory
                             .live_bindings
@@ -673,6 +674,18 @@ impl NodeInventory {
                             inventory.set_healthy(false);
                             return Err(error);
                         }
+                    }
+                    // After the bindings: no export may name a file that goes away.
+                    if let Some(log) = detached.as_ref() {
+                        let pending = log.pending_file_retirements();
+                        let target = target.as_deref_mut();
+                        inventory.released(|| {
+                            super::retirement::finish_pending_files(target, log, &pending)
+                        })?;
+                    }
+                    #[cfg(test)]
+                    if inventory.take_trim_crash(OwnerTrimCrash::AfterPendingFiles) {
+                        return Err(TcpError::new("injected owner crash after pending files"));
                     }
                     let mut manifest = inventory.manifest.clone();
                     manifest.epochs.remove(index);

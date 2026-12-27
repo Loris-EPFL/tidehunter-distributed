@@ -68,7 +68,10 @@ pub(super) mod tests;
 
 pub use registry::LiveConnectionRegistry;
 pub(crate) use registry::RegistryMode;
-pub(crate) use sysfs::{NamespaceWatch, NamespaceWatchFactory, namespace_watch_degraded_total};
+pub(crate) use sysfs::{
+    NamespaceWatch, NamespaceWatchFactory, namespace_rescan_requests_total,
+    namespace_watch_degraded_total,
+};
 
 use inline::{InlineGate, KernelProbe};
 use registry::*;
@@ -421,15 +424,32 @@ fn error_chain_find<T: 'static + std::error::Error>(error: &io::Error) -> Option
 /// it reset), `ECONNREFUSED` (TCP, no listener or a full backlog) and `ENOMEM`
 /// (this host could not allocate the controller or its queues).
 pub(crate) fn is_refused_connect(error: &io::Error) -> bool {
-    // Two walks: `source` of an `io::Error` skips the error it wraps, so one
-    // walk from `error` would jump over the rejection's `FabricsWriteError`.
-    let errno = error_chain_find::<DefinitiveFabricsRejection>(error)
-        .and_then(|rejection| error_chain_find::<FabricsWriteError>(&rejection.cause))
-        .and_then(|write| write.cause.raw_os_error());
     matches!(
-        errno,
+        rejection_errno(error),
         Some(libc::ECONNRESET | libc::ECONNREFUSED | libc::ENOMEM)
     )
+}
+
+/// The errno of the control write behind a definitive rejection.
+fn rejection_errno(error: &io::Error) -> Option<i32> {
+    // Two walks: `source` of an `io::Error` skips the error it wraps, so one
+    // walk from `error` would jump over the rejection's `FabricsWriteError`.
+    error_chain_find::<DefinitiveFabricsRejection>(error)
+        .and_then(|rejection| error_chain_find::<FabricsWriteError>(&rejection.cause))
+        .and_then(|write| write.cause.raw_os_error())
+}
+
+/// What a write-protect connect tries again: every definitive rejection, also
+/// `EIO` (a target that could not allocate a queue answers with it), `EBUSY`
+/// and `ENODEV`. Giving up stops the owner for good, so only an errno that
+/// cannot pass by itself fails at once. An error that does not prove the
+/// controller absent is never tried again.
+pub(crate) fn is_retryable_protect_connect(error: &io::Error) -> bool {
+    is_transient_fabrics_rejection(error)
+        && !matches!(
+            rejection_errno(error),
+            Some(libc::EINVAL | libc::EACCES | libc::EPERM)
+        )
 }
 
 const REFUSED_CONNECT_FIRST_BACKOFF: Duration = Duration::from_millis(1);
@@ -446,8 +466,19 @@ const REFUSED_CONNECT_MARGIN: Duration = Duration::from_millis(10);
 /// one plus [`REFUSED_CONNECT_MARGIN`]: a connect cut by its deadline ends
 /// worker-uncertain and quarantines the controller. The last refusal is
 /// returned. Sleeps on the calling thread:
-/// no caller may hold a lock that another path needs.
+/// no caller may hold a lock that another path needs for longer than `until`
+/// allows one connect to take.
 pub(crate) fn retry_refused_connect<T>(
+    nqn: &str,
+    until: impl FnMut() -> Option<Instant>,
+    connect: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    retry_connect_while(is_refused_connect, nqn, until, connect)
+}
+
+/// [`retry_refused_connect`] for the errors that `passes` names.
+pub(crate) fn retry_connect_while<T>(
+    passes: fn(&io::Error) -> bool,
     nqn: &str,
     mut until: impl FnMut() -> Option<Instant>,
     mut connect: impl FnMut() -> io::Result<T>,
@@ -461,7 +492,7 @@ pub(crate) fn retry_refused_connect<T>(
     let mut logged = false;
     loop {
         let refusal = match result {
-            Err(error) if is_refused_connect(&error) => error,
+            Err(error) if passes(&error) => error,
             other => return other,
         };
         let Some(left) = until().and_then(|at| at.checked_duration_since(Instant::now())) else {
@@ -565,8 +596,20 @@ impl ConnectRetryWatch {
 /// Test only: mirror the production marker for injected pool rejections.
 #[cfg(test)]
 pub(crate) fn definitive_rejection_for_test() -> io::Error {
-    transient_fabrics_rejection(fabrics_connect_error(io::Error::from_raw_os_error(
-        libc::ECONNRESET,
+    definitive_rejection_of_errno_for_test(libc::ECONNRESET)
+}
+
+/// [`definitive_rejection_for_test`] with the control write's errno chosen.
+#[cfg(test)]
+pub(crate) fn definitive_rejection_of_errno_for_test(errno: i32) -> io::Error {
+    transient_fabrics_rejection(fabrics_connect_error(io::Error::from_raw_os_error(errno)))
+}
+
+/// An `EIO` control write after which a controller may still exist.
+#[cfg(test)]
+pub(crate) fn ambiguous_rejection_for_test() -> io::Error {
+    ambiguous_fabrics_failure(fabrics_connect_error(io::Error::from_raw_os_error(
+        libc::EIO,
     )))
 }
 
@@ -1394,13 +1437,28 @@ impl LiveNamespaceResolver {
     /// immediately. With a kernel watch between passes it blocks until a
     /// namespace/controller event or the operation deadline; when the watch is
     /// unavailable it rescans with exponential backoff capped at 20 ms until
-    /// the operation deadline. There is no fixed appear window.
+    /// the operation deadline. There is no fixed appear window. A disk that
+    /// stays away makes it ask the controller to scan again, see
+    /// [`NamespaceRescan`].
     fn wait_for_namespace_disk(
         &self,
         expected_nsid: u32,
         expected_uuid: [u8; 16],
         deadline: Instant,
+        watch: Option<&mut (dyn NamespaceWatch + 'static)>,
+    ) -> io::Result<(PathBuf, String)> {
+        let mut rescan = NamespaceRescan::new();
+        self.scan_until_namespace_disk(expected_nsid, expected_uuid, deadline, watch, &mut rescan)
+            .map_err(|error| rescan.explain(error))
+    }
+
+    fn scan_until_namespace_disk(
+        &self,
+        expected_nsid: u32,
+        expected_uuid: [u8; 16],
+        deadline: Instant,
         mut watch: Option<&mut (dyn NamespaceWatch + 'static)>,
+        rescan: &mut NamespaceRescan,
     ) -> io::Result<(PathBuf, String)> {
         let mut backoff = Duration::from_millis(1);
         loop {
@@ -1433,10 +1491,17 @@ impl LiveNamespaceResolver {
                 }
                 return Err(error);
             }
+            rescan.request_if_due(&self.pinned());
             match watch.as_deref_mut() {
                 Some(watch) => {
-                    watch.wait(&self.name, deadline)?;
-                    backoff = Duration::from_millis(1);
+                    let wake = rescan.wake_by(deadline);
+                    match watch.wait(&self.name, wake) {
+                        Ok(()) => backoff = Duration::from_millis(1),
+                        // The next request is due, not the deadline.
+                        Err(error)
+                            if error.kind() == io::ErrorKind::TimedOut && wake < deadline => {}
+                        Err(error) => return Err(error),
+                    }
                 }
                 None => {
                     let wait = remaining(deadline)

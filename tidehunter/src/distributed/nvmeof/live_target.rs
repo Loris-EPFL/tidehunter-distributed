@@ -14,6 +14,7 @@
 //! namespace write protection can be changed by an authorized controller.
 use super::live_connect::{
     LiveConnectTarget, LiveConnectionRegistry, LiveController, RegistryMode,
+    is_retryable_protect_connect, retry_connect_while,
 };
 use super::live_storage::LiveTargetBinding;
 use super::{LiveTargetConfig, LiveTargetStats, NvmeofTransport};
@@ -1191,7 +1192,11 @@ impl LiveTargetManager {
     /// namespaces are write-protected through the admin queue, and the single
     /// disconnect locks every namespace disk and drains its in-flight I/O
     /// before the removal, so the kernel's initial scan cannot outlive it.
-    fn commission(&mut self, bindings: &[&LiveTargetBinding]) -> io::Result<()> {
+    fn commission(
+        &mut self,
+        bindings: &[&LiveTargetBinding],
+        retry_until: Instant,
+    ) -> io::Result<()> {
         let first = bindings
             .first()
             .ok_or_else(|| invalid("empty commissioning group"))?;
@@ -1211,7 +1216,15 @@ impl LiveTargetManager {
         // Admin-only connection: another host's controller may already be
         // attached to this subsystem, so the write-protect path must not open
         // the shared namespace block device.
-        let mut controller = self.commissioning_controller(&local, &host_nqn, deadline)?;
+        // A rejected connect left no controller, so it is made again until
+        // `retry_until`, which all subsystems of one write-protect share: the
+        // fence or seal request that waits for them has one time budget.
+        let mut controller = retry_connect_while(
+            is_retryable_protect_connect,
+            &local.nqn,
+            || Some(retry_until),
+            || self.commissioning_controller(&local, &host_nqn, deadline),
+        )?;
         let checked = bindings.iter().try_for_each(|binding| {
             controller.set_read_only_member(binding.nsid, binding.uuid, deadline)
         });
@@ -1285,6 +1298,7 @@ impl LiveTargetManager {
                 .or_default()
                 .push(binding);
         }
+        let retry_until = Instant::now() + Duration::from_secs(20);
         for (nqn, group) in &by_subsystem {
             let sub = PathBuf::from("subsystems").join(nqn);
             let private_host = PathBuf::from("hosts").join(self.commissioning_host());
@@ -1325,7 +1339,7 @@ impl LiveTargetManager {
                 }
             } else {
                 let started = Instant::now();
-                match self.commission(group) {
+                match self.commission(group, retry_until) {
                     Ok(()) => {
                         self.stats.write_protect_successes =
                             self.stats.write_protect_successes.saturating_add(1);

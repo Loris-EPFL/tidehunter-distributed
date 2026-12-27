@@ -95,7 +95,29 @@ impl VersionPosition {
     /// The owner stream location ID.
     #[inline]
     pub fn location_id(&self) -> u32 {
-        (self.packed >> 45) as u32
+        Self::location_of(self.packed)
+    }
+
+    /// The location ID of an address word ([`Self::address_bits`]).
+    #[inline]
+    pub(crate) fn location_of(address_bits: u64) -> u32 {
+        (address_bits >> 45) as u32
+    }
+
+    /// The address as one word: words order by stream, then by offset.
+    #[inline]
+    pub(crate) fn address_bits(&self) -> u64 {
+        self.packed
+    }
+
+    /// This version at another address.
+    #[inline]
+    pub(crate) fn with_address(self, address_bits: u64, len: u32) -> Self {
+        Self {
+            packed: address_bits,
+            len,
+            ..self
+        }
     }
 
     /// The member frame's byte offset in its owner stream.

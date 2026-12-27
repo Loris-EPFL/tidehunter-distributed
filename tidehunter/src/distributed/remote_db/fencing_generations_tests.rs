@@ -331,6 +331,15 @@ fn trim_marker(point: TrimCrash) -> &'static str {
         TrimCrash::AfterArchiveRetireRequest => {
             "injected coordinator crash after archive retire request"
         }
+        TrimCrash::ArchiveAckTimeout | TrimCrash::StallBeforeArchiveAck => {
+            unreachable!("{point:?} injects no crash")
+        }
+        TrimCrash::AfterPartialArchiveAck => {
+            "injected coordinator crash after a partial archive acknowledgement"
+        }
+        TrimCrash::BeforeArchiveShardDelete => {
+            "injected coordinator crash before the archive shard delete"
+        }
         TrimCrash::BeforeCommit => "injected coordinator crash before trim commit",
         TrimCrash::AfterCommit => "injected coordinator crash after trim commit",
         TrimCrash::AfterOwnerAcks(_) => {

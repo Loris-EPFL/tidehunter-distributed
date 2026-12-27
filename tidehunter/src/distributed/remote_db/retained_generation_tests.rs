@@ -28,6 +28,8 @@ use crate::distributed::sui::Db;
 use crate::key_shape::{KeyShapeBuilder, KeySpaceConfig, KeyType};
 use std::ops::Range;
 
+mod live_owner_crash;
+
 // Support of the engine-level tests of this part: the leased ordinary-file
 // fixture with the proven relocation geometry, a one-key-space data set,
 // relocation passes and the stored-front accessors. `retained_generation_counter_tests`
@@ -89,9 +91,13 @@ pub(super) fn stop_marker(db: &Arc<Db>) {
 /// holds the cut back at the replay start, which is the native lag and not what
 /// the retained-generation tests exercise.
 pub(super) fn fixture_eager() -> Fixture {
+    fixture_eager_on(1)
+}
+
+fn fixture_eager_on(owners: usize) -> Fixture {
     Fixture::new_with_root(
         tempdir::TempDir::new("hybrid-retained-generation").unwrap(),
-        1,
+        owners,
         8192,
         shape(),
         32,
@@ -250,7 +256,10 @@ pub(super) fn read_back(db: &Db, label: &str, sequences: Range<u64>) {
 
 /// The owner `durable_end` the coordinator holds for a retained stream.
 pub(super) fn durable_end(db: &Db, generation: u64) -> u64 {
-    let partition = partition(db);
+    durable_end_of(db, partition(db), generation)
+}
+
+fn durable_end_of(db: &Db, partition: u32, generation: u64) -> u64 {
     db.remote_for_test()
         .write_core()
         .with_publisher(move |state| {
@@ -302,7 +311,12 @@ pub(super) fn store(db: &Db, label: &str, older: &[u64]) -> Vec<(u32, u64, u64)>
     let mut expected: Vec<(u32, u64)> = retained_generations(db)
         .into_iter()
         .chain(std::iter::once(core.epoch))
-        .map(|generation| (partition(db), generation))
+        .flat_map(|generation| {
+            core.config
+                .endpoints
+                .iter()
+                .map(move |endpoint| (endpoint.partition, generation))
+        })
         .collect();
     expected.sort_unstable();
     expected.dedup();
@@ -458,7 +472,12 @@ fn a_region_stored_by_a_later_generation_names_every_retained_generation() {
 /// keeps them, and the trim at the next open removes them. Returns the fixture
 /// with generation 2 closed.
 pub(super) fn retire_generation_one() -> (Fixture, u64, u64) {
-    let fixture = fixture_eager();
+    retire_generation_one_on(1)
+}
+
+/// [`retire_generation_one`] with the data spread over `owners`.
+pub(super) fn retire_generation_one_on(owners: usize) -> (Fixture, u64, u64) {
+    let fixture = fixture_eager_on(owners);
     let db = open(&fixture);
     let first = epoch(&db);
     fill(&db);
@@ -468,41 +487,44 @@ pub(super) fn retire_generation_one() -> (Fixture, u64, u64) {
     let second = epoch(&db);
     write_range(&db, WRITES..WRITES + EXTRA);
     store(&db, "generation 2 store", &[first]);
-    let directory = fixture
-        .owner_database_root(0)
-        .join(format!("epoch_{first:016x}"));
-    let wal_files = || -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(&directory)
-            .map(|entries| {
-                entries
-                    .map(|entry| {
-                        entry
-                            .expect("entry")
-                            .file_name()
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-                    .filter(|name| name.starts_with("wal_"))
-                    .collect()
-            })
-            .unwrap_or_default();
-        names.sort();
-        names
+    // Per owner: its directory, its partition and the stream end there.
+    let streams: Vec<(std::path::PathBuf, u32, u64)> = (0..owners)
+        .map(|node| {
+            let partition = db.remote_for_test().write_core().config.endpoints[node].partition;
+            let stream_end = durable_end_of(&db, partition, first);
+            assert!(
+                stream_end > 0,
+                "premise: generation {first} has a stream end on partition {partition}"
+            );
+            let directory = fixture
+                .owner_database_root(node)
+                .join(format!("epoch_{first:016x}"));
+            (directory, partition, stream_end)
+        })
+        .collect();
+    let wal_files = || -> Vec<(u32, u64)> {
+        let mut files = Vec::new();
+        for (directory, partition, _) in &streams {
+            for entry in std::fs::read_dir(directory).into_iter().flatten() {
+                let name = entry.expect("entry").file_name();
+                if let Some(index) = name.to_string_lossy().strip_prefix("wal_") {
+                    let index = u64::from_str_radix(index, 16)
+                        .unwrap_or_else(|error| panic!("WAL file name {name:?}: {error}"));
+                    files.push((*partition, index));
+                }
+            }
+        }
+        files.sort_unstable();
+        files
     };
     // The last file with a frame is the file of the last durable byte.
-    let stream_end = durable_end(&db, first);
-    assert!(
-        stream_end > 0,
-        "premise: generation {first} has a stream end"
-    );
-    let last_frame_file = (stream_end - 1) / FILE;
-    let frame_files = || -> Vec<String> {
+    let frame_files = || -> Vec<(u32, u64)> {
         wal_files()
             .into_iter()
-            .filter(|name| {
-                let index = u64::from_str_radix(&name["wal_".len()..], 16)
-                    .unwrap_or_else(|error| panic!("WAL file name {name}: {error}"));
-                index <= last_frame_file
+            .filter(|(partition, index)| {
+                streams
+                    .iter()
+                    .any(|(_, other, end)| other == partition && *index <= (end - 1) / FILE)
             })
             .collect()
     };
@@ -511,7 +533,7 @@ pub(super) fn retire_generation_one() -> (Fixture, u64, u64) {
         !before.is_empty(),
         "premise: generation 1 holds frame files {before:?}"
     );
-    eprintln!("stream end {stream_end}, last frame file {last_frame_file}, frame files {before:?}");
+    eprintln!("streams {streams:?}, frame files {before:?}");
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut number = 0u32;
     loop {
@@ -539,11 +561,12 @@ pub(super) fn retire_generation_one() -> (Fixture, u64, u64) {
     // The covering row is the owner durable end EXACTLY (not rounded, not
     // below): `generation_unused` compares `replay_from >= durable_end`.
     let final_rows = stored_fronts(&db);
-    assert_eq!(
-        row(&final_rows, first),
-        Some(stream_end),
-        "the older row of generation {first} is its durable end: {final_rows:?}"
-    );
+    for (_, partition, stream_end) in &streams {
+        assert!(
+            final_rows.contains(&(*partition, first, *stream_end)),
+            "the older row of generation {first} is its durable end: {final_rows:?}"
+        );
+    }
     db.wait_for_background_threads_to_finish().unwrap();
     (fixture, first, second)
 }
@@ -634,6 +657,107 @@ fn archived_file_retirement_crash_cut_and_owner_restart() {
         "generation {first} is trimmed and generation {second} stays retained"
     );
     db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// The same crash cut while the owners keep running: nothing restarts them,
+/// so the coordinator's next open has to finish the owner's pending
+/// retirement itself. With `trim_committed` a second open gets as far as the
+/// durable trim intent before it fails, which is the state that an authority
+/// is left in when the owners refuse the trim.
+fn reopen_with_running_owners(trim_committed: bool) {
+    use super::fencing_generations::TrimCrash;
+    let (fixture, first, second) = retire_generation_one();
+    let root = fixture.temp.path().join("authority");
+    let interrupted = |point| {
+        let result = RemoteDatabase::open_inner_local_fixture(
+            &root,
+            &fixture.shape,
+            fixture.config.clone(),
+            Some(OpenInterruption::Trim(point)),
+        );
+        assert!(result.is_err(), "expected the injected crash at {point:?}");
+    };
+    interrupted(TrimCrash::AfterArchiveRetireRequest);
+    if trim_committed {
+        interrupted(TrimCrash::AfterCommit);
+    }
+    let directory = fixture
+        .owner_database_root(0)
+        .join(format!("epoch_{first:016x}"));
+    assert!(directory.exists(), "premise: the owner still holds {first}");
+    for attempt in 1..=2 {
+        let db =
+            Db::open_remote_local_fixture(&root, fixture.shape.clone(), fixture.config.clone())
+                .unwrap_or_else(|error| {
+                    panic!("reopen {attempt} with the owners running: {error:?}")
+                });
+        read_back(&db, "running owners", 0..WRITES + EXTRA);
+        let retained = retained_generations(&db);
+        assert!(
+            !retained.contains(&first) && retained.contains(&second),
+            "reopen {attempt} retains {retained:?}"
+        );
+        assert!(!directory.exists(), "reopen {attempt} left {directory:?}");
+        db.wait_for_background_threads_to_finish().unwrap();
+    }
+}
+
+#[test]
+fn archived_file_retirement_crash_cut_reopens_with_running_owners() {
+    reopen_with_running_owners(false);
+}
+
+#[test]
+fn a_failed_owner_trim_of_a_pending_retirement_heals_at_the_next_open() {
+    reopen_with_running_owners(true);
+}
+
+/// An acknowledgement whose budget is spent leaves the generation for a later
+/// open instead of failing this one.
+#[test]
+fn an_unacknowledged_archive_retirement_defers_the_trim() {
+    let (fixture, first, _second) = retire_generation_one();
+    let root = fixture.temp.path().join("authority");
+    let deferred = RemoteDatabase::open_inner_local_fixture(
+        &root,
+        &fixture.shape,
+        fixture.config.clone(),
+        Some(OpenInterruption::Trim(
+            super::fencing_generations::TrimCrash::ArchiveAckTimeout,
+        )),
+    );
+    match deferred {
+        Ok(db) => drop(db),
+        Err(error) => panic!("an unacknowledged retirement failed the open: {error}"),
+    }
+    let directory = fixture
+        .owner_database_root(0)
+        .join(format!("epoch_{first:016x}"));
+    assert!(directory.exists(), "the deferred open trimmed {first}");
+    let db = Db::open_remote_local_fixture(&root, fixture.shape.clone(), fixture.config.clone())
+        .expect("the next open finishes the retirement");
+    read_back(&db, "after the deferral", 0..WRITES + EXTRA);
+    assert!(!directory.exists(), "the next open left {directory:?}");
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// Open descriptors and mappings of unlinked files below `directory`: the
+/// space that an unlink did not give back.
+pub(super) fn held_deleted_files(directory: &std::path::Path) -> Vec<String> {
+    let prefix = directory.to_str().expect("UTF-8 test path");
+    let mut held: Vec<String> = std::fs::read_dir("/proc/self/fd")
+        .expect("open descriptors")
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .map(|target| target.to_string_lossy().into_owned())
+        .collect();
+    held.extend(
+        std::fs::read_to_string("/proc/self/maps")
+            .expect("mappings")
+            .lines()
+            .map(str::to_owned),
+    );
+    held.retain(|line| line.contains(prefix) && line.ends_with("(deleted)"));
+    held
 }
 
 fn retained_generations(db: &Db) -> Vec<u64> {

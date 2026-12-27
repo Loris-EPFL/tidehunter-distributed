@@ -217,7 +217,13 @@ pub(crate) struct TableInner {
     /// fail the database). The pass takes this lock first and holds it to the
     /// end, so a concurrent caller waits and then runs its own pass on the
     /// fresh stored cut. Lock order: `pass` -> cut latch -> `region`. Cold path.
-    pass: Mutex<()>,
+    ///
+    /// The value is set from a pass's drain of the owner queues until its
+    /// region is stored, and stays set if it does not get there: the queues no
+    /// longer hold what lies below that cut. A later store under a lower cut (a
+    /// held checkpoint) would start replay above batches its region does not
+    /// cover, so none may run; the reopen replays from the stored region.
+    pass: Mutex<bool>,
     /// Test hook: park a pass after it chose its head, to prove single-flight.
     #[cfg(test)]
     pass_pause: Mutex<
@@ -538,7 +544,7 @@ impl HybridTable {
             opened_stored_head,
             region_loaded: region.is_some(),
             region_load_ns,
-            pass: Mutex::new(()),
+            pass: Mutex::new(false),
             #[cfg(test)]
             pass_pause: Mutex::new(None),
             cuts,
@@ -775,9 +781,17 @@ impl TableInner {
         debug_assert!(attached, "owner lanes attached twice");
     }
 
-    /// The single-flight lock of the snapshot pass.
-    pub(crate) fn pass_lock(&self) -> &Mutex<()> {
+    /// The single-flight lock of the snapshot pass; its value is set while the
+    /// owner queues are drained to a cut no stored region names.
+    pub(crate) fn pass_lock(&self) -> &Mutex<bool> {
         &self.pass
+    }
+
+    /// Stops the database after a store failed between its drain and its
+    /// region, as native stops on a failed store.
+    pub(crate) fn fail_drained_store(&self, error: &LocalDbError) {
+        let error = DbError::Io(std::io::Error::other(error.message().to_owned()));
+        self.health.record_error(BackgroundThread::Snapshot, &error);
     }
 
     /// Test hook: park the next pass after it chose its head. Returns

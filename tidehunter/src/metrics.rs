@@ -312,6 +312,17 @@ pub struct Metrics {
     /// region and reclaimed the WAL below its end, or below the control
     /// region's replay position when that is lower.
     pub relocation_stripes: MetricIntCounter,
+    /// Index entries that a relocation stripe in log order found below its
+    /// target and had no copy for. Their stream keeps its start.
+    #[cfg(feature = "experimental-distributed")]
+    pub relocation_unmet_survivors: MetricIntCounter,
+    /// Relocation stripes copied in key order because they had more survivors
+    /// than the list for log order holds.
+    #[cfg(feature = "experimental-distributed")]
+    pub relocation_key_order_stripes: MetricIntCounter,
+    /// Sealed WAL files of the distributed backend the owners accepted to
+    /// delete once relocation moved their live records.
+    pub wal_retired_files: MetricIntCounter,
     pub relocation_terminal_position: MetricIntGauge,
     /// Bytes of live records in each side WAL (`wal` label) below its tail
     /// file, as counted by the last relocation run.
@@ -352,6 +363,9 @@ pub struct Metrics {
     #[cfg(any(test, feature = "experimental-distributed"))]
     memory_gauges: OnceLock<MemoryGauges>,
 
+    /// Estimated memory per `(ks, kind)`. `("relocation", "log_order")` is the
+    /// list of the distributed relocation stripe in progress: 40 bytes per
+    /// survivor, at most 640 MiB, zero between stripes.
     pub memory_estimate: MetricIntGaugeVec,
     pub value_cache_size: MetricIntGaugeVec,
     pub pending_table_len: MetricIntGaugeVec,
@@ -747,6 +761,15 @@ impl Metrics {
 
             relocation_target_position: gauge!("relocation_target_position", registry, enabled),
             relocation_stripes: counter!("relocation_stripes", registry, enabled),
+            #[cfg(feature = "experimental-distributed")]
+            relocation_unmet_survivors: counter!("relocation_unmet_survivors", registry, enabled),
+            #[cfg(feature = "experimental-distributed")]
+            relocation_key_order_stripes: counter!(
+                "relocation_key_order_stripes",
+                registry,
+                enabled
+            ),
+            wal_retired_files: counter!("wal_retired_files", registry, enabled),
             relocation_terminal_position: gauge!("relocation_terminal_position", registry, enabled),
             side_wal_live_bytes: gauge_vec!("side_wal_live_bytes", &["wal"], registry, enabled),
             side_wal_file_bytes: gauge_vec!("side_wal_file_bytes", &["wal"], registry, enabled),
