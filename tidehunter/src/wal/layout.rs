@@ -25,6 +25,11 @@ pub struct WalLayout {
     /// shared one between unrelated address spaces. Not used for on-disk
     /// file naming — that stays on `kind`.
     pub label: String,
+    /// Advise `MADV_RANDOM` on the fragment mappings, so that a page fault
+    /// reads the faulted page and no more, and copy whole frames with `pread`.
+    /// The descriptor's `POSIX_FADV_RANDOM` does not reach page faults. Off on
+    /// the single-node engine.
+    pub random_maps: bool,
 }
 
 impl WalLayout {
@@ -153,6 +158,7 @@ impl WalLayout {
             direct_io: false,
             kind: WalKind::Replay,
             label: WalKind::Replay.name().to_string(),
+            random_maps: false,
         }
     }
 }
@@ -175,6 +181,7 @@ fn test_first_in_frag() {
         wal_file_size: 1024,
         kind: WalKind::Replay,
         label: WalKind::Replay.name().to_string(),
+        random_maps: false,
     };
 
     assert_eq!(0, layout.first_in_frag(MapId::new(0)));
@@ -192,6 +199,7 @@ fn test_wal_file_range() {
         wal_file_size: 8192,
         kind: WalKind::Replay,
         label: WalKind::Replay.name().to_string(),
+        random_maps: false,
     };
 
     // File 0 should contain positions 0..8192

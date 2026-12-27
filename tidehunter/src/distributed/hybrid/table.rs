@@ -79,7 +79,6 @@ use crate::large_table::{
     CellUpdateError, GetResult, LargeTable, LevelStamp, Loader, PendingBatchOp, SnapshotEntryData,
 };
 use crate::metrics::{Metrics, TimerExt};
-use crate::wal::layout::WalKind;
 use crate::wal::position::{IndexCut, IndexEntryKind, IndexPosition, WalPosition};
 use crate::wal::tracker::SharedLastProcessed;
 use crate::wal::{Wal, WalRandomRead};
@@ -371,7 +370,7 @@ impl HybridTable {
         let health = Arc::new(BackgroundHealth::default());
         let index_wal = Wal::open_with_background_health(
             dir,
-            native_config.wal_layout(WalKind::Index),
+            config.index_wal_layout(),
             metrics.clone(),
             health.clone(),
         )
