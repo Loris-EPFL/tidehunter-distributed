@@ -84,6 +84,21 @@
         "C65536-garnet": {"store": "Garnet", "transport": "TCP", "series": "garnet", "use": ["callers", "batches", "sizes"], "marks": ["no disk cleaning (compaction none; garnet#2510)", "smaller data set (240 GB)"]}
       }
     },
+    "out-maerospike-1k-2326": {
+      "why": "Aerospike 1 KiB, 3 rounds, 0 errors",
+      "cases": {
+        "C1024-aerospike": {"store": "Aerospike", "transport": "TCP", "series": "aerospike", "use": ["callers", "batches", "sizes"], "marks": ["page cache (direct-files false)"]}
+      }
+    },
+    "out-mkvrocks-large-2304": {
+      "why": "Kvrocks 16 and 64 KiB, value files off and on, 3 rounds, 0 errors; writes differ strongly between rounds",
+      "cases": {
+        "C16384-kvrocks": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks", "use": ["callers", "batches", "sizes"], "marks": ["no value files"]},
+        "C16384-kvrocks-blob": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks-blob", "use": ["callers", "batches", "sizes"], "marks": ["value files"]},
+        "C65536-kvrocks": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks", "use": ["callers", "batches", "sizes"], "marks": ["no value files", "smaller data set (240 GB)"]},
+        "C65536-kvrocks-blob": {"store": "Kvrocks", "transport": "TCP", "series": "kvrocks-blob", "use": ["callers", "batches", "sizes"], "marks": ["value files", "smaller data set (240 GB)"]}
+      }
+    },
     "out-mvalkey-1449": {
       "why": "Valkey over RDMA 4 KiB complete (4574ebfa), 2 processes per server, 3 rounds, 0 errors; mixed-c16-r1 was paused by the watcher",
       "cases": {
