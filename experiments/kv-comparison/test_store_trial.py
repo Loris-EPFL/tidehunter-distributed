@@ -278,6 +278,22 @@ class Memory(unittest.TestCase):
         self.assertIn("host 1", problems[0])
         self.assertEqual(store_trial_case.memory_problems([(0, 80 * 1024, row)]), [])
 
+    def test_the_window_is_the_smallest_with_most_of_the_gain_and_no_longer_tail(self):
+        def arm(window, rate, p999):
+            return [{"name": f"write-c16-60s-win{window}-r{repeat}", "succeeded": rate * repeat // 2,
+                     "exposure_ns": 10**9,
+                     "distributions": {"write": {"api": {"success": {"p999_upper_bound_ns": p999}}}}}
+                    for repeat in (1, 2, 3)]
+
+        def chosen(**arms):
+            return store_trial_case.window_choice(
+                {window: arm(window, *arms[f"w{window}"]) for window in (2, 4, 8, 15)})["chosen"]
+
+        self.assertEqual(chosen(w2=(1000, 10), w4=(1140, 10), w8=(1150, 10), w15=(1150, 10)), 4)
+        self.assertEqual(chosen(w2=(1000, 10), w4=(1100, 10), w8=(1200, 12), w15=(1200, 10)), 8)
+        self.assertEqual(chosen(w2=(1000, 10), w4=(1100, 10), w8=(1200, 13), w15=(1200, 20)), 4)
+        self.assertEqual(chosen(w2=(1000, 10), w4=(1050, 10), w8=(1080, 10), w15=(1090, 10)), 2)
+
     def test_the_pinned_client_takes_whole_cores_of_the_first_node(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

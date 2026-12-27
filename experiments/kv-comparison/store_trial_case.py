@@ -784,6 +784,40 @@ def device_reads(samples, names):
     return found
 
 
+def window_choice(arms):
+    """The write window of the final rows from `{window: [cells]}`. A cell's
+    value is the median of its repeats; an arm's gain is the geometric mean of
+    its rates over the window 2 arm's. The smallest window with at least 90% of
+    the best gain, whose p99.9 is nowhere more than 25% above the window 4
+    arm's; the engine's 2 when no arm gains 10%. 256-caller cells, run once,
+    do not count."""
+    def medians(cells, value):
+        found = {}
+        for cell in cells:
+            name = re.sub(r"-win\d+-r\d+$", "", cell["name"])
+            if "c256" not in name:
+                found.setdefault(name, []).append(value(cell))
+        return {name: sorted(values)[len(values) // 2] for name, values in found.items()}
+
+    def slowest(cell):
+        return max(ops["api"]["success"]["p999_upper_bound_ns"]
+                   for ops in cell["distributions"].values())
+
+    rates = {window: medians(cells, lambda c: c["succeeded"] * 1e9 / c["exposure_ns"])
+             for window, cells in arms.items()}
+    tails = {window: medians(cells, slowest) for window, cells in arms.items()}
+    gains = {window: geometric_mean(found[name] / rates[2][name] for name in found) - 1
+             for window, found in rates.items()}
+    best = max(gains.values())
+    chosen = 2
+    if best >= 0.1:
+        chosen = next((window for window in sorted(gains)
+                       if gains[window] >= 0.9 * best
+                       and all(tails[window][name] <= 1.25 * tails[4][name] for name in tails[4])),
+                      4)
+    return {"chosen": chosen, "gains": gains, "rates": rates, "p999_ns": tails}
+
+
 def rates_by_cell(found, arm):
     """Calls per second of each cell of an arm's session, the mean of its
     repeats, by the cell's name without the arm and repeat."""
@@ -1315,6 +1349,7 @@ def run_case(controller, job, api_module):
         worker_scores = {}
         variant_scores = {}
         link_rates, link_settings, stalled_arms, chosen_link = {}, {}, set(), None
+        window_cells = {}
         own_settings = job.get("settings_override", {})
         for again in job.get("rereads", ()):
             if (only := again.get("only_if_stalled")) and only not in stalled_arms:
@@ -1327,6 +1362,14 @@ def run_case(controller, job, api_module):
                     print(f"store-trial {job['case_id']}: no queueing arm is 10% above the "
                           f"image's: {again['queues']} is not run", flush=True)
                     continue
+            if again.get("window_pick"):
+                if "window" not in receipt:
+                    receipt["window"] = window_choice(window_cells)
+                    print(f"store-trial {job['case_id']}: write window "
+                          f"{receipt['window']['chosen']} of {receipt['window']['gains']}", flush=True)
+                again = {**again, "remote_overrides": {
+                    **again.get("remote_overrides", {}),
+                    "target_inflight": receipt["window"]["chosen"]}}
             if (bound := again.get("index_maps")) is not None:
                 again = {**again, "remote_overrides": {**again.get("remote_overrides", {}),
                                                        "index": {"max_index_maps": bound}}}
@@ -1467,6 +1510,8 @@ def run_case(controller, job, api_module):
             cells += found
             planned += [cell["name"] for cell in found]
             sound = not (over or failed)
+            if (window := again.get("window_arm")) and sound:
+                window_cells.setdefault(window, []).extend(found)
             if job.get("worker_sweep") and isinstance(again.get("server_config"), dict) and found and sound:
                 worker_scores[again["server_config"]["workers"]] = geometric_mean(
                     cell["succeeded"] * 1e9 / cell["exposure_ns"]

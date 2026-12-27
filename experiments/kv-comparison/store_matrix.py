@@ -296,6 +296,35 @@ def _tidehunter_window_writes():
              [store_trial.RECENT_READ], {"window_steps": True, "no_read_arms": True}, ()),)
 
 
+# The window of the final TideHunter rows, picked in `max-tidehunter` before its
+# matrix: the engine's 2 as the base and three arms (16 writes of 4 MiB do not
+# fit the engine's 64 MiB of page writes), each three times in rotated order,
+# with one byte budget for all.
+WINDOW_PICK_ARMS = (2, 4, 8, 15)
+WINDOW_PICK_BYTES = 32 * 1024**2
+
+
+def window_pick_sessions():
+    """Bare reopens without relocation, short write cells; the arm's first
+    session also writes with 256 callers. `store_trial_case.window_choice`
+    reads them."""
+    cell = store_trial._cell
+    cells = [cell("write", 16, 60), cell("write", 64, 60), cell("write", 16, 60, batch=16)]
+    sessions = []
+    for repeat in range(1, 4):
+        order = WINDOW_PICK_ARMS[repeat - 1:] + WINDOW_PICK_ARMS[:repeat - 1]
+        for window in order:
+            own = cells + ([cell("write", 256, 60)] if repeat == 1 else [])
+            sessions.append({
+                "archive_io_queues": None, "queues": f"win{window}-{repeat}", "relocation": None,
+                "unverified": True, "window_arm": window,
+                "remote_overrides": {"target_inflight": window,
+                                     "live_nvme": {"max_inflight_bytes": WINDOW_PICK_BYTES}},
+                "cells": [{**found, "name": f"{found['name']}-win{window}-r{repeat}"}
+                          for found in own]})
+    return sessions
+
+
 def _window_steps(job):
     """One reopened session per arm and per memory cell, relocation on as
     beside the matrix's writes, and a last one whose read-back proves every
