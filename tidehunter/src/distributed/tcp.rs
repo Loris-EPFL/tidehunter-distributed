@@ -1435,6 +1435,7 @@ impl StorageNode {
             live_control_gate: Mutex::new(()),
             archive_revoker: Mutex::new(Vec::new()),
             failed_archive_revoke: Mutex::new(Vec::new()),
+            deferred_archive_revoke: Mutex::new(Vec::new()),
             archive_stager: Mutex::new(Vec::new()),
             failed_archive_stage: Mutex::new(None),
             archive_stager_epoch: Arc::new(Mutex::new(None)),
@@ -1861,6 +1862,12 @@ impl StorageNode {
     #[cfg(test)]
     pub(crate) fn set_archive_revoker_for_test(&self, handle: control::ArchiveRevokerHandle) {
         self.control_context.archive_revoker.lock().push(handle);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn archive_revoker_finished_for_test(&self) -> bool {
+        let handles = self.control_context.archive_revoker.lock();
+        handles.iter().all(|handle| handle.is_finished())
     }
 
     #[cfg(test)]

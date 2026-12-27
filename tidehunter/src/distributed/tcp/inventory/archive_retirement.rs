@@ -460,12 +460,17 @@ impl NodeInventory {
                 .into_iter()
                 .filter(|entry| entry.start == start)
                 .collect();
-            inventory
-                .released(|| log.unlink_pending_retirements(&pending_entries))
-                .map_err(TcpError::component)?;
             let target = target_slot.as_mut().ok_or_else(|| {
                 TcpError::new("archive retirement requires a configured live target")
             })?;
+            // A superseded subsystem that waits for the deferred teardown can
+            // still export the victim.
+            inventory
+                .released(|| target.revoke_unpublished_file(&log.wal_file_path(start)))
+                .map_err(TcpError::component)?;
+            inventory
+                .released(|| log.unlink_pending_retirements(&pending_entries))
+                .map_err(TcpError::component)?;
             inventory
                 .released(|| {
                     super::retirement::finish_tombstones(target, &log, &pending_entries, |_| {})
