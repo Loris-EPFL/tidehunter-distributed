@@ -51,6 +51,9 @@ use super::loader::{
     validate_blob_tag,
 };
 use super::location::LocationTable;
+#[cfg(test)]
+use super::pacing::SavePaceTest;
+use super::pacing::{PaceSignals, WriterLoad};
 use super::position::VersionPosition;
 use super::region::{
     HybridControlRegion, HybridRegionStore, MAX_REGION_STREAMS, OlderStream, StreamFront,
@@ -89,11 +92,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tidehunter_sync_core::pending::{DirtyFlag, DirtyQueue};
 
 /// The live-read cut of `native` visibility: above every real version, in
@@ -255,6 +258,12 @@ pub(crate) struct TableInner {
     /// generation, so a non-zero value is a broken invariant that stays
     /// visible instead of silently dropping the row. Relaxed: diagnostic only.
     older_rows_without_end: AtomicU64,
+    /// The writer signal of paced cleanup saves, set by the snapshot thread's
+    /// samples. A hint that publishes no data: `Relaxed`.
+    writers_busy: AtomicBool,
+    /// See [`SavePaceTest`].
+    #[cfg(test)]
+    save_pace_test: Mutex<Option<SavePaceTest>>,
     /// Event-driven promotion threads, one per mutex shard, registered by the
     /// opener (native `Db::pending_promotion_threads`). `len()` is the shard
     /// count publication hashes against.
@@ -549,6 +558,9 @@ impl HybridTable {
             drop_cells_floor: CutFront::new(<BatchVersion as IndexCut>::NONE),
             relocation_floor: CutFront::new(<BatchVersion as IndexCut>::NONE),
             older_rows_without_end: AtomicU64::new(0),
+            writers_busy: AtomicBool::new(false),
+            #[cfg(test)]
+            save_pace_test: Mutex::new(None),
             pending_promotion_threads: (0..config.num_pending_promotion_threads.max(1))
                 .map(|_| OnceLock::new())
                 .collect(),
@@ -655,6 +667,7 @@ impl HybridTable {
     pub(crate) fn snapshot_for_relocation_with(
         &self,
         q: BatchVersion,
+        pace: Option<&PaceSignals<'_>>,
         older: &[OlderStream],
         durable_ends: &[(u32, &AtomicU64)],
         durable: impl FnOnce(BatchVersion) -> Result<bool, LocalDbError>,
@@ -673,6 +686,7 @@ impl HybridTable {
         snapshot::rebuild_control_region_for_scan(
             self,
             q,
+            pace,
             promotion_cut,
             older,
             durable_ends,
@@ -686,7 +700,7 @@ impl HybridTable {
         &self,
         q: BatchVersion,
     ) -> Result<StoredSnapshot, LocalDbError> {
-        self.snapshot_for_relocation_with(q, &[], &[], |_| Ok(true))
+        self.snapshot_for_relocation_with(q, None, &[], &[], |_| Ok(true))
     }
 }
 
@@ -1013,6 +1027,21 @@ impl TableInner {
     /// byte cadence (A26/A27).
     pub(crate) fn value_bytes(&self) -> u64 {
         self.cuts.bytes()
+    }
+
+    /// Takes one sample of the writer signal for paced cleanup saves.
+    pub(crate) fn sample_writer_load(&self, load: &mut WriterLoad) {
+        let busy = load.sample(Instant::now(), self.value_bytes());
+        self.writers_busy.store(busy, Ordering::Relaxed);
+    }
+
+    pub(crate) fn writers_busy(&self) -> bool {
+        self.writers_busy.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_pace_test(&self) -> parking_lot::MutexGuard<'_, Option<SavePaceTest>> {
+        self.save_pace_test.lock()
     }
 
     #[cfg(test)]

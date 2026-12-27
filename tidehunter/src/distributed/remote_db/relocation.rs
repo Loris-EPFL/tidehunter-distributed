@@ -357,11 +357,13 @@ pub(super) fn stripe_plan(spans: &[StripeSpan], range: u64) -> Vec<(u32, u64, u6
 }
 
 impl ConcurrentRemoteDatabase {
-    /// Ends every durable wait of a relocation pass whose cancel flag is set.
+    /// Ends every durable wait and save pause of a relocation pass whose cancel
+    /// flag is set.
     pub(crate) fn wake_relocation_waits(&self) {
         if let Some(cut) = self.write_core().durable_cut.get() {
             cut.wake_waiters();
         }
+        self.write_core().save_pause.wake();
     }
 
     /// One production pass, and the one verdict on its failure. A failure that
@@ -710,7 +712,7 @@ impl ConcurrentRemoteDatabase {
                 forced,
                 promotion_cut,
                 ..
-            } = core.snapshot_table_for_relocation(q, cancel)?;
+            } = core.snapshot_table_for_stripe(q, cancel)?;
             // The store is usable only when its cut covers the scan cut
             // (Amendment 13a) and every re-point is in a blob it names; a write
             // of another cell during the store does not count. The

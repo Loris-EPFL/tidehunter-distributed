@@ -339,6 +339,8 @@ pub(in crate::distributed::remote_db) struct WriteCore {
     /// Reasons of a deferred store already logged, one bit each. Relaxed: it
     /// only limits the log.
     pub(crate) store_deferrals_logged: AtomicU8,
+    /// Where a paced cleanup save waits; a relocation cancel wakes it.
+    pub(crate) save_pause: crate::distributed::hybrid::pacing::PauseGate,
     /// True while a relocation pass runs. The snapshot cadence thread reads it
     /// to turn off the byte trigger (native `Db::relocation_running`): the
     /// pass's own copies advance the owner tails. The flag only selects the
@@ -453,6 +455,7 @@ impl WriteCore {
             retirement_warned: AtomicBool::new(false),
             store_deferrals: AtomicU64::new(0),
             store_deferrals_logged: AtomicU8::new(0),
+            save_pause: Default::default(),
             relocation_running: AtomicBool::new(false),
             retirement_missing_rows: AtomicU64::new(0),
             retirement_busy_replies: AtomicU64::new(0),

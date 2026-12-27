@@ -35,6 +35,7 @@
 //! Everything after the pass-1 barrier is cold: it runs once per
 //! `snapshot_written_bytes` or hour, never on a put or a get.
 
+use super::pacing::{PaceSignals, SavePace, WriterLoad};
 use super::region::{
     HybridControlRegion, MAX_REGION_STREAMS, OlderStream, StreamFront, max_region_cells,
     older_replay_from, snapshot_due, stale_threshold,
@@ -113,6 +114,11 @@ pub(crate) fn spawn_snapshot_thread(
     // region's `replay_from`; every completed pass resets it to that pass's
     // `replay_from`.
     let mut stored = db.upgrade().map_or(0, |db| db.owner_stream_tail_bytes());
+    // Only paced cleanup saves read the writer signal.
+    let mut load = db
+        .upgrade()
+        .filter(|db| db.paces_cleanup_save())
+        .map(|_| WriterLoad::default());
     thread::Builder::new()
         .name("hybrid-snapshot".to_owned())
         .spawn(move || {
@@ -127,6 +133,11 @@ pub(crate) fn spawn_snapshot_thread(
                         return;
                     }
                     thread::sleep(config.poll);
+                    if let Some(load) = &mut load
+                        && let Some(db) = db.upgrade()
+                    {
+                        db.sample_writer_load(load);
+                    }
                 }
                 let Some(db) = db.upgrade() else {
                     return;
@@ -227,6 +238,7 @@ pub(crate) fn rebuild_control_region(
     rebuild(
         table,
         force_store.then_some(scan_cut),
+        None,
         promotion_cut,
         older,
         durable_ends,
@@ -235,10 +247,12 @@ pub(crate) fn rebuild_control_region(
 }
 
 /// The forced store that covers a relocation stripe: [`rebuild_control_region`]
-/// with the pass's scan cut, which may be below the flush frontier.
+/// with the pass's scan cut, which may be below the flush frontier. With
+/// `pace`, its flush pass is spread over time (`super::pacing`).
 pub(crate) fn rebuild_control_region_for_scan(
     table: &HybridTable,
     scan_cut: BatchVersion,
+    pace: Option<&PaceSignals<'_>>,
     promotion_cut: BatchVersion,
     older: &[OlderStream],
     durable_ends: &[(u32, &AtomicU64)],
@@ -247,6 +261,7 @@ pub(crate) fn rebuild_control_region_for_scan(
     rebuild(
         table,
         Some(scan_cut),
+        pace,
         Some(promotion_cut),
         older,
         durable_ends,
@@ -258,6 +273,7 @@ pub(crate) fn rebuild_control_region_for_scan(
 fn rebuild(
     table: &HybridTable,
     forced: Option<BatchVersion>,
+    pace: Option<&PaceSignals<'_>>,
     promotion_cut: Option<BatchVersion>,
     older: &[OlderStream],
     durable_ends: &[(u32, &AtomicU64)],
@@ -323,11 +339,24 @@ fn rebuild(
     // stripe, and flushes whatever its age every cell behind the scan cut or
     // with an unwritten re-point.
     let threshold = stale_threshold(table.value_bytes(), config.snapshot_unload_threshold);
-    let alive_bytes = match forced {
-        Some(scan_cut) => {
+    let alive_bytes = match (forced, pace) {
+        (Some(scan_cut), Some(signals)) => {
+            // No row or region lock is held while it pauses; a cancelled pass
+            // stores nothing and leaves no flush pending.
+            let mut pace = SavePace::new(table, signals);
+            large_table.flush_for_relocation_in_chunks(
+                loader,
+                &layout,
+                threshold,
+                scan_cut,
+                pace.chunk_cells(),
+                |cells_left, chunk_time| pace.pause(cells_left, chunk_time),
+            )?
+        }
+        (Some(scan_cut), None) => {
             large_table.flush_and_accumulate_for_relocation(loader, &layout, threshold, scan_cut)
         }
-        None => large_table.flush_and_accumulate(loader, &layout, threshold),
+        (None, _) => large_table.flush_and_accumulate(loader, &layout, threshold),
     };
     large_table.flusher.barrier();
     #[cfg(test)]
