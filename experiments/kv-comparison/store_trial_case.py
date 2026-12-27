@@ -1795,7 +1795,8 @@ def run_case(controller, job, api_module):
         if problems:
             raise RuntimeError("; ".join(problems))
         restart = job.get("restart_test")
-        if restart:
+        ladders = max_run and job.get("ladders")
+        if restart or ladders:
             # A server that does not come back must not take the results with it.
             try:
                 controller.export_cell(job["case_id"], "before-restart", 0,
@@ -1823,6 +1824,40 @@ def run_case(controller, job, api_module):
                 restart = None
                 receipt["restart_test"] = {"status": "INCOMPLETE: not run",
                                            "skipped": "a server did not survive the default rewrite"}
+        ladder_run, ladder_failure = None, None
+        if ladders:
+
+            def pending_check():
+                """The faster of `max_pending_batches` 128 and 512, by writes at
+                512 to 64 callers; one off-CPU sample under each."""
+                found = {}
+                for pending in store_trial_max.PENDING_CHECK:
+                    again = store_trial_max.check_session(pending)
+                    sampled = []
+
+                    def tick(result, name=again["queues"]):
+                        if not sampled and measuring(result):
+                            sampled.append(name)
+                            receipt.setdefault("off_cpu", {})[name] = hosts.call(
+                                -1, "off_cpu", delay=5, seconds=1, timeout=300)
+                        each_row(result)
+
+                    found[pending] = reread(controller, job, again, options, floors,
+                                            directory / f"reread-a{again['queues']}",
+                                            api_module.environment(controller.config), tick,
+                                            raise_client_memory)
+                scores = {pending: geometric_mean(
+                    cell["succeeded"] * 1e9 / cell["exposure_ns"]
+                    for cell in rows if cell.get("exposure_ns")) for pending, rows in found.items()}
+                chosen = max(scores, key=scores.get)
+                receipt["pending_check"] = {"puts_per_second_geometric_mean": scores,
+                                            "chosen": chosen, "cells": found}
+                controller.export_cell(job["case_id"], "pending-check", 0, receipt["pending_check"])
+                return chosen
+
+            ladder_run, ladder_failure = store_trial_max.ladder_run(
+                controller, job, hosts, options, directory, api_module, receipt, judge_memory,
+                raise_client_memory, pending_check)
         if restart:
             import store_trial_restart
             settings = job["max_throughput"]
@@ -1832,6 +1867,10 @@ def run_case(controller, job, api_module):
                 directory, api_module, receipt)
         if max_run:
             max_run.verdict()
+        if ladder_failure:
+            raise ladder_failure
+        if ladder_run:
+            ladder_run.verdict()
         receipt["status"] = "completed"
     except BaseException as error:
         failure = error

@@ -1060,23 +1060,20 @@ class GainCaseTest(unittest.TestCase):
 
 
 class ManyCallers(unittest.TestCase):
-    def test_direct_dispatch_gives_every_caller_a_client_shard(self):
-        job, = store_matrix.custom_jobs(next_fleet_campaign.TRIAL, "max-loads-tidehunter")
-        names = [cell["name"] for again in job["rereads"] for cell in again["cells"]]
-        self.assertEqual(len(names), len(set(names)))
-        found = {}
-        for again in job["rereads"]:
+    def test_the_pending_check_gives_every_caller_a_client_shard(self):
+        job = {"case_id": "c", "key_namespace_hex": "0" * 32, "keys": 1000, "value_size": 4096,
+               "backend": "tidehunter", "store": "tidehunter"}
+        for pending in store_trial_max.PENDING_CHECK:
+            again = store_trial_max.check_session(pending)
             execution = store_trial_case.client_config(
-                {**job, "key_namespace_hex": "0" * 32,
-                 "client_shards": again.get("client_shards")}, {}, "0" * 40, 600,
+                {**job, "client_shards": again["client_shards"]}, {}, "0" * 40, 600,
                 again["cells"])["execution"]
             largest = max(cell["concurrency"] for cell in again["cells"])
             # The client refuses more shards than its concurrency, and a cell
             # with more callers than its queue holds.
+            self.assertEqual(execution["client_shards"], largest)
             self.assertLessEqual(execution["client_shards"], execution["concurrency"])
             self.assertLessEqual(largest, execution["queue_capacity"])
-            found[again["queues"]] = execution["client_shards"]
-        self.assertEqual(found, {"pending128": 512, "pending512": 512})
 
     def test_long_waits_are_summed_by_thread_kind_and_stack(self):
         lines = [

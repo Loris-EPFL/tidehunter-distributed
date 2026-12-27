@@ -615,7 +615,7 @@ class MaxRun:
     cells, `writes()` after them, which ends with a read of every key."""
 
     def __init__(self, controller, job, hosts, options, directory, api_module, receipt,
-                 judge_memory, before_writes):
+                 judge_memory, before_writes, name="max"):
         settings = job["max_throughput"] if isinstance(job["max_throughput"], dict) else {}
         if settings.keys() & {"seconds", "fixed_seconds", "common_rates"} and "test_limits" not in job:
             raise ValueError("only a rehearsal changes the cells")
@@ -646,11 +646,12 @@ class MaxRun:
         self.records = {load.name: [] for load in (*LOADS, *FIXED)}
         self.sessions = 0
         self.exported = 0
+        self.name = name
         # The kinds of load this case was asked for, by `reads()` and `writes()`.
         self.asked = set()
         self.report = {"rule": RULE, "notes": [zipf_note(kind), *NOTES], "loads": {}, "fixed": {},
                        "cells": [], "errors": []}
-        receipt["max_throughput"] = self.report
+        receipt["max_throughput" if name == "max" else name] = self.report
 
     def reads(self):
         self.asked.add("read")
@@ -741,7 +742,7 @@ class MaxRun:
     def _open(self, cells):
         """A new session over `cells`, its directory, processes and machines."""
         self.sessions += 1
-        directory = self.directory / f"max-{self.sessions}"
+        directory = self.directory / f"{self.name}-{self.sessions}"
         directory.mkdir()
         config = self._config(directory, cells)
         machines = [two_clients.Machine([], self.controller.config["binary"], directory / f"p{index}")
@@ -927,18 +928,54 @@ CASES = {
     # Filled with single puts as `tikv-two`: its group16 keys were not written
     # in one batch.
     "tikv": ("tikv", {"preload_batch": None, "settings_override": {"server.grpc-concurrency": 12}}),
-    # TideHunter's client is one process: its ladders and latency loads (512
-    # callers) are the `max-loads-*` cases, which wait for the fix of the drop
-    # above 64 callers. Here only the loads of 64 callers stay.
-    "tidehunter": ("tidehunter", {"max_throughput": {
-        "loads": [], "fixed": ["zipf-get1", "zipf-mixed"]}}),
-    "tidehunter-tcp": ("tidehunter-tcp", {"client_link": {"nvme_tcp_wq_unbound": True},
-                                          "max_throughput": {
-                                              "loads": [], "fixed": ["zipf-get1", "zipf-mixed"]}}),
+    "tidehunter": ("tidehunter", {}),
+    "tidehunter-tcp": ("tidehunter-tcp", {"client_link": {"nvme_tcp_wq_unbound": True}}),
 }
-# The ladders and the latency at an offered rate; the Zipfian loads are in `max-*`.
-MANY_CALLER_LOADS = {"max_throughput": {"fixed": [found.name for found in FIXED
-                                                  if not found.zipf]}}
+# TideHunter's client is one process. Its cases run the Zipfian loads with the
+# other parts, and the ladders and the latency at an offered rate (512 callers)
+# as the last part before the recovery test, after everything else is exported.
+TIDEHUNTER_PARTS = {
+    "max_throughput": {"loads": [], "fixed": [found.name for found in FIXED if found.zipf]},
+    "ladders": {"fixed": [found.name for found in FIXED if not found.zipf]}}
+# The ladders' `max_pending_batches`: the check at the head of the RDMA case's
+# last part picks the faster of these; the TCP case takes its pick once known.
+PENDING_CHECK = (128, 512)
+TCP_LADDER_PENDING = None
+CHECK_CALLERS = (512, 256, 128, 64)
+
+
+def check_session(pending):
+    """Writes of one client shard per caller under `pending` batches in flight."""
+    queues = f"pending{pending}"
+    cells = [store_trial._cell("write", callers, 20) for callers in CHECK_CALLERS]
+    return {"archive_io_queues": None, "queues": queues, "relocation": None, "unverified": True,
+            "client_shards": CHECK_CALLERS[0],
+            "remote_overrides": {"max_pending_batches": pending},
+            "cells": [{**cell, "name": f"{cell['name']}-{queues}"} for cell in cells]}
+
+
+def ladder_run(controller, job, hosts, options, directory, api_module, receipt, judge_memory,
+               before_writes, check):
+    """The last part of a TideHunter maximum case: `check()` picks the pending
+    batches unless the job names them, then every ladder and latency load.
+    Returns the run and the `CaseError` that ended it, if any: the recovery
+    test runs on restarted owners all the same."""
+    pending = job.get("ladder_pending") or check()
+    settings = dict(job["max_throughput"]) if isinstance(job["max_throughput"], dict) else {}
+    settings.update(job["ladders"])
+    settings.pop("loads", None)
+    settings["loads"] = job["ladders"].get("loads")
+    settings["remote_overrides"] = {**settings.get("remote_overrides", {}),
+                                    "max_pending_batches": pending}
+    run = MaxRun(controller, {**job, "max_throughput": settings}, hosts, options, directory,
+                 api_module, receipt, judge_memory, before_writes, name="ladders")
+    run.report["max_pending_batches"] = pending
+    try:
+        run.reads()
+        run.writes()
+    except CaseError as error:
+        return run, error
+    return run, None
 # The two-client fleets that `max-<name>` replaces, with the settings of their
 # 4 KiB matrix: their cells stay, as the case's own, from one client.
 REPLACED = {"aerospike": ("aerospike-two", {"service.service-threads": "160"}),
@@ -992,6 +1029,9 @@ def add_cases(cases, fleet_fields, keys_of, relocation_interval_seconds, net_fie
             if store_trial.STORES[store]["kind"] == "tidehunter":
                 extra["relocation"] = {"interval_seconds": relocation_interval_seconds,
                                        "after_cells": NO_RELOCATION_BY_THE_CASE}
+                extra.update(TIDEHUNTER_PARTS)
+                if store == "tidehunter-tcp" and TCP_LADDER_PENDING:
+                    extra["ladder_pending"] = TCP_LADDER_PENDING
             return ((name, store, keys_of(store, 4096), [], extra, ()),)
 
         cases[name] = (4096, build)
@@ -1005,23 +1045,6 @@ def add_cases(cases, fleet_fields, keys_of, relocation_interval_seconds, net_fie
     fleet_fields["max-kvrocks-blob"]["job_hours"] = {"aerospike": 0.75, "kvrocks": 0.35}
 
 
-def add_loads_cases(cases, fleet_fields, keys_of, relocation_interval_seconds, net_fields):
-    """TideHunter's `max-loads-*` cases, over RDMA and over TCP. Registered last,
-    so that no other fleet's window number moves."""
-    for suffix in ("tidehunter", "tidehunter-tcp"):
-        store, fields = CASES[suffix]
-        name = f"max-loads-{suffix}"
-
-        def build(name=name, store=store, fields=fields):
-            extra = {**fields, **MANY_CALLER_LOADS, "no_planned_cells": True, "net_samples": True,
-                     "relocation": {"interval_seconds": relocation_interval_seconds,
-                                    "after_cells": NO_RELOCATION_BY_THE_CASE}}
-            return ((name, store, keys_of(store, 4096), [], extra, ()),)
-
-        cases[name] = (4096, build)
-        fleet_fields[name] = dict(net_fields)
-
-
 def finish_job(job):
     """Put the pinned cells, where the case has them, before every other session
     of a `max-*` case and add the time the loads take."""
@@ -1029,6 +1052,12 @@ def finish_job(job):
     planned = [] if job.pop("no_planned_cells", False) else job["rereads"]
     job["rereads"] = [pinned, *planned] if pinned else planned
     job["case_limit_seconds"] += extra_seconds(job)
+    if "ladders" in job:
+        job["case_limit_seconds"] += extra_seconds({**job, "max_throughput": job["ladders"]})
+        job["case_limit_seconds"] += sum(
+            store_trial.case_seconds(job["keys"], job["fill_floor_keys_per_second"],
+                                     check_session(pending)["cells"])
+            for pending in PENDING_CHECK)
     if pinned:
         job["case_limit_seconds"] += store_trial.case_seconds(
             job["keys"], job["fill_floor_keys_per_second"], pinned["cells"])

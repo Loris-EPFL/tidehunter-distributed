@@ -151,12 +151,15 @@ class NumbersTest(unittest.TestCase):
 class JobsTest(unittest.TestCase):
     def test_every_store_has_a_case_on_one_machine_with_its_pinned_cells_first(self):
         for suffix, (store, _) in max_test.CASES.items():
-            # The Sui trace job of `store_trial_sui` follows one fleet's job, and
+            # The Sui trace job of `store_trial_sui` precedes one fleet's job, and
             # the big client's 16 and 64 KiB cells (no loads) and Aerospike's
             # hot-key job follow another's.
-            job = store_matrix.custom_jobs("x", f"max-{suffix}")[0]
+            job = next(found for found in store_matrix.custom_jobs("x", f"max-{suffix}")
+                       if not found.get("sui_trace"))
             self.assertEqual(job["store"], store)
+            # TideHunter's one process runs its ladders last, as a part of their own.
             self.assertTrue(job["max_throughput"])
+            self.assertEqual("ladders" in job, store.startswith("tidehunter"))
             self.assertEqual("restart_test" in job, store not in ("kvrocks-blob", "tidehunter-tcp"))
             self.assertNotIn("clients", job)
             pinned, = job["rereads"]

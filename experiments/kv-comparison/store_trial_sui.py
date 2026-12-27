@@ -76,9 +76,9 @@ def add_job(cases, keys_of):
         nominal = {**store_trial._cell("read", store_trial.FILL_CALLERS, CASE_SECONDS,
                                        batch=BATCH_RECORDS),
                    "name": "sui-trace-not-a-row"}
-        return (*build(),
-                (LABEL, "tidehunter", keys_of("tidehunter", 4096), [nominal],
-                 {"sui_trace": True}, ()))
+        # First: the maximum case's last parts may leave the fleet unfit.
+        return ((LABEL, "tidehunter", keys_of("tidehunter", 4096), [nominal],
+                 {"sui_trace": True}, ()), *build())
 
     cases[FLEET] = (size, with_trace)
 

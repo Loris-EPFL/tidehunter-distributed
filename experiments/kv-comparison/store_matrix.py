@@ -1291,32 +1291,6 @@ CUSTOM_CASES["garnet-ckpt"] = (4096, _garnet_checkpoint)
 CUSTOM_FLEET_FIELDS["garnet-ckpt"] = {"job_hours": {"garnet": 1.2}, "reservation_hours": 2}
 
 
-store_trial_max.add_loads_cases(CUSTOM_CASES, CUSTOM_FLEET_FIELDS, keys_of,
-                                RELOCATION_INTERVAL_SECONDS, NET_FIELDS)
-
-
-# The proof cells that stand before the maximum loads of `max-loads-tidehunter`:
-# writes of one client shard per caller under both admission limits, each
-# session sampled once off the CPU in its first cell (512 callers).
-MANY_CALLERS = (512, 256, 128, 64)
-
-
-def _proof_sessions(job):
-    def session(pending):
-        queues = f"pending{pending}"
-        cells = [store_trial._cell("write", count, 20) for count in MANY_CALLERS]
-        return {"archive_io_queues": None, "queues": queues, "relocation": None,
-                "unverified": True, "client_cpus": NET_CLIENT_CPUS, "off_cpu": True,
-                "client_shards": MANY_CALLERS[0],
-                "remote_overrides": {"max_pending_batches": pending},
-                "cells": [{**cell, "name": f"{cell['name']}-{queues}"} for cell in cells]}
-
-    sessions = [session(pending) for pending in (128, 512)]
-    job["rereads"] = sessions + job["rereads"]
-    job["case_limit_seconds"] += sum(store_trial.case_seconds(
-        job["keys"], job["fill_floor_keys_per_second"], again["cells"]) for again in sessions)
-
-
 def custom_jobs(selection, name):
     import store_trial_case
     if name == "tidehunter-final":
@@ -1350,8 +1324,6 @@ def custom_jobs(selection, name):
         job = store_trial_case.reopened({**job, **extra})
         if job.get("max_throughput"):
             store_trial_max.finish_job(job)
-        if name == "max-loads-tidehunter":
-            _proof_sessions(job)
         if name == "max-tidehunter" and TUNED:
             # Its loads, restart test and Sui run under the one final setting.
             settings = {"archive_io_queues": TUNED[1], "remote_overrides": {
