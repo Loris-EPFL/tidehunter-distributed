@@ -667,7 +667,7 @@ def cell_net(samples, cells, addresses):
         def gbit(host, way):
             interface = next((ifname for ifname, held in after[host]["addresses"].items()
                               if addresses[host] in held), None)
-            if interface is None:
+            if interface is None or interface not in before[host]["counters"]:
                 return None
             moved = (after[host]["counters"][interface][way]
                      - before[host]["counters"][interface][way])

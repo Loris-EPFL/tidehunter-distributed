@@ -670,8 +670,13 @@ def net_counters(request):
     counters = {}
     for interface in Path("/sys/class/net").iterdir():
         statistics = interface / "statistics"
-        counters[interface.name] = {name: int((statistics / f"{name}_bytes").read_text())
-                                    for name in ("rx", "tx")}
+        try:
+            counters[interface.name] = {name: int((statistics / f"{name}_bytes").read_text())
+                                        for name in ("rx", "tx")}
+        except OSError:
+            # An interface that goes away while it is read (a container's) holds
+            # no address: nothing of a host's traffic is judged on it.
+            continue
     addresses = json.loads(run(["ip", "-j", "-4", "address"]))
     named = {row["ifname"]: [info["local"] for info in row.get("addr_info", [])] for row in addresses}
     disks = {row[2]: {"read_sectors": int(row[5]), "written_sectors": int(row[9])}

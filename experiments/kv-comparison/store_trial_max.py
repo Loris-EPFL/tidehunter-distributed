@@ -960,7 +960,16 @@ def ladder_run(controller, job, hosts, options, directory, api_module, receipt, 
     batches unless the job names them, then every ladder and latency load.
     Returns the run and the `CaseError` that ended it, if any: the recovery
     test runs on restarted owners all the same."""
-    pending = job.get("ladder_pending") or check()
+    pending, failed = job.get("ladder_pending"), None
+    if not pending:
+        try:
+            pending = check()
+        except (CaseError, api_module.SafetyError, api_module.InfrastructureError):
+            raise
+        except Exception as error:  # noqa: BLE001 - the ladders and the recovery test still run
+            if (controller.root / "campaign-stop").is_file():
+                raise
+            pending, failed = PENDING_CHECK[0], f"{type(error).__name__}: {error}"[:2000]
     settings = dict(job["max_throughput"]) if isinstance(job["max_throughput"], dict) else {}
     settings.update(job["ladders"])
     settings.pop("loads", None)
@@ -970,6 +979,8 @@ def ladder_run(controller, job, hosts, options, directory, api_module, receipt, 
     run = MaxRun(controller, {**job, "max_throughput": settings}, hosts, options, directory,
                  api_module, receipt, judge_memory, before_writes, name="ladders")
     run.report["max_pending_batches"] = pending
+    if failed:
+        run.report["errors"].append(f"the check of 128 against 512 failed, {pending} taken: {failed}")
     try:
         run.reads()
         run.writes()
