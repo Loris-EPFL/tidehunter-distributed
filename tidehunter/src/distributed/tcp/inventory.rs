@@ -754,11 +754,7 @@ impl NodeInventory {
                 if pending.is_empty() {
                     continue;
                 }
-                log.unlink_pending_retirements(&pending)
-                    .map_err(TcpError::component)?;
-                if let Some(target) = live_target.as_mut() {
-                    retirement::finish_tombstones(target, log, &pending, |_| {})?;
-                }
+                retirement::finish_pending_files(live_target.as_mut(), log, &pending)?;
                 log.clear_retirement_cleanup(&pending)
                     .map_err(TcpError::component)?;
             }

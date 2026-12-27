@@ -636,6 +636,59 @@ fn archived_file_retirement_crash_cut_and_owner_restart() {
     db.wait_for_background_threads_to_finish().unwrap();
 }
 
+/// The same crash cut while the owners keep running: nothing restarts them,
+/// so the coordinator's next open has to finish the owner's pending
+/// retirement itself. With `trim_committed` a second open gets as far as the
+/// durable trim intent before it fails, which is the state that an authority
+/// is left in when the owners refuse the trim.
+fn reopen_with_running_owners(trim_committed: bool) {
+    use super::fencing_generations::TrimCrash;
+    let (fixture, first, second) = retire_generation_one();
+    let root = fixture.temp.path().join("authority");
+    let interrupted = |point| {
+        let result = RemoteDatabase::open_inner_local_fixture(
+            &root,
+            &fixture.shape,
+            fixture.config.clone(),
+            Some(OpenInterruption::Trim(point)),
+        );
+        assert!(result.is_err(), "expected the injected crash at {point:?}");
+    };
+    interrupted(TrimCrash::AfterArchiveRetireRequest);
+    if trim_committed {
+        interrupted(TrimCrash::AfterCommit);
+    }
+    let directory = fixture
+        .owner_database_root(0)
+        .join(format!("epoch_{first:016x}"));
+    assert!(directory.exists(), "premise: the owner still holds {first}");
+    for attempt in 1..=2 {
+        let db =
+            Db::open_remote_local_fixture(&root, fixture.shape.clone(), fixture.config.clone())
+                .unwrap_or_else(|error| {
+                    panic!("reopen {attempt} with the owners running: {error:?}")
+                });
+        read_back(&db, "running owners", 0..WRITES + EXTRA);
+        let retained = retained_generations(&db);
+        assert!(
+            !retained.contains(&first) && retained.contains(&second),
+            "reopen {attempt} retains {retained:?}"
+        );
+        assert!(!directory.exists(), "reopen {attempt} left {directory:?}");
+        db.wait_for_background_threads_to_finish().unwrap();
+    }
+}
+
+#[test]
+fn archived_file_retirement_crash_cut_reopens_with_running_owners() {
+    reopen_with_running_owners(false);
+}
+
+#[test]
+fn a_failed_owner_trim_of_a_pending_retirement_heals_at_the_next_open() {
+    reopen_with_running_owners(true);
+}
+
 fn retained_generations(db: &Db) -> Vec<u64> {
     db.remote_for_test()
         .write_core()

@@ -531,6 +531,32 @@ impl NodeInventory {
     }
 }
 
+/// Finish the retirement of the files `pending` that `log`'s durable root names,
+/// as its acknowledgement would: unlink, sync the directory, drop the target
+/// tombstones. Repeatable after any crash. The entries stay in the root: the
+/// caller clears them or deletes the whole generation.
+pub(super) fn finish_pending_files(
+    target: Option<&mut LiveTarget>,
+    log: &PartitionLog,
+    pending: &[crate::distributed::storage::PendingRetirement],
+) -> Result<(), TcpError> {
+    let Some(target) = target else {
+        return log
+            .unlink_pending_retirements(pending)
+            .map_err(TcpError::component);
+    };
+    // A superseded subsystem that waits for the deferred teardown can still
+    // export one of the files.
+    for entry in pending {
+        target
+            .revoke_unpublished_file(&log.wal_file_path(entry.start))
+            .map_err(TcpError::component)?;
+    }
+    log.unlink_pending_retirements(pending)
+        .map_err(TcpError::component)?;
+    finish_tombstones(target, log, pending, |_| {})
+}
+
 /// Remove each retired inode's tombstone after its unlink and directory sync.
 /// Report per entry whether this call removed its tombstone.
 pub(super) fn finish_tombstones(
