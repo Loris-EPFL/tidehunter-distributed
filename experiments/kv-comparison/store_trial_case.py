@@ -1704,7 +1704,23 @@ def run_case(controller, job, api_module):
                 problems.append(problem)
         if problems:
             raise RuntimeError("; ".join(problems))
-        if job.get("restart_test"):
+        restart = job.get("restart_test")
+        if job.get("default_rewrite"):
+            import store_trial_rewrite
+
+            def overwrite(cells):
+                return reread(controller, job,
+                              {"queues": "rewrite", "cells": cells, "unverified": True,
+                               "archive_io_queues": None},
+                              options, floors, directory / "reread-arewrite",
+                              api_module.environment(controller.config), each_row,
+                              raise_client_memory)
+
+            if not store_trial_rewrite.run(controller, job, hosts, options, directory, api_module,
+                                           receipt, overwrite) and restart:
+                restart = None
+                receipt["restart_test"] = {"skipped": "a server did not survive the default rewrite"}
+        if restart:
             import store_trial_restart
             settings = job["max_throughput"]
             store_trial_restart.run(
@@ -1747,10 +1763,12 @@ def run_case(controller, job, api_module):
                     teardown.append(hosts.call(-1, "stop", role="pd", timeout=300, export=True))
         except Exception as error:
             found = f"{type(error).__name__}: {error}"[:2000]
-            if failure is None and "restart_test" in receipt and receipt["status"] == "completed":
-                # Only the stop after the recovery test failed: the cells were
-                # checked before it. The controller still keeps the owners' data.
-                receipt["restart_test"]["teardown_error"] = found
+            last = next((name for name in ("restart_test", "default_rewrite")
+                         if name in receipt), None)
+            if failure is None and last and receipt["status"] == "completed":
+                # Only the stop after the last tests failed: the cells were
+                # checked before them. The controller still keeps the owners' data.
+                receipt[last]["teardown_error"] = found
                 print(f"store-trial {job['case_id']}: restart: teardown failed: {found}",
                       flush=True)
             else:

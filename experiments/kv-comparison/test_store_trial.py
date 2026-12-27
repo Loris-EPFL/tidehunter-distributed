@@ -20,6 +20,7 @@ import store_matrix
 import store_trial
 import store_trial_case
 import store_trial_max
+import store_trial_rewrite
 import shipped_images
 import store_trial_host
 from observability import campaign_monitor
@@ -782,11 +783,22 @@ class ControllerPath(unittest.TestCase):
                         controller = FleetController(Path(temporary), fleet["selection"], job)
                         receipt = store_trial_case.run_case(controller, dict(job), cloud_controller)
                         self.assertEqual(receipt["status"], "completed")
+                        if job.get("default_rewrite"):
+                            found = receipt["default_rewrite"]
+                            self.assertEqual((found.get("error"), found["servers_down"]), (None, []))
+                            self.assertEqual(len(found["rewrites"]), 6)
+                            self.assertEqual([cell["name"] for cell in found["cells"]],
+                                             [store_trial_rewrite.CELL])
 
 
 def fake_config_command(values):
-    """`CONFIG SET` and `CONFIG GET` of one server."""
-    def request(endpoint, _config, operation, name, value=None):
+    """`CONFIG SET`, `CONFIG GET` and a finished log rewrite of one server."""
+    def request(endpoint, command, operation=None, name=None, value=None):
+        if command == "INFO":
+            return ("aof_rewrite_in_progress:0\naof_last_bgrewrite_status:ok\n"
+                    "aof_current_size:1\n")
+        if command in ("PING", "BGREWRITEAOF"):
+            return "OK"
         if operation == "SET":
             values[endpoint, name] = str(value)
             return "OK"
