@@ -315,7 +315,11 @@ def allowed(name):
         return False
     if any("credential" in x or "secret" in x for x in lowered):
         return False
-    return name in REPLAY_FIXTURE_FILES or path.suffix in SUFFIXES or path.name in {".gitignore", "Dockerfile", "LICENSE"} or path.name.startswith("Dockerfile.")
+    return (name in REPLAY_FIXTURE_FILES or path.suffix in SUFFIXES
+            # The store comparison's Sui row replays this trace on the guest.
+            or name == "experiments/kv-comparison/sui-trace.bin.xz"
+            or path.name in {".gitignore", "Dockerfile", "LICENSE", "SHA256SUMS"}
+            or path.name.startswith("Dockerfile."))
 
 
 def source_paths(repo):
