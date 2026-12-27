@@ -517,6 +517,7 @@ impl IndexPosition for VersionPosition {
         cut
     }
     const SEPARATE_CADENCE: bool = true;
+    const DROP_SUPERSEDED: bool = true;
 
     const LENGTH: usize = 24;
     /// The hybrid loader frontier can fall (a held latch caps it below an
