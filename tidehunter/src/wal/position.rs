@@ -593,6 +593,15 @@ pub trait IndexPosition:
     /// below is removed by monomorphization.
     const SEPARATE_CADENCE: bool = false;
 
+    /// Whether a write drops the key's versions that a newer version below the
+    /// loader's `last_processed` supersedes
+    /// ([`crate::index::index_table::IndexTable::insert_settled`]). Native keeps
+    /// every version until a flush or a flat promotion, as measured; its write
+    /// paths already pass the frontier, so this constant is the one place to
+    /// switch it on there, after a review of native's flush and relocation
+    /// reads for it.
+    const DROP_SUPERSEDED: bool = false;
+
     fn request_cut(cut: Self::Cut) -> Self::RequestCut;
 
     #[inline]

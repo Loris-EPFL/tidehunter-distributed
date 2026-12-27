@@ -938,7 +938,9 @@ fn a_concurrent_overwrite_never_lets_a_later_read_return_the_old_value() {
             let mut last = 0u64;
             for _ in 0..10_000 {
                 let floor = visible.load(Ordering::Acquire);
-                let cut = reader_table.current();
+                // Latched: an unlatched cut behind the frontier may find its
+                // version already dropped as superseded.
+                let (cut, _latch) = reader_table.pin_checkpoint();
                 let seen = sequence(reader_table.get_value(ks, &[1; 4], cut).expect("lookup"));
                 assert!(
                     seen >= floor,
