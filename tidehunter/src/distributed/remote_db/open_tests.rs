@@ -448,7 +448,7 @@ fn open_names_every_owner_that_could_not_write_protect() {
         "node requires restart and sealed recovery",
         "write-protect of epoch",
         "Input/output error",
-        "s ago); restart this owner process, then reopen",
+        "); restart this owner process, then reopen",
     ] {
         assert_eq!(error.matches(part).count(), 2, "{part} per owner: {error}");
     }

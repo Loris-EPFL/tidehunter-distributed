@@ -602,6 +602,14 @@ pub(crate) fn definitive_rejection_of_errno_for_test(errno: i32) -> io::Error {
     transient_fabrics_rejection(fabrics_connect_error(io::Error::from_raw_os_error(errno)))
 }
 
+/// An `EIO` control write after which a controller may still exist.
+#[cfg(test)]
+pub(crate) fn ambiguous_rejection_for_test() -> io::Error {
+    ambiguous_fabrics_failure(fabrics_connect_error(io::Error::from_raw_os_error(
+        libc::EIO,
+    )))
+}
+
 /// A fabrics rejection whose controller state is ambiguous keeps the durable
 /// intent and stays a fail-stop: a non-transient kind so no retry can loop.
 fn ambiguous_fabrics_failure(error: io::Error) -> io::Error {

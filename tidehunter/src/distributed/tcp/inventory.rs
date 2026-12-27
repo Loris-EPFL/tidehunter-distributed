@@ -864,9 +864,8 @@ impl NodeInventory {
         } else {
             let refusal = "node requires restart and sealed recovery; outcome may be unknown";
             Err(match self.health.failure() {
-                Some((cause, since)) => TcpError::new(format!(
-                    "{refusal} ({cause}, {} s ago); restart this owner process, then reopen",
-                    since.elapsed().as_secs()
+                Some(cause) => TcpError::new(format!(
+                    "{refusal} ({cause}); restart this owner process, then reopen"
                 )),
                 None => TcpError::new(refusal),
             })
