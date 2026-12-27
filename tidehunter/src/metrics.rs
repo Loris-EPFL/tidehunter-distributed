@@ -316,6 +316,10 @@ pub struct Metrics {
     /// target and had no copy for. Their stream keeps its start.
     #[cfg(feature = "experimental-distributed")]
     pub relocation_unmet_survivors: MetricIntCounter,
+    /// Relocation stripes copied in key order because they had more survivors
+    /// than the list for log order holds.
+    #[cfg(feature = "experimental-distributed")]
+    pub relocation_key_order_stripes: MetricIntCounter,
     /// Microseconds paced index saves of relocation stripes spent paused.
     #[cfg(feature = "experimental-distributed")]
     pub relocation_save_paused_mcs: MetricIntCounter,
@@ -364,6 +368,9 @@ pub struct Metrics {
     #[cfg(any(test, feature = "experimental-distributed"))]
     memory_gauges: OnceLock<MemoryGauges>,
 
+    /// Estimated memory per `(ks, kind)`. `("relocation", "log_order")` is the
+    /// list of the distributed relocation stripe in progress: 40 bytes per
+    /// survivor, at most 640 MiB, zero between stripes.
     pub memory_estimate: MetricIntGaugeVec,
     pub value_cache_size: MetricIntGaugeVec,
     pub pending_table_len: MetricIntGaugeVec,
@@ -761,6 +768,12 @@ impl Metrics {
             relocation_stripes: counter!("relocation_stripes", registry, enabled),
             #[cfg(feature = "experimental-distributed")]
             relocation_unmet_survivors: counter!("relocation_unmet_survivors", registry, enabled),
+            #[cfg(feature = "experimental-distributed")]
+            relocation_key_order_stripes: counter!(
+                "relocation_key_order_stripes",
+                registry,
+                enabled
+            ),
             #[cfg(feature = "experimental-distributed")]
             relocation_save_paused_mcs: counter!("relocation_save_paused_mcs", registry, enabled),
             #[cfg(feature = "experimental-distributed")]

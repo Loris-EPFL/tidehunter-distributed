@@ -98,6 +98,15 @@ fn unmet(db: &Db) -> u64 {
         .get()
 }
 
+fn key_order_stripes(db: &Db) -> u64 {
+    db.remote_for_test()
+        .write_core()
+        .table
+        .metrics()
+        .relocation_key_order_stripes
+        .get()
+}
+
 fn list_limit(db: &Db, limit: usize) {
     db.remote_for_test()
         .write_core()
@@ -135,15 +144,18 @@ fn groups_written_together_stay_neighbours_up_to_the_list_bound() {
         assert_eq!(unmet(&db), 0, "list limit {limit:?}");
         assert_values(&db, ks, &grouped_values(), "after the pass");
         let whole = whole_groups(&db, ks);
+        let fallbacks = key_order_stripes(&db);
         db.wait_for_background_threads_to_finish().unwrap();
-        (whole, report.copied_survivors as usize)
+        (whole, report.copied_survivors as usize, fallbacks)
     };
-    let (whole, survivors) = run(None);
-    assert_eq!(whole, GROUPS);
-    assert_eq!(run(Some(survivors)).0, GROUPS, "a list that just fits");
-    let (split, copied) = run(Some(survivors - 1));
+    let (whole, survivors, fallbacks) = run(None);
+    assert_eq!((whole, fallbacks), (GROUPS, 0));
+    let (whole, _, fallbacks) = run(Some(survivors));
+    assert_eq!((whole, fallbacks), (GROUPS, 0), "a list that just fits");
+    let (split, copied, fallbacks) = run(Some(survivors - 1));
     assert!(split < GROUPS / 2, "{split} groups whole in key order");
     assert_eq!(copied, survivors, "key order copies the same survivors");
+    assert_eq!(fallbacks, 1, "the fallback is counted");
 }
 
 /// [`shape`] whose filtered keyspace stops the scan at the marker keys from
@@ -223,6 +235,110 @@ fn writes_during_the_copy_are_not_replaced() {
     close(db)();
     let db = open(&fixture);
     assert_values(&db, db.ks("a"), &expected, "after a reopen");
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// The listed version of a key is superseded twice during the copy and so
+/// dropped from memory. The older version on disk, which nothing reads, must
+/// not count as unlisted.
+#[test]
+fn a_listed_version_dropped_during_the_copy_blocks_nothing() {
+    let fixture = fixture_with_batch_bytes(shape(), 128 * KIB as usize);
+    let db = open(&fixture);
+    for group in 0..GROUPS {
+        put_group(&db, 0, group, 100 + group);
+    }
+    db.remote_for_test()
+        .force_rebuild_index()
+        .expect("flush the first versions");
+    let ks = fill_groups(&db, 1);
+    let epoch = serving_epoch(&db);
+    let mut expected = grouped_values();
+    let report = pass_parked_after_a_copy(&db, &AtomicBool::new(false), || {
+        for round in [500, 600] {
+            for group in 0..GROUPS {
+                put_group(&db, 0, group, round + group);
+                for member in 0..MEMBERS {
+                    expected.insert(grouped(group, member), Some(round + group + member));
+                }
+            }
+        }
+    })
+    .expect("pass");
+    assert_eq!(unmet(&db), 0, "{report:?}");
+    assert!(report.stored_target.is_some(), "{report:?}");
+    assert!(!owner_wal_exists(&fixture, 0, epoch, 0), "{report:?}");
+    assert_values(&db, ks, &expected, "after the pass");
+    db.wait_for_background_threads_to_finish().unwrap();
+}
+
+/// Callers overwrite the listed keys all the time, over several stripes and
+/// passes, with older versions in the saved index: nothing counts as unlisted
+/// and every pass retires files.
+#[test]
+fn steady_overwrites_over_several_stripes_block_nothing() {
+    let newest = Arc::new(AtomicU64::new(0));
+    let mut fixture = fixture_with_batch_bytes(shape_stopping_at(&newest), 128 * KIB as usize);
+    fixture.config.index.relocation_stripe_bytes = FILE;
+    let db = open(&fixture);
+    let ks = db.ks("a");
+    let mut last = 0;
+    let mut target = 0;
+    for round in 0..6 {
+        db.remote_for_test()
+            .force_rebuild_index()
+            .expect("save the index");
+        for _ in 0..3 {
+            for at in 0..PAD_ROUND {
+                put_on(&db, 0, padding(0, at), 7);
+            }
+        }
+        // Relaxed: the pass starts after this.
+        newest.store(round + 1, Ordering::Relaxed);
+        let mut batch = db.write_batch();
+        batch.write(db.ks("s"), key(round + 1), fill_value(round));
+        batch.commit().expect("write the marker");
+        flush_durable(&db);
+        let done = AtomicBool::new(false);
+        let report = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Bounded, so that a slow pass does not fill the disk.
+                for _ in 0..12 {
+                    // Relaxed: it only ends the overwrites early.
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    last += 1;
+                    for group in 0..GROUPS {
+                        put_group(&db, 0, group, last * 100 + group);
+                    }
+                }
+            });
+            let report = pass(&db);
+            done.store(true, Ordering::Relaxed);
+            report
+        });
+        assert!(report.stored_target.is_some(), "round {round}: {report:?}");
+        assert_eq!(unmet(&db), 0, "round {round}: {report:?}");
+        let rounded = report.streams.last().expect("a stream").rounded_target;
+        assert!(rounded > target, "round {round}: {report:?}");
+        target = rounded;
+    }
+    let mut expected = grouped_values();
+    for group in 0..GROUPS {
+        for member in 0..MEMBERS {
+            expected.insert(grouped(group, member), Some(last * 100 + group + member));
+        }
+    }
+    let stripes = db
+        .remote_for_test()
+        .write_core()
+        .table
+        .metrics()
+        .relocation_stripes
+        .get();
+    assert!(stripes >= 12, "{stripes} stripes over 6 passes");
+    assert_values(&db, ks, &expected, "after the passes");
     db.wait_for_background_threads_to_finish().unwrap();
 }
 

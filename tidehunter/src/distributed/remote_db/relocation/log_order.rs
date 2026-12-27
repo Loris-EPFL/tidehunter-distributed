@@ -9,21 +9,28 @@
 //!    copies in that order. A copy batch ends between two written groups when
 //!    it can, so a group lands on one owner, side by side.
 //! 3. Walk the cells that have survivors and re-point each at once, then write
-//!    it. This runs on every way out of step 2, so no copy is made twice.
+//!    it. This runs on every way out of step 2, so no copy is made twice. A
+//!    cell is read at the processed cut of that moment, not at the scan cut
+//!    `Q`: a version listed at `Q` may since have been superseded and dropped,
+//!    and a view at `Q` would then show an older one, which nothing reads.
 //!
 //! No survivor appears below a target after its cell was walked: each target
-//! ends at or before the first batch at or above the scan cut `Q`, and every
-//! write below `Q` was applied to the index when `Q` was frozen.
+//! ends at or before the first batch at or above `Q`, and every write below
+//! `Q` was applied to the index when `Q` was frozen.
 
 use super::*;
 use crate::distributed::hybrid::read::index_key_sum;
-use std::ops::Range;
 
-/// Most survivors one stripe lists, at 40 bytes each (320 MiB at this bound;
-/// the list grows with the survivors found). A fully live stripe of 64 GiB of
-/// 8 KiB values fits. A stripe with more is copied in key order, whole: a
+/// Most survivors one stripe lists, at 40 bytes each: 640 MiB at this bound.
+/// The list grows with the survivors found and can briefly hold half as much
+/// again while it moves to a larger allocation. A fully live stripe of 64 GiB
+/// of 4 KiB values fits. A stripe with more is copied in key order, whole: a
 /// shorter stripe would save the index more often.
-const MAX_LISTED_SURVIVORS: usize = 1 << 23;
+const MAX_LISTED_SURVIVORS: usize = 1 << 24;
+
+/// The list is held in parts, one per 2^30 bytes of a stream, so that no growth
+/// step copies the whole list. Smaller in tests, so that they cross parts.
+const PART_SHIFT: u32 = if cfg!(test) { 20 } else { 30 };
 
 /// [`Survivor::new`] before the copy.
 const PENDING: u64 = u64::MAX;
@@ -66,7 +73,9 @@ impl Survivor {
 /// The survivors of one stripe and what became of them.
 #[derive(Default)]
 struct Listed {
-    survivors: Vec<Survivor>,
+    /// `(address word >> PART_SHIFT, its survivors)`, both sorted once all are
+    /// listed: the parts in turn are the log order of each stream.
+    parts: Vec<(u64, Vec<Survivor>)>,
     /// The cells that have survivors.
     cells: Vec<(KeySpace, CellId)>,
     copied: u64,
@@ -75,12 +84,50 @@ struct Listed {
     blocked: BTreeSet<(u32, u64)>,
 }
 
+impl Listed {
+    fn survivor(&self, (part, at): Row) -> &Survivor {
+        &self.parts[part].1[at]
+    }
+
+    fn survivor_mut(&mut self, (part, at): Row) -> &mut Survivor {
+        &mut self.parts[part].1[at]
+    }
+
+    /// The listed survivor at `address`.
+    fn find(&self, address: u64) -> Option<&Survivor> {
+        let part = self
+            .parts
+            .binary_search_by_key(&(address >> PART_SHIFT), |part| part.0)
+            .ok()?;
+        let rows = &self.parts[part].1;
+        let at = rows.binary_search_by_key(&address, |row| row.old).ok()?;
+        Some(&rows[at])
+    }
+
+    fn bytes(&self) -> usize {
+        self.parts
+            .iter()
+            .map(|(_, rows)| rows.capacity() * std::mem::size_of::<Survivor>())
+            .sum()
+    }
+}
+
+/// `(part, index in it)` of a listed survivor.
+type Row = (usize, usize);
+
+/// What is left to read of one stream.
+struct Stream {
+    part: usize,
+    end: usize,
+    at: usize,
+}
+
 /// The copies read and not yet written.
 #[derive(Default)]
 struct Chunk {
     copies: Vec<RelocatedValue>,
     /// `(survivor, source CRC)` of each copy.
-    sources: Vec<(usize, u32)>,
+    sources: Vec<(Row, u32)>,
     bytes: usize,
 }
 
@@ -134,6 +181,11 @@ impl ConcurrentRemoteDatabase {
         cancel: &AtomicBool,
     ) -> Result<Option<(u64, u64, BTreeSet<(u32, u64)>)>, LocalDbError> {
         let Some(mut listed) = self.list_survivors(q, targets, drop_targets, cancel)? else {
+            self.write_core()
+                .table
+                .metrics()
+                .relocation_key_order_stripes
+                .inc();
             return Ok(None);
         };
         let memory = self
@@ -142,12 +194,12 @@ impl ConcurrentRemoteDatabase {
             .metrics()
             .memory_estimate
             .with_label_values(&["relocation", "log_order"]);
-        memory.set((listed.survivors.capacity() * std::mem::size_of::<Survivor>()) as i64);
+        memory.set(listed.bytes() as i64);
         let copied = self.copy_listed(&mut listed, cancel);
         // Also after a failed or cancelled copy: a copy that no entry names
         // would be made again by the next pass, and on a nearly full log that
         // never ends.
-        let repointed = self.repoint_listed(q, targets, &mut listed, cancel, copied.is_ok());
+        let repointed = self.repoint_listed(targets, &mut listed, cancel, copied.is_ok());
         memory.set(0);
         copied?;
         repointed?;
@@ -176,6 +228,8 @@ impl ConcurrentRemoteDatabase {
             .relocation_list_limit
             .unwrap_or(limit);
         let mut listed = Listed::default();
+        let mut parts: BTreeMap<u64, Vec<Survivor>> = BTreeMap::new();
+        let mut count = 0usize;
         for descriptor in self.shape.iter_ks() {
             let keyspace = descriptor.id();
             if descriptor.destroyed() {
@@ -198,14 +252,16 @@ impl ConcurrentRemoteDatabase {
                     continue;
                 }
                 let view = table.relocation_view(keyspace, &cell, q)?;
-                let before = listed.survivors.len();
+                let before = count;
                 for (key, position) in view.iter().filter(|(_, p)| resolved.below(p)) {
-                    if listed.survivors.len() == limit {
+                    if count == limit {
                         return Ok(None);
                     }
+                    count += 1;
                     let version = position.batch();
-                    listed.survivors.push(Survivor {
-                        old: position.address_bits(),
+                    let old = position.address_bits();
+                    parts.entry(old >> PART_SHIFT).or_default().push(Survivor {
+                        old,
                         new: PENDING,
                         sequence: version.sequence,
                         // A position holds its epoch in 32 bits.
@@ -215,21 +271,26 @@ impl ConcurrentRemoteDatabase {
                         keyspace: keyspace.0,
                     });
                 }
-                if listed.survivors.len() > before {
+                if count > before {
                     listed.cells.push((keyspace, cell));
                 }
             }
         }
-        listed.survivors.sort_unstable_by_key(|row| row.old);
+        listed.parts = parts.into_iter().collect();
+        for (_, rows) in &mut listed.parts {
+            rows.sort_unstable_by_key(|row| row.old);
+        }
         #[cfg(test)]
-        if std::mem::take(
-            &mut self
-                .write_core()
-                .test_hooks
-                .lock()
-                .relocation_forget_survivor,
-        ) {
-            listed.survivors.pop();
+        if let Some((_, rows)) = listed.parts.last_mut()
+            && std::mem::take(
+                &mut self
+                    .write_core()
+                    .test_hooks
+                    .lock()
+                    .relocation_forget_survivor,
+            )
+        {
+            rows.pop();
         }
         Ok(Some(listed))
     }
@@ -239,15 +300,20 @@ impl ConcurrentRemoteDatabase {
         let limit = self.relocation_batch_max_bytes();
         // Every page takes from each stream in turn, so that all owners read
         // at once.
-        let mut streams: Vec<Range<usize>> = Vec::new();
+        let location = |part: &(u64, Vec<Survivor>)| {
+            VersionPosition::location_of(part.0 << PART_SHIFT)
+        };
+        let mut streams: Vec<Stream> = Vec::new();
         let mut start = 0;
-        for run in listed.survivors.chunk_by(|a, b| {
-            VersionPosition::location_of(a.old) == VersionPosition::location_of(b.old)
-        }) {
-            streams.push(start..start + run.len());
+        for run in listed.parts.chunk_by(|a, b| location(a) == location(b)) {
+            streams.push(Stream {
+                part: start,
+                end: start + run.len(),
+                at: 0,
+            });
             start += run.len();
         }
-        let mut page = Vec::with_capacity(MAX_PAGE_RECORDS);
+        let mut page: Vec<Row> = Vec::with_capacity(MAX_PAGE_RECORDS);
         let mut rows = Vec::with_capacity(MAX_PAGE_RECORDS);
         let mut chunk = Chunk::default();
         let mut last_stream = None;
@@ -264,17 +330,23 @@ impl ConcurrentRemoteDatabase {
                 if room == 0 {
                     break;
                 }
+                let part = stream.part;
+                let rows = &listed.parts[part].1;
                 let take = page_run(
-                    &listed.survivors[stream.clone()],
+                    &rows[stream.at..],
                     share,
                     share_bytes,
                     room,
                     page.is_empty(),
                 );
-                page.extend(stream.start..stream.start + take);
-                stream.start += take;
+                page.extend((stream.at..stream.at + take).map(|at| (part, at)));
+                stream.at += take;
+                if stream.at == rows.len() {
+                    stream.part += 1;
+                    stream.at = 0;
+                }
             }
-            streams.retain(|stream| !stream.is_empty());
+            streams.retain(|stream| stream.part < stream.end);
             // A stream that found no room goes first next time.
             if !streams.is_empty() {
                 streams.rotate_left(1);
@@ -291,14 +363,14 @@ impl ConcurrentRemoteDatabase {
     fn read_listed(
         &self,
         listed: &mut Listed,
-        page: &[usize],
+        page: &[Row],
         rows: &mut Vec<(KeySpace, VersionPosition, u32)>,
         chunk: &mut Chunk,
         cancel: &AtomicBool,
     ) -> Result<(), LocalDbError> {
         rows.clear();
-        for &at in page {
-            let survivor = &listed.survivors[at];
+        for &row in page {
+            let survivor = listed.survivor(row);
             rows.push((
                 KeySpace(survivor.keyspace),
                 survivor.position()?,
@@ -329,12 +401,12 @@ impl ConcurrentRemoteDatabase {
                     chunk.copies.push((keyspace, key, value, position.batch()));
                     chunk.sources.push((at, crc));
                 }
-                Ok((None, _)) => listed.survivors[at].new = NOTHING_TO_MOVE,
+                Ok((None, _)) => listed.survivor_mut(at).new = NOTHING_TO_MOVE,
                 Err(error)
                     if member_read_is_retired(&error)
                         && self.value_reader().may_be_reclaimed(position) =>
                 {
-                    listed.survivors[at].new = NOTHING_TO_MOVE;
+                    listed.survivor_mut(at).new = NOTHING_TO_MOVE;
                 }
                 Err(_) => {
                     listed.rejected += 1;
@@ -357,7 +429,7 @@ impl ConcurrentRemoteDatabase {
         }
         let members = self.write_copies(&mut chunk.copies)?;
         for ((at, source_crc), member) in chunk.sources.drain(..).zip(members) {
-            let position = listed.survivors[at].position()?;
+            let position = listed.survivor(at).position()?;
             let new = self.copy_position(position, &member.address, last_stream)?;
             // As in `flush_relocated`: the copy must be the record read.
             if member.payload_crc != source_crc || new.len() != position.len() {
@@ -365,7 +437,7 @@ impl ConcurrentRemoteDatabase {
                 listed.blocked.insert(self.position_stream(position)?);
                 continue;
             }
-            listed.survivors[at].new = new.address_bits();
+            listed.survivor_mut(at).new = new.address_bits();
             listed.copied += 1;
         }
         chunk.copies.clear();
@@ -380,7 +452,6 @@ impl ConcurrentRemoteDatabase {
     /// cancelled pass re-points for at most the bound of a stop's waits.
     fn repoint_listed(
         &self,
-        q: BatchVersion,
         targets: &[(u32, u64, u64)],
         listed: &mut Listed,
         cancel: &AtomicBool,
@@ -401,22 +472,24 @@ impl ConcurrentRemoteDatabase {
             }
             // A fail-stopped write core re-points nothing more.
             self.ensure_healthy()?;
-            let view = core.table.relocation_view(*keyspace, cell, q)?;
+            let view = {
+                // The pin holds every version readable now, the processed cut
+                // (the older held cuts) included, until the view is read.
+                let (_, _pin) = core.table.pin_checkpoint();
+                core.table
+                    .relocation_view(*keyspace, cell, core.table.last_processed())?
+            };
             for (key, position) in view.iter().filter(|(_, p)| resolved.below(p)) {
-                let found = listed
-                    .survivors
-                    .binary_search_by_key(&position.address_bits(), |row| row.old)
-                    .map(|at| listed.survivors[at].new);
-                match found {
-                    Ok(NOTHING_TO_MOVE) => {}
-                    Ok(PENDING) | Err(_) => {
+                match listed.find(position.address_bits()).map(|row| row.new) {
+                    Some(NOTHING_TO_MOVE) => {}
+                    Some(PENDING) | None => {
                         let stream = self.position_stream(position)?;
                         if copied_all && !listed.blocked.contains(&stream) {
                             core.table.metrics().relocation_unmet_survivors.inc();
                             listed.blocked.insert(stream);
                         }
                     }
-                    Ok(new) => {
+                    Some(new) => {
                         updates.push((key, position, position.with_address(new, position.len())));
                     }
                 }
