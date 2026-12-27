@@ -132,6 +132,21 @@ class NumbersTest(unittest.TestCase):
                           "server 1 SSD busy", "server 1 network tx"])
         self.assertNotIn("server 1 network tx", max_test.full_resources(record, None))
 
+    def test_the_sampler_counts_each_valkey_server_and_its_main_thread(self):
+        def stat(user, system):
+            # The command's name may hold spaces and brackets.
+            return "7 (valkey (x) y) S " + " ".join(["0"] * 10) + f" {user} {system} 0 0"
+
+        with tempfile.TemporaryDirectory() as temporary:
+            for pid, comm, ticks in (("11", "valkey-server", (300, 100)), ("12", "bash", (9, 9))):
+                process = Path(temporary) / pid
+                (process / "task" / pid).mkdir(parents=True)
+                (process / "comm").write_text(comm + "\n")
+                (process / "stat").write_text(stat(*ticks))
+                (process / "task" / pid / "stat").write_text(stat(200, 0))
+            self.assertEqual(store_trial_max_sample.server_processes(Path(temporary)),
+                             {"11": (400, 200)})
+
     def test_the_sampler_gives_rates_between_two_snapshots(self):
         before = {"time": 10.0, "cpu": {"cpu": (1000, 900), "cpu0": (500, 500),
                                         "cpu1": (500, 400)},
@@ -155,6 +170,14 @@ class JobsTest(unittest.TestCase):
             # the big client's 16 and 64 KiB cells (no loads) and Aerospike's
             # hot-key job follow another's.
             job = store_matrix.custom_jobs("x", f"max-{suffix}")[0]
+            if suffix == "valkey-p4":
+                # `max-valkey`'s loads alone, with four processes per server.
+                self.assertEqual((job["settings_override"]["processes"], job["rereads"],
+                                  job.get("restart_test"), "default_rewrite" in job),
+                                 ("4", [], None, False))
+                self.assertEqual(job["max_throughput"]["loads"],
+                                 ["get1", "get16", "group16", "put1"])
+                continue
             self.assertEqual(job["store"], store)
             self.assertTrue(job["max_throughput"])
             self.assertEqual("restart_test" in job, store not in ("kvrocks-blob", "tidehunter-tcp"))

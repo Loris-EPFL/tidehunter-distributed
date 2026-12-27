@@ -928,6 +928,12 @@ CASES = {
     # in one batch.
     "tikv": ("tikv", {"preload_batch": None, "settings_override": {"server.grpc-concurrency": 12}}),
     "tidehunter": ("tidehunter", {}),
+    # `max-valkey` with four server processes per server instead of two, its
+    # loads only (user, 27 Dec): two main threads were full at the maximum.
+    "valkey-p4": ("valkey", {"settings_override": {"processes": "4"}, "pinned_session": None,
+                             "restart_test": None,
+                             "max_throughput": {"loads": ["get1", "get16", "group16", "put1"],
+                                                "fixed": [], "server_nic_gbit": None}}),
     "tidehunter-tcp": ("tidehunter-tcp", {"client_link": {"nvme_tcp_wq_unbound": True}}),
 }
 # The two-client fleets that `max-<name>` replaces, with the settings of their
@@ -991,6 +997,10 @@ def add_cases(cases, fleet_fields, keys_of, relocation_interval_seconds, net_fie
     # Nine SSDs: four hours cap the fleet below USD 150 (Main). What was measured
     # before the rewrite step is exported first, so the cap costs only that step.
     fleet_fields["max-valkey"]["reservation_hours"] = 4
+    fleet_fields["max-valkey-p4"]["storage_machine"] = fleet_fields["valkey"]["storage_machine"]
+    # A fill, four ladders and their read-backs; two hours is the shortest
+    # reservation the campaign admits.
+    fleet_fields["max-valkey-p4"].update(job_hours={"valkey": 0.75}, reservation_hours=2)
     # `hot_key_job`: a fill, two read-backs and three cells of a minute. The
     # writes with value files off at 64 KiB: a fill of their own and six cells.
     fleet_fields["max-kvrocks-blob"]["job_hours"] = {"aerospike": 0.75, "kvrocks": 0.35}
