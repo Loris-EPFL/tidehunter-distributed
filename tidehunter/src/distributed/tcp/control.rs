@@ -259,6 +259,13 @@ struct Queue {
     // both count in `active_appends`, so a fence or seal waits for them.
     active_exports: usize,
     active_retirements: usize,
+    // The older-stream ones among `active_retirements`: each holds the
+    // live-control gate in its handler.
+    active_sealed_retirements: usize,
+    // Requests set aside while such a retirement runs, in arrival order: each
+    // would only park a worker on that gate. They still count in `requests` and
+    // go back to the front of `work` when the last one leaves.
+    gated: VecDeque<ControlWork>,
     // An exclusive control is executing; nothing else may start.
     control_active: bool,
     /// Diagnostic: the request kind name of the exclusive control executing
@@ -636,6 +643,8 @@ impl ControlOwner {
                 active_appends: 0,
                 active_exports: 0,
                 active_retirements: 0,
+                active_sealed_retirements: 0,
+                gated: VecDeque::new(),
                 control_active: false,
                 active_control: None,
                 last_blocker: None,
@@ -1083,8 +1092,9 @@ pub(super) fn is_export_request(request: &Request) -> bool {
 /// as active stream work.
 ///
 /// The retirement of an older sealed stream's files also holds the live-control
-/// and lifecycle gates in its handler, so live read publication, pin release
-/// and a grant that must first publish its file wait for it there.
+/// and lifecycle gates in its handler. Live read publication and pin release
+/// are set aside until it ends; a grant that must first publish its file waits
+/// for it in its worker.
 pub(super) fn is_maintenance_request(request: &Request) -> bool {
     is_retirement_request(request)
         || matches!(
@@ -1116,6 +1126,14 @@ fn is_sealed_retirement(request: &Request) -> bool {
     )
 }
 
+/// Stream requests whose handler takes the live-control gate.
+fn takes_live_control_gate(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::ResolveLiveRecords { .. } | Request::ReleaseLiveEpochPin { .. }
+    )
+}
+
 /// How a dequeued command holds the owner.
 #[derive(Clone, Copy)]
 enum WorkClass {
@@ -1125,6 +1143,8 @@ enum WorkClass {
     Maintenance,
     /// File retirement: maintenance that revokes and unlinks files.
     Retirement,
+    /// The same for an older sealed stream, under the live-control gate.
+    SealedRetirement,
     /// Live export creation.
     Export,
     /// Everything else: an exclusive barrier for the whole owner.
@@ -1142,6 +1162,11 @@ impl WorkClass {
                 queue.active_appends += 1;
                 queue.active_retirements += 1;
             }
+            Self::SealedRetirement => {
+                queue.active_appends += 1;
+                queue.active_retirements += 1;
+                queue.active_sealed_retirements += 1;
+            }
             Self::Export => {
                 queue.active_appends += 1;
                 queue.active_exports += 1;
@@ -1158,6 +1183,18 @@ impl WorkClass {
             Self::Retirement => {
                 queue.active_appends -= 1;
                 queue.active_retirements -= 1;
+            }
+            Self::SealedRetirement => {
+                queue.active_appends -= 1;
+                queue.active_retirements -= 1;
+                queue.active_sealed_retirements -= 1;
+                if queue.active_sealed_retirements == 0 {
+                    // Back to the front in arrival order. The worker that
+                    // leaves dequeues next and wakes the others.
+                    while let Some(work) = queue.gated.pop_back() {
+                        queue.work.push_front(work);
+                    }
+                }
             }
             Self::Export => {
                 queue.active_appends -= 1;
@@ -1299,7 +1336,12 @@ impl Queue {
             Some(front) if is_stream_request(&front.request) => Some(WorkClass::Stream),
             Some(front) if is_maintenance_request(&front.request) => {
                 if is_retirement_request(&front.request) {
-                    (self.active_exports == 0).then_some(WorkClass::Retirement)
+                    let class = if is_sealed_retirement(&front.request) {
+                        WorkClass::SealedRetirement
+                    } else {
+                        WorkClass::Retirement
+                    };
+                    (self.active_exports == 0).then_some(class)
                 } else {
                     Some(WorkClass::Maintenance)
                 }
@@ -1317,6 +1359,18 @@ impl Queue {
     /// Wake one worker if the front can run. Otherwise remember what gates the
     /// FIFO, so that a slow request can name its head-of-line blocker.
     fn wake_for_front(&mut self, ready: &Condvar) {
+        // An exclusive control queued behind a set-aside request cannot start
+        // before it returns: the retirement holds an append ticket.
+        while self.active_sealed_retirements > 0
+            && self
+                .work
+                .front()
+                .is_some_and(|work| takes_live_control_gate(&work.request))
+        {
+            if let Some(work) = self.work.pop_front() {
+                self.gated.push_back(work);
+            }
+        }
         if self.runnable().is_some() {
             ready.notify_one();
         } else if let Some(front) = self.work.front() {

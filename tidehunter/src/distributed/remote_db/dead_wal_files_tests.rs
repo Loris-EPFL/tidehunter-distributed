@@ -1058,6 +1058,93 @@ fn coordinator_pass_crash_cuts_match_the_no_gc_control() {
     }
 }
 
+/// Where the owner stops in the retirement of an older, sealed generation. The
+/// victims' namespaces are already revoked at every one of them.
+#[derive(Clone, Copy, Debug)]
+enum SealedCut {
+    /// The root install fails at this phase of `fail_next_wal_root`.
+    Root(u8),
+    /// The owner stops at this boundary after the durable root.
+    After(CrashCut),
+}
+
+/// The older generation's twin of the test above: the coordinator reopens
+/// first, so cleanup retires files of a sealed stream while the active one
+/// takes writes, and the owner answers both at once.
+#[test]
+fn older_generation_crash_cuts_under_writes_keep_every_acknowledged_write() {
+    let cuts = [
+        SealedCut::Root(1),
+        SealedCut::Root(2),
+        SealedCut::Root(3),
+        SealedCut::After(CrashCut::RetireAfterRoot),
+        SealedCut::After(CrashCut::BeforeUnlink),
+        SealedCut::After(CrashCut::AfterDirectorySync),
+    ];
+    for cut in cuts {
+        eprintln!("sealed crash cut {cut:?}");
+        let mut fixture = Fixture::new();
+        let db = fixture.open();
+        let older = db.epoch;
+        churn(&db, 0, INITIAL_WRITES);
+        // The reopen seals the generation written above.
+        let db = fixture.crash(db);
+        let log = fixture.node().source_log_for_test(db.epoch, older);
+        match cut {
+            SealedCut::Root(phase) => log.fail_next_wal_root(phase),
+            SealedCut::After(boundary) => log.arm_crash_cut(boundary),
+        }
+        drop(log);
+        let stop = AtomicBool::new(false);
+        let written = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut written = INITIAL_WRITES;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed)
+                    && db
+                        .write_batch(vec![Mutation::Put {
+                            keyspace: KeySpace(0),
+                            key: key(written).into(),
+                            value: value(written).into(),
+                        }])
+                        .is_ok()
+                {
+                    written += 1;
+                }
+                written
+            });
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let error = loop {
+                if let Err(error) = retire(&db) {
+                    break Some(error);
+                }
+                if Instant::now() >= deadline {
+                    break None;
+                }
+            };
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let written = writer.join().unwrap();
+            let error = error.unwrap_or_else(|| panic!("{cut:?}: no retirement reached the cut"));
+            assert!(error.message().contains("injected"), "{cut:?}: {error:?}");
+            written
+        });
+        let db = fixture.crash(db);
+        let state = logical_state(&db);
+        // The writer stopped at its first error: at most one write is unknown.
+        assert!(
+            state == model(written) || state == model(written + 1),
+            "{cut:?}: an acknowledged write is missing or wrong after {written} writes"
+        );
+        // The interrupted retirement is repeatable to its end.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while fixture.wal_files(older).contains(&0) {
+            retire(&db).unwrap();
+            assert!(Instant::now() < deadline, "{cut:?}: file 0 was never retired");
+        }
+        assert_eq!(logical_state(&db), state, "{cut:?}");
+        db.shutdown().unwrap();
+    }
+}
+
 /// A held checkpoint does not keep owner WAL files, as native `Db::checkpoint`
 /// does not, but keeps its values: the entry the pinned cut names is an older
 /// version of an overwritten key, which the pass copies and re-points before

@@ -121,6 +121,8 @@ fn queued_beside(request: Request, retirements: usize) -> Queue {
         active_appends: retirements,
         active_exports: 0,
         active_retirements: retirements,
+        active_sealed_retirements: 0,
+        gated: VecDeque::new(),
         control_active: false,
         active_control: None,
         last_blocker: None,
@@ -202,7 +204,7 @@ fn a_retirement_holds_back_only_exports_replay_pages_and_lifecycle_controls() {
     // a replay page.
     assert!(matches!(
         queued_beside(retire(1), 0).runnable(),
-        Some(WorkClass::Retirement)
+        Some(WorkClass::SealedRetirement)
     ));
     assert!(queued_beside(replay(), 0).runnable().is_some());
 }
@@ -1946,6 +1948,16 @@ pub(super) mod live_fencing {
         entered.recv_timeout(PROGRESS_CAP).unwrap();
         let (second_done, second) = mpsc::sync_channel(1);
         assert!(command(&node, 2, retire(2), 4096, &second_done).is_ok());
+        // Pin releases take the gate the retirements hold. Admitted to workers,
+        // two of them would leave none for the adoption behind them.
+        let (release_done, released) = mpsc::sync_channel(3);
+        for id in 4..7 {
+            let release = Request::ReleaseLiveEpochPin {
+                epoch: 3,
+                token: [7; 16],
+            };
+            assert!(command(&node, id, release, 1, &release_done).is_ok());
+        }
 
         adopt_leased_frame(&node, &config, &active, 0, active.extent.start);
         let Response::DurableProgress(_) = extent_exchange(
@@ -2001,6 +2013,11 @@ pub(super) mod live_fencing {
             receive(&export, 3).response.unwrap(),
             Response::LiveExports(_)
         ));
+        // Served after the retirements: no pin has that token.
+        for _ in 4..7 {
+            let completion = released.recv_timeout(PROGRESS_CAP).unwrap();
+            assert!(completion.response.is_err());
+        }
         shutdown(&node, 3);
     }
 
